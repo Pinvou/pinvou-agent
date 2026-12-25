@@ -109,195 +109,23 @@ const PIP_FAILURE_TAIL_LINES: usize = 20;
 
 const PIP_REDACTED_PLACEHOLDER: &str = "[REDACTED]";
 
-fn percent_decode_query_key(key: &str) -> String {
-    fn hex_value(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
+/// Per-line cap for the retained tail: one pathological 4 MiB line must not
+/// become the whole diagnostic (or memory churn) after redaction.
+const PIP_FAILURE_TAIL_LINE_CHARS: usize = 4000;
+const PIP_FAILURE_TAIL_LINE_MARKER: &str = "…(line truncated)";
 
-    let bytes = key.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(high), Some(low)) =
-                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-        {
-            decoded.push((high << 4) | low);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8_lossy(&decoded)
-        .to_ascii_lowercase()
-        .replace('-', "_")
-}
-
-fn is_sensitive_pip_query_key(key: &str) -> bool {
-    let normalized = percent_decode_query_key(key);
-    let exact = matches!(
-        normalized.as_str(),
-        "token"
-            | "api_key"
-            | "apikey"
-            | "key"
-            | "password"
-            | "passwd"
-            | "secret"
-            | "auth"
-            | "sig"
-            | "credential"
-            | "signature"
-    );
-    exact
-        || [
-            "_token",
-            "_secret",
-            "_password",
-            "_signature",
-            "_credential",
-        ]
-        .iter()
-        .any(|suffix| normalized.ends_with(suffix))
-}
-
-fn push_redacted_pair(pair: &str, out: &mut String) {
-    match pair.split_once('=') {
-        Some((key, value)) if !value.is_empty() && is_sensitive_pip_query_key(key) => {
-            out.push_str(key);
-            out.push_str("=[REDACTED]");
-        }
-        _ => out.push_str(pair),
-    }
-}
-
-fn redact_pip_query_pairs(pairs_text: &str) -> String {
-    let mut out = String::with_capacity(pairs_text.len());
-    let mut start = 0;
-    for (index, ch) in pairs_text.char_indices() {
-        if ch == '&' || ch == ';' {
-            push_redacted_pair(&pairs_text[start..index], &mut out);
-            out.push(ch);
-            start = index + ch.len_utf8();
-        }
-    }
-    push_redacted_pair(&pairs_text[start..], &mut out);
-    out
-}
-
-fn redact_pip_url_query(path_part: &str) -> String {
-    let fragment_start = path_part.find('#');
-    let before_fragment = match fragment_start {
-        Some(pos) => &path_part[..pos],
-        None => path_part,
-    };
-    let mut out = String::with_capacity(path_part.len());
-    if let Some(query_pos) = before_fragment.find('?') {
-        out.push_str(&before_fragment[..=query_pos]);
-        out.push_str(&redact_pip_query_pairs(&before_fragment[query_pos + 1..]));
-    } else {
-        out.push_str(before_fragment);
-    }
-    if let Some(pos) = fragment_start {
-        out.push('#');
-        out.push_str(&redact_pip_query_pairs(&path_part[pos + 1..]));
-    }
-    out
-}
-
-struct PipUrlSpan {
-    start: usize,
-    scheme_end: usize,
-    authority_len: usize,
-    rest_len: usize,
-}
-
-/// Finds the next `http(s)://` span in `text` at or after `cursor`, using
-/// `lower` (text.to_ascii_lowercase()) for the case-insensitive scheme search.
-/// Shared by both pip redactors as the single owner of the scheme-length,
-/// authority-delimiter and rest-delimiter walk. Bare commas stay inside `rest`
-/// because they are legal in paths/queries; only a comma immediately followed by
-/// another `http://` or `https://` (ASCII case-insensitive) ends `rest`.
-fn next_pip_url_span(lower: &str, text: &str, cursor: usize) -> Option<PipUrlSpan> {
-    let next_http = lower[cursor..].find("http://").map(|pos| cursor + pos);
-    let next_https = lower[cursor..].find("https://").map(|pos| cursor + pos);
-    let start = match (next_http, next_https) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) | (None, Some(a)) => a,
-        (None, None) => return None,
-    };
-    let scheme_len = if lower[start..].starts_with("https://") {
-        8
-    } else {
-        7
-    };
-    let scheme_end = start + scheme_len;
-    let after_scheme = &text[scheme_end..];
-    // Inside userinfo, ',', ';', ')', and apostrophes are legal password characters,
-    // so only structural/authority delimiters end the authority segment.
-    let authority_len = after_scheme
-        .find(|ch: char| {
-            ch == '/'
-                || ch == '?'
-                || ch == '#'
-                || ch.is_whitespace()
-                || matches!(ch, '"' | '<' | '>')
-        })
-        .unwrap_or(after_scheme.len());
-    // Stop at whitespace/quote/angle delimiters or a comma joining another URL;
-    // char_indices yields char boundaries and `get` never splits UTF-8.
-    let rest = &after_scheme[authority_len..];
-    let mut rest_len = rest.len();
-    for (index, ch) in rest.char_indices() {
-        if ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>') {
-            rest_len = index;
-            break;
-        }
-        if ch == ',' {
-            let after_comma = &rest[index + ch.len_utf8()..];
-            let next_url = after_comma
-                .get(..7)
-                .is_some_and(|head| head.eq_ignore_ascii_case("http://"))
-                || after_comma
-                    .get(..8)
-                    .is_some_and(|head| head.eq_ignore_ascii_case("https://"));
-            if next_url {
-                rest_len = index;
-                break;
-            }
-        }
-    }
-    Some(PipUrlSpan {
-        start,
-        scheme_end,
-        authority_len,
-        rest_len,
-    })
-}
-
-/// Scrub `http(s)://` URL userinfo and sensitive query parameter values before
-/// the generic URL/text redactors run. The generic URL scanner stops at `,`,
-/// `;`, or `)` and turns partial URLs into `<invalid URL>`, which used to leak
-/// the password suffix (e.g. `,ssword@mirror.example`), and it never touches
-/// query values (`?token=...`, `?api_key=...`). Here the authority runs to the
-/// first `/`, `?`, `#`, or whitespace/quote/angle delimiter, `@` is taken LAST
-/// inside that authority (so `,`/`;`/`)`/`@` inside a password stay inside
-/// userinfo and get replaced whole), and query pairs are split on `&`/`;` up to
-/// `#` without relying on `Url::parse` succeeding. Bare commas stay inside the
-/// URL span so `?tags=foo,bar&token=...` and `?token=abc,def` redact their whole
-/// values. Non-secret URLs pass through unchanged.
+/// Scrub `http(s)://` URL userinfo and sensitive query/fragment values with the
+/// shared platform span scanner: authority passwords may contain `, ; ) '`,
+/// embedded/nested schemes (acceleration prefixes, `?next=https://...`) are
+/// re-scanned as their own spans, and query/fragment pairs are split on `&` and
+/// on `;` only when the next segment starts a new `key=value` pair. Non-secret
+/// URLs pass through unchanged.
 fn redact_pip_url_secrets(text: &str) -> String {
+    use crate::platform::download::{next_url_span, redact_url_query_fragment};
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    while let Some(span) = next_pip_url_span(&lower, text, cursor) {
+    while let Some(span) = next_url_span(&lower, text, cursor) {
         out.push_str(&text[cursor..span.scheme_end]);
         let after_scheme = &text[span.scheme_end..];
         let authority = &after_scheme[..span.authority_len];
@@ -309,48 +137,80 @@ fn redact_pip_url_secrets(text: &str) -> String {
             }
             _ => out.push_str(authority),
         }
-        let rest = &after_scheme[span.authority_len..];
-        out.push_str(&redact_pip_url_query(&rest[..span.rest_len]));
-        cursor = span.scheme_end + span.authority_len + span.rest_len;
+        let rest_start = span.authority_len;
+        let rest_end = rest_start + span.rest_len;
+        out.push_str(&redact_url_query_fragment(
+            &after_scheme[rest_start..rest_end],
+        ));
+        cursor = span.scheme_end + rest_end;
     }
     out.push_str(&text[cursor..]);
     out
 }
 
-/// Redact URL userinfo, sensitive URL query values, and secrets first, then
-/// keep the last [`PIP_FAILURE_TAIL_LINES`] lines of a pip failure text,
-/// prefixing an omission marker when earlier lines were dropped.
-fn redact_pip_failure_secrets(text: &str) -> String {
-    // Run redact_secret only on non-URL spans so its length+digit rule cannot
-    // replace ordinary wheel URLs wholesale; redact userinfo/query secrets on URL spans.
-    let lower = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    while let Some(span) = next_pip_url_span(&lower, text, cursor) {
-        out.push_str(&crate::platform::credential_store::redact_secret(
-            &text[cursor..span.start],
-        ));
-        let url_end = span.scheme_end + span.authority_len + span.rest_len;
-        out.push_str(&redact_pip_url_secrets(&text[span.start..url_end]));
-        cursor = url_end;
+/// Scrub non-URL pip diagnostics: sensitive `key=value` pairs anywhere in a
+/// token (`path;token=secret`, `api-key=...`) plus fixed-prefix/shape/Bearer
+/// tokens. Deliberately does NOT apply the generic `redact_secret`
+/// length+digit heuristic, which would replace ordinary package specs
+/// (`opencv-python-headless==4.10.0.84`), wheel filenames, and traceback paths
+/// and destroy the root cause this diagnostic exists to expose.
+fn scrub_pip_free_text_secrets(text: &str) -> String {
+    let mut paired = String::with_capacity(text.len());
+    let mut offset = 0;
+    while offset < text.len() {
+        let whitespace = text[offset..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace);
+        let end = text[offset..]
+            .char_indices()
+            .find_map(|(index, ch)| {
+                (index > 0 && ch.is_whitespace() != whitespace).then_some(offset + index)
+            })
+            .unwrap_or(text.len());
+        let part = &text[offset..end];
+        if whitespace {
+            paired.push_str(part);
+        } else {
+            paired.push_str(&crate::platform::download::redact_query_pairs(part));
+        }
+        offset = end;
     }
-    out.push_str(&crate::platform::credential_store::redact_secret(
-        &text[cursor..],
-    ));
-    out
+    crate::platform::credential_store::redact_secret_known_shapes(&paired)
 }
 
+/// Redact URL userinfo, sensitive URL query/fragment values, sensitive
+/// `key=value` pairs in free text, and known secret token shapes.
+fn redact_pip_failure_secrets(text: &str) -> String {
+    scrub_pip_free_text_secrets(&redact_pip_url_secrets(text))
+}
+
+fn cap_failure_line(line: &str) -> String {
+    if line.chars().count() <= PIP_FAILURE_TAIL_LINE_CHARS {
+        return line.to_string();
+    }
+    let prefix: String = line.chars().take(PIP_FAILURE_TAIL_LINE_CHARS).collect();
+    format!("{prefix}{PIP_FAILURE_TAIL_LINE_MARKER}")
+}
+
+/// Keep the last [`PIP_FAILURE_TAIL_LINES`] lines of a pip failure text,
+/// prefixing an omission marker when earlier lines were dropped. Scans lines
+/// from the end instead of collecting every line of the (up to 4 MiB) capture
+/// and caps each retained line.
 fn pip_failure_tail(text: &str) -> String {
     let redacted = redact_pip_failure_secrets(text);
     let trimmed = redacted.trim();
-    let lines: Vec<&str> = trimmed.lines().collect();
-    if lines.len() <= PIP_FAILURE_TAIL_LINES {
+    let total_lines = trimmed.lines().count();
+    if total_lines <= PIP_FAILURE_TAIL_LINES {
         return trimmed.to_string();
     }
+    let mut kept: Vec<&str> = trimmed.lines().rev().take(PIP_FAILURE_TAIL_LINES).collect();
+    kept.reverse();
+    let kept: Vec<String> = kept.into_iter().map(cap_failure_line).collect();
     format!(
         "…(earlier {} lines omitted)\n{}",
-        lines.len() - PIP_FAILURE_TAIL_LINES,
-        lines[lines.len() - PIP_FAILURE_TAIL_LINES..].join("\n")
+        total_lines - PIP_FAILURE_TAIL_LINES,
+        kept.join("\n")
     )
 }
 
@@ -548,6 +408,32 @@ pub(super) fn load_mcp_json_for_reconcile() -> Result<(PathBuf, serde_json::Valu
     }
 }
 
+/// Side-effect-free preflight twin of [`load_mcp_json_for_reconcile`]: checks
+/// that the reconcile loader will succeed (JSON parse, object root, object
+/// `servers`) WITHOUT writing a corrupt-file backup. Dependency preparation
+/// runs outside the marketplace write transaction, and a preflight must not
+/// mutate the home directory or race a peer preflight's backup write; the
+/// authoritative loader still backs up under the transaction / mcp.lock.
+pub(super) fn preflight_mcp_json_for_reconcile() -> Result<(), String> {
+    let mcp_path = paths::mcp_config_path();
+    if !mcp_path.is_file() {
+        return Ok(());
+    }
+    let content = read_private_data_file(&mcp_path).map_err(|e| format!("读取 mcp.json: {e}"))?;
+    let mcp: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|error| format!("mcp.json is unparseable; fix or remove it and retry: {error}"))?;
+    if mcp
+        .get("servers")
+        .is_some_and(|servers| !servers.is_object())
+    {
+        return Err("mcp.json format error: servers must be an object".to_string());
+    }
+    if mcp.get("servers").is_none() && !mcp.is_object() {
+        return Err("mcp.json 格式错误：root is not a JSON object".to_string());
+    }
+    Ok(())
+}
+
 /// Whether mcp.json exists on disk but cannot currently be parsed (or read).
 /// The startup maintenance keeps every writer off such a file — in
 /// particular the builtin repair loader reads through `unwrap_or_default`, so a
@@ -605,8 +491,8 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
         )
     }
 
-    /// Runs inside `pip-install.lock`; `lane_budget` starts after lock acquisition,
-    /// so lock-queue wait is not part of the lane budget.
+    /// Acquires `pip-install.lock`, then runs the lane inside it; `lane_budget`
+    /// starts after lock acquisition, so lock-queue wait is not part of the budget.
     fn pip_install_deps_with_budgets(
         &self,
         manifest: &ToolManifest,
@@ -718,9 +604,9 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
         // corporate index keeps priority); only after the whole round fails do
         // we rerun once via Tsinghua TUNA (rounds defined in pip_index_rounds).
         // Each attempt is clamped to the remaining whole-lane budget
-        // (`lane_budget` deadline) and to `attempt_cap`, never longer; the
-        // satisfied probe ahead of the ladder shares that deadline via its
-        // elapsed time. Timeout/overflow kills are terminal: retrying another
+        // (`lane_budget` deadline) and to `attempt_cap` (the bounded kill/reap
+        // grace of a timed-out child is the only overshoot); the satisfied
+        // probe ahead of the ladder shares that deadline via its elapsed time. Timeout/overflow kills are terminal: retrying another
         // flag or mirror cannot fix a wedged download and would only multiply
         // the wait. Each round's own last error goes into the final error:
         // keeping only the last round would hide the default-index root cause
@@ -2479,6 +2365,168 @@ mod pip_rounds_tests {
         assert_eq!(pip_failure_tail(plain_wheel), plain_wheel);
     }
 
+    #[test]
+    fn pip_failure_tail_keeps_ordinary_diagnostics_legible() {
+        for (case_index, line) in [
+            "ERROR: No matching distribution found for opencv-python-headless==4.10.0.84",
+            "Could not find a version that satisfies the requirement sentence-transformers==3.0.1",
+            "Using cached torch-2.5.1-cp312-cp312-manylinux_2_17_aarch64.whl",
+            "File \"/home/alice/.venv/lib/python3.12/site-packages/pip/_internal/resolution/resolvelib/resolver.py\", line 123, in resolve",
+            "Collecting python-docx>=1.1.0",
+            "Looking in indexes: https://pypi.org/simple",
+            "Requirement already satisfied: numpy>=1.26.0 in /home/alice/.venv/lib/python3.12/site-packages (1.26.4)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                pip_failure_tail(line),
+                line,
+                "ordinary diagnostic content must survive redaction in case {case_index}"
+            );
+        }
+    }
+
+    #[test]
+    fn pip_redaction_redacts_embedded_and_nested_multiple_urls() {
+        for (case_index, input) in [
+            "https://a,https://user:pass@b",
+            "https://a;https://user:pass@b",
+            "https://user:pass@proxy.example/https://user2:pass2@github.com/x",
+            "https://host.example/path?next=https://user:pass@b",
+            "https://u1:p1@a,https://u2:p2@b",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let redacted = redact_pip_failure_secrets(input);
+            for forbidden in ["user:pass", "user2:pass2", "u1:p1", "u2:p2"] {
+                assert!(
+                    !redacted.contains(forbidden),
+                    "redaction leaked a nested/adjacent URL credential in case {case_index}"
+                );
+            }
+            assert!(
+                redacted.contains("[REDACTED]"),
+                "case {case_index} must emit the redaction marker"
+            );
+            assert_eq!(
+                redact_pip_failure_secrets(&redacted),
+                redacted,
+                "failure redaction must be idempotent in case {case_index}"
+            );
+            let tail = pip_failure_tail(input);
+            for forbidden in ["user:pass", "user2:pass2", "u1:p1", "u2:p2"] {
+                assert!(
+                    !tail.contains(forbidden),
+                    "pip_failure_tail leaked a nested/adjacent URL credential in case {case_index}"
+                );
+            }
+        }
+        assert_eq!(
+            redact_pip_url_secrets("https://a,https://user:pass@b"),
+            "https://a,https://[REDACTED]@b"
+        );
+        assert_eq!(
+            redact_pip_url_secrets("https://a;https://user:pass@b"),
+            "https://a;https://[REDACTED]@b"
+        );
+        assert_eq!(
+            redact_pip_url_secrets(
+                "https://user:pass@proxy.example/https://user2:pass2@github.com/x"
+            ),
+            "https://[REDACTED]@proxy.example/https://[REDACTED]@github.com/x"
+        );
+    }
+
+    #[test]
+    fn pip_redaction_covers_sensitive_query_and_free_text_gaps() {
+        let benign_queries = [
+            "https://h/x?x-api-key=secret1",
+            "https://h/x?access_key=secret2",
+            "https://h/x?secret_key=secret3",
+            "https://h/x?private_key=secret4",
+            "https://h/x?authorization=secret5",
+            "https://h/x?aws_access_key_id=secret6",
+            "https://h/x?foo='bar'&token=secret7",
+            "https://h/x?api_key='secret8'",
+            "https://h/x#?token=secret9",
+            "https://h/x?token=abc;secret10",
+            "https://h/x?token=abc'secret11",
+            "path;token=secret12",
+            "authorization=secret13",
+            "https://host/simple,ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        ];
+        for (case_index, input) in benign_queries.into_iter().enumerate() {
+            let tail = pip_failure_tail(input);
+            for forbidden in [
+                "secret1",
+                "secret2",
+                "secret3",
+                "secret4",
+                "secret5",
+                "secret6",
+                "secret7",
+                "secret8",
+                "secret9",
+                "secret10",
+                "secret11",
+                "secret12",
+                "secret13",
+                "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            ] {
+                assert!(
+                    !tail.contains(forbidden),
+                    "redaction leaked fixture secret in case {case_index}"
+                );
+            }
+        }
+        assert_eq!(
+            redact_pip_url_secrets("https://h/x#?token=secret9"),
+            "https://h/x#?token=[REDACTED]"
+        );
+        assert_eq!(
+            redact_pip_url_secrets("https://h/x?token=abc;secret10"),
+            "https://h/x?token=[REDACTED]"
+        );
+        assert!(
+            redact_pip_url_secrets("https://h/x?x-api-key=secret1")
+                .contains("x-api-key=[REDACTED]")
+        );
+        assert!(
+            redact_pip_failure_secrets("path;token=secret12").contains("path;token=[REDACTED]")
+        );
+        assert!(
+            redact_pip_failure_secrets(
+                "https://host/simple,ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+            )
+            .contains("https://host/simple,[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn pip_failure_tail_caps_long_lines_and_keeps_tail_window() {
+        let mut text = String::new();
+        for index in 0..25 {
+            if index == 24 {
+                text.push_str(&"z".repeat(10_000));
+                text.push_str("FINAL");
+            } else {
+                text.push_str(&format!("line {index}\n"));
+            }
+        }
+        let tail = pip_failure_tail(&text);
+        assert!(tail.starts_with("…(earlier 5 lines omitted)\n"), "{tail}");
+        assert!(tail.contains("line 23"));
+        let last_line = tail.lines().last().expect("tail line");
+        assert_eq!(
+            last_line.chars().count(),
+            PIP_FAILURE_TAIL_LINE_CHARS + PIP_FAILURE_TAIL_LINE_MARKER.chars().count()
+        );
+        assert!(last_line.ends_with(PIP_FAILURE_TAIL_LINE_MARKER));
+        assert!(last_line.starts_with("zzz"));
+    }
+
     /// Wiring pins for the ladder body: reverting any of these left the helper
     /// tests green while the shipped lane lost the guard. Keep the source shape
     /// pinned with whitespace collapsed so rustfmt wrapping cannot mask a drop,
@@ -2964,6 +3012,73 @@ exit 1"#;
     }
 
     #[test]
+    fn pip_ordinary_failure_falls_back_to_tuna_mirror_round() {
+        if crate::platform::capabilities::is_windows() {
+            return;
+        }
+        let script = r#"if [ "$1" = "-c" ]; then
+    exit 1
+fi
+count=0
+if [ -f '@COUNTER@' ]; then
+    read -r count < '@COUNTER@'
+fi
+echo $((count + 1)) > '@COUNTER@'
+echo "$*" >> "$(dirname '@COUNTER@')/pip-args"
+case " $* " in
+    *" https://pypi.tuna.tsinghua.edu.cn/simple "*) exit 0 ;;
+esac
+echo "ERROR: No matching distribution found for pinvou-test-nonexistent-package-fixture" >&2
+exit 1"#;
+        let guard = setup_fake_python_lane(script);
+        let (result, elapsed) = run_pip_seam_with_watchdog(
+            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(2),
+        );
+        result.expect("the TUNA fallback round must succeed after the default round fails");
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "ordinary fallback ladder took too long: {elapsed:?}"
+        );
+        let invocations = std::fs::read_to_string(&guard.counter)
+            .expect("fake pip invocation counter")
+            .trim()
+            .to_string();
+        assert_eq!(
+            invocations, "4",
+            "three default-index flag attempts must precede the TUNA round"
+        );
+        let args_log = std::fs::read_to_string(
+            guard
+                .counter
+                .parent()
+                .expect("counter parent")
+                .join("pip-args"),
+        )
+        .expect("fake pip args log");
+        let lines: Vec<&str> = args_log.lines().collect();
+        assert_eq!(lines.len(), 4, "one args line per invocation");
+        for line in &lines[..3] {
+            assert!(
+                !line.contains("pypi.tuna.tsinghua.edu.cn"),
+                "default round must not use the mirror: {line}"
+            );
+        }
+        assert!(lines[0].contains("--user"), "{}", lines[0]);
+        assert!(
+            lines[1].contains("--break-system-packages"),
+            "second default attempt must add break-system-packages: {}",
+            lines[1]
+        );
+        assert!(
+            lines[3].contains("-i https://pypi.tuna.tsinghua.edu.cn/simple"),
+            "fallback round must pass the TUNA index flag: {}",
+            lines[3]
+        );
+    }
+
+    #[test]
     fn pip_redaction_keeps_bare_commas_inside_url_span_and_splits_next_url() {
         for (case_index, (input, forbidden)) in [
             (
@@ -3109,6 +3224,55 @@ exit 1"#;
             std::fs::write(&path, r#"{"servers":{"a":{"command":"x"}}}"#).unwrap();
             let (_, value) = load_mcp_json_for_reconcile().expect("valid servers accepted");
             assert!(value["servers"]["a"].is_object());
+        });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn preflight_mcp_json_for_reconcile_is_read_only_for_corrupt_files() {
+        crate::platform::test_support::with_temp_home("pinvou-connectors-mcp-preflight", || {
+            let path = paths::mcp_config_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let corrupt = b"{not-json";
+            std::fs::write(&path, corrupt).unwrap();
+            assert!(
+                preflight_mcp_json_for_reconcile().is_err(),
+                "corrupt mcp.json must fail the preflight"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                corrupt,
+                "preflight must leave the original bytes untouched"
+            );
+            let count_backups = || {
+                std::fs::read_dir(path.parent().unwrap())
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .filter(|entry| {
+                                entry
+                                    .file_name()
+                                    .to_string_lossy()
+                                    .starts_with("mcp.json.corrupt.")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            };
+            assert_eq!(
+                count_backups(),
+                0,
+                "read-only preflight must not write a corrupt-file backup"
+            );
+            assert!(
+                load_mcp_json_for_reconcile().is_err(),
+                "authoritative loader must still reject the corrupt file"
+            );
+            assert_eq!(
+                count_backups(),
+                1,
+                "authoritative loader still owns the backup write"
+            );
         });
     }
 
