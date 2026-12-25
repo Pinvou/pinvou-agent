@@ -16,6 +16,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import './helpers/i18n-all.js';
 import * as modelRecovery from '../src/features/conversation/model-recovery.js';
 
 const { isActiveChildRecoveryNotice } = modelRecovery;
@@ -154,7 +155,7 @@ test('desktop recovery slow disk hydration retains cached foreground waiting whe
     chatItems: [{ id: 201, type: 'system', text: 'Waiting foreground', turnErrorNotice: true, modelRecovery: receipt }],
   };
   rt.setHandler('get_session_timeline', () => [
-    { turn_id: 'turn-tauri-open', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+    { turn_id: 'turn-tauri-open', event: 'user_start', timestamp: t0 },
     { turn_id: 'turn-tauri-open', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
   ]);
   rt.setHandler('load_session', () => ({ metadata: { id: 'scheduled-fg-open' }, messages: [], artifacts: [] }));
@@ -164,6 +165,50 @@ test('desktop recovery slow disk hydration retains cached foreground waiting whe
   const kept = rt.state.chatItems.filter(item => item.modelRecovery?.operation_id === 'tauri-fg-open');
   assert.equal(kept.length, 1, 'Tauri cached restore keeps foreground waiting left open by disk timeline');
   assert.equal(kept[0].modelRecovery.state, 'waiting');
+});
+
+test('desktop recovery slow disk hydration resolves cached local ui_* recoveryTurnId against backend turn_* timeline', async () => {
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  const receipt = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 };
+  rt.state.activeSessionId = 'other';
+  rt.sessionStates['scheduled-fg-local-ns'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{ id: 203, type: 'system', text: 'Waiting foreground', turnErrorNotice: true,
+      recoveryTurnId: 'ui_scheduled_1_0', modelRecovery: receipt }],
+  };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn_be_namespace', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_be_namespace', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+    { turn_id: 'turn_be_namespace', event: 'model_recovery', timestamp: t0 + 20,
+      model_recovery: { ...receipt, state: 'interrupted', next_retry_at_ms: null } },
+    { turn_id: 'turn_be_namespace', event: 'assistant_done', timestamp: t0 + 30, status: 'Interrupted' },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'scheduled-fg-local-ns' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'scheduled-fg-local-ns', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  assert.equal(rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting').length, 0,
+    'Tauri cached restore closure matches backend turn id despite local ui_* recoveryTurnId');
+});
+
+test('desktop cold reopen materializes unclosed persisted foreground waiting row', async () => {
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  const receipt = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 };
+  rt.state.activeSessionId = 'other';
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn_tauri_cold', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_tauri_cold', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'cold-foreground' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'cold-foreground', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const waits = rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(waits.length, 1, 'Tauri cold reopen reconstructs persisted foreground waiting');
+  assert.equal(waits[0].recoveryTurnId, 'turn_tauri_cold');
 });
 
 test('desktop recovery slow disk hydration drops stale cached foreground waiting closed on disk', async () => {
@@ -177,7 +222,7 @@ test('desktop recovery slow disk hydration drops stale cached foreground waiting
     chatItems: [{ id: 202, type: 'system', text: 'Waiting foreground', turnErrorNotice: true, modelRecovery: receipt }],
   };
   rt.setHandler('get_session_timeline', () => [
-    { turn_id: 'turn-tauri-closed', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+    { turn_id: 'turn-tauri-closed', event: 'user_start', timestamp: t0 },
     { turn_id: 'turn-tauri-closed', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
     { turn_id: 'turn-tauri-closed', event: 'model_recovery', timestamp: t0 + 20,
       model_recovery: { ...receipt, state: 'recovered' } },
@@ -222,10 +267,10 @@ for (const bufferBusy of [false, true]) {
       ],
     };
     rt.setHandler('get_session_timeline', () => [
-      { turn_id: 'turn-live-old', event: 'user_start', timestamp: t0 - 1000, ui_turn_index: 0 },
+      { turn_id: 'turn-live-old', event: 'user_start', timestamp: t0 - 1000 },
       { turn_id: 'turn-live-old', event: 'model_recovery', timestamp: t0 + 11, model_recovery: closedNoOp },
       { turn_id: 'turn-live-old', event: 'model_recovery', timestamp: t0 + 13, model_recovery: { ...closedNoOp, state: 'interrupted', next_retry_at_ms: null } },
-      { turn_id: 'turn-live-outer', event: 'user_start', timestamp: t0, ui_turn_index: 1 },
+      { turn_id: 'turn-live-outer', event: 'user_start', timestamp: t0 },
       { turn_id: 'turn-live-outer', event: 'model_recovery', timestamp: t0 + 10, model_recovery: openNoOp },
       { turn_id: 'turn-live-outer', event: 'model_recovery', timestamp: t0 + 12, model_recovery: closedOp },
       { turn_id: 'turn-live-outer', event: 'model_recovery', timestamp: t0 + 14, model_recovery: { ...closedOp, state: 'recovered' } },
