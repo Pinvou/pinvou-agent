@@ -522,38 +522,40 @@ pub(crate) fn legacy_official_deepseek_base_url(base_url: &str) -> bool {
     normalized == "https://api.deepseek.com"
 }
 
-/// K3.1 effort-ladder attachment: family spellings case-folded ASCII after
-/// Rust `trim()` (plus the `[1m]` ACP/Claude Code declaration suffix), when the
-/// record carries a kimi/moonshot vendor stamp OR sits on an official Kimi
-/// route URL. Unstamped non-official relays keep generic passthrough.
+/// K3.1 effort-ladder attachment: only when the record resolves to the
+/// Moonshot provider identity AND sits on the foundation's exact paired
+/// K3.1 route+model (membership `api.kimi.com|ai/coding/v1` x
+/// `k3.1-pro[-highspeed]`; direct `api.moonshot.ai|cn` bare or `/v1` ×
+/// `kimi-k3.1-pro[-highspeed]`). Vendor-stamped relays, cross-paired ids, and
+/// `[1m]` declaration spellings stay outside the ladder because foundation's
+/// K3.1 route shapers do not run there.
 ///
-/// Foundation K3.1 route shapers support `low`/`high`/`max` on exact routes
-/// (direct `reasoning_effort`; membership nested `thinking.effort`) and map
-/// `off` to `low`. Stored `low`/`high`/`max` are preserved; legacy `off` is
-/// canonicalized to `low` on load. `[1m]` bracket tolerance is an effort/UI
-/// convention only: foundation's API model validator rejects `k3.1-pro[1m]`,
-/// and the K3.1 wire shapers match the four bare model ids. Mirrored by the
-/// frontend `isMoonshotK31ModelName` + `moonshotK31ContractAttaches`.
-pub(crate) fn is_moonshot_k31_route(vendor: &Option<String>, base_url: &str, model: &str) -> bool {
-    let vendor_stamped = vendor.as_deref().is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "kimi" | "moonshot"
-        )
-    });
-    if !vendor_stamped && !is_official_kimi_route_base_url(base_url) {
+/// Foundation K3.1 route shapers support `low`/`high`/`max` on exact paired
+/// routes (direct `reasoning_effort`; membership nested `thinking.effort`) and
+/// map `off` to `low`. Stored `low`/`high`/`max` are preserved; legacy `off`
+/// is canonicalized to `low` on load. Mirrored by the frontend
+/// `isMoonshotK31ModelName` + `moonshotK31ContractAttaches`.
+pub(crate) fn is_moonshot_k31_route(
+    vendor: &Option<String>,
+    preset: ModelPreset,
+    base_url: &str,
+    model: &str,
+) -> bool {
+    let vendor_lower = vendor
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let resolved_provider = vendor_lower
+        .as_deref()
+        .and_then(vendor_provider)
+        .or_else(|| match preset {
+            ModelPreset::Kimi => Some("moonshot"),
+            _ => None,
+        });
+    if resolved_provider != Some("moonshot") {
         return false;
     }
-    // Strip at most one `[1m]` declaration suffix before matching the four
-    // K3.1 spellings; other bracket tags stay outside this ladder.
-    let normalized = model.trim().to_ascii_lowercase();
-    let bare = normalized
-        .strip_suffix("[1m]")
-        .unwrap_or(normalized.as_str());
-    matches!(
-        bare,
-        "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" | "k3.1-pro" | "k3.1-pro-highspeed"
-    )
+    crate::core::model_wire::is_exact_kimi_k31_route(base_url, model)
 }
 
 /// The vendor's own K3-family endpoints. Delegates directly to the
@@ -568,6 +570,7 @@ pub(crate) fn is_moonshot_k31_route(vendor: &Option<String>, base_url: &str, mod
 /// them before dialing). The frontend mirror (`isExactMoonshotPlatformBaseUrl`
 /// / `isExactKimiCodeBaseUrl`) pins the same fixture set, so the Rust and FE
 /// attachment sets agree on every listed spelling and negative boundary.
+#[cfg(test)]
 fn is_official_kimi_route_base_url(base_url: &str) -> bool {
     codewhale_config::provider::is_exact_moonshot_platform_route(
         codewhale_config::ProviderKind::Moonshot,
@@ -828,7 +831,7 @@ impl SavedModel {
         // canonicalize legacy off/medium to the same canonical stored values
         // the frontend ladder saves. Never drop the field to None: omission on
         // direct Moonshot defaults to vendor max, losing a saved low.
-        if is_moonshot_k31_route(&self.vendor, &self.base_url, &self.model) {
+        if is_moonshot_k31_route(&self.vendor, self.preset, &self.base_url, &self.model) {
             match self.reasoning_effort.as_deref() {
                 Some("off") => self.reasoning_effort = Some("low".to_string()),
                 Some("medium") => self.reasoning_effort = Some("high".to_string()),
@@ -4248,43 +4251,92 @@ mod tests {
             first_run_synthesized: false,
         };
 
-        for spelling in [
-            "kimi-k3.1-pro",
-            "kimi-k3.1-pro-highspeed",
-            "k3.1-pro",
-            "k3.1-pro-highspeed",
-            "KIMI-K3.1-PRO",
-            "k3.1-pro[1m]",
-            "kimi-k3.1-pro[1m]",
-            "K3.1-PRO[1M]",
-            "k3.1-pro-highspeed[1m]",
-            "kimi-k3.1-pro-highspeed[1m]",
+        for (base_url, spellings) in [
+            (
+                "https://api.moonshot.cn/v1",
+                &["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "KIMI-K3.1-PRO"][..],
+            ),
+            (
+                "https://api.kimi.com/coding/v1",
+                &["k3.1-pro", "k3.1-pro-highspeed", "K3.1-PRO"][..],
+            ),
+            (
+                "https://api.kimi.ai/coding/v1",
+                &["k3.1-pro", "k3.1-pro-highspeed"][..],
+            ),
         ] {
-            for (stored, expected) in [
-                ("off", "low"),
-                ("low", "low"),
-                ("medium", "high"),
-                ("high", "high"),
-                ("max", "max"),
-            ] {
+            for spelling in spellings {
+                for (stored, expected) in [
+                    ("off", "low"),
+                    ("low", "low"),
+                    ("medium", "high"),
+                    ("high", "high"),
+                    ("max", "max"),
+                ] {
+                    let mut record = base.clone();
+                    record.base_url = base_url.into();
+                    record.model = (*spelling).into();
+                    record.reasoning_effort = Some(stored.into());
+                    record.normalize_route_limits();
+                    assert_eq!(
+                        record.reasoning_effort.as_deref(),
+                        Some(expected),
+                        "K3.1 spelling {spelling} @ {base_url} stored {stored} must canonicalize to {expected}"
+                    );
+                }
+            }
+        }
+
+        // Membership/direct spelling ids are paired with their own route only;
+        // cross-pairs, `[1m]` declaration spellings, and vendor-stamped relays
+        // stay outside the foundation's exact paired shapers.
+        for (base_url, spelling) in [
+            ("https://api.moonshot.cn/v1", "k3.1-pro"),
+            ("https://api.moonshot.cn/v1", "kimi-k3.1-pro[1m]"),
+            ("https://api.kimi.com/coding/v1", "kimi-k3.1-pro"),
+            ("https://api.kimi.com/coding/v1", "k3.1-pro[1m]"),
+            ("https://relay.example/v1", "kimi-k3.1-pro"),
+            ("https://relay.example/v1", "k3.1-pro"),
+        ] {
+            for stored in ["off", "medium"] {
                 let mut record = base.clone();
+                record.base_url = base_url.into();
                 record.model = spelling.into();
                 record.reasoning_effort = Some(stored.into());
                 record.normalize_route_limits();
                 assert_eq!(
                     record.reasoning_effort.as_deref(),
-                    Some(expected),
-                    "K3.1 spelling {spelling} stored {stored} must canonicalize to {expected}"
+                    Some(stored),
+                    "non-exact/cross-paired K3.1 {spelling} @ {base_url} must not rewrite stored {stored}"
                 );
             }
         }
 
-        for vendor in [None, Some("moonshot".to_string())] {
+        for (vendor, preset) in [
+            (None, ModelPreset::Kimi),
+            (Some("moonshot".to_string()), ModelPreset::OpenaiCompatible),
+            (Some("Kimi".to_string()), ModelPreset::OpenaiCompatible),
+        ] {
             let mut record = base.clone();
             record.vendor = vendor;
+            record.preset = preset;
             record.reasoning_effort = Some("off".into());
             record.normalize_route_limits();
             assert_eq!(record.reasoning_effort.as_deref(), Some("low"));
+        }
+
+        // A non-Moonshot provider identity on the official host wins (vendor
+        // identity beats route URL in the engine): no K3.1 rewrite.
+        for vendor in ["openrouter", "deepseek", "openai"] {
+            let mut record = base.clone();
+            record.vendor = Some(vendor.into());
+            record.reasoning_effort = Some("off".into());
+            record.normalize_route_limits();
+            assert_eq!(
+                record.reasoning_effort.as_deref(),
+                Some("off"),
+                "vendor {vendor} must not get Moonshot K3.1 rewrites"
+            );
         }
 
         for spelling in ["k3[1m]", "kimi-k3[1m]"] {
@@ -4305,7 +4357,11 @@ mod tests {
             stamped_relay.vendor = Some(vendor_stamp.into());
             stamped_relay.base_url = "https://relay.example/v1".into();
             stamped_relay.normalize_route_limits();
-            assert_eq!(stamped_relay.reasoning_effort.as_deref(), Some("low"));
+            assert_eq!(
+                stamped_relay.reasoning_effort.as_deref(),
+                Some("off"),
+                "vendor-stamped relay must not attach the K3.1 ladder"
+            );
         }
 
         let mut k3 = base.clone();
@@ -4317,10 +4373,15 @@ mod tests {
         // Stored low survives full saved-model metadata normalization on bare
         // Moonshot authorities and the overseas Kimi Code endpoint.
         let mut prefs = UserPrefs::default();
-        for (id, model, base_url) in [
-            ("bare-ai", "kimi-k3.1-pro", "https://api.moonshot.ai"),
-            ("bare-cn", "kimi-k3.1-pro", "https://api.moonshot.cn"),
-            ("kimi-ai", "k3.1-pro", "https://api.kimi.ai/coding/v1"),
+        for (id, model, base_url, stored) in [
+            ("bare-ai", "kimi-k3.1-pro", "https://api.moonshot.ai", "off"),
+            ("bare-cn", "kimi-k3.1-pro", "https://api.moonshot.cn", "low"),
+            (
+                "kimi-ai",
+                "k3.1-pro",
+                "https://api.kimi.ai/coding/v1",
+                "off",
+            ),
         ] {
             let mut record = base.clone();
             record.id = id.into();
@@ -4328,16 +4389,22 @@ mod tests {
             record.model = model.into();
             record.base_url = base_url.into();
             record.vendor = None;
-            record.reasoning_effort = Some("low".into());
+            record.preset = ModelPreset::Kimi;
+            record.reasoning_effort = Some(stored.into());
             prefs.advanced.saved_models.push(record);
         }
         prefs.normalize_saved_model_metadata();
         assert_eq!(prefs.advanced.saved_models.len(), 3);
-        for record in &prefs.advanced.saved_models {
+        for (record, expected) in prefs
+            .advanced
+            .saved_models
+            .iter()
+            .zip(["low", "low", "low"])
+        {
             assert_eq!(
                 record.reasoning_effort.as_deref(),
-                Some("low"),
-                "stored low must survive normalize_saved_model_metadata on {}",
+                Some(expected),
+                "stored K3.1 effort must canonicalize/survive normalize_saved_model_metadata on {}",
                 record.base_url
             );
         }
@@ -5421,7 +5488,7 @@ mod tests {
                     "off",
                     "kimi-k3.1-pro",
                     "https://api.moonshot.cn/v1/chat/completions",
-                    ModelPreset::OpenaiCompatible,
+                    ModelPreset::Kimi,
                 ),
             ] {
                 let mut record = base.clone();

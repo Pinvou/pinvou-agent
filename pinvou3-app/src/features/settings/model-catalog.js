@@ -735,7 +735,11 @@ const MODEL_CATALOG = {
       // exactly as for kimi-k3.1-pro), so the GA id no longer rides the
       // 8192 uncatalogued fail-close.
       // International and China use separate account/key systems.
-      endpointAliases: ['https://api.minimax.cn/v1'],
+      endpointAliases: [
+        'https://api.minimax.cn/v1',
+        'https://api.minimax.cn',
+        'https://api.minimaxi.com',
+      ],
       items: [
         { model: 'MiniMax-M3', imageCapable: true, title: 'MiniMax-M3', desc: '旗舰模型，1M 上下文多模态' },
         { model: 'MiniMax-M3.1-Flash', legacyAliases: ['MiniMax-M3.1-Flash-Preview'], imageCapable: true, title: 'MiniMax-M3.1-Flash', desc: 'GA 新旗舰（2026-10-19），高效多模态' },
@@ -756,6 +760,7 @@ const MODEL_CATALOG = {
       providerKind: PROVIDER_KIND_OFFICIAL_API,
       vendor: 'minimax',
       baseUrl: 'https://api.minimax.io/v1',
+      endpointAliases: ['https://api.minimax.io'],
       // Mirror of the China group (separate account/key system); the global
       // docs list the same lineup (re-checked 2026-11-03) — M3.1-Flash GA
       // with the same wire id, and the M2.x rows carry the same
@@ -1829,6 +1834,39 @@ function foldAsciiLower(value) {
   if (!/[A-Z]/.test(text)) return text;
   return text.replaceAll(/[A-Z]/g, ch => String.fromCodePoint(ch.codePointAt(0) + 32));
 }
+// ASCII-case-insensitive suffix compare over text[start, end) without
+// folding or copying the whole string (keeps the repeated-suffix strippers
+// linear on long inputs).
+function endsWithAsciiCaseInsensitiveSlice(text, start, end, suffix) {
+  const suffixLength = suffix.length;
+  if (end - start < suffixLength) return false;
+  const offset = end - suffixLength;
+  for (let index = 0; index < suffixLength; index += 1) {
+    let code = text.codePointAt(offset + index);
+    if (code >= 0x41 && code <= 0x5a) code += 0x20;
+    if (code !== suffix.codePointAt(index)) return false;
+  }
+  return true;
+}
+// Strips repeated trailing `suffix` occurrences in one linear pass
+// (case-sensitive, matching Rust `trim_end_matches("/beta")` / JS `.replace`
+// ordering before the ASCII fold in `isOfficialDeepseekBaseUrl`).
+function stripRepeatedSuffix(text, suffix) {
+  let end = text.length;
+  while (end >= suffix.length && text.startsWith(suffix, end - suffix.length)) {
+    end -= suffix.length;
+  }
+  return text.slice(0, end);
+}
+function trimTrailingRustWhitespaceIndex(text, end) {
+  while (end > 0 && isRustWhitespace(text.codePointAt(end - 1))) end -= 1;
+  return end;
+}
+function stripTrailingSlashesIndex(text, end) {
+  while (end > 0 && text.codePointAt(end - 1) === 0x2f) end -= 1;
+  return end;
+}
+
 // Linear trailing-slash strip (avoids `/\/+$/` backtracking and matches Rust
 // `trim_end_matches('/')`).
 function stripTrailingSlashes(value) {
@@ -1844,11 +1882,18 @@ function normalizeEndpointUrl(value) {
 }
 function normalizeOpenAiBaseUrl(value) {
   const suffix = '/chat/completions';
-  let trimmed = stripTrailingSlashes(trimRustWhitespace(value));
-  while (foldAsciiLower(trimmed).endsWith(suffix)) {
-    trimmed = stripTrailingSlashes(trimRustWhitespace(trimmed.slice(0, -suffix.length)));
+  const text = String(value || '');
+  let start = 0;
+  let end = text.length;
+  while (start < end && isRustWhitespace(text.codePointAt(start))) start += 1;
+  end = trimTrailingRustWhitespaceIndex(text, end);
+  end = stripTrailingSlashesIndex(text, end);
+  while (endsWithAsciiCaseInsensitiveSlice(text, start, end, suffix)) {
+    end -= suffix.length;
+    end = trimTrailingRustWhitespaceIndex(text, end);
+    end = stripTrailingSlashesIndex(text, end);
   }
-  return trimmed;
+  return text.slice(start, end);
 }
 function providerBaseUrl(provider) {
   if (!provider) return '';
@@ -1864,6 +1909,8 @@ function findCloudProviderForModel(model) {
   const providerKind = model.provider_kind || model.providerKind;
   const vendor = model.vendor;
   const base = normalizeEndpointUrl(model.base_url || model.baseUrl || '');
+  const compareBaseEndpoint = foldAsciiLower(base);
+  const compareBaseOpenAi = foldAsciiLower(normalizeOpenAiBaseUrl(base));
   return CLOUD_MODEL_PROVIDERS.find(provider => {
     if (providerKind && provider.providerKind !== providerKind) return false;
     if (vendor && provider.vendor !== vendor) return false;
@@ -1878,7 +1925,9 @@ function findCloudProviderForModel(model) {
         const normalized = provider.endpointMode === 'full_chat_completions' ? normalizeEndpointUrl(url) : normalizeOpenAiBaseUrl(url);
         return foldAsciiLower(normalized);
       });
-    const compareBase = foldAsciiLower(provider.endpointMode === 'full_chat_completions' ? normalizeEndpointUrl(base) : normalizeOpenAiBaseUrl(base));
+    const compareBase = provider.endpointMode === 'full_chat_completions'
+      ? compareBaseEndpoint
+      : compareBaseOpenAi;
     // Custom-kind groups are explicit opt-ins: a saved record only matches the
     // custom group whose preset it actually carries. URL-only matching would
     // re-route a record to a sibling custom group that happens to share the
@@ -2235,12 +2284,10 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 // deepseek-ai/awesome-deepseek-agent#311, checked 2026-09-11) and has been
 // removed.
 function isOfficialDeepseekBaseUrl(baseUrl) {
-  const normalized = foldAsciiLower(
-    stripTrailingSlashes(trimRustWhitespace(baseUrl))
-      .replace(/(?:\/beta)+$/, '')
-      .replace(/(?:\/v1)+$/, ''),
-  );
-  return normalized === 'https://api.deepseek.com';
+  let trimmed = stripTrailingSlashes(trimRustWhitespace(baseUrl));
+  trimmed = stripRepeatedSuffix(trimmed, '/beta');
+  trimmed = stripRepeatedSuffix(trimmed, '/v1');
+  return foldAsciiLower(trimmed) === 'https://api.deepseek.com';
 }
 
 // The base only routes tiered effort for moonshot/zai/minimax/xai via the
@@ -2503,7 +2550,24 @@ function reasoningProviderForModel(model) {
 // route (z.ai first-party) deliberately keeps its own ['off','high','max'] tiers
 // from the hosted API contract.
 function alwaysThinkingSpecForModel(modelId) {
-  const normalized = String(modelId || '').trim().toLowerCase().replaceAll(/[\s_]+/g, '-');
+  // Rust-trim + ASCII-only fold + Rust-whitespace/underscore run collapse so
+  // BOM and Unicode lookalikes do not silently match (mirrors the route and
+  // K3/K3.1 model folds above).
+  const folded = foldAsciiLower(trimRustWhitespace(String(modelId || '')));
+  let normalized = '';
+  let inSeparator = false;
+  for (const ch of folded) {
+    const codePoint = ch.codePointAt(0);
+    if (ch === '_' || isRustWhitespace(codePoint)) {
+      if (!inSeparator) {
+        normalized += '-';
+        inSeparator = true;
+      }
+    } else {
+      normalized += ch;
+      inSeparator = false;
+    }
+  }
   if (!normalized) return null;
   if (normalized.includes('kimi-k3')) return { tiers: ['low', 'high'] };
   if (normalized.includes('glm-5.3') || normalized.includes('glm-4.7')) return { tiers: ['low', 'high'] };
@@ -2624,22 +2688,41 @@ function isExactMoonshotK3Route(model, modelName) {
 }
 
 // Mirrors prefs::is_moonshot_k31_route's attachment rule: the K3.1 effort
-// ladder attaches via the kimi/moonshot vendor stamp OR the vendor's own
-// official route base URL. Both sides mirror the foundation's exact-route
-// predicates and fold vendor/model identifiers with Rust `trim()` semantics
-// plus ASCII-only lowercasing, so the attachment sets agree.
-function moonshotK31ContractAttaches(model) {
-  const vendor = foldAsciiLower(trimRustWhitespace(String((model && model.vendor) || '')));
-  if (vendor === 'kimi' || vendor === 'moonshot') return true;
-  const baseUrl = (model && (model.base_url || model.baseUrl)) || '';
-  return isExactMoonshotPlatformBaseUrl(baseUrl) || isExactKimiCodeBaseUrl(baseUrl);
+// ladder/pass-through attaches only when the record resolves to the Moonshot
+// provider identity AND sits on the foundation's exact paired route+model
+// (membership `api.kimi.com|ai/coding/v1` × `k3.1-pro[-highspeed]`; direct
+// `api.moonshot.ai|cn` bare or `/v1` × `kimi-k3.1-pro[-highspeed]`).
+// Vendor-stamped relays, cross-paired ids, and `[1m]` declaration spellings
+// stay outside the foundation K3.1 shapers and keep the generic ladder.
+function isExactKimiCodeK31Route(model, modelName) {
+  const baseUrl = (model && model.base_url) || '';
+  const normalizedModel = foldAsciiLower(trimRustWhitespace(String(modelName || '')));
+  return isExactKimiCodeBaseUrl(baseUrl)
+    && (normalizedModel === 'k3.1-pro' || normalizedModel === 'k3.1-pro-highspeed');
 }
-
+function isExactDirectMoonshotK31Route(model, modelName) {
+  const baseUrl = (model && model.base_url) || '';
+  const normalizedModel = foldAsciiLower(trimRustWhitespace(String(modelName || '')));
+  return isExactMoonshotPlatformBaseUrl(baseUrl)
+    && (normalizedModel === 'kimi-k3.1-pro' || normalizedModel === 'kimi-k3.1-pro-highspeed');
+}
+function isExactMoonshotK31Route(model, modelName) {
+  return isExactKimiCodeK31Route(model, modelName)
+    || isExactDirectMoonshotK31Route(model, modelName);
+}
+function moonshotK31ContractAttaches(model) {
+  if (reasoningProviderForModel(model) !== 'moonshot') return false;
+  const modelName = (model && model.model) || '';
+  return isMoonshotK31ModelName(modelName) && isExactMoonshotK31Route(model, modelName);
+}
 function moonshotK31EffortAttaches(model, modelName) {
   return isMoonshotK31ModelName(modelName) && moonshotK31ContractAttaches(model);
 }
-
 function moonshotReasoningLadder(model, modelName, genericTiers) {
+  // Provider identity wins in the engine: a record carrying an aggregator or
+  // other non-Moonshot provider identity does not run the Moonshot shapers
+  // even when its base URL happens to point at a Moonshot host.
+  if (reasoningProviderForModel(model) !== 'moonshot') return genericTiers;
   if (isExactMoonshotK3Route(model, modelName)) {
     return isExactMembershipMoonshotK3Route(model, modelName)
       ? ['off', 'low', 'high', 'max']
@@ -2654,17 +2737,14 @@ function moonshotReasoningLadder(model, modelName, genericTiers) {
 }
 
 // K3.1 family spellings across the kimi groups (platform + Kimi Code).
-// ASCII case-folded after Rust-whitespace trim, with `[1m]` bracket tolerance
-// matching prefs::is_moonshot_k31_route for the effort-ladder contract only.
-// Foundation's K3.1 wire shapers match the four bare API model ids, and its
-// API model validator rejects `k3.1-pro[1m]` as a Claude Code declaration
-// convention; `[1m]` tolerance here only normalizes UI/stored effort and does
-// not rewrite model ids or context-window metadata.
+// ASCII case-folded after Rust-whitespace trim. Exact four bare API model ids:
+// foundation's K3.1 route shapers and validator reject `[1m]` declaration
+// spellings (Claude Code environment convention), so they stay outside the
+// ladder/pass-through exposure too.
 function isMoonshotK31ModelName(modelName) {
   const normalized = foldAsciiLower(trimRustWhitespace(String(modelName || '')));
-  const bare = normalized.endsWith('[1m]') ? normalized.slice(0, -4) : normalized;
   return ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'k3.1-pro', 'k3.1-pro-highspeed']
-    .includes(bare);
+    .includes(normalized);
 }
 
 // Default thinking effort for a model: local models (vLLM / local loopback
@@ -2720,21 +2800,28 @@ const REASONING_EFFORT_CANONICAL = {
 function normalizeStoredReasoningEffort(model, stored) {
   const tiers = reasoningEffortTiersForModel(model) || [];
   if (!tiers.length) return null;
+  const storedKey = foldAsciiLower(trimRustWhitespace(String(stored || '')));
   let canonical = stored
-    ? (REASONING_EFFORT_CANONICAL[String(stored).trim().toLowerCase()] || null)
+    ? (REASONING_EFFORT_CANONICAL[storedKey] || null)
     : null;
   // Membership K3 honors off (disabled -> non-thinking K2.8 Preview) and maps
-  // medium to high. Direct K3 and attached K3.1 map off to low and medium to
-  // high in foundation shapers, so mirror those wire equivalents here.
+  // medium to high. Direct K3 and exact paired K3.1 map off to low and medium
+  // to high in foundation shapers, so mirror those wire equivalents here — only
+  // when the record resolves to the Moonshot provider identity (the engine
+  // dispatches by provider identity, so openrouter/deepseek records pointing
+  // at a Moonshot host never run the Moonshot shapers).
+  const resolvedProvider = reasoningProviderForModel(model);
   const normalizedModelName = foldAsciiLower(trimRustWhitespace(String((model && model.model) || '')));
-  if (isExactMembershipMoonshotK3Route(model, normalizedModelName)) {
-    if (canonical === 'medium') canonical = 'high';
-  } else if (
-    isExactDirectMoonshotK3Route(model, normalizedModelName)
-    || moonshotK31EffortAttaches(model, normalizedModelName)
-  ) {
-    if (canonical === 'off') canonical = 'low';
-    else if (canonical === 'medium') canonical = 'high';
+  if (resolvedProvider === 'moonshot') {
+    if (isExactMembershipMoonshotK3Route(model, normalizedModelName)) {
+      if (canonical === 'medium') canonical = 'high';
+    } else if (
+      isExactDirectMoonshotK3Route(model, normalizedModelName)
+      || moonshotK31EffortAttaches(model, normalizedModelName)
+    ) {
+      if (canonical === 'off') canonical = 'low';
+      else if (canonical === 'medium') canonical = 'high';
+    }
   }
   // OpenAI Responses wire (openai rows hit by GPT×Responses + the whole
   // openai_responses group): the foundation's Responses effort mapper has no
@@ -2743,7 +2830,7 @@ function normalizeStoredReasoningEffort(model, stored) {
   // ladder above. A chat-era stored off falling back to the default high
   // would silently invert the user's "minimal reasoning" intent into the
   // most reasoning.
-  if (canonical === 'off' && reasoningProviderForModel(model) === 'openai_responses') {
+  if (canonical === 'off' && resolvedProvider === 'openai_responses') {
     canonical = 'low';
   }
   // 本地路由（vllm preset / 探测驱动的 loopback 兼容端点）的存量 `max` 逐字保留，
@@ -2757,10 +2844,9 @@ function normalizeStoredReasoningEffort(model, stored) {
   // 对 vllm wire 恰好等价），值本身不改。
   // always-thinking 知识表命中（如本地 kimi-k3 的 ['low','high']）不在此例——
   // 表外档维持既有的"归一到最低允许档"语义。
-  const storedValueProvider = reasoningProviderForModel(model);
   if (
     canonical === 'max'
-    && (storedValueProvider === 'vllm' || storedValueProvider === 'local')
+    && (resolvedProvider === 'vllm' || resolvedProvider === 'local')
     && !alwaysThinkingSpecForModel(model && model.model)
   ) {
     return 'max';

@@ -674,7 +674,9 @@ fn voice_reasoning_dialect(
 
     match preset {
         crate::platform::prefs::ModelPreset::Kimi => {
-            if crate::core::reasoning_dialect::kimi_supports_disabled_thinking(model) {
+            if crate::core::reasoning_dialect::kimi_supports_disabled_thinking_on_route(
+                base_url, model,
+            ) {
                 ReasoningDialect::ThinkingDisabled
             } else {
                 ReasoningDialect::None
@@ -835,8 +837,24 @@ async fn call_voice_postprocess_model(
     }
 
     let max_tokens = voice_postprocess_max_tokens(mode, retry);
-    let mut body = voice_postprocess_request_body(model_name, &system, &user, max_tokens);
-    apply_voice_reasoning_controls(&mut body, preset, &bridge.provider(), &base_url, model_name);
+    let provider = bridge.provider();
+    let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+        &provider, &base_url, model_name,
+    );
+    let max_tokens_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+        &provider,
+        &base_url,
+        &wire_model,
+    );
+    let mut body =
+        voice_postprocess_request_body(&wire_model, &system, &user, max_tokens, max_tokens_field);
+    apply_voice_reasoning_controls(&mut body, preset, &provider, &base_url, &wire_model);
+    crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+        &provider,
+        &mut body,
+        &base_url,
+        &wire_model,
+    );
     let mut request = crate::core::model_endpoint::with_opencode_session_header(
         client.post(crate::core::model_endpoint::chat_completions_url(&base_url)),
         &base_url,
@@ -882,22 +900,29 @@ async fn call_voice_postprocess_model(
 }
 
 /// One-shot Chat Completions body for voice postprocess. Field set mirrors the
-/// main-session engine wire (`model`/`messages`/`max_tokens`/`stream`, and —
-/// pinned by foundation tests — **no `temperature`**): a hard-coded 0 400s on
+/// main-session engine wire (`model`/`messages`/token-limit field/`stream`,
+/// and — pinned by foundation tests — **no `temperature`**): a hard-coded 0 400s on
 /// gateways that pin sampling server-side (Kimi Coding Plan, live-probed
 /// 2026-09-30: "invalid temperature: only 1 is allowed for this model"). No
 /// `response_format`: postprocess returns prose, not JSON. Single source so
 /// the wire-drift budget stays testable.
-fn voice_postprocess_request_body(model: &str, system: &str, user: &str, max_tokens: u32) -> Value {
-    json!({
+fn voice_postprocess_request_body(
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    max_tokens_field: &str,
+) -> Value {
+    let mut body = json!({
         "model": model,
         "messages": [
             { "role": "system", "content": system },
             { "role": "user", "content": user }
         ],
-        "max_tokens": max_tokens,
         "stream": false
-    })
+    });
+    body[max_tokens_field] = json!(max_tokens);
+    body
 }
 
 /// At most one in-flight postprocess request at a time: this command calls a
@@ -1525,11 +1550,19 @@ mod voice_postprocess_tests {
             "the postprocess request region must not re-inline a temperature \
              field"
         );
+        assert!(
+            region.contains("canonical_wire_model_for_provider_string(")
+                && region.contains("chat_token_limit_field_for_provider_string(")
+                && region.contains("apply_exact_kimi_low_effort_for_provider("),
+            "call_voice_postprocess_model must canonicalize the wire model, pick \
+             the token-limit field, and apply exact-route K3/K3.1 shaping"
+        );
     }
 
     #[test]
     fn voice_postprocess_body_mirrors_engine_wire_no_temperature() {
-        let body = voice_postprocess_request_body("k3", "sys prompt", "user content", 512);
+        let body =
+            voice_postprocess_request_body("k3", "sys prompt", "user content", 512, "max_tokens");
         assert!(
             body.get("temperature").is_none(),
             "aux voice body must mirror the engine wire (no temperature): a \
@@ -1547,6 +1580,95 @@ mod voice_postprocess_tests {
         assert_eq!(body["messages"][0]["content"], "sys prompt");
         assert_eq!(body["messages"][1]["role"], "user");
         assert_eq!(body["messages"][1]["content"], "user content");
+    }
+
+    #[test]
+    fn voice_postprocess_wire_body_matches_engine_on_official_routes() {
+        // Direct K3.1 on the exact paired route: canonical model,
+        // max_completion_tokens, top-level reasoning_effort=low.
+        let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+            "moonshot",
+            "https://api.moonshot.ai",
+            "kimi-k3.1-pro",
+        );
+        let field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+            "moonshot",
+            "https://api.moonshot.ai",
+            &wire_model,
+        );
+        assert_eq!(field, "max_completion_tokens");
+        let mut body = voice_postprocess_request_body(&wire_model, "sys", "user", 512, field);
+        apply_voice_reasoning_controls(
+            &mut body,
+            crate::platform::prefs::ModelPreset::Kimi,
+            "moonshot",
+            "https://api.moonshot.ai",
+            &wire_model,
+        );
+        crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+            "moonshot",
+            &mut body,
+            "https://api.moonshot.ai",
+            &wire_model,
+        );
+        assert_eq!(body["model"], "kimi-k3.1-pro");
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["max_completion_tokens"], 512);
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("thinking").is_none());
+
+        // Membership K3.1 exact pair uses nested thinking.effort low and keeps
+        // the membership max_tokens field.
+        let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+            "moonshot",
+            "https://api.kimi.com/coding/v1",
+            "k3.1-pro",
+        );
+        let field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+            "moonshot",
+            "https://api.kimi.com/coding/v1",
+            &wire_model,
+        );
+        assert_eq!(field, "max_tokens");
+        let mut body = voice_postprocess_request_body(&wire_model, "sys", "user", 512, field);
+        apply_voice_reasoning_controls(
+            &mut body,
+            crate::platform::prefs::ModelPreset::Kimi,
+            "moonshot",
+            "https://api.kimi.com/coding/v1",
+            &wire_model,
+        );
+        crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+            "moonshot",
+            &mut body,
+            "https://api.kimi.com/coding/v1",
+            &wire_model,
+        );
+        assert_eq!(body["model"], "k3.1-pro");
+        assert_eq!(
+            body["thinking"],
+            json!({ "type": "enabled", "effort": "low" })
+        );
+        assert_eq!(body["max_tokens"], 512);
+        assert!(body.get("reasoning_effort").is_none());
+
+        // MiniMax official route canonicalizes aliases and swaps the field.
+        let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+            "minimax",
+            "https://api.minimax.io/v1",
+            "minimax-m-3",
+        );
+        let field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+            "minimax",
+            "https://api.minimax.io/v1",
+            &wire_model,
+        );
+        assert_eq!(wire_model, "MiniMax-M3");
+        assert_eq!(field, "max_completion_tokens");
+        let body = voice_postprocess_request_body(&wire_model, "sys", "user", 512, field);
+        assert_eq!(body["model"], "MiniMax-M3");
+        assert_eq!(body["max_completion_tokens"], 512);
+        assert!(body.get("max_tokens").is_none());
     }
 
     #[test]
@@ -1673,16 +1795,42 @@ mod voice_postprocess_tests {
     fn voice_reasoning_dialect_kimi_membership_aliases_and_structural_hosts() {
         use crate::core::reasoning_dialect::ReasoningDialect;
         use crate::platform::prefs::ModelPreset;
-        for model in ["kimi-for-coding", "kimi-for-coding-highspeed", "kimi-k2.6"] {
+        // Direct k2.6 keeps its model-only disable contract; membership aliases
+        // only disable on the exact Kimi Code / Moonshot platform routes.
+        assert_eq!(
+            voice_reasoning_dialect(
+                ModelPreset::Kimi,
+                "kimi",
+                "https://relay.example/v1",
+                "kimi-k2.6"
+            ),
+            ReasoningDialect::ThinkingDisabled,
+            "Kimi preset direct k2.6 must disable thinking"
+        );
+        for (base_url, model) in [
+            ("https://api.kimi.com/coding/v1", "kimi-for-coding"),
+            ("https://api.kimi.ai/coding/v1", "kimi-for-coding-highspeed"),
+            ("https://api.moonshot.ai/v1", "kimi-for-coding"),
+            ("https://api.moonshot.ai", "kimi-for-coding-highspeed"),
+        ] {
             assert_eq!(
-                voice_reasoning_dialect(
-                    ModelPreset::Kimi,
-                    "kimi",
-                    "https://relay.example/v1",
-                    model
-                ),
+                voice_reasoning_dialect(ModelPreset::Kimi, "kimi", base_url, model),
                 ReasoningDialect::ThinkingDisabled,
-                "Kimi preset {model} must disable thinking"
+                "Kimi preset {model} on exact route {base_url} must disable thinking"
+            );
+        }
+        for (base_url, model) in [
+            ("https://relay.example/v1", "kimi-for-coding"),
+            ("https://relay.example/v1", "kimi-for-coding-highspeed"),
+            (
+                "https://api.kimi.ai.evil.example/coding/v1",
+                "kimi-for-coding",
+            ),
+        ] {
+            assert_eq!(
+                voice_reasoning_dialect(ModelPreset::Kimi, "kimi", base_url, model),
+                ReasoningDialect::None,
+                "Kimi preset {model} on non-official relay {base_url} must not disable thinking"
             );
         }
         for model in ["k3", "k3.1-pro", "kimi-k2.7"] {
@@ -1816,7 +1964,7 @@ mod voice_postprocess_tests {
         }
 
         let ok = models_mock::spawn(&[(
-            "/chat/completions",
+            "/v1/chat/completions",
             200,
             r#"{"choices":[{"message":{"content":"done"}}]}"#.into(),
         )]);
@@ -1838,7 +1986,7 @@ mod voice_postprocess_tests {
         assert!(!truncated);
 
         let oversized = BOUNDED_JSON_BODY_CAP_BYTES + 1;
-        let over = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
+        let over = models_mock::spawn_truncated("/v1/chat/completions", 200, "", oversized);
         let bridge = voice_test_bridge(&over.base_url);
         let err = call_voice_postprocess_model(
             &bridge,
@@ -1860,7 +2008,7 @@ mod voice_postprocess_tests {
         );
 
         let truncated_resp =
-            models_mock::spawn_truncated("/chat/completions", 200, "{\"choices\":", 512);
+            models_mock::spawn_truncated("/v1/chat/completions", 200, "{\"choices\":", 512);
         let bridge = voice_test_bridge(&truncated_resp.base_url);
         let err = call_voice_postprocess_model(
             &bridge,

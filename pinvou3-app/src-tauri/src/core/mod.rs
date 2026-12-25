@@ -3,6 +3,7 @@ pub mod endpoint_discovery;
 pub mod mode_state;
 pub mod model_context;
 pub mod model_endpoint;
+pub(crate) mod model_wire;
 pub(crate) mod panic_hooks;
 pub(crate) mod reaper;
 pub mod reasoning_dialect;

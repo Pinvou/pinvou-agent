@@ -119,13 +119,10 @@ pub(crate) fn parse_entry_output_limit(item: &serde_json::Value) -> Option<u32> 
 pub(crate) const BOUNDED_JSON_BODY_CAP_BYTES: usize = 8 * 1024 * 1024;
 
 /// Generic OpenAI-compatible `/models` probe. Uses the same URL convention as
-/// cloud probes and connection tests (`models_probe_url`): only bare official
-/// Moonshot and MiniMax authorities gain `/v1`; non-bare upstreams without `/v1` do not gain it either —
-/// glm `/paas/v4`, Volcengine Ark `/api/v3`, and gemini `/v1beta/openai` all have
-/// a `/models` endpoint at their base path, and inserting `/v1` builds a
-/// nonexistent URL that always 404s. Local candidates (vLLM/Ollama/LM Studio)
-/// are normalized to end with `/v1` by discover before being passed in, so their
-/// behavior is unchanged.
+/// cloud probes and connection tests (`models_probe_url`): mirrors the engine's
+/// `versioned_base_url` rule — version-less bases gain `/v1`, versioned paths
+/// keep their segment (glm `/paas/v4`, Volcengine Ark `/api/v3`), and the
+/// Gemini `/v1beta/openai` base stays unversioned.
 pub async fn probe_openai_models(base_url: &str) -> Option<OpenAiModelsProbe> {
     let client = shared_probe_client()?;
     let url = models_probe_url(base_url);
@@ -941,19 +938,78 @@ pub fn model_probe_transport_code(err: &reqwest::Error) -> (&'static str, String
     (code, raw)
 }
 
-/// Generic model-list probe URL: defaults to `{upstream}/models`, and a
-/// non-`/v1` version segment does NOT get `/v1` forced onto it (glm
-/// `/paas/v4`, Volcengine Ark `/api/v3`, etc. would 404 if appended). The
-/// exception is a bare official Moonshot or MiniMax authority (the same
-/// predicates as [`chat_completions_url`]): its `/models` lives under `/v1`,
-/// so build `{trimmed}/v1/models`.
+/// Generic model-list probe URL: mirrors the engine's `versioned_base_url`
+/// rule (`client.rs` + `api_url`):
+/// - a base already ending in a version segment (`/v1`, `/v4`, `/api/v3`, ...)
+///   keeps that path and appends `/models`;
+/// - a version-less base gets `/v1/models` (so bare official Moonshot/MiniMax
+///   authorities, bare hosts, and version-less local/custom bases dial the same
+///   path the engine chat path dials);
+/// - the Google OpenAI-compat base `/v1beta/openai` is the documented
+///   exception: it exposes `/models` at its base path (a forced `/v1` 404s);
+/// - explicit ports, trailing root dots, userinfo, query/fragment, and
+///   uppercase paths all normalize for URL assembly here; exact-route semantic
+///   classification still fails closed in the foundation predicates.
 pub fn models_probe_url(upstream: &str) -> String {
-    let trimmed = upstream.trim().trim_end_matches('/');
-    if is_bare_official_moonshot_route(upstream) || is_bare_official_minimax_route(upstream) {
-        format!("{trimmed}/v1/models")
+    versioned_api_url(upstream, "models")
+}
+
+/// Builds `{versioned base}/{endpoint}` mirroring the engine's
+/// `versioned_base_url` / `api_url` path rule (see [`models_probe_url`]).
+/// Query and fragment are preserved and kept after the assembled path.
+fn versioned_api_url(base_url: &str, endpoint: &str) -> String {
+    let trimmed = base_url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return format!("{}/{endpoint}", trimmed.trim_end_matches('/'));
+    };
+    let (authority_and_path, suffix) = match rest
+        .find(['?', '#'])
+        .map(|index| (&rest[..index], &rest[index..]))
+    {
+        Some(parts) => parts,
+        None => (rest, ""),
+    };
+    let (authority, path_and_query) = match authority_and_path.find('/') {
+        Some(index) => (&authority_and_path[..index], &authority_and_path[index..]),
+        None => (authority_and_path, ""),
+    };
+    let path = path_and_query.trim_end_matches('/');
+    let google_openai_compat = path == "/v1beta/openai";
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let last = segments.last().copied().unwrap_or("");
+    let new_path = if path.is_empty() {
+        format!("/v1/{endpoint}")
+    } else if google_openai_compat {
+        format!("{path}/{endpoint}")
+    } else if last.eq_ignore_ascii_case("beta") {
+        let parent_segments = &segments[..segments.len().saturating_sub(1)];
+        let parent = format!("/{}", parent_segments.join("/"));
+        let parent_path = if parent == "/" { "" } else { parent.as_str() };
+        let parent_last = parent_segments.last().copied().unwrap_or("");
+        if parent_last.is_empty() {
+            format!("/v1/{endpoint}")
+        } else if is_version_segment(parent_last) {
+            format!("{parent_path}/{endpoint}")
+        } else {
+            format!("{parent_path}/v1/{endpoint}")
+        }
+    } else if is_version_segment(last) {
+        format!("{path}/{endpoint}")
     } else {
-        format!("{trimmed}/models")
-    }
+        format!("{path}/v1/{endpoint}")
+    };
+    format!("{scheme}://{authority}{new_path}{suffix}")
+}
+
+fn is_version_segment(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("beta")
+        || segment
+            .strip_prefix('v')
+            .or_else(|| segment.strip_prefix('V'))
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
 }
 
 /// 去掉 upstream 末尾的 `/v1`，取 API 根（Prometheus `/metrics`、Ollama `/api/tags`、
@@ -1662,55 +1718,24 @@ pub(crate) fn apply_anthropic_auth_headers(
 
 /// OpenAI-compatible Chat Completions request URL.
 ///
-/// A bare official Moonshot authority (`https://api.moonshot.ai|cn`, no path,
-/// trailing slashes ignored) is classified by the base
-/// `is_exact_moonshot_platform_route` as an exact first-party route, and the
-/// engine transport appends `/v1` before `chat/completions`; host one-shot
-/// calls append `/v1` the same way, otherwise a bare authority's
-/// `{base}/chat/completions` would 404. Bare official Moonshot authorities and
-/// bare official MiniMax authorities both gain `/v1`. URLs already carrying
-/// `/v1`, other paths, and non-Moonshot/non-MiniMax routes keep plain
-/// concatenation. Explicit default port `:443` is non-bare by design (same
-/// exact-route authority rule as the foundation gates), so
-/// `https://api.moonshot.ai:443` keeps plain concatenation to
-/// `https://api.moonshot.ai:443/chat/completions`, as do query, fragment,
-/// userinfo, and `http://` variants.
+/// Mirrors the engine's `api_url(base_url, "chat/completions")` path rule
+/// (`versioned_base_url`): version-less bases — including bare official
+/// Moonshot/MiniMax authorities, explicit `:443`, trailing root dots, userinfo,
+/// query/fragment bases, `api.kimi.com/coding`, and version-less local or
+/// OpenAI-compatible bases — get `/v1/chat/completions`; bases already ending
+/// in a version segment keep it; the Google `/v1beta/openai` base keeps its
+/// documented unversioned chat path. Exact-route semantic predicates remain
+/// fail-closed elsewhere; this helper only normalizes URL assembly.
 pub fn chat_completions_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if is_bare_official_moonshot_route(base_url) || is_bare_official_minimax_route(base_url) {
-        format!("{trimmed}/v1/chat/completions")
-    } else {
-        format!("{trimmed}/chat/completions")
-    }
-}
-
-/// Bare official Moonshot authority predicate: the difference between the
-/// `is_exact_moonshot_platform_route` exact-route set and its two official
-/// routes that already carry `/v1`.
-fn is_bare_official_moonshot_route(base_url: &str) -> bool {
-    codewhale_config::provider::is_exact_moonshot_platform_route(
-        codewhale_config::ProviderKind::Moonshot,
-        base_url,
-    ) && !codewhale_config::provider::is_exact_https_route(base_url, "api.moonshot.ai", "v1")
-        && !codewhale_config::provider::is_exact_https_route(base_url, "api.moonshot.cn", "v1")
-}
-
-/// Bare official MiniMax authority predicate: the difference between
-/// `is_exact_minimax_chat_route` and its `/v1` routes on either official host.
-fn is_bare_official_minimax_route(base_url: &str) -> bool {
-    codewhale_config::provider::is_exact_minimax_chat_route(
-        codewhale_config::ProviderKind::Minimax,
-        base_url,
-    ) && !codewhale_config::provider::is_exact_https_route(base_url, "api.minimax.io", "v1")
-        && !codewhale_config::provider::is_exact_https_route(base_url, "api.minimaxi.com", "v1")
+    versioned_api_url(base_url, "chat/completions")
 }
 
 /// Messages protocol request URL: appends `/messages` directly when upstream
 /// ends in `/v1`, otherwise inserts `/v1/messages` (the official preset upstream
 /// is `https://api.anthropic.com` whose Messages endpoint lives at
-/// `/v1/messages`; model-list probing via `models_probe_url` does not insert
-/// `/v1` for non-bare Moonshot routes — the two conventions differ and must not
-/// be mixed).
+/// `/v1/messages`; model-list probing via `models_probe_url` follows the
+/// engine's versioned rule (see there) — the two conventions differ and must
+/// not be mixed).
 pub fn anthropic_messages_url(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
     if trimmed.ends_with("/v1") {
@@ -3024,10 +3049,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// Model probe URL: a trailing `/v1` keeps its existing shape; non-bare
-    /// Moonshot or MiniMax URLs without `/v1` do not gain `/v1` and append `/models`
-    /// directly (glm `/paas/v4`, Volcengine Ark `/api/v3`, and gemini
-    /// `/v1beta/openai` all expose `/models`).
+    /// Model probe URL: versioned bases keep their path, version-less bases
+    /// gain `/v1` (matching the engine's `versioned_base_url`), and the
+    /// Google `/v1beta/openai` base keeps its unversioned `/models` path.
     #[test]
     fn models_probe_url_appends_models_without_extra_v1() {
         assert_eq!(
@@ -3051,35 +3075,85 @@ pub(crate) mod tests {
             "https://generativelanguage.googleapis.com/v1beta/openai/models"
         );
         assert_eq!(
+            models_probe_url("https://generativelanguage.googleapis.com/v1beta/openai/"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/models"
+        );
+        // Version-less hosts dial /v1/models like the engine's api_url(models).
+        assert_eq!(
+            models_probe_url("http://127.0.0.1:8000"),
+            "http://127.0.0.1:8000/v1/models"
+        );
+        assert_eq!(
+            models_probe_url("http://127.0.0.1:8000/"),
+            "http://127.0.0.1:8000/v1/models"
+        );
+        assert_eq!(
             models_probe_url("https://api.anthropic.com"),
-            "https://api.anthropic.com/models"
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            models_probe_url("https://gateway.example/custom"),
+            "https://gateway.example/custom/v1/models"
+        );
+        assert_eq!(
+            models_probe_url("https://api.moonshot.ai/custom"),
+            "https://api.moonshot.ai/custom/v1/models"
+        );
+        // Engine beta surface: base `/beta` maps to the standard `/v1` surface.
+        assert_eq!(
+            models_probe_url("https://api.deepseek.com/beta"),
+            "https://api.deepseek.com/v1/models"
         );
     }
 
     #[test]
-    fn models_probe_url_inserts_v1_for_bare_official_moonshot_and_minimax() {
-        for bare in [
-            "https://api.moonshot.ai",
-            "https://api.moonshot.ai/",
-            "https://api.moonshot.ai//",
-            "https://api.moonshot.cn",
-            "https://api.moonshot.cn/",
-            "HTTPS://API.MOONSHOT.AI/",
-            "  https://api.moonshot.cn//  ",
-            "https://api.minimax.io",
-            "https://api.minimax.io/",
-            "https://api.minimax.io//",
-            "https://api.minimaxi.com",
-            "HTTPS://API.MINIMAXI.COM/",
-        ] {
-            let trimmed = bare.trim().trim_end_matches('/');
-            assert_eq!(
-                models_probe_url(bare),
-                format!("{trimmed}/v1/models"),
-                "{bare:?} must probe the /v1 models endpoint"
-            );
-        }
+    fn models_probe_url_versioned_shapes_cover_official_spellings() {
         for (base, expected) in [
+            (
+                "https://api.moonshot.ai",
+                "https://api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai/",
+                "https://api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai//",
+                "https://api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.moonshot.cn",
+                "https://api.moonshot.cn/v1/models",
+            ),
+            (
+                "https://api.moonshot.cn/",
+                "https://api.moonshot.cn/v1/models",
+            ),
+            (
+                "HTTPS://API.MOONSHOT.AI/",
+                "HTTPS://API.MOONSHOT.AI/v1/models",
+            ),
+            (
+                "  https://api.moonshot.cn//  ",
+                "https://api.moonshot.cn/v1/models",
+            ),
+            ("https://api.minimax.io", "https://api.minimax.io/v1/models"),
+            (
+                "https://api.minimax.io/",
+                "https://api.minimax.io/v1/models",
+            ),
+            (
+                "https://api.minimax.io//",
+                "https://api.minimax.io/v1/models",
+            ),
+            (
+                "https://api.minimaxi.com",
+                "https://api.minimaxi.com/v1/models",
+            ),
+            (
+                "HTTPS://API.MINIMAXI.COM/",
+                "HTTPS://API.MINIMAXI.COM/v1/models",
+            ),
             (
                 "https://api.moonshot.ai/v1",
                 "https://api.moonshot.ai/v1/models",
@@ -3089,56 +3163,49 @@ pub(crate) mod tests {
                 "https://api.moonshot.cn/v1/models",
             ),
             (
-                "https://open.bigmodel.cn/api/paas/v4",
-                "https://open.bigmodel.cn/api/paas/v4/models",
-            ),
-            (
-                "https://ark.cn-beijing.volces.com/api/v3",
-                "https://ark.cn-beijing.volces.com/api/v3/models",
-            ),
-            ("http://127.0.0.1:8000", "http://127.0.0.1:8000/models"),
-            ("http://127.0.0.1:8000/", "http://127.0.0.1:8000/models"),
-            (
-                "https://gateway.example/custom",
-                "https://gateway.example/custom/models",
-            ),
-            (
                 "https://api.moonshot.ai:443",
-                "https://api.moonshot.ai:443/models",
+                "https://api.moonshot.ai:443/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai:443/v1",
+                "https://api.moonshot.ai:443/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai./v1",
+                "https://api.moonshot.ai./v1/models",
             ),
             (
                 "https://api.moonshot.ai?foo=bar",
-                "https://api.moonshot.ai?foo=bar/models",
+                "https://api.moonshot.ai/v1/models?foo=bar",
             ),
             (
                 "https://user:pass@api.moonshot.ai",
-                "https://user:pass@api.moonshot.ai/models",
+                "https://user:pass@api.moonshot.ai/v1/models",
             ),
-            ("http://api.moonshot.ai", "http://api.moonshot.ai/models"),
+            (
+                "https://api.kimi.com/coding",
+                "https://api.kimi.com/coding/v1/models",
+            ),
+            ("http://api.moonshot.ai", "http://api.moonshot.ai/v1/models"),
             (
                 "https://api.minimax.io/v1",
                 "https://api.minimax.io/v1/models",
             ),
             (
                 "https://api.minimax.io:443",
-                "https://api.minimax.io:443/models",
+                "https://api.minimax.io:443/v1/models",
             ),
             (
                 "https://api.minimax.io?foo=bar",
-                "https://api.minimax.io?foo=bar/models",
+                "https://api.minimax.io/v1/models?foo=bar",
             ),
             (
                 "https://user@api.minimax.io",
-                "https://user@api.minimax.io/models",
+                "https://user@api.minimax.io/v1/models",
             ),
-            ("http://api.minimax.io", "http://api.minimax.io/models"),
+            ("http://api.minimax.io", "http://api.minimax.io/v1/models"),
         ] {
             assert_eq!(models_probe_url(base), expected, "{base}");
-            assert_eq!(
-                models_probe_url(base),
-                format!("{}/models", base.trim().trim_end_matches('/')),
-                "{base} non-bare path must keep legacy models_probe_url shape"
-            );
         }
         assert_eq!(
             models_probe_url("  https://gateway.example/v1/  "),
@@ -3146,32 +3213,61 @@ pub(crate) mod tests {
         );
     }
 
-    /// Chat Completions URL: bare official Moonshot and MiniMax authorities
-    /// gain `/v1` per foundation exact-route semantics (matching the engine
-    /// transport); other base URLs are concatenated as-is.
+    /// Chat Completions URL: mirrors the engine's `api_url` versioned rule for
+    /// version-less bases (bare official authorities, `:443`, root dot,
+    /// userinfo, query/fragment, `/coding`, local/custom bases), while keeping
+    /// versioned paths and the Google `/v1beta/openai` exception.
     #[test]
-    fn chat_completions_url_normalizes_bare_moonshot_and_minimax() {
-        for bare in [
-            "https://api.moonshot.ai",
-            "https://api.moonshot.ai/",
-            "https://api.moonshot.ai//",
-            "https://api.moonshot.cn",
-            "HTTPS://API.MOONSHOT.AI/",
-            "  https://api.moonshot.cn//  ",
-            "https://api.minimax.io",
-            "https://api.minimax.io/",
-            "https://api.minimax.io///",
-            "https://api.minimaxi.com",
-            "HTTPS://API.MINIMAXI.COM/",
-            "  https://api.minimaxi.com//  ",
-        ] {
-            assert_eq!(
-                chat_completions_url(bare),
-                format!("{}/v1/chat/completions", bare.trim().trim_end_matches('/')),
-                "{bare:?} must dial the official /v1 chat endpoint"
-            );
-        }
+    fn chat_completions_url_mirrors_engine_versioned_rule() {
         for (base, expected) in [
+            (
+                "https://api.moonshot.ai",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai//",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "HTTPS://API.MOONSHOT.AI/",
+                "HTTPS://API.MOONSHOT.AI/v1/chat/completions",
+            ),
+            (
+                "  https://api.moonshot.cn//  ",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.minimax.io",
+                "https://api.minimax.io/v1/chat/completions",
+            ),
+            (
+                "https://api.minimax.io/",
+                "https://api.minimax.io/v1/chat/completions",
+            ),
+            (
+                "https://api.minimax.io///",
+                "https://api.minimax.io/v1/chat/completions",
+            ),
+            (
+                "https://api.minimaxi.com",
+                "https://api.minimaxi.com/v1/chat/completions",
+            ),
+            (
+                "HTTPS://API.MINIMAXI.COM/",
+                "HTTPS://API.MINIMAXI.COM/v1/chat/completions",
+            ),
+            (
+                "  https://api.minimaxi.com//  ",
+                "https://api.minimaxi.com/v1/chat/completions",
+            ),
             (
                 "https://api.moonshot.ai/v1",
                 "https://api.moonshot.ai/v1/chat/completions",
@@ -3189,6 +3285,10 @@ pub(crate) mod tests {
                 "https://api.minimaxi.com/v1/chat/completions",
             ),
             (
+                "https://api.kimi.com/coding",
+                "https://api.kimi.com/coding/v1/chat/completions",
+            ),
+            (
                 "https://api.kimi.com/coding/v1",
                 "https://api.kimi.com/coding/v1/chat/completions",
             ),
@@ -3202,59 +3302,75 @@ pub(crate) mod tests {
             ),
             (
                 "https://gateway.example/custom",
-                "https://gateway.example/custom/chat/completions",
+                "https://gateway.example/custom/v1/chat/completions",
+            ),
+            (
+                "http://127.0.0.1:8000",
+                "http://127.0.0.1:8000/v1/chat/completions",
+            ),
+            (
+                "https://gateway.example/v2",
+                "https://gateway.example/v2/chat/completions",
             ),
             (
                 "  https://gateway.example/v1/  ",
                 "https://gateway.example/v1/chat/completions",
             ),
             (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            ),
+            (
                 "https://api.moonshot.ai:443",
-                "https://api.moonshot.ai:443/chat/completions",
+                "https://api.moonshot.ai:443/v1/chat/completions",
             ),
             (
                 "https://api.moonshot.ai:443/v1",
                 "https://api.moonshot.ai:443/v1/chat/completions",
             ),
             (
+                "https://api.moonshot.ai.",
+                "https://api.moonshot.ai./v1/chat/completions",
+            ),
+            (
                 "https://api.moonshot.ai?foo=bar",
-                "https://api.moonshot.ai?foo=bar/chat/completions",
+                "https://api.moonshot.ai/v1/chat/completions?foo=bar",
             ),
             (
                 "https://api.moonshot.ai#frag",
-                "https://api.moonshot.ai#frag/chat/completions",
+                "https://api.moonshot.ai/v1/chat/completions#frag",
             ),
             (
                 "https://u@api.moonshot.ai",
-                "https://u@api.moonshot.ai/chat/completions",
+                "https://u@api.moonshot.ai/v1/chat/completions",
             ),
             (
                 "http://api.moonshot.ai",
-                "http://api.moonshot.ai/chat/completions",
+                "http://api.moonshot.ai/v1/chat/completions",
             ),
             (
                 "https://api.minimax.io:443",
-                "https://api.minimax.io:443/chat/completions",
+                "https://api.minimax.io:443/v1/chat/completions",
             ),
             (
                 "https://api.minimaxi.com:443",
-                "https://api.minimaxi.com:443/chat/completions",
+                "https://api.minimaxi.com:443/v1/chat/completions",
             ),
             (
                 "https://api.minimax.io?foo=bar",
-                "https://api.minimax.io?foo=bar/chat/completions",
+                "https://api.minimax.io/v1/chat/completions?foo=bar",
             ),
             (
                 "https://user:pass@api.minimax.io",
-                "https://user:pass@api.minimax.io/chat/completions",
+                "https://user:pass@api.minimax.io/v1/chat/completions",
             ),
             (
                 "http://api.minimax.io",
-                "http://api.minimax.io/chat/completions",
+                "http://api.minimax.io/v1/chat/completions",
             ),
             (
                 "http://api.minimaxi.com",
-                "http://api.minimaxi.com/chat/completions",
+                "http://api.minimaxi.com/v1/chat/completions",
             ),
             (
                 "https://api.minimax.io/v2",
@@ -3262,7 +3378,7 @@ pub(crate) mod tests {
             ),
             (
                 "https://api.minimax.io.evil.example",
-                "https://api.minimax.io.evil.example/chat/completions",
+                "https://api.minimax.io.evil.example/v1/chat/completions",
             ),
         ] {
             assert_eq!(chat_completions_url(base), expected, "{base}");
