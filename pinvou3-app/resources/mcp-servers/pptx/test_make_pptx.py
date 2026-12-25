@@ -267,6 +267,9 @@ def test_partial_scoped_output_is_not_published():
             with patch.object(server, "render", side_effect=render_then_fail):
                 failed = server.make_pptx(slides=deck, filename="result")
             assert not failed["ok"] and os.listdir(destination) == [], failed
+            # 错误文案钉住真实抛出的 fixture 异常:若 `if not published: raise`
+            # 的守卫被改成 pass,这里会拿到 UnboundLocalError 文案而非原文。
+            assert "fixture write failure after partial output" in failed.get("error", ""), failed
             recovered = server.make_pptx(slides=deck, filename="result")
         # 断言放到 make_pptx 之外:渲染侧 effect 里抛 AssertionError 会被
         # make_pptx 的 broad except 吞掉,导致隐藏前缀实际上没有被钉住。
@@ -747,8 +750,9 @@ def test_malformed_json_salvage():
         pass
     r = server.make_pptx(theme="business-blue", slides=bad, filename="test_salvage")
     assert r.get("ok") is True, "非法 JSON 应被抢救而非失败: %r" % r
-    # 4 个合法顶层对象应被救回(cover/two_col/bullets/end),坏的悬空片段跳过
-    assert r["slides"] >= 4, "应至少抢救出 4 页,实际 %r" % r["slides"]
+    # 恰好 4 个合法顶层对象被救回(cover/two_col/bullets/end),坏的悬空片段
+    # 跳过 —— 扫描器只收平衡的 {...},结果确定,钉死精确页数。
+    assert r["slides"] == 4, "应恰好抢救出 4 页,实际 %r" % r["slides"]
     # 彻底空 / 无法解析 → ok:False(loud error,不静默出空 PPT)
     for empty in ["", "[]", "不是json也不是数组", None]:
         r2 = server.make_pptx(theme="business-blue", slides=empty, filename="test_empty")
@@ -1249,7 +1253,7 @@ def test_fallback_preflight_skips_dangling_symlink_without_open():
     # rely on EEXIST, so this assertion catches removing the preflight.
     with tempfile.TemporaryDirectory(dir=_TMP) as root:
         link = os.path.join(root, "result.pptx")
-        os.symlink(os.path.join(root, "missing-target"), link)
+        _dangling_link(link, os.path.join(root, "missing-target"))
         pending = os.path.join(root, "pending.pptx")
         with open(pending, "wb") as f:
             f.write(b"payload")
