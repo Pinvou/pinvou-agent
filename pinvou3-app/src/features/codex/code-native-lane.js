@@ -284,12 +284,14 @@ function recordTurnStarted(lane, turnId, language) {
   // record and the error card entirely. A per-lane turn sequence keeps ids
   // unique (same idea as the bridge side's turnIndex).
   lane.turnSeq = (lane.turnSeq || 0) + 1;
-  lane.timeline.push({
+  const start = {
     turn_id: turnId || `ui_native_${Date.now()}_${lane.turnSeq}`,
     event: 'user_start',
     timestamp: Date.now(),
     ui_turn_index: visibleUserTurnIndex(lane),
-  });
+  };
+  lane.timeline.push(start);
+  return start;
 }
 
 function recordTurnCompleted(lane, payload) {
@@ -336,12 +338,17 @@ function finalizeReasoning(lane) {
 export function appendLocalUserMessage(lane, text) {
   // Snapshot prior foreground notices before recordTurnStarted settles them so
   // a synchronous send rejection (removeLocalUserMessage) can restore a still
-  // running prior turn's waiting card verbatim.
+  // running prior turn's waiting card verbatim. The snapshot carries the full
+  // item + its prior position so a rollback after hydration can re-key or
+  // re-insert it even when hydration rebuilt item ids.
   lane.optimisticRecoveryUndo = {
     notices: lane.items
-      .filter(item => item?.modelRecovery && recoveryAgentId(item.modelRecovery) === null)
-      .map(item => ({
+      .map((item, index) => ({ item, index }))
+      .filter(entry => entry.item?.modelRecovery && recoveryAgentId(entry.item.modelRecovery) === null)
+      .map(({ item, index }) => ({
         id: item.id,
+        item: { ...item },
+        index,
         modelRecovery: item.modelRecovery,
         text: item.text,
         legacyConversationOnly: item.legacyConversationOnly,
@@ -349,10 +356,12 @@ export function appendLocalUserMessage(lane, text) {
       })),
     busy: lane.busy,
     thinking: lane.thinking,
+    startTurnId: null,
   };
   const id = nextId(lane);
   lane.items.push({ id, type: 'user', text: String(text || ''), localEchoTs: Date.now() });
-  recordTurnStarted(lane);
+  const started = recordTurnStarted(lane);
+  lane.optimisticRecoveryUndo.startTurnId = started ? started.turn_id : null;
   lane.busy = true;
   lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
   return id;
@@ -360,15 +369,38 @@ export function appendLocalUserMessage(lane, text) {
 
 export function removeLocalUserMessage(lane, id) {
   lane.items = lane.items.filter(item => item.id !== id);
-  // 该 turn 未被 engine 接纳（不会有 assistant_done），把乐观记录的 user_start 一并回滚。
-  const open = openTimelineStart(lane);
-  if (open) lane.timeline = lane.timeline.filter(event => event !== open);
   const undo = lane.optimisticRecoveryUndo;
   lane.optimisticRecoveryUndo = null;
+  // 该 turn 未被 engine 接纳（不会有 assistant_done），把乐观记录的 user_start 一并回滚。
+  // Remove only the exact optimistic local start; never delete a start that
+  // hydration fetched/paired from the backend (undo.startTurnId is cleared or
+  // re-keyed to null when hydration replaced it).
+  if (undo && undo.startTurnId) {
+    lane.timeline = lane.timeline.filter(event => !(
+      event && event.event === 'user_start' && event.turn_id === undo.startTurnId
+    ));
+  } else if (!undo) {
+    const open = openTimelineStart(lane);
+    if (open) lane.timeline = lane.timeline.filter(event => event !== open);
+  }
   if (undo) {
     for (const snap of undo.notices) {
-      const item = lane.items.find(candidate => candidate.id === snap.id);
-      if (!item) continue;
+      let item = lane.items.find(candidate => candidate.id === snap.id);
+      if (!item && snap.modelRecovery) {
+        item = lane.items.find(candidate => candidate?.modelRecovery
+          && sameRecoveryReceiptIdentity(candidate.modelRecovery, snap.modelRecovery));
+      }
+      if (!item) {
+        const restoredItem = snap.item
+          ? { ...snap.item, id: nextId(lane) }
+          : {
+            id: nextId(lane), type: 'system', turnErrorNotice: true,
+            modelRecovery: snap.modelRecovery, text: snap.text,
+          };
+        const position = Math.min(Math.max(0, Number.isSafeInteger(snap.index) ? snap.index : lane.items.length), lane.items.length);
+        lane.items.splice(position, 0, restoredItem);
+        item = restoredItem;
+      }
       item.modelRecovery = snap.modelRecovery;
       item.text = snap.text;
       item.legacyConversationOnly = snap.legacyConversationOnly;
@@ -591,8 +623,9 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         const agentId = recoveryAgentId(p.model_recovery);
         const childReceipt = agentId !== null;
         const openTurn = openTimelineStart(lane);
-        if (!childReceipt && openTurn
-            && !isRegressiveForegroundWaitingRow(lane.timeline, openTurn.turn_id, p.model_recovery)) {
+        const regressiveWaiting = !childReceipt && openTurn
+          && isRegressiveForegroundWaitingRow(lane.timeline, openTurn.turn_id, p.model_recovery);
+        if (!childReceipt && openTurn && !regressiveWaiting) {
           const timestamp = Date.now();
           lane.timeline.push({
             turn_id: openTurn.turn_id,
@@ -601,6 +634,17 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
             ts: new Date(timestamp).toISOString(),
             model_recovery: p.model_recovery,
           });
+        }
+        // A stale regressive waiting receipt must not create a phantom bubble
+        // when no existing card of that lineage is on screen; an existing card
+        // may still be updated/hidden in place.
+        if (regressiveWaiting) {
+          const hasExistingCard = lane.items.some(item => item?.modelRecovery
+            && !item.legacyConversationOnly
+            && (p.model_recovery.operation_id
+              ? item.modelRecovery.operation_id === p.model_recovery.operation_id
+              : sameRecoveryReceiptIdentity(item.modelRecovery, p.model_recovery)));
+          if (!hasExistingCard) return true;
         }
         const owningTurnId = childReceipt
           ? `agent:${agentId}`
@@ -866,6 +910,13 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         item.resolved = true;
         item.cardState = 'cancelled';
       }
+      // A turn terminal also cancels any still-active question card (the backend
+      // pending registry is cleared at every terminal).
+      for (const item of lane.items) {
+        if (!(item && item.type === 'user_input' && !item.resolved)) continue;
+        item.resolved = true;
+        item.cardState = 'cancelled';
+      }
       // Terminal-generation fence for the get_pending_approvals replay
       // (review P3): the backend registry is cleared at every terminal, so a
       // snapshot captured before this point is stale even when no in-place
@@ -1027,7 +1078,7 @@ function timelineSortRank(event) {
   return 1;
 }
 
-const MAX_LOCAL_START_PAIR_DELTA_MS = 10_000;
+const MAX_LOCAL_START_PAIR_DELTA_MS = 5 * 60_000;
 const LOCAL_START_DONE_GRACE_MS = 250;
 
 function sendErrorTurnIds(events) {
@@ -1093,32 +1144,24 @@ function mapExactAndOperationLocalStarts(merged, prior, fetchedStartIds, ghostTu
   }
 }
 
-function mapIndexedLocalStarts(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context) {
-  // Rust TimelineEvent rows omit ui_turn_index; only run the indexed pass when
-  // fetched rows actually carry it, avoiding a dead O(k x F) scan.
-  if (fetchedUserStarts.every(row => !Number.isSafeInteger(row.ui_turn_index))) return;
-  const { usedFetchedIds, localToFetchedTurnId, replacedLocalStartIds } = context;
+function estimateClockOffsetMs(localToFetchedTurnId, prior, fetchedUserStarts) {
+  const fetchedTsById = new Map(fetchedUserStarts.map(row => [String(row.turn_id), Number(row.timestamp) || 0]));
+  const deltas = [];
   for (const event of prior) {
-    if (!event || event.event !== 'user_start' || !event.turn_id || !Number.isSafeInteger(event.ui_turn_index)) continue;
-    const localId = String(event.turn_id);
-    if (replacedLocalStartIds.has(localId)) continue;
+    if (!event || event.event !== 'user_start' || !event.turn_id) continue;
+    const mapped = localToFetchedTurnId.get(String(event.turn_id));
+    if (!mapped || !fetchedTsById.has(String(mapped))) continue;
     const localTs = Number(event.timestamp) || 0;
-    const candidates = fetchedUserStarts.filter(row => {
-      const fetchedId = String(row.turn_id);
-      if (row.ui_turn_index !== event.ui_turn_index || usedFetchedIds.has(fetchedId) || ghostTurnIds.has(fetchedId)) return false;
-      const doneTs = doneTimesByTurn.get(fetchedId);
-      return doneTs === undefined || doneTs >= localTs - LOCAL_START_DONE_GRACE_MS;
-    });
-    if (candidates.length !== 1) continue;
-    const fetchedId = String(candidates[0].turn_id);
-    localToFetchedTurnId.set(localId, fetchedId);
-    replacedLocalStartIds.add(localId);
-    usedFetchedIds.add(fetchedId);
+    const fetchedTs = fetchedTsById.get(String(mapped));
+    if (Number.isFinite(localTs) && Number.isFinite(fetchedTs)) deltas.push(fetchedTs - localTs);
   }
+  if (!deltas.length) return 0;
+  deltas.sort((left, right) => left - right);
+  return deltas[Math.floor(deltas.length / 2)];
 }
 
 function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context) {
-  const { usedFetchedIds, localToFetchedTurnId, replacedLocalStartIds } = context;
+  const { usedFetchedIds, localToFetchedTurnId, replacedLocalStartIds, clockOffsetMs = 0 } = context;
   const localStarts = [];
   const seenLocalIds = new Set();
   for (const event of prior) {
@@ -1137,10 +1180,13 @@ function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, done
       const fetchedId = String(row.turn_id);
       if (usedFetchedIds.has(fetchedId)) continue;
       const fetchedTs = Number(row.timestamp) || 0;
-      const delta = Math.abs(fetchedTs - local.timestamp);
+      // Compare after subtracting the calibrated client/server clock offset so
+      // a constant skew does not prevent pairing.
+      const adjustedFetchedTs = fetchedTs - clockOffsetMs;
+      const delta = Math.abs(adjustedFetchedTs - local.timestamp);
       if (delta > MAX_LOCAL_START_PAIR_DELTA_MS) continue;
       const doneTs = doneTimesByTurn.get(fetchedId);
-      if (doneTs != null && doneTs < local.timestamp - LOCAL_START_DONE_GRACE_MS) continue;
+      if (doneTs != null && doneTs - clockOffsetMs < local.timestamp - LOCAL_START_DONE_GRACE_MS) continue;
       pairs.push({ localId: local.localId, fetchedId, delta, localTs: local.timestamp, fetchedTs });
     }
   }
@@ -1159,10 +1205,10 @@ function mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior) {
   // Never pair local and fetched starts by raw array ordinal: a partial local
   // lane (only turn 3 observed) or a rolled-back send_error ghost turn shifts
   // local ordinals relative to timing turns. Pair only via (1) exact turn_id,
-  // (2) a unique shared foreground recovery operation_id on a fetched turn,
-  // or (3) explicit ui_turn_index match or (4) bounded timestamp proximity with
-  // 1:1 min-cost greedy assignment that excludes send_error turns and turns
-  // completed before the local start. Never fall back to raw array ordinal.
+  // (2) a unique shared foreground recovery operation_id on a fetched turn, or
+  // (3) clock-offset-adjusted timestamp proximity with 1:1 min-cost greedy
+  // assignment that excludes send_error turns and turns completed before the
+  // local start. Never fall back to raw array ordinal or a fabricated index.
   const fetchedStartIds = new Set(fetchedUserStarts.map(event => String(event.turn_id)));
   const ghostTurnIds = sendErrorTurnIds(merged);
   const doneTimesByTurn = earliestDoneTimestampsByTurn(merged);
@@ -1172,7 +1218,7 @@ function mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior) {
     replacedLocalStartIds: new Set(),
   };
   mapExactAndOperationLocalStarts(merged, prior, fetchedStartIds, ghostTurnIds, context);
-  mapIndexedLocalStarts(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context);
+  context.clockOffsetMs = estimateClockOffsetMs(context.localToFetchedTurnId, prior, fetchedUserStarts);
   mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context);
   return {
     localToFetchedTurnId: context.localToFetchedTurnId,
@@ -1252,6 +1298,21 @@ function mergeRecoveryTimeline(fetched, live) {
   const fetchedUserStarts = merged.filter(event => event.event === 'user_start' && event.turn_id);
   const { localToFetchedTurnId, replacedLocalStartIds } = mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior);
   const extra = collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replacedLocalStartIds);
+  // Local lane events carry a ui_turn_index relative to the lane's local item
+  // list; once merged into a hydrated timeline that index is stale. Strip it
+  // here and recompute only where the hydrated user turns can align it.
+  const fetchedTurnIdSet = new Set(merged
+    .filter(event => event.event === 'user_start' && event.turn_id)
+    .map(event => String(event.turn_id)));
+  for (const event of extra) {
+    delete event.ui_turn_index;
+    // Mark surviving local turns that do not exist in the fetched snapshot so
+    // projection prefers hydrated records for hydrated turns (never letting a
+    // stale local record steal a hydrated turn's lifecycle).
+    if (event.turn_id && !fetchedTurnIdSet.has(String(event.turn_id))) {
+      Object.defineProperty(event, 'localOnly', { value: true, enumerable: false, configurable: true });
+    }
+  }
   // Same-millisecond events sort in the user_start → model_recovery →
   // assistant_done causal order so analyzeRecoveryTimeline and
   // pairDeepSeekTimeline (timestamp sort) agree.
@@ -1620,6 +1681,8 @@ function deriveHydrationRecoveryPlacements(priorItems, rebuiltItems, priorTimeli
 /// 待批方案跨 remount 不再可点批准，用户让 AI 重出方案即可。
 // eslint-disable-next-line sonarjs/cognitive-complexity -- session message hydration: restore each persisted shape by category; splitting would lose paired-state semantics
 export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}) {
+  const authoritative = Boolean(options && options.authoritative);
+  const priorUndo = lane.optimisticRecoveryUndo || null;
   // 同窗口切回正在跑的会话时，lane 已被 chat:* 事件推进过：磁盘快照（只落已提交
   // 内容）会滞后于实时状态，hydration 后保留 busy，由后续事件继续推进；冷启动
   // 首次 hydration 时 lane 无任何 live 痕迹，未配对的 user_start 只能按中断展示。
@@ -1645,8 +1708,21 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       && (item.toolGateDecision || item.guardrailDenied || item.durabilityNotice))
     .map(item => ({ ...item }));
   const priorItems = lane.items;
-  const priorTimeline = Array.isArray(lane.timeline) ? [...lane.timeline] : [];
+  const priorTimeline = authoritative ? [] : (Array.isArray(lane.timeline) ? [...lane.timeline] : []);
+  const placementsPriorItems = authoritative ? [] : priorItems;
   const fetchedTimeline = Array.isArray(timelineEvents) ? timelineEvents : [];
+  // Live non-recovery state (streaming text, running tools, active question and
+  // approval cards, optimistic user bubbles) must survive a hydration that
+  // raced live events. Authoritative reloads (rewind/undo) intentionally drop
+  // prior live state and timeline extras.
+  const preserveLive = !authoritative;
+  const priorStreamId = lane.streamId || 0;
+  const priorStreamText = String(lane.streamText || '');
+  const priorStreamingItems = preserveLive
+    ? priorItems.filter(item => item && (item.type === 'assistant' || item.type === 'reasoning') && item.streaming)
+      .map(item => ({ ...item }))
+    : [];
+  const priorToolMeta = preserveLive ? { ...lane.toolMeta } : {};
   const resultById = {};
   for (const message of messages) {
     const blocks = Array.isArray(message && message.content) ? message.content : [];
@@ -1811,6 +1887,110 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     });
     if (!duplicate) lane.items.push({ ...notice, id: nextId(lane) });
   }
+  if (preserveLive) {
+    const appendToolIndices = new Set();
+    const appendInputIndices = new Set();
+    const appendApprovalIndices = new Set();
+    const preservedToolIds = new Set();
+    // Running tool cards and active question/approval cards: replace matching
+    // hydrated/placeholder rows in place, otherwise queue them in prior order.
+    for (let priorIndex = 0; priorIndex < priorItems.length; priorIndex += 1) {
+      const item = priorItems[priorIndex];
+      if (!item) continue;
+      if (item.type === 'tool' && (item.state === 'running' || item.state === 'pending')) {
+        const existingIndex = lane.items.findIndex(candidate => candidate && candidate.type === 'tool' && candidate.toolId === item.toolId);
+        if (existingIndex >= 0) lane.items[existingIndex] = { ...item };
+        else appendToolIndices.add(priorIndex);
+        preservedToolIds.add(item.toolId);
+      } else if (item.type === 'user_input' && !item.resolved) {
+        const existingIndex = lane.items.findIndex(candidate => candidate && candidate.type === 'user_input' && candidate.toolCallId === item.toolCallId);
+        if (existingIndex < 0) appendInputIndices.add(priorIndex);
+        else if (lane.items[existingIndex].resolved !== true) lane.items[existingIndex] = { ...item };
+      } else if (item.type === 'approval' && !item.resolved) {
+        if (lane.approvalTombstones && lane.approvalTombstones.has(item.approvalId)) continue;
+        if (lane.items.every(candidate => !(candidate && candidate.type === 'approval' && candidate.approvalId === item.approvalId))) {
+          appendApprovalIndices.add(priorIndex);
+        }
+      }
+    }
+    for (const toolId of preservedToolIds) {
+      if (priorToolMeta[toolId]) lane.toolMeta[toolId] = priorToolMeta[toolId];
+    }
+    // Live/optimistic user bubbles that arrived while the snapshot was in
+    // flight must survive. Match prior users in order against hydrated saved
+    // users; only unmatched prior users after the last match are a live tail
+    // (older unmatched rows belong to a partial saved transcript and are not
+    // re-appended). Matched rows keep the local echo marker for echo dedup.
+    const hydratedUserIndices = [];
+    lane.items.forEach((item, index) => {
+      if (item && item.type === 'user') hydratedUserIndices.push(index);
+    });
+    const matchedHydratedUsers = new Set();
+    let hydratedCursor = 0;
+    let lastMatchedPriorIndex = -1;
+    const matchedPriorUser = Array.from({ length: priorItems.length }, () => false);
+    for (let priorIndex = 0; priorIndex < priorItems.length; priorIndex += 1) {
+      const priorUser = priorItems[priorIndex];
+      if (!priorUser || priorUser.type !== 'user') continue;
+      for (let cursor = hydratedCursor; cursor < hydratedUserIndices.length; cursor += 1) {
+        const hydratedItem = lane.items[hydratedUserIndices[cursor]];
+        if (matchedHydratedUsers.has(cursor) || hydratedItem.text !== priorUser.text) continue;
+        matchedHydratedUsers.add(cursor);
+        hydratedCursor = cursor + 1;
+        lastMatchedPriorIndex = priorIndex;
+        matchedPriorUser[priorIndex] = true;
+        if (priorUser.localEchoTs != null && hydratedItem.localEchoTs == null) {
+          hydratedItem.localEchoTs = priorUser.localEchoTs;
+        }
+        break;
+      }
+    }
+    const appendUserIndices = new Set();
+    for (let priorIndex = lastMatchedPriorIndex + 1; priorIndex < priorItems.length; priorIndex += 1) {
+      const item = priorItems[priorIndex];
+      if (item && item.type === 'user' && !matchedPriorUser[priorIndex]) appendUserIndices.add(priorIndex);
+    }
+    // Streaming assistant/reasoning: preserve accumulated stream state unless
+    // the saved transcript already carries the final matching assistant text.
+    const lastHydratedAssistant = [...lane.items].reverse().find(item => item && item.type === 'assistant');
+    const streamSuperseded = Boolean(priorStreamText && lastHydratedAssistant
+      && (lastHydratedAssistant.text === priorStreamText || lastHydratedAssistant.text.startsWith(priorStreamText)));
+    const streamingAssistantIds = new Set(priorStreamingItems
+      .filter(item => item.type === 'assistant')
+      .map(item => item.id));
+    if (priorStreamId) streamingAssistantIds.add(priorStreamId);
+    const appendReasoningIndices = new Set();
+    for (let priorIndex = 0; priorIndex < priorItems.length; priorIndex += 1) {
+      const item = priorItems[priorIndex];
+      if (!item || item.type !== 'reasoning' || !item.streaming) continue;
+      if (lane.items.some(candidate => candidate && candidate.type === 'reasoning' && candidate.text === item.text)) continue;
+      appendReasoningIndices.add(priorIndex);
+    }
+    let restoredStreaming = false;
+    for (let priorIndex = 0; priorIndex < priorItems.length; priorIndex += 1) {
+      const item = priorItems[priorIndex];
+      if (!item) continue;
+      if (appendToolIndices.has(priorIndex) || appendInputIndices.has(priorIndex)
+          || appendApprovalIndices.has(priorIndex) || appendUserIndices.has(priorIndex)
+          || appendReasoningIndices.has(priorIndex)) {
+        lane.items.push({ ...item });
+        continue;
+      }
+      if (!(item.type === 'assistant' && item.streaming && !streamSuperseded
+          && streamingAssistantIds.has(item.id) && !restoredStreaming)) continue;
+      const preserved = { ...item, text: priorStreamText || item.text || '' };
+      lane.items.push(preserved);
+      lane.streamId = preserved.id;
+      lane.streamText = preserved.text;
+      restoredStreaming = true;
+    }
+    if (!streamSuperseded && !restoredStreaming && priorStreamId && priorStreamText) {
+      const preserved = { id: priorStreamId, type: 'assistant', text: priorStreamText, streaming: true };
+      lane.items.push(preserved);
+      lane.streamId = preserved.id;
+      lane.streamText = priorStreamText;
+    }
+  }
   // Merge events appended to the live lane while loadSession was awaiting the
   // disk snapshot (notably local model_recovery events), so the later terminal
   // can still adopt recoveryOperationId. Closure and persisted open foreground
@@ -1819,9 +1999,13 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
   const { timeline: mergedTimeline, localToFetchedTurnId } = mergeRecoveryTimeline(fetchedTimeline, priorTimeline);
   lane.timeline = mergedTimeline;
   const recoveryTimeline = analyzeRecoveryTimeline(lane.timeline);
-  const isTurnLive = options && options.busy != null ? options.busy === true : hadLiveTurn;
+  const pendingUnavailable = Boolean(options && options.pendingUnavailable);
+  const persistedOpenWait = recoveryTimeline.waitingForegroundEntries().length > 0;
+  const isTurnLive = options && options.busy != null
+    ? options.busy === true
+    : (pendingUnavailable ? (hadLiveTurn || persistedOpenWait) : hadLiveTurn);
   const placements = deriveHydrationRecoveryPlacements(
-    priorItems,
+    placementsPriorItems,
     lane.items,
     priorTimeline,
     lane.timeline,
@@ -1832,6 +2016,78 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     localToFetchedTurnId,
   );
   lane.items = insertRecoveryNoticesIntoTurns(lane.items, placements);
+  // Recompute the turn index of surviving local-only user_start rows against the
+  // hydrated user bubbles; stale local indices used to overwrite an unrelated
+  // hydrated turn's status/error in projection. Unalignable local rows lose the
+  // index entirely (trailing fallback still handles genuinely unpaired turns).
+  const fetchedStartIds = new Set(fetchedTimeline
+    .filter(event => event && event.event === 'user_start' && event.turn_id)
+    .map(event => String(event.turn_id)));
+  const mergedUserStarts = lane.timeline.filter(event => event && event.event === 'user_start' && event.turn_id);
+  const sendErrorIds = sendErrorTurnIds(lane.timeline).size
+    ? sendErrorTurnIds(lane.timeline)
+    : new Set();
+  const visibleMergedStarts = mergedUserStarts.filter(event => !sendErrorIds.has(String(event.turn_id)));
+  const hydratedUserTexts = lane.items.filter(item => item && item.type === 'user').map(item => item.text);
+  const hydratedUserCount = hydratedUserTexts.length;
+  const alignmentStarts = hydratedUserCount === visibleMergedStarts.length ? visibleMergedStarts : mergedUserStarts;
+  // Map prior local starts to hydrated user bubbles by the local user bubble text
+  // first (covers partial saved transcripts that only carry the latest turn),
+  // then fall back to the start-order alignment.
+  const priorUserTexts = priorItems.filter(item => item && item.type === 'user').map(item => item.text);
+  const priorSendErrorIds = sendErrorTurnIds(priorTimeline);
+  const priorVisibleStarts = priorTimeline
+    .filter(event => event && event.event === 'user_start' && event.turn_id
+      && !priorSendErrorIds.has(String(event.turn_id)));
+  const priorStartTextByTurnId = new Map();
+  if (priorVisibleStarts.length === priorUserTexts.length) {
+    priorVisibleStarts.forEach((event, index) => {
+      priorStartTextByTurnId.set(String(event.turn_id), priorUserTexts[index]);
+    });
+  }
+  const claimedUserIndices = new Set();
+  for (const event of mergedUserStarts) {
+    if (fetchedStartIds.has(String(event.turn_id))) continue;
+    const priorText = priorStartTextByTurnId.get(String(event.turn_id));
+    let index = -1;
+    if (priorText != null) {
+      index = hydratedUserTexts.findIndex((text, candidateIndex) => (
+        !claimedUserIndices.has(candidateIndex) && text === priorText
+      ));
+    }
+    if (index < 0) {
+      index = alignmentStarts.findIndex(candidate => String(candidate.turn_id) === String(event.turn_id));
+      if (index >= hydratedUserCount) index = -1;
+    }
+    if (index >= 0 && !claimedUserIndices.has(index)) {
+      event.ui_turn_index = index;
+      claimedUserIndices.add(index);
+    } else {
+      delete event.ui_turn_index;
+    }
+  }
+  // Re-key an in-flight optimistic send across hydration: notice snapshots get
+  // the surviving/hydrated item ids, the optimistic start id is kept only if
+  // the local start survived as an extra (never a fetched start), and the
+  // rollback busy/thinking baseline becomes the hydrated state.
+  if (priorUndo) {
+    const rekeyedNotices = priorUndo.notices.map(snap => {
+      const matched = lane.items.find(item => item && item.id === snap.id)
+        || (snap.modelRecovery && lane.items.find(item => item?.modelRecovery
+          && sameRecoveryReceiptIdentity(item.modelRecovery, snap.modelRecovery)));
+      return matched && matched.id !== snap.id ? { ...snap, id: matched.id } : snap;
+    });
+    const startStillLocal = priorUndo.startTurnId
+      && !fetchedStartIds.has(String(priorUndo.startTurnId))
+      && lane.timeline.some(event => event && event.event === 'user_start' && event.turn_id === priorUndo.startTurnId);
+    lane.optimisticRecoveryUndo = {
+      ...priorUndo,
+      notices: rekeyedNotices,
+      startTurnId: startStillLocal ? priorUndo.startTurnId : null,
+      busy: isTurnLive,
+      thinking: isTurnLive ? (lane.thinking || null) : null,
+    };
+  }
   // Restore the newest usage-bearing turn or compaction snapshot after the mutable lane is
   // recreated. Without this, remounting hides the chip or restores pre-compaction usage.
   const lastUsage = [...lane.timeline].reverse().find(event => (
@@ -1847,7 +2103,19 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     lane.tokens = { input: Number(lastUsage.usage.input_tokens), max: max > 0 ? max : lane.tokens.max };
   }
   lane.busy = isTurnLive;
-  if (!lane.busy) lane.thinking = null;
+  if (lane.busy) {
+    // Cold busy restore (or a live turn hydrated without a thinking event) must
+    // still carry an active thinking state so the live timer is stable.
+    if (!lane.thinking || !lane.thinking.active) {
+      lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
+    }
+  } else {
+    lane.thinking = null;
+  }
+  if (lane.optimisticRecoveryUndo) {
+    lane.optimisticRecoveryUndo.busy = lane.busy;
+    lane.optimisticRecoveryUndo.thinking = lane.thinking;
+  }
   lane.hydrated = true;
   return lane;
 }
@@ -1918,37 +2186,66 @@ export async function replayNativePendingApprovals({ lane, sessionId, fetchPendi
 /// generation fence (approvalReplayTerminalSeq) and session request guard are
 /// re-checked after the final await; hydrate + pending/busy replay run in one
 /// synchronous block with no intervening await so the snapshot cannot go stale.
-export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language, invoke, isStale }) {
+export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language, invoke, isStale, authoritative = false }) {
+  const startTurnSeq = lane.turnSeq || 0;
+  const startTerminalSeq = lane.approvalReplayTerminalSeq || 0;
   const [saved, sessionTimeline] = await Promise.all([
     invoke('load_session', { id: sessionId, setActive: false }),
     invoke('get_session_timeline', { sessionId }).catch(() => []),
   ]);
   if (typeof isStale === 'function' && isStale()) return { stale: true };
   const terminalFence = lane.approvalReplayTerminalSeq || 0;
-  const turnSeqFence = lane.turnSeq || 0;
-  const pendingState = await invoke('get_pending_user_inputs', { sessionId }).catch(() => null);
+  const readPending = async () => {
+    try {
+      return await invoke('get_pending_user_inputs', { sessionId });
+    } catch {
+      // One immediate retry before declaring the pending registry unavailable;
+      // a failed read must not be treated as authoritative idle.
+      try {
+        return await invoke('get_pending_user_inputs', { sessionId });
+      } catch {
+        return null;
+      }
+    }
+  };
+  const pendingState = await readPending();
   if (typeof isStale === 'function' && isStale()) return { stale: true };
   const fenceChanged = (lane.approvalReplayTerminalSeq || 0) !== terminalFence;
-  // A chat:done fence only forces idle when NO newer live/local turn started
-  // after the fence was captured. A newer turn keeps its busy/thinking state and
-  // its open waiting notice (and uses fresh pendingState.busy via busyOption).
-  const hasLiveTurnAfterFence = (lane.turnSeq || 0) !== turnSeqFence
-    || Boolean(lane.busy || (lane.thinking && lane.thinking.active));
-  const forceIdleFence = fenceChanged && !hasLiveTurnAfterFence;
-  const busyOption = forceIdleFence
-    ? false
-    : (pendingState && typeof pendingState.busy === 'boolean' ? pendingState.busy : null);
-  hydrateNativeLane(lane, saved, sessionTimeline || [], { language, busy: busyOption });
-  if (forceIdleFence) {
-    lane.busy = false;
-    lane.thinking = null;
-  } else if (pendingState && !fenceChanged) {
+  const liveLifecycleChanged = (lane.turnSeq || 0) !== startTurnSeq
+    || (lane.approvalReplayTerminalSeq || 0) !== startTerminalSeq;
+  const liveBusyNow = Boolean(lane.busy || lane.streamId);
+  const pendingUnavailable = pendingState == null;
+  let busyOption = null;
+  if (pendingUnavailable) {
+    // Keep hydrate's hadLiveTurn fallback, plus materialize persisted open waits
+    // conservatively when the pending registry could not be read.
+    busyOption = liveLifecycleChanged ? liveBusyNow : null;
+  } else if (liveLifecycleChanged) {
+    // Live start/terminal events during the load are newer than the pending
+    // snapshot: a stale busy=false must not clear a live new turn, and a stale
+    // busy=true must not stick after a start-then-done sequence.
+    busyOption = liveBusyNow;
+  } else if (typeof pendingState.busy === 'boolean') {
+    busyOption = pendingState.busy;
+  }
+  hydrateNativeLane(lane, saved, sessionTimeline || [], {
+    language,
+    busy: busyOption,
+    authoritative,
+    pendingUnavailable,
+  });
+  // Replay fresh pending question requests. When a terminal fence fired, only
+  // replay when a genuinely live turn is still open afterwards; stale questions
+  // from the terminated turn are suppressed (a live new turn may hold a fresh
+  // request that was not delivered as an event).
+  const shouldReplayPending = Boolean(pendingState) && (!fenceChanged || lane.busy);
+  if (shouldReplayPending) {
     (pendingState.pending || []).forEach(request => {
       if (!request || !request.id) return;
-      const alreadyResolved = lane.items.some(item => (
-        item && item.type === 'user_input' && item.toolCallId === request.id && item.resolved === true
+      const existing = lane.items.find(item => (
+        item && item.type === 'user_input' && item.toolCallId === request.id
       ));
-      if (alreadyResolved) return;
+      if (existing && (existing.resolved === true || existing.cardState === 'cancelled')) return;
       applyNativeChatEvent(lane, 'chat:user_input_required', {
         session_id: sessionId,
         id: request.id,
@@ -1957,8 +2254,10 @@ export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language,
     });
     if (pendingState.busy && !lane.busy) {
       lane.busy = true;
-      lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
+      if (!lane.thinking || !lane.thinking.active) {
+        lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
+      }
     }
   }
-  return { stale: false, lane, saved, pendingState, fenceChanged };
+  return { stale: false, lane, saved, pendingState, fenceChanged, pendingUnavailable };
 }
