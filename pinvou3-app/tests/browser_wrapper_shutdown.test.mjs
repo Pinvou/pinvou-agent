@@ -96,6 +96,10 @@ process.stdin.on('data', (chunk) => {
               required: ['pageId', 'uid'],
             },
           },
+          {
+            name: 'big_payload',
+            inputSchema: { type: 'object', properties: {} },
+          },
         ],
       });
       continue;
@@ -105,6 +109,11 @@ process.stdin.on('data', (chunk) => {
     const name = message.params?.name;
     const args = message.params?.arguments ?? {};
     audit({ kind: 'tool', name, args, requestId: message.id });
+    if (name === 'big_payload') {
+      // Payload size is controlled per test through the shared mode file.
+      result(message.id, { content: [{ type: 'text', text: mode().bigPayload || '' }] });
+      continue;
+    }
     if (name === 'list_pages') {
       const workspace = JSON.parse(readFileSync(workspacePath, 'utf8'));
       const active = workspace.tabs.find((candidate) => candidate.token === workspace.active_tab);
@@ -140,6 +149,63 @@ if (exitFilePath) {
 }
 `;
 
+// Slow-but-steady stdout peer for the pacing pins. It re-reads at most
+// CHUNK_BYTES per INTERVAL_MS from the wrapper's stdout pipe and echoes every
+// byte to its own stdout, where the test parses it. It runs as a dedicated
+// child process (POSIX passes the wrapper's stdout fd; win32 falls back to an
+// in-process pacer) so a test-process pause cannot freeze the pipe for longer
+// than the wrapper's 200ms drain quiet window and turn a progressing peer
+// into an abandoned one.
+const SLOW_PEER_READER = String.raw`
+const CHUNK_BYTES = Number(process.env.SLOW_PEER_CHUNK_BYTES) || 16 * 1024;
+const INTERVAL_MS = Number(process.env.SLOW_PEER_INTERVAL_MS) || 5;
+// stdin stays paused: the interval explicitly pulls at most CHUNK_BYTES per
+// tick, so the pipe keeps making steady progress (never tripping a 200ms
+// quiet window) without ever keeping up with a shutdown rejection flood.
+process.stdin.pause();
+const pacer = setInterval(() => {
+  const chunk = process.stdin.read(CHUNK_BYTES);
+  if (chunk) process.stdout.write(chunk);
+}, INTERVAL_MS);
+process.stdin.on('end', () => {
+  clearInterval(pacer);
+  process.exit(0);
+});
+`;
+
+function startSlowPeerReader(wrapper) {
+  const chunks = [];
+  // The test-side stream must stop consuming first; without 'data' listeners a
+  // flowing stream would silently discard bytes the slow peer still needs.
+  wrapper.child.stdout.pause();
+  if (process.platform !== 'win32') {
+    // POSIX: hand the wrapper's stdout pipe directly to the reader child by
+    // sharing the stream object; the paused parent copy never consumes it.
+    const reader = spawn(process.execPath, ['-e', SLOW_PEER_READER], {
+      stdio: [wrapper.child.stdout, 'pipe', 'inherit'],
+    });
+    // A paused parent-side socket that was shared into the reader never
+    // processes EOF, which would deadlock the wrapper child's 'close' event;
+    // destroy the inert parent copy once the wrapper has exited.
+    wrapper.child.once('exit', () => { wrapper.child.stdout.destroy(); });
+    reader.stdout.on('data', (chunk) => chunks.push(chunk));
+    const closed = new Promise((resolve) => { reader.once('close', resolve); });
+    return {
+      chunks,
+      stop: () => { try { reader.kill(); } catch { /* already exited */ } },
+      closed,
+    };
+  }
+  // win32 cannot pass fds between processes: pace the read in-process. The
+  // interval plus tiny per-tick work makes multi-hundred-ms stalls unlikely.
+  // An unconditional read() also pulls newly arrived bytes into the buffer.
+  const pacer = setInterval(() => {
+    const chunk = wrapper.child.stdout.read(16 * 1024);
+    if (chunk) chunks.push(chunk);
+  }, 5);
+  return { chunks, stop: () => clearInterval(pacer), closed: Promise.resolve() };
+}
+
 const CATALOG = {
   initializeResult: {
     protocolVersion: '2024-11-05',
@@ -169,6 +235,7 @@ const CATALOG = {
           required: ['pageId', 'uid'],
         },
       },
+      { name: 'big_payload', inputSchema: { type: 'object', properties: {} } },
     ],
   },
 };
@@ -536,9 +603,7 @@ function triggerUpstreamExit(fixture, code = 7) {
   writeFileSync(fixture.exitFile, String(code));
 }
 
-function assertCleanNdjsonStdout(wrapper) {
-  assert.deepEqual(wrapper.parseFailures, [], 'every stdout line must be complete JSON');
-  assert.equal(wrapper.remainingStdout(), '', 'stdout must not end with partial non-newline bytes');
+function assertWellFormedNdjsonMessages(wrapper) {
   for (const message of wrapper.messages) {
     assert.ok(message && typeof message === 'object' && !Array.isArray(message));
     // The zero-non-JSON-bytes invariant stays strict, but a real upstream may
@@ -555,11 +620,30 @@ function assertCleanNdjsonStdout(wrapper) {
   }
 }
 
+function assertCleanNdjsonStdout(wrapper) {
+  assert.deepEqual(wrapper.parseFailures, [], 'every stdout line must be complete JSON');
+  assert.equal(wrapper.remainingStdout(), '', 'stdout must not end with partial non-newline bytes');
+  assertWellFormedNdjsonMessages(wrapper);
+}
+
+/**
+ * Paused-peer variants stop consuming stdout before shutdown and never resume,
+ * so the local parse buffer can legitimately hold a truncated tail the dying
+ * wrapper discarded. Assert the strong invariants that still hold there:
+ * every delivered line was complete JSON and response-shaped.
+ */
+function assertCleanNdjsonUpToPause(wrapper) {
+  assert.deepEqual(wrapper.parseFailures, [], 'every delivered stdout line must be complete JSON');
+  assertWellFormedNdjsonMessages(wrapper);
+}
+
 async function cleanupFixture(fixture, host, ...wrappers) {
   try {
     for (const wrapper of wrappers.filter(Boolean)) {
       await wrapper.stop();
     }
+    // The fake MCP child is only observable through the audit log: kill every
+    // recorded live child pid so a wrapper killed mid-startup cannot orphan it.
     for (const entry of readAudit(fixture.auditPath, { tolerateTruncatedTail: true })) {
       if (entry.kind === 'start' && typeof entry.pid === 'number' && entry.pid !== process.pid) {
         try { process.kill(entry.pid, 'SIGKILL'); } catch { /* already exited */ }
@@ -992,14 +1076,15 @@ test('queued rejection flooding a full stdout still runs exactly one shutdown pa
       5_000,
     );
 
-    // Each queued rejection line is ~136 bytes and the rejection pass enqueues
-    // them synchronously before the first write drains, so ~12000 queued
-    // rejections exceed protocolOutput's 1MB queued backlog limit driven by
-    // synchronous queue growth (not pipe fullness; pausing stdout models the
-    // backpressured peer). On the first tripped write, recordFailure -> onError
-    // re-enters gracefulShutdown synchronously while the rejection pass is
-    // still iterating; the barrier published before the pass must absorb that
-    // re-entry so exactly one shutdown body ever executes.
+    // Each queued rejection line is ~136 bytes and the rejection pass yields
+    // every 256 rejections, waiting for the queued backlog to fall under one
+    // pipe high-water-mark (pausing stdout models the backpressured peer). A
+    // peer that never drains freezes the backlog, so after the 200ms quiet
+    // window the pass gives up: the unvisited queued work is marked rejected
+    // without responding, the abandonment is logged with its count, and the
+    // bounded final flush forces exit 1 instead of hanging on the wedged
+    // write. The barrier published before the pass must absorb the
+    // re-entries so exactly one shutdown body ever executes.
     const FLOOD_SIZE = 12_000;
     const floodBatch = [];
     for (let i = 0; i < FLOOD_SIZE; i += 1) {
@@ -1018,19 +1103,21 @@ test('queued rejection flooding a full stdout still runs exactly one shutdown pa
     // Stop consuming stdout without closing it: closing the read end would
     // surface EPIPE and turn this into the stdout-failure cancel flavor before
     // the upstream-exit trigger fires. A blocked-but-open pipe wedges the
-    // active protocolOutput write so the queued rejections overflow the
-    // backlog limit during the pass.
+    // active protocolOutput write so the queued backlog can never fall under
+    // the drain floor during the pass.
     wrapper.child.stdout.removeAllListeners('data');
     wrapper.child.stdout.pause();
 
     triggerUpstreamExit(fixture, 7);
-    // Wait until the shutdown body actually starts before releasing the blocked
-    // begin: releasing earlier can race the child-exit poll and deadlock the
-    // deferred begin behind shutdown.
+    // Hold the deferred begin until the abandonment is observed: releasing
+    // earlier unblocks the proxy chain, whose continuations would self-settle
+    // the remaining queued work inside the pass's yield gaps and erase the
+    // abandonment accounting this test pins. Releasing after the abandonment
+    // lets the blocked active op settle so cleanup can proceed.
     await waitUntil(
-      () => wrapper.stderrText().includes('"phase":"shutdown-pass-started"'),
-      () => `shutdown pass did not start; stderr: ${wrapper.stderrText().slice(-1000)}`,
-      5_000,
+      () => wrapper.stderrText().includes('protocol stdout stopped draining'),
+      () => `shutdown pass never abandoned a stopped peer; stderr: ${wrapper.stderrText().slice(-1000)}`,
+      10_000,
     );
     host.releaseDeferredBegins();
 
@@ -1038,14 +1125,57 @@ test('queued rejection flooding a full stdout still runs exactly one shutdown pa
     assert.equal(
       outcome.code,
       1,
-      `protocol output failure must force exit 1 (process.exit(protocolOutput.failure ? 1 : exitCode)); stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+      `a peer that stopped draining must force exit 1 via the bounded shutdown flush; stderr tail: ${wrapper.stderrText().slice(-2000)}`,
     );
     assert.equal(outcome.signal, null);
     assert.doesNotMatch(
       wrapper.stderrText(),
       /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i,
     );
-    assert.match(wrapper.stderrText(), /protocol stdout failed|queued backlog limit/);
+    assert.match(
+      wrapper.stderrText(),
+      /protocol stdout stopped draining during shutdown rejection pass/,
+      'a paused peer must be abandoned via the drain quiet window, not via the backlog cap',
+    );
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /queued backlog limit|protocol stdout failed/,
+      'abandoning a stopped peer must preempt the backlog cap entirely',
+    );
+
+    // The flood rejections the peer actually received sit in the pipe buffer;
+    // node force-closes the paused stream's fd at child exit, so the
+    // observable delivered set stays empty. The abandonment count is the
+    // exact witness instead: with the blocker held until abandonment, every
+    // flood entry is either visited (responded at most once) or abandoned, so
+    // visited = FLOOD - abandoned, and it must sit far below the full flood.
+    const observedFloodResponses = wrapper.messages.filter(
+      (message) => typeof message?.id === 'string' && /^flood-\d+$/.test(message.id),
+    );
+    assert.equal(
+      new Set(observedFloodResponses.map((message) => message.id)).size,
+      observedFloodResponses.length,
+      'every flood id may receive at most one rejection response',
+    );
+    const abandonedMatch = wrapper.stderrText().match(/abandoning (\d+) queued rejection/);
+    assert.ok(
+      abandonedMatch,
+      `abandonment stderr must state the abandoned count; stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+    );
+    const abandonedCount = Number(abandonedMatch[1]);
+    assert.ok(
+      abandonedCount > 0 && abandonedCount <= FLOOD_SIZE,
+      `abandoned count must be within the flood size; got ${abandonedCount}`,
+    );
+    const visitedCount = FLOOD_SIZE - abandonedCount;
+    assert.ok(
+      visitedCount < FLOOD_SIZE / 2,
+      `a paused peer must stop the pass far below the full flood; visited ${visitedCount}`,
+    );
+    assert.ok(
+      abandonedCount >= FLOOD_SIZE - 4_000,
+      `a stopped peer must abandon most of the flood; got ${abandonedCount}`,
+    );
 
     // The single-pass discriminator: shutdown-pass-started logs once per
     // shutdown body execution, ahead of the barrier guard's fast path. A
@@ -1271,6 +1401,375 @@ test('stdin-end cancel shutdown abandons active and queued managed requests with
     throw error;
   } finally {
     await safeCleanup(() => {
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
+  }
+});
+
+test('sub-cap paused flood exits 1 instead of hanging on the unbounded final flush', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+  let bodyError = null;
+
+  try {
+    wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+    await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'sub-cap-flood-test', version: '0' },
+    });
+    wrapper.notify('notifications/initialized');
+    const warmUp = await wrapper.requestOnce('warmup-pages', 'tools/call', {
+      name: 'list_pages',
+      arguments: {},
+    });
+    assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
+
+    host.state.deferBeginOperation = true;
+    wrapper.request('sub-cap-blocker', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'sub-cap-blocker' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `sub-cap blocker did not block in begin_agent_operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    // ~4000 queued rejections (~540KB) stay under protocolOutput's 1MB cap for
+    // the whole pass, so no backlog failure ever fires. With a paused peer the
+    // drain-paced pass gives up via the quiet window and the bounded final
+    // flush must then force exit 1 within the close budget; an unbounded flush
+    // would hang here forever on the wedged active write (the round-4 hang).
+    const FLOOD_SIZE = 4_000;
+    const floodBatch = [];
+    for (let i = 0; i < FLOOD_SIZE; i += 1) {
+      floodBatch.push({
+        jsonrpc: '2.0',
+        id: `subcap-${i}`,
+        method: 'tools/call',
+        params: { name: 'click', arguments: { uid: `subcap-${i}` } },
+      });
+    }
+    wrapper.sendBatch(floodBatch);
+    await wrapper.requestOnce('subcap-sentinel', 'tools/list', {});
+
+    wrapper.child.stdout.removeAllListeners('data');
+    wrapper.child.stdout.pause();
+
+    triggerUpstreamExit(fixture, 7);
+    // Hold the deferred begin until the abandonment is observed, for the same
+    // reason as the over-cap flood test: an early release lets the proxy chain
+    // self-settle the remaining queued work and erase the abandonment path.
+    await waitUntil(
+      () => wrapper.stderrText().includes('protocol stdout stopped draining'),
+      () => `shutdown pass never abandoned a stopped peer; stderr: ${wrapper.stderrText().slice(-1000)}`,
+      10_000,
+    );
+    host.releaseDeferredBegins();
+
+    // The waitForClose timeout IS the hang detector for this test.
+    const outcome = await wrapper.waitForClose(20_000);
+    assert.equal(
+      outcome.code,
+      1,
+      `a paused peer must exit 1 via the bounded shutdown flush, never hang; stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+    );
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i,
+    );
+    assert.match(
+      wrapper.stderrText(),
+      /protocol stdout stopped draining during shutdown rejection pass/,
+    );
+    assertCleanNdjsonUpToPause(wrapper);
+
+    const stderrLines = wrapper.stderrText().split(/\r?\n/);
+    const passStartedLines = stderrLines.filter((line) =>
+      line.includes('"phase":"shutdown-pass-started"')
+    );
+    assert.equal(
+      passStartedLines.length,
+      1,
+      `sub-cap shutdown must run exactly one pass; got ${passStartedLines.length}: ${passStartedLines.join(' | ')}`,
+    );
+    const rejectedLines = stderrLines.filter((line) =>
+      line.includes('"phase":"queued-work-rejected"')
+    );
+    assert.equal(
+      rejectedLines.length,
+      1,
+      `queued-work-rejected must fire exactly once; got ${rejectedLines.length}: ${rejectedLines.join(' | ')}`,
+    );
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    await safeCleanup(() => {
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
+  }
+});
+
+test('first-batch protocol failure during shutdown runs exactly one pass via the pre-published barrier', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+  let bodyError = null;
+
+  try {
+    wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+    await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'first-batch-failure-test', version: '0' },
+    });
+    wrapper.notify('notifications/initialized');
+    const warmUp = await wrapper.requestOnce('warmup-pages', 'tools/call', {
+      name: 'list_pages',
+      arguments: {},
+    });
+    assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
+
+    // Measure the exact wire size of one big_payload response while stdout is
+    // still draining, then pause the peer and enqueue enough of them to bring
+    // protocolOutput's queued backlog just under its 1MB cap.
+    writeFileSync(fixture.modePath, JSON.stringify({ bigPayload: 'P'.repeat(20_000) }));
+    const probe = await wrapper.requestOnce('big-probe', 'tools/call', {
+      name: 'big_payload',
+      arguments: {},
+    });
+    assert.equal(probe.error, undefined, `probe failed: ${JSON.stringify(probe.error)}`);
+    const responseWireBytes = JSON.stringify(probe).length + 1;
+    const floodCount = Math.floor(1_128_000 / responseWireBytes);
+    assert.ok(floodCount >= 8, `unexpectedly large big_payload response: ${responseWireBytes} bytes`);
+
+    wrapper.child.stdout.removeAllListeners('data');
+    wrapper.child.stdout.pause();
+
+    const bigFlood = [];
+    for (let i = 0; i < floodCount; i += 1) {
+      bigFlood.push({
+        jsonrpc: '2.0',
+        id: `big-${i}`,
+        method: 'tools/call',
+        params: { name: 'big_payload', arguments: {} },
+      });
+    }
+    wrapper.sendBatch(bigFlood);
+    await waitUntil(
+      () => readAudit(fixture.auditPath)
+        .filter((entry) => entry.kind === 'tool' && entry.name === 'big_payload').length >= floodCount,
+      () => `fake upstream never answered ${floodCount} big_payload calls; stderr: ${wrapper.stderrText().slice(-1000)}`,
+      15_000,
+    );
+
+    host.state.deferBeginOperation = true;
+    wrapper.request('cap-blocker', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'cap-blocker' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `cap blocker did not block in begin_agent_operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    // Two queued shutdown rejections behind the blocker. The first one is a
+    // ~200KB id: with the backlog parked just under the cap, that first
+    // respondError trips the 1MB queued-backlog cap SYNCHRONOUSLY inside the
+    // shutdown body's first batch, and onError re-enters gracefulShutdown
+    // before the body's first await. The barrier published before the pass
+    // must absorb that re-entry: exactly one shutdown-pass-started line.
+    const bigId = `cap-trip-${'q'.repeat(200_000)}`;
+    wrapper.sendBatch([
+      { jsonrpc: '2.0', id: bigId, method: 'tools/call', params: { name: 'click', arguments: { uid: 'cap-big' } } },
+      { jsonrpc: '2.0', id: 'cap-queued-2', method: 'tools/call', params: { name: 'click', arguments: { uid: 'cap-two' } } },
+    ]);
+    await sleep(150);
+
+    triggerUpstreamExit(fixture, 7);
+    await waitUntil(
+      () => wrapper.stderrText().includes('"phase":"shutdown-pass-started"'),
+      () => `shutdown pass did not start; stderr: ${wrapper.stderrText().slice(-1000)}`,
+      5_000,
+    );
+    host.releaseDeferredBegins();
+
+    const outcome = await wrapper.waitForClose(20_000);
+    assert.equal(
+      outcome.code,
+      1,
+      `a first-batch protocol failure must exit 1; stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+    );
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i,
+    );
+    assert.match(
+      wrapper.stderrText(),
+      /queued backlog limit/,
+      'the first big rejection must trip the queued backlog cap while parked under it',
+    );
+    assertCleanNdjsonUpToPause(wrapper);
+
+    const stderrLines = wrapper.stderrText().split(/\r?\n/);
+    const passStartedLines = stderrLines.filter((line) =>
+      line.includes('"phase":"shutdown-pass-started"')
+    );
+    assert.equal(
+      passStartedLines.length,
+      1,
+      `a synchronous first-batch protocol failure must be absorbed by the barrier and run exactly one pass; got ${passStartedLines.length}: ${passStartedLines.join(' | ')}`,
+    );
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    await safeCleanup(() => {
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
+  }
+});
+
+test('slow-draining peer receives every queued rejection exactly once and exits cleanly', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+  let slowPeer = null;
+  let bodyError = null;
+
+  try {
+    wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+    await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'slow-drain-test', version: '0' },
+    });
+    wrapper.notify('notifications/initialized');
+    const warmUp = await wrapper.requestOnce('warmup-pages', 'tools/call', {
+      name: 'list_pages',
+      arguments: {},
+    });
+    assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
+
+    host.state.deferBeginOperation = true;
+    wrapper.request('slow-drain-blocker', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'slow-drain-blocker' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `slow-drain blocker did not block in begin_agent_operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    // ~7000 queued rejections (~950KB, under the 1MB cap). The peer drains
+    // slowly but steadily (16KB per 5ms in a dedicated reader process), so the
+    // progress-based drain wait must keep yielding until the whole backlog is
+    // below the floor: every rejection is delivered exactly once and the
+    // wrapper keeps its child-exit code 7. Removing the final flush or the
+    // progress check loses rejections here.
+    const FLOOD_SIZE = 7_000;
+    const floodBatch = [];
+    for (let i = 0; i < FLOOD_SIZE; i += 1) {
+      floodBatch.push({
+        jsonrpc: '2.0',
+        id: `slow-${i}`,
+        method: 'tools/call',
+        params: { name: 'click', arguments: { uid: `slow-${i}` } },
+      });
+    }
+    wrapper.sendBatch(floodBatch);
+    await wrapper.requestOnce('slow-sentinel', 'tools/list', {});
+
+    slowPeer = startSlowPeerReader(wrapper);
+
+    triggerUpstreamExit(fixture, 7);
+    // Hold the deferred begin until the rejection pass has fully completed:
+    // the pass must deliver all 7000 rejections itself through the paced drain
+    // wait, and releasing earlier would let the proxy chain self-settle the
+    // remaining queued work instead of pinning the pass's pacing behavior.
+    await waitUntil(
+      () => wrapper.stderrText().includes('"phase":"queued-work-rejected"'),
+      () => `shutdown pass never finished rejecting queued work; stderr: ${wrapper.stderrText().slice(-1000)}`,
+      15_000,
+    );
+    host.releaseDeferredBegins();
+
+    const outcome = await wrapper.waitForClose(30_000);
+    assert.equal(
+      outcome.code,
+      7,
+      `a steadily draining peer must keep exit code 7; stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+    );
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i,
+    );
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /stopped draining during shutdown rejection pass|queued backlog limit|protocol stdout failed/,
+      'a steadily draining peer must never be abandoned and never trip the backlog cap',
+    );
+
+    // Let the slow peer finish receiving whatever the wrapper flushed before
+    // exit, then parse its byte stream exactly once per flood id.
+    await waitUntil(
+      () => slowPeer.chunks.length > 0 && wrapper.closeInfo() !== null,
+      'slow peer produced no bytes',
+      5_000,
+    );
+    await Promise.race([slowPeer.closed, sleep(2_000)]);
+    slowPeer.stop();
+
+    const deliveredText = Buffer.concat(slowPeer.chunks.map((chunk) => Buffer.from(chunk))).toString('utf8');
+    const deliveredLines = deliveredText.split('\n');
+    const trailingPartial = deliveredLines.pop();
+    assert.equal(
+      trailingPartial,
+      '',
+      `slow peer received a partial trailing line (${trailingPartial?.length} bytes): the final flush must deliver whole lines`,
+    );
+    const deliveredIds = new Map();
+    for (const line of deliveredLines) {
+      if (!line) continue;
+      const message = JSON.parse(line);
+      if (typeof message?.id === 'string' && /^slow-\d+$/.test(message.id)) {
+        deliveredIds.set(message.id, (deliveredIds.get(message.id) ?? 0) + 1);
+      }
+    }
+    assert.equal(deliveredIds.size, FLOOD_SIZE, 'every slow-flood id must receive a rejection');
+    for (let i = 0; i < FLOOD_SIZE; i += 1) {
+      assert.equal(
+        deliveredIds.get(`slow-${i}`),
+        1,
+        `slow-flood id slow-${i} must be delivered exactly once`,
+      );
+    }
+
+    const passStartedLines = wrapper.stderrText().split(/\r?\n/).filter((line) =>
+      line.includes('"phase":"shutdown-pass-started"')
+    );
+    assert.equal(
+      passStartedLines.length,
+      1,
+      `slow-drain shutdown must run exactly one pass; got ${passStartedLines.length}: ${passStartedLines.join(' | ')}`,
+    );
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    await safeCleanup(() => {
+      slowPeer?.stop();
       host.releaseDeferredBegins();
       return cleanupFixture(fixture, host, wrapper);
     }, bodyError);
