@@ -61,6 +61,9 @@ export function createNativeLane() {
     // replay uses it to invalidate late snapshots as a whole batch (same as the main lane's sessions.js).
     approvalReplayTerminalSeq: 0,
     turnSeq: 0,
+    eventEpoch: 0,
+    lastTerminalEpoch: 0,
+    needsAuthoritativeReload: false,
     optimisticRecoveryUndo: null,
     seq: 0,
   };
@@ -336,6 +339,7 @@ function finalizeReasoning(lane) {
 /// 发送前乐观插入用户气泡并记录 turn 起点；chat 命令同步失败时用
 /// removeLocalUserMessage 回滚。返回临时 item id。
 export function appendLocalUserMessage(lane, text) {
+  lane.eventEpoch = (lane.eventEpoch || 0) + 1;
   // Snapshot prior foreground notices before recordTurnStarted settles them so
   // a synchronous send rejection (removeLocalUserMessage) can restore a still
   // running prior turn's waiting card verbatim. The snapshot carries the full
@@ -368,6 +372,7 @@ export function appendLocalUserMessage(lane, text) {
 }
 
 export function removeLocalUserMessage(lane, id) {
+  lane.eventEpoch = (lane.eventEpoch || 0) + 1;
   lane.items = lane.items.filter(item => item.id !== id);
   const undo = lane.optimisticRecoveryUndo;
   lane.optimisticRecoveryUndo = null;
@@ -420,6 +425,7 @@ export function removeLocalUserMessage(lane, id) {
 // eslint-disable-next-line sonarjs/cognitive-complexity -- chat:* event dispatch: each event maps to one lane state transition; the switch branches are the event contract
 export function applyNativeChatEvent(lane, name, payload, options = {}) {
   const p = payload || {};
+  lane.eventEpoch = (lane.eventEpoch || 0) + 1;
   switch (name) {
     case 'chat:user_message': {
       const content = String(p.content || '');
@@ -925,6 +931,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       // moved on; mirrors the main lane's chat-events.js
       // approvalReplayTerminalSeq bump consumed by sessions.js.
       lane.approvalReplayTerminalSeq = (lane.approvalReplayTerminalSeq || 0) + 1;
+      lane.lastTerminalEpoch = lane.eventEpoch || 0;
       const terminalRecord = recordTurnCompleted(lane, p);
       lane.busy = false;
       lane.thinking = null;
@@ -1149,7 +1156,9 @@ function estimateClockOffsetMs(localToFetchedTurnId, prior, fetchedUserStarts) {
   const deltas = [];
   for (const event of prior) {
     if (!event || event.event !== 'user_start' || !event.turn_id) continue;
-    const mapped = localToFetchedTurnId.get(String(event.turn_id));
+    const localId = String(event.turn_id);
+    const mapped = localToFetchedTurnId.get(localId)
+      || (fetchedTsById.has(localId) ? localId : null);
     if (!mapped || !fetchedTsById.has(String(mapped))) continue;
     const localTs = Number(event.timestamp) || 0;
     const fetchedTs = fetchedTsById.get(String(mapped));
@@ -1673,6 +1682,69 @@ function deriveHydrationRecoveryPlacements(priorItems, rebuiltItems, priorTimeli
   return placements;
 }
 
+// Persisted per-lane authority flag: rewind/undo truncate the transcript and
+// must force the next load of this lane (even after a session switch or a
+// superseded in-flight load) to hydrate authoritatively instead of merging the
+// truncated turns back from the prior lane timeline.
+export function markNativeLaneAuthoritativeReload(lane) {
+  if (lane) lane.needsAuthoritativeReload = true;
+}
+
+const LIVE_BASELINE_KEYS = [
+  'type', 'text', 'streaming', 'resolved', 'cardState', 'state', 'success', 'output',
+  'modelRecovery', 'legacyConversationOnly', 'recoveryTurnId', 'questions', 'toolCallId',
+  'toolId', 'planId', 'planMarkdown', 'statusKey', 'compactPhase', 'userError',
+  'localEchoTs', 'restoredAnswers', 'submitting', 'exitCode', 'args', 'name', 'metadata',
+];
+
+function snapshotLiveItemForBaseline(item) {
+  const snapshot = {};
+  for (const key of LIVE_BASELINE_KEYS) snapshot[key] = item[key];
+  return snapshot;
+}
+
+function captureNativeLaneLiveBaseline(lane) {
+  const baseline = new Map();
+  for (const item of Array.isArray(lane && lane.items) ? lane.items : []) {
+    if (item && item.id != null) baseline.set(item.id, snapshotLiveItemForBaseline(item));
+  }
+  return baseline;
+}
+
+function liveItemChangedSinceBaseline(item, baseline) {
+  if (!baseline) return true;
+  const previous = baseline.get(item.id);
+  if (!previous) return true;
+  for (const key of LIVE_BASELINE_KEYS) {
+    if (item[key] !== previous[key]) return true;
+  }
+  return false;
+}
+
+function nativeLaneLiveStateActive(lane) {
+  if (!lane) return false;
+  if (lane.busy || lane.streamId || lane.streamText) return true;
+  if (lane.thinking && lane.thinking.active) return true;
+  if (openTimelineStart(lane)) return true;
+  return (lane.items || []).some(item => item && (
+    (item.type === 'tool' && (item.state === 'running' || item.state === 'pending'))
+      || (item.type === 'user_input' && !item.resolved)
+      || (item.type === 'approval' && !item.resolved)
+      || (item.type === 'assistant' && item.streaming)
+      || (item.modelRecovery && !item.legacyConversationOnly && item.modelRecovery.state === 'waiting')
+  ));
+}
+
+function stripUserAttachmentDecoration(text) {
+  const raw = String(text == null ? '' : text);
+  return raw.replace(/(?:^|\n)📎 [^\n]*$/u, '');
+}
+
+function sameUserBubbleText(left, right) {
+  if (left === right) return true;
+  return stripUserAttachmentDecoration(left) === stripUserAttachmentDecoration(right);
+}
+
 /// SavedSession messages → lane.items（hydration 是 rerenderFromMessages 的精简版：
 /// 覆盖 user / assistant text / thinking / tool_use+tool_result / request_user_input /
 /// plan 工具的历史方案卡；persona、成品卡等主聊天专属形态不在代码会话出现，不做还原）。
@@ -1716,6 +1788,9 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
   // raced live events. Authoritative reloads (rewind/undo) intentionally drop
   // prior live state and timeline extras.
   const preserveLive = !authoritative;
+  const liveBaseline = preserveLive && options && options.liveBaseline instanceof Map
+    ? options.liveBaseline
+    : null;
   const priorStreamId = lane.streamId || 0;
   const priorStreamText = String(lane.streamText || '');
   const priorStreamingItems = preserveLive
@@ -1934,7 +2009,7 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       if (!priorUser || priorUser.type !== 'user') continue;
       for (let cursor = hydratedCursor; cursor < hydratedUserIndices.length; cursor += 1) {
         const hydratedItem = lane.items[hydratedUserIndices[cursor]];
-        if (matchedHydratedUsers.has(cursor) || hydratedItem.text !== priorUser.text) continue;
+        if (matchedHydratedUsers.has(cursor) || !sameUserBubbleText(hydratedItem.text, priorUser.text)) continue;
         matchedHydratedUsers.add(cursor);
         hydratedCursor = cursor + 1;
         lastMatchedPriorIndex = priorIndex;
@@ -1951,8 +2026,25 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       if (item && item.type === 'user' && !matchedPriorUser[priorIndex]) appendUserIndices.add(priorIndex);
     }
     // Streaming assistant/reasoning: preserve accumulated stream state unless
-    // the saved transcript already carries the final matching assistant text.
-    const lastHydratedAssistant = [...lane.items].reverse().find(item => item && item.type === 'assistant');
+    // the saved transcript already carries the final matching assistant text
+    // for the SAME (last hydrated) user turn. Older turns' assistant text must
+    // not suppress a new turn's stream that happens to share a prefix.
+    const lastHydratedUserIndex = (() => {
+      // A trailing live/optimistic user bubble is appended after this block;
+      // treat it as the new last user so older turns' assistant text cannot
+      // supersede the new turn's stream or absorb its completed assistant.
+      if (appendUserIndices.size > 0) return lane.items.length;
+      for (let index = lane.items.length - 1; index >= 0; index -= 1) {
+        if (lane.items[index] && lane.items[index].type === 'user') return index;
+      }
+      return -1;
+    })();
+    const lastHydratedAssistant = (() => {
+      for (let index = lane.items.length - 1; index > lastHydratedUserIndex; index -= 1) {
+        if (lane.items[index] && lane.items[index].type === 'assistant') return lane.items[index];
+      }
+      return null;
+    })();
     const streamSuperseded = Boolean(priorStreamText && lastHydratedAssistant
       && (lastHydratedAssistant.text === priorStreamText || lastHydratedAssistant.text.startsWith(priorStreamText)));
     const streamingAssistantIds = new Set(priorStreamingItems
@@ -1966,13 +2058,96 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       if (lane.items.some(candidate => candidate && candidate.type === 'reasoning' && candidate.text === item.text)) continue;
       appendReasoningIndices.add(priorIndex);
     }
+    // Live items created or updated after the snapshot baseline (completed
+    // assistant/tool, resolved question card, plan card, error/system items,
+    // etc.) must also survive: merge updates into matching hydrated rows or
+    // append in prior order. Recovery items are owned by placement/closure.
+    const appendChangedIndices = new Set();
+    if (liveBaseline) {
+      const hydratedAssistantsAfterLastUser = [];
+      for (let index = lastHydratedUserIndex + 1; index < lane.items.length; index += 1) {
+        if (lane.items[index] && lane.items[index].type === 'assistant') hydratedAssistantsAfterLastUser.push(lane.items[index]);
+      }
+      const usedAssistantMatches = new Set();
+      for (let priorIndex = 0; priorIndex < priorItems.length; priorIndex += 1) {
+        const item = priorItems[priorIndex];
+        if (!item || item.id == null || item.modelRecovery) continue;
+        if (item.type === 'user') continue;
+        if (!liveItemChangedSinceBaseline(item, liveBaseline)) continue;
+        const alreadyAppend = appendToolIndices.has(priorIndex) || appendInputIndices.has(priorIndex)
+          || appendApprovalIndices.has(priorIndex) || appendUserIndices.has(priorIndex)
+          || appendReasoningIndices.has(priorIndex);
+        if (item.type === 'tool') {
+          if (alreadyAppend) continue;
+          if (item.state === 'running' || item.state === 'pending') continue;
+          const existing = lane.items.find(candidate => candidate && candidate.type === 'tool' && candidate.toolId === item.toolId);
+          if (existing) Object.assign(existing, { ...item, id: existing.id });
+          else appendChangedIndices.add(priorIndex);
+          continue;
+        }
+        if (item.type === 'user_input') {
+          if (alreadyAppend) continue;
+          if (!item.resolved) continue;
+          const existing = lane.items.find(candidate => candidate && candidate.type === 'user_input' && candidate.toolCallId === item.toolCallId);
+          if (existing) Object.assign(existing, { ...item, id: existing.id });
+          else appendChangedIndices.add(priorIndex);
+          continue;
+        }
+        if (item.type === 'approval') {
+          if (alreadyAppend) continue;
+          if (!item.resolved) continue;
+          const existing = lane.items.find(candidate => candidate && candidate.type === 'approval' && candidate.approvalId === item.approvalId);
+          if (existing) Object.assign(existing, { ...item, id: existing.id });
+          else appendChangedIndices.add(priorIndex);
+          continue;
+        }
+        if (item.type === 'plan_card') {
+          const existing = item.planId
+            ? lane.items.find(candidate => candidate && candidate.type === 'plan_card' && candidate.planId === item.planId)
+            : null;
+          if (existing) Object.assign(existing, { ...item, id: existing.id });
+          else appendChangedIndices.add(priorIndex);
+          continue;
+        }
+        if (item.type === 'assistant') {
+          if (item.streaming) continue; // handled by streaming arm below
+          const existing = lane.items.find(candidate => candidate && candidate.id === item.id)
+            || hydratedAssistantsAfterLastUser.find(candidate => !usedAssistantMatches.has(candidate) && candidate.text === item.text);
+          if (existing) {
+            usedAssistantMatches.add(existing);
+            Object.assign(existing, { ...item, id: existing.id });
+          } else {
+            appendChangedIndices.add(priorIndex);
+          }
+          continue;
+        }
+        if (item.type === 'reasoning') {
+          if (item.streaming) continue;
+          const existing = lane.items.find(candidate => candidate && candidate.type === 'reasoning' && candidate.text === item.text);
+          if (existing) Object.assign(existing, { ...item, id: existing.id });
+          else appendChangedIndices.add(priorIndex);
+          continue;
+        }
+        if (item.type === 'system') {
+          if (item.toolGateDecision || item.guardrailDenied || item.durabilityNotice) continue;
+          const existing = lane.items.find(candidate => candidate && candidate.id === item.id)
+            || (item.compactPhase ? lane.items.find(candidate => candidate && candidate.type === 'system'
+              && candidate.compactPhase === item.compactPhase && candidate.text === item.text) : null);
+          if (existing) continue;
+          appendChangedIndices.add(priorIndex);
+          continue;
+        }
+        if (alreadyAppend) continue;
+        appendChangedIndices.add(priorIndex);
+      }
+    }
     let restoredStreaming = false;
     for (let priorIndex = 0; priorIndex < priorItems.length; priorIndex += 1) {
       const item = priorItems[priorIndex];
       if (!item) continue;
       if (appendToolIndices.has(priorIndex) || appendInputIndices.has(priorIndex)
           || appendApprovalIndices.has(priorIndex) || appendUserIndices.has(priorIndex)
-          || appendReasoningIndices.has(priorIndex)) {
+          || appendReasoningIndices.has(priorIndex) || appendChangedIndices.has(priorIndex)) {
         lane.items.push({ ...item });
         continue;
       }
@@ -2030,10 +2205,12 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
   const visibleMergedStarts = mergedUserStarts.filter(event => !sendErrorIds.has(String(event.turn_id)));
   const hydratedUserTexts = lane.items.filter(item => item && item.type === 'user').map(item => item.text);
   const hydratedUserCount = hydratedUserTexts.length;
-  const alignmentStarts = hydratedUserCount === visibleMergedStarts.length ? visibleMergedStarts : mergedUserStarts;
-  // Map prior local starts to hydrated user bubbles by the local user bubble text
-  // first (covers partial saved transcripts that only carry the latest turn),
-  // then fall back to the start-order alignment.
+  const orderedStarts = hydratedUserCount === mergedUserStarts.length ? mergedUserStarts : visibleMergedStarts;
+  const fetchedStartsInOrder = orderedStarts.filter(event => fetchedStartIds.has(String(event.turn_id)));
+  const localStartsInOrder = orderedStarts.filter(event => !fetchedStartIds.has(String(event.turn_id)));
+  // Map prior local starts to the local user bubble text so partial saved
+  // transcripts (latest turn only) still align; local indices may only use
+  // hydrated slots not claimed by fetched starts.
   const priorUserTexts = priorItems.filter(item => item && item.type === 'user').map(item => item.text);
   const priorSendErrorIds = sendErrorTurnIds(priorTimeline);
   const priorVisibleStarts = priorTimeline
@@ -2045,26 +2222,57 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       priorStartTextByTurnId.set(String(event.turn_id), priorUserTexts[index]);
     });
   }
-  const claimedUserIndices = new Set();
+  const fetchedClaimedIndices = new Set();
+  const localIndexByTurnId = new Map();
+  if (hydratedUserCount === orderedStarts.length) {
+    orderedStarts.forEach((event, index) => {
+      if (fetchedStartIds.has(String(event.turn_id))) fetchedClaimedIndices.add(index);
+    });
+    localStartsInOrder.forEach(event => {
+      const position = orderedStarts.indexOf(event);
+      if (position >= 0 && position < hydratedUserCount && !fetchedClaimedIndices.has(position)) {
+        localIndexByTurnId.set(String(event.turn_id), position);
+      }
+    });
+  } else {
+    // Consume fetched-start positions first (prefix of hydrated users); only
+    // unmatched trailing local starts may map to remaining trailing slots.
+    const fetchedCount = Math.min(fetchedStartsInOrder.length, hydratedUserCount);
+    for (let index = 0; index < fetchedCount; index += 1) fetchedClaimedIndices.add(index);
+    const trailingSlots = [];
+    for (let index = fetchedCount; index < hydratedUserCount; index += 1) trailingSlots.push(index);
+    const usedSlots = new Set();
+    const unresolvedLocals = [];
+    for (const event of localStartsInOrder) {
+      const turnKey = String(event.turn_id);
+      const priorText = priorStartTextByTurnId.get(turnKey);
+      let chosen = -1;
+      if (priorText != null) {
+        chosen = trailingSlots.find(slot => !usedSlots.has(slot)
+          && sameUserBubbleText(hydratedUserTexts[slot], priorText)) ?? -1;
+      }
+      if (chosen >= 0) {
+        usedSlots.add(chosen);
+        localIndexByTurnId.set(turnKey, chosen);
+      } else {
+        unresolvedLocals.push(event);
+      }
+    }
+    if (unresolvedLocals.length > 0) {
+      const available = trailingSlots.filter(slot => !usedSlots.has(slot));
+      const pairCount = Math.min(unresolvedLocals.length, available.length);
+      for (let offset = 0; offset < pairCount; offset += 1) {
+        const event = unresolvedLocals[unresolvedLocals.length - pairCount + offset];
+        const slot = available[available.length - pairCount + offset];
+        localIndexByTurnId.set(String(event.turn_id), slot);
+      }
+    }
+  }
   for (const event of mergedUserStarts) {
     if (fetchedStartIds.has(String(event.turn_id))) continue;
-    const priorText = priorStartTextByTurnId.get(String(event.turn_id));
-    let index = -1;
-    if (priorText != null) {
-      index = hydratedUserTexts.findIndex((text, candidateIndex) => (
-        !claimedUserIndices.has(candidateIndex) && text === priorText
-      ));
-    }
-    if (index < 0) {
-      index = alignmentStarts.findIndex(candidate => String(candidate.turn_id) === String(event.turn_id));
-      if (index >= hydratedUserCount) index = -1;
-    }
-    if (index >= 0 && !claimedUserIndices.has(index)) {
-      event.ui_turn_index = index;
-      claimedUserIndices.add(index);
-    } else {
-      delete event.ui_turn_index;
-    }
+    const turnKey = String(event.turn_id);
+    if (localIndexByTurnId.has(turnKey)) event.ui_turn_index = localIndexByTurnId.get(turnKey);
+    else delete event.ui_turn_index;
   }
   // Re-key an in-flight optimistic send across hydration: notice snapshots get
   // the surviving/hydrated item ids, the optimistic start id is kept only if
@@ -2181,83 +2389,119 @@ export async function replayNativePendingApprovals({ lane, sessionId, fetchPendi
 }
 
 /// Native session open hydration: fetch the SavedSession and timing timeline in
-/// parallel, THEN read a fresh get_pending_user_inputs snapshot so events that
-/// arrived during load_session are reflected in the registry read. The terminal
-/// generation fence (approvalReplayTerminalSeq) and session request guard are
-/// re-checked after the final await; hydrate + pending/busy replay run in one
-/// synchronous block with no intervening await so the snapshot cannot go stale.
+/// parallel, then read a fresh get_pending_user_inputs snapshot (with one retry
+/// on failure). Live events arriving during either await are preserved via the
+/// snapshot baseline; when a terminal fence fires before a live new turn the
+/// pending registry is re-read so stale pre-fence questions are not replayed.
+async function readPendingUserInputs(invoke, sessionId) {
+  try {
+    return await invoke('get_pending_user_inputs', { sessionId });
+  } catch {
+    try {
+      return await invoke('get_pending_user_inputs', { sessionId });
+    } catch {
+      return null;
+    }
+  }
+}
+
+function reconcileNativeSnapshotBusy({
+  pendingState, liveChanged, liveTerminalObserved, liveAfterTerminal, liveStateActive, liveBusyNow,
+}) {
+  if (pendingState == null) {
+    // Keep hydrate's hadLiveTurn fallback, plus materialize persisted open waits
+    // conservatively when the pending registry could not be read.
+    return liveChanged
+      ? (liveTerminalObserved && !liveAfterTerminal ? false : (liveStateActive || liveBusyNow))
+      : null;
+  }
+  if (!liveChanged) {
+    return typeof pendingState.busy === 'boolean' ? pendingState.busy : null;
+  }
+  // Any live event during the load (start, delta, tool, optimistic append,
+  // terminal) is newer than the pending snapshot. Only an observed terminal
+  // with no later live activity may force idle; otherwise trust a live lane.
+  if (liveTerminalObserved && !liveAfterTerminal) return false;
+  if (liveStateActive || liveBusyNow) return true;
+  if (!liveTerminalObserved && typeof pendingState.busy === 'boolean') return pendingState.busy;
+  return false;
+}
+
+function replayPendingNativeQuestions(lane, pendingState, sessionId) {
+  if (!pendingState) return;
+  (pendingState.pending || []).forEach(request => {
+    if (!request || !request.id) return;
+    const existing = lane.items.find(item => (
+      item && item.type === 'user_input' && item.toolCallId === request.id
+    ));
+    if (existing && (existing.resolved === true || existing.cardState === 'cancelled')) return;
+    applyNativeChatEvent(lane, 'chat:user_input_required', {
+      session_id: sessionId,
+      id: request.id,
+      questions: request.questions,
+    });
+  });
+  if (pendingState.busy && !lane.busy) {
+    lane.busy = true;
+    if (!lane.thinking || !lane.thinking.active) {
+      lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
+    }
+  }
+}
+
 export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language, invoke, isStale, authoritative = false }) {
+  if (authoritative === true) markNativeLaneAuthoritativeReload(lane);
+  const effectiveAuthoritative = lane.needsAuthoritativeReload === true;
   const startTurnSeq = lane.turnSeq || 0;
   const startTerminalSeq = lane.approvalReplayTerminalSeq || 0;
+  const startEventEpoch = lane.eventEpoch || 0;
+  const liveBaseline = captureNativeLaneLiveBaseline(lane);
   const [saved, sessionTimeline] = await Promise.all([
     invoke('load_session', { id: sessionId, setActive: false }),
     invoke('get_session_timeline', { sessionId }).catch(() => []),
   ]);
   if (typeof isStale === 'function' && isStale()) return { stale: true };
   const terminalFence = lane.approvalReplayTerminalSeq || 0;
-  const readPending = async () => {
-    try {
-      return await invoke('get_pending_user_inputs', { sessionId });
-    } catch {
-      // One immediate retry before declaring the pending registry unavailable;
-      // a failed read must not be treated as authoritative idle.
-      try {
-        return await invoke('get_pending_user_inputs', { sessionId });
-      } catch {
-        return null;
-      }
-    }
-  };
-  const pendingState = await readPending();
+  let effectivePendingState = await readPendingUserInputs(invoke, sessionId);
   if (typeof isStale === 'function' && isStale()) return { stale: true };
   const fenceChanged = (lane.approvalReplayTerminalSeq || 0) !== terminalFence;
-  const liveLifecycleChanged = (lane.turnSeq || 0) !== startTurnSeq
-    || (lane.approvalReplayTerminalSeq || 0) !== startTerminalSeq;
+  const liveTerminalObserved = (lane.approvalReplayTerminalSeq || 0) !== startTerminalSeq;
+  const liveChanged = (lane.turnSeq || 0) !== startTurnSeq
+    || liveTerminalObserved
+    || (lane.eventEpoch || 0) !== startEventEpoch;
+  const liveAfterTerminal = (lane.eventEpoch || 0) > (lane.lastTerminalEpoch || 0);
+  const liveStateActive = nativeLaneLiveStateActive(lane);
   const liveBusyNow = Boolean(lane.busy || lane.streamId);
-  const pendingUnavailable = pendingState == null;
-  let busyOption = null;
-  if (pendingUnavailable) {
-    // Keep hydrate's hadLiveTurn fallback, plus materialize persisted open waits
-    // conservatively when the pending registry could not be read.
-    busyOption = liveLifecycleChanged ? liveBusyNow : null;
-  } else if (liveLifecycleChanged) {
-    // Live start/terminal events during the load are newer than the pending
-    // snapshot: a stale busy=false must not clear a live new turn, and a stale
-    // busy=true must not stick after a start-then-done sequence.
-    busyOption = liveBusyNow;
-  } else if (typeof pendingState.busy === 'boolean') {
-    busyOption = pendingState.busy;
+  const liveOpenBeforeHydrate = liveTerminalObserved
+    ? (liveAfterTerminal || liveStateActive)
+    : (liveChanged ? (liveStateActive || liveBusyNow || Boolean(lane.busy)) : Boolean(lane.busy));
+  // A terminal fence followed by a live new turn must not replay a stale
+  // pre-fence pending request; re-read the fresh registry after the fence.
+  if (effectivePendingState && fenceChanged && liveOpenBeforeHydrate) {
+    effectivePendingState = await readPendingUserInputs(invoke, sessionId);
+    if (typeof isStale === 'function' && isStale()) return { stale: true };
   }
+  const pendingUnavailable = effectivePendingState == null;
+  const busyOption = reconcileNativeSnapshotBusy({
+    pendingState: effectivePendingState, liveChanged, liveTerminalObserved, liveAfterTerminal, liveStateActive, liveBusyNow,
+  });
   hydrateNativeLane(lane, saved, sessionTimeline || [], {
     language,
     busy: busyOption,
-    authoritative,
+    authoritative: effectiveAuthoritative,
     pendingUnavailable,
+    liveBaseline,
   });
-  // Replay fresh pending question requests. When a terminal fence fired, only
-  // replay when a genuinely live turn is still open afterwards; stale questions
-  // from the terminated turn are suppressed (a live new turn may hold a fresh
-  // request that was not delivered as an event).
-  const shouldReplayPending = Boolean(pendingState) && (!fenceChanged || lane.busy);
-  if (shouldReplayPending) {
-    (pendingState.pending || []).forEach(request => {
-      if (!request || !request.id) return;
-      const existing = lane.items.find(item => (
-        item && item.type === 'user_input' && item.toolCallId === request.id
-      ));
-      if (existing && (existing.resolved === true || existing.cardState === 'cancelled')) return;
-      applyNativeChatEvent(lane, 'chat:user_input_required', {
-        session_id: sessionId,
-        id: request.id,
-        questions: request.questions,
-      });
-    });
-    if (pendingState.busy && !lane.busy) {
-      lane.busy = true;
-      if (!lane.thinking || !lane.thinking.active) {
-        lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
-      }
-    }
-  }
-  return { stale: false, lane, saved, pendingState, fenceChanged, pendingUnavailable };
+  lane.needsAuthoritativeReload = false;
+  const shouldReplayPending = Boolean(effectivePendingState) && (!fenceChanged || lane.busy);
+  if (shouldReplayPending) replayPendingNativeQuestions(lane, effectivePendingState, sessionId);
+  return {
+    stale: false,
+    lane,
+    saved,
+    pendingState: effectivePendingState,
+    fenceChanged,
+    pendingUnavailable,
+    authoritative: effectiveAuthoritative,
+  };
 }
