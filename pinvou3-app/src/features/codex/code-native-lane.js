@@ -2004,12 +2004,38 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     let hydratedCursor = 0;
     let lastMatchedPriorIndex = -1;
     const matchedPriorUser = Array.from({ length: priorItems.length }, () => false);
+    const fetchedUserStarts = fetchedTimeline.filter(event => event && event.event === 'user_start' && event.turn_id);
+    const fetchedUserTurnTerminalTs = fetchedUserStarts.map(start => {
+      const turnId = String(start.turn_id);
+      let latest = null;
+      for (const event of fetchedTimeline) {
+        if (!event || String(event.turn_id || '') !== turnId) continue;
+        const timestamp = Number(event.timestamp);
+        if (!Number.isFinite(timestamp)) continue;
+        const terminal = event.event === 'assistant_done'
+          || event.event === 'model_recovery_terminal'
+          || (event.event === 'model_recovery' && event.model_recovery
+            && event.model_recovery.state && event.model_recovery.state !== 'waiting');
+        if (!terminal) continue;
+        if (latest == null || timestamp > latest) latest = timestamp;
+      }
+      return latest;
+    });
+    const fetchedUserStartsAligned = fetchedUserStarts.length === hydratedUserIndices.length;
     for (let priorIndex = 0; priorIndex < priorItems.length; priorIndex += 1) {
       const priorUser = priorItems[priorIndex];
       if (!priorUser || priorUser.type !== 'user') continue;
       for (let cursor = hydratedCursor; cursor < hydratedUserIndices.length; cursor += 1) {
         const hydratedItem = lane.items[hydratedUserIndices[cursor]];
         if (matchedHydratedUsers.has(cursor) || !sameUserBubbleText(hydratedItem.text, priorUser.text)) continue;
+        // A repeated prompt (e.g. "continue") sent after an older turn that
+        // already terminated before this optimistic send is a new turn, not
+        // the same bubble: keep it as a trailing live user instead of merging
+        // it into the closed saved turn (which would lose the old turn's error).
+        if (priorUser.localEchoTs != null && fetchedUserStartsAligned) {
+          const terminalTs = fetchedUserTurnTerminalTs[cursor];
+          if (terminalTs != null && terminalTs < priorUser.localEchoTs - 1000) continue;
+        }
         matchedHydratedUsers.add(cursor);
         hydratedCursor = cursor + 1;
         lastMatchedPriorIndex = priorIndex;
@@ -2455,6 +2481,7 @@ export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language,
   const startTurnSeq = lane.turnSeq || 0;
   const startTerminalSeq = lane.approvalReplayTerminalSeq || 0;
   const startEventEpoch = lane.eventEpoch || 0;
+  const startOptimisticActive = Boolean(lane.optimisticRecoveryUndo);
   const liveBaseline = captureNativeLaneLiveBaseline(lane);
   const [saved, sessionTimeline] = await Promise.all([
     invoke('load_session', { id: sessionId, setActive: false }),
@@ -2466,7 +2493,8 @@ export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language,
   if (typeof isStale === 'function' && isStale()) return { stale: true };
   const fenceChanged = (lane.approvalReplayTerminalSeq || 0) !== terminalFence;
   const liveTerminalObserved = (lane.approvalReplayTerminalSeq || 0) !== startTerminalSeq;
-  const liveChanged = (lane.turnSeq || 0) !== startTurnSeq
+  const liveChanged = startOptimisticActive
+    || (lane.turnSeq || 0) !== startTurnSeq
     || liveTerminalObserved
     || (lane.eventEpoch || 0) !== startEventEpoch;
   const liveAfterTerminal = (lane.eventEpoch || 0) > (lane.lastTerminalEpoch || 0);

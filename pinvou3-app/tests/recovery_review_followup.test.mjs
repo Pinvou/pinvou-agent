@@ -1635,11 +1635,12 @@ test('V-P1-2 repeated user text during load never lets local start steal fetched
   const starts = result.lane.timeline.filter(event => event.event === 'user_start');
   const localStart = starts.find(event => String(event.turn_id).startsWith('ui_native_'));
   assert.ok(localStart);
-  assert.equal(localStart.ui_turn_index, undefined, 'local extra start never claims the fetched start slot');
+  assert.equal(localStart.ui_turn_index, 1, 'local start takes the new trailing slot, never the fetched start slot');
   const turns = projectNativeLane(result.lane, 'V1', { language: 'en' }).turns;
-  assert.equal(turns.length, 1);
+  assert.equal(turns.length, 2);
   assert.equal(turns[0].status, 'Interrupted', 'fetched turn keeps its terminal status');
   assert.ok(String(turns[0].error || '').includes('Rate limit exceeded: old'));
+  assert.equal(turns[1].userText, 'continue', 'repeated optimistic prompt stays a separate trailing turn');
 });
 
 test('V-P1-3 namespace fallback prefers open compatible lineage and fails open on ambiguous open', () => {
