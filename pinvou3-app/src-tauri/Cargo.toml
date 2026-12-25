@@ -457,7 +457,7 @@ tauri-runtime-wry = "=2.13.0"
 # cookie path is parse_display → DefaultStream::connect →
 # RustConnection::connect_to_stream_with_auth_info (see the linux_virtual
 # module docs for the verified recipe).
-x11rb = { version = "0.13", default-features = false }
+x11rb = { version = "0.14", default-features = false }
 
 # =============================================================================
 # Lint gates — hard-gate design: deny only lints with a measured zero
