@@ -449,6 +449,16 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
                 os.chdir(cwd)
             self.assertTrue(os.path.isdir(stale), "相对路径产物根不得被启动清扫")
 
+    def test_sweep_skips_filesystem_root_without_scanning(self):
+        # 对称钉:发布守卫拒绝文件系统根,启动清扫也必须整体跳过 —— 否则
+        # PINVOU3_SESSION_ARTIFACTS=/ 会通过清扫验证、扫描(乃至删除)根下的
+        # stage 目录。os.scandir 一旦被调用即失败:短路必须发生在扫描之前。
+        def forbidden_scandir(*args, **kwargs):
+            raise AssertionError("filesystem root must short-circuit before os.scandir")
+
+        with patch.object(os, "scandir", side_effect=forbidden_scandir):
+            server._sweep_stale_stage_dirs("/", now=time.time())
+
     def test_dangling_symlink_collision_takes_suffix(self):
         if os.name != "posix" or not hasattr(os, "symlink"):
             self.skipTest("symlink semantics required")

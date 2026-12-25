@@ -484,6 +484,18 @@ def test_sweep_does_not_follow_symlinked_root():
         assert os.path.isdir(stale), "相对路径产物根不得被启动清扫"
 
 
+@case("启动清扫: 文件系统根整体跳过,不触碰 os.scandir")
+def test_sweep_skips_filesystem_root_without_scanning():
+    # 对称钉:发布守卫拒绝文件系统根,启动清扫也必须整体跳过 —— 否则
+    # PINVOU3_SESSION_ARTIFACTS=/ 会通过清扫验证、扫描(乃至删除)根下的
+    # stage 目录。os.scandir 一旦被调用即失败:短路必须发生在扫描之前。
+    def _forbidden_scandir(*args, **kwargs):
+        raise AssertionError("filesystem root must short-circuit before os.scandir")
+
+    with patch.object(os, "scandir", side_effect=_forbidden_scandir):
+        server._sweep_stale_stage_dirs("/", now=time.time())
+
+
 @case("发布占位: 可见名被占时取后缀不覆盖已有产物")
 def test_publish_claim_takes_next_free_name():
     # 撞名发布的原子占位:可见名已被占用(含并发进程抢先)时不得覆盖,必须
