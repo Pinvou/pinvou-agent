@@ -5539,7 +5539,23 @@ function readModelsReadGeneration() { return pinvouSharedweb().readModelsReadGen
    // into an identity hit. The key is camelCase per Tauri's top-level
    // argument contract (TAURI.core.invoke does not rewrite keys); a
    // snake_case key decodes as absent and the native guard never fires.
-   await invoke("save_model", { model, editIntent: !!(options && options.editIntent) });
+   try {
+     await invoke("save_model", { model, editIntent: !!(options && options.editIntent) });
+   } catch (saveError) {
+     // Quarantine recovery (PR #1014 round-2): same recovery refresh as the
+     // tauri lane — the localized quarantine copy asks the user to reopen
+     // Settings and re-add from the model list, so refresh the models and
+     // settings best-effort before rethrowing the original refusal.
+     if (String((saveError && saveError.message) || saveError).includes("[refusal:settings_read_quarantined]")) {
+       try {
+         await loadModels();
+         await loadSettings();
+       } catch (reloadError) {
+         console.warn("[settings] model list refresh after quarantine refusal failed", reloadError);
+       }
+     }
+     throw saveError;
+   }
    if (options && options.deferRefresh) return { refresh: 'deferred' };
    // Chain-end verdict, same contract as the tauri lane (review P2, late
    // compound-save completion): an ACCEPTED reload-tail response is a

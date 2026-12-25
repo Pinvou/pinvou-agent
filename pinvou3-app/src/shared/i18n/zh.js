@@ -1187,21 +1187,23 @@ Object.assign(dictZh.uiSettingsDetail, {
   imageCapabilityTestResponseInterrupted:'测试响应中途中断，请检查网络后重试',
   imageCapabilityTestResponseTooLarge:'测试响应过大，无法完成检测',
   imageCapabilitySaveFailed:error=>`保存失败：${error}`,
-  // 后端拒绝保存时带出的机器可读分类（[refusal:<code>] 令牌，见
-  // src-tauri/src/app/commands/settings.rs）。键名即契约，改名须同步
-  // Rust 侧 SettingsRefusal::as_str。
+  // 后端拒绝保存时带出的机器可读分类（[refusal:<code>] 令牌）。SettingsRefusal
+  // 与 as_str 的线上拼写见 src-tauri/src/platform/prefs/mod.rs（模型保存命令在
+  // src-tauri/src/app/commands/settings.rs）。键名即契约，改名须同步 Rust 侧
+  // SettingsRefusal::as_str。
   modelSaveRefusals:{
     settings_read_degraded:'设置文件无法读取或解析，本次保存已被拒绝，原设置保持不变。请修复或移除 settings.json 后重试。',
-    settings_read_quarantined:'设置文件无法解析，已被移到别处保存（原文件内容已完整保留在其原位置旁）。本次保存已被拒绝。新增模型会正常保存到由默认值重建的全新设置文件中；但重建后已不存在的模型记录无法按原记录继续编辑。请关闭当前编辑器或弹层并重新打开设置，在模型列表中将其作为新模型重新添加（可参照隔离副本中的原值重新填写）。',
+    settings_read_quarantined:'设置文件无法解析，已被移到别处保存（原文件内容已完整保留在其原位置旁）。本次保存已被拒绝。新增模型会正常保存到由默认值重建的全新设置文件中；但重建后已不存在的模型记录无法按原记录继续编辑。请关闭当前编辑器或弹层并重新打开设置，在模型列表中将其作为新模型重新添加（可参照隔离副本中的原值重新填写）。如果重新打开设置后仍显示旧记录，请重启应用以重新加载模型列表。',
     duplicate_identity:'已存在模型 ID 和服务地址相同的模型。请编辑那条记录，或改用不同的模型 ID 或服务地址。',
-    credential_read_failed:'无法从凭据存储中读取原有凭据，已拒绝保存，已保存的配置保持不变。',
+    credential_read_failed:'无法从凭据存储中读取已存储的凭据，已拒绝保存，已保存的配置保持不变。',
     keyring_unreachable:'系统钥匙串不可用，无法确认或写入凭据，已拒绝保存，已保存的配置保持不变。',
     credential_store_unavailable:'凭据存储不可用，无法安全保存凭据，本次保存已被拒绝，原有设置保持不变。请解锁或修复凭据存储（或切换至文件后端）后重试。',
-    credential_write_failed:'凭据写入存储失败（可能是磁盘空间不足、权限不足或凭据存储错误）。本次保存已被拒绝，已保存的配置保持不变。请检查磁盘空间和凭据存储目录权限后重试。',
-    settings_write_failed:'设置文件写入失败（可能是文件锁文件无法创建或打开、磁盘空间不足或权限不足）。本次保存已被拒绝，已保存的配置保持不变。请检查磁盘空间以及设置文件和锁文件的权限后重试。',
-    record_removed_during_edit:'正在编辑的模型已被删除。请重新打开模型列表并编辑当前记录。',
-    converted_stock_identity_occupied:'规范化后，默认模型的身份已被另一个模型占用。请改用不同的服务地址或模型名称。',
-    destination_identity_occupied:'规范化后的目标身份已被另一个模型占用。请改用不同的服务地址或模型名称。',
+    credential_write_failed:'凭据写入存储失败（可能是磁盘空间不足、权限不足，或凭据存储损坏、过大，或钥匙串格式/大小错误）。本次保存已被拒绝，已保存的配置保持不变。请检查磁盘空间和凭据存储目录权限后重试。',
+    settings_write_failed:'设置文件写入失败（可能是锁文件无法创建、打开或加锁失败、磁盘空间不足或权限不足）。本次保存已被拒绝，已保存的配置保持不变。请检查磁盘空间以及 settings.json 及其锁文件的权限后重试。',
+    record_removed_during_edit:'正在编辑的模型已被删除。请重新打开模型列表并编辑当前记录，或作为新模型重新添加。',
+    converted_stock_identity_occupied:'规范化后，默认模型的身份已被另一个模型占用。请改用不同的服务地址或模型 ID。',
+    destination_identity_occupied:'规范化后的目标身份已被另一个模型占用。请改用不同的服务地址或模型 ID。',
+    credential_recovery_failed:'本次保存已被拒绝，但还原原有凭据也失败了，保存的设置与凭据存储可能不一致。请检查日志并修复或重新录入凭据后再重试。',
   },
   visionModelProbing:'正在测试图片能力…',
   visionModelProbeError:summary=>`该模型未能通过图片识别探测，无法作为视觉模型，请检查模型配置后重试${summary ? `：${summary}` : ''}`,

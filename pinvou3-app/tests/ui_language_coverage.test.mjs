@@ -1095,6 +1095,8 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   // the key-parity census above. zh/ja must actually DIFFER from en for
   // every refusal key and the floor copy (en trivially matches itself; the
   // check targets the other two languages).
+  const zhRefusals = dict.zh.uiSettingsDetail.modelSaveRefusals;
+  const jaRefusals = dict.ja.uiSettingsDetail.modelSaveRefusals;
   for (const lang of ['zh', 'ja']) {
     const localizedRefusals = dict[lang].uiSettingsDetail.modelSaveRefusals;
     const englishRefusals = dict.en.uiSettingsDetail.modelSaveRefusals;
@@ -1110,6 +1112,21 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
       `${lang} saveModelUnknownError must be translated, not pasted English`,
     );
   }
+  // Round-2 review (item 7): differing from en alone lets a zh==ja paste
+  // pass (ESLint duplicate detection is a mitigation, not a census). Require
+  // zh and ja to differ from each other too for every refusal key and the
+  // floor copy.
+  const crossLocaleSame = wireCodes.filter((code) => zhRefusals[code] === jaRefusals[code]);
+  assert.deepEqual(
+    crossLocaleSame,
+    [],
+    `zh and ja modelSaveRefusals copy must differ from each other as well as from en (zh === ja: ${crossLocaleSame.join(', ') || '—'})`,
+  );
+  assert.notEqual(
+    dict.zh.uiSettingsDetail.saveModelUnknownError,
+    dict.ja.uiSettingsDetail.saveModelUnknownError,
+    'zh and ja saveModelUnknownError must differ from each other',
+  );
   // The composer's reasoning-effort save consumes the SAME save_model
   // command and its web-lane rejections arrive as Error objects carrying
   // the raw token — pin the localization wiring so the machine token can
@@ -1143,14 +1160,25 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   const bodyWiring = [...settingsViewWiring.matchAll(/saveFailureBody\(settingsCopy, e\)/g)].length;
   assert.equal(
     bodyWiring,
-    3,
-    'all three endpoint-add body sites (batch reason join + two single-row notices) must classify through saveFailureBody with the uiSettingsDetail container — a raw e.message or bare-map revert would leak the machine token and English log prose into zh/ja',
+    1,
+    'the batch partial reason join must classify through saveFailureBody with the uiSettingsDetail container — a raw e.message or bare-map revert would leak the machine token and English log prose into zh/ja',
+  );
+  const reloadFailureWiring = [...settingsViewWiring.matchAll(/saveFailureBody\(settingsCopy, reloadFailure, settingsCopy\.modelsListRefreshDegraded\)/g)].length;
+  assert.equal(
+    reloadFailureWiring,
+    1,
+    'the reload-only batch failure must localize through saveFailureBody with the refresh-degraded fallback so a raw token/prefix never leaks and an empty rejection does not render the model-save generic copy inside the refresh template',
+  );
+  assert.doesNotMatch(
+    settingsViewWiring,
+    /imageCapabilitySaveFailed\(\s*saveFailureBody/,
+    'endpoint-add notices must not wrap saveFailureBody in imageCapabilitySaveFailed again — that double-wraps the floor and prefixes classified refusals with "Save failed:" (round-2 review item 4)',
   );
   const textWiring = [...settingsViewWiring.matchAll(/saveFailureText\(settingsCopy, /g)].length;
   assert.equal(
     textWiring,
-    2,
-    'the form-save and local-row-add error banners must render through saveFailureText with the uiSettingsDetail container',
+    4,
+    'the form-save banner, local-row-add banner, and both endpoint-add failure notices must render through saveFailureText with the uiSettingsDetail container',
   );
   // Round-6 review R1 (composed on the round-11 base): an Error('')/null
   // rejection must never render as the literal "Error"/"null" or vanish —
