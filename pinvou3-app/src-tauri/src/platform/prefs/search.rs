@@ -145,6 +145,27 @@ impl SearchPrefs {
             .map(ToString::to_string)
     }
 
+    /// Fold the legacy top-level `api_key` wire field into the active
+    /// provider's `credentials` entry as a Replace (mirroring the late
+    /// `prepare_prefs_for_save` conversion) and clear the top-level field
+    /// before credential capture/sanitization runs. An explicit map entry
+    /// for that provider is therefore replaced by the legacy top-level key
+    /// under the same Replace action the late migration would apply.
+    pub fn promote_legacy_top_level_api_key(&mut self) {
+        let key = self.normalized_api_key();
+        if let Some(key) = key {
+            if self.provider.supports_api_key() {
+                let credential = self
+                    .credentials
+                    .entry(self.provider)
+                    .or_insert_with(SearchCredential::default);
+                credential.api_key = key;
+                credential.credential_action = Some(CredentialEditAction::Replace);
+            }
+        }
+        self.api_key = None;
+    }
+
     pub fn normalize(&mut self) {
         self.api_key = None;
         if self.enabled_providers.is_empty() {

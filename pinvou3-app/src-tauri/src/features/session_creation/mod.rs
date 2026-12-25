@@ -337,20 +337,58 @@ struct CreatedSession {
 /// the unknown-model rejection — the fail-fast that prevents a session
 /// pinned to a nonexistent saved model — is unit-testable without a live
 /// engine pool). An explicit empty/blank id means "app default", matching
-/// the panel's creation path.
+/// the panel's creation path. The default is a closure and is invoked ONLY
+/// for the blank-id arm (review P2 @9df2a253b): the default read goes
+/// through `UserPrefs::load()`, whose quarantine side effect on a malformed
+/// settings file would defeat the read-only validator above when the
+/// caller supplied an id — the validator would then see a missing file,
+/// start from defaults, and turn a configured custom model into a
+/// permanent unknown-model error instead of the degraded-read diagnosis.
 fn resolve_creation_model(
-    default: (String, Option<String>),
+    default: impl FnOnce() -> (String, Option<String>),
     model_id: Option<&str>,
 ) -> std::result::Result<(String, Option<String>), String> {
     match model_id.map(str::trim) {
         Some(id) if !id.is_empty() => {
-            let prefs = UserPrefs::load();
+            // Parse/schema degradation is permanent for this payload and uses
+            // the `"settings read degraded"` marker. A non-NotFound IO error is
+            // transient and must NEVER match `is_permanent_creation_error` so
+            // the spool watcher spends its retry budget instead of poisoning
+            // the request on attempt 1. Only a clean Missing read (no
+            // quarantine evidence) keeps the synthesized-defaults lookup;
+            // post-quarantine absence is retryable and must NOT look up custom
+            // model ids against defaults (which would poison them on attempt 1
+            // via the "does not match a saved model" permanent marker).
+            let prefs = match UserPrefs::load_for_validation_detail() {
+                crate::platform::prefs::SettingsValidationLoad::Loaded(prefs) => *prefs,
+                crate::platform::prefs::SettingsValidationLoad::Missing => {
+                    if crate::platform::prefs::scheduled_quarantine_evidence_present() {
+                        return Err(
+                            "settings store is recovering from quarantine; retry shortly once settings are saved or the app restarts so saved models can be verified again"
+                                .to_string(),
+                        );
+                    }
+                    UserPrefs::defaults_for_validation()
+                }
+                crate::platform::prefs::SettingsValidationLoad::Degraded => {
+                    return Err(
+                        "settings read degraded: the existing settings file could not be read or parsed; model_id cannot be verified against the saved models"
+                            .to_string(),
+                    );
+                }
+                crate::platform::prefs::SettingsValidationLoad::IoError(_) => {
+                    return Err(
+                        "settings temporarily unreadable (io error); retry shortly — model_id cannot be verified against the saved models"
+                            .to_string(),
+                    );
+                }
+            };
             let Some(saved) = prefs.model_by_id(id) else {
                 return Err(format!("model_id '{id}' does not match a saved model"));
             };
             Ok((saved.model.clone(), Some(saved.id.clone())))
         }
-        _ => Ok(default),
+        _ => Ok(default()),
     }
 }
 
@@ -512,8 +550,11 @@ impl SessionCreator for PoolCreator<'_> {
             }
             _ => None,
         };
+        // The default resolves lazily (review P2): evaluating it eagerly
+        // would quarantine a malformed settings file BEFORE the read-only
+        // validator ran, even when the caller supplied a model id.
         let (model, model_id) = resolve_creation_model(
-            self.pool.default_model_for_new_session(),
+            || self.pool.default_model_for_new_session(),
             input.model_id.as_deref(),
         )?;
         let workspace = binding
@@ -1258,8 +1299,9 @@ fn is_permanent_creation_error(error: &str) -> bool {
     if error.starts_with(WORKSPACE_WORDING_TRANSIENT) {
         return false;
     }
-    const PERMANENT_MARKERS: [&str; 3] = [
+    const PERMANENT_MARKERS: [&str; 4] = [
         "does not match a saved model",
+        "settings read degraded",
         WORKSPACE_WORDING_MUST,
         WORKSPACE_WORDING_NOT_FOUND,
     ];
@@ -2599,6 +2641,38 @@ pub(crate) fn spawn_session_creation_watcher(
 mod tests {
     use super::*;
     use crate::features::sessions::MAX_SESSIONS_PER_KIND;
+
+    #[test]
+    fn post_quarantine_missing_keeps_custom_model_id_spool_retryable() {
+        crate::platform::test_support::with_temp_home("session-post-quarantine-missing", || {
+            let settings = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            let evidence = settings.with_file_name("settings.json.corrupt-test-evidence");
+            std::fs::write(&evidence, b"{ old corrupt bytes }").unwrap();
+            assert!(!settings.exists());
+
+            let error = resolve_creation_model(
+                || ("stock-default".to_string(), None),
+                Some("my-custom-model"),
+            )
+            .expect_err("custom model id cannot be verified against rebuilt defaults");
+            assert!(
+                !is_permanent_creation_error(&error),
+                "post-quarantine absence must be retryable, not attempt-1 poison: {error}"
+            );
+            assert!(!error.contains("does not match a saved model"));
+
+            // Positive control: a clean first-run Missing without evidence
+            // keeps the prior unknown-model refusal for custom ids.
+            std::fs::remove_file(&evidence).unwrap();
+            let clean_missing_err = resolve_creation_model(
+                || ("stock-default".to_string(), None),
+                Some("my-custom-model"),
+            )
+            .expect_err("clean Missing defaults only carry stock default row");
+            assert!(is_permanent_creation_error(&clean_missing_err));
+        });
+    }
     use std::sync::Mutex as SyncMutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3378,6 +3452,12 @@ mod tests {
         assert!(is_permanent_creation_error(
             "model_id gpt-x does not match a saved model"
         ));
+        assert!(
+            is_permanent_creation_error(
+                "settings read degraded: the existing settings file could not be read or parsed; model_id cannot be verified against the saved models"
+            ),
+            "a degraded settings read is a permanent creation failure (retrying cannot parse the file)"
+        );
         for permanent in [
             "Workspace path must be absolute: rel/path",
             "Workspace path does not exist: /gone",
@@ -4972,7 +5052,8 @@ mod tests {
         })
         .unwrap();
         let default = ("app-default-model".to_string(), None);
-        let (model, model_id) = resolve_creation_model(default, Some("saved-model-1")).unwrap();
+        let (model, model_id) =
+            resolve_creation_model(|| default.clone(), Some("saved-model-1")).unwrap();
         assert_eq!(model, "deepseek-v4-pro");
         assert_eq!(model_id.as_deref(), Some("saved-model-1"));
     }
@@ -4986,18 +5067,181 @@ mod tests {
         let _home = TempHome::new();
         let default = ("app-default-model".to_string(), None);
         // Unknown id under a fresh home (no saved models): rejected with the
-        // named id, never silently defaulted.
-        let error = resolve_creation_model(default.clone(), Some("no-such-model")).unwrap_err();
+        // named id, never silently defaulted. The default closure must stay
+        // UNINVOKED on this arm (review P2 @9df2a253b: an eager default read
+        // quarantines a malformed settings file before the read-only
+        // validator runs).
+        let mut default_reads = 0;
+        {
+            let default = &default;
+            let error = resolve_creation_model(
+                || {
+                    default_reads += 1;
+                    default.clone()
+                },
+                Some("no-such-model"),
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("no-such-model") && error.contains("does not match a saved model"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            default_reads, 0,
+            "the supplied-id arm must not touch the default (its quarantine side effect defeats the validator)"
+        );
+        // Blank / whitespace / None all mean "app default" (the closure runs).
+        for blank in [Some("   "), Some(""), None] {
+            let (model, model_id) = resolve_creation_model(|| default.clone(), blank).unwrap();
+            assert_eq!(model, "app-default-model");
+            assert!(model_id.is_none());
+        }
+    }
+
+    /// Round-11 finding 9: a degraded read is a different fault from an
+    /// unknown model — "does not match a saved model" would misdirect the
+    /// caller toward fixing the id while settings.json itself is unreadable.
+    /// The degraded refusal must also leave the corrupt file untouched (the
+    /// validation probe never quarantines).
+    #[test]
+    fn resolve_creation_model_distinguishes_a_degraded_read_from_an_unknown_model() {
+        let _home = TempHome::new();
+        let settings = crate::platform::paths::settings_path();
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{ bad").unwrap();
+        let default = ("app-default-model".to_string(), None);
+        let error = resolve_creation_model(|| default.clone(), Some("no-such-model")).unwrap_err();
+        assert!(
+            error.contains("settings read degraded")
+                && !error.contains("does not match a saved model"),
+            "the degraded diagnosis must win over the unknown-model refusal: {error}"
+        );
+        assert!(
+            is_permanent_creation_error(&error),
+            "the degraded-settings refusal must poison on the first attempt, not burn retries: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{ bad",
+            "the validation probe must not touch the corrupt file"
+        );
+        assert!(
+            !std::fs::read_dir(settings.parent().unwrap())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("settings.json.corrupt-")
+                }),
+            "no quarantine copy may appear"
+        );
+
+        // A valid store keeps the unknown-model refusal.
+        std::fs::write(&settings, "{}").unwrap();
+        let error = resolve_creation_model(|| default.clone(), Some("no-such-model")).unwrap_err();
         assert!(
             error.contains("no-such-model") && error.contains("does not match a saved model"),
             "{error}"
         );
-        // Blank / whitespace / None all mean "app default".
-        for blank in [Some("   "), Some(""), None] {
-            let (model, model_id) = resolve_creation_model(default.clone(), blank).unwrap();
-            assert_eq!(model, "app-default-model");
-            assert!(model_id.is_none());
+    }
+
+    /// Non-NotFound IO errors (here mode 0000 PermissionDenied) must classify
+    /// as retryable, never as the permanent `"settings read degraded"` marker,
+    /// and a spool record carrying the refusal must stay pending rather than
+    /// being moved to `failed/` on attempt 1.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_io_error_retries_spool_without_attempt_one_poison() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _home = TempHome::new();
+        let store = store_with_requester();
+        let settings = crate::platform::paths::settings_path();
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{}").unwrap();
+        std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o000)).unwrap();
+        struct RestoreMode(std::path::PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
         }
+        let restore = RestoreMode(settings.clone());
+        if std::fs::read(&settings).is_ok() {
+            // Root / capability-enabled runner ignores mode 0000; restore and
+            // skip rather than assert a non-reproducible errno.
+            return;
+        }
+
+        assert!(matches!(
+            UserPrefs::load_for_validation_detail(),
+            crate::platform::prefs::SettingsValidationLoad::IoError(_)
+        ));
+        let default = ("app-default-model".to_string(), None);
+        let error = resolve_creation_model(|| default.clone(), Some("no-such-model")).unwrap_err();
+        assert!(error.contains("settings temporarily unreadable"), "{error}");
+        assert!(!error.contains("settings read degraded"), "{error}");
+        assert!(
+            !is_permanent_creation_error(&error),
+            "IO error wording must not match PERMANENT_MARKERS: {error}"
+        );
+
+        struct IoRefusalCreator;
+        impl SessionCreator for IoRefusalCreator {
+            async fn create(
+                &self,
+                input: CreateSessionInput,
+            ) -> std::result::Result<CreatedSession, String> {
+                let (model, model_id) = resolve_creation_model(
+                    || ("app-default-model".to_string(), None),
+                    input.model_id.as_deref(),
+                )?;
+                Ok(CreatedSession {
+                    id: format!("should-not-create-{model}"),
+                    title: format!("{model_id:?}"),
+                    first_message_delivered: None,
+                })
+            }
+        }
+
+        let notifier = StubNotifier::default();
+        let mut retries = RetryState::default();
+        let spool = write_spool(
+            "io99999",
+            &spool_record_json(&[("model_id", serde_json::json!("any-model"))]),
+        );
+        process_pending_spool(&IoRefusalCreator, &store, &notifier, &mut retries).await;
+        assert!(
+            spool.exists(),
+            "transient settings IO error must leave the spool file live for retry"
+        );
+        assert!(
+            !failed_dir().join("io99999.json").exists(),
+            "attempt-1 quarantine into failed/ must not happen for an IO error"
+        );
+        assert!(
+            retries.attempts.is_empty(),
+            "the outer drain's unreadable-settings feature gate pauses without spending budget"
+        );
+
+        // Drive `process_spool_file` directly to bypass the outer feature-switch
+        // drain pause and exercise the creator-error disposition itself: it
+        // must return `Processed::Retry` (never `Processed::Poison`) and leave
+        // the spool file live on disk rather than quarantining it.
+        let disposition =
+            process_spool_file(&spool, &IoRefusalCreator, &store, &notifier, &mut retries).await;
+        assert!(
+            matches!(disposition, Processed::Retry(ref error) if error.to_string().contains("settings temporarily unreadable")),
+            "settings IO error must map to Processed::Retry, got disposition without retry"
+        );
+        assert!(
+            spool.exists() && !failed_dir().join("io99999.json").exists(),
+            "Processed::Retry leaves the spool record live instead of quarantining it"
+        );
+        drop(restore);
     }
 
     /// Round-23 M2: headless `agentic_` sessions are the fourth unattended

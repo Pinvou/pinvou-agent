@@ -15,6 +15,98 @@ import qwenIcon from '../../brand-icons/qwen.svg';
 import tencentCloudIcon from '../../brand-icons/tencentcloud.svg';
 import xaiIcon from '../../brand-icons/xai.svg';
 
+// ASCII-only case fold, mirroring Rust `to_ascii_lowercase` / `eq_ignore_ascii_case`
+// at the provider-route and reasoning-contract gates below. A Unicode
+// `toLowerCase()` would fold the U+212A KELVIN homoglyph onto ASCII `k`
+// (e.g. `api.Kimi.com` / `Kimi-k3.1-pro`) while Rust keeps it distinct.
+const asciiLowercase = (text) => String(text).replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
+
+// Exact Rust `str::trim` edge set (round-38 review finding 6c): Unicode
+// White_Space per `char::is_whitespace` — U+0009..U+000D, U+0020, U+0085,
+// U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F, U+3000.
+// JS String.prototype.trim strips U+FEFF (BOM) but NOT U+0085 (NEL) — the
+// reverse of Rust on both cells. A `\s`-based strip would keep the
+// divergence (`\s` includes U+FEFF, excludes U+0085), so the set is spelled
+// out char by char. Local twin of endpoint-model-picker-logic.js
+// rustTrimText: this file must stay import-free for the vm harness.
+const RUST_TRIM_EDGE = '\t\n\u000B\u000C\r \u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000';
+const rustTrim = (value) => {
+  const text = String(value ?? '');
+  let start = 0;
+  let end = text.length;
+  while (start < end && RUST_TRIM_EDGE.includes(text.charAt(start))) start += 1;
+  while (end > start && RUST_TRIM_EDGE.includes(text.charAt(end - 1))) end -= 1;
+  return text.slice(start, end);
+};
+// Tail-only half of the Rust trim (str::trim_end): the same RUST_TRIM_EDGE
+// set — NOT ECMAScript \s, whose set differs both ways (U+0085 NEL is Rust
+// whitespace but outside \s; the BOM U+FEFF is \s but not Rust whitespace).
+// Local twin of the endpoint-model-picker-logic.js tail helper (this file
+// must stay import-free for the vm harness).
+const rustTrimEnd = (value) => {
+  const text = String(value ?? '');
+  let end = text.length;
+  while (end > 0 && RUST_TRIM_EDGE.includes(text.charAt(end - 1))) end -= 1;
+  return text.slice(0, end);
+};
+
+const stripTailSlashes = (text) => {
+  let end = text.length;
+  while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
+  return text.slice(0, end);
+};
+
+// Local twin of endpoint-model-picker-logic.js trimUrlTailEnd: tail half of
+// Rust `trim_url_tail`, alternating trailing slash and `rustTrimEnd` strips
+// until length stops shrinking. Index-only scan, O(N), no string copies.
+const trimUrlTailEnd = (text, end = text.length) => {
+  for (;;) {
+    const before = end;
+    while (end > 0 && text.charAt(end - 1) === '/') end -= 1;
+    while (end > 0 && RUST_TRIM_EDGE.includes(text.charAt(end - 1))) end -= 1;
+    if (end === before) return end;
+  }
+};
+
+// Local twin of endpoint-model-picker-logic.js stripChatCompletionsSuffixOnce:
+// one pass IS the fixpoint of Rust prefs/model.rs strip_chat_completions_suffix
+// (entry `rustTrim` + `trimUrlTailEnd` fixpoint, then per `/chat/completions`
+// strip the same `trimUrlTailEnd` fixpoint). Output is always non-whitespace/
+// non-slash terminated and free of trailing `/chat/completions`, so Once is
+// idempotent in one pass (this file must stay import-free for the vm harness).
+const stripChatCompletionsSuffixOnce = (value) => {
+  const text = rustTrim(value ?? '');
+  const suffix = '/chat/completions';
+  let end = trimUrlTailEnd(text);
+  while (end >= suffix.length && asciiLowercase(text.slice(end - suffix.length, end)) === suffix) {
+    end = trimUrlTailEnd(text, end - suffix.length);
+  }
+  return text.slice(0, end);
+};
+
+// Idempotent probe alias of stripChatCompletionsSuffixOnce: one pass already
+// reaches the full tail fixpoint (`" /"`, `"\u00A0/"` and exposed suffixes
+// included), matching Rust `canonical_url_key` over the normalized base_url.
+const stripChatCompletionsSuffixProbe = (value) => stripChatCompletionsSuffixOnce(value);
+// The foundation `is_bare_https_authority` comparison (prefs/mod.rs
+// `is_bare_https_authority_base_url`), hand-parser style like the
+// isExactHttpsRoute twin below: leading/trailing whitespace trimmed (the
+// Rust str::trim set), ALL trailing slashes trimmed, then the scheme and
+// the AUTHORITY — the whole remainder after the first `://`, exactly Rust's
+// split_once — compared with the ASCII case folded. No port strip and no
+// path inspection: an explicit `:443` spelling (the authority is
+// `host:443`, not `host`) or any path-bearing neighbor stays fail-closed.
+const isBareHttpsAuthorityBaseUrl = (baseUrl, expectedAuthority) => {
+  let normalized = rustTrim(String(baseUrl || ''));
+  let normalizedEnd = normalized.length;
+  while (normalizedEnd > 0 && normalized.charAt(normalizedEnd - 1) === '/') normalizedEnd -= 1;
+  normalized = normalized.slice(0, normalizedEnd);
+  const schemeSep = normalized.indexOf('://');
+  if (schemeSep === -1) return false;
+  return asciiLowercase(normalized.slice(0, schemeSep)) === 'https'
+    && asciiLowercase(normalized.slice(schemeSep + 3)) === asciiLowercase(expectedAuthority);
+};
+
 // ── 「添加模型」方案:模型快切 chip + 添加/编辑弹窗 ─────────────────
 // 各预设默认 baseUrl/model 模板(与 bridge/prefs.rs 对齐),添加模型时自动填充。
 // openai_compatible 为纯自定义模板,前端刻意不留默认地址/模型;Rust 侧的 OpenAI
@@ -425,11 +517,9 @@ const MODEL_CATALOG = {
       // refreshed 2026-11-06 — the bare kimi.com/code/docs host now 302s
       // to the chat homepage, the docs live at www.kimi.com/code/docs/
       // with content pages under /code/docs/kimi-code/);
-      // registered as an
-      // alias so saved configs classify into this group — note the alias
-      // only classifies; the exact-route K3 effort gate still pins
-      // api.kimi.com/coding/v1, so an overseas-host config gets no K3
-      // tiers until the base learns the new host.
+      // registered as an alias so saved configs classify into this group;
+      // the exact-route K3 effort gate accepts both api.kimi.com and the
+      // overseas api.kimi.ai alias (mirroring CodeWhale's exact route).
       endpointAliases: ['https://api.kimi.com/coding/v1/chat/completions', 'https://api.kimi.ai/coding/v1'],
       // kimi-for-coding is a stable alias whose underlying model rolls: it
       // became K2.8 Preview on 2026-09-11 (www.kimi.com/code/docs/kimi-code/models.html),
@@ -1807,13 +1897,15 @@ const MODEL_CATALOG = {
 
 const CLOUD_MODEL_PROVIDERS = MODEL_CATALOG.cloud;
 function normalizeEndpointUrl(value) {
-  const raw = String(value || '').trim();
+  const raw = rustTrim(value || '');
   if (!raw) return '';
-  return raw.replace(/\/+$/, ''); // eslint-disable-line sonarjs/super-linear-regex -- trailing-slash normalization; input is a user-entered URL of bounded length
+  // trim_url_tail + a second exposed-tail re-trim: a trailing slash strip can
+  // expose trailing whitespace (`"https://host/path /"`), which Rust re-trims
+  // on the next normalization/key pass.
+  return stripTailSlashes(rustTrimEnd(stripTailSlashes(raw)));
 }
 function normalizeOpenAiBaseUrl(value) {
-  const trimmed = normalizeEndpointUrl(value);
-  return trimmed.replace(/\/chat\/completions$/i, '');
+  return stripChatCompletionsSuffixProbe(value);
 }
 function providerBaseUrl(provider) {
   if (!provider) return '';
@@ -1841,9 +1933,9 @@ function findCloudProviderForModel(model) {
     const urls = [providerBaseUrl(provider), ...(provider.endpointAliases || [])]
       .map(url => {
         const normalized = provider.endpointMode === 'full_chat_completions' ? normalizeEndpointUrl(url) : normalizeOpenAiBaseUrl(url);
-        return normalized.toLowerCase();
+        return asciiLowercase(normalized);
       });
-    const compareBase = (provider.endpointMode === 'full_chat_completions' ? normalizeEndpointUrl(base) : normalizeOpenAiBaseUrl(base)).toLowerCase();
+    const compareBase = asciiLowercase(provider.endpointMode === 'full_chat_completions' ? normalizeEndpointUrl(base) : normalizeOpenAiBaseUrl(base));
     // Custom-kind groups are explicit opt-ins: a saved record only matches the
     // custom group whose preset it actually carries. URL-only matching would
     // re-route a record to a sibling custom group that happens to share the
@@ -2108,13 +2200,13 @@ const REASONING_EFFORT_TIERS = {
 // 日期快照 / gpt-5.3-codex 等模型时底座仍会注入多档 reasoning_effort，前端若
 // 返回 null 会隐藏切换，造成「后端注入、前端不可控」的不一致。
 function isOpenaiReasoningFamilyModel(model) {
-  const lower = String((model && model.model) || '').trim().toLowerCase();
+  const lower = rustTrim((model && model.model) || '').toLowerCase();
   return isOpenaiGpt55ApiModel(lower)
     || isOpenaiGpt56ApiModel(lower)
     || isOpenaiCodexModel(lower);
 }
 
-// Mirrors the model-id prefix half of bridge.rs `openai_responses_wire_model`:
+// Mirrors the model-id prefix half of `prefs::model::openai_responses_wire_model` (src-tauri/src/platform/prefs/model.rs):
 // GPT models for which the Responses API supports function calling under
 // OpenAI's official wording (Pinvou catalog ∩ Responses support, verified
 // 2026-09-29 against the per-model pages). A hit switches to the Responses
@@ -2125,7 +2217,7 @@ function isOpenaiReasoningFamilyModel(model) {
 // non-official record may show the Responses tier ladder while the engine
 // keeps the Chat wire. A mechanical test pins the two prefix sets equal.
 function isOpenaiResponsesWireModel(model) {
-  const lower = String((model && model.model) || '').trim().toLowerCase();
+  const lower = rustTrim((model && model.model) || '').toLowerCase();
   return lower.startsWith('gpt-6')
     || lower.startsWith('gpt-5.6')
     || lower.startsWith('gpt-5.5')
@@ -2192,37 +2284,79 @@ function hasOpenaiDateSnapshotSuffix(lower, prefix) {
 //    and is_exact_*_base_url). For compatible gateways / same-model
 //    misconfigurations the base fails closed (no injection), and the frontend
 //    falls back to generic tiers, aligned with the base behavior.
-// 对齐 bridge.rs `is_official_deepseek_base_url`：官方 DeepSeek 端点判定
-// (trim the trailing slash plus repeated /beta, /v1 suffixes, matching Rust
-// trim_end_matches' repeated-strip semantics, lowercased comparison).
+// Mirrors prefs/model.rs `deepseek_official_surface` (foundation-aligned
+// semantics after round-11 finding 5): official DeepSeek endpoint membership
+// follows the foundation canonical tables (DEEPSEEK_CANONICAL_NON_BETA_URLS
+// vs BETA_URLS) verbatim — normalization is trailing-slash strip + ASCII
+// lowercase fold only, with NO whitespace trim, NO :443 strip, and NO
+// /beta+/v1 suffix fixpoint (the old option-B fold was rescinded; the
+// foundation never treated those spellings as official — reopened duplicate
+// cells are tracked in #992). Membership is exactly three spellings (two on
+// the non-beta surface, one on beta; trailing-slash / ASCII case variants
+// included since folding precedes comparison): non-beta = {origin, /v1},
+// beta = {/beta} (beta is its own wire surface: beta/chat/completions keeps
+// function.strict and never folds onto origin). Every other spelling (:443,
+// /beta/v1, /v1/beta, whitespace/path variants) sits outside the official
+// family on both layers, and tier routing falls back to the preset arm
+// (:443 booking keys still fold onto origin/beta keys via raw-key default-port
+// omission — see the Rust gate and picker twin for residual notes).
+// The JS-only `/chat/completions` pre-strip stays (the Rust predicate is fed
+// by persistence layer `normalize_provider_metadata` which pre-strips that
+// suffix, and the identity probe probes the post-strip shape — consumers of
+// THIS function pass raw form input, so it must fold the same spellings,
+// REVIEW round-4). It runs the exact 1-pass fixpoint of Rust
+// strip_chat_completions_suffix (mirrored by stripChatCompletionsSuffixProbe
+// in endpoint-model-picker-logic.js): each iteration ASCII-lowercases only
+// the 17-char tail slice, and after each suffix strip re-runs the
+// `trim_url_tail` tail fixpoint (alternating trailing slashes and
+// `rustTrimEnd` whitespace until stable). Only a single-pass non-fixpoint
+// trim used to leave slash-exposed tail whitespace in the probe, missing
+// spellings like `/v1\n/chat/completions` or `" /"` and dropping tiers to the
+// preset fallback (round-10 982 P2-6 + review fixpoint finding). Behavioral
+// pins for this helper live in model_catalog_grouping; this file consumes
+// the union predicate (bridge provider()'s first arm returns deepseek for
+// both surfaces), while the beta-half predicate
+// isOfficialDeepSeekBetaBaseUrl lives only in the picker twin
+// (normalizeBaseUrlKey's Rust canonical_url_key arm order).
 // api.deepseeki.com is an unofficial domain (never listed in the official
 // documentation; the community reports it does not resolve,
 // deepseek-ai/awesome-deepseek-agent#311, checked 2026-09-11) and has been
 // removed.
+function deepseekOfficialSurface(baseUrl) {
+  // JS-only `/chat/completions` pre-strip (the raw Rust surface predicate only
+  // runs trim_end_matches('/')): the 1-pass fixpoint stripChatCompletionsSuffixProbe
+  // clears whitespace/slash-exposed tails (`" /"`, `"\u00A0/"`) to a true fixpoint
+  // before running the foundation's exact three-spelling membership check.
+  const routeProbe = stripChatCompletionsSuffixProbe(baseUrl);
+  const normalized = routeProbe.replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
+  if (normalized === 'https://api.deepseek.com' || normalized === 'https://api.deepseek.com/v1') {
+    return 'non-beta';
+  }
+  if (normalized === 'https://api.deepseek.com/beta') return 'beta';
+  return null;
+}
+// Union predicate — mirror of is_official_deepseek_base_url (surface.is_some()):
+// dispatch/provider folds hit on both the non-beta and beta halves.
 function isOfficialDeepseekBaseUrl(baseUrl) {
-  const normalized = String(baseUrl || '')
-    .trim()
-    .replace(/\/+$/, '') // eslint-disable-line sonarjs/super-linear-regex -- trailing-slash normalization; input is a user-entered URL of bounded length
-    .replace(/(?:\/beta)+$/, '')
-    .replace(/(?:\/v1)+$/, '')
-    .toLowerCase();
-  return normalized === 'https://api.deepseek.com';
+  return deepseekOfficialSurface(baseUrl) !== null;
 }
 
 // The base only routes tiered effort for moonshot/zai/minimax/xai via the
 // CodeWhale config routes (is_exact_direct_moonshot_k3_route / is_exact_kimi_code_k3_route /
 // is_exact_zai_tiered_effort_route / is_exact_minimax_m3_route / is_exact_xai_grok_4_6_route).
 // replicates the base `is_exact_https_route` comparison semantics: scheme and
-// host are ASCII case-insensitive while the path is case-
-// sensitive, and only one trailing slash is tolerated — no extra slash
-// stripping and no whole-string lowercasing (paths differing only by case are
-// adjacent routes, not official endpoints). For compatible gateways
-// misconfigured with the same model the base fails closed (no injection), and
-// the frontend narrows its tier exposure accordingly.
+// host are ASCII case-insensitive while the path is case-sensitive, all
+// trailing slashes are insignificant (`trim_end_matches('/')`) and no
+// whole-string lowercasing runs (paths differing only by case are adjacent
+// routes, not official endpoints). For compatible gateways misconfigured with
+// the same model the base fails closed (no injection), and the frontend
+// narrows its tier exposure accordingly.
 function isExactHttpsRoute(baseUrl, expectedAuthority, expectedPath) {
-  const trimmed = String(baseUrl || '').trim();
-  // 对齐底座 strip_suffix('/')：只去掉一个尾斜杠，剩下的斜杠仍参与 path 比较。
-  const normalized = trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
+  let normalized = rustTrim(String(baseUrl || ''));
+  // Mirror the foundation's trim_end_matches('/'): trailing slashes never count in the path compare.
+  let normalizedEnd = normalized.length;
+  while (normalizedEnd > 0 && normalized.charAt(normalizedEnd - 1) === '/') normalizedEnd -= 1;
+  normalized = normalized.slice(0, normalizedEnd);
   const schemeSep = normalized.indexOf('://');
   if (schemeSep === -1) return false;
   const scheme = normalized.slice(0, schemeSep);
@@ -2231,22 +2365,73 @@ function isExactHttpsRoute(baseUrl, expectedAuthority, expectedPath) {
   if (slash === -1) return false;
   const authority = authorityAndPath.slice(0, slash);
   const path = authorityAndPath.slice(slash + 1);
-  return scheme.toLowerCase() === 'https'
-    && authority.toLowerCase() === expectedAuthority.toLowerCase()
+  return asciiLowercase(scheme) === 'https'
+    && asciiLowercase(authority) === asciiLowercase(expectedAuthority)
     && path === expectedPath;
 }
 // Moonshot direct platform endpoint: the base provider.rs
 // is_exact_moonshot_platform_route accepts both the international
 // https://api.moonshot.ai/v1 and the China https://api.moonshot.cn/v1
-// (the Pinvou "Kimi China" group's default endpoint is the latter).
+// (the Pinvou "Kimi China" group's default endpoint is the latter) PLUS
+// the bare official hosts via is_bare_https_authority: the client
+// normalizes a version-less base URL by appending /v1, so a bare-host
+// configuration dials the same documented endpoint as its /v1 spelling
+// and rides the same K3 tiered route (the tui K3 gate consumes
+// moonshot_base_url_is_exact_direct_platform = this exact route).
+// Foundation mirror (is_exact_https_route + is_bare_https_authority):
+// path case-SENSITIVE on the /v1 arms — a differently-cased path is a
+// neighboring route there — while the bare arms fold scheme+authority
+// ASCII case over a pathless spelling only; explicit ports, other paths
+// and HTTP downgrades stay fail-closed in both arms.
 function isExactMoonshotPlatformBaseUrl(baseUrl) {
   return isExactHttpsRoute(baseUrl, 'api.moonshot.ai', 'v1')
-    || isExactHttpsRoute(baseUrl, 'api.moonshot.cn', 'v1');
+    || isExactHttpsRoute(baseUrl, 'api.moonshot.cn', 'v1')
+    || isBareHttpsAuthorityBaseUrl(baseUrl, 'api.moonshot.ai')
+    || isBareHttpsAuthorityBaseUrl(baseUrl, 'api.moonshot.cn');
 }
-// Kimi Code membership-plan endpoint: https://api.kimi.com/coding/v1 (bare
-// k3 / k3-256k)
+// Kimi Code membership-plan endpoint: https://api.kimi.com/coding/v1 or the
+// official overseas alias https://api.kimi.ai/coding/v1 (bare k3 / k3-256k;
+// mirrors CodeWhale is_exact_kimi_code_route — path case-sensitive, same
+// foundation family as the platform gate above).
 function isExactKimiCodeBaseUrl(baseUrl) {
-  return isExactHttpsRoute(baseUrl, 'api.kimi.com', 'coding/v1');
+  return isExactHttpsRoute(baseUrl, 'api.kimi.com', 'coding/v1')
+    || isExactHttpsRoute(baseUrl, 'api.kimi.ai', 'coding/v1');
+}
+// The APP-side vendor-own K3-family gate — mirror of
+// `is_official_kimi_route_base_url`
+// (src-tauri/src/platform/prefs/mod.rs). Round-11 finding 10 (backend
+// alignment): the gate no longer ASCII-lowercases the whole URL — it uses
+// the foundation `is_exact_https_route` comparison exactly (scheme +
+// authority ASCII case-insensitive, PATH case-sensitive, all trailing
+// slashes insignificant), the same semantics as the foundation-family twins
+// above. Round-10 (982 P2-5): the gate also mirrors the foundation's BARE
+// arms for the two moonshot platform hosts (`is_bare_https_authority`) —
+// a bare official host dials the same documented endpoint as its `/v1`
+// spelling — through the `isBareHttpsAuthorityBaseUrl` twin above, so a
+// bare-host K3.1 record attaches the contract exactly where the backend
+// drops the stored `off`. The six canonical routes: the direct-platform
+// hosts at `/v1` and bare, plus Kimi Code's
+// `https://api.kimi.com/coding/v1` and the official overseas alias
+// `https://api.kimi.ai/coding/v1` (the foundation grants the Kimi Code
+// hosts no bare arms). A mixed-case path spelling
+// (`https://Api.Kimi.AI/CODING/V1`) or any other path/port/HTTP neighbor
+// is OUTSIDE the family on BOTH sides — the backend never attaches the
+// K3 contract there, so the tier surface must not attach it either
+// (attaching hides the effort control while the engine passes a stored
+// value through — the one direction this surface must never drift). The
+// former whole-URL-lowercase FE twin
+// (round-38 finding 10) matched the gate's then-current code and was synced
+// to this shape when the backend folded to the foundation comparison.
+// This file must stay import-free for the vm harness; the gate set is
+// mechanically pinned against the Rust arms in
+// model_catalog_grouping.test.mjs (bare arms included).
+function isOfficialKimiRouteBaseUrl(baseUrl) {
+  return isExactHttpsRoute(baseUrl, 'api.moonshot.ai', 'v1')
+    || isExactHttpsRoute(baseUrl, 'api.moonshot.cn', 'v1')
+    || isBareHttpsAuthorityBaseUrl(baseUrl, 'api.moonshot.ai')
+    || isBareHttpsAuthorityBaseUrl(baseUrl, 'api.moonshot.cn')
+    || isExactHttpsRoute(baseUrl, 'api.kimi.com', 'coding/v1')
+    || isExactHttpsRoute(baseUrl, 'api.kimi.ai', 'coding/v1');
 }
 // z.ai first-party Chat endpoint (Coding Plan / standard platform / the Zhipu
 // open platform's standard host).
@@ -2263,7 +2448,9 @@ function isExactZaiChatBaseUrl(baseUrl) {
 // MiniMax first-party OpenAI Chat 端点（国际 api.minimax.io / 国内 api.minimaxi.com）。
 function isExactMinimaxChatBaseUrl(baseUrl) {
   return isExactHttpsRoute(baseUrl, 'api.minimax.io', 'v1')
-    || isExactHttpsRoute(baseUrl, 'api.minimaxi.com', 'v1');
+    || isExactHttpsRoute(baseUrl, 'api.minimaxi.com', 'v1')
+    || isBareHttpsAuthorityBaseUrl(baseUrl, 'api.minimax.io')
+    || isBareHttpsAuthorityBaseUrl(baseUrl, 'api.minimaxi.com');
 }
 // xAI official endpoint (base provider.rs is_exact_xai_platform_route):
 // https://api.x.ai/v1
@@ -2292,12 +2479,12 @@ function vendorReasoningProvider(vendor, model) {
   if (vendor === 'doubao' || vendor === 'volcengine') return 'volcengine';
   if (vendor === 'anthropic' || vendor === 'claude') return 'anthropic';
   if (vendor === 'xai' || vendor === 'grok') return 'xai'; // see reasoningEffortTiersForModel for exact-route tiers
-  // Official OpenAI vendor: a Responses wire hit (the GPT family) takes the
-  // openai_responses tier table; other reasoning families (codex etc. on the
-  // Chat route) keep the openai table; non-reasoning families get no tiers
-  // (null).
+  // Official OpenAI vendor: the GPT×Responses hit was resolved by the wire
+  // gate ABOVE the vendor arm (engine_route_provider order — see
+  // reasoningProviderForModel), so this arm answers the provider itself:
+  // reasoning families (codex etc. on the Chat route) keep the openai
+  // table; non-reasoning families get no tiers (null).
   if (vendor === 'openai') {
-    if (isOpenaiResponsesWireModel(model)) return 'openai_responses';
     return isOpenaiReasoningFamilyModel(model) ? 'openai' : null;
   }
   if (['qwen', 'tencent', 'gemini', 'google'].includes(vendor)) {
@@ -2389,20 +2576,59 @@ function expandIpv6(host) {
 }
 
 // 品悟 provider 判定（对齐 bridge.rs `provider()`：vendor 优先 + preset 兜底）。
+// Round-38 review (finding 6b): the arm order now mirrors the ENGINE
+// composite the same way savedModelEffectiveRoute books the identity —
+// engine_route_provider = uses_responses_wire() FIRST, provider() second
+// (bridge.rs). Concretely: ① the official DeepSeek base pins the provider
+// AND suppresses the Responses remap (responses_wire_suppressed), so the
+// early return covers both layers' guards; ② the openai_responses preset's
+// gate precedes any vendor fold (a claude stamp on it rides the Responses
+// wire — the explicit-`chat` sibling is the genuinely-Messages config, the
+// same ① the identity fold implements); ③ the GPT×Responses remap
+// (is_openai_route = the literal openai preset or openai vendor stamp)
+// also runs before the vendor fold; ④ only then does provider()'s vendor
+// arm apply; ⑤ and the preset fallback LAST — `local_vllm` is a preset
+// arm, AFTER the vendor fold, like every other preset (the former early
+// `local_vllm` return let a stale vendor stamp route a manual-local record
+// to vllm tiers while bridge.rs provider() resolved the vendor first).
+// The tier UI keeps the remap host-gateless on purpose (see
+// isOpenaiResponsesWireModel: the engine additionally gates on the
+// official host, and the FE showing the Responses ladder on other hosts is
+// the documented deliberate superset).
 function reasoningProviderForModel(model) {
   if (!model) return null;
   // 对齐 Rust provider() 优先级：官方 deepseek base_url 优先（即使 preset 是
   // openai_compatible 且无 vendor，只要指向官方 deepseek 端点即按 deepseek 暴露档位）。
   if (isOfficialDeepseekBaseUrl(model.base_url)) return 'deepseek';
-  const vendor = (model.vendor || '').trim().toLowerCase();
+  // REVIEW round-8 (review MAJOR follow-up): ASCII-only fold, like the Rust
+  // vendor route fold (prefs/mod.rs effective_route's to_ascii_lowercase and
+  // the picker twin's effectiveRouteKey vendor fold). Unicode toLowerCase
+  // turns a U+212A KELVIN homoglyph into 'k', so a `gro<K-212A>` vendor stamp
+  // exposed the xai tier table here while the backend kept the vendor
+  // unrecognized and rode the preset fallback — the same split class the
+  // round-7 ASCII fix closed one function away (pinned in
+  // model_catalog_grouping below). Inline copy, not the picker helper: this
+  // file must stay import-free for the vm harness (same constraint as the
+  // twin above). rustTrimText twin below mirrors provider()'s str::trim on
+  // the vendor stamp.
+  const vendor = rustTrim(model.vendor || '').replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
   const preset = model.preset || '';
-  if (preset === 'local_vllm') return 'vllm';
+  // Explicit per-record endpoint_mode wins before every derived arm, matching
+  // the engine's explicit_responses_mode/uses_responses_wire/provider chain.
+  const explicitMode = asciiLowercase(rustTrim(model.endpoint_mode ?? model.endpointMode ?? ''));
+  if (explicitMode === 'openai_responses') return 'openai_responses';
+  const responsesExplicitlyDisabled = ['chat', 'full_chat_completions', 'anthropic', 'anthropic_messages'].includes(explicitMode);
+  if (!responsesExplicitlyDisabled && preset === 'openai_responses') return 'openai_responses';
+  if (!responsesExplicitlyDisabled && (preset === 'openai' || vendor === 'openai') && isOpenaiResponsesWireModel(model)) {
+    return 'openai_responses';
+  }
   if (vendor) {
     const provider = vendorReasoningProvider(vendor, model);
     if (provider !== VENDOR_UNHANDLED) return provider;
     // 未知 vendor：继续走 preset 兜底（与 Rust provider() 的 vendor→preset 回退一致）。
   }
   switch (preset) {
+    case 'local_vllm': return 'vllm';
     case 'deepseek': return 'deepseek';
     case 'kimi': return 'moonshot';
     case 'glm': return 'zai';
@@ -2412,12 +2638,15 @@ function reasoningProviderForModel(model) {
     case 'anthropic': return 'anthropic';
     case 'xai': return 'xai';
     case 'openai':
-      // Mirrors the bridge's engine_route_provider: a GPT×Responses hit takes
-      // the openai_responses tier table; other reasoning families keep the
-      // Chat-semantics openai table.
-      if (isOpenaiResponsesWireModel(model)) return 'openai_responses';
+      // The GPT×Responses hit was resolved by the wire gate ABOVE the vendor
+      // arm (engine_route_provider order); whatever reaches this arm rides
+      // the Chat-semantics openai table.
       return isOpenaiReasoningFamilyModel(model) ? 'openai' : null;
-    case 'openai_responses': return 'openai_responses';
+    case 'openai_responses':
+      // Reached only when an explicit Chat/Messages endpoint_mode suppressed
+      // the Responses gate: bridge provider() falls back to vendor "openai"
+      // Chat semantics, so the tier UI must too.
+      return isOpenaiReasoningFamilyModel(model) ? 'openai' : null;
     case 'openai_compatible':
       // 本地/私网端点（loopback、RFC1918、host.docker.internal 等）：Rust
       // 探测后 Ollama/vLLM 思考控制真正生效（Ollama→think 开关、vLLM→档位）；
@@ -2449,7 +2678,7 @@ function reasoningProviderForModel(model) {
 // route (z.ai first-party) deliberately keeps its own ['off','high','max'] tiers
 // from the hosted API contract.
 function alwaysThinkingSpecForModel(modelId) {
-  const normalized = String(modelId || '').trim().toLowerCase().replaceAll(/[\s_]+/g, '-');
+  const normalized = asciiLowercase(rustTrim(modelId || '')).replaceAll(/[\s_]+/g, '-');
   if (!normalized) return null;
   if (normalized.includes('kimi-k3')) return { tiers: ['low', 'high'] };
   if (normalized.includes('glm-5.3') || normalized.includes('glm-4.7')) return { tiers: ['low', 'high'] };
@@ -2500,11 +2729,20 @@ function alwaysThinkingSpecForModel(modelId) {
 // base fails closed, so the frontend no longer exposes invalid or mutually
 // equivalent options.
 function reasoningEffortTiersForModel(model) {
+  const modelName = asciiLowercase(rustTrim((model && model.model) || ''));
+  // Rust `is_moonshot_k31_route` drops stored reasoning_effort in
+  // `normalize_record` after `normalize_provider_metadata` stripped the
+  // suffix on base_url, for ANY preset/vendor when either the kimi/moonshot
+  // vendor stamp OR the official Kimi/Moonshot URL arm attaches. Hoist the
+  // same no-control exit ahead of provider dispatch so non-moonshot preset
+  // or vendor rows on official Kimi URLs also offer no ladder. The URL arm
+  // inside `moonshotK31ContractAttaches` pre-strips `/chat/completions` so a
+  // raw pasted draft classifies like Rust's normalized `base_url`.
+  if (moonshotK31NoControlExit(model, modelName)) return null;
   const provider = reasoningProviderForModel(model);
   if (!provider) return null;
   const tiers = REASONING_EFFORT_TIERS[provider];
   if (!tiers) return null;
-  const modelName = String((model && model.model) || '').trim().toLowerCase();
   const baseUrl = (model && model.base_url) || '';
   // Local routes (vllm preset / local loopback openai_compatible endpoint) that
   // hit the always-thinking knowledge table: noControl → null (reusing the
@@ -2528,7 +2766,8 @@ function reasoningEffortTiersForModel(model) {
   if (provider === 'moonshot') return moonshotReasoningLadder(model, modelName, tiers);
   if (provider === 'minimax') {
     if (!isExactMinimaxChatBaseUrl(baseUrl)) return null;
-    if (modelName !== 'minimax-m3') return null;
+    const canonicalMinimax = modelName.replaceAll(/[_ ]/g, '-');
+    if (!['minimax', 'minimax-m3', 'minimax-m-3', 'minimax-m-3-thinking'].includes(canonicalMinimax)) return null;
     return ['off', 'high'];
   }
   if (provider === 'xai') {
@@ -2546,7 +2785,9 @@ function reasoningEffortTiersForModel(model) {
 // Only these "exact endpoint + model name" combinations enter the tiered
 // low/high/max routing.
 function isExactMoonshotK3Route(model, modelName) {
-  const baseUrl = (model && model.base_url) || '';
+  // Probe the post-save URL shape: Rust `normalize_provider_metadata` strips
+  // `/chat/completions` from persisted base_url before route tier checks.
+  const baseUrl = stripChatCompletionsSuffixProbe((model && model.base_url) || '');
   if (modelName === 'kimi-k3') return isExactMoonshotPlatformBaseUrl(baseUrl);
   if (modelName === 'k3' || modelName === 'k3-256k') return isExactKimiCodeBaseUrl(baseUrl);
   return false;
@@ -2562,25 +2803,39 @@ function isExactMoonshotK3Route(model, modelName) {
 // the effort control and wipe a stored value the engine keeps in
 // passthrough — the FE now applies the same attachment rule as the Rust
 // load path (2026-11-05 review parity fix).
-// Known residual corner (Rust-superset direction): the Rust route arm
-// lowercases the whole URL and strips all trailing slashes while this FE
-// mirror folds case on scheme/authority only, so a stamp-less record
-// whose official URL differs by path case or an extra slash attaches on
-// the Rust side (stored effort dropped, wire omission active) while the
-// FE still renders the generic ladder — any tier picked there is dropped
-// again on the next load/save. Deliberate (the reverse — FE hiding a
-// contract Rust treats — must never happen); a freshly picked tier
-// silently vanishing is the accepted cosmetic cost (round-9 review).
+// Round-11 finding 10 (backend + FE aligned): the former residual corner is
+// closed in BOTH directions — the backend gate
+// (is_official_kimi_route_base_url) and this route arm now use the same
+// foundation is_exact_https_route comparison (path case-sensitive, all
+// trailing slashes insignificant; a mixed-case path is the neighboring
+// relay route on both sides), so a stamp-less record attaches the contract
+// exactly when the backend drops the stored effort: neither a freshly
+// picked tier silently vanishing (the old Rust-superset direction) nor a
+// hidden control the engine keeps in passthrough (the reverse — the one
+// direction this surface must never drift) can recur. (The per-host/model
+// K3 ladder gates above share the same foundation semantics their own Rust
+// counterparts define.)
 function moonshotK31ContractAttaches(model) {
-  const vendor = String((model && model.vendor) || '').trim().toLowerCase();
+  const vendor = asciiLowercase(rustTrim((model && model.vendor) || ''));
   if (vendor === 'kimi' || vendor === 'moonshot') return true;
-  const baseUrl = (model && (model.base_url || model.baseUrl)) || '';
-  return isExactMoonshotPlatformBaseUrl(baseUrl) || isExactKimiCodeBaseUrl(baseUrl);
+  const rawBaseUrl = (model && (model.base_url || model.baseUrl)) || '';
+  // The attachment arm consumes the APP-side vendor-own gate
+  // (is_official_kimi_route_base_url) — the foundation is_exact_https_route
+  // comparison over the four path-bearing canonical routes PLUS the two
+  // bare moonshot-host arms (is_bare_https_authority, round-10 982 P2-5),
+  // same semantics as the foundation-family exact-route twins above. Probe
+  // the `/chat/completions`-stripped fixpoint URL because Rust evaluates
+  // is_moonshot_k31_route on `self.base_url` after normalize_provider_metadata.
+  return isOfficialKimiRouteBaseUrl(stripChatCompletionsSuffixProbe(rawBaseUrl));
+}
+
+function moonshotK31NoControlExit(model, modelName) {
+  return isMoonshotK31ModelName(modelName) && moonshotK31ContractAttaches(model);
 }
 
 function moonshotReasoningLadder(model, modelName, genericTiers) {
   if (isExactMoonshotK3Route(model, modelName)) return ['low', 'high', 'max'];
-  if (isMoonshotK31ModelName(modelName) && moonshotK31ContractAttaches(model)) {
+  if (moonshotK31NoControlExit(model, modelName)) {
     // K3.1 spellings (kimi-k3.1-pro[-highspeed] on the platform base,
     // k3.1-pro[-highspeed] on Kimi Code) are always-reasoning: the vendor
     // contract controls depth via top-level reasoning_effort low/high/max
@@ -2613,7 +2868,9 @@ function moonshotReasoningLadder(model, modelName, genericTiers) {
 // spellings and keep their own contracts, mirroring prefs
 // is_moonshot_k31_route.
 function isMoonshotK31ModelName(modelName) {
-  const normalized = String(modelName || '').trim().toLowerCase();
+  // Rust is_moonshot_k31_route: model.trim().to_ascii_lowercase() — the
+  // exact str::trim set (rustTrim), not the JS trim set.
+  const normalized = asciiLowercase(rustTrim(modelName || ''));
   const bare = normalized.endsWith('[1m]') ? normalized.slice(0, -4) : normalized;
   return ['kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'k3.1-pro', 'k3.1-pro-highspeed']
     .includes(bare);
@@ -2622,7 +2879,7 @@ function isMoonshotK31ModelName(modelName) {
 // 当前模型是否走底座 always-thinking K3 tiered 路由（档位表为 low/high/max）。
 function isAlwaysThinkingK3Route(model) {
   if (!model || reasoningProviderForModel(model) !== 'moonshot') return false;
-  const modelName = String((model && model.model) || '').trim().toLowerCase();
+  const modelName = asciiLowercase(rustTrim((model && model.model) || ''));
   return isExactMoonshotK3Route(model, modelName);
 }
 

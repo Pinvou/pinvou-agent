@@ -175,13 +175,14 @@ pub async fn organize_memory_with_llm(
     bridge: &(impl MemoryReviewModel + ?Sized),
     cancel: Option<&CancellationToken>,
 ) -> Result<MemoryOrganizeReport> {
-    if !io::memory_enabled() {
+    if let Err(message) = io::memory_organize_preflight() {
+        let degraded = message.starts_with("settings read degraded:");
         append_memory_review_diagnostic(
             "organize",
             "skipped",
-            json!({ "reason": "memory_disabled" }),
+            json!({ "reason": if degraded { "settings_degraded" } else { "memory_disabled" } }),
         );
-        return Err(anyhow!("memory disabled"));
+        return Err(anyhow!(message));
     }
     if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
         append_memory_review_diagnostic("organize", "skipped", json!({ "reason": "canceled" }));

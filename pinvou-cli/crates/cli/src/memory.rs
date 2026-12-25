@@ -2454,20 +2454,22 @@ fn organize_lock() -> Result<fd_lock::RwLock<std::fs::File>, CliError> {
 /// the host-boot window the feature lock does not see.
 fn organize(output: OutputMode) -> Result<CliOutcome, CliError> {
     support::sandbox_home()?;
-    if !feature::memory_enabled() {
-        // The gate is the `memory_enabled` pref (the locale policy only
-        // force-disables it under a non-zh-Hans language, and it defaults
-        // false even under zh-Hans) — attributing the refusal to the
-        // language alone sent a zh-Hans user with the toggle off chasing
-        // the wrong cause (round-41 review). The remedy is the CLI-writable
-        // key: `pinvou settings set memory_enabled true`.
-        return Err(CliError::failed(
-            "memory_organize_disabled: the memory feature is disabled \
-             (memory_enabled = false in settings; it is force-disabled while the app \
-             language is not zh-Hans, and off by default even under zh-Hans) — enable \
-             it with `pinvou settings set memory_enabled true` under a zh-Hans UI language",
-        ));
-    }
+    let gate_prefs = match feature::memory_organize_preflight() {
+        Ok(prefs) => prefs,
+        Err(message) if message.starts_with("settings read degraded:") => {
+            return Err(CliError::failed(message));
+        }
+        Err(_) => {
+            // Genuine loaded/default-off memory toggle: the CLI-writable
+            // `memory_enabled` remedy applies here and nowhere else.
+            return Err(CliError::failed(
+                "memory_organize_disabled: the memory feature is disabled \
+                 (memory_enabled = false in settings; it is force-disabled while the app \
+                 language is not zh-Hans, and off by default even under zh-Hans) — enable \
+                 it with `pinvou settings set memory_enabled true` under a zh-Hans UI language",
+            ));
+        }
+    };
     let mut organize_lock = organize_lock()?;
     let _organize_guard = organize_lock.try_write().map_err(|error| {
         if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -2487,9 +2489,10 @@ fn organize(output: OutputMode) -> Result<CliOutcome, CliError> {
         pinvou3_lib::headless_bridge::run_windowless_host(|pool, _store| async move {
             // Same shared-bridge fallback as the GUI command and the scheduled
             // executor; fresh_bridge_for is crate-private to pinvou3_lib, so the
-            // CLI always organizes with the shared bridge plus current global prefs.
+            // CLI always organizes with the shared bridge plus the validated
+            // preflight snapshot (never a second persisting load).
             let mut bridge = pool.bridge.clone();
-            bridge.prefs = pinvou3_lib::platform::prefs::UserPrefs::load();
+            bridge.prefs = gate_prefs;
             bridge.session_model = None;
             feature::organize_memory_with_llm(&bridge, None).await
             // No runtime prompt refresh here: the previous `store.active_id()`

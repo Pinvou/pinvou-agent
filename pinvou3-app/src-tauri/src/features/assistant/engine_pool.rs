@@ -2366,7 +2366,25 @@ impl EnginePool {
         #[cfg(not(any(feature = "benchmark-hooks", test)))]
         let eval_model = None;
         let (bridge, prepared, pins_scheduled_model) = self
-            .prepare_runtime_model(session_id, false, eval_model)
+            .prepare_runtime_model(session_id, false, eval_model, None)
+            .await?;
+        Ok(Self::finalize_runtime_bridge(bridge, &prepared, pins_scheduled_model).await)
+    }
+
+    /// Same as [`Self::fresh_bridge_for`] but runs against a caller-supplied
+    /// prefs snapshot (the scheduled memory-organize lane's read-only gate)
+    /// instead of a second persisting `UserPrefs::load()`.
+    pub(crate) async fn fresh_bridge_for_with_prefs(
+        &self,
+        session_id: &str,
+        prefs: UserPrefs,
+    ) -> Result<Pinvou3Bridge> {
+        #[cfg(any(feature = "benchmark-hooks", test))]
+        let eval_model = self.eval_model_snapshots.for_session(session_id);
+        #[cfg(not(any(feature = "benchmark-hooks", test)))]
+        let eval_model = None;
+        let (bridge, prepared, pins_scheduled_model) = self
+            .prepare_runtime_model(session_id, false, eval_model, Some(prefs))
             .await?;
         Ok(Self::finalize_runtime_bridge(bridge, &prepared, pins_scheduled_model).await)
     }
@@ -2393,6 +2411,7 @@ impl EnginePool {
         session_id: &str,
         scheduled_unattended: bool,
         explicit_model_override: Option<SavedModel>,
+        prefs_override: Option<UserPrefs>,
     ) -> Result<(Pinvou3Bridge, SavedModel, bool)> {
         Self::prepare_runtime_model_with(
             &self.store,
@@ -2400,6 +2419,7 @@ impl EnginePool {
             session_id,
             scheduled_unattended,
             explicit_model_override,
+            prefs_override,
         )
         .await
     }
@@ -2414,9 +2434,32 @@ impl EnginePool {
         session_id: &str,
         scheduled_unattended: bool,
         explicit_model_override: Option<SavedModel>,
+        prefs_override: Option<UserPrefs>,
     ) -> Result<(Pinvou3Bridge, SavedModel, bool)> {
         let mut bridge = base_bridge;
-        bridge.prefs = UserPrefs::load();
+        bridge.prefs = match prefs_override {
+            Some(prefs) => prefs,
+            None if scheduled_unattended => {
+                // Unattended scheduled fires must never quarantine a corrupt
+                // settings.json or run against silently defaulted prefs
+                // (including post-quarantine absence with corrupt evidence).
+                match crate::platform::prefs::scheduled_prefs_gate() {
+                    crate::platform::prefs::ScheduledPrefsGate::Healthy(prefs) => *prefs,
+                    ref gate => {
+                        let message = gate
+                            .refusal_message(
+                                "refusing to prepare the scheduled run runtime",
+                            )
+                            .unwrap_or_else(|| {
+                                "settings read degraded: refusing to prepare the scheduled run runtime"
+                                    .to_string()
+                            });
+                        anyhow::bail!(message);
+                    }
+                }
+            }
+            None => UserPrefs::load(),
+        };
         Self::install_session_affinity_key(&mut bridge, session_id);
         let scheduled_profile = store.scheduled_profile(session_id);
         // Same caliber as the command layer chat.rs's is_scheduled (a
@@ -2780,7 +2823,12 @@ impl EnginePool {
         let runtime_lock_ms = elapsed_ms(runtime_lock_started);
         let prepare_model_started = Instant::now();
         let (bridge, prepared, pins_scheduled_model) = self
-            .prepare_runtime_model(session_id, scheduled_unattended, explicit_model_override)
+            .prepare_runtime_model(
+                session_id,
+                scheduled_unattended,
+                explicit_model_override,
+                None,
+            )
             .await?;
         let prepare_model_ms = elapsed_ms(prepare_model_started);
         let model_update_revision = self.model_update_revisions.current(&prepared.id);
@@ -6684,6 +6732,7 @@ mod scheduled_model_tests {
             bridge,
             "session-affinity-under-test",
             false,
+            None,
             None,
         )
         .await

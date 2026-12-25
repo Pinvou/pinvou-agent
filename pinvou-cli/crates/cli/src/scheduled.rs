@@ -82,7 +82,18 @@ use pinvou3_lib::automation_foundation::{
 };
 use pinvou3_lib::features::memory as memory_feature;
 use pinvou3_lib::features::sessions::SessionStore;
-use pinvou3_lib::platform::prefs::UserPrefs;
+use pinvou3_lib::platform::prefs::{ScheduledPrefsGate, UserPrefs};
+
+fn scheduled_gate_prefs(action: &str) -> Result<UserPrefs, CliError> {
+    match pinvou3_lib::platform::prefs::scheduled_prefs_gate() {
+        ScheduledPrefsGate::Healthy(prefs) => Ok(*prefs),
+        ref gate => Err(CliError::failed(
+            gate.refusal_message(action).unwrap_or_else(|| {
+                "settings read degraded: refusing scheduled operation".to_string()
+            }),
+        )),
+    }
+}
 
 use crate::support::{
     collapse_control_characters, expect_no_arguments, family_lock, family_option,
@@ -1990,24 +2001,31 @@ fn show(id: &str, limit: Option<usize>, output: OutputMode) -> Result<CliOutcome
 
 /// Resolves the model name a new task runs with, mirroring
 /// `features::scheduled::tasks::current_automation_model`: the active saved
-/// model's wire name, else the shared `default-model` fallback.
-fn default_automation_model() -> String {
-    UserPrefs::load()
+/// model's wire name, else the shared `default-model` fallback. Takes the
+/// caller's validated snapshot rather than loading: the degraded refusal
+/// lives at the create caller (round-10 — a corrupt settings.json must
+/// refuse the create, not quietly answer "default-model").
+fn default_automation_model(prefs: &UserPrefs) -> String {
+    prefs
         .active_model()
         .map(|model| model.model.clone())
         .unwrap_or_else(|| "default-model".to_owned())
 }
 
 /// Mirrors `Pinvou3Bridge::allow_shell_for_prefs` (crate-private in
-/// `pinvou3_lib`): env > prefs.advanced > default true.
-fn current_allow_shell() -> bool {
+/// `pinvou3_lib`): env > prefs.advanced > default true. Takes the caller's
+/// validated snapshot (see `default_automation_model`): on a degraded store
+/// the create is refused upstream, because reading the persisted default
+/// here would silently RE-ENABLE shell for a user whose corrupt settings
+/// carried an explicit `allow_shell: false`.
+fn current_allow_shell(prefs: &UserPrefs) -> bool {
     if let Ok(value) = std::env::var("PINVOU3_ALLOW_SHELL") {
         return matches!(
             value.to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         );
     }
-    UserPrefs::load().advanced.allow_shell.unwrap_or(true)
+    prefs.advanced.allow_shell.unwrap_or(true)
 }
 
 /// Roll a half-created task back (definition file + workspace directory),
@@ -2066,7 +2084,36 @@ fn resolve_model_pair(
             "scheduled {subcommand} requires a non-empty --model-id"
         ))),
         Some(raw) => {
-            let prefs = UserPrefs::load();
+            // Read-only pre-validation probe (round-10): the persisting
+            // `load()` quarantines a corrupt settings.json and answers from
+            // defaults, which masked the degradation as a misleading
+            // "model not found". The probe never quarantines, persists, or
+            // touches keyrings; a degraded store refuses HERE with the
+            // family's documented message (same shape as the `models edit`
+            // pre-check), distinguishable from "model not found", and
+            // before any task write. A missing file returns synthesized
+            // defaults, so the unknown-id refusal below behaves exactly as
+            // before on a fresh install.
+            let prefs =
+                scheduled_gate_prefs("refusing the --model-id resolution before any task write")?;
+            resolve_model_pair_from_prefs(&prefs, subcommand, Some(raw))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Same resolution against an already-read snapshot (create pairs it with the
+/// unconditional degraded gate so the command reads settings once).
+fn resolve_model_pair_from_prefs(
+    prefs: &UserPrefs,
+    subcommand: &str,
+    model_id: Option<&str>,
+) -> Result<Option<(String, String)>, CliError> {
+    match model_id.map(str::trim) {
+        Some("") => Err(CliError::usage(format!(
+            "scheduled {subcommand} requires a non-empty --model-id"
+        ))),
+        Some(raw) => {
             let selected = prefs
                 .model_by_id(raw)
                 .ok_or_else(|| CliError::failed(format!("model not found: {raw}")))?;
@@ -2129,15 +2176,30 @@ fn create(
     // Shared prompt-file lane: the cap, the credential-path gate and the
     // empty-file refusal live in `read_prompt_file` (with their rationale).
     let prompt = read_prompt_file("create", prompt_file)?;
-    // Same pair-resolution rule as `resolve_model_pair` (see there); create
-    // adds the active-model fallback for a missing --model-id.
-    let (model, validated_model_id) = match resolve_model_pair("create", model_id.as_deref())? {
-        Some((model, saved_model_id)) => (model, Some(saved_model_id)),
-        // No pin requested: the active model's wire name (the GUI's
-        // `current_automation_model`).
-        None => (default_automation_model(), None),
-    };
-    if kind == TaskKind::MemoryOrganize && !memory_feature::memory_enabled() {
+    // Degraded-settings probe (round-10): EVERY create persists
+    // prefs-derived fields (the active/fallback model and allow_shell,
+    // whose default is TRUE — the unsafe direction), so the read is
+    // unconditional even without --model-id. The read-only validation
+    // probe refuses a corrupt settings.json WITHOUT quarantining it (the
+    // persisting `load()` would displace the user's file behind a command
+    // that only wanted to create a task) and without persisting defaults;
+    // the refusal carries the family's documented message before any task
+    // write. A missing file is a legitimate first-run: synthesized
+    // defaults, byte-for-byte the in-memory shape `load()` would build.
+    let prefs = scheduled_gate_prefs(
+        "refusing the create so the task cannot run against silently defaulted preferences",
+    )?;
+    // Same pair-resolution rule as `resolve_model_pair` (see there), against
+    // the gate snapshot above so the command reads settings once; create adds
+    // the active-model fallback for a missing --model-id.
+    let (model, validated_model_id) =
+        match resolve_model_pair_from_prefs(&prefs, "create", model_id.as_deref())? {
+            Some((model, saved_model_id)) => (model, Some(saved_model_id)),
+            // No pin requested: the active model's wire name (the GUI's
+            // `current_automation_model`).
+            None => (default_automation_model(&prefs), None),
+        };
+    if kind == TaskKind::MemoryOrganize && !prefs.memory_enabled {
         return Err(CliError::failed(
             "scheduled_memory_organize_disabled: memory organize tasks require memory to be \
 enabled in settings",
@@ -2170,7 +2232,7 @@ enabled in settings",
             // only value a scheduled task can carry
             // (`SCHEDULED_PERSISTED_MODE`).
             mode: Some(SCHEDULED_PERSISTED_MODE.to_owned()),
-            allow_shell: Some(current_allow_shell()),
+            allow_shell: Some(current_allow_shell(&prefs)),
             trust_mode: Some(true),
             // 不可绕过的审批（rlm_eval/hook ask）仍由 force_prompt 拦截。
             auto_approve: Some(true),
@@ -3043,7 +3105,16 @@ task; {RUN_HELP_HOST_REQUIREMENT} (run it from the Pinvou app)"
             ),
         }));
     }
-    if !memory_feature::memory_enabled() {
+    // Degraded-settings gate before the memory-enabled decision and before
+    // any NEW run record is written (the stale queued-run reconcile above may
+    // already have closed orphaned records from earlier killed CLI runs):
+    // `organize_headless` must run against the same healthy snapshot rather
+    // than a second persisting load (or silently defaulted prefs) after a
+    // quarantine. A missing file with no `corrupt-*` evidence is first-run.
+    let prefs = scheduled_gate_prefs(
+        "refusing the scheduled memory organize run so it cannot run against silently defaulted preferences",
+    )?;
+    if !prefs.memory_enabled {
         return Err(CliError::failed(
             "scheduled_memory_organize_disabled: memory organize tasks require memory to be \
 enabled in settings",
@@ -3059,7 +3130,7 @@ enabled in settings",
     // records written by earlier builds.
     let run_id = uuid::Uuid::new_v4().to_string(); // same UUIDv4 shape as the foundation manager's ids
     let now = now_string();
-    let organize = organize_headless();
+    let organize = organize_headless(prefs);
     // The failed verdict derives once from the organize pass and drives both
     // the persisted record and the exit-code arm below.
     let failed: Option<&str> = organize.as_ref().err().map(String::as_str);
@@ -3171,10 +3242,10 @@ enabled in settings",
 /// (its single shared catch_unwind) and arrives here as an ordinary Err, so
 /// the exit-code contract holds without a call-site wrap — every host lane
 /// is covered at the source.
-fn organize_headless() -> Result<(), String> {
+fn organize_headless(prefs: UserPrefs) -> Result<(), String> {
     let result = pinvou3_lib::headless_bridge::run_windowless_host(|pool, _store| async move {
         let mut bridge = pool.bridge.clone();
-        bridge.prefs = UserPrefs::load();
+        bridge.prefs = prefs;
         bridge.session_model = None;
         // The work-closure bound (`WorkFuture: Future<Output =
         // anyhow::Result<T>>`) pins the error type by inference, exactly
@@ -4241,5 +4312,371 @@ mod tests {
             sortable.display()
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Round-10 (quarantine-on-load): the scheduled lanes used to read prefs
+    /// through the persisting `UserPrefs::load()`, which quarantines a corrupt
+    /// settings.json and silently answers from defaults — an explicit
+    /// `allow_shell: false` was re-enabled through the default and an explicit
+    /// `--model-id` was masked as "model not found". The lanes now read
+    /// through the read-only validation probe: a degraded store refuses with
+    /// the family's documented message BEFORE any task write, the corrupt
+    /// file stays byte-identical in place, and no `settings.json.corrupt-*`
+    /// quarantine copy appears (same fixture contract as the `models`
+    /// corrupt-settings pins). A MISSING settings file keeps working exactly
+    /// as before: synthesized defaults, and the probe persists nothing.
+    #[test]
+    fn corrupt_settings_refuse_scheduled_create_and_model_resolution_without_quarantine() {
+        use crate::support::ENV_LOCK;
+        use crate::support::test_support::TempHome;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("scheduled-corrupt-create");
+        let settings = home.join("settings.json");
+        let prompt = home.join("prompt.txt");
+        std::fs::write(&prompt, "summarize the feed").unwrap();
+        let create_paused = |model_id: Option<String>| {
+            create(
+                "morning brief",
+                &prompt,
+                "FREQ=HOURLY;INTERVAL=1",
+                TaskKind::Chat,
+                model_id,
+                true,
+                OutputMode::Human,
+            )
+        };
+        let quarantine_copies = |home: &Path| {
+            let copies: Vec<_> = std::fs::read_dir(home)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("settings.json.corrupt-"))
+                })
+                .collect();
+            copies
+        };
+
+        // 1. Corrupt store, no --model-id: the unconditional create probe
+        //    refuses before any persistence (the automations layout is never
+        //    even created, since the model/allow-shell reads precede the
+        //    foundation manager).
+        std::fs::write(&settings, "{ bad").unwrap();
+        let error = create_paused(None)
+            .expect_err("a corrupt settings.json must refuse `scheduled create`");
+        assert_eq!(error.exit_code(), crate::ExitCode::Failed, "{error}");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "the refusal must be the documented degraded error: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{ bad",
+            "the read-only probe must not touch the corrupt file"
+        );
+        assert!(
+            quarantine_copies(&home).is_empty(),
+            "no quarantine copy: {:?}",
+            quarantine_copies(&home)
+        );
+        assert!(
+            !home.join("automations").exists(),
+            "the degraded refusal must precede any task persistence"
+        );
+
+        // 2. With --model-id the degraded refusal must win over the unknown-id
+        //    diagnosis — degradation must not masquerade as "model not found".
+        let error = create_paused(Some("missing-model".to_owned()))
+            .expect_err("a corrupt store refuses the create regardless of the pin");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "the refusal must be the documented degraded error: {error}"
+        );
+        assert!(
+            !error.to_string().contains("model not found"),
+            "degradation must not be masked as an unknown model: {error}"
+        );
+
+        // 3. The shared `--model-id` resolution behind `update` refuses a
+        //    degraded store too — `scheduled update --model-id X` on a corrupt
+        //    store reports the degraded diagnosis, and the persisting read it
+        //    replaced would have quarantined the file here.
+        let error = resolve_model_pair("update", Some("default"))
+            .expect_err("a corrupt store must refuse the --model-id resolution");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "the refusal must be the documented degraded error: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{ bad",
+            "the model resolution probe must not touch the corrupt file"
+        );
+        assert!(
+            quarantine_copies(&home).is_empty(),
+            "no quarantine copy: {:?}",
+            quarantine_copies(&home)
+        );
+
+        // Recovery + control: a MISSING settings file keeps every lane
+        // working on synthesized defaults — create persists the task, and the
+        // unknown-id resolution still answers "model not found" — while the
+        // read stays side-effect-free (no settings.json is materialized).
+        std::fs::remove_file(&settings).unwrap();
+        let outcome =
+            create_paused(None).expect("a missing settings file is a legitimate first-run create");
+        assert_eq!(outcome.exit_code, crate::ExitCode::Success);
+        let store = TaskStore::new().unwrap();
+        assert_eq!(
+            std::fs::read_dir(store.defs_dir()).unwrap().count(),
+            1,
+            "the created task definition is persisted"
+        );
+        let error = resolve_model_pair("update", Some("nope"))
+            .expect_err("an unknown id on a missing file still refuses as today");
+        assert!(
+            error.to_string().contains("model not found"),
+            "the missing-file control keeps today's unknown-id refusal: {error}"
+        );
+        assert!(
+            !settings.exists(),
+            "the read-only probe must not persist defaults for a missing file"
+        );
+    }
+    /// Round-11 review: `scheduled run` of a memory-organize task must gate
+    /// the degraded store before the memory toggle or `organize_headless`
+    /// can reach a persisting `UserPrefs::load()`.
+    #[test]
+    fn corrupt_settings_refuse_scheduled_memory_organize_run_without_quarantine() {
+        use crate::support::ENV_LOCK;
+        use crate::support::test_support::TempHome;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("scheduled-run-corrupt");
+        let settings = home.join("settings.json");
+        let prompt = home.join("prompt.txt");
+        std::fs::write(&prompt, "organize memory").unwrap();
+        std::fs::write(&settings, r#"{"language":"zh-Hans","memory_enabled":true}"#).unwrap();
+        create(
+            "organize",
+            &prompt,
+            "FREQ=HOURLY;INTERVAL=1",
+            TaskKind::MemoryOrganize,
+            None,
+            true,
+            OutputMode::Human,
+        )
+        .expect("a healthy memory-enabled store creates the memory task");
+        let store = TaskStore::new().unwrap();
+        let defs = store.list_defs().unwrap();
+        let id = defs[0]
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .expect("created task id")
+            .to_string();
+
+        std::fs::write(&settings, "{ bad").unwrap();
+        let error = run(&id, OutputMode::Human)
+            .expect_err("a corrupt settings.json must refuse the scheduled run");
+        assert_eq!(error.exit_code(), crate::ExitCode::Failed, "{error}");
+        assert!(
+            error.to_string().contains("settings read degraded"),
+            "the run must report the degraded diagnosis, not memory-disabled: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{ bad",
+            "the run gate must leave the corrupt file byte-identical"
+        );
+        assert!(
+            !std::fs::read_dir(&*home)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt-")),
+            "the run gate must not quarantine the file"
+        );
+        assert!(
+            store.list_runs(&id, None).unwrap().is_empty(),
+            "a degraded refusal must not persist a run record"
+        );
+    }
+    /// 982 round-6 review P2: the create gate reads the read-only validation
+    /// snapshot, so a legacy/hand-edited `memory_enabled: true` under a
+    /// locale the memory feature does not support must be folded off in that
+    /// snapshot exactly as the ordinary load does — otherwise `create`
+    /// accepts a memory-organize task the app itself treats as
+    /// memory-disabled. The probe also stays non-persisting.
+    #[test]
+    fn create_refuses_memory_organize_for_unsupported_locale_snapshot() {
+        use crate::support::ENV_LOCK;
+        use crate::support::test_support::TempHome;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("scheduled-create-memory-locale");
+        let settings = home.join("settings.json");
+        let prompt = home.join("prompt.txt");
+        std::fs::write(&prompt, "organize memory").unwrap();
+        std::fs::write(&settings, r#"{"language":"en","memory_enabled":true}"#).unwrap();
+        let error = create(
+            "organize",
+            &prompt,
+            "FREQ=HOURLY;INTERVAL=1",
+            TaskKind::MemoryOrganize,
+            None,
+            true,
+            OutputMode::Human,
+        )
+        .expect_err("the en-locale snapshot must fold memory_enabled off and refuse the create");
+        assert_eq!(error.exit_code(), crate::ExitCode::Failed, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("scheduled_memory_organize_disabled"),
+            "the refusal must be the memory-disabled gate, not a degraded read: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            br#"{"language":"en","memory_enabled":true}"#,
+            "the create gate must leave the legacy file byte-identical"
+        );
+        assert!(
+            TaskStore::new().unwrap().list_defs().unwrap().is_empty(),
+            "a refused create must not persist a task definition"
+        );
+    }
+}
+
+#[cfg(test)]
+mod post_quarantine_gate_tests {
+    use super::*;
+    use crate::support::ENV_LOCK;
+    use crate::support::test_support::TempHome;
+
+    #[test]
+    fn post_quarantine_absence_refuses_cli_create_and_model_pair_without_persisting() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("scheduled-post-quarantine-create");
+        let settings = home.join("settings.json");
+        let prompt = home.join("prompt.txt");
+        std::fs::write(&prompt, "summarize the feed").unwrap();
+
+        // Missing with no evidence is clean first-run defaults; a directory
+        // named settings.json.corrupt-* does NOT count as evidence.
+        let dir_evidence = home.join("settings.json.corrupt-directory");
+        std::fs::create_dir_all(&dir_evidence).unwrap();
+        assert!(matches!(
+            pinvou3_lib::platform::prefs::scheduled_prefs_gate(),
+            pinvou3_lib::platform::prefs::ScheduledPrefsGate::Healthy(_)
+        ));
+        std::fs::remove_dir(&dir_evidence).unwrap();
+
+        // Real interactive quarantine moves corrupt source aside to evidence.
+        std::fs::write(&settings, "{ bad").unwrap();
+        let _ = UserPrefs::load();
+        assert!(!settings.exists(), "interactive load quarantines source");
+        assert!(
+            std::fs::read_dir(&*home)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt-")
+                    && entry.path().is_file()),
+            "quarantine evidence file exists"
+        );
+
+        let error = create(
+            "morning brief",
+            &prompt,
+            "FREQ=HOURLY;INTERVAL=1",
+            TaskKind::Chat,
+            None,
+            true,
+            OutputMode::Human,
+        )
+        .expect_err(
+            "CLI create must refuse post-quarantine absence, not persist allow_shell defaults",
+        );
+        let message = error.to_string();
+        assert!(message.contains("settings read degraded"), "{message}");
+        assert!(message.contains("quarantined"), "{message}");
+        assert!(message.contains("save settings or restart"), "{message}");
+        assert!(!message.contains("remove settings.json"), "{message}");
+        assert!(
+            !settings.exists(),
+            "refusal must not write fresh settings.json"
+        );
+        assert!(
+            !home.join("automations").exists(),
+            "refusal precedes task persistence"
+        );
+
+        let pair_error = resolve_model_pair("update", Some("default"))
+            .expect_err("model-id resolution also refuses post-quarantine absence");
+        assert!(
+            pair_error.to_string().contains("quarantined"),
+            "{pair_error}"
+        );
+
+        // Saving a real settings.json heals the absence branch.
+        std::fs::write(&settings, "{}").unwrap();
+        assert!(matches!(
+            pinvou3_lib::platform::prefs::scheduled_prefs_gate(),
+            pinvou3_lib::platform::prefs::ScheduledPrefsGate::Healthy(_)
+        ));
+    }
+
+    #[test]
+    fn post_quarantine_absence_refuses_cli_run_with_settings_diagnosis() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("scheduled-post-quarantine-run");
+        let settings = home.join("settings.json");
+        let prompt = home.join("prompt.txt");
+        std::fs::write(&prompt, "organize memory").unwrap();
+        std::fs::write(&settings, r#"{"language":"zh-Hans","memory_enabled":true}"#).unwrap();
+        create(
+            "organize",
+            &prompt,
+            "FREQ=HOURLY;INTERVAL=1",
+            TaskKind::MemoryOrganize,
+            None,
+            true,
+            OutputMode::Human,
+        )
+        .expect("healthy memory-enabled settings create task");
+        let store = TaskStore::new().unwrap();
+        let defs = store.list_defs().unwrap();
+        let id = defs[0]
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .expect("task id")
+            .to_string();
+
+        std::fs::write(&settings, "{ bad").unwrap();
+        let _ = UserPrefs::load();
+        assert!(!settings.exists(), "interactive load quarantined settings");
+
+        let error = run(&id, OutputMode::Human)
+            .expect_err("CLI run must refuse post-quarantine absence before memory toggle");
+        let message = error.to_string();
+        assert!(message.contains("settings read degraded"), "{message}");
+        assert!(message.contains("quarantined"), "{message}");
+        assert!(message.contains("save settings or restart"), "{message}");
+        assert!(
+            !message.contains("scheduled_memory_organize_disabled"),
+            "{message}"
+        );
+        assert!(!message.contains("remove settings.json"), "{message}");
+        assert!(
+            !settings.exists(),
+            "CLI run refusal must not write settings.json"
+        );
     }
 }

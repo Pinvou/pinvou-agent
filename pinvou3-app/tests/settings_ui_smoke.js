@@ -13,30 +13,31 @@ const os = require('os');
 const path = require('path');
 const assert = require('assert');
 const { startUiTestServer } = require('./ui_test_server');
+const readUtf8Lf = (...args) => fs.readFileSync(...args).replace(/\r\n/g, '\n');
 
-const settingsViewSource = fs.readFileSync(
+const settingsViewSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'SettingsView.jsx'),
   'utf8',
 );
 // Rust-side save_model rollback lives in the Tauri command, not in the JSX —
 // pins asserting CredentialRestore arms must target this source.
-const tauriSaveCommandSource = fs.readFileSync(
+const tauriSaveCommandSource = readUtf8Lf(
   path.join(__dirname, '..', 'src-tauri', 'src', 'app', 'commands', 'settings.rs'),
   'utf8',
 );
-const localServerTiersSource = fs.readFileSync(
+const localServerTiersSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'local-server-tiers.jsx'),
   'utf8',
 );
-const endpointPickerSource = fs.readFileSync(
+const endpointPickerSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker.jsx'),
   'utf8',
 );
-const appMainSource = fs.readFileSync(
+const appMainSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'app', 'main.jsx'),
   'utf8',
 );
-const settingsI18nSources = ['zh', 'en', 'ja'].map((lang) => fs.readFileSync(
+const settingsI18nSources = ['zh', 'en', 'ja'].map((lang) => readUtf8Lf(
   path.join(__dirname, '..', 'src', 'shared', 'i18n', `${lang}.js`),
   'utf8',
 ));
@@ -45,8 +46,8 @@ const settingsI18nSources = ['zh', 'en', 'ja'].map((lang) => fs.readFileSync(
 // absent and the native stale-editor guard never fires. Both bridges
 // (tauri/web) must send editIntent under the same shape.
 const saveModelBridgeSources = [
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8'),
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'), 'utf8'),
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8'),
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'), 'utf8'),
 ];
 for (const source of saveModelBridgeSources) {
   assert.match(
@@ -73,9 +74,10 @@ for (const source of saveModelBridgeSources) {
 // Edit-intent migration pins (review P2): every saveModel caller that
 // mutates an existing record must pass editIntent explicitly — an omitted
 // flag makes both bridges send false and the native writer treats the
-// call as an Add (an identity hit folds idempotently and drops the edit;
-// no identity hit can recreate a deleted record).
-const composerSharedSource = fs.readFileSync(
+// call as an Add (an occupied identity is now a refusal; a stale edit
+// whose selected id vanished must receive the removed-record refusal so the
+// editor stays open).
+const composerSharedSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'composer-shared.jsx'),
   'utf8',
 );
@@ -320,7 +322,10 @@ assert.match(
 // 既有列表/picker/挂起批量;在飞探测 resolve 时发现 URL 已变也必须静默丢弃。
 const baseUrlChangeStart = settingsViewSource.indexOf('function handleBaseUrlChange(');
 assert.notStrictEqual(baseUrlChangeStart, -1, 'base URL change handler must exist');
-const baseUrlChangeSource = settingsViewSource.slice(baseUrlChangeStart, baseUrlChangeStart + 800);
+const baseUrlChangeSource = settingsViewSource.slice(
+  baseUrlChangeStart,
+  settingsViewSource.indexOf('function parseHttpUrl(', baseUrlChangeStart),
+);
 assert.match(
   baseUrlChangeSource,
   /setEndpointListing\(null\);\s*setEndpointPickerOpen\(false\);\s*setAddAllModelsConfirm\(null\);/,
@@ -461,8 +466,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /pickBusy=\{pickSavingModel \|\| savingModel \|\| !!localAddBusyKey\}/,
-  'the chat-line picker must receive the pick-busy prop',
+  /pickBusy=\{pickSavingModel \|\| savingModel \|\| !!localAddBusyKey \|\| addingAllModels\}/,
+  'the chat-line picker must receive the pick-busy prop — including the add-all batch, whose Escape lane already refuses to close mid-batch (round-5 review: the X button must refuse too)',
 );
 assert.match(
   endpointPickerSource,
@@ -487,19 +492,69 @@ const catalogItemHandlerSource = settingsViewSource.slice(
   settingsViewSource.indexOf('function applyCatalogItem(group, item)'),
   settingsViewSource.indexOf('function handleModelIdChange(value)'),
 );
+const catalogNonCommentLines = catalogItemHandlerSource.split('\n')
+  .map(line => line.trim())
+  .filter(line => line && !line.startsWith('//'));
+const catalogVendorIdx = catalogNonCommentLines.indexOf("setVendor(group.vendor || '');");
+assert.ok(
+  catalogVendorIdx > 0
+    && catalogNonCommentLines[catalogVendorIdx - 1].startsWith('setProviderKind(')
+    && catalogNonCommentLines[catalogVendorIdx + 1] === "setEndpointMode(group.endpointMode || '');",
+  'applyCatalogItem must call setVendor(group.vendor || \'\') directly between setProviderKind and setEndpointMode — an if (false) wrapper or deleted arm fails this pin (M16)',
+);
 assert.match(
   catalogItemHandlerSource,
   /setFetchModelsMessage\(null\);/,
   'a catalog switch must clear the stale fetch-failure message (round-3 review minor)',
 );
+assert.match(
+  catalogItemHandlerSource,
+  /vendor: group\.vendor \|\| '', base_url: nextBaseUrl/,
+  'applyCatalogItem must pass the new group vendor only to the reasoning reset — the previous render vendor closure steers the prefill on vendor-less groups (same discipline as the manual-local transition)',
+);
 const manualLocalHandlerSource = settingsViewSource.slice(
   settingsViewSource.indexOf('function startManualLocalModel()'),
   settingsViewSource.indexOf('const catalogSectionTitleClass', settingsViewSource.indexOf('function startManualLocalModel()')),
+);
+const manualNonCommentLines = manualLocalHandlerSource.split('\n')
+  .map(line => line.trim())
+  .filter(line => line && !line.startsWith('//'));
+const manualVendorIdx = manualNonCommentLines.indexOf("setVendor('');");
+assert.ok(
+  manualVendorIdx > 0
+    && manualNonCommentLines[manualVendorIdx - 1] === "setModel('');"
+    && manualNonCommentLines[manualVendorIdx + 1] === "setProviderKey('');",
+  'startManualLocalModel must call setVendor(\'\') directly between setModel and setProviderKey — an if (false) wrapper fails this pin (M15)',
 );
 assert.match(
   manualLocalHandlerSource,
   /setFetchModelsMessage\(null\);/,
   'the manual-local route switch must clear the stale fetch-failure message (round-3 review minor)',
+);
+assert.match(
+  manualLocalHandlerSource,
+  /setVendor\(''\);/,
+  'the manual-local switch must clear the captured cloud vendor — a stale vendor steers the reasoning-tier prefill and route resolution on vendor-less/local groups (38df096e8; same discipline the applyCatalogItem pin above guards)',
+);
+assert.match(
+  manualLocalHandlerSource,
+  /setProviderKey\(''\);[\s\S]*setProviderKind\(''\);[\s\S]*setEndpointMode\(''\);/,
+  'the manual-local switch must also clear cloud provider key/kind/endpoint mode so the persisted local record carries no stale cloud metadata',
+);
+assert.match(
+  manualLocalHandlerSource,
+  /reasoningEffortForModelSwitch\(\{ preset: 'local_vllm', model: '', vendor: '', base_url: defs\.baseUrl, endpoint_mode: '' \}\)/,
+  'the manual-local reasoning reset must pass the empty vendor explicitly, not reuse the stale closure value',
+);
+assert.match(
+  composerSharedSource,
+  /const message = error && typeof error === 'object' \? error\.message : error;\s*const raw = typeof message === 'string' \? message\.trim\(\) : '';\s*setEffortSaveError\(raw \|\| t\.saveModelFailed\);/,
+  'the composer effort editor catch must keep plain-string rejections verbatim and floor blank/non-string rejections to t.saveModelFailed (kills M24 dropped string arm and M25 dropped floor)',
+);
+assert.match(
+  composerSharedSource,
+  /\{effortSaveError && \(/,
+  'the composer effort editor must render a non-empty effortSaveError banner',
 );
 // round-3 审 minor(获取失败提示的 resolve 时刻守卫):handleFetchModels 的
 // catch 与 try 同一 URL 守卫——URL A 的探测失败不许在 URL B 下渲染。
@@ -622,20 +677,37 @@ assert.match(
 assert.doesNotMatch(addAllEntry, /onSave\(/, 'no save may run before the in-app confirm');
 assert.match(
   addAllEntry,
-  /if \(addingAllModels \|\| pickInFlightRef\.current \|\| pickSavingModel \|\| savingModel \|\| !endpointListing\) return;/,
-  'the add-all entry must refuse while a single-row add is in flight (its dedup snapshot would count the in-flight row as unsaved and the confirmed batch would save it a second time, round-4 review M4) — removing any of the in-flight clauses must go red',
+  /if \(addingAllModels \|\| addAllInFlightRef\.current \|\| addAllModelsConfirm \|\| pickInFlightRef\.current \|\| pickSavingModel \|\| savingModel \|\| !endpointListing\) return;/,
+  'the add-all entry must refuse while a single-row add is in flight (its dedup snapshot would count the in-flight row as unsaved and the confirmed batch would save it a second time, round-4 review M4) and while a pending confirm dialog exists — removing any of the in-flight clauses must go red',
+);
+// Round-38 review P1: the per-row save loop moved into the module-level
+// saveBatchRows helper (confirm-entry cognitive-complexity lint). The
+// confirmed handler holds its ONLY call site (settings_race.test.mjs
+// executes the helper's shipped source), so "confirm first, saves after"
+// is pinned by the awaited call inside the confirm body plus the
+// single-call-site guard here.
+const saveBatchRowsStart = settingsViewSource.indexOf('async function saveBatchRows({');
+assert.notStrictEqual(saveBatchRowsStart, -1, 'the module-level saveBatchRows helper must exist');
+const saveBatchRowsEndMarker = 'return { added, rowFailures };\n}';
+const saveBatchRowsEnd = settingsViewSource.indexOf(saveBatchRowsEndMarker, saveBatchRowsStart);
+assert.notStrictEqual(saveBatchRowsEnd, -1, 'the saveBatchRows helper boundary must exist');
+const saveBatchRowsSource = settingsViewSource.slice(saveBatchRowsStart, saveBatchRowsEnd + saveBatchRowsEndMarker.length);
+assert.equal(
+  settingsViewSource.slice(saveBatchRowsStart).split('await saveBatchRows(').length - 1,
+  1,
+  'saveBatchRows must have exactly one call site (the confirmed batch handler)',
 );
 const addAllConfirmBody = addAllSource.slice(confirmHandlerIndex);
 assert.match(
   addAllConfirmBody,
-  /for \(const row of addable\)/,
-  'the batch save loop must run only in the confirmed path (confirm first, saves after)',
+  /const \{ added, rowFailures \} = await saveBatchRows\(\{/,
+  'the batch save loop must run only in the confirmed path: the confirmed handler is the single caller of the module-level saveBatchRows helper (confirm first, saves after)',
 );
 // 复审 M9(批量 IPC 风暴):确认批量的逐行保存必须带 deferRefresh 跳过桥内
 // 逐行三连 reload,循环后(含失败路径)统一 reloadSavedModels 一次;旧行为
 // (逐行全量刷新)只允许在桥缺 reloadSavedModels 时作为回退出现。
 assert.match(
-  addAllConfirmBody,
+  saveBatchRowsSource,
   /onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\)/,
   'batch rows must save with deferRefresh against the confirmed snapshot URL so each row skips the three reloads (single reload after the loop; round-5 m1 snapshot)',
 );
@@ -686,7 +758,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const introducedConflict = other => pairConflict\(formPair, other\)\s*\n\s*&& \(!editingPair \|\| !pairConflict\(editingPair, other\)\);[\s\S]{0,1800}const introducedMirror = frozenListed\.some\(other => introducedConflict\(other\) && !other\.firstRun\);/,
+  /const introducedConflict = other => pairConflict\(formPair, other\)\s*\n\s*&& \(!editingPair \|\| !pairConflict\(editingPair, other\)\);[\s\S]{0,1800}const introducedMirror = frozenListed\.some\(other => introducedConflict\(other\) && !\(other\.firstRun && editingPair === null\)\);/,
   'the frozen mirror arm must use the same pairwise INTRODUCED rule over pairs minus the edited record exact key (round-36 J+zhuowp P2: per-record pairs make the legacy allowance erasure bug structurally impossible)',
 );
 assert.match(
@@ -736,8 +808,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const batchSavedKeys = new Set\(endpointGenuineSavedKeys\);[\s\S]{0,900}for \(const key of inFlightModelCreates\.listedGenuine\) batchSavedKeys\.add\(key\);/,
-  "the batch planner must plan from genuine-record keys and join the genuine mirror (a stock-only list opens no empty confirmation)",
+  /const batchSavedKeys = new Set\(endpointGenuineSavedKeys\);[\s\S]{0,1600}for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);[\s\S]{0,2000}for \(const key of inFlightModelCreates\.committedExact\) batchSavedKeys\.add\(key\);[\s\S]{0,2000}for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);[\s\S]{0,2000}for \(const key of inFlightModelCreates\.listedGenuine\) batchSavedKeys\.add\(key\);/,
+  "the batch planner must plan from genuine-record keys and join every live source — in-flight, committed, committedExact, pending and the genuine mirror (a stock-only list opens no empty confirmation; committedExact is a strict subset of committed today — the join stays as defense so the dialog count and the plan can never disagree)",
 );
 assert.match(
   settingsViewSource,
@@ -769,7 +841,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /if \(inFlightHits\(rowKeys\) \|\| keysHit\(rowKeys, inFlightModelCreates\.listedGenuine\)\s*\n\s*\|\| keysHit\(rowKeys, inFlightModelCreates\.committed\) \|\| keysHit\(rowKeys, inFlightModelCreates\.committedExact\)\s*\n\s*\|\| keysHit\(rowKeys, endpointGenuineSavedKeys\) \|\| keysHit\(rowKeys, pendingSavedKeys\)\) continue;/,
+  /if \(keysHit\(rowKeys, inFlightModelCreates\) \|\| keysHit\(rowKeys, inFlightModelCreates\.listedGenuine\)\s*\n\s*\|\| keysHit\(rowKeys, inFlightModelCreates\.committed\) \|\| keysHit\(rowKeys, inFlightModelCreates\.committedExact\)\s*\n\s*\|\| keysHit\(rowKeys, endpointGenuineSavedKeys\) \|\| keysHit\(rowKeys, pendingSavedKeys\)\) continue;/,
   'the confirmed batch loop must skip rows whose identity another entry put in flight while the dialog was open (all six registries, both keys — round-35 review P2), reading the genuine eligibility for mirror and live records (round-12: reservations stay unconditional)',
 );
 // r3 复审补全(刷新失败分支 + 在飞禁关层 + PR 声明两钉):查册在落库落定时
@@ -804,19 +876,19 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const failed = !!\(bs && bs\.modelsListLoadFailed\);\s*const source = failed\s*\? \(\(bs && bs\.lastConfirmedModels\) \|\| \[\]\)\.filter\(model => model && model\.id\)\s*: userModels;\s*const listed = savedModelKeys\(source\);/,
-  'the mirror effect must freeze while the models list read is failed AND seed that freeze from the shared last-confirmed snapshot (review P2: the shared catch clears the list, so refreshing the mirror from that empty list retracts confirmed identities; and a failure BEFORE the first Settings mount starts from a never-populated mirror — only the shared last-successful read can seed the first-open guards; ⑦.9/⑦.9e)',
+  /const failed = !!\(bs && bs\.modelsListLoadFailed\)\s*\|\| !!\(renderModelsEvidence && renderModelsEvidence\.failed\);[\s\S]{0,900}const evidenceModels = renderModelsEvidence && Array\.isArray\(renderModelsEvidence\.models\)\s*\?\s*renderModelsEvidence\.models\.filter\(model => model && model\.id\)\s*:\s*userModels;\s*const source = failed\s*\? \(\(bs && bs\.lastConfirmedModels\) \|\| \[\]\)\.filter\(model => model && model\.id\)\s*: evidenceModels;\s*const listed = savedModelKeys\(source\);/,
+  'the mirror effect must freeze while the models list read is failed AND seed that freeze from the shared last-confirmed snapshot (review P2: the shared catch clears the list, so refreshing the mirror from that empty list retracts confirmed identities; and a failure BEFORE the first Settings mount starts from a never-populated mirror — only the shared last-successful read can seed the first-open guards; ⑦.9/⑦.9e) — and the non-failed arm must walk the evidence object OWN list (same id filter, committed props only as the fallback) so list, failure flag and seq describe ONE read: walking the props let a render inside the publication→commit window pair an old list with a newer seq, whose absence is not deletion evidence',
 );
 // The shared loader must own the last-successful snapshot: success replaces
 // it (real deletion refresh keeps the deleted model re-addable) and failure
 // retains it while clearing the displayed list.
 assert.match(
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
   /the accepted read's own START\s*\/\/ seq is the save pipeline's post-upsert evidence fence[\s\S]{0,500}return \{ accepted: true, models: state\.savedModels, requestedSeq: seq \};/,
   "the save pipeline's post-upsert read must carry its own start seq into the ordinary accepted verdict (round-36 review J P2 round seven: booking the settlement-time global counter could name a newer in-flight read and reject true deletion evidence; the chain's own read is the write fence)",
 );
 assert.match(
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
   /state\.savedModels = \(v && v\.models\) \|\| \[\];\s*state\.lastConfirmedModels = \[\.\.\.\(\(v && v\.models\) \|\| \[\]\)\];[\s\S]{0,1500}state\.savedModels = \[\]; state\.activeModelId = null;\s*state\.modelsListLoadFailed = true;/,
   'the shared loadModels must retain lastConfirmedModels across a failed read and replace it on the next successful read (review P2 pre-mount boundary; ⑦.9e)',
 );
@@ -872,12 +944,12 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /grantBatchClosingFloor\(closingSeqBefore\);\s*setEndpointAddResult/,
-  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3)',
+  /grantBatchClosingFloor\(closing\.seq\);[\s\S]{0,1800}if \(rowFailures\.length > 0\) \{[\s\S]{0,1800}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*if \(reloadFailure != null\) \{[\s\S]{0,800}addedCountReloadFailed\(\s*added,[\s\S]{0,300}\}\);\s*setEndpointPickerOpen\(false\);\s*return;\s*\}\s*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\) \}\);/,
+  'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3), and a per-row refusal must surface a PARTIAL result (landed prefix kept, picker kept open) instead of aborting the batch or reporting full success; a closing-reload failure folds into the partial reasons rather than losing the landed count, and a RELOAD-ONLY failure (every row landed, closing refresh failed) must NOT rethrow into the generic catch — it keeps the landed count and reports the refresh problem as its own distinct message (round-38 finding 9)',
 );
 assert.match(
   settingsViewSource,
-  /const evidenceNow = readPublishedEvidence\(\);\s*\n\s*if \(evidenceNow && evidenceNow\.seq != null\) closingSeqBefore = evidenceNow\.seq;/,
+  /const evidenceNow = readPublishedEvidence\(\);\s*\n\s*if \(evidenceNow && evidenceNow\.seq != null\) closing\.seq = evidenceNow\.seq;/,
   'the batch baseline must track the LAST write accepted seq per row (round-36 review J P2-4: a mid-batch A-only publication is pre-write evidence for B and must not floor B when the closing read is discarded)',
 );
 assert.match(
@@ -887,17 +959,17 @@ assert.match(
 );
 assert.match(
   tauriSaveCommandSource,
-  /Some\(CredentialRestore::Absent \{ reference \}\) => \{\s*\n\s*\/\/ Round-36 review \(zhuowp P2 \/ J P2\): the prior absence\s*\n\s*\/\/ was VERIFIED before the save wrote the new entry[\s\S]{0,300}store\.delete\(&reference\)\.map_err\(\|e\| e\.user_message\(\)\)/,
-  'the rollback must DELETE the newly written entry when the prior absence was verified (round-36 zhuowp P2 / J P2: a failed commit otherwise leaves the resolved credential working despite the reported failure, including the prior-empty-configuration case)',
+  /Some\(CredentialRestore::Absent \{ reference, written \}\) => \{[\s\S]{0,400}if peer_moved_our_reference\(store, &reference, &written\)\? \{[\s\S]{0,160}return Ok\(\(\)\);[\s\S]{0,160}store\.delete\(&reference\)\.map_err\(\|e\| e\.user_message\(\)\)/,
+  'the rollback must DELETE the newly written entry when the prior absence was verified (round-36 zhuowp P2 / J P2: a failed commit otherwise leaves the resolved credential working despite the reported failure, including the prior-empty-configuration case) — and must NOT delete when a peer moved the reference meanwhile (review follow-up: a cache-served `get` made that guard inert in production, so the restore could clobber a peer\'s committed secret)',
 );
 assert.match(
   settingsViewSource,
-  /const readModelsReadGeneration = \(\) => \(typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,200}let closingGenBefore = readModelsReadGeneration\(\);\s*\n\s*const grantBatchClosingFloor = before => \{[\s\S]{0,500}const staleStart = after == null \|\| after\.seq == null\s*\n\s*\|\| closingGenBefore == null \|\| after\.seq <= closingGenBefore;[\s\S]{0,300}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before \|\| staleStart\) \{[\s\S]{0,900}return;\s*\n\s*\}\s*\n\s*\/\/ Round-36 review \(zhuowp P2-2, round two\): the closing read is a[\s\S]{0,1000}if \(closingExact\.has\(booking\.primary\)\) \{\s*\n\s*inFlightModelCreates\.absentRetirable\.add\(booking\.primary\);/,
-  'the floor gate must refuse when the evidence seq did not advance OR the closing read STALE-STARTED (started at or before the last ack — its list pre-dates the write behind an advanced seq and its absence is not deletion evidence), AND split the grant branch: bookings ABSENT from a certified post-ack closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation (round-36 review zhuowp P2-2 round two + P2-3 round three)',
+  /const readModelsReadGeneration = \(\) => \(typeof bridge\.models\?\.readModelsReadGeneration === 'function'[\s\S]{0,1000}const closing = \{ seq: readPublishedEvidence\(\)\?\.seq \?\? null, gen: readModelsReadGeneration\(\) \};\s*\n\s*const grantBatchClosingFloor = before => \{[\s\S]{0,1400}const staleStart = after == null \|\| after\.seq == null\s*\n\s*\|\| closing\.gen == null \|\| after\.seq <= closing\.gen;[\s\S]{0,1000}if \(!after \|\| before == null \|\| after\.seq == null \|\| after\.seq <= before \|\| staleStart\) \{[\s\S]{0,2600}const fenceCandidates = \[existing, after && after\.seq, ackGen\]\.filter\([\s\S]{0,800}Math\.max\(\.\.\.fenceCandidates\)[\s\S]{0,1200}inFlightModelCreates\.requestSeqByKey\.set\(bookedKey, fence\);[\s\S]{0,1000}return;\s*\n\s*\}[\s\S]{0,1800}if \(closingExact\.has\(booking\.primary\)\) \{[\s\S]{0,1000}for \(const key of booking\.keys\) \{[\s\S]{0,600}inFlightModelCreates\.absentRetirable\.add\(key\);/,
+  'the floor gate must refuse when the evidence seq did not advance OR the closing read STALE-STARTED (started at or before the last ack — its list pre-dates the write behind an advanced seq and its absence is not deletion evidence), AND split the grant branch: bookings ABSENT from a certified post-ack closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation on every identity key (round-36 review zhuowp P2-2 round two + P2-3 round three)',
 );
 assert.match(
   settingsViewSource,
-  /const genNow = readModelsReadGeneration\(\);\s*\n\s*if \(genNow != null\) closingGenBefore = genNow;/,
+  /const genNow = readModelsReadGeneration\(\);\s*\n\s*if \(genNow != null\) closing\.gen = genNow;/,
   'the per-write baseline must advance the ack boundary to the live read counter at EACH ack (round-36 review zhuowp P2-3 round three: a read that started at or before any row ack can never prove that row deleted, however late it publishes)',
 );
 assert.match(
@@ -916,14 +988,14 @@ assert.match(
   'the active pointer carries forward to the converted stock id only when the stock row was active (round-36 review zhuowp P2 round four)',
 );
 assert.match(
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8'),
   /function readModelsReadGeneration\(\) \{\s*\n\s*return modelsLoadSeq\.value;\s*\n\s*\}/,
   'the shared helpers must expose the read START boundary counter (round-36 review zhuowp P2-3: evidence seq is the accepted read own start number, so the live counter at ack time is the stale-start fence)',
   'the floor gate must refuse when the evidence seq did not advance AND split the grant branch: bookings ABSENT from the post-write closing read are confirmed deletions (retired immediately + tombstoned — a later display failure can no longer strand them), present bookings keep the floor delegation (round-36 review zhuowp P2-2, round two)',
 );
 assert.match(
   settingsViewSource,
-  /await bridge\.models\.reloadSavedModels\(\);\s*grantBatchClosingFloor\(closingSeqBefore\);/,
+  /await bridge\.models\.reloadSavedModels\(\);\s*grantBatchClosingFloor\(closing\.seq\);/,
   'the failure path best-effort reload grants the floor through the same evidence gate (round-35 review J P3)',
 );
 // Round-36 review (zhuowp P2-3): BOTH bridge lanes snapshot the accepted
@@ -944,12 +1016,12 @@ for (const source of saveModelBridgeSources) {
 }
 assert.match(
   settingsViewSource,
-  /const existing = inFlightModelCreates\.requestSeqByKey\.get\(booking\.primary\);\s*\n\s*if \(existing == null \|\| \(after && after\.seq != null && after\.seq > existing\)\) \{\s*\n\s*inFlightModelCreates\.requestSeqByKey\.set\(booking\.primary, after \? after\.seq : null\);/,
-  'a discarded closing read records the accepted seq as each booking generation boundary (round-36 review J P2-2: a later accepted list confirming the absence settles the reservation through the mirror generation-release arm instead of stranding it until reload)',
+  /for \(const bookedKey of booking\.keys\) \{\s*\n\s*const existing = inFlightModelCreates\.requestSeqByKey\.get\(bookedKey\);\s*\n\s*const ackGen = inFlightModelCreates\.requestGenByKey\.get\(bookedKey\);\s*\n\s*const fenceCandidates = \[existing, after && after\.seq, ackGen\]\.filter\([\s\S]{0,200}Math\.max\(\.\.\.fenceCandidates\)[\s\S]{0,200}inFlightModelCreates\.requestSeqByKey\.set\(bookedKey, fence\);/,
+  'a discarded closing read records EVERY booked key generation boundary as the MAX of the prior fence, the closing read seq and the ack-generation fence, each from its own books (round-36 review J P2-2: a later accepted list confirming the absence settles the reservation through the mirror generation-release arm instead of stranding it until reload; round-8 review P3: never install a seq fence WEAKER than the sound ack fence — a pre-write discard read would otherwise shadow it and let a straggler retire a persisted booking; round-38 finding 8: bookSaveOutcome books every identity key, so companion L:/O: keys need the fence too)',
 );
 assert.match(
   settingsViewSource,
-  /await bridge\.models\.reloadSavedModels\(\);\s*grantBatchClosingFloor\(closingSeqBefore\);/,
+  /await bridge\.models\.reloadSavedModels\(\);\s*grantBatchClosingFloor\(closing\.seq\);/,
   'the failure path best-effort reload grants the floor through the same evidence gate (round-35 review J P3)',
 );
 assert.match(
@@ -979,13 +1051,13 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const outcome = await onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\);[\s\S]{0,300}bookSaveOutcome\(rowKeys, outcome\);\s*added \+= 1;/,
-  'the batch loop must register each landed row as committed-unlisted — deferred rows book without the floor (the closing reload may not have run), the no-reload fallback books through the full chain verdict; a failed closing reload keeps landed prefix rows blocked until listed',
+  /let outcome;\s*try \{\s*outcome = await onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\);\s*\} catch \(rowError\) \{[\s\S]{0,400}rowFailures\.push\(rowError\);\s*continue;\s*\}[\s\S]{0,700}bookSaveOutcome\(rowKeys, outcome\);\s*added \+= 1;/,
+  'the batch loop must register each landed row as committed-unlisted — deferred rows book without the floor (the closing reload may not have run), the no-reload fallback books through the full chain verdict; a failed closing reload keeps landed prefix rows blocked until listed; and ONE row refusal (e.g. a keyless add onto an occupied identity) must not abort the remaining rows — the row is skipped, its booking stays registered until the finally block releases it, and the reason is surfaced as a partial result',
 );
 assert.match(
   settingsViewSource,
-  /const bookSaveOutcome = \(keys, outcome\) => \{\s*\/\/ Round-36 review \(zhuowp P2\): an accepted tail list proves deletion[\s\S]{0,320}if \(outcome && outcome\.refresh === 'ok' && outcome\.models\) \{[\s\S]{0,700}if \(keysHit\(keys, inFlightModelCreates\.acceptedAbsence\)\) \{[\s\S]{0,300}return;\s*\}\s*\/\/ Primary = the lane-canonical key[\s\S]{0,160}const \[primary, exactKey\] = \[\.\.\.keys\];\s*onSaveCommitted\(primary, \{\s*exactKey: exactKey != null && exactKey === primary \? null : exactKey,[\s\S]{0,700}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,400}\/\/ Round-36 review \(J P2, round seven\): ok\/failed verdicts carry\s*\/\/ the save pipeline's post-upsert read fence too — booking it\s*\/\/ gives the reservation a boundary known to precede all\s*\/\/ post-write reads, instead of the settlement-time counter that\s*\/\/ may already name a newer in-flight read\.\s*requestSeq: outcome && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\};/,
-  'the verdict gate must skip booking exactly when the successful accepted tail list lacks the identity (deleted mid-tail; either identity key — round-35 review P2) and grant the absence floor for every chain that ran the reload tail including superseded ones — the chain read handed its seq after the upsert completed, so any later accepted read reflects a post-upsert world and absence there is deletion; only deferred batches and verdict-less legacy bridges book present-only; the r13 superseded arm additionally carries its accepted request seq for the mirror generation release; the exact companion travels with the booking so cross-form byte-equal ids hit the registry',
+  /const bookSaveOutcome = \(keys, outcome\) => \{[\s\S]{0,2600}if \(keysHit\(keys, inFlightModelCreates\.acceptedAbsence\)\) \{[\s\S]{0,1000}return;\s*\}[\s\S]{0,2400}const bookedKeys = \[\.\.\.keys\];\s*const \[primary, exactKey\] = bookedKeys;\s*for \(const bookedKey of bookedKeys\) \{\s*onSaveCommitted\(bookedKey, \{[\s\S]{0,2000}absentRetirable: !!\(outcome && \(outcome\.refresh === 'ok' \|\| outcome\.refresh === 'failed'\)\),[\s\S]{0,2000}requestSeq: outcome && outcome\.requestedSeq != null\s*\?\s*outcome\.requestedSeq\s*:\s*null,\s*\}\);\s*\}\s*\};/,
+  'the verdict gate must skip booking exactly when the successful accepted tail list lacks the identity (deleted mid-tail; either identity key — round-35 review P2) and grant the absence floor only for chains that ran the reload tail (ok/failed; superseded stays present-only with its accepted request seq); the exact companion travels with the booking so cross-form byte-equal ids hit the registry; EVERY identity key is booked (the Ollama O: channel included) because a candidate can collide through any of them',
 );
 // r13 wave guard pins (each fix keeps a source pin; behavioral coverage in ⑦.9k-⑦.9o):
 // B (epoch): the success path only closes the SUBMITTING dialog.
@@ -1037,12 +1109,12 @@ assert.match(
 // the delete publishing inside the tail — still stranded the reservation).
 const verdictArmPin = src => /if \(options && options\.deferRefresh\) return \{ refresh: 'deferred' \};[\s\S]{0,4400}const evidenceBeforeTail = readLastSuccessfulModelsEvidence\(\);\s*const tail = await loadModels\(\);\s*const superseded = !tail \|\| !tail\.accepted;\s*const listFailed = !superseded && tail\.failed === true;[\s\S]{0,700}if \(superseded\) \{[\s\S]{0,600}const live = readLastSuccessfulModelsEvidence\(\);\s*if \(live\.seq > tail\.requestedSeq\) \{\s*return \{ refresh: 'ok', models: live\.models, requestedSeq: live\.seq \};\s*\}\s*return \{ refresh: 'superseded', requestedSeq: tail\.requestedSeq \};\s*\}[\s\S]{0,400}const evidenceAfter = readLastSuccessfulModelsEvidence\(\);\s*if \(evidenceAfter\.seq > evidenceBeforeTail\.seq\) \{[\s\S]{0,400}return \{ refresh: 'ok', models: evidenceAfter\.models, requestedSeq: evidenceAfter\.seq \};\s*\}\s*return listFailed\s*\n\s*\? \{ refresh: 'failed', requestedSeq: tail\.requestedSeq \}\s*\n\s*: \{ refresh: 'ok', models: tail\.models, requestedSeq: tail\.requestedSeq \};/.test(src);
 assert.equal(
-  verdictArmPin(fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8')),
+  verdictArmPin(readUtf8Lf(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'settings.js'), 'utf8')),
   true,
   'the tauri saveModel must return the generation-gated chain-end verdict — deferred / ok (tail.models, the accepted post-upsert response) / failed (book without evidence) / superseded-with-live-generation-classification (a newer pending loadModels discarded our read; the classification reads the shared closure CURRENT accepted state at chain completion — live.seq > requestedSeq means a confirmed post-upsert publication whose absence upgrades the verdict to ok per the r11/r12 review schedules; a failed or older publication stays superseded present-only, and the verdict carries its own accepted request seq for the r13 generation-release retirement)',
 );
 assert.equal(
-  verdictArmPin(fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'), 'utf8')),
+  verdictArmPin(readUtf8Lf(path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'), 'utf8')),
   true,
   'the web saveModel must return the same four-arm chain-end verdict contract as the tauri lane',
 );
@@ -1057,30 +1129,42 @@ assert.equal(
 // intermediate url while persistence landed at the bare identity — the
 // fold must loop to the suffix-free form, same as the Rust arm.
 assert.match(
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
-  /while \(text\.toLowerCase\(\)\.endsWith\('\/chat\/completions'\)\) \{\s*text = text\.slice\(0, -'\/chat\/completions'\.length\);[\s\S]{0,400}?while \(text\.endsWith\('\/'\)\) text = text\.slice\(0, -1\);\s*\}/,
-  'normalizeBaseUrlKey must fold the /chat/completions suffix IDEMPOTENTLY like the Rust persistence arm (strip_chat_completions_suffix loops to the suffix-free form — a single strip judged an intermediate url on a triple-suffix edit, r9 review P2)',
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
+  /const trimUrlTailEnd = \(text, end = text\.length\) => \{[\s\S]{0,1400}?const stripChatCompletionsSuffixOnce = \(value\) => \{\s*const text = rustTrimText\(String\(value \?\? ''\)\);\s*const suffix = '\/chat\/completions';\s*let end = trimUrlTailEnd\(text\);\s*while \(end >= suffix\.length && asciiLowercaseText\(text\.slice\(end - suffix\.length, end\)\) === suffix\) \{\s*end = trimUrlTailEnd\(text, end - suffix\.length\);\s*\}\s*return text\.slice\(0, end\);\s*\};[\s\S]{0,1500}?const stripChatCompletionsSuffixProbe = \(value\) => stripChatCompletionsSuffixOnce\(value\);/,
+  'normalizeBaseUrlKey must fold /chat/completions to a true 1-pass fixpoint via stripChatCompletionsSuffixOnce (trim_url_tail alternating slash/whitespace tail fixpoint at entry and after every strip, linear index scans), with stripChatCompletionsSuffixProbe as its idempotent alias',
 );
 // The minimax-origin swap must sit AFTER the suffix arm and BEFORE the
-// return: asserted as ordered standalone shapes instead of one
-// source-distance window: comment growth between the blocks must not reject
-// a behaviorally correct helper.
+// return: the swap lives in its named helper (migrateMinimaxLegacyOrigin —
+// the shape mirror of the Rust migrated_minimax_base_url), asserted as
+// ordered standalone shapes instead of one source-distance window: comment
+// growth and helper extraction between the blocks must not reject a
+// behaviorally correct helper.
 assert.match(
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
-  /const minimaxLegacyOrigin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,1600}const hostStart = authority\.lastIndexOf\('@'\) \+ 1;/,
-  'normalizeBaseUrlKey must fold the MiniMax legacy origin swap, then preserve userinfo/path case while folding scheme/host and default ports',
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
+  /const migrateMinimaxLegacyOrigin = text => \{[\s\S]{0,200}?const origin = 'https:\/\/api\.minimax\.chat';[\s\S]{0,400}?return 'https:\/\/api\.minimaxi\.com' \+ text\.slice\(origin\.length\);/,
+  'the MiniMax legacy-origin migration must live in its named helper mirroring the Rust migrated_minimax_base_url: api.minimax.chat rewrites to api.minimaxi.com at the exact origin or legacy prefix + /, with the remainder case preserved',
+);
+assert.match(
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8'),
+  /const codingPlanProbe = asciiLowercaseText\(text\);[\s\S]{0,700}?const schemeEnd = text\.indexOf\(':\/\/'\);[\s\S]{0,600}const hostStart = authority\.lastIndexOf\('@'\) \+ 1;/,
+  'normalizeBaseUrlKey must preserve userinfo/path case while folding scheme/host and default ports',
 );
 // The minimax swap (review P2) must sit AFTER the suffix loop and
-// BEFORE the return: positioned by index, immune to comment size.
+// BEFORE the return: positioned by index, immune to comment size — the
+// swap reads through its named-helper call site.
 {
-  const pickerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
-  const suffixArm = pickerSource.indexOf("while (text.toLowerCase().endsWith('/chat/completions')) {");
-  const reStrip = pickerSource.indexOf("while (text.endsWith('/')) text = text.slice(0, -1);", suffixArm);
-  const minimax = pickerSource.indexOf("const minimaxLegacyOrigin = 'https://api.minimax.chat';");
-  const ret = pickerSource.indexOf('return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;');
+  const pickerSource = readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
+  const onceFn = pickerSource.indexOf('const stripChatCompletionsSuffixOnce = (value) => {');
+  const suffixArm = pickerSource.indexOf('while (end >= suffix.length && asciiLowercaseText(text.slice(end - suffix.length, end)) === suffix) {', onceFn);
+  const reStrip = pickerSource.indexOf('end = trimUrlTailEnd(text, end - suffix.length);', suffixArm);
+  const probeFn = pickerSource.indexOf('const stripChatCompletionsSuffixProbe = (value) =>', reStrip);
+  const keyRawFn = pickerSource.indexOf('const normalizeBaseUrlKeyRaw = baseUrl => {', probeFn);
+  const keyRawProbe = pickerSource.indexOf('let text = stripChatCompletionsSuffixProbe(baseUrl);', keyRawFn);
+  const minimax = pickerSource.indexOf('text = migrateMinimaxLegacyOrigin(text);', keyRawProbe);
+  const ret = pickerSource.indexOf('return `${scheme}://${authority.slice(0, hostStart)}${hostPort}${text.slice(authorityEnd)}`;', minimax);
   assert.ok(
-    suffixArm >= 0 && reStrip > suffixArm && minimax > reStrip && ret > minimax,
-    'normalizeBaseUrlKey must keep the order idempotent suffix fold → exposed-slash re-trim → minimax swap → scheme/host fold with userinfo preservation and default-port removal',
+    onceFn >= 0 && suffixArm > onceFn && reStrip > suffixArm && probeFn > reStrip && keyRawFn > probeFn && keyRawProbe > keyRawFn && minimax > keyRawProbe && ret > minimax,
+    'normalizeBaseUrlKey must keep the order 1-pass fixpoint suffix fold → tail fixpoint re-trim → minimax swap → scheme/host fold with userinfo preservation and default-port removal',
   );
 }
 // Round-16 (zhuowp P2): the identity fold must remap the official OpenAI
@@ -1092,7 +1176,7 @@ assert.match(
 // Pinned as ordered standalone shapes (arm after the preset folds), immune
 // to comment growth.
 {
-  const pickerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
+  const pickerSource = readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
   const armShape = /if \(preset === 'openai'\s*\n\s*&& isOpenaiResponsesWireModelId\(modelId\)\s*\n\s*&& isOfficialOpenaiBaseUrl\(baseUrl\)\) \{\s*\n\s*return 'openai_responses';\s*\n\s*\}/;
   assert.match(
     pickerSource,
@@ -1118,10 +1202,10 @@ assert.match(
 // record shape on the empty Chat key instead of splitting a
 // vendor-stamped openai_compatible record from a Deepseek-preset record.
 {
-  const pickerSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
+  const pickerSource = readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js'), 'utf8');
   const fnAt = pickerSource.indexOf('export function savedModelEffectiveRoute(');
   const override = pickerSource.indexOf("if (isOfficialDeepSeekBaseUrl(record.base_url)) return '';", fnAt);
-  const explicitArm = pickerSource.indexOf("if ((record.endpoint_mode || '').trim()) {", fnAt);
+  const explicitArm = pickerSource.indexOf("if (rustTrimText(record.endpoint_mode || '')) {", fnAt);
   assert.ok(
     fnAt >= 0 && override > fnAt && explicitArm > override,
     'savedModelEffectiveRoute must run the official DeepSeek override before the explicit endpoint_mode arm (the dispatch pins deepseek on that base before reading either), converging vendor-stamped/preset/explicit-mode records on the Chat key',
@@ -1149,8 +1233,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);\s*for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);/,
-  'the add-all snapshot must exclude committed-but-unlisted identities, reading the LIVE module book (a swallowed list_models refresh makes the rendered fold and the live mirror blind — only the committed book still knows; r3 review: the empty list invited re-adding everything)',
+  /for \(const key of inFlightModelCreates\.committed\) batchSavedKeys\.add\(key\);[\s\S]{0,2000}for \(const key of inFlightModelCreates\.committedExact\) batchSavedKeys\.add\(key\);[\s\S]{0,2000}for \(const key of pendingSavedKeys\) batchSavedKeys\.add\(key\);/,
+  'the add-all snapshot must exclude committed-but-unlisted identities AND their exact-channel companions, reading the LIVE module book (a swallowed list_models refresh makes the rendered fold and the live mirror blind — only the committed book still knows; r3 review: the empty list invited re-adding everything; review follow-up: the picker path consults committedExact, so a snapshot without it made the dialog count and the confirmation loop disagree)',
 );
 assert.match(
   settingsViewSource,
@@ -1465,7 +1549,7 @@ for (const settingsI18nSource of settingsI18nSources) {
 // 「获取模型列表」按钮仅 codex/kimi 且 base URL 非空时渲染,onClick 直挂
 // handleFetchEndpointModels;claude 的模型槽位编辑器走官方,范围外,整个文件
 // 不得出现第二个按钮分支(testid 恒出现一次)。
-const providerFormModalSource = fs.readFileSync(
+const providerFormModalSource = readUtf8Lf(
   path.join(__dirname, '..', 'src', 'features', 'settings', 'ProviderFormModal.jsx'),
   'utf8',
 );

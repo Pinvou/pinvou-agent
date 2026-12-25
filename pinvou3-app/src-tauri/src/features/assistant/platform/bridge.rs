@@ -11015,6 +11015,23 @@ mod tests {
         assert!(b.uses_responses_wire());
         assert_eq!(b.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
 
+        // C. Round-4 dispatch-outcome pin: the explicit default port rides
+        //    the SAME Responses wire (the identity folds the spelling; a
+        //    predicate-only pin would miss a port-blind dispatch consumer).
+        let mut c = fixture_bridge();
+        set_active_model(
+            &mut c,
+            ModelPreset::Openai,
+            "gpt-6-sol",
+            "https://api.openai.com:443/v1",
+            "k",
+        );
+        assert!(
+            c.uses_responses_wire(),
+            "a GPT id at :443/v1 must ride the Responses wire like the origin"
+        );
+        assert_eq!(c.engine_route_provider(), RESPONSES_ROUTE_PROVIDER);
+
         // C. explicit `openai_responses` at a non-official host: the derived
         //    arm cannot fire (aggregator), but the explicit declaration is
         //    the same opt-in the custom Responses group encodes — identity
@@ -11140,6 +11157,16 @@ mod tests {
             "https://aggregator.example.test/v1"
         ));
         assert!(!is_official_openai_base_url("http://api.openai.com/v1"));
+        // Option B (round-2 fixwave): the explicit default port rides the
+        // official arm exactly like the origin; a non-default port and the
+        // deepseek-only /beta alias stay out (round-3 direct unit pins —
+        // previously only transitive via the key layer).
+        assert!(is_official_openai_base_url("https://api.openai.com:443"));
+        assert!(is_official_openai_base_url("https://api.openai.com:443/v1"));
+        assert!(!is_official_openai_base_url(
+            "https://api.openai.com:8443/v1"
+        ));
+        assert!(!is_official_openai_base_url("https://api.openai.com/beta"));
     }
 
     /// A chat-era stored `off` reaches the wire verbatim on the Responses
@@ -12559,7 +12586,7 @@ mod tests {
     /// this contract test turns any drift into a conscious decision.
     #[test]
     fn prefs_legacy_local_route_snapshot_matches_bridge_predicate() {
-        for url in [
+        const URLS: &[&str] = &[
             "http://127.0.0.1:8000/v1",
             "http://localhost:11434",
             "http://localhost.:11434/v1",
@@ -12581,15 +12608,100 @@ mod tests {
             "https://gateway.example.com/v1",
             "http://8.8.8.8:8000",
             "http://[fe80::1]:11434/v1",
+            // Round-11 finding 5 (foundation alignment): the live predicate
+            // now mirrors the foundation's canonical tables — no whitespace
+            // trim, no `:443` strip, no suffix fixpoint — so the `:443` and
+            // path-composed spellings LEFT the official family (frozen
+            // false, live false: plain equality cells now) and `/v1/beta`
+            // drifted the OTHER way (frozen true, live false: RESCINDED).
+            // Round-4: the lowercase-first reorder (round-3 fixwave) kept
+            // `/BETA` a frozen-false/live-true drift cell (the live ASCII
+            // case fold reads it as the beta surface). Scope, stated
+            // honestly (review round-5): spellings OUTSIDE this list drift
+            // the same way (`…/V1/`, `:443/V1`) but stay unpinned — the
+            // equality assert below still forces any newly listed drift to
+            // join DRIFTED or RESCINDED consciously instead of silently
+            // passing.
+            "https://api.deepseek.com/V1",
+            "https://api.deepseek.com/BETA",
             "https://api.deepseek.com:443",
+            "https://api.deepseek.com:443/v1",
+            "https://api.deepseek.com:443/beta",
+            "https://api.deepseek.com:443/",
+            "https://api.deepseek.com/beta/v1",
+            "https://api.deepseek.com/v1/beta",
+            "https://api.deepseek.com:443/beta/v1",
             "not a url",
             "",
-        ] {
+        ];
+        // Round-8: every DRIFTED entry must stay a member of this list — an
+        // entry dropped from it would die silently (its frozen-false/live-true
+        // asserts below would simply stop running). Round-11 finding 5: the
+        // `:443` and composition cells left this list — they are plain
+        // equality cells now (both layers answer false, the foundation's own
+        // answer). The list itself:
+        const DRIFTED: &[&str] = &[
+            "https://api.deepseek.com/V1",
+            "https://api.deepseek.com/BETA",
+        ];
+        // Round-11 finding 5: spellings the OLD live predicate folded (the
+        // frozen snapshot reproduces that pre-#622 answer) but the aligned
+        // predicate refuses — the foundation's canonical tables never
+        // covered them. The frozen migration snapshot must still reproduce
+        // what the OLD build decided, so this drift stays conscious.
+        const RESCINDED: &[&str] = &["https://api.deepseek.com/v1/beta"];
+        for drifted in DRIFTED {
+            assert!(
+                URLS.contains(drifted),
+                "a DRIFTED entry missing from the URL list is no longer exercised: {drifted}"
+            );
+        }
+        for rescinded in RESCINDED {
+            assert!(
+                URLS.contains(rescinded),
+                "a RESCINDED entry missing from the URL list is no longer exercised: {rescinded}"
+            );
+        }
+        for url in URLS {
             assert_eq!(
                 crate::platform::prefs::legacy_local_route_base_url(url),
                 base_url_uses_local_or_private(url),
                 "local-route snapshot diverged for {url}"
             );
+            // Conscious drift (REVIEW round-2, option B, plus the round-3
+            // lowercase-first reorder): the live ASCII case fold reads these
+            // spellings as official today while the frozen snapshot keeps
+            // the pre-#622 answers (false — they were not the official
+            // endpoint then); the one-time machine-written-thinking-off
+            // migration must reproduce what the OLD build decided, not
+            // today's routing. Both sides stay individually pinned.
+            // (DRIFTED is hoisted above the loop, round-8, so the subset
+            // guard can see the const.)
+            if DRIFTED.contains(&url) {
+                assert!(
+                    !crate::platform::prefs::legacy_official_deepseek_base_url(url),
+                    "the frozen snapshot must keep the pre-#622 answer for {url}"
+                );
+                assert!(
+                    is_official_deepseek_base_url(url),
+                    "the live predicate folds {url} (lowercase-first / beta surface)"
+                );
+                continue;
+            }
+            // Conscious drift in the OTHER direction (round-11 finding 5):
+            // the alignment narrowed the official family to the
+            // foundation's three canonical spellings, so `/v1/beta` left it.
+            if RESCINDED.contains(&url) {
+                assert!(
+                    crate::platform::prefs::legacy_official_deepseek_base_url(url),
+                    "the frozen snapshot must keep the pre-#622 answer for {url}"
+                );
+                assert!(
+                    !is_official_deepseek_base_url(url),
+                    "the aligned predicate refuses {url} like the foundation's canonical tables"
+                );
+                continue;
+            }
             assert_eq!(
                 crate::platform::prefs::legacy_official_deepseek_base_url(url),
                 is_official_deepseek_base_url(url),
@@ -12703,6 +12815,41 @@ mod tests {
         assert_eq!(
             deepseek_tui::config::wire_model_for_provider(cfg.api_provider(), &bridge.model()),
             "deepseek-v4-pro"
+        );
+
+        // Round-11 finding 5 (foundation alignment): the `:443` spelling is
+        // OUTSIDE the official family (`url_is_official_deepseek_host`
+        // rejects explicit ports; the canonical tables have no `:443`
+        // entry), so the URL-based provider override does NOT fire and the
+        // record's own preset decides the provider — the same route the
+        // foundation's strict-tool gate would classify as out of scope.
+        // (The former option-B pin that folded `:443` into the official
+        // arm is rescinded with the alignment.)
+        let mut ported = fixture_bridge();
+        set_active_model(
+            &mut ported,
+            ModelPreset::LocalVllm,
+            "deepseek-v4-pro",
+            "https://api.deepseek.com:443/",
+            "sk-test",
+        );
+        assert_eq!(
+            ported.provider(),
+            "vllm",
+            "a :443 spelling is not the official host: the preset arm decides (foundation-aligned)"
+        );
+        let mut deepseek_preset_ported = fixture_bridge();
+        set_active_model(
+            &mut deepseek_preset_ported,
+            ModelPreset::Deepseek,
+            "deepseek-v4-pro",
+            "https://api.deepseek.com:443/",
+            "sk-test",
+        );
+        assert_eq!(
+            deepseek_preset_ported.provider(),
+            "deepseek",
+            "a Deepseek-preset record dispatches deepseek through the preset arm even at a :443 spelling"
         );
     }
 

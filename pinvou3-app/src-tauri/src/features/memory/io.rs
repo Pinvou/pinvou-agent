@@ -1814,7 +1814,54 @@ pub(super) fn refresh_timed_memory_expiry_unlocked(
 }
 
 pub fn memory_enabled() -> bool {
-    UserPrefs::load().memory_enabled
+    // Read-only validation probe for prompt suppression: a degraded store
+    // answers disabled (the safe direction) and never quarantines behind the
+    // user's back. Manual organize entry uses `memory_organize_preflight`
+    // instead so a degraded store is diagnosed rather than reported disabled.
+    UserPrefs::load_for_validation()
+        .map(|prefs| prefs.memory_enabled)
+        .unwrap_or(false)
+}
+
+/// Read-only manual organize preflight shared by GUI, CLI, and the feature
+/// backstop: returns the healthy memory-enabled snapshot to run against,
+/// `"memory disabled"` only for a clean loaded/missing-defaults snapshot
+/// with memory off, and `"settings read degraded: ..."` for either decode
+/// corruption or transient IO failure (never suggesting `memory_enabled true`
+/// as a remedy for a broken file and never quarantining).
+pub fn memory_organize_preflight() -> Result<UserPrefs, String> {
+    use crate::platform::prefs::SettingsValidationLoad;
+    match UserPrefs::load_for_validation_detail() {
+        SettingsValidationLoad::Loaded(prefs) => {
+            if prefs.memory_enabled {
+                Ok(*prefs)
+            } else {
+                Err("memory disabled".to_string())
+            }
+        }
+        SettingsValidationLoad::Missing => {
+            if crate::platform::prefs::scheduled_quarantine_evidence_present() {
+                return Err(
+                    "settings read degraded: settings.json was quarantined and has not been recreated; save settings or restart the app to write fresh settings, then retry memory organize"
+                        .to_string(),
+                );
+            }
+            let prefs = UserPrefs::defaults_for_validation();
+            if prefs.memory_enabled {
+                Ok(prefs)
+            } else {
+                Err("memory disabled".to_string())
+            }
+        }
+        SettingsValidationLoad::Degraded => Err(
+            "settings read degraded: settings.json could not be parsed by this build; refusing memory organize rather than running on defaulted settings (repair settings.json or save settings to rebuild it, then retry — settings are left unquarantined by this probe)"
+                .to_string(),
+        ),
+        SettingsValidationLoad::IoError(_) => Err(
+            "settings read degraded: settings.json is temporarily unreadable (io error); retry shortly — memory organize was not run against defaulted settings"
+                .to_string(),
+        ),
+    }
 }
 
 pub(super) fn disabled_runtime_snapshot(session_id: &str) -> io::Result<RuntimeMemorySnapshot> {
@@ -2466,6 +2513,49 @@ mod tests {
                 snapshot.runtime_path
             );
             assert!(snapshot.runtime_path.starts_with("~/.pinvou3/"));
+        });
+    }
+}
+
+#[cfg(test)]
+mod organize_preflight_tests {
+    use super::*;
+
+    #[test]
+    fn manual_organize_preflight_reports_settings_degraded_without_quarantine() {
+        crate::platform::test_support::with_temp_home("memory-organize-preflight", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{ corrupt").unwrap();
+
+            let error = memory_organize_preflight().expect_err("corrupt settings refuse organize");
+            assert!(error.contains("settings read degraded"), "{error}");
+            assert!(!error.contains("memory disabled"), "{error}");
+            assert!(!error.contains("memory_enabled true"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"{ corrupt");
+            assert!(
+                !std::fs::read_dir(path.parent().unwrap())
+                    .unwrap()
+                    .flatten()
+                    .any(|entry| entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("settings.json.corrupt-")),
+                "manual preflight must not quarantine prematurely"
+            );
+
+            std::fs::write(&path, r#"{"language":"zh-Hans","memory_enabled":false}"#).unwrap();
+            assert_eq!(
+                memory_organize_preflight().unwrap_err(),
+                "memory disabled",
+                "genuine loaded false memory toggle still reports memory disabled"
+            );
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(
+                memory_organize_preflight().unwrap_err(),
+                "memory disabled",
+                "clean missing defaults with memory false also report disabled"
+            );
         });
     }
 }

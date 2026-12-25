@@ -24,12 +24,23 @@ where
         .map_err(|error| format!("{label} 任务失败: {error}"))?
 }
 
+pub(super) const PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL: &str = "the previous credential could not be verified because the OS keyring is unreachable; \
+     refusing to replace it — the saved configuration is left unchanged; restore OS keychain \
+     access and retry once the OS keyring is reachable";
+
 /// 从 disk 读最新 UserPrefs。
 /// 注意走 disk 而非 engine.bridge.prefs——如果用户手改 settings.json，
 /// `get_settings()` 能立刻拿到，不需要 reload bridge。
 #[tauri::command]
 pub async fn get_settings() -> Result<UserPrefs, String> {
-    Ok(refresh_safe_prefs(UserPrefs::load()))
+    // Round-51 review: the load + credential-state refresh below are
+    // blocking disk/keyring reads on the same cross-process settings family
+    // the write lanes guard — join them on a blocking worker instead of
+    // parking a runtime worker that also drives the engine session pumps.
+    join_blocking("get_settings", move || {
+        Ok(refresh_safe_prefs(UserPrefs::load()))
+    })
+    .await
 }
 
 /// Tri-mode safety: the global "ask on guardrail hit" default (new sessions
@@ -153,106 +164,85 @@ pub(super) fn apply_model_credential(
     // key just stays missing (the GUI's clean keyless save keeps its shape —
     // no keyring touch at all).
     if model.declares_keyless_auth() {
-        let live_reference = model
-            .credential_ref
-            .clone()
-            .or_else(|| old.and_then(|m| m.credential_ref.clone()));
+        // Server-derived reference only: never trust the client's
+        // credential_ref for a delete (a forged cross-service reference
+        // could remove another secret).
+        let live_reference = old.and_then(|m| m.credential_ref.clone());
         let typed_key = !model.api_key.trim().is_empty();
         model.mark_missing();
         if live_reference.is_some() || typed_key {
-            // Even with no recorded reference, the deterministic model
-            // reference is where a legacy writer's store.set would have
-            // landed — attempt the removal (a benign miss downgrades to the
-            // post-commit warning).
-            deferred_delete = Some(live_reference.unwrap_or_else(|| model.credential_reference()));
+            deferred_delete =
+                Some(live_reference.unwrap_or_else(|| CredentialReference::for_model(&model.id)));
         }
     } else {
+        let key = model.api_key.trim().to_string();
+        let server_reference = old
+            .and_then(SavedModel::validated_credential_reference)
+            .unwrap_or_else(|| CredentialReference::for_model(&model.id));
         match action {
-            CredentialEditAction::KeepExisting => {
+            CredentialEditAction::KeepExisting if old.is_some() => {
                 if let Some(old) = old {
                     model.credential_ref = old.credential_ref.clone();
                     model.credential_state = old.credential_state;
                     model.has_secret = old.has_secret;
-                } else if model.api_key.trim().is_empty() {
-                    model.mark_missing();
-                } else {
-                    let reference = model.credential_reference();
-                    store
-                        .set(&reference, model.api_key.trim())
-                        .map_err(|e| e.user_message())?;
-                    model.mark_configured(reference);
                 }
             }
-            CredentialEditAction::Replace => {
-                let key = model.api_key.trim().to_string();
-                if key.is_empty() {
-                    model.mark_missing();
-                } else {
-                    let reference = model.credential_reference();
-                    // Capture the working secret before the overwrite (review
-                    // P2): the commit may still fail after this set, and the
-                    // caller must restore the old value so the saved model's
-                    // credential keeps working. Three-way read (review P2):
-                    // a keystore READ ERROR must not collapse into "no
-                    // previous secret" — the replacement would then proceed
-                    // without a restore record and a failed commit would
-                    // leave the working credential replaced by the key the
-                    // failed save wrote. Refuse the save here, before any
-                    // keyring effect: the working configuration is left
-                    // exactly as it was. The read is AUTHORITATIVE (review
-                    // P2): the process-local VALUE_CACHE survives other
-                    // processes' committed writes for the same reference, so
-                    // a cached capture would restore a stale locally
-                    // observed value over the last committed one on
-                    // rollback.
-                    let previous = if old.is_some() {
-                        match store.get_authoritative(&reference) {
-                            Ok(value) => value,
-                            Err(e) => {
-                                return Err(format!(
-                                    "the previous credential could not be read from the keyring ({}); \
-                                     refusing to replace it — the saved configuration is left unchanged",
-                                    e.user_message()
-                                ));
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    if previous.is_none()
-                        && old.is_some()
-                        && store.os_keyring_unreachable(&reference)
-                    {
-                        return Err(
-                            "the previous credential could not be verified because the OS keyring is unreachable; \
-                             refusing to replace it — the saved configuration is left unchanged"
-                                .to_string(),
-                        );
+            CredentialEditAction::KeepExisting | CredentialEditAction::Replace
+                if key.is_empty() =>
+            {
+                model.mark_missing();
+            }
+            CredentialEditAction::KeepExisting | CredentialEditAction::Replace => {
+                // Never derive the write target from the client's
+                // `model.credential_ref` (`credential_reference()` prefers it):
+                // only the stored validated pointer or this model id's
+                // deterministic slot may receive the write.
+                let reference = server_reference;
+                // Capture unconditionally from the authoritative backend —
+                // including fresh ids and KeepExisting-with-key — so an
+                // orphaned prior value at our canonical slot is restored too.
+                // A read error refuses before any keyring effect.
+                let previous = match store.get_authoritative(&reference) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        return Err(format!(
+                            "the previous credential could not be read from the keyring ({}); \
+                             refusing to replace it — the saved configuration is left unchanged",
+                            e.user_message()
+                        ));
                     }
-                    store.set(&reference, &key).map_err(|e| e.user_message())?;
-                    // Round-36 review (zhuowp P2 / J P2): a VERIFIED prior
-                    // absence is recovery-relevant too — a failed commit
-                    // must DELETE the newly written entry, or the reported
-                    // failure still leaves the resolved credential working
-                    // (including the prior-empty-configuration case).
-                    credential_restore = Some(match previous {
-                        Some(previous) => CredentialRestore::Previous {
-                            reference: reference.clone(),
-                            previous,
-                        },
-                        None => CredentialRestore::Absent {
-                            reference: reference.clone(),
-                        },
-                    });
-                    model.mark_configured(reference);
+                };
+                // Refuse whenever the OS keyring is unreachable AND there is an
+                // existing prior value (even from file fallback) or stored
+                // pointer: overwriting on ambiguous fallback state lands in
+                // the file store and gets shadowed by the healed OS keyring.
+                if store.os_keyring_unreachable(&reference)
+                    && (previous.is_some() || old.is_some_and(|m| m.credential_ref.is_some()))
+                {
+                    return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL.to_string());
                 }
+                store.set(&reference, &key).map_err(|e| e.user_message())?;
+                // Crash window (tracked in #992): a crash between this set and
+                // the prefs commit can still leave the new secret live — the
+                // disclosed unconfirmed-write window. Non-crash failures roll
+                // back via `credential_restore`.
+                credential_restore = Some(match previous {
+                    Some(previous) => CredentialRestore::Previous {
+                        reference: reference.clone(),
+                        previous,
+                        written: key.clone(),
+                    },
+                    None => CredentialRestore::Absent {
+                        reference: reference.clone(),
+                        written: key.clone(),
+                    },
+                });
+                model.mark_configured(reference);
             }
             CredentialEditAction::Delete => {
-                let reference = model
-                    .credential_ref
-                    .clone()
-                    .or_else(|| old.and_then(|m| m.credential_ref.clone()))
-                    .unwrap_or_else(|| model.credential_reference());
+                let reference = old
+                    .and_then(|m| m.credential_ref.clone())
+                    .unwrap_or_else(|| CredentialReference::for_model(&model.id));
                 model.mark_missing();
                 deferred_delete = Some(reference);
             }
@@ -271,13 +261,20 @@ pub(super) enum CredentialRestore {
     Previous {
         reference: CredentialReference,
         previous: String,
+        /// The value this save wrote under `reference`; the restore only
+        /// undoes OUR write.
+        written: String,
     },
-    /// Round-36 review (zhuowp P2 / J P2): the reference was verified
-    /// ABSENT before the save wrote it — a failed commit must DELETE the
-    /// newly written entry, or the reported failure still leaves the
-    /// resolved credential working (the prior absence, including the
-    /// empty-prior-configuration case, is preserved by the rollback).
-    Absent { reference: CredentialReference },
+    /// An authoritative read verified the target reference ABSENT before
+    /// this save wrote it (including fresh-id Replace and KeepExisting+key):
+    /// a failed commit must DELETE the newly written entry so the reported
+    /// failure does not leave the failed save's secret working.
+    Absent {
+        reference: CredentialReference,
+        /// The value this save wrote under `reference`; the restore only
+        /// undoes OUR write.
+        written: String,
+    },
 }
 
 /// 探测用凭据解析的模型选择规则:指定了 id 却查不到(如前端即时生成、
@@ -337,7 +334,20 @@ fn resolve_saved_model_key_with(
     store: &dyn CredentialStore,
     model_id: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let prefs = UserPrefs::load();
+    // Read-only pre-validation probe (round-11 finding 2): the persisting
+    // `load()` would quarantine a corrupt settings.json here — a nominally
+    // read-only probe consuming the quarantine lets the next save see a
+    // clean first-run state and commit defaults over the user's config.
+    // A degraded store surfaces a read failure instead (the same shape a
+    // keyring-read failure takes), which each probe caller already maps:
+    // the local-kind probe continues credential-less, the connection/image
+    // probes report `credential_unavailable`.
+    let Some(prefs) = UserPrefs::load_for_validation() else {
+        return Err(
+            "settings read degraded: the existing settings file could not be read or parsed; the saved credential cannot be resolved (fix or remove settings.json, then retry)"
+                .to_string(),
+        );
+    };
     let Some(model) = saved_model_for_probe(&prefs, model_id) else {
         return Ok(None);
     };
@@ -475,18 +485,28 @@ pub async fn get_effective_model_config(
     store: State<'_, SessionStore>,
 ) -> Result<EffectiveModelConfig, String> {
     // 读 disk 最新 prefs，并按当前会话解析真正绑定的模型。
-    let mut bridge = pool.bridge.clone();
-    bridge.prefs = refresh_safe_prefs(UserPrefs::load());
-    let session_model_id = session_id
-        .as_deref()
-        .and_then(|id| store.session_model_id(id));
-    bridge.session_model = session_model_id
-        .as_deref()
-        .and_then(|id| bridge.prefs.model_by_id(id).cloned());
-    let env_api_key = std::env::var(MODEL_API_KEY_ENV_OVERRIDE)
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false);
-    Ok(build_effective_model_config(&bridge, env_api_key))
+    // Round-51 review: the prefs load + credential-state refresh inside the
+    // closure are blocking disk/keyring reads on the cross-process settings
+    // family — join them on a blocking worker (the save_model rationale).
+    // Only the in-memory snapshot stays on the caller side: State cannot
+    // enter the 'static closure.
+    let bridge = pool.bridge.clone();
+    let store = store.inner().clone();
+    join_blocking("get_effective_model_config", move || {
+        let mut bridge = bridge;
+        bridge.prefs = refresh_safe_prefs(UserPrefs::load());
+        let session_model_id = session_id
+            .as_deref()
+            .and_then(|id| store.session_model_id(id));
+        bridge.session_model = session_model_id
+            .as_deref()
+            .and_then(|id| bridge.prefs.model_by_id(id).cloned());
+        let env_api_key = std::env::var(MODEL_API_KEY_ENV_OVERRIDE)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        Ok(build_effective_model_config(&bridge, env_api_key))
+    })
+    .await
 }
 
 /// 「添加模型」方案:列出已保存模型 + 当前全局默认 id(前端高亮)。
@@ -525,19 +545,25 @@ pub struct ModelsView {
 
 #[tauri::command]
 pub async fn list_models() -> Result<ModelsView, String> {
-    let (prefs, read_degraded) = UserPrefs::load_with_read_provenance();
-    let prefs = refresh_safe_prefs(prefs);
-    Ok(ModelsView {
-        models: prefs
-            .advanced
-            .saved_models
-            .clone()
-            .into_iter()
-            .map(ModelListItem::from)
-            .collect(),
-        active_model_id: prefs.advanced.active_model_id.clone(),
-        fallback: read_degraded,
+    // Round-51 review: the load + credential-state refresh below are
+    // blocking disk/keyring reads on the cross-process settings family —
+    // join them on a blocking worker (the save_model rationale).
+    join_blocking("list_models", move || {
+        let (prefs, read_degraded) = UserPrefs::load_with_read_provenance();
+        let prefs = refresh_safe_prefs(prefs);
+        Ok(ModelsView {
+            models: prefs
+                .advanced
+                .saved_models
+                .clone()
+                .into_iter()
+                .map(ModelListItem::from)
+                .collect(),
+            active_model_id: prefs.advanced.active_model_id.clone(),
+            fallback: read_degraded,
+        })
     })
+    .await
 }
 
 /// 探测本地/内网 OpenAI 兼容端点的服务类型（Ollama / vLLM / LM Studio / 通用）。
@@ -614,19 +640,25 @@ pub async fn probe_local_server_kind(
 /// 按钮不可达；残留凭据（手改 settings.json 的双状态）如实回显。
 #[tauri::command]
 pub async fn reveal_model_api_key(id: String) -> Result<Option<String>, String> {
-    let prefs = refresh_safe_prefs(UserPrefs::load());
-    let model = prefs
-        .model_by_id(&id)
-        .ok_or_else(|| format!("model not found: {id}"))?;
-    if model.credential_state == CredentialState::EnvOverride {
-        return Ok(None);
-    }
-    let Some(reference) = &model.credential_ref else {
-        return Ok(None);
-    };
-    SystemCredentialStore::new()
-        .get(reference)
-        .map_err(|e| sanitize_command_error("reveal_model_api_key", e.user_message()))
+    // Round-51 review: the prefs load + the keyring get below are blocking
+    // disk/keyring reads on the cross-process settings family — join them on
+    // a blocking worker (the save_model rationale), unchanged error plumbing.
+    join_blocking("reveal_model_api_key", move || {
+        let prefs = refresh_safe_prefs(UserPrefs::load());
+        let model = prefs
+            .model_by_id(&id)
+            .ok_or_else(|| format!("model not found: {id}"))?;
+        if model.credential_state == CredentialState::EnvOverride {
+            return Ok(None);
+        }
+        let Some(reference) = &model.credential_ref else {
+            return Ok(None);
+        };
+        SystemCredentialStore::new()
+            .get(reference)
+            .map_err(|e| sanitize_command_error("reveal_model_api_key", e.user_message()))
+    })
+    .await
 }
 
 /// 增或改一条模型(按 id)。前端负责生成稳定 id。
@@ -654,6 +686,33 @@ pub async fn save_model(
     // have reconciled the fresh allocation onto an existing record.
     pool.mark_model_updated(&persisted);
     Ok(())
+}
+
+/// Whether a concurrent writer committed a different secret for
+/// `reference` after this transaction wrote `written` — in which case the
+/// commit-failure restore must leave the reference alone.
+///
+/// The comparison reads the BACKEND (`get_authoritative`), never the plain
+/// `get`: this process's VALUE_CACHE was populated by this very
+/// transaction's `set`, so a cached read always answers `written` and the
+/// guard could never fire in production — the restore would then silently
+/// clobber a peer process's committed secret. A read error propagates, so
+/// an unverifiable reference is never overwritten.
+///
+/// Residual, the same unclosable sub-window the CLI's
+/// `rollback_keyring_write` doc discloses: the guard read and the restoring
+/// set/delete are two separate per-key acquisitions, so a NON-flock writer
+/// (Keychain Access, a direct codewhale-secrets client) can still commit in
+/// between — the settings flock serializes only app writers (GUI, CLI).
+fn peer_moved_our_reference(
+    store: &dyn CredentialStore,
+    reference: &CredentialReference,
+    written: &str,
+) -> Result<bool, String> {
+    let current = store
+        .get_authoritative(reference)
+        .map_err(|e| e.user_message())?;
+    Ok(current.as_deref() != Some(written))
 }
 
 /// Testable core of [`save_model`]: the engine-pool notification stays with
@@ -708,11 +767,11 @@ pub(super) fn save_model_inner(
             // the unselected record's name/limits/options were replaced by
             // the form's fresh defaults) is an ADD onto an occupied
             // identity, never an edit of a record the user selected:
-            // keyless is idempotent — report the existing id and touch
-            // nothing; a key is a conflict surfaced BEFORE any credential
-            // effect (silently reporting success with the key unused would
-            // leave the user believing they configured a credential that
-            // was never stored).
+            // BOTH shapes are refusals surfaced BEFORE any credential
+            // effect (the follow-up that removed the keyless idempotent
+            // no-op: silently reporting success while persisting nothing
+            // closed the form over a payload that was never stored —
+            // --name, the limits and every other flag were discarded).
             let (target_id, old) = if prefs.model_by_id(&model.id).is_some() {
                 let retained = prefs.model_by_id(&model.id).cloned();
                 (model.id.clone(), retained)
@@ -720,11 +779,14 @@ pub(super) fn save_model_inner(
                 // 编辑意图 + 已选 id 消失（review P2）：表单在保存用户显式
                 // 选中的既有记录；id 已不在表（编辑期间被删，身份可能已
                 // 被重建或没有）时，把这次编辑折叠进撞身份的既有记录会静默
-                // 丢弃用户的修改。拒绝并让编辑器保持打开——无键 Add 的
-                // 幂等契约属于真正的 Add（edit_intent=false/None），在下一
-                // 分支原样保留。
-                return Err(sanitize_command_error(
-                    "save_model",
+                // discard the user's edits: refuse and keep the editor open.
+                // Both collision shapes are refused here rather than applying
+                // an implicit idempotent add.
+                // REVIEW round-7: bare message — the transaction's single
+                // outer map_err below adds the `save_model: ` prefix and the
+                // redaction exactly once (the former inner wrap doubled the
+                // prefix on every surfaced refusal).
+                return Err(String::from(
                     "the selected model was removed while this editor was open; reopen the model list and edit the current record",
                 ));
             } else if let Some(hit) = prefs.resolve_model_identity(
@@ -757,8 +819,9 @@ pub(super) fn save_model_inner(
                     // side-effect-free). Same normalization for a vision
                     // fallback the retained id turns into a self-reference.
                     if prefs.identity_occupied(&model.id, &model) {
-                        return Err(sanitize_command_error(
-                            "save_model",
+                        // REVIEW round-7: bare message; the single outer
+                        // map_err adds the prefix + redaction once.
+                        return Err(String::from(
                             "another model already exists at the converted stock identity after normalization; pick a distinct endpoint or model name",
                         ));
                     }
@@ -766,15 +829,20 @@ pub(super) fn save_model_inner(
                         model.vision_model_id = None;
                     }
                     (hit.clone(), None)
-                } else if model.api_key.trim().is_empty() {
-                    resolved.borrow_mut().clone_from(&hit);
-                    return Ok(());
                 } else {
-                    return Err(sanitize_command_error(
-                        "save_model",
-                        format!(
-                            "a model with the same name and endpoint already exists (id {hit}); edit that record to replace its credential"
-                        ),
+                    // BOTH shapes of an Add onto an occupied identity are
+                    // refusals, surfaced through the same sanitize_command_error
+                    // path. A keyless Add used to report the retained id and
+                    // return Ok(()) while persisting NOTHING: save_model returns
+                    // (), so the UI closed with success and the whole form
+                    // payload (name, limits, vision model, ...) was silently
+                    // discarded. A success-shaped no-op is not an option — the
+                    // user must be told a record already owns that identity.
+                    // REVIEW round-7: bare message; the single outer
+                    // map_err adds the prefix + redaction once (the inner
+                    // wrap used to surface "save_model: save_model: …").
+                    return Err(format!(
+                        "a model with the same name and endpoint already exists (id {hit}); edit that record to change its configuration or replace its credential"
                     ));
                 }
             } else {
@@ -794,8 +862,7 @@ pub(super) fn save_model_inner(
                 // record's own legacy identity are exempt (the twin-edit
                 // case above).
                 if prefs.destination_conflicts(&target_id, old_ref, &model) {
-                    return Err(sanitize_command_error(
-                        "save_model",
+                    return Err(String::from(
                         "another model already exists at the target identity after normalization; pick a distinct endpoint or model name",
                     ));
                 }
@@ -803,8 +870,9 @@ pub(super) fn save_model_inner(
                 // stable; the rest of the record is the caller's new data.
                 model.id = target_id.clone();
             }
-            let (model, deferred, restore) = apply_model_credential(model, old.as_ref(), store)
-                .map_err(|e| sanitize_command_error("save_model", e))?;
+            // REVIEW round-7: no inner prefix — the single outer map_err
+            // wraps once (the inner wrap doubled the prefix).
+            let (model, deferred, restore) = apply_model_credential(model, old.as_ref(), store)?;
             *deferred_delete.borrow_mut() = deferred;
             *credential_restore.borrow_mut() = restore;
             // Conflict propagation (review P2): an Add reaching an occupied
@@ -812,9 +880,7 @@ pub(super) fn save_model_inner(
             // first line; this locked check is the last) — the caller then
             // reports "already exists" instead of silently replacing a
             // record the user did not select.
-            let persisted_id = prefs
-                .upsert_model(model)
-                .map_err(|e| sanitize_command_error("save_model", e))?;
+            let persisted_id = prefs.upsert_model(model)?;
             if retired_stock_active.get() {
                 prefs.advanced.active_model_id = Some(persisted_id.clone());
             }
@@ -844,14 +910,24 @@ pub(super) fn save_model_inner(
         || {
             match credential_restore.borrow_mut().take() {
                 None => Ok(()),
-                Some(CredentialRestore::Previous { reference, previous }) => {
+                Some(CredentialRestore::Previous {
+                    reference,
+                    previous,
+                    written,
+                }) => {
+                    if peer_moved_our_reference(store, &reference, &written)? {
+                        return Ok(());
+                    }
                     store.set(&reference, &previous).map_err(|e| e.user_message())
                 }
-                Some(CredentialRestore::Absent { reference }) => {
+                Some(CredentialRestore::Absent { reference, written }) => {
                     // Round-36 review (zhuowp P2 / J P2): the prior absence
                     // was VERIFIED before the save wrote the new entry — a
                     // failed commit must delete it, or the reported failure
                     // still leaves the resolved credential working.
+                    if peer_moved_our_reference(store, &reference, &written)? {
+                        return Ok(());
+                    }
                     store.delete(&reference).map_err(|e| e.user_message())
                 }
             }
@@ -933,6 +1009,24 @@ pub async fn set_active_model(id: String) -> Result<(), String> {
     .await
 }
 
+/// Session-model existence gate shared by [`set_session_model`] (extracted
+/// so the degraded-vs-missing diagnosis is unit-testable without engine
+/// pool state). A degraded read is a different fault from a missing model
+/// (round-11 finding 9): "model not found" would send the user hunting for
+/// a model that may well exist while settings.json itself is unreadable.
+fn ensure_model_id_exists(model_id: &str) -> Result<(), String> {
+    let Some(prefs) = UserPrefs::load_for_validation() else {
+        return Err(
+            "settings read degraded: the existing settings file could not be read or parsed; the model list cannot be verified"
+                .to_string(),
+        );
+    };
+    if prefs.model_by_id(model_id).is_none() {
+        return Err(format!("model not found: {model_id}"));
+    }
+    Ok(())
+}
+
 /// 切某会话当前模型(聊天 chip 热切):写 per-session 绑定 + evict 该会话 engine,
 /// 下次发消息用新模型重建。`model_id = None` = 回退全局默认。
 /// 前端须保证非生成中调用(evict 会打断正在跑的 turn)。
@@ -953,9 +1047,7 @@ pub async fn set_session_model(
         );
     }
     if let Some(mid) = &model_id {
-        if UserPrefs::load().model_by_id(mid).is_none() {
-            return Err(format!("model not found: {mid}"));
-        }
+        ensure_model_id_exists(mid)?;
     }
     pool.switch_session_model(&session_id, model_id)
         .await
@@ -1335,7 +1427,13 @@ fn configured_model_name(model_id: Option<&str>) -> Option<String> {
     if id.is_empty() {
         return None;
     }
-    UserPrefs::load()
+    // Read-only pre-validation probe (round-11 finding 2): same reason as
+    // `resolve_saved_model_key_with` — the persisting `load()` would let
+    // this read-only fact-enrichment probe quarantine a corrupt file. A
+    // degraded read folds to None ("no configured name"), which only skips
+    // the best-effort body enrichment; the request itself already went out
+    // with caller-supplied credentials.
+    UserPrefs::load_for_validation()?
         .model_by_id(id)
         .map(|model| model.model.clone())
         // 与 connection_model_facts 的空白拒绝同口径前移(round-5 审 nit):
@@ -2119,6 +2217,127 @@ fn persist_general_settings(patch: GeneralSettingsPatch) -> Result<UserPrefs, St
     .map(refresh_safe_prefs)
 }
 
+/// Server-derived search credential fields: the client payload may carry
+/// `credential_ref`/`credential_state`/`has_secret` (the struct is
+/// Deserialize), but only the stored record and the provider's deterministic
+/// reference may decide which keyring entry is read or deleted. A forged
+/// reference from a web-allowed caller must never delete or point at another
+/// service's secret.
+fn sanitize_client_search_credentials(search: &mut SearchPrefs, stored: &SearchPrefs) {
+    for (provider, credential) in search.credentials.iter_mut() {
+        let old = stored.credentials.get(provider);
+        let action = credential.credential_action.unwrap_or_else(|| {
+            if credential.api_key.trim().is_empty() {
+                CredentialEditAction::KeepExisting
+            } else {
+                CredentialEditAction::Replace
+            }
+        });
+        match action {
+            CredentialEditAction::KeepExisting => {
+                credential.credential_ref = old.and_then(|c| c.credential_ref.clone());
+                credential.credential_state = old
+                    .map(|c| c.credential_state.clone())
+                    .unwrap_or(CredentialState::Missing);
+                credential.has_secret = old.is_some_and(|c| c.has_secret);
+            }
+            CredentialEditAction::Replace => {
+                credential.credential_ref = None;
+                credential.credential_state = CredentialState::Missing;
+                credential.has_secret = false;
+            }
+            CredentialEditAction::Delete => {
+                credential.credential_ref =
+                    old.and_then(|c| c.credential_ref.clone()).or_else(|| {
+                        provider
+                            .supports_api_key()
+                            .then(|| provider.credential_reference())
+                    });
+                credential.credential_state = CredentialState::Missing;
+                credential.has_secret = false;
+            }
+        }
+    }
+}
+
+/// Capture the previous value for each search credential Replace this save
+/// will write, so a failed commit can restore/delete in-lock. Mirrors the
+/// model Replace gate: authoritative read, refuse before any keyring effect
+/// when the prior pointer exists and an unreachable keyring makes the miss
+/// ambiguous, and record exactly the value this transaction writes.
+fn capture_search_credential_restores(
+    search: &SearchPrefs,
+    stored: &SearchPrefs,
+    store: &dyn CredentialStore,
+) -> Result<Vec<(CredentialReference, Option<String>, String)>, String> {
+    let mut restores = Vec::new();
+    for (provider, credential) in &search.credentials {
+        let key = credential.api_key.trim().to_string();
+        let action = credential.credential_action.unwrap_or_else(|| {
+            if key.is_empty() {
+                CredentialEditAction::KeepExisting
+            } else {
+                CredentialEditAction::Replace
+            }
+        });
+        if action != CredentialEditAction::Replace || key.is_empty() {
+            continue;
+        }
+        let reference = provider.credential_reference();
+        let previous = store.get_authoritative(&reference).map_err(|error| {
+            format!(
+                "the previous credential could not be read from the keyring ({}); refusing to replace it — the saved configuration is left unchanged",
+                error.user_message()
+            )
+        })?;
+        let has_stored_pointer = stored
+            .credentials
+            .get(provider)
+            .is_some_and(|credential| credential.credential_ref.is_some());
+        if store.os_keyring_unreachable(&reference) && (previous.is_some() || has_stored_pointer) {
+            return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_REFUSAL.to_string());
+        }
+        restores.push((reference, previous, key));
+    }
+    Ok(restores)
+}
+
+pub(super) fn restore_search_credential_writes(
+    store: &dyn CredentialStore,
+    restores: &mut Vec<(CredentialReference, Option<String>, String)>,
+) -> Result<(), String> {
+    let mut failures = Vec::new();
+    while let Some((reference, previous, written)) = restores.pop() {
+        match peer_moved_our_reference(store, &reference, &written) {
+            Ok(true) => continue,
+            Ok(false) => {
+                let result = match previous {
+                    Some(value) => store.set(&reference, &value),
+                    None => store.delete(&reference),
+                };
+                if let Err(error) = result {
+                    failures.push(format!(
+                        "search credential {} restore failed: {}",
+                        reference.account,
+                        error.user_message()
+                    ));
+                }
+            }
+            Err(error) => {
+                failures.push(format!(
+                    "search credential {} peer check failed: {error}",
+                    reference.account
+                ));
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
 fn persist_search_settings(search: SearchPrefs) -> Result<UserPrefs, String> {
     persist_search_settings_inner(search, &SystemCredentialStore::new())
 }
@@ -2138,9 +2357,16 @@ pub(super) fn persist_search_settings_inner(
     // write also runs under the prefs lock. A failed post-commit delete is
     // downgraded to a warning.
     let deferred_deletes = std::cell::RefCell::new(Vec::new());
-    UserPrefs::update_transaction_with_post_commit(
+    let credential_restores = std::cell::RefCell::new(Vec::new());
+    UserPrefs::update_transaction_with_recovery(
         |prefs| {
-            prefs.search = search;
+            let stored_search = prefs.search.clone();
+            let mut incoming = search.clone();
+            incoming.promote_legacy_top_level_api_key();
+            sanitize_client_search_credentials(&mut incoming, &stored_search);
+            let restores = capture_search_credential_restores(&incoming, &stored_search, store)?;
+            *credential_restores.borrow_mut() = restores;
+            prefs.search = incoming;
             let (prepared, deferred) = prepare_prefs_for_save(prefs.clone(), store)?;
             *prefs = prepared;
             *deferred_deletes.borrow_mut() = deferred;
@@ -2153,6 +2379,7 @@ pub(super) fn persist_search_settings_inner(
                 deferred_deletes.take(),
             );
         },
+        || restore_search_credential_writes(store, &mut credential_restores.borrow_mut()),
     )
     .map(refresh_safe_prefs)
     .map_err(|e| sanitize_command_error("save search settings", e))
@@ -2177,12 +2404,18 @@ pub(super) fn persist_web_settings_inner(
     // write also runs under the prefs lock. A failed post-commit delete is
     // downgraded to a warning.
     let deferred_deletes = std::cell::RefCell::new(Vec::new());
-    UserPrefs::update_transaction_with_post_commit(
+    let credential_restores = std::cell::RefCell::new(Vec::new());
+    UserPrefs::update_transaction_with_recovery(
         |prefs| {
             if let Some(memory_enabled) = patch.memory_enabled {
                 prefs.memory_enabled = memory_enabled;
             }
-            if let Some(search) = patch.search {
+            if let Some(mut search) = patch.search.clone() {
+                let stored_search = prefs.search.clone();
+                search.promote_legacy_top_level_api_key();
+                sanitize_client_search_credentials(&mut search, &stored_search);
+                let restores = capture_search_credential_restores(&search, &stored_search, store)?;
+                *credential_restores.borrow_mut() = restores;
                 prefs.search = search;
             }
             let (prepared, deferred) = prepare_prefs_for_save(prefs.clone(), store)?;
@@ -2193,6 +2426,7 @@ pub(super) fn persist_web_settings_inner(
         || {
             delete_deferred_search_credentials("save_web_settings", store, deferred_deletes.take());
         },
+        || restore_search_credential_writes(store, &mut credential_restores.borrow_mut()),
     )
     .map(refresh_safe_prefs)
     .map_err(|e| sanitize_command_error("save web settings", e))
@@ -3294,6 +3528,145 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// Round-11 finding 2: the probe ladder is a read-only lane, so its
+    /// prefs read must be the non-persisting validation probe — a corrupt
+    /// settings.json must refuse with the degraded diagnosis (the
+    /// connection/image probes map it to `credential_unavailable`; the
+    /// local-kind probe swallows it and continues credential-less) instead
+    /// of quarantining the file, which would let the next save see a clean
+    /// first-run state and commit defaults over the user's config.
+    #[test]
+    fn probe_ladder_refuses_a_degraded_store_without_quarantining() {
+        use super::resolve_saved_model_key_with as ladder;
+        crate::platform::test_support::with_temp_home("probe-ladder-degraded-read", || {
+            let settings = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, "{ bad").unwrap();
+            let error = ladder(&SystemCredentialStore::new(), Some("m-probed")).unwrap_err();
+            assert!(
+                error.contains("settings read degraded"),
+                "the degraded read must surface its own diagnosis: {error}"
+            );
+            assert_eq!(
+                std::fs::read(&settings).unwrap(),
+                b"{ bad",
+                "the read-only probe must not touch the corrupt file"
+            );
+            assert!(
+                !std::fs::read_dir(settings.parent().unwrap())
+                    .unwrap()
+                    .filter_map(|entry| entry.ok())
+                    .any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("settings.json.corrupt-")
+                    }),
+                "no quarantine copy may appear"
+            );
+
+            // A missing file stays a clean first-run read (defaults, no
+            // saved model) — the fresh-install semantics are unchanged.
+            std::fs::remove_file(&settings).unwrap();
+            assert_eq!(
+                ladder(&SystemCredentialStore::new(), Some("m-probed")).unwrap(),
+                None,
+                "a missing settings.json is not degraded"
+            );
+        });
+    }
+
+    /// Round-11 finding 2: the connection-test fact-enrichment probe is also
+    /// a read-only lane — a degraded read folds to None (no configured
+    /// name, body enrichment skipped) without quarantining, while a valid
+    /// store still resolves the wire name.
+    #[test]
+    fn configured_model_name_folds_a_degraded_read_to_none_without_quarantining() {
+        use super::configured_model_name as name_of;
+        crate::platform::test_support::with_temp_home("configured-name-degraded-read", || {
+            let settings = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, "{ bad").unwrap();
+            assert_eq!(
+                name_of(Some("default")),
+                None,
+                "a degraded read folds to None (no facts, no quarantine)"
+            );
+            assert_eq!(
+                std::fs::read(&settings).unwrap(),
+                b"{ bad",
+                "the read-only probe must not touch the corrupt file"
+            );
+            assert!(
+                !std::fs::read_dir(settings.parent().unwrap())
+                    .unwrap()
+                    .filter_map(|entry| entry.ok())
+                    .any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("settings.json.corrupt-")
+                    }),
+                "no quarantine copy may appear"
+            );
+
+            // A valid store still resolves the stock row's wire name.
+            std::fs::write(&settings, "{}").unwrap();
+            UserPrefs::update_transaction(|prefs| {
+                prefs.migrate_models();
+                Ok(())
+            })
+            .expect("seed the stock first-run row");
+            let name = name_of(Some("default")).expect("a valid store resolves the name");
+            assert!(!name.is_empty(), "the stock row carries a wire name");
+            assert_eq!(name_of(Some("m-missing")), None);
+        });
+    }
+
+    /// Round-11 finding 9: the session-model switch gate must distinguish a
+    /// degraded read (settings.json unreadable — the model list cannot be
+    /// verified) from a genuinely missing model. Reporting both as
+    /// "model not found" would send the user hunting for a model that may
+    /// well exist.
+    #[test]
+    fn session_model_gate_distinguishes_a_degraded_read_from_a_missing_model() {
+        use super::ensure_model_id_exists as gate;
+        crate::platform::test_support::with_temp_home("session-model-gate-degraded", || {
+            let settings = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, "{ bad").unwrap();
+            let error = gate("m-x").unwrap_err();
+            assert!(
+                error.contains("settings read degraded") && !error.contains("model not found"),
+                "the degraded diagnosis must win: {error}"
+            );
+
+            // A valid store keeps the missing-model diagnosis.
+            std::fs::write(&settings, "{}").unwrap();
+            let error = gate("m-x").unwrap_err();
+            assert!(
+                error.contains("model not found: m-x"),
+                "a missing model keeps its own error: {error}"
+            );
+
+            // And a saved model passes.
+            let saved: SavedModel = serde_json::from_value(serde_json::json!({
+                "id": "m-x",
+                "name": "X",
+                "preset": "openai_compatible",
+                "model": "gpt-x",
+                "base_url": "https://x.example/v1"
+            }))
+            .unwrap();
+            UserPrefs::update_transaction(|prefs| {
+                prefs.advanced.saved_models.push(saved);
+                Ok(())
+            })
+            .expect("seed the saved model");
+            gate("m-x").expect("a saved model passes the gate");
+        });
+    }
+
     #[test]
     fn keyless_save_forces_residual_credential_deletion() {
         // 服务端纵深防御:记录声明免鉴权时,save 的凭据动作必须收敛为「删除」——
@@ -3379,9 +3752,10 @@ mod tests {
         );
         assert_eq!(
             deferred.map(|r| r.account),
-            // 与显式 Delete 臂同一优先级:记录自身的引用先于旧记录的引用。
-            Some("model:stale-on-record".to_string()),
-            "残留引用必须进 post-commit 延迟删除"
+            // Server-derived reference: the STORED record's reference wins;
+            // a client-supplied stale/forged ref never directs a delete.
+            Some("model:old-fixtured".to_string()),
+            "stored-only reference must enter post-commit deferred delete"
         );
         assert!(
             saved.has_secret == false && matches!(saved.credential_state, CredentialState::Missing)

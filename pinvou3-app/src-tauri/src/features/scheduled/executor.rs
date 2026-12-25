@@ -21,7 +21,8 @@ use crate::features::scheduled::tasks::{
     SCHEDULED_MESSAGE_MAX_CHARS, ScheduledTaskKindLookup, ScheduledTaskKindStore,
 };
 use crate::features::sessions::{ScheduledRunMode, ScheduledRunProfile, SessionStore};
-use crate::platform::prefs::{SavedModel, UserPrefs};
+use crate::platform::prefs::SavedModel;
+pub(crate) use crate::platform::prefs::{ScheduledPrefsGate, scheduled_prefs_gate};
 
 type StartedCallback =
     Box<dyn FnMut(String) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send>;
@@ -34,10 +35,12 @@ type KindResolver = Arc<dyn Fn(&str) -> ScheduledTaskKindLookup + Send + Sync>;
 /// behavior be tested without starting a model or a WebView.
 #[async_trait]
 pub(crate) trait ScheduledConversationRuntime: Send + Sync {
-    /// Resolve the same Shell switch used by an ordinary Yolo conversation.
-    /// This is deliberately evaluated for every run so settings changes do
-    /// not leave long-lived scheduled tasks with stale permissions.
-    fn yolo_allow_shell(&self) -> bool;
+    /// The prefs snapshot this fire runs against, read through
+    /// [`scheduled_prefs_gate`]. Deliberately evaluated for every run so
+    /// settings changes do not leave long-lived scheduled tasks with stale
+    /// permissions — and so a store that has gone degraded refuses the fire
+    /// instead of quarantining the file or running on defaulted preferences.
+    fn fire_prefs(&self) -> ScheduledPrefsGate;
 
     fn model_id_for_automation(&self, automation_id: &str, model: &str) -> Option<String>;
 
@@ -95,18 +98,10 @@ impl EngineScheduledRuntime {
     }
 }
 
-/// The single read point for the shell toggle: same caliber as ordinary Yolo
-/// sessions (`Pinvou3Bridge::allow_shell_for_prefs`). Shared by task creation
-/// (tasks.rs build_create_request) and the runtime (the trait impl below) so two
-/// identical preference reads cannot drift apart.
-pub(crate) fn current_yolo_allow_shell() -> bool {
-    Pinvou3Bridge::allow_shell_for_prefs(&UserPrefs::load())
-}
-
 #[async_trait]
 impl ScheduledConversationRuntime for EngineScheduledRuntime {
-    fn yolo_allow_shell(&self) -> bool {
-        current_yolo_allow_shell()
+    fn fire_prefs(&self) -> ScheduledPrefsGate {
+        scheduled_prefs_gate()
     }
 
     fn model_id_for_automation(&self, automation_id: &str, model: &str) -> Option<String> {
@@ -114,7 +109,22 @@ impl ScheduledConversationRuntime for EngineScheduledRuntime {
     }
 
     fn create_session(&self, mut profile: ScheduledRunProfile) -> Result<String> {
-        let prefs = UserPrefs::load();
+        // Round-10: the read-only probe keeps this fire-path load from
+        // quarantining a corrupt settings.json or binding the model id
+        // against silently defaulted saved models. The execute-level gate
+        // refuses a degraded store first; this second probe is the defense
+        // in depth (and the only gate when the store degrades mid-flight),
+        // surfacing as the run's failed verdict. A missing file is a
+        // legitimate first-run and proceeds on synthesized defaults.
+        let prefs = match scheduled_prefs_gate() {
+            ScheduledPrefsGate::Healthy(prefs) => *prefs,
+            ref gate => {
+                anyhow::bail!(
+                    gate.refusal_message("refusing to create the scheduled run session",)
+                        .unwrap_or_else(|| "settings read degraded".to_string())
+                );
+            }
+        };
         if profile.model_id.is_none() {
             bind_profile_model_id(&mut profile, &prefs.advanced.saved_models)?;
         }
@@ -136,19 +146,38 @@ impl ScheduledConversationRuntime for EngineScheduledRuntime {
     }
 
     async fn organize_memory(&self, cancel: CancellationToken) -> Result<MemoryOrganizeReport> {
+        // Read-only gate FIRST (before even the memory toggle): the persisting
+        // `load()` would quarantine a corrupt settings.json behind an
+        // unattended fire and organize against defaulted prefs.
+        let prefs = match scheduled_prefs_gate() {
+            ScheduledPrefsGate::Healthy(prefs) => *prefs,
+            ref gate => {
+                anyhow::bail!(
+                    gate.refusal_message("refusing the scheduled memory organize fire",)
+                        .unwrap_or_else(|| "settings read degraded".to_string())
+                );
+            }
+        };
         // Same policy as the chat command layer's organize_memory: refuse up front when
-        // memory is disabled.
-        if !crate::features::memory::memory_enabled() {
+        // memory is disabled (from the gated snapshot, not a second persisting read).
+        if !prefs.memory_enabled {
             anyhow::bail!("memory disabled");
         }
         // Same bridge resolution as commands::memory's organize_memory: with an active
         // session use its bound model (fresh bridge, incl. runtime credential prep);
-        // otherwise fall back to the shared bridge plus a direct read of global prefs.
+        // otherwise fall back to the shared bridge plus the gated prefs snapshot.
+        // The active-session branch threads the same snapshot through the pool
+        // so a store that degrades between this gate and model preparation
+        // cannot be quarantined by a second `UserPrefs::load()`.
         let bridge = match self.store.active_id() {
-            Some(session_id) => self.pool.fresh_bridge_for(&session_id).await?,
+            Some(session_id) => {
+                self.pool
+                    .fresh_bridge_for_with_prefs(&session_id, prefs)
+                    .await?
+            }
             None => {
                 let mut bridge = self.pool.bridge.clone();
-                bridge.prefs = UserPrefs::load();
+                bridge.prefs = prefs;
                 bridge.session_model = None;
                 bridge
             }
@@ -191,6 +220,18 @@ impl ScheduledConversationRuntime for EngineScheduledRuntime {
                     // itself (send_reserved_user_message loads the store under
                     // the turn lock); a genuinely gone session fails the run
                     // loudly instead of being retried forever.
+                    // Cold-delivery re-probe (between fire admission and spawn):
+                    // `deliver_messaging_turn` calls `get_or_spawn` with
+                    // `scheduled_unattended = false`, whose runtime prep would
+                    // otherwise fall back to persisting `UserPrefs::load()`.
+                    // Refuse read-only if settings degraded (including
+                    // post-quarantine absence evidence) without changing the
+                    // permission/shield flags on this dispatch path.
+                    if let Some(message) = scheduled_prefs_gate()
+                        .refusal_message("refusing scheduled session_message cold delivery")
+                    {
+                        anyhow::bail!(message);
+                    }
                     self.pool
                         .deliver_messaging_turn(target_session, message, false)
                         .await
@@ -461,11 +502,38 @@ impl TaskExecutor for ScheduledChatExecutor {
         events: mpsc::Sender<TaskExecutionEvent>,
         cancel: CancellationToken,
     ) -> TaskExecutionResult {
-        let allow_shell = self.runtime.yolo_allow_shell();
         let automation_id = task
             .conversation_key()
             .unwrap_or_else(|| task.id())
             .to_string();
+        // Fire gate (round-10), before ANY other step and for every kind: a
+        // degraded settings.json must neither be displaced (the persisting
+        // load quarantines) by an unattended fire, nor let the run proceed
+        // against silently defaulted preferences — allow_shell would default
+        // TRUE, the unsafe direction for an unattended full-permission task.
+        // The refusal is loud (log) and lands in the run record (the failed
+        // verdict below); the recurring task retries at its next slot, so
+        // fixing settings.json heals it. A missing file is a legitimate
+        // first-run: `Healthy` carries the synthesized defaults.
+        let prefs = match self.runtime.fire_prefs() {
+            ScheduledPrefsGate::Healthy(prefs) => prefs,
+            ref refused_gate => {
+                let refusal = refused_gate
+                    .refusal_message(
+                        "the scheduled fire was refused before running so it cannot run \
+                         against silently defaulted preferences",
+                    )
+                    .unwrap_or_else(|| "settings read degraded: fire refused".to_string());
+                log::error!(
+                    "[scheduled] scheduled fire for automation {automation_id} skipped: {refusal}"
+                );
+                return failed(format!("scheduled fire skipped: {refusal}"));
+            }
+        };
+        // Same Shell switch as an ordinary Yolo conversation, resolved from
+        // the gate's snapshot (one read per fire; no second, persisting load
+        // that could quarantine a store which degraded mid-flight).
+        let allow_shell = Pinvou3Bridge::allow_shell_for_prefs(&prefs);
         // Memory organize tasks branch off here: no session creation, no model binding
         // resolution. A stored kind this build does not support fails the run outright:
         // degrading it to a chat task would execute the kind-specific stored prompt as
@@ -671,6 +739,7 @@ fn canceled() -> TaskExecutionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::prefs::UserPrefs;
     use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -716,6 +785,10 @@ mod tests {
         model_bindings: Mutex<HashMap<(String, String), String>>,
         next_session: AtomicUsize,
         yolo_allow_shell: AtomicBool,
+        /// Arms the fire gate's degraded verdict (round-10 pin): the stub's
+        /// `fire_prefs` reports a corrupt settings.json so the executor-level
+        /// refusal can be pinned without touching real user state.
+        prefs_gate_kind: AtomicUsize,
         organize_calls: AtomicUsize,
         organize_error: Mutex<Option<String>>,
         organize_hang_after_cancel: AtomicBool,
@@ -759,6 +832,7 @@ mod tests {
                 model_bindings: Mutex::new(HashMap::new()),
                 next_session: AtomicUsize::new(1),
                 yolo_allow_shell: AtomicBool::new(true),
+                prefs_gate_kind: AtomicUsize::new(0),
                 organize_calls: AtomicUsize::new(0),
                 organize_error: Mutex::new(None),
                 organize_hang_after_cancel: AtomicBool::new(false),
@@ -777,6 +851,15 @@ mod tests {
 
         fn set_yolo_allow_shell(&self, allow_shell: bool) {
             self.yolo_allow_shell.store(allow_shell, Ordering::SeqCst);
+        }
+
+        fn set_prefs_degraded(&self, degraded: bool) {
+            self.prefs_gate_kind
+                .store(usize::from(degraded), Ordering::SeqCst);
+        }
+
+        fn set_prefs_gate_kind(&self, kind: usize) {
+            self.prefs_gate_kind.store(kind, Ordering::SeqCst);
         }
 
         fn set_organize_hang_after_cancel(&self, hang: bool) {
@@ -818,8 +901,18 @@ mod tests {
 
     #[async_trait]
     impl ScheduledConversationRuntime for ScriptedRuntime {
-        fn yolo_allow_shell(&self) -> bool {
-            self.yolo_allow_shell.load(Ordering::SeqCst)
+        fn fire_prefs(&self) -> ScheduledPrefsGate {
+            match self.prefs_gate_kind.load(Ordering::SeqCst) {
+                1 => return ScheduledPrefsGate::Degraded,
+                2 => return ScheduledPrefsGate::QuarantinedAbsent,
+                3 => return ScheduledPrefsGate::IoUnreadable,
+                _ => {}
+            }
+            // Healthy: the stub's snapshot carries the injected Shell switch
+            // where the live probe would read `prefs.advanced.allow_shell`.
+            let mut prefs = UserPrefs::default();
+            prefs.advanced.allow_shell = Some(self.yolo_allow_shell.load(Ordering::SeqCst));
+            ScheduledPrefsGate::Healthy(Box::new(prefs))
         }
 
         fn model_id_for_automation(&self, automation_id: &str, model: &str) -> Option<String> {
@@ -1391,6 +1484,22 @@ mod tests {
             .find("SCHEDULED_MESSAGE_DELIVERY_TIMEOUT, async")
             .expect("the delivery bound wraps the whole body");
         assert!(gate < steer, "gate precedes the steer");
+        // Compact coordinate system so rustfmt line wraps on the method chain
+        // never break the textual ordering pin.
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        let steer_c = compact
+            .find("self.pool.steer(target_session,message.clone())")
+            .expect("compact steer call");
+        let cold_reprobe_c = compact
+            .find("scheduled_prefs_gate().refusal_message(")
+            .expect("cold dispatch fallback must re-probe the shared scheduled settings gate");
+        let dispatch_c = compact
+            .find("deliver_messaging_turn(target_session,message,false)")
+            .expect("compact dispatch fallback call");
+        assert!(
+            steer_c < cold_reprobe_c && cold_reprobe_c < dispatch_c,
+            "the cold settings re-probe must run between steer failure and cold dispatch"
+        );
         assert!(steer < dispatch, "steer precedes the dispatch fallback");
         assert!(
             gate < timeout && timeout < steer,
@@ -1671,6 +1780,223 @@ mod tests {
         }));
         manager.shutdown();
         Ok(())
+    }
+
+    /// Round-10 (quarantine-on-load): a degraded settings.json must refuse an
+    /// unattended fire instead of being displaced (the persisting load
+    /// quarantines) and instead of running against silently defaulted
+    /// preferences — allow_shell would default TRUE, the unsafe direction for
+    /// a full-permission scheduled conversation. The stub arms the gate's
+    /// degraded verdict, so this pins the executor-level contract exactly:
+    /// the run fails naming the degraded settings, and NO session/turn/delay
+    /// happens — deleting the fire gate in `execute` (or downgrading it to a
+    /// defaulted read) turns this red.
+    #[tokio::test]
+    async fn a_degraded_settings_store_refuses_the_fire_before_any_session_or_turn() -> Result<()> {
+        let runtime = Arc::new(ScriptedRuntime::new([Script::Complete {
+            turn_id: "turn-degraded".to_string(),
+        }]));
+        runtime.set_prefs_degraded(true);
+        let (_root, manager) = manager_with_runtime(runtime.clone()).await?;
+
+        let queued = manager.add_task(request("degraded fire")).await?;
+        let finished =
+            wait_for_terminal_state(&manager, &queued.id, std::time::Duration::from_secs(5))
+                .await?;
+
+        assert_eq!(finished.status, TaskStatus::Failed);
+        let error = finished
+            .error
+            .as_deref()
+            .expect("the refusal carries a verdict");
+        assert!(
+            error.contains("settings read degraded"),
+            "the refusal must name the degraded settings, not a generic engine failure: {error}"
+        );
+        assert!(
+            !error.contains("settings.json.corrupt-"),
+            "the refusal must not reference a quarantine copy: {error}"
+        );
+        // Refused BEFORE any effect: no scheduled session was created and no
+        // turn ran — the fire happened against nothing.
+        assert!(
+            runtime.profiles().is_empty(),
+            "no session must be created on a degraded store: {:?}",
+            runtime.profiles()
+        );
+        assert!(
+            runtime.calls().is_empty(),
+            "no turn must run on a degraded store: {:?}",
+            runtime.calls()
+        );
+        manager.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quarantined_absent_and_io_unreadable_fires_refuse_before_effects() -> Result<()> {
+        for (kind, expected_clause, forbidden_clause) in [
+            (
+                2usize,
+                "save settings or restart the app",
+                "fix or remove settings.json",
+            ),
+            (
+                3usize,
+                "retry shortly once file access recovers",
+                "remove settings.json",
+            ),
+        ] {
+            let runtime = Arc::new(ScriptedRuntime::new([Script::Complete {
+                turn_id: format!("turn-gate-{kind}"),
+            }]));
+            runtime.set_prefs_gate_kind(kind);
+            let (_root, manager) = manager_with_runtime(runtime.clone()).await?;
+            let queued = manager.add_task(request("gated fire")).await?;
+            let finished =
+                wait_for_terminal_state(&manager, &queued.id, std::time::Duration::from_secs(5))
+                    .await?;
+
+            assert_eq!(finished.status, TaskStatus::Failed);
+            let error = finished
+                .error
+                .as_deref()
+                .expect("the refusal carries a verdict");
+            assert!(error.contains("settings read degraded"), "{error}");
+            assert!(
+                error.contains(expected_clause),
+                "verdict must carry the gate's cause-specific remedy: {error}"
+            );
+            assert!(
+                !error.contains(forbidden_clause),
+                "verdict must not carry an unsafe or inapplicable remedy: {error}"
+            );
+            assert!(runtime.profiles().is_empty(), "no session on refused fire");
+            assert!(runtime.calls().is_empty(), "no turn on refused fire");
+            manager.shutdown();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn io_unreadable_gate_maps_from_io_error_and_never_advises_removal() {
+        crate::platform::test_support::with_temp_home("scheduled-prefs-gate-io", || {
+            let settings = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(&settings).unwrap();
+            assert!(
+                matches!(scheduled_prefs_gate(), ScheduledPrefsGate::IoUnreadable),
+                "a non-file read failure on settings.json must classify as IoUnreadable, not Degraded/Missing"
+            );
+            let message = scheduled_prefs_gate()
+                .refusal_message("refusing the operation")
+                .expect("IoUnreadable refuses");
+            assert!(message.contains("settings read degraded"));
+            assert!(message.contains("retry shortly"));
+            assert!(!message.contains("remove settings.json"));
+            std::fs::remove_dir(&settings).unwrap();
+        });
+    }
+
+    /// Round-11 review: exercise the production `scheduled_prefs_gate`
+    /// wiring against a real corrupt settings file (the stub arms above pin
+    /// only the executor branch, not the read-only probe itself).
+    #[test]
+    fn scheduled_prefs_gate_degrades_on_corrupt_settings_without_quarantine() {
+        crate::platform::test_support::with_temp_home("scheduled-prefs-gate-corrupt", || {
+            let settings = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, "{ bad").unwrap();
+            assert!(
+                matches!(scheduled_prefs_gate(), ScheduledPrefsGate::Degraded),
+                "a corrupt settings.json must produce the degraded gate verdict"
+            );
+            assert_eq!(
+                std::fs::read(&settings).unwrap(),
+                b"{ bad",
+                "the gate probe must leave the corrupt file byte-identical"
+            );
+            assert!(
+                !std::fs::read_dir(settings.parent().unwrap())
+                    .unwrap()
+                    .filter_map(|entry| entry.ok())
+                    .any(|entry| entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("settings.json.corrupt-")),
+                "the gate probe must not quarantine the file"
+            );
+            std::fs::remove_file(&settings).unwrap();
+            assert!(
+                matches!(scheduled_prefs_gate(), ScheduledPrefsGate::Healthy(_)),
+                "a missing settings file is a legitimate first-run"
+            );
+
+            // After an interactive load quarantines the corrupt file, the
+            // source is gone but its evidence sibling remains: a scheduled
+            // fire must still refuse rather than treat absence as fresh-install
+            // defaults (allow_shell would default true).
+            std::fs::write(&settings, "{ bad").unwrap();
+            let _ = UserPrefs::load();
+            assert!(
+                !settings.exists(),
+                "the interactive load quarantines the corrupt source"
+            );
+            assert!(
+                matches!(
+                    scheduled_prefs_gate(),
+                    ScheduledPrefsGate::QuarantinedAbsent
+                ),
+                "post-quarantine absence with evidence present must stay degraded"
+            );
+            // A real settings file (even empty defaults) restores health.
+            std::fs::write(&settings, "{}").unwrap();
+            assert!(matches!(
+                scheduled_prefs_gate(),
+                ScheduledPrefsGate::Healthy(_)
+            ));
+        });
+    }
+
+    /// The loud half of the degraded-fire contract, pinned textually (the log
+    /// sink is not observable through the task manager): the gate sits FIRST
+    /// in `execute` — before the dispatch snapshot and every kind branch, so
+    /// chat, session_message and memory_organize fires are all covered — and
+    /// the skipped verdict names the degraded settings on both the log and
+    /// the run-record channel. Reordering the gate after dispatch, or
+    /// demoting either message, fails this pin.
+    #[test]
+    fn degraded_fire_refusal_is_the_first_step_and_names_the_settings_on_both_channels() {
+        let source = include_str!("executor.rs");
+        let execute = source
+            .split("    async fn execute(")
+            .nth(1)
+            .expect("execute present")
+            .split("\n    async fn ")
+            .next()
+            .expect("execute body present");
+        let gate = execute
+            .find("self.runtime.fire_prefs()")
+            .expect("the fire gate must read through the runtime probe");
+        let dispatch = execute
+            .find("self.dispatch_snapshot(")
+            .expect("the dispatch snapshot must come after the gate");
+        let refusal_fn = execute
+            .find("refusal_message(")
+            .expect("non-Healthy refusals must come from ScheduledPrefsGate::refusal_message");
+        let log_line = execute
+            .find("log::error!(")
+            .expect("refusal must be logged on the loud channel");
+        let skipped = execute
+            .find("return failed(")
+            .expect("refusal must return a failed run verdict");
+        assert!(
+            gate < refusal_fn && refusal_fn < log_line && log_line < skipped && skipped < dispatch,
+            "the gate must refuse via refusal_message, log, and failed verdict before any dispatch/kind work"
+        );
+        assert!(
+            log_line < skipped && execute.find("log::error!(").is_some(),
+            "the loud log line precedes the failed verdict"
+        );
     }
 
     #[tokio::test]

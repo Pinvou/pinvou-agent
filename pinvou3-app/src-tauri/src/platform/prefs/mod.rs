@@ -214,6 +214,13 @@ fn disk_still_holds_the_loaded_snapshot(
     }
 }
 
+/// Byte-level twin of [`disk_still_holds_the_loaded_snapshot`] for the
+/// quarantine path: a corrupt settings.json may be invalid UTF-8, so the
+/// re-verification must compare raw bytes rather than decoded text.
+fn disk_still_holds_the_loaded_bytes(path: &std::path::Path, loaded: &[u8]) -> bool {
+    std::fs::read(path).ok().as_deref() == Some(loaded)
+}
+
 /// Boot-bootstrap write (the GUI's `!exists → save()` default snapshot).
 /// The exists-check and the write are one step under the same cross-process
 /// flock as `update_transaction` (round-41 review): a CLI settings write
@@ -354,8 +361,8 @@ pub use model::{
 // pub(crate) 再导出（bridge 消费）：谓词本体 pub(crate)，挂进上面的 pub use
 // 会 E0364；此行同时把名字导入本模块作用域（effective_route 消费）。
 use model::{
-    canonical_route_key, canonical_url_key, identify_coding_plan_endpoint, identity_ids_conflict,
-    migrated_minimax_base_url, strip_chat_completions_suffix, vendor_provider,
+    IdentityKey, canonical_route_key, identify_coding_plan_endpoint, migrated_minimax_base_url,
+    same_identity_slot, strip_chat_completions_suffix, vendor_first_route_key,
 };
 pub(crate) use model::{
     is_official_deepseek_base_url, is_official_openai_base_url, openai_responses_wire_model,
@@ -569,21 +576,86 @@ pub(crate) fn is_moonshot_k31_route(vendor: &Option<String>, base_url: &str, mod
     )
 }
 
-/// The vendor's own K3-family endpoints (mirrors the frontend
-/// `isExactMoonshotPlatformBaseUrl` / `isExactKimiCodeBaseUrl` and the
-/// foundation's exact-route gates). The normalization here is deliberately
-/// looser than the frontend mirror (all trailing slashes stripped and the
-/// whole URL lowercased, vs the frontend's single-slash strip and
-/// scheme/authority-only case folding), so the Rust attach set is a
-/// superset of the FE one: the FE can only hide the tier control for a
-/// record this side also treats, never the reverse — and the wire arm keys
-/// off this same predicate, so no illegal shape can slip through either
-/// way.
+/// The vendor's own K3-family endpoints — the foundation's exact-route
+/// gates for the Moonshot/Kimi family, arm for arm:
+/// `is_exact_moonshot_platform_route` (the two platform hosts at
+/// path-bearing `/v1` PLUS the bare-host arms) and
+/// `is_exact_kimi_code_route` (Kimi Code `api.kimi.com/coding/v1`,
+/// including the official overseas alias `api.kimi.ai/coding/v1`). Scheme
+/// and authority compare ASCII case-insensitively, the PATH compares
+/// case-sensitively — a differently-cased path is a neighboring route, not
+/// the official endpoint — and ALL trailing slashes are insignificant (the
+/// transport trims them all before dialing). The bare official moonshot
+/// hosts (`https://api.moonshot.ai` / `https://api.moonshot.cn`, no path)
+/// are first-party like the foundation's `is_bare_https_authority` arms:
+/// the client normalizes a version-less base URL by appending `/v1`, so a
+/// bare-host record — however many trailing slashes — dials the same
+/// documented endpoint as its `/v1` spelling and must not escape the K3.1
+/// contract (a stored `reasoning_effort = "off"` on it used to reach the
+/// wire as the vendor-rejected disable shape). Explicit ports, other
+/// paths, HTTP downgrades, and the bare Kimi Code hosts (the foundation
+/// grants no bare arms there) stay fail-closed.
+///
+/// Frontend relation: since round-10 (982 P2-5) the tier gate
+/// `isOfficialKimiRouteBaseUrl` — the attachment arm
+/// `moonshotK31ContractAttaches` consumes — mirrors ALL of this gate's
+/// arms, bare hosts included, through its own `is_bare_https_authority`
+/// twin: a bare-host K3.1 record attaches the contract in the UI exactly
+/// where the backend drops the stored `off` (before, the JS twins matched
+/// the path-bearing spellings only — a subset that left a bare-host record
+/// with a visible effort control whose stored value the backend would
+/// silently drop). `isExactMoonshotPlatformBaseUrl` — the per-host/model
+/// K3 tiered ladder's twin — mirrors the foundation's platform route the
+/// same way (the K3 shaper consumes `is_exact_moonshot_platform_route`,
+/// bare arms included); `isExactKimiCodeBaseUrl` has no bare arms because
+/// the foundation grants none there. The mechanical arm pin in
+/// model_catalog_grouping.test.js compares the full URL set, bare arms
+/// included. Round-11 finding 10: the
+/// former whole-URL ASCII lowercase claimed to mirror the frontend while
+/// the frontend and the foundation both keep path case — `/CODING/V1`
+/// attached the K3 contract here and nowhere else.
 fn is_official_kimi_route_base_url(base_url: &str) -> bool {
-    let normalized = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
-    normalized == "https://api.moonshot.ai/v1"
-        || normalized == "https://api.moonshot.cn/v1"
-        || normalized == "https://api.kimi.com/coding/v1"
+    is_exact_https_route_base_url(base_url, "api.moonshot.ai", "v1")
+        || is_exact_https_route_base_url(base_url, "api.moonshot.cn", "v1")
+        || is_bare_https_authority_base_url(base_url, "api.moonshot.ai")
+        || is_bare_https_authority_base_url(base_url, "api.moonshot.cn")
+        || is_exact_https_route_base_url(base_url, "api.kimi.com", "coding/v1")
+        || is_exact_https_route_base_url(base_url, "api.kimi.ai", "coding/v1")
+}
+
+/// The foundation `is_exact_https_route` comparison (CodeWhale
+/// crates/config/src/provider.rs), dependency-free like the review module's
+/// twin: scheme + authority ASCII case-insensitive, path case-sensitive,
+/// all trailing slashes insignificant.
+pub(crate) fn is_exact_https_route_base_url(
+    base_url: &str,
+    expected_authority: &str,
+    expected_path: &str,
+) -> bool {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let Some((scheme, authority_and_path)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let Some((authority, path)) = authority_and_path.split_once('/') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("https")
+        && authority.eq_ignore_ascii_case(expected_authority)
+        && path == expected_path
+}
+
+/// The foundation `is_bare_https_authority` comparison (CodeWhale
+/// crates/config/src/provider.rs), dependency-free like the exact-route
+/// twin above: leading/trailing whitespace trimmed, ALL trailing slashes
+/// trimmed, then scheme + authority compared whole with ASCII case folded
+/// — no path and no port strip, so an explicit `:443` spelling or any
+/// path-bearing neighbor stays fail-closed.
+pub(crate) fn is_bare_https_authority_base_url(base_url: &str, expected_authority: &str) -> bool {
+    let normalized = base_url.trim().trim_end_matches('/');
+    let Some((scheme, authority)) = normalized.split_once("://") else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("https") && authority.eq_ignore_ascii_case(expected_authority)
 }
 
 pub(crate) fn legacy_local_route_base_url(base_url: &str) -> bool {
@@ -695,23 +767,10 @@ impl SavedModel {
         {
             return "openai_responses".to_string();
         }
-        let lowered_vendor = self
-            .vendor
-            .as_deref()
-            .map(str::trim)
-            .filter(|vendor| !vendor.is_empty())
-            .map(|vendor| vendor.to_ascii_lowercase());
-        let vendor_route = lowered_vendor.as_deref().and_then(vendor_provider);
-        if vendor_route == Some("anthropic") {
-            return "anthropic_messages".to_string();
-        }
-        if vendor_route.is_some() {
-            return String::new();
-        }
-        match self.preset {
-            ModelPreset::Anthropic => "anthropic_messages".to_string(),
-            _ => String::new(),
-        }
+        // The vendor-before-preset tail is the SAME ladder the explicit
+        // mode arm applies through `canonical_route_key` - one definition
+        // (model.rs `vendor_first_route_key`) so the two arms cannot drift.
+        vendor_first_route_key(self.preset, self.vendor.as_deref())
     }
 
     /// Operator-owned endpoint: locally self-hosted (LocalVllm) or a
@@ -736,6 +795,44 @@ impl SavedModel {
     /// credential never rides a probe against a declared-keyless endpoint.
     pub fn declares_keyless_auth(&self) -> bool {
         codewhale_config::auth_mode_disables_api_key(self.auth_mode.as_deref())
+    }
+
+    /// ONE definition of "these two records occupy the same identity slot"
+    /// for the record-shaped gates (`upsert_model`, `identity_occupied`,
+    /// `destination_conflicts`); the primitive rule lives in
+    /// `model::same_identity_slot` and is shared with the record-less
+    /// `resolve_model_identity`. The routes ride the predicate's deferred
+    /// arguments, so an unrelated row pays only the cheap id gate - never
+    /// this record's or the row's effective route.
+    fn same_identity_slot_as(&self, other: &SavedModel) -> bool {
+        same_identity_slot(
+            &IdentityKey {
+                model: &self.model,
+                preset: self.preset,
+                base_url: &self.base_url,
+            },
+            &IdentityKey {
+                model: &other.model,
+                preset: other.preset,
+                base_url: &other.base_url,
+            },
+            || self.effective_route(),
+            || other.effective_route(),
+        )
+    }
+
+    /// ONE definition of the record normalizer trio, in the order every
+    /// caller that normalizes a record uses: alias -> provider metadata ->
+    /// route limits. The order is part of the contract:
+    /// `normalize_provider_metadata` rewrites `base_url`/`vendor` before
+    /// `normalize_route_limits` reads them (the K3.1 contract attaches
+    /// through the vendor stamp / official base URL). The freshly
+    /// synthesized migration row in `migrate_models` deliberately runs the
+    /// trio in the other order and is NOT routed through here.
+    fn normalize_record(&mut self) {
+        self.normalize_alias();
+        self.normalize_provider_metadata();
+        self.normalize_route_limits();
     }
 
     fn normalize_alias(&mut self) {
@@ -938,6 +1035,14 @@ impl SavedModel {
         self.credential_ref
             .clone()
             .unwrap_or_else(|| CredentialReference::for_model(&self.id))
+    }
+
+    /// Server-validated stored credential pointer: only the canonical model
+    /// keyring service/account for this model id is accepted. Client-supplied
+    /// cross-service or cross-model pointers never survive this filter.
+    pub fn validated_credential_reference(&self) -> Option<CredentialReference> {
+        let reference = self.credential_ref.clone()?;
+        (reference == CredentialReference::for_model(&self.id)).then_some(reference)
     }
 }
 
@@ -1320,6 +1425,11 @@ struct ParsedSettings {
     /// 回退默认值,但这次「成功读取」不是权威观察。由 load 的 provenance
     /// 向上传递,list_models 据此给前端打 fallback 标记。
     degraded: bool,
+    /// Syntax-level corruption (not valid JSON) — distinct from `degraded`:
+    /// valid JSON that this build cannot decode is a downgrade install, and
+    /// quarantining it would wipe user settings on version rollback. Only when
+    /// this flag is true may `load` move the file aside.
+    syntax_corrupt: bool,
     /// Set when `color_scheme` was just derived from `theme` because the old
     /// settings lacked the key (see the parse comment). Counted into the
     /// normalization persist gate so the derived value lands on disk at the
@@ -1329,6 +1439,108 @@ struct ParsedSettings {
 
 fn should_persist_normalization(allow_persist: bool, requested: bool, changed: bool) -> bool {
     requested && changed && allow_persist
+}
+
+/// Structured outcome of the non-persisting validation read.
+#[derive(Debug)]
+pub enum SettingsValidationLoad {
+    /// `settings.json` returned `ErrorKind::NotFound` on open/read.
+    Missing,
+    /// `settings.json` was read and decoded cleanly (normalized in memory).
+    Loaded(Box<UserPrefs>),
+    /// `std::fs::read` failed with a non-`NotFound` IO error (transient or
+    /// permission/sharing failure); callers may retry rather than quarantine.
+    IoError(std::io::Error),
+    /// Bytes were read but are non-UTF-8, syntactically invalid JSON, or a
+    /// schema/variant decode failure.
+    Degraded,
+}
+
+/// Shared read-only scheduled/settings gate verdict, public so both the GUI
+/// (`features::scheduled`) and external `pinvou-cli` binaries consume the
+/// identical decision and refusal copy.
+#[derive(Debug)]
+pub enum ScheduledPrefsGate {
+    /// settings.json parsed cleanly or is absent with no quarantine evidence;
+    /// carries the in-memory snapshot (synthesized defaults on clean Missing).
+    Healthy(Box<UserPrefs>),
+    /// settings.json is present but unparseable/undecodable by this build.
+    Degraded,
+    /// settings.json could not be read due to a transient/permission I/O error;
+    /// the file itself was never observed to be corrupt or quarantined.
+    IoUnreadable,
+    /// settings.json is absent AND regular `settings.json.corrupt-*` evidence
+    /// files exist beside it: a prior quarantine has not been recreated yet.
+    QuarantinedAbsent,
+}
+
+impl ScheduledPrefsGate {
+    /// Cause-specific refusal text for a rejected operation. `action` is the
+    /// clause naming what was refused and its consequence (no trailing
+    /// punctuation). Every non-`Healthy` branch keeps the `"settings read
+    /// degraded"` marker used by error-classification pins. Only `Degraded`
+    /// suggests fixing/removing `settings.json`; `IoUnreadable` (a retryable I/O
+    /// fault on a possibly healthy file) never advises removal and
+    /// `QuarantinedAbsent` points at save/restart because removal cannot heal
+    /// an already-absent file.
+    pub fn refusal_message(&self, action: &str) -> Option<String> {
+        match self {
+            Self::Healthy(_) => None,
+            Self::Degraded => Some(format!(
+                "settings read degraded: the existing settings file could not be read or parsed; \
+                 {action} (fix or remove settings.json, then retry)"
+            )),
+            Self::IoUnreadable => Some(format!(
+                "settings read degraded: settings.json is temporarily unreadable due to an I/O \
+                 error; {action} (retry shortly once file access recovers; keep settings.json \
+                 in place)"
+            )),
+            Self::QuarantinedAbsent => Some(format!(
+                "settings read degraded: settings.json was quarantined to a backup copy and has not \
+                 been recreated; {action} (save settings or restart the app to write a fresh \
+                 settings.json, then retry)"
+            )),
+        }
+    }
+}
+
+/// Evidence-aware, read-only scheduled prefs gate shared by GUI and CLI.
+/// Checks quarantine evidence ONLY when the validation read saw `NotFound`,
+/// and counts only regular files named `<settings-name>.corrupt-*` (a
+/// directory with that name never latches the refusal).
+pub fn scheduled_prefs_gate() -> ScheduledPrefsGate {
+    match UserPrefs::load_for_validation_detail() {
+        SettingsValidationLoad::Loaded(prefs) => ScheduledPrefsGate::Healthy(prefs),
+        SettingsValidationLoad::Missing => {
+            if scheduled_quarantine_evidence_present() {
+                ScheduledPrefsGate::QuarantinedAbsent
+            } else {
+                ScheduledPrefsGate::Healthy(Box::new(UserPrefs::defaults_for_validation()))
+            }
+        }
+        SettingsValidationLoad::IoError(_) => ScheduledPrefsGate::IoUnreadable,
+        SettingsValidationLoad::Degraded => ScheduledPrefsGate::Degraded,
+    }
+}
+
+pub(crate) fn scheduled_quarantine_evidence_present() -> bool {
+    let settings = super::paths::settings_path();
+    let prefix = format!(
+        "{}.corrupt-",
+        settings
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default()
+    );
+    let Some(parent) = settings.parent() else {
+        return false;
+    };
+    std::fs::read_dir(parent).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_string_lossy().starts_with(&prefix)
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+    })
 }
 
 impl UserPrefs {
@@ -1357,10 +1569,138 @@ impl UserPrefs {
         self.local_thinking_default_migrated = true;
     }
 
+    /// Quarantine an unparseable settings file so a later load can recover.
+    /// The original bytes are preserved verbatim under a timestamped name in
+    /// the same directory; a failed lock, a changed file, or a failed
+    /// quarantine all leave the file in place and keep the degraded-read gate
+    /// active (never silently overwrite or displace a file we could not read).
+    ///
+    /// Safety contract:
+    ///
+    /// - **Corrupt classes only.** A valid JSON OBJECT this build cannot
+    ///   decode is a DOWNGRADE, not corruption — quarantining it would reset
+    ///   the user's settings on a version rollback. A UTF-8 BOM prefix is
+    ///   stripped before parsing (a common Windows-editor artifact that used
+    ///   to be parser-rejected and reset valid settings). The quarantine
+    ///   runs for syntax errors, non-object JSON values (`null`, numbers,
+    ///   arrays, strings, booleans), invalid UTF-8 bytes, deep nesting
+    ///   beyond the recursion limit, and number-range overflow.
+    /// - **Cross-process lock + byte re-verification**: only displace the
+    ///   bytes this load actually observed. An EXTERNAL non-flock writer
+    ///   (hand editor, sync tool) can still commit between the check and the
+    ///   quarantine; its fresh bytes are preserved at the quarantine target
+    ///   rather than destroyed.
+    /// - **Safe copy semantics**: the quarantine uses the shared
+    ///   `quarantine_secret_file` primitive, which creates the destination
+    ///   owner-only (0600 on Unix) and unlinks the source. This avoids
+    ///   chmod-follows-symlink (a symlinked settings.json's target is never
+    ///   mutated) and avoids leaving loose world-readable evidence when the
+    ///   source was foreign-owned.
+    fn quarantine_unparseable_settings(
+        path: &std::path::Path,
+        bytes_at_load: &[u8],
+        settings_lock_held: bool,
+    ) -> Option<std::path::PathBuf> {
+        // Cross-process lock first — unless the caller already holds it (the
+        // transaction path loads INSIDE the flock, so its read→quarantine
+        // window is already closed and a second flock on a fresh fd in this
+        // process would simply never become available). A plain `load()`
+        // holds only the process-local mutex, and a CLI commit can land
+        // entirely inside its read→quarantine window. Bounded try-lock (like
+        // every other boot-adjacent consumer) — a wedged holder must not
+        // stall the GUI.
+        let _file_lock = if settings_lock_held {
+            None
+        } else {
+            match try_lock_settings_file_bounded() {
+                Ok(Some(lock)) => Some(lock),
+                // Distinguish the two failure shapes (round-6 review): a
+                // genuinely BUSY lock means a writer is active and the next
+                // load will retry, while a lock FILE error (permissions,
+                // create failure) means the quarantine cannot run at all in
+                // this environment — both leave the file in place (the safe
+                // direction), but the reader deserves the true reason.
+                Ok(None) => {
+                    eprintln!(
+                        "[pinvou3-app] settings.json could not be parsed and the settings lock is busy; \
+                         leaving the file in place (saving stays blocked until it is fixed or removed; \
+                         the next load retries)"
+                    );
+                    return None;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[pinvou3-app] settings.json could not be parsed and the settings lock \
+                         could not be acquired ({error}); leaving the file in place \
+                         (saving stays blocked until it is fixed or removed)"
+                    );
+                    return None;
+                }
+            }
+        };
+        // ...and only displace the bytes this load actually observed. For
+        // in-app writers — the only kind that hold the settings flock —
+        // this closes the read→quarantine window completely; an EXTERNAL
+        // writer that ignores the flock (a hand editor, a sync tool) can
+        // still commit in the microseconds between this check and the copy,
+        // and its fresh file would be displaced (bytes preserved at the
+        // quarantine target, but no longer live) — the same non-flock
+        // sub-window the keyring peer guards disclose.
+        if !disk_still_holds_the_loaded_bytes(path, bytes_at_load) {
+            // The re-verify fails for THREE shapes — a peer INSTANCE
+            // quarantined the file (nothing is "in place", nobody
+            // committed), a peer transaction committed fresh bytes, or an
+            // external non-flock writer (hand editor, sync tool) changed the
+            // file between the read and this check. Name all three honestly;
+            // the consequence is the same (leave it alone, the next load
+            // parses whatever is on disk now).
+            eprintln!(
+                "[pinvou3-app] settings.json changed on disk while this load was parsing it; \
+                 leaving it alone (another settings-aware process got here first — a peer \
+                 instance's quarantine or a fresh committed write — or an external writer \
+                 changed the file; the next load parses whatever is on disk now)"
+            );
+            return None;
+        }
+        // Shared primitive: on Unix it creates the quarantine copy at mode
+        // 0600 (on Windows the create_new copy inherits the quarantine
+        // directory's default ACL, not the source's explicit DACL), syncs
+        // the copy, and moves the source aside only after byte verification.
+        // On divergence the fresh file stays live (or differing displaced
+        // bytes stay at a preserved staging sibling if a second writer raced
+        // the restore), never deleted. Unlike `set_permissions(path)` +
+        // rename, it never chmods through a symlink and never unlinks the
+        // symlink target: a symlinked settings.json's target bytes are
+        // copied and only the link entry is removed. Foreign-owned
+        // loose-mode sources are handled by the copy leg (rename fallback
+        // tightens best-effort; a foreign-owned source keeps its mode).
+        match crate::platform::filesystem::quarantine_secret_file(path) {
+            Ok(target) => {
+                // Wording (round-10 982 P3): the quarantine copies the bytes
+                // and unlinks the source only when the re-verify still
+                // holds — in the verify-divergence race the fresh file
+                // stays live and only the copy is preserved, so "moved it
+                // to {target}" would claim a displacement that never
+                // happened.
+                eprintln!(
+                    "[pinvou3-app] settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} so saving can resume (the original bytes are kept there)",
+                    target.display()
+                );
+                Some(target)
+            }
+            Err(error) => {
+                eprintln!(
+                    "[pinvou3-app] settings.json could not be parsed and could not be moved aside ({error}); saving stays blocked until the file is fixed or removed"
+                );
+                None
+            }
+        }
+    }
+
     /// 从 `~/.pinvou3/settings.json` 读。没有有效语言配置时跟随当前系统语言。
     pub fn load() -> Self {
         let _guard = lock_user_prefs();
-        Self::load_unlocked_with_migration(true).0
+        Self::load_unlocked_with_migration(true, false).0
     }
 
     /// 读取降级探针(r13 复审 P2):list_models 专用——「成功读取」必须区分
@@ -1369,8 +1709,99 @@ impl UserPrefs {
     /// 观察,前端按失败等价处理(冻结守卫、缺席不算删除证据)。
     pub fn load_with_read_provenance() -> (Self, bool) {
         let _guard = lock_user_prefs();
-        let (prefs, _migration, read_degraded) = Self::load_unlocked_with_migration(true);
+        let (prefs, _migration, read_degraded, _quarantined) =
+            Self::load_unlocked_with_migration(true, false);
         (prefs, read_degraded)
+    }
+
+    /// Read-only pre-validation probe. Callers that only need to inspect the
+    /// saved-model list before opening a transaction (CLI edit/remove
+    /// pre-checks, GUI session-model validation) must not use the persisting
+    /// [`Self::load`]: that variant quarantines a corrupt file and runs
+    /// normalization in memory/disk, so a pre-check would consume the
+    /// quarantine and let the following transaction see a clean first-run
+    /// state instead of the documented degraded refusal.
+    ///
+    /// Returns `None` when the file exists but is unreadable/degraded (IO
+    /// error or decode/parse/schema failure), so the caller defers to its
+    /// transaction (which owns the quarantine and the refused-write error).
+    /// A missing file returns synthesized defaults (same in-memory shape as
+    /// `load`), matching fresh-install behavior. Callers that must tell a
+    /// transient IO error apart from parse corruption or post-quarantine
+    /// absence use [`Self::load_for_validation_detail`].
+    pub fn load_for_validation() -> Option<Self> {
+        let _guard = lock_user_prefs();
+        match Self::load_for_validation_detail_unlocked() {
+            SettingsValidationLoad::Loaded(prefs) => Some(*prefs),
+            SettingsValidationLoad::Missing => Self::validation_prefs_from_text(None),
+            SettingsValidationLoad::IoError(_) | SettingsValidationLoad::Degraded => None,
+        }
+    }
+
+    /// Structured read-only validation probe distinguishing a missing file,
+    /// a clean snapshot, a retryable IO error (`std::fs::read` non-NotFound
+    /// failure), and degraded content (non-UTF-8 or parse/schema failure).
+    /// Never persists, quarantines, scans for evidence, or touches keyrings.
+    pub fn load_for_validation_detail() -> SettingsValidationLoad {
+        let _guard = lock_user_prefs();
+        Self::load_for_validation_detail_unlocked()
+    }
+
+    fn load_for_validation_detail_unlocked() -> SettingsValidationLoad {
+        let path = super::paths::settings_path();
+        let raw_bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return SettingsValidationLoad::Missing;
+            }
+            Err(error) => return SettingsValidationLoad::IoError(error),
+        };
+        let Ok(raw_text) = std::str::from_utf8(&raw_bytes) else {
+            return SettingsValidationLoad::Degraded;
+        };
+        match Self::validation_prefs_from_text(Some(raw_text)) {
+            Some(prefs) => SettingsValidationLoad::Loaded(Box::new(prefs)),
+            None => SettingsValidationLoad::Degraded,
+        }
+    }
+
+    /// Synthesized in-memory defaults used when validation finds no file.
+    pub fn defaults_for_validation() -> Self {
+        Self::validation_prefs_from_text(None).unwrap_or_else(|| {
+            let locale = crate::platform::os::current_system_locale();
+            Self::defaults_for_system_locale(locale.as_deref())
+        })
+    }
+
+    fn validation_prefs_from_text(raw_text: Option<&str>) -> Option<Self> {
+        let system_locale = crate::platform::os::current_system_locale();
+        let parsed = Self::parse_settings_with_state(raw_text, system_locale.as_deref());
+        if parsed.degraded {
+            return None;
+        }
+        let mut prefs = parsed.prefs;
+        // Mirror load's pure in-memory steps (in the same order as
+        // `load_unlocked_with_migration`) without persisting or touching
+        // keyrings: local-thinking default migration, model migration /
+        // metadata normalization, memory-locale fold, and plaintext key
+        // strip so callers never consume fields `load()` removes.
+        prefs.migrate_legacy_local_thinking_default();
+        prefs.migrate_models();
+        prefs.normalize_saved_model_metadata();
+        prefs.enforce_memory_locale_policy();
+        prefs.sanitize_plaintext_api_keys();
+        Some(prefs)
+    }
+
+    /// Validation probe with a fallback default snapshot for callers that
+    /// still need in-memory values when settings are unreadable (e.g. the
+    /// global-shortcut rollback re-applying the last known config) without
+    /// triggering quarantine/persist side effects.
+    pub fn load_for_validation_or_defaults() -> Self {
+        Self::load_for_validation().unwrap_or_else(|| {
+            let locale = crate::platform::os::current_system_locale();
+            Self::defaults_for_system_locale(locale.as_deref())
+        })
     }
 
     fn defaults_for_system_locale(locale: Option<&str>) -> Self {
@@ -1396,8 +1827,14 @@ impl UserPrefs {
                 allow_normalization_persist: false,
                 color_scheme_derived: false,
                 degraded: false,
+                syntax_corrupt: false,
             };
         };
+        // Strip a leading UTF-8 BOM before parsing: Windows editors commonly
+        // write it, serde_json rejects it, and treating that valid settings
+        // file as corrupt would quarantine it and reset the user's active
+        // settings to defaults.
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut value: serde_json::Value = match serde_json::from_str(raw) {
             Ok(value) => value,
             Err(error) => {
@@ -1409,9 +1846,36 @@ impl UserPrefs {
                     allow_normalization_persist: false,
                     color_scheme_derived: false,
                     degraded: true,
+                    // The corrupt arm the quarantine runs on: syntax errors,
+                    // invalid UTF-8 (classified by the loader before this
+                    // function), recursion-limit nesting, and number-range
+                    // overflow. A valid JSON OBJECT that fails to DECODE
+                    // (schema upgrade/downgrade) takes the later arm and
+                    // never sets this flag; non-object JSON is rejected below
+                    // with this same flag because UserPrefs always serializes
+                    // as an object.
+                    syntax_corrupt: true,
                 };
             }
         };
+        // `UserPrefs` is always a JSON object. Top-level scalars/arrays are
+        // not schema downgrades — serde's derived sequence form with
+        // `#[serde(default)]` would otherwise decode `[]` into all-default
+        // preferences and silently rewrite the file; `null`/numbers would
+        // hit the decode arm and permanently lock the user out. Treat every
+        // non-object as corruption so it quarantines and recovers.
+        if !value.is_object() {
+            eprintln!(
+                "[pinvou3-app] settings.json parse failed (top-level JSON value must be an object), using system-language defaults"
+            );
+            return ParsedSettings {
+                prefs: Self::defaults_for_system_locale(system_locale),
+                allow_normalization_persist: false,
+                color_scheme_derived: false,
+                degraded: true,
+                syntax_corrupt: true,
+            };
+        }
         // Settings-file compatibility only; direct UserPrefs/RPC decoding stays strict.
         if value.get("model_rate_limit_retry").is_some_and(|policy| {
             serde_json::from_value::<deepseek_tui::config::RateLimitRetryPolicy>(policy.clone())
@@ -1448,6 +1912,10 @@ impl UserPrefs {
                     allow_normalization_persist: false,
                     color_scheme_derived: false,
                     degraded: true,
+                    // Valid JSON this build cannot decode = a downgrade (or a
+                    // single unknown variant), NOT corruption: the file stays
+                    // on disk so a rollback keeps the user's settings.
+                    syntax_corrupt: false,
                 };
             }
         };
@@ -1467,6 +1935,7 @@ impl UserPrefs {
             allow_normalization_persist: true,
             color_scheme_derived,
             degraded: false,
+            syntax_corrupt: false,
         }
     }
 
@@ -1487,16 +1956,58 @@ impl UserPrefs {
     /// 值,不是权威观察。缺失文件(全新安装)不算降级。
     fn load_unlocked_with_migration(
         persist_normalized: bool,
-    ) -> (Self, CredentialMigrationResult, bool) {
+        settings_lock_held: bool,
+    ) -> (
+        Self,
+        CredentialMigrationResult,
+        bool,
+        Option<std::path::PathBuf>,
+    ) {
         let path = super::paths::settings_path();
-        let read_result = std::fs::read_to_string(&path);
+        let read_result = std::fs::read(&path);
         let read_degraded = match &read_result {
             Ok(_) => false,
             Err(error) => error.kind() != std::io::ErrorKind::NotFound,
         };
-        let raw = read_result.ok();
+        let raw_bytes = read_result.ok();
+        let raw = raw_bytes
+            .as_ref()
+            .and_then(|bytes| match std::str::from_utf8(bytes) {
+                Ok(text) => Some(text.to_owned()),
+                Err(_) => None,
+            });
+        let invalid_utf8 = raw_bytes.is_some() && raw.is_none();
         let system_locale = crate::platform::os::current_system_locale();
-        let mut parsed = Self::parse_settings_with_state(raw.as_deref(), system_locale.as_deref());
+        let mut parsed = if invalid_utf8 {
+            eprintln!(
+                "[pinvou3-app] settings.json parse failed (not valid UTF-8), using system-language defaults"
+            );
+            ParsedSettings {
+                prefs: Self::defaults_for_system_locale(system_locale.as_deref()),
+                allow_normalization_persist: false,
+                color_scheme_derived: false,
+                degraded: true,
+                syntax_corrupt: true,
+            }
+        } else {
+            Self::parse_settings_with_state(raw.as_deref(), system_locale.as_deref())
+        };
+        // Quarantine an unparseable file so the app can recover (review
+        // follow-up): the degraded-read gate below refuses every transaction
+        // while a settings.json exists but cannot be parsed, and nothing in
+        // the app can repair it — `save_boot_defaults_if_absent` is gated on
+        // `!exists()` and there is no reset command — so one corrupt file
+        // locked the user out of saving permanently. Moving the file aside
+        // preserves the original content verbatim and lets the NEXT load see
+        // a clean first-run state. This load still reports degraded, which is
+        // correct: the empty model list it returns is not an authoritative
+        // observation.
+        let quarantined = match (parsed.syntax_corrupt, raw_bytes.as_deref()) {
+            (true, Some(bytes_at_load)) => {
+                Self::quarantine_unparseable_settings(&path, bytes_at_load, settings_lock_held)
+            }
+            _ => None,
+        };
         let allow_normalization_persist = parsed.allow_normalization_persist;
         let color_scheme_derived = parsed.color_scheme_derived;
         let read_degraded = read_degraded || parsed.degraded;
@@ -1636,7 +2147,7 @@ impl UserPrefs {
             }
         }
         prefs.sanitize_plaintext_api_keys();
-        (parsed.prefs, migration, read_degraded)
+        (parsed.prefs, migration, read_degraded, quarantined)
     }
 
     fn save_unlocked(&self) -> std::io::Result<()> {
@@ -1778,7 +2289,8 @@ impl UserPrefs {
         let _guard = lock_user_prefs();
         let _file_lock = lock_settings_file()
             .map_err(|error| format!("acquire settings lock failed: {error}"))?;
-        let (mut prefs, migration, read_degraded) = Self::load_unlocked_with_migration(false);
+        let (mut prefs, migration, read_degraded, quarantined) =
+            Self::load_unlocked_with_migration(false, true);
         // round-41 review M1：迁移失败时明文 key 只存在于内存，而 save_unlocked
         // 无条件 sanitize 后整文档落盘——凭据会从它唯一的持久位置被抹掉，写入方
         // 还报成功。与 GUI `prepare_prefs_for_save` 同一闸门：拒绝整个事务，
@@ -1791,10 +2303,18 @@ impl UserPrefs {
         // 默认值覆盖磁盘上现存的模型与无关偏好。必须在 mutate 前中止事务；
         // NotFound 路径不置 degraded，真正的新装首写不受影响。
         if read_degraded {
-            return Err(
-                "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)"
-                    .to_string(),
-            );
+            // The quarantine arm already preserved a quarantine copy of the
+            // unparseable file (in the verify-divergence race the fresh file
+            // stays live and only the copy is kept — round-10 982 P3 wording),
+            // so "fix or remove settings.json" would be a lie: say what
+            // actually happened and that the retry now applies.
+            return Err(match quarantined {
+                Some(target) => format!(
+                    "settings read degraded: settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} (the original bytes are kept there); this read is not authoritative, so the save was refused — retry and it will apply",
+                    target.display()
+                ),
+                None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
+            });
         }
         if let Err(error) = mutate(&mut prefs) {
             // Round-36 review (J P2 + zhuowp P2, round eight): a mutation
@@ -1809,7 +2329,7 @@ impl UserPrefs {
             return Err(match recovery {
                 Ok(()) => error,
                 Err(recovery_error) => {
-                    format!("{error:#}; rolling back the credential also failed: {recovery_error}")
+                    format!("{error:#}; credential recovery failed: {recovery_error}")
                 }
             });
         }
@@ -1824,13 +2344,13 @@ impl UserPrefs {
             return Err(match recovery {
                 Ok(()) => format!("save settings failed: {error:#}"),
                 Err(recovery_error) => format!(
-                    "save settings failed: {error:#}; restoring the previous credential also failed: {recovery_error}"
+                    "save settings failed: {error:#}; credential recovery failed: {recovery_error}"
                 ),
             });
         }
         post_commit();
         // 返回再次从磁盘解析的规范化结果，保证桥接层内存状态与实际持久化内容一致。
-        Ok(Self::load_unlocked_with_migration(false).0)
+        Ok(Self::load_unlocked_with_migration(false, true).0)
     }
 
     /// Test-only probe for the deferred-delete barrier test: reports whether
@@ -1847,9 +2367,7 @@ impl UserPrefs {
 
     pub fn normalize_saved_model_metadata(&mut self) {
         for model in &mut self.advanced.saved_models {
-            model.normalize_alias();
-            model.normalize_provider_metadata();
-            model.normalize_route_limits();
+            model.normalize_record();
         }
     }
 
@@ -1928,6 +2446,15 @@ impl UserPrefs {
             credential_action: None,
             first_run_synthesized: !legacy_custom,
         });
+        // Deliberately NOT `normalize_record()`: this freshly synthesized
+        // row runs route limits BEFORE provider metadata, so the limits see
+        // the pre-identification `vendor`/`base_url`. The two orders
+        // coincide today (the synthesized row carries
+        // `reasoning_effort: None`, and the only order-sensitive arm is
+        // the K3.1 drop, which needs a stored effort), but folding this
+        // site into the shared trio would silently switch the row to the
+        // other order the moment a synthesized row carries an effort, so
+        // the site keeps its own explicit order.
         self.advanced.saved_models[0].normalize_alias();
         self.advanced.saved_models[0].normalize_route_limits();
         self.advanced.saved_models[0].normalize_provider_metadata();
@@ -2016,18 +2543,11 @@ impl UserPrefs {
             self.advanced.custom_api_key = None;
         }
 
-        if let Some(key) = self.search.normalized_api_key() {
-            if self.search.provider.supports_api_key() {
-                let credential = self
-                    .search
-                    .credentials
-                    .entry(self.search.provider)
-                    .or_default();
-                credential.api_key = key;
-                credential.credential_action = Some(CredentialEditAction::Replace);
-            }
-            self.search.api_key = None;
+        if self.search.normalized_api_key().is_some() {
+            self.search.promote_legacy_top_level_api_key();
             result.settings_sanitized = true;
+        } else if self.search.api_key.is_some() {
+            self.search.api_key = None;
         }
 
         for (provider, credential) in &mut self.search.credentials {
@@ -2204,18 +2724,21 @@ impl UserPrefs {
 
     /// 增或改(按 id)一条模型。返回实际保留的记录 id。
     ///
-    /// 冲突语义（review P2）：incoming id 命中=原地更新（用户显式选择的记
-    /// 录）；否则若规范化身份与其他 id 的记录一致 → Err 冲突（一个 Add 到
-    /// 达被占身份不得替换用户未选择的记录——CLI/表单的过时列表足以触达此
-    /// 路径，冲突让调用方报"已存在"或幂等返回既有 id）。规范线与前端
-    /// modelDuplicationKey 同一契约：model trim+小写+剥一个尾 `:latest`，
-    /// 端点 trim→strip suffix→trim+小写；生效路由（endpoint_mode）是身份
-    /// 的一部分——同一网关可在同一 base URL 下以两种协议服务同一模型，
-    /// 与 resolve_model_identity/destination_conflicts 的三参身份同一线。
+    /// Collision semantics: matching incoming id updates in place (the record
+    /// the user explicitly chose); otherwise a normalized identity match with
+    /// another record's id is an `Err` conflict (a fresh Add must never replace
+    /// a record the user did not select). Shares the frontend `modelDuplicationKeys`
+    /// contract: endpoint key `canonical_url_key` (official DeepSeek non-beta
+    /// origin/`/v1` fold to origin while `/beta` folds to its own canonical key as
+    /// a separate strict-tool wire surface; official OpenAI origin/`:443`/`/v1`
+    /// fold; other hosts preserve path); model equality by exact bytes across
+    /// presets, `canonical_model_id` fold when both are `local_vllm`, or
+    /// `ollama_canonical_name` fold when both name explicit `:11434` Ollama
+    /// endpoints; and `effective_route` is part of identity because one gateway
+    /// can serve the same model over two protocols at one base URL. Same rule as
+    /// `resolve_model_identity` and `destination_conflicts`.
     pub fn upsert_model(&mut self, mut m: SavedModel) -> Result<String, String> {
-        m.normalize_alias();
-        m.normalize_provider_metadata();
-        m.normalize_route_limits();
+        m.normalize_record();
         if let Some(existing) = self.advanced.saved_models.iter_mut().find(|x| x.id == m.id) {
             let id = m.id.clone();
             // Round-36 review (J P2-1, round three): an explicit update of an
@@ -2229,13 +2752,12 @@ impl UserPrefs {
             *existing = m;
             return Ok(id);
         }
-        let m_url = canonical_url_key(&m.base_url);
-        if self.advanced.saved_models.iter().any(|x| {
-            let x_url = canonical_url_key(&x.base_url);
-            identity_ids_conflict(&m.model, m.preset, &x.model, x.preset)
-                && x_url == m_url
-                && x.effective_route() == m.effective_route()
-        }) {
+        if self
+            .advanced
+            .saved_models
+            .iter()
+            .any(|x| m.same_identity_slot_as(x))
+        {
             return Err(format!(
                 "a model with the same name and endpoint already exists: {} at {}",
                 m.model, m.base_url
@@ -2286,13 +2808,14 @@ impl UserPrefs {
         true
     }
 
-    /// 身份解析（review P2）：返回与本记录规范化身份一致的既有记录 id（若
-    /// 存在），否则返回本记录自己的 id。供凭据处理前的 save_model 调用方
-    /// 使用——凭据 arm 必须把保留记录视为 old（keep-existing 键保住保留记
-    /// 录的密钥而非降级 Missing）。规范化线与 upsert_model/前端
-    /// modelDuplicationKey 同一契约：model trim+小写，`:latest` 别名仅按
-    /// preset 作用域折叠（本地家族剥一个尾 `:latest`，custom/云保持精确
-    /// ID——review P2），端点 trim→strip suffix→trim。
+    /// Identity resolution: returns an existing record id with this record's
+    /// normalized identity (when one exists), else this record's own id. Used by
+    /// `save_model` callers before credential handling so the credential arm
+    /// treats a retained record as `old` (keep-existing preserves that record's
+    /// key instead of degrading to Missing). Same contract as `upsert_model`,
+    /// `identity_ids_conflict`, and frontend `modelDuplicationKeys`: canonical
+    /// endpoint key, equal effective route, and exact / local-family / Ollama
+    /// endpoint model lanes.
     pub fn resolve_model_identity(
         &self,
         model: &str,
@@ -2300,22 +2823,36 @@ impl UserPrefs {
         base_url: &str,
         route: Option<&str>,
     ) -> Option<String> {
-        let m_url = canonical_url_key(base_url);
+        // The effective WIRE route is part of the identity (review P2;
+        // preset-derived since r10): a gateway can serve the same model at
+        // the same base URL under Chat and Responses wires, and both custom
+        // presets leave endpoint_mode empty, so the route derives from
+        // endpoint_mode else the preset. The id comparison is the round-35
+        // dual line: exact bytes across forms, lane fold within the local
+        // family. This gate receives the incoming edit as loose fields, so
+        // it calls the shared slot predicate directly; a `None` route still
+        // means the empty (Chat) key. The stored row's route rides the
+        // predicate's deferred argument, so rows the id gate rejects never
+        // pay an effective_route walk.
+        let incoming = IdentityKey {
+            model,
+            preset,
+            base_url,
+        };
         self.advanced
             .saved_models
             .iter()
             .find(|x| {
-                let x_url = canonical_url_key(&x.base_url);
-                // The effective WIRE route is part of the identity (review
-                // P2; preset-derived since r10): a gateway can serve the same
-                // model at the same base URL under Chat and Responses wires,
-                // and both custom presets leave endpoint_mode empty — the
-                // route derives from endpoint_mode else the preset. The id
-                // comparison is the round-35 dual line: exact bytes across
-                // forms, lane fold within the local family.
-                identity_ids_conflict(model, preset, &x.model, x.preset)
-                    && x_url == m_url
-                    && x.effective_route().as_str() == route.unwrap_or("")
+                same_identity_slot(
+                    &incoming,
+                    &IdentityKey {
+                        model: &x.model,
+                        preset: x.preset,
+                        base_url: &x.base_url,
+                    },
+                    || route.unwrap_or("").to_string(),
+                    || x.effective_route(),
+                )
             })
             .map(|x| x.id.clone())
     }
@@ -2333,14 +2870,10 @@ impl UserPrefs {
     /// AFTER the credential write. Callers check BEFORE any side effect so
     /// a refused conversion is a total no-op.
     pub fn identity_occupied(&self, exclude_id: &str, record: &SavedModel) -> bool {
-        let record_url = canonical_url_key(&record.base_url);
-        self.advanced.saved_models.iter().any(|x| {
-            let x_url = canonical_url_key(&x.base_url);
-            x.id != exclude_id
-                && identity_ids_conflict(&record.model, record.preset, &x.model, x.preset)
-                && x_url == record_url
-                && x.effective_route() == record.effective_route()
-        })
+        self.advanced
+            .saved_models
+            .iter()
+            .any(|x| x.id != exclude_id && record.same_identity_slot_as(x))
     }
 
     pub fn destination_conflicts(
@@ -2357,23 +2890,21 @@ impl UserPrefs {
         // identical), while a lane switch that lands on a third record's
         // identity is refused instead of silently persisting two
         // conflicting rows.
-        let same_slot = |a: &SavedModel, b: &SavedModel| {
-            identity_ids_conflict(&a.model, a.preset, &b.model, b.preset)
-                && canonical_url_key(&a.base_url) == canonical_url_key(&b.base_url)
-                && a.effective_route().as_str() == b.effective_route().as_str()
-        };
-        self.advanced
-            .saved_models
-            .iter()
-            .any(|x| x.id != exclude_id && !same_slot(old_record, x) && same_slot(new_record, x))
+        // The slot relation itself is the shared definition
+        // (`SavedModel::same_identity_slot_as`); what stays specific to
+        // this gate is the INTRODUCES semantics: the proposed identity must
+        // collide with a row the OLD identity did not collide with.
+        self.advanced.saved_models.iter().any(|x| {
+            x.id != exclude_id
+                && !old_record.same_identity_slot_as(x)
+                && new_record.same_identity_slot_as(x)
+        })
     }
 
     /// 归一化一条模型记录（upsert 与凭据解析的调用方共用）：别名/提供方
     /// 元数据/路由限额。save pass 的整列表归一走 normalize_saved_model_metadata。
     pub fn normalize_model_record(&self, m: &mut SavedModel) {
-        m.normalize_alias();
-        m.normalize_provider_metadata();
-        m.normalize_route_limits();
+        m.normalize_record();
     }
 }
 
@@ -2382,7 +2913,7 @@ mod tests {
     use super::*;
     use crate::platform::credential_store::MemoryCredentialStore;
     use crate::platform::paths::tests::ENV_LOCK;
-    use crate::platform::prefs::model::canonical_model_id;
+    use crate::platform::prefs::model::{canonical_model_id, canonical_url_key};
     use crate::platform::test_support::with_temp_home;
 
     /// Keyring stand-in shared by the fallback-miss pins below: `get` always
@@ -3133,7 +3664,9 @@ mod tests {
             "an explicit mode yields to the dispatch override on the official base"
         );
         // Normalization mirrors the moved predicate: trailing slash, /beta
-        // and /v1 all fold; a non-official host keeps the old fold.
+        // and /v1 all fold to the shared Chat route (the route dimension;
+        // /beta keeps its own identity KEY since round-11 finding 5 — the
+        // surfaces are distinct rows even though both ride Chat).
         vendor_stamped.endpoint_mode = None;
         vendor_stamped.base_url = "https://api.deepseek.com/beta/".into();
         assert_eq!(vendor_stamped.effective_route(), "");
@@ -3202,7 +3735,7 @@ mod tests {
         assert_eq!(
             hit.as_deref(),
             Some("custom-b"),
-            "the :latest add resolves onto its own exact record (keyless idempotence)"
+            "the :latest add resolves onto its own exact record (exact-case bytes kept)"
         );
 
         // The local family keeps its fold: the same pair under local_vllm
@@ -3611,6 +4144,537 @@ mod tests {
         );
     }
 
+    /// Review follow-up: the Ollama naming convention is a property of the
+    /// ENDPOINT, not of the preset a record carries. `ollama_canonical_name`
+    /// is applied by the probe/adoption gates with no preset parameter, so a
+    /// custom-preset record aimed at an Ollama endpoint resolves a tagless
+    /// name onto its `{name}:latest` form exactly like a `local_vllm` one —
+    /// before this, both persisted as two rows for one served model.
+    #[test]
+    fn ollama_endpoint_folds_tagless_name_onto_its_latest_form() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut bare = saved_record("bare", "llama3", "http://127.0.0.1:11434/v1");
+        bare.preset = ModelPreset::OpenaiCompatible;
+        prefs.upsert_model(bare).expect("first row persists");
+
+        let mut tagged = saved_record("tagged", "llama3:latest", "http://127.0.0.1:11434/v1");
+        tagged.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(tagged).is_err(),
+            "one served Ollama model must not persist as two rows"
+        );
+
+        // Case is deliberately NOT folded: `ollama_canonical_name` preserves
+        // it, and the adjoining layers (`settings` match ladder,
+        // `parse_models_response`) pair the canonicalizer with
+        // `eq_ignore_ascii_case` — folding HERE would keep this lane's
+        // distinctness contract out of step with those adoption sites (the
+        // tension is stated at the definition site; no server fact is
+        // asserted).
+        let mut cased = saved_record("cased", "LLAMA3:latest", "http://127.0.0.1:11434/v1");
+        cased.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(cased)
+            .expect("a case variant stays distinct on an Ollama endpoint");
+
+        // A non-Ollama gateway keeps exact ids, including the `:latest` literal.
+        let mut gateway_bare = saved_record("gw-bare", "llama3", "https://gateway.test/v1");
+        gateway_bare.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(gateway_bare)
+            .expect("gateway row persists");
+        let mut gateway_tagged =
+            saved_record("gw-tagged", "llama3:latest", "https://gateway.test/v1");
+        gateway_tagged.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(gateway_tagged)
+            .expect("a non-Ollama gateway keeps exact ids");
+
+        // The port heuristic's trade-off (deliberate, documented on
+        // `is_ollama_endpoint`): the :11434 port is the only save-time
+        // Ollama signal, so a NON-Ollama exact-id gateway deliberately
+        // served on that port gets the alias fold too — `x` and
+        // `x:latest` collide there. Pinning it keeps the trade-off visible
+        // instead of silently drifting with the port convention.
+        let mut exact_a = saved_record("exact-a", "fastchat", "http://exact-gw.test:11434");
+        exact_a.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(exact_a)
+            .expect("the exact-id gateway row persists");
+        let mut exact_b = saved_record("exact-b", "fastchat:latest", "http://exact-gw.test:11434");
+        exact_b.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(exact_b).is_err(),
+            "an exact-id gateway on :11434 gets the alias fold (documented port trade-off)"
+        );
+
+        // The gap direction (deliberate, #992): a CUSTOM-port Ollama
+        // endpoint (e.g. OLLAMA_HOST=:11500) has no explicit-:11434 save-time
+        // signal, so the tagless/tagged pair stays two admissible rows.
+        // Pinning the Ok keeps an accidental widening of the gate red.
+        let mut custom_bare = saved_record("custom-bare", "llama3", "http://127.0.0.1:11500/v1");
+        custom_bare.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(custom_bare)
+            .expect("custom-port Ollama row persists");
+        let mut custom_tagged = saved_record(
+            "custom-tagged",
+            "llama3:latest",
+            "http://127.0.0.1:11500/v1",
+        );
+        custom_tagged.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(custom_tagged)
+            .expect("a custom-port Ollama endpoint keeps the two-rows gap (#992)");
+    }
+
+    /// Review follow-up: the endpoint key must fold exactly where the route
+    /// predicate folds. Round-11 finding 5 (foundation alignment): the
+    /// official DeepSeek NON-BETA spellings (bare host, `/v1`) fold to the
+    /// canonical origin, while `/beta` is a DISTINCT official surface
+    /// (`beta/chat/completions` with `function.strict` kept — the
+    /// foundation's `DEEPSEEK_CANONICAL_BETA_URLS` vs `NON_BETA_URLS`) and
+    /// keeps its own canonical key; `:443` and path-composed spellings are
+    /// outside the official family in BOTH layers now (the foundation
+    /// rejects them), keeping path-bearing keys except where the raw key's
+    /// default-port omission still folds them (bare `:443`, `:443/beta`).
+    #[test]
+    fn official_endpoint_paths_fold_to_one_identity() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut bare = saved_record("bare", "deepseek-chat", "https://api.deepseek.com");
+        bare.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(bare)
+            .expect("the bare official endpoint persists");
+        for (id, url) in [("v1", "https://api.deepseek.com/v1")] {
+            let mut record = saved_record(id, "deepseek-chat", url);
+            record.preset = ModelPreset::Deepseek;
+            assert!(
+                prefs.upsert_model(record).is_err(),
+                "{url} must fold onto the bare official endpoint instead of persisting a second row for one runtime route"
+            );
+        }
+        // The beta surface is official but NOT the origin's wire: it
+        // persists as its own row, and its trailing-slash spelling folds
+        // onto IT (not onto the origin).
+        let mut beta = saved_record("beta", "deepseek-chat", "https://api.deepseek.com/beta");
+        beta.preset = ModelPreset::Deepseek;
+        prefs.upsert_model(beta).expect(
+            "the official /beta surface persists as its own identity — it is a distinct API surface (round-11 finding 5)",
+        );
+        let mut beta_slash = saved_record(
+            "beta-slash",
+            "deepseek-chat",
+            "https://api.deepseek.com/beta/",
+        );
+        beta_slash.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(beta_slash).is_err(),
+            "a trailing-slash /beta spelling folds onto the beta row, never onto the origin"
+        );
+        // A non-official host keeps its path: a path segment may be a tenant id.
+        let mut tenant_a = saved_record("tenant-a", "deepseek-chat", "https://gw.test/t-a/v1");
+        tenant_a.preset = ModelPreset::Deepseek;
+        prefs.upsert_model(tenant_a).expect("tenant path persists");
+        let mut tenant_b = saved_record("tenant-b", "deepseek-chat", "https://gw.test/t-b/v1");
+        tenant_b.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(tenant_b)
+            .expect("a distinct path on a non-official host stays a distinct identity");
+
+        // OpenAI-face pins (unchanged by the deepseek alignment): identity
+        // follows the route OUTCOME, and the OpenAI predicate still
+        // normalizes the explicit default port — a `:443` spelling IS the
+        // official OpenAI endpoint in BOTH layers.
+        let mut openai_origin = saved_record("openai-origin", "m", "https://api.openai.com/v1");
+        openai_origin.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(openai_origin)
+            .expect("the official openai endpoint persists");
+        let mut openai_fold = saved_record("openai-fold-check", "m", "https://api.openai.com");
+        openai_fold.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(openai_fold).is_err(),
+            "the openai origin and /v1 spellings fold to one identity"
+        );
+        let mut openai_default_port =
+            saved_record("openai-443", "m", "https://api.openai.com:443/v1");
+        openai_default_port.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(openai_default_port).is_err(),
+            "the :443/v1 spelling folds onto the official openai identity — same transport endpoint, same route"
+        );
+        let mut openai_bare_default_port =
+            saved_record("openai-443-bare", "m", "https://api.openai.com:443");
+        openai_bare_default_port.preset = ModelPreset::OpenaiCompatible;
+        assert!(
+            prefs.upsert_model(openai_bare_default_port).is_err(),
+            "the bare :443 spelling folds onto the official openai identity too (the raw key used to leak it past the fold)"
+        );
+        // The round-1 harm cell: an Openai-preset GPT entry at a :443
+        // spelling used to keep a distinct identity while riding the SAME
+        // official Responses wire — now one identity and one route.
+        let mut gpt_origin =
+            saved_record("openai-gpt-origin", "gpt-6.1-sol", "https://api.openai.com");
+        gpt_origin.preset = ModelPreset::Openai;
+        prefs
+            .upsert_model(gpt_origin)
+            .expect("the official openai GPT entry persists");
+        let mut gpt_default_port = saved_record(
+            "openai-gpt-443",
+            "gpt-6.1-sol",
+            "https://api.openai.com:443/v1",
+        );
+        gpt_default_port.preset = ModelPreset::Openai;
+        assert!(
+            prefs.upsert_model(gpt_default_port).is_err(),
+            "a GPT id at :443 rides the same official Responses wire as the origin — one identity, one route"
+        );
+        let mut openai_other_port =
+            saved_record("openai-8443", "m", "https://api.openai.com:8443/v1");
+        openai_other_port.preset = ModelPreset::OpenaiCompatible;
+        prefs
+            .upsert_model(openai_other_port)
+            .expect("a non-default port is a different endpoint in key and route");
+
+        // Round-11 finding 5 deepseek-face boundaries (foundation-aligned):
+        // the predicate no longer strips `:443` or folds suffix
+        // compositions, so those spellings leave the official family —
+        // exactly like `codewhale_config`/`deepseek_tui::config`.
+        //
+        // Still folding: the bare `:443` spelling (raw key omits the
+        // default port → origin key; route falls to the preset arm, the
+        // same Chat route) and `:443/beta` (raw key → the beta key, same
+        // preset Chat route).
+        let mut deepseek_bare_default_port = saved_record(
+            "deepseek-443-bare",
+            "deepseek-chat",
+            "https://api.deepseek.com:443",
+        );
+        deepseek_bare_default_port.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(deepseek_bare_default_port).is_err(),
+            "the bare :443 spelling folds onto the origin through the raw key's default-port omission (JS parity residual)"
+        );
+        let mut deepseek_default_port_beta = saved_record(
+            "deepseek-443-beta",
+            "deepseek-chat",
+            "https://api.deepseek.com:443/beta",
+        );
+        deepseek_default_port_beta.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(deepseek_default_port_beta).is_err(),
+            ":443/beta folds onto the beta row through the raw key's default-port omission"
+        );
+        //
+        // Now distinct rows: the spellings the official family no longer
+        // covers keep path-bearing keys (the reopened duplicate-row cells
+        // are the disclosed #992 residual of the alignment) — except where
+        // the raw key's default-port omission still folds a spelling onto
+        // an already-persisted row.
+        for (id, url) in [
+            ("deepseek-443", "https://api.deepseek.com:443/v1"),
+            ("deepseek-v1-beta", "https://api.deepseek.com/v1/beta"),
+            ("deepseek-beta-v1", "https://api.deepseek.com/beta/v1"),
+        ] {
+            let mut record = saved_record(id, "deepseek-chat", url);
+            record.preset = ModelPreset::Deepseek;
+            if let Err(error) = prefs.upsert_model(record) {
+                panic!(
+                    "{url} is outside the foundation's official family and must keep its own identity: {error}"
+                );
+            }
+        }
+        let mut deepseek_443_beta_v1 = saved_record(
+            "deepseek-443-beta-v1",
+            "deepseek-chat",
+            "https://api.deepseek.com:443/beta/v1",
+        );
+        deepseek_443_beta_v1.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(deepseek_443_beta_v1).is_err(),
+            ":443/beta/v1 folds onto the beta/v1 row through the raw key's default-port omission"
+        );
+        // Round-8: the deepseek-face `:8443` boundary (its OpenAI-face twin
+        // `openai-8443` above was the only non-default-port leg until now) —
+        // a wrong fix that strips :8443 on this face too would conflict with
+        // the persisted bare origin and turn this Ok red.
+        let mut deepseek_other_port = saved_record(
+            "deepseek-8443",
+            "deepseek-chat",
+            "https://api.deepseek.com:8443/beta/v1",
+        );
+        deepseek_other_port.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(deepseek_other_port)
+            .expect("a non-default port keeps its distinct identity on the deepseek face too");
+    }
+
+    /// Round-10 (982 P2-3): the moonshot platform hosts dial a version-less
+    /// base by appending `/v1` (foundation tui/client.rs +
+    /// app-server/chat_completions.rs), and the K3.1 gate's bare arms
+    /// already treat the bare official hosts and their `/v1` spellings as
+    /// ONE official family — the endpoint key must fold the same pair or a
+    /// bare-host record and its `/v1` twin persist as two rows riding one
+    /// runtime route (the "two rows, one route" shape this identity
+    /// contract exists to prevent). The comparison stays fail-closed like
+    /// the gate: an explicit `:443` spelling keeps a distinct row.
+    #[test]
+    fn moonshot_bare_host_folds_onto_its_v1_identity() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut bare = saved_record("bare-ai", "kimi-k3.1-pro", "https://api.moonshot.ai");
+        bare.preset = ModelPreset::Kimi;
+        prefs
+            .upsert_model(bare)
+            .expect("the bare official moonshot host persists");
+        let mut v1 = saved_record("v1-ai", "kimi-k3.1-pro", "https://api.moonshot.ai/v1");
+        v1.preset = ModelPreset::Kimi;
+        let error = prefs
+            .upsert_model(v1)
+            .expect_err("/v1 must fold onto the bare-host moonshot row instead of persisting a second row for one wire");
+        assert!(
+            error.contains("already exists"),
+            "the occupied moonshot identity must refuse like every other fold: {error}"
+        );
+        // The CN face folds the same way (the Pinvou Kimi China default is
+        // this host).
+        let mut bare_cn = saved_record("bare-cn", "kimi-k3.1-pro", "https://api.moonshot.cn");
+        bare_cn.preset = ModelPreset::Kimi;
+        prefs
+            .upsert_model(bare_cn)
+            .expect("the bare CN moonshot host persists as its own host identity");
+        let mut v1_cn = saved_record("v1-cn", "kimi-k3.1-pro", "https://api.moonshot.cn/v1");
+        v1_cn.preset = ModelPreset::Kimi;
+        assert!(
+            prefs.upsert_model(v1_cn).is_err(),
+            "the CN bare host and its /v1 spelling fold to one identity too"
+        );
+        // Fail-closed control: an explicit default port stays OUTSIDE the
+        // bare comparison (is_bare_https_authority compares the authority
+        // whole — no port strip), so the spelling persists as its own row
+        // and only the raw key's default-port omission applies to its KEY.
+        let mut default_port = saved_record(
+            "moonshot-443",
+            "kimi-k3.1-pro",
+            "https://api.moonshot.ai:443",
+        );
+        default_port.preset = ModelPreset::Kimi;
+        prefs
+            .upsert_model(default_port)
+            .expect(":443 must stay fail-closed and persist as a distinct row");
+        // Direct key pins: bare ≡ /v1 on both faces, :443 distinct.
+        assert_eq!(
+            canonical_url_key("https://api.moonshot.ai"),
+            canonical_url_key("https://api.moonshot.ai/v1"),
+            "the bare international host and its /v1 spelling share one identity key"
+        );
+        assert_eq!(
+            canonical_url_key("https://api.moonshot.cn"),
+            canonical_url_key("https://api.moonshot.cn/v1"),
+            "the bare CN host and its /v1 spelling share one identity key"
+        );
+        assert_eq!(
+            canonical_url_key("HTTPS://API.MOONSHOT.AI/"),
+            canonical_url_key("https://api.moonshot.ai/v1"),
+            "whitespace-edge/trailing-slash/ASCII-case variants fold onto the same key"
+        );
+        assert_ne!(
+            canonical_url_key("https://api.moonshot.ai:443"),
+            canonical_url_key("https://api.moonshot.ai/v1"),
+            "an explicit default port keeps a path-bearing key (fail-closed like the gate)"
+        );
+    }
+
+    #[test]
+    fn minimax_bare_host_folds_onto_its_v1_identity() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut bare = saved_record("minimax-bare-io", "MiniMax-M3", "https://api.minimax.io");
+        bare.preset = ModelPreset::Minimax;
+        prefs
+            .upsert_model(bare)
+            .expect("the bare official minimax host persists");
+        let mut v1 = saved_record("minimax-v1-io", "MiniMax-M3", "https://api.minimax.io/v1");
+        v1.preset = ModelPreset::Minimax;
+        let error = prefs
+            .upsert_model(v1)
+            .expect_err("bare minimax host and its /v1 spelling are one identity");
+        assert!(error.contains("already exists"), "{error}");
+        let mut bare_cn = saved_record("minimax-bare-cn", "MiniMax-M3", "https://api.minimaxi.com");
+        bare_cn.preset = ModelPreset::Minimax;
+        prefs
+            .upsert_model(bare_cn)
+            .expect("the bare CN minimax host persists");
+        let mut v1_cn = saved_record("minimax-v1-cn", "MiniMax-M3", "https://api.minimaxi.com/v1");
+        v1_cn.preset = ModelPreset::Minimax;
+        assert!(prefs.upsert_model(v1_cn).is_err());
+        assert_eq!(
+            canonical_url_key("https://api.minimax.io"),
+            canonical_url_key("https://api.minimax.io/v1")
+        );
+        assert_eq!(
+            canonical_url_key("HTTPS://API.MINIMAXI.COM/"),
+            canonical_url_key("https://api.minimaxi.com/v1")
+        );
+        assert_ne!(
+            canonical_url_key("https://api.minimax.io:443"),
+            canonical_url_key("https://api.minimax.io/v1")
+        );
+    }
+
+    /// Review follow-up: the official-host collapse must fold the CASE variants
+    /// of the same path too. The pre-fixwave predicate lowercased only AFTER
+    /// the case-sensitive `/beta`+`/v1` strips, so
+    /// `https://api.deepseek.com/V1` kept its path in the identity key while
+    /// `effective_route` still folded it onto the same Chat route — two rows for
+    /// one runtime route, the exact shape this contract exists to prevent.
+    /// The predicate still ASCII-lowercases first (now the foundation's own
+    /// normalization), and `/BETA` folds onto the BETA row (round-11 finding
+    /// 5: its own surface, not the origin).
+    #[test]
+    fn official_endpoint_path_case_variants_fold_to_one_identity() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut bare = saved_record("bare", "deepseek-chat", "https://api.deepseek.com");
+        bare.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(bare)
+            .expect("the bare official endpoint persists");
+        let mut beta = saved_record("beta", "deepseek-chat", "https://api.deepseek.com/beta");
+        beta.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(beta)
+            .expect("the beta surface persists as its own identity");
+        let mut upper_v1 = saved_record("upper-v1", "deepseek-chat", "https://api.deepseek.com/V1");
+        upper_v1.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(upper_v1).is_err(),
+            "an upper-case /v1 spelling folds onto the bare official endpoint"
+        );
+        let mut upper_beta = saved_record(
+            "upper-beta",
+            "deepseek-chat",
+            "https://api.deepseek.com/BETA",
+        );
+        upper_beta.preset = ModelPreset::Deepseek;
+        assert!(
+            prefs.upsert_model(upper_beta).is_err(),
+            "an upper-case /beta spelling folds onto the beta row, never onto the origin"
+        );
+    }
+
+    /// REVIEW round-5: the MODEL-dimension drift on the official host is a
+    /// CONSCIOUS residual, not an oversight. `official_deepseek_model_name`
+    /// (bridge.rs) case-folds the canonical deepseek names when rewriting,
+    /// while `identity_ids_conflict` keeps exact bytes outside the
+    /// local_vllm lane and the Ollama `:latest` alias — so `deepseek-v4-pro`
+    /// and `DEEPSEEK-V4-PRO` at the official host persist as two rows riding
+    /// one identical wire request. Folding case here would invent an alias
+    /// the contract grants to no other lane (exact-match gateways register
+    /// `Foo` and `foo` as distinct ids), so this pin keeps the two-rows
+    /// answer visible: widening the fold is a deliberate product decision
+    /// (tracked in #992), not something that can drift in silently.
+    #[test]
+    fn official_deepseek_host_keeps_name_case_variants_distinct() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut lower = saved_record("lower", "deepseek-v4-pro", "https://api.deepseek.com");
+        lower.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(lower)
+            .expect("the lowercase canonical name persists");
+        let mut upper = saved_record("upper", "DEEPSEEK-V4-PRO", "https://api.deepseek.com");
+        upper.preset = ModelPreset::Deepseek;
+        prefs
+            .upsert_model(upper)
+            .expect("the case variant stays a distinct identity on the official host (conscious residual: the wire folds what the identity does not)");
+    }
+
+    /// Review follow-up: the OpenAI arm of the collapse had no pin at all
+    /// (when written, the sibling official-endpoint test only exercised
+    /// DeepSeek; it now covers the OpenAI :443 boundary too — round-7
+    /// wording).
+    #[test]
+    fn official_openai_paths_fold_to_one_identity() {
+        let mut prefs = UserPrefs::default();
+        prefs.advanced.saved_models.clear();
+        let mut bare = saved_record("bare", "gpt-5.6", "https://api.openai.com");
+        bare.preset = ModelPreset::Openai;
+        prefs
+            .upsert_model(bare)
+            .expect("the bare official endpoint persists");
+        for (id, url) in [
+            ("v1", "https://api.openai.com/v1"),
+            ("upper-v1", "https://api.openai.com/V1"),
+        ] {
+            let mut record = saved_record(id, "gpt-5.6", url);
+            record.preset = ModelPreset::Openai;
+            assert!(
+                prefs.upsert_model(record).is_err(),
+                "{url} must fold onto the bare official endpoint: two rows would ride one runtime route"
+            );
+        }
+        // The boundary cell `canonical_url_key`'s doc promises for the
+        // identity layer (round-6 review): `/beta` is a DEEPSEEK-only alias —
+        // the OpenAI predicate strips `/v1` only, so the spelling keeps a
+        // path-bearing key and persists as its own row in BOTH layers.
+        let mut openai_beta = saved_record("openai-beta", "gpt-5.6", "https://api.openai.com/beta");
+        openai_beta.preset = ModelPreset::Openai;
+        prefs
+            .upsert_model(openai_beta)
+            .expect("/beta keeps a distinct identity on the OpenAI official host");
+    }
+
+    /// Review follow-up: a file that is a VALID JSON OBJECT this build cannot
+    /// decode is a DOWNGRADE (or one unknown enum variant), not corruption.
+    /// Quarantining it would reset the user's settings on a version rollback,
+    /// so only the corrupt arms (syntax/non-object/invalid UTF-8) may move a
+    /// file aside.
+    #[test]
+    fn a_valid_json_file_this_build_cannot_decode_is_not_quarantined() {
+        // with_temp_home already holds ENV_LOCK for the closure.
+        with_temp_home("prefs-downgrade-not-quarantined", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            // Valid JSON; the theme carries a variant this build does not know.
+            let raw = r#"{"theme":"liquid-aurora"}"#;
+            std::fs::write(&path, raw).unwrap();
+
+            let error = UserPrefs::update_transaction(|_prefs| {
+                unreachable!("mutate must not run on a degraded read");
+            })
+            .expect_err("a decode failure must still abort the transaction");
+
+            assert!(
+                error.contains("settings read degraded"),
+                "the error must name the degraded read: {error}"
+            );
+            assert!(
+                path.exists(),
+                "a downgrade must leave the file in place so a rollback keeps the settings"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                raw,
+                "the on-disk file must stay byte-identical"
+            );
+            let quarantined: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("settings.json.corrupt-"))
+                .collect();
+            assert!(
+                quarantined.is_empty(),
+                "a downgrade must not be quarantined: {quarantined:?}"
+            );
+        });
+    }
+
     /// 生效路由按 preset 推导（review P2 r10 的实钉）：目录里两个自定义
     /// preset（openai_compatible / openai_responses）的 endpoint_mode 都为
     /// null，线由 preset 决定——同网关 URL+模型的 Chat 与 Responses 两条
@@ -3740,6 +4804,48 @@ mod tests {
         assert_eq!(prefs.advanced.saved_models.len(), 2);
     }
 
+    /// Round-7 review: the residual family's KEY-layer cells were
+    /// disclosure-only — pin them so the documented key-layer behavior
+    /// stays execution-checked on the Rust side (the JS mirror carries the
+    /// same cells in endpoint_model_picker.test.mjs). These assert the
+    /// DOCUMENTED agreement, not a desired fold: each spelling stays a
+    /// distinct key while a preset-matching record may still ride the same
+    /// wire.
+    #[test]
+    fn canonical_url_key_keeps_the_residual_family_cells_distinct() {
+        let base = canonical_url_key("https://api.example.com/v1");
+        assert_ne!(
+            canonical_url_key("https://api.example.com/v1?x=1"),
+            base,
+            "?query stays a distinct key (residual family)"
+        );
+        assert_ne!(
+            canonical_url_key("https://api.example.com/v1#frag"),
+            base,
+            "#fragment stays a distinct key (residual family)"
+        );
+        assert_ne!(
+            canonical_url_key("https://api.example.com:0443/v1"),
+            base,
+            ":0443 is not the literal :443 strip (residual family)"
+        );
+        assert_ne!(
+            canonical_url_key("https://api.example.com:0443/v1"),
+            canonical_url_key("https://api.example.com:443/v1"),
+            ":0443 and :443 spellings stay distinct (residual family)"
+        );
+        assert_ne!(
+            canonical_url_key("https://api.example.com/v1?Token=ABC"),
+            canonical_url_key("https://api.example.com/v1?token=abc"),
+            "query case stays case-sensitive (authority scan stops at ?)"
+        );
+        assert_eq!(
+            canonical_url_key("https://api.example.com:443?x=1"),
+            canonical_url_key("https://api.example.com?x=1"),
+            "default port folds before a query tail"
+        );
+    }
+
     #[test]
     fn upsert_still_appends_a_genuinely_new_identity() {
         let mut prefs = UserPrefs::default();
@@ -3749,15 +4855,24 @@ mod tests {
         assert_eq!(prefs.advanced.saved_models.len(), 2);
     }
 
-    /// Degraded-read gate (review P2): a settings file that exists but
-    /// cannot be parsed must abort the whole-document transaction instead
-    /// of mutating fallback defaults and overwriting everything on disk.
+    /// Degraded-read gate (review P2) plus its recovery arm (review
+    /// follow-up): a settings file that exists but cannot be parsed must
+    /// abort the whole-document transaction instead of mutating fallback
+    /// defaults and overwriting everything on disk — and the unparseable
+    /// file is moved aside (a quarantine copy preserved verbatim; in the
+    /// verify-divergence race only the copy survives and the fresh file
+    /// stays live), so the NEXT
+    /// transaction can run. Without that recovery the gate was a permanent
+    /// lockout: nothing in the app can repair an unparseable file
+    /// (`save_boot_defaults_if_absent` is gated on `!exists()` and there is
+    /// no reset command), so one corrupt file blocked every save forever.
     #[test]
     fn transaction_refuses_to_write_over_a_degraded_read() {
         // with_temp_home already holds ENV_LOCK for the closure.
         with_temp_home("prefs-degraded-read-gate", || {
             let path = crate::platform::paths::settings_path();
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(&path, "{ not valid json").unwrap();
 
             let error = UserPrefs::update_transaction(|_prefs| {
@@ -3768,12 +4883,482 @@ mod tests {
                 error.contains("settings read degraded"),
                 "the error must name the degraded read: {error}"
             );
+            assert!(
+                !path.exists(),
+                "the unparseable file must be moved aside so saving can resume"
+            );
+            let quarantined: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("settings.json.corrupt-"))
+                .collect();
             assert_eq!(
-                std::fs::read_to_string(&path).unwrap(),
+                quarantined.len(),
+                1,
+                "exactly one quarantine file must exist: {quarantined:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join(&quarantined[0])).unwrap(),
                 "{ not valid json",
-                "the on-disk file must stay byte-identical"
+                "the quarantined bytes must be preserved verbatim"
+            );
+            // Round-3 review: the truthful-path claim needs its own witness —
+            // the refusal must name the REAL quarantine target, not the
+            // generic fix-or-remove wording. Round-10 982 P3: the wording is
+            // the generalized "quarantine copy" form (the verify-divergence
+            // race keeps the fresh file live, so "moved aside to" would be
+            // false there) — the pin rides the new wording.
+            assert!(
+                error.contains("quarantine copy") && error.contains(&quarantined[0]),
+                "the refusal must name the real quarantine target: {error}"
+            );
+
+            // The recovery the gate used to lack: saving works again.
+            UserPrefs::update_transaction(|prefs| {
+                prefs.advanced.saved_models.clear();
+                Ok(())
+            })
+            .expect("the next transaction must be able to save again");
+        });
+    }
+
+    /// Round-3 review REQUIRED: the plain-load arm of the quarantine — the
+    /// path every boot-time `load()` takes — had no coverage: all quarantine
+    /// tests flowed through `update_transaction` (settings_lock_held = true),
+    /// so the bounded try-lock branch was never exercised. A syntax-corrupt
+    /// file under a plain load must be quarantined exactly like the
+    /// transaction arm (bounded lock, bytes preserved verbatim) and the next
+    /// transaction must save cleanly.
+    #[test]
+    fn plain_load_quarantines_a_syntax_corrupt_file_and_recovers() {
+        with_temp_home("prefs-plain-load-quarantine", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, "{ definitely not json").unwrap();
+            // Pin the SOURCE mode looser than the assert below requires: the
+            // quarantine copy is created 0600 by `quarantine_secret_file`
+            // regardless of the source's mode; under a `0o077` umask a bare
+            // write would already be 0o600 and the owner-only assert would
+            // pass vacuously. 0o644 makes the copy's own 0600 observable.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                    .expect("set the corrupt fixture's source mode");
+            }
+
+            // Boot-shaped read: the plain load takes the bounded try-lock arm
+            // (settings_lock_held = false) and must move the file aside.
+            let prefs = UserPrefs::load();
+            assert!(
+                !path.exists(),
+                "the plain-load arm must quarantine the unparseable file"
+            );
+            // The degraded read returns fallback defaults — which synthesize
+            // the first-run stock row (platform-dependent default preset); the
+            // honest claim is that no USER row survived a file that could not
+            // be parsed. The non-empty guard keeps the `.all` below from
+            // passing vacuously if the fallback ever returns an empty list.
+            // (review round-5).
+            assert!(
+                !prefs.advanced.saved_models.is_empty(),
+                "fixture contract: the degraded fallback must synthesize at \
+                 least the first-run row, else the `.all` below is vacuous"
+            );
+            assert!(
+                prefs
+                    .advanced
+                    .saved_models
+                    .iter()
+                    .all(|model| model.first_run_synthesized),
+                "the degraded read returns only the synthesized first-run \
+                 default, no user rows: {:?}",
+                prefs.advanced.saved_models
+            );
+            let quarantined: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("settings.json.corrupt-"))
+                .collect();
+            assert_eq!(
+                quarantined.len(),
+                1,
+                "exactly one quarantine file must exist: {quarantined:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join(&quarantined[0])).unwrap(),
+                "{ definitely not json",
+                "the quarantined bytes must be preserved verbatim"
+            );
+            // REVIEW round-7 (review, security): the corrupt bytes may hold
+            // plaintext keys the sanitizer never reached (the JSON never
+            // parsed) and the quarantine retention is indefinite — the
+            // destination must be owner-only, not the source's (typically
+            // world-readable) mode.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(dir.join(&quarantined[0]))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(
+                    mode & 0o777,
+                    0o600,
+                    "the quarantine copy must be owner-only (found {mode:o})"
+                );
+            }
+
+            // Recovery: the next transaction must be able to save.
+            UserPrefs::update_transaction(|prefs| {
+                prefs.advanced.saved_models.clear();
+                Ok(())
+            })
+            .expect("the next transaction must save after the plain-load quarantine");
+        });
+    }
+
+    #[test]
+    fn bom_prefixed_valid_settings_load_without_quarantine() {
+        with_temp_home("prefs-bom-accepted", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                &path,
+                "\u{feff}{\"theme\":\"liquid-light\",\"language\":\"en\"}",
+            )
+            .unwrap();
+
+            let prefs = UserPrefs::load();
+            assert_eq!(
+                prefs.theme,
+                Theme::LiquidLight,
+                "BOM-led settings must parse"
+            );
+            assert_eq!(prefs.language, Language::En);
+            let corrupts: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("settings.json.corrupt-"))
+                .collect();
+            assert!(
+                corrupts.is_empty(),
+                "a BOM must not quarantine: {corrupts:?}"
             );
         });
+    }
+
+    #[test]
+    fn non_object_json_quarantines_and_recovers() {
+        with_temp_home("prefs-non-object-quarantine", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            for raw in ["null", "42", "[]", "\"text\"", "true"] {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(&path, raw).unwrap();
+                let prefs = UserPrefs::load();
+                assert!(!path.exists(), "non-object JSON must quarantine: {raw}");
+                assert!(
+                    !prefs.advanced.saved_models.is_empty(),
+                    "degraded load returns the stock row: {raw}"
+                );
+                let quarantined: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with("settings.json.corrupt-"))
+                    })
+                    .collect();
+                assert_eq!(quarantined.len(), 1, "one quarantine copy for {raw}");
+                assert_eq!(
+                    std::fs::read(&quarantined[0]).unwrap(),
+                    raw.as_bytes(),
+                    "quarantined bytes preserved for {raw}"
+                );
+                std::fs::remove_file(&quarantined[0]).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn invalid_utf8_is_quarantined_verbatim_and_recovers() {
+        with_temp_home("prefs-invalid-utf8-quarantine", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            let raw = b"{\"theme\":\"dark\",\"x\":\"\xff\"}";
+            std::fs::write(&path, raw).unwrap();
+
+            let _ = UserPrefs::load();
+            assert!(!path.exists(), "invalid UTF-8 must quarantine");
+            let quarantined: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("settings.json.corrupt-"))
+                })
+                .collect();
+            assert_eq!(quarantined.len(), 1);
+            assert_eq!(
+                std::fs::read(&quarantined[0]).unwrap(),
+                raw,
+                "invalid UTF-8 bytes must be preserved verbatim"
+            );
+            UserPrefs::update_transaction(|prefs| {
+                prefs.theme = Theme::LiquidLight;
+                Ok(())
+            })
+            .expect("the next transaction must save after quarantine");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_settings_quarantines_bytes_without_mutating_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        with_temp_home("prefs-symlink-quarantine", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("real-settings");
+            let raw = b"{ not json";
+            std::fs::write(&target, raw).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            symlink(&target, &path).unwrap();
+
+            let _ = UserPrefs::load();
+            assert!(!path.exists(), "the symlink itself must be removed");
+            assert!(target.exists(), "the symlink target must be left in place");
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "the target's mode must not be chmod'ed through the symlink"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), raw);
+            let quarantined: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("settings.json.corrupt-"))
+                })
+                .collect();
+            assert_eq!(quarantined.len(), 1);
+            assert!(
+                !std::fs::symlink_metadata(&quarantined[0])
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the quarantine must be a real copy, not a moved symlink"
+            );
+            assert_eq!(std::fs::read(&quarantined[0]).unwrap(), raw);
+            assert_eq!(
+                std::fs::metadata(&quarantined[0])
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        });
+    }
+
+    #[test]
+    fn load_for_validation_never_quarantines() {
+        with_temp_home("prefs-validation-probe", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            let corrupt_counting = || {
+                std::fs::read_dir(&dir)
+                    .map(|entries| {
+                        entries
+                            .filter_map(|entry| entry.ok())
+                            .filter(|entry| {
+                                entry
+                                    .file_name()
+                                    .to_string_lossy()
+                                    .starts_with("settings.json.corrupt-")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            };
+
+            // Missing file: Some(defaults) with the stock row synthesized.
+            let missing = UserPrefs::load_for_validation()
+                .expect("missing settings is valid first-run state");
+            assert!(missing.model_by_id("default").is_some());
+
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, "{ bad").unwrap();
+            assert!(
+                UserPrefs::load_for_validation().is_none(),
+                "corrupt syntax must defer to the transaction"
+            );
+            assert!(path.exists(), "validation must not quarantine");
+            assert_eq!(corrupt_counting(), 0);
+
+            std::fs::write(&path, "[]").unwrap();
+            assert!(UserPrefs::load_for_validation().is_none());
+            assert!(path.exists());
+
+            std::fs::write(&path, "{\"theme\":\"liquid-light\"}").unwrap();
+            let valid = UserPrefs::load_for_validation().expect("valid settings");
+            assert_eq!(valid.theme, Theme::LiquidLight);
+            assert_eq!(corrupt_counting(), 0);
+
+            std::fs::write(&path, "\u{feff}{\"theme\":\"liquid-light\"}").unwrap();
+            let bom = UserPrefs::load_for_validation().expect("BOM-led valid settings");
+            assert_eq!(bom.theme, Theme::LiquidLight);
+        });
+    }
+
+    /// 982 round-6 review P2: the read-only validation snapshot must agree
+    /// with the ordinary load's memory-locale fold, or the CLI's
+    /// scheduled-task create gate reads a stale `memory_enabled: true` from
+    /// a legacy/hand-edited file and accepts a memory-organize task the
+    /// running app itself treats as memory-disabled. The probe also stays
+    /// non-persisting: the stored flags are left for the transaction.
+    #[test]
+    fn load_for_validation_mirrors_the_memory_locale_policy() {
+        with_temp_home("prefs-validation-memory-locale", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, r#"{"language":"en","memory_enabled":true}"#).unwrap();
+            let snapshot = UserPrefs::load_for_validation().expect("parseable settings");
+            assert!(
+                !snapshot.memory_enabled,
+                "the snapshot must fold the unsupported-locale memory flag off, like load does"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                r#"{"language":"en","memory_enabled":true}"#,
+                "the validation probe must not rewrite the stored flags"
+            );
+
+            // Control: a supported locale keeps the saved flag on.
+            std::fs::write(&path, r#"{"language":"zh-Hans","memory_enabled":true}"#).unwrap();
+            let supported = UserPrefs::load_for_validation().expect("parseable settings");
+            assert!(supported.memory_enabled);
+        });
+    }
+
+    /// Round-4 review: the lock-busy arm of the plain-load quarantine (the
+    /// bounded try-lock timing out → skip, file stays) had no coverage. It IS
+    /// injectable: holding `settings.json.lock` on a second handle makes the
+    /// load's bounded try-lock wait out its 2s deadline, and the load must
+    /// then leave the corrupt file in place (the safe, still-degraded
+    /// lockout) instead of displacing it blind. Releasing the lock lets the
+    /// next plain load quarantine normally.
+    ///
+    /// unix-only: the leg rides flock's same-process, per-open-file-
+    /// description semantics (two fds in one process do conflict). Windows
+    /// LockFileEx conflict semantics for two handles in the same process
+    /// were not verified here, and a passing-by-accident Windows leg would
+    /// pin nothing (round-11 finding 11).
+    #[cfg(unix)]
+    #[test]
+    fn plain_load_with_a_busy_settings_lock_skips_the_quarantine() {
+        with_temp_home("prefs-plain-load-lock-busy", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, "{ definitely not json").unwrap();
+
+            // flock is per-open-file-description, so a lock held on this
+            // separate handle blocks the load's bounded try-lock (same
+            // process, different fd) until its deadline.
+            let held = lock_settings_file().expect("hold the settings lock");
+
+            let prefs = UserPrefs::load();
+            assert!(
+                path.exists(),
+                "a busy lock must skip the quarantine and leave the file in place"
+            );
+            let quarantined: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("settings.json.corrupt-"))
+                .collect();
+            assert!(
+                quarantined.is_empty(),
+                "no quarantine file may appear while the lock is held: {quarantined:?}"
+            );
+            assert!(
+                !prefs.advanced.saved_models.is_empty(),
+                "the fallback list must be non-empty or the .all walk below is vacuous \
+                 (the guard its sibling got in the round-5 fixwave)"
+            );
+            assert!(
+                prefs
+                    .advanced
+                    .saved_models
+                    .iter()
+                    .all(|model| model.first_run_synthesized),
+                "the busy-lock read still reports the degraded fallback shape"
+            );
+
+            // Release; the next plain load quarantines normally.
+            drop(held);
+            let _ = UserPrefs::load();
+            assert!(
+                !path.exists(),
+                "after the lock is released the next plain load quarantines"
+            );
+        });
+    }
+
+    /// Round-3 review REQUIRED: the quarantine's byte re-verification call
+    /// site — the property that stops a concurrent writer's fresh commit
+    /// from being displaced — has no behavioral witness (a deterministic
+    /// concurrent commit inside the load window is not injectable), so the
+    /// call site is pinned in source. Deleting the re-verify executed GREEN
+    /// across the whole prefs suite before this pin existed (round-3
+    /// survivor proof), so the needle is the only guard.
+    #[test]
+    fn quarantine_reverify_stays_wired() {
+        // Scan production code only (before the tests module): scanning full
+        // include_str text would match this test's own needle literals and stay
+        // green even when the production call site is deleted.
+        let source = include_str!("mod.rs");
+        let prod_end = source.find("mod tests {").expect("tests module present");
+        let region = &source[..prod_end];
+        // The `if ` prefix is load-bearing: neutralizing the check must break
+        // the needle, so the pin anchors the unconditional guard, not the
+        // bare call text.
+        let reverify_needle = "if !disk_still_holds_the_loaded_bytes(path, bytes_at_load) {";
+        let reverify_at = region.find(reverify_needle).expect(
+            "quarantine_unparseable_settings must re-verify the on-disk \
+             bytes before quarantining; deleting or neutralizing the re-verify \
+             lets a concurrent writer's fresh commit be displaced",
+        );
+        // REVIEW round-4: the needle anchors the CHECK but not its
+        // CONSEQUENCE — deleting only the `return None;` inside the block
+        // (keeping the guard and its eprintln as a warning-only stub)
+        // executed GREEN across the suite while resurrecting the hazard: the
+        // quarantine then proceeds after only a log line, displacing a
+        // concurrent writer's fresh commit. The consequence is anchored too:
+        // a `return None;` must sit between the re-verify and the quarantine.
+        let quarantine_at = region[reverify_at..]
+            .find("quarantine_secret_file(")
+            .expect("the quarantine write site present");
+        assert!(
+            region[reverify_at..reverify_at + quarantine_at].contains("return None;"),
+            "a failed re-verification must SKIP the quarantine (return None), not \
+             just log it: a warning-only stub re-opens the concurrent-writer \
+             displacement the re-verify exists to prevent"
+        );
     }
 
     /// In-lock recovery (review P2): the on_commit_failure hook must run
@@ -3802,7 +5387,7 @@ mod tests {
             .expect_err("the mutate error must fail the transaction");
             assert!(error.contains("occupied destination"), "{error}");
             assert!(
-                error.contains("rolling back the credential also failed: keyring restore failed"),
+                error.contains("credential recovery failed: keyring restore failed"),
                 "the recovery failure must be appended, never swallowed: {error}"
             );
         });
@@ -3852,7 +5437,7 @@ mod tests {
             );
             assert!(error.contains("save settings failed"), "{error}");
             assert!(
-                error.contains("restoring the previous credential also failed: keyring gone"),
+                error.contains("credential recovery failed: keyring gone"),
                 "recovery errors must be appended, never swallowed: {error}"
             );
         });
@@ -4375,6 +5960,53 @@ mod tests {
             );
         }
 
+        // The BARE official moonshot hosts (no path) dial the same
+        // documented endpoint as their `/v1` spelling — the client
+        // normalizes a version-less base URL by appending `/v1`
+        // (foundation `is_exact_moonshot_platform_route` +
+        // `is_bare_https_authority`). The path-only gate let a bare-host
+        // K3.1 record keep a stored "off" that reached the wire as the
+        // vendor-rejected disable shape. Trailing slashes and the ASCII
+        // case of scheme/authority are insignificant. The unstamped vendor
+        // exercises the ROUTE arm — a stamp would attach regardless.
+        for bare in [
+            "https://api.moonshot.ai",
+            "https://api.moonshot.cn/",
+            "https://api.moonshot.cn///",
+            "HTTPS://API.MOONSHOT.AI",
+        ] {
+            let mut bare_host = base.clone();
+            bare_host.vendor = None;
+            bare_host.base_url = bare.into();
+            bare_host.normalize_route_limits();
+            assert_eq!(
+                bare_host.reasoning_effort, None,
+                "a bare-host {bare} K3.1 record gets the stored-effort drop (same dialed endpoint as its /v1 spelling)"
+            );
+        }
+
+        // Bare hosts and neighbors OUTSIDE the moonshot platform family
+        // keep the stored effort on an unstamped record: a different
+        // provider's bare official host (MiniMax), the bare Kimi Code host
+        // (the foundation grants no bare arms there), an explicit default
+        // port, and a path-bearing neighbor all stay fail-closed.
+        for outside in [
+            "https://api.minimax.io",
+            "https://api.kimi.com",
+            "https://api.moonshot.ai:443",
+            "https://api.moonshot.ai/v2",
+        ] {
+            let mut record = base.clone();
+            record.vendor = None;
+            record.base_url = outside.into();
+            record.normalize_route_limits();
+            assert_eq!(
+                record.reasoning_effort,
+                Some("off".into()),
+                "an unstamped record at {outside} is outside the moonshot platform family and keeps its stored effort"
+            );
+        }
+
         // A non-K3.1 kimi record (K3 rides the exact tiered route with its
         // own off→low equivalence) keeps its stored effort.
         let mut k3 = base.clone();
@@ -4382,6 +6014,74 @@ mod tests {
         k3.reasoning_effort = Some("off".into());
         k3.normalize_route_limits();
         assert_eq!(k3.reasoning_effort, Some("off".into()));
+    }
+
+    /// Round-11 finding 10: the official Kimi route gate mirrors the
+    /// foundation's `is_exact_https_route` — the PATH is case-sensitive (a
+    /// differently-cased path is a neighboring relay route, not the official
+    /// endpoint; the former whole-URL ASCII lowercase attached it here and
+    /// nowhere else, while the frontend mirror and the foundation never
+    /// did), the authority folds ASCII case, ALL trailing slashes are
+    /// insignificant, and the overseas alias `api.kimi.ai/coding/v1` is an
+    /// official route like `api.kimi.com/coding/v1`. The bare moonshot
+    /// platform hosts (no path) attach like the foundation's
+    /// `is_bare_https_authority` arms — the client appends `/v1` to a
+    /// version-less base — while the bare Kimi Code host and an explicit
+    /// default port stay fail-closed.
+    #[test]
+    fn official_kimi_route_gate_keeps_path_case_sensitive() {
+        let unstamped: Option<String> = None;
+        for url in [
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.ai/coding/v1",
+            "https://api.moonshot.ai/v1",
+            "https://api.moonshot.cn/v1",
+            // Scheme and AUTHORITY fold; the path stays exact.
+            "HTTPS://API.KIMI.AI/coding/v1",
+            "https://api.moonshot.cn/v1//",
+            "https://api.kimi.com/coding/v1///",
+            // The bare-host arms (foundation is_bare_https_authority):
+            // whitespace-trimmed, trailing-slash-insensitive, authority
+            // ASCII case-folds, no path.
+            "https://api.moonshot.ai",
+            "https://api.moonshot.cn/",
+            "https://api.moonshot.ai///",
+            "HTTPS://API.MOONSHOT.CN",
+            "  https://api.moonshot.cn  ",
+        ] {
+            assert!(
+                is_moonshot_k31_route(&unstamped, url, "k3.1-pro"),
+                "{url} must attach the K3.1 route contract"
+            );
+        }
+        for url in [
+            "https://api.kimi.com/CODING/V1",
+            "https://api.kimi.ai/CODING/v1",
+            "https://api.moonshot.cn/V1",
+            "https://api.kimi.com/coding/v1/extra",
+            // No bare arm outside the moonshot platform hosts: the bare
+            // Kimi Code host and an explicit default port stay fail-closed
+            // (foundation is_exact_kimi_code_route has no bare arms; ports
+            // are outside is_bare_https_authority).
+            "https://api.kimi.com",
+            "https://api.kimi.ai/",
+            "https://api.moonshot.ai:443",
+            "https://api.moonshot.ai/v2",
+            "http://api.moonshot.ai",
+        ] {
+            assert!(
+                !is_moonshot_k31_route(&unstamped, url, "k3.1-pro"),
+                "{url} must not attach: path case stays exact / the neighbor spelling stays fail-closed (foundation is_exact_https_route + is_bare_https_authority)"
+            );
+        }
+        // The vendor-stamp arm attaches regardless of the URL — the gate
+        // change must not narrow the documented widening.
+        let stamped = Some("kimi".to_string());
+        assert!(is_moonshot_k31_route(
+            &stamped,
+            "https://relay.example/v1",
+            "k3.1-pro"
+        ));
     }
 
     /// LocalVllm no longer forces a 24K output (stays None when not
@@ -4552,6 +6252,52 @@ mod tests {
                 "别名 {alias} 应规范化为 {canonical}"
             );
         }
+    }
+
+    /// The normalizer trio's ORDER is part of the contract now that
+    /// `normalize_record` is the single definition three call sites
+    /// share: `normalize_provider_metadata` strips the
+    /// `/chat/completions` suffix and stamps the coding-plan vendor
+    /// BEFORE `normalize_route_limits` reads `vendor`/`base_url` for the
+    /// K3.1 contract. Running the limits first would let an unstamped,
+    /// suffixed record keep a stored `off` on a K3.1 id `- ` the illegal
+    /// disable shape that arm exists to prevent. Red on: swapping the two
+    /// calls inside `normalize_record` (or routing a site around it).
+    #[test]
+    fn normalize_record_runs_provider_metadata_before_route_limits() {
+        let mut record = SavedModel {
+            auth_mode: None,
+            id: "m1".into(),
+            name: "m1".into(),
+            alias: None,
+            preset: ModelPreset::OpenaiCompatible,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: Some("off".into()),
+            model: "kimi-k3.1-pro".into(),
+            base_url: "https://api.kimi.com/coding/v1/chat/completions".into(),
+            provider_kind: None,
+            vendor: None,
+            endpoint_mode: None,
+            image_capability_override: Default::default(),
+            vision_model_id: None,
+            api_key: String::new(),
+            credential_ref: None,
+            credential_state: CredentialState::Missing,
+            has_secret: false,
+            credential_action: None,
+            first_run_synthesized: false,
+        };
+        record.normalize_record();
+        assert_eq!(
+            record.vendor.as_deref(),
+            Some("kimi"),
+            "the coding-plan endpoint must be identified and vendor-stamped"
+        );
+        assert_eq!(
+            record.reasoning_effort, None,
+            "the K3.1 effort drop must see the metadata-stamped vendor/base_url"
+        );
     }
 
     /// 旧版 settings.json（无 reasoning_effort 字段）必须反序列化成功且字段为 None。
@@ -5528,6 +7274,47 @@ mod tests {
 
     /// SavedModel fixture with only the fields the legacy-thinking-off
     /// migration reads; everything else at neutral defaults.
+    #[test]
+    fn validation_snapshot_runs_pure_local_thinking_and_plaintext_sanitize_steps() {
+        let mut model = legacy_model_fixture(
+            "local-migration-m",
+            ModelPreset::LocalVllm,
+            "http://127.0.0.1:8000/v1",
+            None,
+            Some("off"),
+        );
+        model.api_key = "sk-plain-model-value".to_string();
+        let mut prefs = UserPrefs::default();
+        prefs.local_thinking_default_migrated = false;
+        prefs.advanced.saved_models = vec![model];
+        prefs.search.api_key = Some("sk-plain-search-value".to_string());
+
+        let mut raw = serde_json::to_value(&prefs).expect("serialize fixture");
+        raw["local_thinking_default_migrated"] = serde_json::json!(false);
+        raw["advanced"]["saved_models"][0]["api_key"] = serde_json::json!("sk-plain-model-value");
+        raw["search"]["api_key"] = serde_json::json!("sk-plain-search-value");
+        let raw_text = serde_json::to_string(&raw).expect("serialize raw text");
+
+        let snapshot = UserPrefs::validation_prefs_from_text(Some(&raw_text))
+            .expect("valid fixture parses for validation");
+        assert!(
+            snapshot.local_thinking_default_migrated,
+            "local-thinking migration flag is folded in memory"
+        );
+        assert_eq!(
+            snapshot.advanced.saved_models[0].reasoning_effort, None,
+            "machine-written local off is migrated in validation snapshot like load()"
+        );
+        assert!(
+            snapshot.advanced.saved_models[0].api_key.is_empty(),
+            "model plaintext api_key is stripped from validation snapshot"
+        );
+        assert!(
+            snapshot.search.api_key.is_none(),
+            "search plaintext api_key is stripped from validation snapshot"
+        );
+    }
+
     fn legacy_model_fixture(
         id: &str,
         preset: ModelPreset,
@@ -7176,6 +8963,119 @@ mod tests {
                 "migration gate must refuse before mutation"
             );
             assert_eq!(std::fs::read(&path).unwrap(), before);
+        });
+    }
+}
+
+#[cfg(test)]
+mod validation_detail_tests {
+    use super::*;
+
+    #[test]
+    fn validation_load_detail_separates_missing_loaded_io_and_degraded() {
+        crate::platform::test_support::with_temp_home("prefs-validation-detail", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+            assert!(matches!(
+                UserPrefs::load_for_validation_detail(),
+                SettingsValidationLoad::Missing
+            ));
+            assert!(UserPrefs::load_for_validation().is_some());
+            assert!(matches!(
+                scheduled_prefs_gate(),
+                ScheduledPrefsGate::Healthy(_)
+            ));
+
+            std::fs::write(&path, r#"{"language":"zh-Hans","memory_enabled":true}"#).unwrap();
+            match UserPrefs::load_for_validation_detail() {
+                SettingsValidationLoad::Loaded(prefs) => {
+                    assert_eq!(prefs.language, Language::ZhHans);
+                }
+                other => panic!("expected Loaded, got {other:?}"),
+            }
+
+            std::fs::write(&path, b"\xff\xfe\xfd").unwrap();
+            assert!(matches!(
+                UserPrefs::load_for_validation_detail(),
+                SettingsValidationLoad::Degraded
+            ));
+            assert!(UserPrefs::load_for_validation().is_none());
+
+            std::fs::write(&path, "{ bad").unwrap();
+            assert!(matches!(
+                UserPrefs::load_for_validation_detail(),
+                SettingsValidationLoad::Degraded
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), b"{ bad");
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::write(&path, "{}").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+                struct RestoreMode(std::path::PathBuf);
+                impl Drop for RestoreMode {
+                    fn drop(&mut self) {
+                        let _ = std::fs::set_permissions(
+                            &self.0,
+                            std::fs::Permissions::from_mode(0o644),
+                        );
+                    }
+                }
+                let restore = RestoreMode(path.clone());
+                if std::fs::read(&path).is_err() {
+                    match UserPrefs::load_for_validation_detail() {
+                        SettingsValidationLoad::IoError(error) => {
+                            assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+                        }
+                        other => panic!("expected IoError for mode 000, got {other:?}"),
+                    }
+                    assert!(UserPrefs::load_for_validation().is_none());
+                }
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                drop(restore);
+            }
+        });
+    }
+
+    #[test]
+    fn scheduled_prefs_gate_evidence_requires_regular_file_and_source_absence() {
+        crate::platform::test_support::with_temp_home("scheduled-gate-evidence", || {
+            let path = crate::platform::paths::settings_path();
+            let parent = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&parent).unwrap();
+
+            let fake_dir = parent.join("settings.json.corrupt-directory");
+            std::fs::create_dir_all(&fake_dir).unwrap();
+            assert!(
+                matches!(scheduled_prefs_gate(), ScheduledPrefsGate::Healthy(_)),
+                "a directory named settings.json.corrupt-* must not latch evidence"
+            );
+            std::fs::remove_dir(&fake_dir).unwrap();
+
+            let evidence = parent.join("settings.json.corrupt-20261222T000000");
+            std::fs::write(&evidence, b"old corrupt bytes").unwrap();
+            let gate = scheduled_prefs_gate();
+            assert!(matches!(gate, ScheduledPrefsGate::QuarantinedAbsent));
+            let message = gate.refusal_message("refusing the create").unwrap();
+            assert!(message.contains("settings read degraded"), "{message}");
+            assert!(message.contains("quarantined"), "{message}");
+            assert!(message.contains("save settings or restart"), "{message}");
+            assert!(!message.contains("remove settings.json"), "{message}");
+
+            // Writing a fresh valid settings.json heals the gate even while
+            // the historical evidence copy is retained.
+            std::fs::write(&path, "{}").unwrap();
+            assert!(matches!(
+                scheduled_prefs_gate(),
+                ScheduledPrefsGate::Healthy(_)
+            ));
+            std::fs::remove_file(&path).unwrap();
+            assert!(matches!(
+                scheduled_prefs_gate(),
+                ScheduledPrefsGate::QuarantinedAbsent
+            ));
         });
     }
 }

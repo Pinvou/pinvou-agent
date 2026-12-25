@@ -64,6 +64,7 @@ pub use self::io::{
 // The CLI maps this marker BY VALUE to `memory_organize_busy`; a local copy
 // would let the two surfaces' busy codes drift apart.
 pub use self::io::ORGANIZE_LOCK_BUSY;
+pub use self::io::memory_organize_preflight;
 
 // ---- Stored text length cap (io) ----
 // The CLI's `memory add` validation must use the same cap constant as the
