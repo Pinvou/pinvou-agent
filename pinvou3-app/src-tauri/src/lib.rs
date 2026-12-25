@@ -52,6 +52,43 @@ pub mod model_probe {
     };
 }
 
+/// Facade for the shared neutral model-wire helpers (canonical wire model,
+/// token-limit field, exact-route K3/K3.1 low-tier shaping), consumed by
+/// pinvou-cli's `voice` family so its one-shot body matches the GUI and engine
+/// on the same route. Same narrow-facade precedent as `model_probe`.
+pub mod model_wire {
+    use serde_json::Value;
+
+    pub fn canonical_wire_model_for_provider(
+        provider: &str,
+        base_url: &str,
+        model: &str,
+    ) -> String {
+        crate::core::model_wire::canonical_wire_model_for_provider_string(provider, base_url, model)
+    }
+
+    pub fn chat_token_limit_field_for_provider(
+        provider: &str,
+        base_url: &str,
+        model: &str,
+    ) -> &'static str {
+        crate::core::model_wire::chat_token_limit_field_for_provider_string(
+            provider, base_url, model,
+        )
+    }
+
+    pub fn apply_exact_kimi_low_effort_for_provider(
+        provider: &str,
+        body: &mut Value,
+        base_url: &str,
+        model: &str,
+    ) -> bool {
+        crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+            provider, body, base_url, model,
+        )
+    }
+}
+
 use crate::app::commands;
 use crate::features::{
     assistant::{engine_pool::EnginePool, platform::bridge},

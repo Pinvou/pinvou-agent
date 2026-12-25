@@ -614,8 +614,30 @@ pub(super) async fn send_memory_llm_request(
         }
         return Ok(completion.text);
     }
-    let mut body = memory_review_request_body(&model_name, prompt, user_content, max_tokens);
-    apply_memory_review_reasoning_controls(&mut body, preset, &provider, &base_url, &model_name);
+    let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+        &provider,
+        &base_url,
+        &model_name,
+    );
+    let max_tokens_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+        &provider,
+        &base_url,
+        &wire_model,
+    );
+    let mut body = memory_review_request_body(
+        &wire_model,
+        prompt,
+        user_content,
+        max_tokens,
+        max_tokens_field,
+    );
+    apply_memory_review_reasoning_controls(&mut body, preset, &provider, &base_url, &wire_model);
+    crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+        &provider,
+        &mut body,
+        &base_url,
+        &wire_model,
+    );
     // A keyless-declared endpoint receives no Authorization header at all —
     // an empty `Bearer ` would contradict the toggle's "no credentials are
     // sent" contract (keyed records keep the bearer; undeclared empty-key
@@ -797,7 +819,7 @@ async fn request_llm_memory_review(
 }
 
 /// One-shot Chat Completions body for memory review/consolidation. Field set
-/// mirrors the main-session engine wire (`model`/`messages`/`max_tokens`/
+/// mirrors the main-session engine wire (`model`/`messages`/token-limit field/
 /// `stream`, and — pinned by foundation tests — **no `temperature`**): a
 /// hard-coded 0 400s on gateways that pin sampling server-side (Kimi Coding
 /// Plan, live-probed 2026-09-30: "invalid temperature: only 1 is allowed for
@@ -809,17 +831,19 @@ pub(super) fn memory_review_request_body(
     prompt: &str,
     user_content: &str,
     max_tokens: u32,
+    max_tokens_field: &str,
 ) -> Value {
-    json!({
+    let mut body = json!({
         "model": model,
         "messages": [
             { "role": "system", "content": prompt },
             { "role": "user", "content": user_content }
         ],
-        "max_tokens": max_tokens,
         "stream": false,
         "response_format": { "type": "json_object" }
-    })
+    });
+    body[max_tokens_field] = json!(max_tokens);
+    body
 }
 
 /// Apply a parsed review result. `explicit_remember` means this turn hit an explicit
@@ -1103,7 +1127,7 @@ fn memory_review_reasoning_dialect(
     model: &str,
 ) -> crate::core::reasoning_dialect::ReasoningDialect {
     use crate::core::reasoning_dialect::{
-        ReasoningDialect, kimi_supports_disabled_thinking, reasoning_dialect_from_base_url,
+        ReasoningDialect, kimi_supports_disabled_thinking_on_route, reasoning_dialect_from_base_url,
     };
     if provider == "vllm" || provider == "tachyon" || preset == ModelPreset::LocalVllm {
         return ReasoningDialect::VllmChatTemplate;
@@ -1126,7 +1150,7 @@ fn memory_review_reasoning_dialect(
             // membership aliases (kimi-for-coding / kimi-for-coding-highspeed)
             // are also recognized, while k2.7/thinking variants and the
             // always-thinking K3/K3.1 families are correctly excluded.
-            if kimi_supports_disabled_thinking(model) {
+            if kimi_supports_disabled_thinking_on_route(base_url, model) {
                 ReasoningDialect::ThinkingDisabled
             } else {
                 ReasoningDialect::None

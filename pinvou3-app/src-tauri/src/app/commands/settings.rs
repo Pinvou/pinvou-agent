@@ -1152,7 +1152,7 @@ fn model_connection_error_result(err: &reqwest::Error) -> ModelConnectionTestRes
     model_connection_result(false, code, message, detail, None)
 }
 
-/// 测试连接:GET {base_url}/models(OpenAI 兼容标准端点),验 base_url + key 可达。
+/// Connection test: GET `models_probe_url(base_url)` (versioned URL rule), validating base_url + key reachability.
 #[tauri::command]
 pub async fn test_model_connection(
     base_url: String,
@@ -1505,20 +1505,24 @@ fn summarize_image_probe_text(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn image_capability_test_payload(model: &str) -> serde_json::Value {
+fn image_capability_test_payload(model: &str, base_url: &str) -> serde_json::Value {
     // Note: never carry temperature — models like kimi-for-coding only accept
     // the default, and an explicit value gets a 400.
+    let wire_model = crate::core::model_wire::canonical_wire_model_for_base_url(base_url, model);
+    let max_tokens_field =
+        crate::core::model_wire::chat_token_limit_field_for_base_url(base_url, &wire_model);
     let needs_reasoning_budget =
-        crate::features::assistant::image_capability::moonshot_model_needs_reasoning_budget(model)
-            || crate::features::assistant::image_capability::xai_model_needs_reasoning_budget(
-                model,
-            );
+        crate::features::assistant::image_capability::moonshot_model_needs_reasoning_budget(
+            &wire_model,
+        ) || crate::features::assistant::image_capability::xai_model_needs_reasoning_budget(
+            &wire_model,
+        );
     let thinking_model =
         crate::features::assistant::image_capability::moonshot_model_requires_explicit_thinking(
-            model,
+            &wire_model,
         );
     let mut payload = serde_json::json!({
-        "model": model,
+        "model": wire_model.clone(),
         "messages": [{
             "role": "user",
             "content": [
@@ -1540,22 +1544,28 @@ fn image_capability_test_payload(model: &str) -> serde_json::Value {
         // below: K3.1 needs the reasoning budget while its legacy thinking
         // parameter stays omitted (round-5 review — sharing one boolean
         // silently dropped the K3.1 probe budget to 64).
-        "max_tokens": if needs_reasoning_budget {
-            IMAGE_CAPABILITY_TEST_MAX_TOKENS_THINKING
-        } else {
-            IMAGE_CAPABILITY_TEST_MAX_TOKENS
-        },
         "stream": false,
+    });
+    payload[max_tokens_field] = serde_json::json!(if needs_reasoning_budget {
+        IMAGE_CAPABILITY_TEST_MAX_TOKENS_THINKING
+    } else {
+        IMAGE_CAPABILITY_TEST_MAX_TOKENS
     });
     // Models whose contract requires the legacy top-level `thinking` field
     // (kimi-for-coding etc.): same shape as the bridge real send path (see
     // `moonshot_model_requires_explicit_thinking`). Omitting it gets the
     // request rejected by the gateway and the probe misreported as
     // "unsupported" (live-tested 2026-08). K3.1 is deliberately NOT injected
-    // here: its contract is the top-level reasoning_effort ladder.
+    // here on custom routes: its contract is the top-level reasoning_effort
+    // ladder; exact paired official routes get the shared low-tier shape below.
     if thinking_model {
         payload["thinking"] = serde_json::json!({ "type": "enabled" });
     }
+    crate::core::model_wire::apply_exact_kimi_low_effort_for_base_url(
+        &mut payload,
+        base_url,
+        &wire_model,
+    );
     payload
 }
 
@@ -1895,7 +1905,7 @@ pub async fn run_image_capability_probe(
 
 /// Image-capability probe request URL: Anthropic goes through
 /// `anthropic_messages_url`, OpenAI-compatible through `chat_completions_url`
-/// (bare official Moonshot gets `/v1` appended, same source as the actual send
+/// (version-less bases get `/v1` appended, same source as the actual send
 /// address).
 fn image_probe_request_url(base_url_stripped: &str, is_anthropic: bool) -> String {
     if is_anthropic {
@@ -1906,8 +1916,8 @@ fn image_probe_request_url(base_url_stripped: &str, is_anthropic: bool) -> Strin
 }
 
 /// Builds the exact HTTP request sent by the image-capability probe so unit
-/// tests can assert the wire URL for bare official Moonshot and Anthropic
-/// without needing DNS control over an external host.
+/// tests can assert the wire URL/body for official and custom routes without
+/// needing DNS control over an external host.
 fn image_probe_request_builder(
     client: &reqwest::Client,
     model: &str,
@@ -1924,7 +1934,9 @@ fn image_probe_request_builder(
             key,
         );
     }
-    let mut req = client.post(url).json(&image_capability_test_payload(model));
+    let mut req = client
+        .post(url)
+        .json(&image_capability_test_payload(model, base_url_stripped));
     if !key.trim().is_empty() {
         req = req.bearer_auth(key.trim());
     }
@@ -2393,7 +2405,7 @@ mod tests {
             ),
             (
                 "https://gateway.example/custom",
-                "https://gateway.example/custom/chat/completions",
+                "https://gateway.example/custom/v1/chat/completions",
             ),
         ] {
             assert_eq!(image_probe_request_url(base, false), expected, "{base}");
@@ -2451,7 +2463,99 @@ mod tests {
                     .build()
                     .expect("probe request builds");
             assert_eq!(request.url().as_str(), expected, "{base}");
+            assert_eq!(request.method(), reqwest::Method::POST, "{base}");
         }
+    }
+
+    #[test]
+    fn image_probe_wire_body_matches_engine_on_official_routes() {
+        let client = reqwest::Client::new();
+        for (base, model, expected_model, expected_field, expected_value) in [
+            (
+                "https://api.moonshot.ai",
+                "kimi-k2-6",
+                "kimi-k2.6",
+                "max_completion_tokens",
+                4096u64,
+            ),
+            (
+                "https://api.minimax.io/v1",
+                "minimax-m-3",
+                "MiniMax-M3",
+                "max_completion_tokens",
+                64,
+            ),
+            (
+                "https://gateway.example/v1",
+                "minimax-m-3",
+                "minimax-m-3",
+                "max_tokens",
+                64,
+            ),
+        ] {
+            let request = image_probe_request_builder(&client, model, base, "key", false)
+                .build()
+                .expect("probe request builds");
+            let body = request
+                .body()
+                .and_then(|body| body.as_bytes())
+                .expect("probe request carries a JSON body");
+            let value: serde_json::Value =
+                serde_json::from_slice(body).expect("probe body is JSON");
+            assert_eq!(value["model"], expected_model, "{model} @ {base}");
+            assert_eq!(value[expected_field], expected_value, "{model} @ {base}");
+            if expected_field == "max_completion_tokens" {
+                assert!(value.get("max_tokens").is_none(), "{model} @ {base}");
+            } else {
+                assert!(
+                    value.get("max_completion_tokens").is_none(),
+                    "{model} @ {base}"
+                );
+            }
+        }
+
+        // Exact paired K3.1 direct route gets top-level reasoning_effort=low
+        // instead of the legacy thinking field.
+        let request = image_probe_request_builder(
+            &client,
+            "kimi-k3.1-pro",
+            "https://api.moonshot.ai",
+            "key",
+            false,
+        )
+        .build()
+        .expect("probe request builds");
+        let body = request
+            .body()
+            .and_then(|body| body.as_bytes())
+            .expect("probe request carries a JSON body");
+        let value: serde_json::Value = serde_json::from_slice(body).expect("probe body is JSON");
+        assert_eq!(value["reasoning_effort"], "low");
+        assert_eq!(value["max_completion_tokens"], 4096);
+        assert!(value.get("thinking").is_none());
+
+        // Exact paired membership K3.1 route gets nested thinking.effort=low
+        // and keeps max_tokens on the membership wire.
+        let request = image_probe_request_builder(
+            &client,
+            "k3.1-pro",
+            "https://api.kimi.com/coding/v1",
+            "key",
+            false,
+        )
+        .build()
+        .expect("probe request builds");
+        let body = request
+            .body()
+            .and_then(|body| body.as_bytes())
+            .expect("probe request carries a JSON body");
+        let value: serde_json::Value = serde_json::from_slice(body).expect("probe body is JSON");
+        assert_eq!(
+            value["thinking"],
+            serde_json::json!({ "type": "enabled", "effort": "low" })
+        );
+        assert_eq!(value["max_tokens"], 4096);
+        assert!(value.get("reasoning_effort").is_none());
     }
 
     #[test]
@@ -2554,7 +2658,7 @@ mod tests {
         use crate::core::model_endpoint::models_mock;
 
         let openai = models_mock::spawn(&[(
-            "/chat/completions",
+            "/v1/chat/completions",
             200,
             r#"{"choices":[{"message":{"content":"red"}}]}"#.into(),
         )]);
@@ -2585,7 +2689,7 @@ mod tests {
             " ".repeat(IMAGE_CAPABILITY_BODY_CAP_BYTES - openai_body.len())
         );
         assert_eq!(openai_body.len(), IMAGE_CAPABILITY_BODY_CAP_BYTES);
-        let openai = models_mock::spawn(&[("/chat/completions", 200, openai_body)]);
+        let openai = models_mock::spawn(&[("/v1/chat/completions", 200, openai_body)]);
         let result =
             run_image_probe_arm(&openai.base_url, false, std::time::Duration::from_secs(5)).await;
         assert_eq!(result.status, "supported");
@@ -2610,7 +2714,7 @@ mod tests {
         use crate::core::model_endpoint::models_mock;
 
         let oversized = IMAGE_CAPABILITY_BODY_CAP_BYTES + 1;
-        let openai = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
+        let openai = models_mock::spawn_truncated("/v1/chat/completions", 200, "", oversized);
         let result =
             run_image_probe_arm(&openai.base_url, false, std::time::Duration::from_secs(2)).await;
         assert_eq!(result.status, "error");
@@ -2634,7 +2738,7 @@ mod tests {
             let route = if is_anthropic {
                 "/v1/messages"
             } else {
-                "/chat/completions"
+                "/v1/chat/completions"
             };
             let truncated = models_mock::spawn_truncated(route, 200, "{\"choices\":", 512);
             let base = format!("{}{}", truncated.base_url, base_path);
@@ -2671,7 +2775,7 @@ mod tests {
     async fn image_probe_non_2xx_body_read_failure_keeps_status_classification() {
         use crate::core::model_endpoint::models_mock;
 
-        let mock = models_mock::spawn_truncated("/chat/completions", 402, "{\"error\":", 512);
+        let mock = models_mock::spawn_truncated("/v1/chat/completions", 402, "{\"error\":", 512);
         let result =
             run_image_probe_arm(&mock.base_url, false, std::time::Duration::from_secs(2)).await;
         assert_eq!(result.status, "error");
@@ -2684,7 +2788,7 @@ mod tests {
 
     #[test]
     fn image_capability_payload_omits_temperature_and_embeds_data_url() {
-        let payload = image_capability_test_payload("kimi-for-coding");
+        let payload = image_capability_test_payload("kimi-for-coding", "");
         assert_eq!(
             payload.get("model").and_then(|m| m.as_str()),
             Some("kimi-for-coding")
@@ -2723,7 +2827,7 @@ mod tests {
     #[test]
     fn image_capability_payload_thinking_only_for_always_thinking_models() {
         // 非 Moonshot always-thinking 模型:不注入 thinking,max_tokens 保持 64。
-        let payload = image_capability_test_payload("gpt-4o");
+        let payload = image_capability_test_payload("gpt-4o", "");
         assert!(
             payload.get("thinking").is_none(),
             "gpt-4o 探测请求不应携带 thinking"
@@ -2735,7 +2839,7 @@ mod tests {
         );
         // always-thinking 模型:注入 thinking 且 max_tokens 提到
         // IMAGE_CAPABILITY_TEST_MAX_TOKENS_THINKING(64 会被 reasoning 吃掉或触发网关下限 400)。
-        let payload = image_capability_test_payload("kimi-k3");
+        let payload = image_capability_test_payload("kimi-k3", "");
         assert_eq!(
             payload["thinking"]["type"].as_str(),
             Some("enabled"),
@@ -2746,7 +2850,7 @@ mod tests {
             Some(IMAGE_CAPABILITY_TEST_MAX_TOKENS_THINKING as u64),
             "thinking 模型 max_tokens 需足够 reasoning 输出"
         );
-        let payload = image_capability_test_payload("kimi-k2.7-code");
+        let payload = image_capability_test_payload("kimi-k2.7-code", "");
         assert_eq!(
             payload["thinking"]["type"].as_str(),
             Some("enabled"),
@@ -2779,7 +2883,7 @@ mod tests {
             "k3.1-pro-highspeed[1m]",
             "kimi-k3.1-pro-highspeed[1m]",
         ] {
-            let payload = image_capability_test_payload(name);
+            let payload = image_capability_test_payload(name, "");
             assert!(
                 payload.get("thinking").is_none(),
                 "{name} walks the K3-series omission contract; thinking must stay omitted"
@@ -2803,7 +2907,7 @@ mod tests {
             "grok-4.20-0309-reasoning",
             "grok-4.20-multi-agent-0309",
         ] {
-            let payload = image_capability_test_payload(name);
+            let payload = image_capability_test_payload(name, "");
             assert!(
                 payload.get("thinking").is_none(),
                 "{name} must not carry a legacy thinking field"
@@ -3919,7 +4023,7 @@ mod tests {
         use crate::core::model_endpoint::models_mock;
 
         let mock = models_mock::spawn(&[(
-            "/models",
+            "/v1/models",
             200,
             r#"{"data":[
                 {"id":"qwen3-32b","max_model_len":40960,"max_output_tokens":8192},
@@ -4046,12 +4150,16 @@ mod tests {
     async fn connection_test_redirect_is_not_followed_and_classifies_as_redirect() {
         use crate::core::model_endpoint::models_mock;
 
-        let mock = models_mock::spawn_redirect("/models", "/v1/models");
+        let mock = models_mock::spawn_redirect("/v1/models", "/redirected/models");
         let result = probe_model_connection(&mock.base_url, "", None, false).await;
         assert!(!result.ok);
         assert_eq!(result.code, "redirect");
-        assert_eq!(mock.hits_for("/models"), 1, "首跳只发生一次");
-        assert_eq!(mock.hits_for("/v1/models"), 0, "Location 第二跳绝不发生");
+        assert_eq!(mock.hits_for("/v1/models"), 1, "首跳只发生一次");
+        assert_eq!(
+            mock.hits_for("/redirected/models"),
+            0,
+            "Location 第二跳绝不发生"
+        );
     }
 
     // ---- §2.3: probe_endpoint_models 命令薄壳 ----
@@ -4149,7 +4257,7 @@ mod tests {
         // 都缺省 → OpenAI 兼容 /models;空白 key 归一为 keyless(不带
         // Authorization 头),带正式 key 时走 Bearer。
         let mock = models_mock::spawn(&[(
-            "/models",
+            "/v1/models",
             200,
             r#"{"data":[{"id":"qwen3-32b","max_model_len":40960}]}"#.into(),
         )]);
@@ -4159,19 +4267,21 @@ mod tests {
         assert_eq!(listing.status, ListingStatus::Listed);
         assert_eq!(listing.models.len(), 1);
         assert_eq!(listing.models[0].id, "qwen3-32b");
-        assert_eq!(mock.header_for("/models", "authorization"), None);
+        assert_eq!(mock.header_for("/v1/models", "authorization"), None);
 
-        let mock = models_mock::spawn(&[("/models", 200, r#"{"data":[{"id":"kimi-k3"}]}"#.into())]);
+        let mock =
+            models_mock::spawn(&[("/v1/models", 200, r#"{"data":[{"id":"kimi-k3"}]}"#.into())]);
         let listing =
             probe_endpoint_models(mock.base_url.clone(), Some("  ".to_string()), None, None)
                 .await
                 .expect("blank key must normalize to keyless");
         assert_eq!(listing.status, ListingStatus::Listed);
-        assert_eq!(mock.header_for("/models", "authorization"), None);
+        assert_eq!(mock.header_for("/v1/models", "authorization"), None);
 
         // preset 显式 openai 系("openai_compatible")与 wire="openai" 都落
         // 同一兼容阶梯(serde snake_case 解析口径)。
-        let mock = models_mock::spawn(&[("/models", 200, r#"{"data":[{"id":"glm-5.3"}]}"#.into())]);
+        let mock =
+            models_mock::spawn(&[("/v1/models", 200, r#"{"data":[{"id":"glm-5.3"}]}"#.into())]);
         for preset in ["openai_compatible", "local_vllm"] {
             let listing =
                 probe_endpoint_models(mock.base_url.clone(), None, Some(preset.to_string()), None)

@@ -38,7 +38,9 @@ use std::time::Duration;
 
 pub use super::platform::engine_binary_name;
 pub use super::voice_asr::{AsrModelSpec, asr_dir, asr_download_max_bytes, current_model_spec};
-pub use crate::core::reasoning_dialect::kimi_supports_disabled_thinking;
+pub use crate::core::reasoning_dialect::{
+    kimi_supports_disabled_thinking, kimi_supports_disabled_thinking_on_route,
+};
 
 /// Wait budget (seconds) for the external-CLI ASR lane: the `asr --model
 /// --lang --input` protocol both surfaces drive through the

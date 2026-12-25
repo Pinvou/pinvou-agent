@@ -59,6 +59,24 @@ pub fn kimi_supports_disabled_thinking(model: &str) -> bool {
         && !model.contains("k2.7")
 }
 
+/// Route-aware variant for the preset-driven auxiliary lanes (memory review,
+/// GUI/CLI voice). The membership aliases (`kimi-for-coding` /
+/// `kimi-for-coding-highspeed`) are Kimi Code membership ids: they only carry
+/// the disabled-thinking contract on the official Kimi Code membership route or
+/// the direct Moonshot platform route, never on an arbitrary relay merely
+/// because the record carries a Kimi/Moonshot preset. Direct `kimi-k2.5` /
+/// `kimi-k2.6` keep their existing model-only contract.
+pub fn kimi_supports_disabled_thinking_on_route(base_url: &str, model: &str) -> bool {
+    let lowered = model.trim().to_ascii_lowercase();
+    let is_membership_alias =
+        lowered == "kimi-for-coding" || lowered == "kimi-for-coding-highspeed";
+    if is_membership_alias {
+        return crate::core::model_wire::is_exact_kimi_code_route(base_url)
+            || crate::core::model_wire::is_exact_moonshot_platform_route(base_url);
+    }
+    kimi_supports_disabled_thinking(model)
+}
+
 /// Extracts the ASCII-lowercased host from a base URL structurally.
 ///
 /// Path, query, fragment, userinfo, and port never participate in the match:
@@ -85,6 +103,34 @@ pub(crate) fn base_url_host_matches(base_url: &str, domains: &[&str]) -> bool {
     })
 }
 
+/// Vendor host-family tables shared by the URL-sniff surfaces (this module's
+/// dialect sniff and `features/review`'s route fallback). Keeping one table
+/// per family prevents the two copies from drifting.
+pub(crate) const DEEPSEEK_HOSTS: &[&str] = &["api.deepseek.com"];
+pub(crate) const DASHSCOPE_HOSTS: &[&str] = &["dashscope.aliyuncs.com"];
+pub(crate) const KIMI_HOSTS: &[&str] =
+    &["moonshot.cn", "moonshot.ai", "api.kimi.com", "api.kimi.ai"];
+pub(crate) const VOLCENGINE_HOSTS: &[&str] = &[
+    "volces.com",
+    "cn-volces.com",
+    "volcengine.com",
+    "volcengine.cn",
+    "byteplus.com",
+];
+pub(crate) const ZAI_HOSTS: &[&str] = &["bigmodel.cn", "z.ai"];
+pub(crate) const XIAOMI_MIMO_HOSTS: &[&str] = &["xiaomimimo.com"];
+
+/// Whether the host is one of the official MiniMax API authorities (foundation
+/// `MINIMAX_OFFICIAL_AUTHORITIES`: `api.minimax.io` / `api.minimaxi.com`, plus
+/// subdomains). The deprecated `minimax.chat` host is migrated on prefs load
+/// and is no longer part of the official sniff set.
+pub(crate) fn minimax_host_matches(base_url: &str) -> bool {
+    base_url_host_matches(
+        base_url,
+        codewhale_config::provider::MINIMAX_OFFICIAL_AUTHORITIES,
+    )
+}
+
 /// Sniffs the reasoning dialect from base_url (OpenAI-compatible fallback path).
 ///
 /// Parses the URL host structurally (case-folded, ignoring port/userinfo/path/
@@ -99,35 +145,23 @@ pub fn reasoning_dialect_from_base_url(base_url: &str, model: &str) -> Reasoning
     // domain (deepseek-ai/awesome-deepseek-agent#311),
     // so it must no longer force thinking off the way the official DeepSeek
     // endpoint does.
-    if base_url_host_matches(base_url, &["api.deepseek.com"]) {
+    if base_url_host_matches(base_url, DEEPSEEK_HOSTS) {
         ReasoningDialect::ThinkingDisabled
-    } else if base_url_host_matches(base_url, &["dashscope.aliyuncs.com"]) {
+    } else if base_url_host_matches(base_url, DASHSCOPE_HOSTS) {
         ReasoningDialect::QwenEnableThinking
-    } else if base_url_host_matches(
-        base_url,
-        &["moonshot.cn", "moonshot.ai", "api.kimi.com", "api.kimi.ai"],
-    ) {
+    } else if base_url_host_matches(base_url, KIMI_HOSTS) {
         if kimi_supports_disabled_thinking(model) {
             ReasoningDialect::ThinkingDisabled
         } else {
             ReasoningDialect::None
         }
-    } else if base_url_host_matches(
-        base_url,
-        &[
-            "volces.com",
-            "cn-volces.com",
-            "volcengine.com",
-            "volcengine.cn",
-            "byteplus.com",
-        ],
-    ) {
+    } else if base_url_host_matches(base_url, VOLCENGINE_HOSTS) {
         ReasoningDialect::ThinkingDisabled
-    } else if base_url_host_matches(base_url, &["minimax.chat", "minimaxi.com"]) {
+    } else if minimax_host_matches(base_url) {
         ReasoningDialect::Minimax
-    } else if base_url_host_matches(base_url, &["bigmodel.cn", "z.ai"]) {
+    } else if base_url_host_matches(base_url, ZAI_HOSTS) {
         ReasoningDialect::ThinkingDisabled
-    } else if base_url_host_matches(base_url, &["xiaomimimo.com"]) {
+    } else if base_url_host_matches(base_url, XIAOMI_MIMO_HOSTS) {
         ReasoningDialect::ThinkingDisabled
     } else {
         ReasoningDialect::None
@@ -242,7 +276,11 @@ mod tests {
     #[test]
     fn minimax_detected() {
         assert_eq!(
-            reasoning_dialect_from_base_url("https://api.minimax.chat/v1", ""),
+            reasoning_dialect_from_base_url("https://api.minimax.io/v1", ""),
+            ReasoningDialect::Minimax
+        );
+        assert_eq!(
+            reasoning_dialect_from_base_url("https://api.minimaxi.com/v1", ""),
             ReasoningDialect::Minimax
         );
     }
@@ -311,6 +349,43 @@ mod tests {
                 "{base}: direct kimi-k3 and K3.1 are always-thinking; membership k3/k3-256k route engine off to non-thinking K2.8 Preview, conservatively excluded here"
             );
         }
+    }
+
+    #[test]
+    fn kimi_membership_alias_disable_is_route_gated_for_preset_lanes() {
+        for base in [
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.ai/coding/v1",
+            "https://api.moonshot.ai/v1",
+            "https://api.moonshot.ai",
+            "https://api.moonshot.cn",
+        ] {
+            for model in ["kimi-for-coding", "kimi-for-coding-highspeed"] {
+                assert!(
+                    kimi_supports_disabled_thinking_on_route(base, model),
+                    "{model} @ {base} is on an exact Kimi/Moonshot route"
+                );
+            }
+        }
+        for base in [
+            "https://relay.example/v1",
+            "https://api.kimi.ai.evil.example/coding/v1",
+            "https://api.moonshot.ai.evil.example/v1",
+            "http://api.moonshot.ai/v1",
+            "https://api.moonshot.ai:443/v1",
+        ] {
+            for model in ["kimi-for-coding", "kimi-for-coding-highspeed"] {
+                assert!(
+                    !kimi_supports_disabled_thinking_on_route(base, model),
+                    "{model} @ {base} must not disable thinking on a relay/lookalike"
+                );
+            }
+        }
+        // Direct k2.5/k2.6 keep their model-only contract.
+        assert!(kimi_supports_disabled_thinking_on_route(
+            "https://relay.example/v1",
+            "kimi-k2.6"
+        ));
     }
 
     #[test]
@@ -504,7 +579,8 @@ mod tests {
         );
         for base in [
             "https://api.minimaxi.com.evil.example/v1",
-            "https://api.minimax.chat.evil.example/v1",
+            "https://api.minimax.io.evil.example/v1",
+            "https://api.minimax.chat/v1",
             "https://evil.example/minimaxi.com/v1",
         ] {
             assert_eq!(
