@@ -1109,9 +1109,38 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     state.scheduledTaskPendingGuide = null;
     state.activeSessionId = saved.metadata.id;
     const cachedBuffer = sessionStates[id];
-    const childRecoveryNotices = (cachedBuffer?.chatItems || []).filter(function (item) {
-      return globalThis.PinvouModelRecovery?.isActiveChildRecoveryNotice?.(item);
-    });
+    // Preserve cached waiting notices still open in the freshly loaded timing
+    // log and reconstruct unclosed persisted foreground waiting rows on cold
+    // reopen (closed rows stay dropped; dedupe by identity). Computed lazily
+    // via getCachedRecoveryNotices so live-presentation merges never analyze.
+    let cachedRecoveryNoticesMemo = null;
+    const getCachedRecoveryNotices = () => {
+      if (!cachedRecoveryNoticesMemo) {
+        const helper = globalThis.PinvouModelRecovery;
+        const cachedNotices = globalThis.PinvouModelRecovery?.filterUnclosedRecoveryItems?.(
+          cachedBuffer?.chatItems,
+          turnTimeline,
+        ) || [];
+        // Cold reopen (no cached live buffer, or an idle cached restore) also
+        // materializes unclosed persisted foreground waiting rows from the
+        // freshly loaded timing log. Dedupe against cached live notices by
+        // identity so the same wait never renders twice — including attempt
+        // progression: a cached attempt-N card and the persisted attempt-N+1
+        // reconstruction of the same op-less wait dedupe to the newer
+        // persisted copy. Shared with the web lane via PinvouBridgeShared
+        // (keep in sync there is automatic — one body, no twin to drift).
+        const persistedNotices = helper?.persistedForegroundRecoveryItems?.(
+          turnTimeline,
+          state.settings && state.settings.language,
+        ) || [];
+        cachedRecoveryNoticesMemo = window.PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices(
+          cachedNotices,
+          persistedNotices,
+          helper,
+        );
+      }
+      return cachedRecoveryNoticesMemo;
+    };
     if (hydrateLiveSession) {
       const liveBuffer = cachedBuffer || freshBuffer();
       loadWorkingSetFrom(liveBuffer);
@@ -1140,10 +1169,16 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       // chat:tool_end.
       rerenderFromMessages({ keepLiveToolMeta: true });
       if (hasLivePresentation) {
-        context.currentStreamId = mergeHydratedChatItems(liveChatItems, liveCurrentStreamId);
+        const recoveryHelper = globalThis.PinvouModelRecovery;
+        const recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || []);
+        const unclosedLiveChatItems = liveChatItems.filter(function (item) {
+          return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline, item.recoveryTurnId || null));
+        });
+        context.currentStreamId = mergeHydratedChatItems(unclosedLiveChatItems, liveCurrentStreamId);
       } else {
         resetPendingAssistant();
-        if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
+        const cachedRecoveryNotices = getCachedRecoveryNotices();
+        if (cachedRecoveryNotices.length) mergeHydratedChatItems(cachedRecoveryNotices, 0);
       }
       saveWorkingSetTo(liveBuffer);
     } else {
@@ -1163,7 +1198,8 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       state.artifacts = mergeHydratedArtifacts(saved.artifacts, []);
       state.artifacts = filterSessionArtifacts(state.artifacts, state.activeSessionId);
       rerenderFromMessages();
-      if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
+      const cachedRecoveryNotices = getCachedRecoveryNotices();
+      if (cachedRecoveryNotices.length) mergeHydratedChatItems(cachedRecoveryNotices, 0);
     }
     await syncModeState();
     await syncActivePersona();

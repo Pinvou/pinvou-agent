@@ -16,14 +16,17 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import { isActiveChildRecoveryNotice } from '../src/features/conversation/model-recovery.js';
+import './helpers/i18n-all.js';
+import * as modelRecovery from '../src/features/conversation/model-recovery.js';
+
+const { isActiveChildRecoveryNotice } = modelRecovery;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const bridgeDir = path.join(here, '..', 'src', 'platform', 'tauri', 'bridge');
 
 /** vm 装载 sessions.js factory，注入最小依赖面。 */
 function loadSessionsFeature(overrides) {
-  const root = { PinvouModelRecovery: { isActiveChildRecoveryNotice } };
+  const root = { PinvouModelRecovery: modelRecovery };
   const src = fs.readFileSync(path.join(bridgeDir, 'sessions.js'), 'utf8');
   vm.runInNewContext(fs.readFileSync(path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js'), 'utf8') + '\n' + src, { window: root, globalThis: root, setTimeout, clearTimeout });
   const factory = root.__PINVOU_TAURI_BRIDGE_FEATURES__.sessions;
@@ -53,6 +56,7 @@ function loadSessionsFeature(overrides) {
   };
   const sessionStates = {};
   const deferreds = {};
+  const handlers = {};
   const calls = { invoke: [] };
   const api = factory(Object.assign({
     state,
@@ -63,9 +67,9 @@ function loadSessionsFeature(overrides) {
     addSystemItem(text) { state.chatItems.push({ type: 'system', text, id: 'sys-' + (state.chatItems.length + 1) }); },
     addChatItem(item) { item.id = item.id || ('item-' + (state.chatItems.length + 1)); state.chatItems.push(item); },
     timeStr() { return ''; },
-    // eslint-disable-next-line no-unused-vars -- test stub / deferred assignment kept
     invoke(name, args) {
       calls.invoke.push(name);
+      if (handlers[name]) return Promise.resolve(handlers[name](args));
       if (deferreds[name] && deferreds[name].promise) return deferreds[name].promise;
       return Promise.resolve({});
     },
@@ -108,6 +112,7 @@ function loadSessionsFeature(overrides) {
       deferreds[name] = d;
       return d;
     },
+    setHandler(name, fn) { handlers[name] = fn; },
   };
 }
 
@@ -117,12 +122,17 @@ test('desktop recovery slow disk hydration retains a cached child notice of a te
   let renders = 0;
   const rt = loadSessionsFeature({ rerenderFromMessages() { renders += 1; } });
   rt.state.activeSessionId = 'other';
+  const childReceipt = { agent_id: 'child', operation_id: 'recovery-1', state: 'waiting', attempt: 1, max_attempts: 3 };
   rt.sessionStates['scheduled-child'] = {
     loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
     thinking: { active: false },
     chatItems: [{ id: 101, type: 'system', text: 'Waiting child', turnErrorNotice: true,
-      modelRecovery: { agent_id: 'child', operation_id: 'recovery-1', state: 'waiting' } }],
+      modelRecovery: childReceipt }],
   };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'agent:child', event: 'model_recovery', timestamp: Date.now() - 1000,
+      ts: new Date(Date.now() - 1000).toISOString(), model_recovery: childReceipt },
+  ]);
   const load = rt.defer('load_session');
   const result = rt.api.openScheduledRunChat({
     sessionId: 'scheduled-child', status: 'completed', automationId: 'task', runId: 'run',
@@ -133,6 +143,188 @@ test('desktop recovery slow disk hydration retains a cached child notice of a te
   assert.equal(renders, 1, 'terminal reopening must really rebuild the durable presentation');
   assert.equal(rt.state.chatItems.filter(isActiveChildRecoveryNotice).length, 1);
 });
+
+test('desktop recovery slow disk hydration retains cached foreground waiting when disk timeline leaves it open', async () => {
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  const receipt = { state: 'waiting', operation_id: 'tauri-fg-open', attempt: 2, max_attempts: 20, next_retry_at_ms: t0 + 120_000 };
+  rt.state.activeSessionId = 'other';
+  rt.sessionStates['scheduled-fg-open'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{ id: 201, type: 'system', text: 'Waiting foreground', turnErrorNotice: true, modelRecovery: receipt }],
+  };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn-tauri-open', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn-tauri-open', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'scheduled-fg-open' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'scheduled-fg-open', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const kept = rt.state.chatItems.filter(item => item.modelRecovery?.operation_id === 'tauri-fg-open');
+  assert.equal(kept.length, 1, 'Tauri cached restore keeps foreground waiting left open by disk timeline');
+  assert.equal(kept[0].modelRecovery.state, 'waiting');
+});
+
+test('desktop recovery slow disk hydration resolves cached local ui_* recoveryTurnId against backend turn_* timeline', async () => {
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  const receipt = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 };
+  rt.state.activeSessionId = 'other';
+  rt.sessionStates['scheduled-fg-local-ns'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{ id: 203, type: 'system', text: 'Waiting foreground', turnErrorNotice: true,
+      recoveryTurnId: 'ui_scheduled_1_0', modelRecovery: receipt }],
+  };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn_be_namespace', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_be_namespace', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+    { turn_id: 'turn_be_namespace', event: 'model_recovery', timestamp: t0 + 20,
+      model_recovery: { ...receipt, state: 'interrupted', next_retry_at_ms: null } },
+    { turn_id: 'turn_be_namespace', event: 'assistant_done', timestamp: t0 + 30, status: 'Interrupted' },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'scheduled-fg-local-ns' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'scheduled-fg-local-ns', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  assert.equal(rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting').length, 0,
+    'Tauri cached restore closure matches backend turn id despite local ui_* recoveryTurnId');
+});
+
+test('desktop cold reopen materializes unclosed persisted foreground waiting row', async () => {
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  const receipt = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 };
+  rt.state.activeSessionId = 'other';
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn_tauri_cold', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_tauri_cold', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'cold-foreground' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'cold-foreground', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const waits = rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(waits.length, 1, 'Tauri cold reopen reconstructs persisted foreground waiting');
+  assert.equal(waits[0].recoveryTurnId, 'turn_tauri_cold');
+});
+
+test('desktop cold reopen dedupe keeps the newer persisted attempt of an op-less wait', async () => {
+  // Attempt progression: retry attempts 1..N collapse into ONE open analyzer
+  // entry, so a cached attempt-1 card and the persisted attempt-2
+  // reconstruction share no operation_id and live in different turn-id
+  // namespaces (ui_* vs turn_*). The identity predicates match nothing; the
+  // op-less attempt/max_attempts rule must dedupe them to the NEWER copy,
+  // otherwise both render side by side ("1/5" + "2/5").
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  rt.state.activeSessionId = 'other';
+  rt.sessionStates['cold-attempt-progress'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{
+      id: 210, type: 'system', text: 'Model service rate limited, 1/5 attempts.', turnErrorNotice: true,
+      modelRecovery: { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: t0 + 120_000 },
+      recoveryTurnId: 'ui_local_cold',
+    }],
+  };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn_cold_progress', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_cold_progress', event: 'model_recovery', timestamp: t0 + 10,
+      model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 } },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'cold-attempt-progress' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'cold-attempt-progress', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const waits = rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(waits.length, 1, 'cached attempt-1 + persisted attempt-2 of the same op-less wait render once');
+  assert.equal(waits[0].modelRecovery.attempt, 2, 'the newer persisted attempt wins');
+  assert.equal(waits[0].recoveryTurnId, 'turn_cold_progress', 'surviving item keeps its backend recoveryTurnId');
+  assert.ok(String(waits[0].text || '').includes('2/5'), 'attempt-2 text rendered');
+});
+
+test('desktop recovery slow disk hydration drops stale cached foreground waiting closed on disk', async () => {
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  const receipt = { state: 'waiting', operation_id: 'tauri-fg-closed', attempt: 2, max_attempts: 20, next_retry_at_ms: t0 + 120_000 };
+  rt.state.activeSessionId = 'other';
+  rt.sessionStates['scheduled-fg-closed'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{ id: 202, type: 'system', text: 'Waiting foreground', turnErrorNotice: true, modelRecovery: receipt }],
+  };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn-tauri-closed', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn-tauri-closed', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+    { turn_id: 'turn-tauri-closed', event: 'model_recovery', timestamp: t0 + 20,
+      model_recovery: { ...receipt, state: 'recovered' } },
+    { turn_id: 'turn-tauri-closed', event: 'assistant_done', timestamp: t0 + 30, status: 'completed', error: null },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'scheduled-fg-closed' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'scheduled-fg-closed', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  assert.equal(rt.state.chatItems.filter(item => item.modelRecovery?.operation_id === 'tauri-fg-closed').length, 0,
+    'Tauri cached restore must drop stale foreground waiting already closed on disk');
+});
+
+for (const bufferBusy of [false, true]) {
+  test(`desktop hydrateLiveSession=true cached restore (busy=${bufferBusy}) drops closed foreground waits and keeps open waits`, async () => {
+    const t0 = Date.now() - 60_000;
+    const openNoOp = { state: 'waiting', attempt: 2, max_attempts: 5, turn_id: 'inner-open-eng', next_retry_at_ms: t0 + 120_000 };
+    const closedNoOp = { state: 'waiting', attempt: 1, max_attempts: 5, turn_id: 'inner-closed-eng', next_retry_at_ms: t0 + 120_000 };
+    const closedOp = { state: 'waiting', attempt: 1, max_attempts: 5, operation_id: 'tauri-live-closed-op', next_retry_at_ms: t0 + 120_000 };
+    const rt = loadSessionsFeature({
+      rerenderFromMessages() {
+        rt.state.chatItems = rt.state.messages
+          .filter(message => message.role === 'user')
+          .map((message, index) => ({ id: index + 1, type: 'user', text: message.content[0].text }));
+      },
+    });
+    rt.state.activeSessionId = 'other';
+    rt.sessionStates['sched-live-open'] = {
+      loadedFromDisk: true,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'live run prompt' }] }],
+      artifacts: [],
+      queued: [],
+      busy: bufferBusy,
+      thinking: { active: bufferBusy },
+      turnTimeline: [],
+      activeTurnTimelineId: null,
+      chatItems: [
+        { id: 1, type: 'user', text: 'live run prompt' },
+        { id: 2, type: 'system', text: 'open no-op wait', turnErrorNotice: true, modelRecovery: openNoOp },
+        { id: 3, type: 'system', text: 'closed no-op wait', turnErrorNotice: true, modelRecovery: closedNoOp },
+        { id: 4, type: 'system', text: 'closed op wait', turnErrorNotice: true, modelRecovery: closedOp },
+      ],
+    };
+    rt.setHandler('get_session_timeline', () => [
+      { turn_id: 'turn-live-old', event: 'user_start', timestamp: t0 - 1000 },
+      { turn_id: 'turn-live-old', event: 'model_recovery', timestamp: t0 + 11, model_recovery: closedNoOp },
+      { turn_id: 'turn-live-old', event: 'model_recovery', timestamp: t0 + 13, model_recovery: { ...closedNoOp, state: 'interrupted', next_retry_at_ms: null } },
+      { turn_id: 'turn-live-outer', event: 'user_start', timestamp: t0 },
+      { turn_id: 'turn-live-outer', event: 'model_recovery', timestamp: t0 + 10, model_recovery: openNoOp },
+      { turn_id: 'turn-live-outer', event: 'model_recovery', timestamp: t0 + 12, model_recovery: closedOp },
+      { turn_id: 'turn-live-outer', event: 'model_recovery', timestamp: t0 + 14, model_recovery: { ...closedOp, state: 'recovered' } },
+    ]);
+    rt.setHandler('load_session', () => ({
+      metadata: { id: 'sched-live-open' },
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'live run prompt' }] }],
+      artifacts: [],
+    }));
+    assert.equal(await rt.api.openScheduledRunChat({
+      sessionId: 'sched-live-open', status: 'running', automationId: 'task', runId: 'run',
+    }, { id: 'task' }), true);
+    const waits = rt.state.chatItems.filter(item => item.modelRecovery);
+    assert.equal(waits.length, 1,
+      `hydrateLiveSession (bufferBusy=${bufferBusy}) keeps only timeline-open foreground waiting notice`);
+    assert.equal(waits[0].modelRecovery.next_retry_at_ms, openNoOp.next_retry_at_ms);
+    assert.equal(waits[0].modelRecovery.state, 'waiting');
+  });
+}
 
 test('ensureSession：create_session 等待期间再进草稿 → 不物化、返回 null', async () => {
   const rt = loadSessionsFeature();
@@ -237,3 +429,98 @@ test('archiveSession（scheduled run）：归档失败且无导航 → active/co
   assert.equal(rt.state.activeSessionId, 'sched-run-1', '无新导航时成对回滚');
   assert.deepEqual(rt.state.scheduledRunContext, { sessionId: 'sched-run-1' });
 });
+
+function createSharedCommit(cluster, state) {
+  const sharedWindow = { PinvouModelRecovery: modelRecovery };
+  const helpersPath = path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js');
+  vm.runInNewContext(fs.readFileSync(helpersPath, 'utf8'), {
+    window: sharedWindow, globalThis: sharedWindow, setTimeout, clearTimeout,
+  });
+  return sharedWindow.PinvouBridgeShared.create(cluster, {
+    state,
+    runSyncOnSession(_sid, fn) { fn(); },
+    resetPendingAssistant() {},
+    stopThinking() {},
+    rerenderFromMessages() {},
+    filterSessionArtifacts(list) { return list || []; },
+    mergeHydratedArtifacts(list) { return list || []; },
+    mergeHydratedChatItems(kept) { state.chatItems.push(...kept); },
+    saveWorkingSetTo() {},
+    notify() {},
+    currentStreamId: { value: 0 },
+    currentStreamText: { value: '' },
+    pendingAssistantText: { value: '' },
+    pendingAssistantBlocks: { value: [] },
+    itemIdSeq: { value: 0 },
+    toolMeta: { value: {} },
+  });
+}
+
+for (const cluster of ['tauriMain', 'web']) {
+  test(`reconcile commit (${cluster}) drops foreground waiting on idle commit despite open local turnTimeline`, () => {
+    const t0 = Date.now() - 60_000;
+    const fgReceipt = { operation_id: 'fg-stale-open', state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: t0 + 120_000 };
+    const childReceipt = { agent_id: 'child-open', operation_id: 'child-still-open', state: 'waiting', attempt: 1, max_attempts: 3 };
+    const openLocalTimeline = [
+      { turn_id: 'turn-local-open', event: 'user_start', timestamp: t0, ts: new Date(t0).toISOString(), ui_turn_index: 0 },
+      { turn_id: 'turn-local-open', event: 'model_recovery', timestamp: t0 + 10, ts: new Date(t0 + 10).toISOString(), model_recovery: fgReceipt },
+      { turn_id: 'agent:child-open', event: 'model_recovery', timestamp: t0 + 20, ts: new Date(t0 + 20).toISOString(), model_recovery: childReceipt },
+    ];
+    const state = {
+      activeSessionId: 's-reconcile-fg',
+      messages: [],
+      busy: true,
+      chatItems: [
+        { id: 1, type: 'system', text: 'Stale foreground wait', turnErrorNotice: true, modelRecovery: fgReceipt },
+        { id: 2, type: 'system', text: 'Open child wait', turnErrorNotice: true, modelRecovery: childReceipt },
+      ],
+      artifacts: [],
+      turnTimeline: openLocalTimeline,
+    };
+    const buf = { turnTimeline: openLocalTimeline, busy: true };
+    const saved = {
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'prompt' }] }],
+      artifacts: [],
+      transcript_revision: 'rev-idle',
+    };
+    const shared = createSharedCommit(cluster, state);
+    shared.commitReconciledWorkingSet('s-reconcile-fg', buf, saved);
+    assert.equal(state.busy, false, 'idle reconcile commits busy=false');
+    assert.equal(buf.busy, false, 'buffer busy flag released');
+    assert.equal(state.chatItems.some(item => item.modelRecovery?.operation_id === 'fg-stale-open'), false,
+      'stale local turnTimeline openness alone must not retain foreground waiting after idle reconcile');
+    assert.equal(state.chatItems.filter(item => item.modelRecovery?.operation_id === 'child-still-open').length, 1,
+      'child wait still open in timeline is preserved');
+    assert.equal(state.messages.length, saved.messages.length, 'authoritative transcript installed');
+  });
+
+  test(`reconcile commit (${cluster}) falls back to buf.turnTimeline when local turnTimeline is empty`, () => {
+    const t0 = Date.now() - 60_000;
+    const closedChild = { agent_id: 'child-closed', operation_id: 'child-closed-op', state: 'waiting', attempt: 1, max_attempts: 3 };
+    const openChild = { agent_id: 'child-live', operation_id: 'child-live-op', state: 'waiting', attempt: 1, max_attempts: 3 };
+    const bufTimeline = [
+      { turn_id: 'agent:child-closed', event: 'model_recovery', timestamp: t0 + 10, model_recovery: closedChild },
+      { turn_id: 'agent:child-closed', event: 'model_recovery', timestamp: t0 + 20,
+        model_recovery: { ...closedChild, state: 'stopped' } },
+      { turn_id: 'agent:child-live', event: 'model_recovery', timestamp: t0 + 15, model_recovery: openChild },
+    ];
+    const state = {
+      activeSessionId: 's-reconcile-buf',
+      messages: [],
+      busy: false,
+      chatItems: [
+        { id: 1, type: 'system', text: 'Closed child', turnErrorNotice: true, modelRecovery: closedChild },
+        { id: 2, type: 'system', text: 'Open child', turnErrorNotice: true, modelRecovery: openChild },
+      ],
+      artifacts: [],
+      turnTimeline: [],
+    };
+    const buf = { turnTimeline: bufTimeline, busy: false };
+    const shared = createSharedCommit(cluster, state);
+    shared.commitReconciledWorkingSet('s-reconcile-buf', buf, { messages: [], artifacts: [] });
+    assert.equal(state.busy, false);
+    assert.equal(state.chatItems.some(item => item.modelRecovery?.operation_id === 'child-closed-op'), false,
+      'buf.turnTimeline closure evidence must be consulted when state.turnTimeline is empty');
+    assert.equal(state.chatItems.filter(item => item.modelRecovery?.operation_id === 'child-live-op').length, 1);
+  });
+}

@@ -287,11 +287,17 @@ const expectedProtocolHashes = {
   // source: recovery metadata settles at chat:done, detached child recovery
   // keeps its routing, and the chat:done drain containment remains inside
   // the captured listener span. Event names and payload shapes stay unchanged.
-  // Recomputed for PR #1039 review fixes (the backgrounded tool_end fast path
-  // checks the shared shell predicate and the shell wait observer trims item
-  // names) combined with PR #1026 (the approval-resolved listener consumes the
-  // shared decision allowlist/tombstone tracker; same event surface).
-  chat: '323a0d4a769f0f4aea45626a560d1ae2fe4a1d165678c5b8f505622af2a74851',
+  // Recomputed for main's merged #1026/#1036/#1040 surface combined with PR
+  // #1037: the chat hash changes from adding recordModelRecoveryTimeline(...)
+  // and the shared agent_id/child-recovery routing inside the
+  // chat:transient_error listen(...) callback (agent_id 0 stays
+  // presentation-only). Hydration/merge and cached-restore/edit predicates sit
+  // outside the hashed invoke/listen spans.
+  // Recomputed for the PR #1037 follow-up wave: the chat:transient_error
+  // listener now calls the shared recoveryAgentId predicate directly instead
+  // of an inline agent_id fallback (same foreground/child routing, no new
+  // event or payload surface — only the captured listener body text moves).
+  chat: '6c65dec6ce750f3cd5d432429cfc248c3e87a35383f525420a57a6dbab7a946b',
 
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
@@ -507,7 +513,18 @@ const expectedProtocolHashes = {
   // the tombstone outside the session working set and clears the indexed
   // notice; chat:done sweeps waiting notices + tombstones ids; the admission
   // comment was corrected. No new command or event surface.
-  webWireSurface: '9e4525463292b9d72b2af2b81ca7f5a0983835b8fc49629af5b29fbb8f93fa0d',
+  // Recomputed for PR #1037 fix wave: the webWireSurface hash changes from
+  // adding recordModelRecoveryTimeline(...) and the shared agent_id/child
+  // routing inside the chat:transient_error listen(...) callback. Cached
+  // restore, authority reconcile, and editLastTurn predicate changes sit
+  // outside the hashed invoke/listen call spans.
+  // Recomputed for the PR #1037 follow-up wave: the web chat:transient_error
+  // listener now calls the shared recoveryAgentId predicate directly instead
+  // of an inline agent_id fallback (same foreground/child routing), and the
+  // cached-restore dedupe moved to the shared
+  // PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices body outside
+  // the hashed spans. No new command or event surface.
+  webWireSurface: '92d0776f6502042c16d14534e42f64625c473a18ca45d0078eea363425c44654',
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {

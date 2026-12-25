@@ -1,4 +1,4 @@
-import { recoveryNotice } from './model-recovery.js';
+import { recoveryAgentId, recoveryNotice } from './model-recovery.js';
 import {
   countsAsFailedOperation,
   isOperationItemType,
@@ -168,7 +168,9 @@ function applyInterruptedRecoveryNotice(record, event, options) {
   record.userError = { ...record.userError, kind: 'rate_limit' };
   if (message) {
     record.userError.message = message;
-    record.userError.recoveryOperationId = record.modelRecovery.operation_id;
+    if (record.modelRecovery.operation_id) {
+      record.userError.recoveryOperationId = record.modelRecovery.operation_id;
+    }
   }
 }
 
@@ -186,6 +188,7 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
       record = {
         id,
         turnIndex: Number.isSafeInteger(event.ui_turn_index) ? event.ui_turn_index : null,
+        localOnly: Boolean(event.localOnly),
         startedAt: null,
         completedAt: null,
         status: 'incomplete',
@@ -199,7 +202,13 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
     }
     if (event.event === 'model_recovery') {
       const receipt = event.model_recovery;
-      if (receipt && !receipt.agent_id) record.modelRecovery = receipt;
+      // Prefer the non-waiting terminal receipt over a trailing lagging/replayed
+      // waiting row on the same outer turn so Interrupted terminals keep their
+      // rate_limit recoveryOperationId and attempt wording.
+      const foregroundReceipt = receipt && recoveryAgentId(receipt) === null;
+      if (foregroundReceipt && (!record.modelRecovery || receipt.state !== 'waiting' || record.modelRecovery.state === 'waiting')) {
+        record.modelRecovery = receipt;
+      }
       continue;
     }
     if (event.event === 'user_start') {
@@ -259,9 +268,15 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
   }
   const unassignedRecords = timeline.filter(record => !assigned.has(record.id));
   const unassignedTurns = userTurns.filter(turn => !turn.lifecycleKnown);
-  const trailingSource = unassignedRecords.length > unassignedTurns.length
-    ? unassignedRecords.filter(record => record.status !== 'incomplete')
-    : unassignedRecords;
+  let trailingSource = unassignedRecords;
+  if (unassignedRecords.length > unassignedTurns.length) {
+    const complete = unassignedRecords.filter(record => record.status !== 'incomplete');
+    // Hydrated records own hydrated turns; surviving local-only records are
+    // only attached when hydrated records do not already fill the turns.
+    const hydratedComplete = complete.filter(record => !record.localOnly);
+    if (hydratedComplete.length >= unassignedTurns.length) trailingSource = hydratedComplete;
+    else trailingSource = complete;
+  }
   const trailingPairCount = Math.min(trailingSource.length, unassignedTurns.length);
   if (trailingPairCount <= 0) return;
   const trailingRecords = trailingSource.slice(-trailingPairCount);
@@ -459,14 +474,17 @@ export function projectDeepSeekConversation({
 
   for (const turn of turns) {
     // A typed terminal card replaces its engine turn's foreground notice.
-    // A later turn can reuse the same operation ID.
+    // A later turn can reuse the same operation ID. Op-less interrupted
+    // receipts (legacy/tool rows) have no operation id to match on, so a
+    // rate_limit terminal also hides an op-less foreground interrupted notice.
     const renderedRecoveryId = turn.userError?.recoveryOperationId ?? steeredRunRecoveryIds.get(turn);
-    const visibleItems = renderedRecoveryId
+    const hideLegacyInterrupted = Boolean(renderedRecoveryId) || turn.userError?.kind === 'rate_limit';
+    const visibleItems = hideLegacyInterrupted
       ? turn.items.filter(item => {
         const receipt = item.legacyItem?.modelRecovery;
-        return receipt?.state !== 'interrupted'
-          || receipt.agent_id
-          || receipt.operation_id !== renderedRecoveryId;
+        if (!receipt || receipt.state !== 'interrupted' || recoveryAgentId(receipt) !== null) return true;
+        if (renderedRecoveryId) return receipt.operation_id !== renderedRecoveryId;
+        return Boolean(receipt.operation_id);
       })
       : turn.items;
     turn.presentation = presentConversationItems(visibleItems);

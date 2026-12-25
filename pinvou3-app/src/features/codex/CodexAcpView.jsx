@@ -56,7 +56,8 @@ import {
   appendLocalUserMessage,
   appendNativeSystemItem,
   createNativeLane,
-  hydrateNativeLane,
+  loadNativeSessionLaneSnapshot,
+  markNativeLaneAuthoritativeReload,
   nativeModelServiceContext,
   projectNativeLane,
   replayNativePendingApprovals,
@@ -2156,7 +2157,7 @@ export function CodexAcpView({
     setError('');
   }
 
-  async function loadSession(id) {
+  async function loadSession(id, options = {}) {
     const requestId = sessionLoadRequestRef.current + 1;
     sessionLoadRequestRef.current = requestId;
     activeIdRef.current = id;
@@ -2168,32 +2169,16 @@ export function CodexAcpView({
       // 原生（品悟）会话：历史与 turn timeline 来自 SavedSession / timing_events，
       // 不走 ACP 的 timeline / pending / session_info 命令。
       if (nativeSessionIdsRef.current.has(id)) {
-        const [saved, sessionTimeline] = await Promise.all([
-          invoke('load_session', { id, setActive: false }),
-          invoke('get_session_timeline', { sessionId: id }).catch(() => []),
-        ]);
-        if (sessionLoadRequestRef.current !== requestId) return null;
-        const lane = getNativeLane(id);
-        hydrateNativeLane(lane, saved, sessionTimeline || []);
-        // lane 随组件卸载销毁，chat:user_input_required 不重发：经后端 pending
-        // 登记还原挂起的确认卡（applyNativeChatEvent 按 toolCallId 幂等去重），
-        // 并顺带恢复 turn 进行中的 busy 展示。
-        const pendingState = await invoke('get_pending_user_inputs', { sessionId: id })
-          .catch(() => null);
-        if (sessionLoadRequestRef.current !== requestId) return null;
-        if (pendingState) {
-          (pendingState.pending || []).forEach(request => {
-            applyNativeChatEvent(lane, 'chat:user_input_required', {
-              session_id: id,
-              id: request.id,
-              questions: request.questions,
-            });
-          });
-          if (pendingState.busy && !lane.busy) {
-            lane.busy = true;
-            lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
-          }
-        }
+        const loaded = await loadNativeSessionLaneSnapshot({
+          lane: getNativeLane(id),
+          sessionId: id,
+          language: nativeEventContextRef.current && nativeEventContextRef.current.language,
+          invoke,
+          isStale: () => sessionLoadRequestRef.current !== requestId,
+          authoritative: options.authoritative === true,
+        });
+        if (loaded.stale || sessionLoadRequestRef.current !== requestId) return null;
+        const lane = loaded.lane;
         // tri-mode approval-card restoration: the same "pending registry → synthetic event" approach
         // as user_input; the shared replay helper (review item 4) carries the terminal-generation
         // fence and the idempotent dedup — the decide-failure reconcile consumes the same helper so
@@ -2252,9 +2237,15 @@ export function CodexAcpView({
   // loadSession(原会话) 会把 activeIdRef 改回原会话、作废新会话的在途
   // 加载并冻结其流式输出。已切走则跳过重载——磁盘已是目标状态，切回时
   // loadSession 自然重注水；notice 补发走 pendingNotice 暂存。
-  function guardedReload(sessionId) {
+  function guardedReload(sessionId, options = {}) {
+    // Persist the authority requirement on the lane before (and even if) we
+    // skip the immediate reload because the user already switched away: the
+    // next loadSession for this session must still drop truncated turns.
+    if (options.authoritative === true && nativeSessionIdsRef.current.has(sessionId)) {
+      markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+    }
     return activeIdRef.current === sessionId
-      ? loadSession(sessionId)
+      ? loadSession(sessionId, options)
       : Promise.resolve(null);
   }
 
@@ -2285,6 +2276,11 @@ export function CodexAcpView({
     }
     const sessionId = activeId;
     rewindInFlightRef.current = sessionId;
+    // Mark before the backend mutation: a switch-away while rewind/undo is in
+    // flight must not let a later switch-back hydrate non-authoritatively.
+    if (nativeSessionIdsRef.current.has(sessionId)) {
+      markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+    }
     setRewinding(true);
     setRewindError('');
     try {
@@ -2296,7 +2292,9 @@ export function CodexAcpView({
           conversationOnly: target.conversationOnly,
         });
       const { error: reloadError } = await reloadSessionAfterRewind({
-        reload: () => guardedReload(sessionId),
+        // Rewind/undo truncate the transcript: reload is authoritative and
+        // must drop prior timeline extras instead of merging them back.
+        reload: () => guardedReload(sessionId, { authoritative: true }),
         bumpTick: () => setNativeLaneTick(tick => tick + 1),
       });
       // 跨会话竞态：await 期间会话被程序化切换（remote control）时，UI 收口
@@ -2362,6 +2360,9 @@ export function CodexAcpView({
     const sessionId = activeId;
     const reloadOnly = Boolean(entry.reloadFailed);
     rewindUndoInFlightRef.current = sessionId;
+    if (nativeSessionIdsRef.current.has(sessionId)) {
+      markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+    }
     setRewindUndoing(true);
     setRewindUndoError('');
     try {
@@ -2369,7 +2370,9 @@ export function CodexAcpView({
         await invoke('undo_last_rewind', { sessionId });
       }
       const { error: reloadError } = await reloadSessionAfterRewind({
-        reload: () => guardedReload(sessionId),
+        // Rewind/undo truncate the transcript: reload is authoritative and
+        // must drop prior timeline extras instead of merging them back.
+        reload: () => guardedReload(sessionId, { authoritative: true }),
         bumpTick: () => setNativeLaneTick(tick => tick + 1),
       });
       // 跨会话竞态：await 期间会话被程序化切换时不再写原会话的 UI 状态。

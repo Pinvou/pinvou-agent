@@ -301,7 +301,7 @@ try {
       { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c2', content: 'answers', is_error: false }] },
     ],
   }, [
-    { turn_id: 't1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 't1', event: 'user_start', timestamp: 1000 },
     { turn_id: 't1', event: 'assistant_done', timestamp: 2000, status: 'Completed', usage: { input_tokens: 10, output_tokens: 5, context_window: 64000 } },
     // Hydration must prefer the unpaired compaction snapshot over the older completed turn.
     { turn_id: 'context-snapshot-3000', event: 'context_snapshot', timestamp: 3000, usage: { input_tokens: 4, context_window: 64000 } },
@@ -889,6 +889,46 @@ try {
   );
   assert.match(historical.planMarkdown, /\*\*方案：\*\*/);
   assert.deepEqual(lane9.planSnapshot, { plan: null, todos: null }, 'hydration 清空 live 快照');
+
+  // ── hydration：live active 方案卡（如切走前的待审批卡）必须无条件存活 ──
+  // 对照 P2-3：此前 plan_card 只在 changed-since-baseline 通道被保留，
+  // captureNativeLaneLiveBaseline 之前就存在的 active 卡会被 lane.items=[ ] 清掉。
+  const preservedPlanSnap = { explanation: '先改配置再跑测试', items: [{ step: '改配置', status: 'pending' }] };
+  const planPreserveLane = createNativeLane();
+  planPreserveLane.items.push({ id: 1, type: 'user', text: 'plan turn' });
+  applyNativeChatEvent(planPreserveLane, 'chat:plan_ready', {
+    session_id: 'plan-preserve', plan_id: 'plan-live-1', plan_snapshot: preservedPlanSnap, todos_snapshot: null,
+  }, { language: 'en' });
+  assert.equal(planPreserveLane.items.filter(item => item.type === 'plan_card' && item.planId === 'plan-live-1').length, 1,
+    'precondition: live active plan card exists before hydration');
+  hydrateNativeLane(planPreserveLane, { messages: [
+    { role: 'user', content: [{ type: 'text', text: 'plan turn' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-nr', name: 'update_plan', input: {} }] },
+  ] }, [], { language: 'en', busy: true });
+  const preservedCards = planPreserveLane.items.filter(item => item.type === 'plan_card');
+  assert.equal(preservedCards.length, 1, 'pre-baseline active card survives hydration (no persisted tool_result)');
+  assert.equal(preservedCards[0].planId, 'plan-live-1');
+  assert.equal(preservedCards[0].cardState, 'active');
+  assert.equal(preservedCards[0].resolved, false, 'buttons fields intact: renderer requires cardState active && !resolved && planId');
+
+  // 磁盘同时有冻结历史卡（tool_result 已落）→ 只剩 active 一张（frozen 被抑制）。
+  const planSuppressLane = createNativeLane();
+  planSuppressLane.items.push({ id: 1, type: 'user', text: 'plan turn' });
+  applyNativeChatEvent(planSuppressLane, 'chat:plan_ready', {
+    session_id: 'plan-suppress', plan_id: 'plan-live-2', plan_snapshot: preservedPlanSnap, todos_snapshot: null,
+  }, { language: 'en' });
+  hydrateNativeLane(planSuppressLane, { messages: [
+    { role: 'user', content: [{ type: 'text', text: 'plan turn' }] },
+    { role: 'assistant', content: [
+      { type: 'tool_use', id: 'tu-fr', name: 'update_plan', input: {} },
+      { type: 'tool_result', tool_use_id: 'tu-fr', content: `Plan updated:\n${JSON.stringify(preservedPlanSnap)}` },
+    ] },
+  ] }, [], { language: 'en', busy: true });
+  const suppressedCards = planSuppressLane.items.filter(item => item.type === 'plan_card');
+  assert.equal(suppressedCards.length, 1, 'exactly one plan card: the surviving active one');
+  assert.equal(suppressedCards[0].cardState, 'active', 'the frozen historical duplicate is suppressed');
+  assert.equal(suppressedCards[0].planId, 'plan-live-2');
+
   // parseNativePlanSnapshot 边界：无换行 / 坏 JSON / blocks 数组。
   assert.equal(parseNativePlanSnapshot('no-newline'), null);
   assert.equal(parseNativePlanSnapshot('bad\n{json'), null);
@@ -1316,6 +1356,552 @@ try {
     'NATIVE_CHAT_EVENTS must not carry a duplicate entry (a duplicate double-subscribes the event)');
   assert.equal(new Set(handledEvents).size, handledEvents.length,
     'applyNativeChatEvent must not carry a duplicate chat:* branch');
+
+// ── Post-1.0.4 recovery notice hydration/live surfaces ─────────────────────
+{
+  const foregroundWaiting = { operation_id: 'fg-wait-1', state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 1900000000000 };
+  const liveLane = createNativeLane();
+  appendLocalUserMessage(liveLane, 'foreground turn');
+  applyNativeChatEvent(liveLane, 'chat:transient_error', { model_recovery: foregroundWaiting }, { language: 'en' });
+  hydrateNativeLane(liveLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'foreground turn' }] }] }, []);
+  const preserved = liveLane.items.filter(item => item.modelRecovery && item.modelRecovery.operation_id === 'fg-wait-1');
+  assert.equal(preserved.length, 1, 'foreground waiting notice must survive hydration');
+  assert.equal(preserved[0].modelRecovery.state, 'waiting');
+
+  const timedLane = createNativeLane();
+  const timedT0 = Date.now() - 60_000;
+  hydrateNativeLane(timedLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'persisted' }] }] }, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: timedT0 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: timedT0 + 1, model_recovery: foregroundWaiting },
+  ], { language: 'en', busy: true });
+  assert.equal(timedLane.items.filter(item => item.modelRecovery?.operation_id === 'fg-wait-1').length, 1, 'persisted waiting row reloads on live turn reload');
+  hydrateNativeLane(timedLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'persisted' }] }] }, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: timedT0 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: timedT0 + 1, model_recovery: foregroundWaiting },
+  ], { language: 'en', busy: true });
+  assert.equal(timedLane.items.filter(item => item.modelRecovery?.operation_id === 'fg-wait-1').length, 1, 'repeated hydration must not duplicate a persisted wait');
+
+  const closedLane = createNativeLane();
+  // busy:true makes the closure assertion discriminating: a live turn reload
+  // would fail-open keep an open waiting row, so only timeline closure (not
+  // idle liveness) can explain the dropped row here (mirrors the busy matrix
+  // fixtures below).
+  hydrateNativeLane(closedLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'closed' }] }] }, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundWaiting },
+    { turn_id: 'turn-1', event: 'assistant_done', timestamp: 1002, status: 'Completed', error: null },
+  ], { language: 'en', busy: true });
+  assert.equal(closedLane.items.some(item => item.modelRecovery?.operation_id === 'fg-wait-1'), false, 'a closed turn must not resurrect its waiting row');
+
+  // Interrupted recovery terminal must project one error surface (the
+  // timeline error card), not the recovery notice plus a generic error card.
+  const helperSandbox2 = { window: {}, Date };
+  runInNewContext(
+    readFileSync(path.join(root, 'src', 'shared', 'model-service-errors.js'), 'utf8'),
+    helperSandbox2,
+    { filename: 'model-service-errors.js' },
+  );
+  globalThis.PinvouModelServiceErrors = helperSandbox2.window.PinvouModelServiceErrors;
+  const interruptedLane = createNativeLane();
+  appendLocalUserMessage(interruptedLane, 'rate limited turn');
+  const interruptedReceipt = { operation_id: 'fg-int-1', state: 'interrupted', attempt: 3, max_attempts: 20, next_retry_at_ms: 1900000000000 };
+  applyNativeChatEvent(interruptedLane, 'chat:transient_error', { error: 'Rate limit exceeded: fixture', model_recovery: interruptedReceipt }, { language: 'en' });
+  applyNativeChatEvent(interruptedLane, 'chat:done', { status: 'Interrupted', error: 'Rate limit exceeded: fixture' }, { language: 'en' });
+  const interruptedProjection = projectNativeLane(interruptedLane, 'interrupted-session', { language: 'en' });
+  const interruptedTurn = interruptedProjection.turns.find(turn => turn.userError && turn.userError.recoveryOperationId === 'fg-int-1');
+  assert.ok(interruptedTurn, 'projected turn must adopt the interrupted recovery operation id');
+  assert.ok(interruptedTurn.userError.message.includes('3/20'), interruptedTurn.userError.message);
+  const visibleInterruptedNotices = interruptedTurn.presentation.filter(item => item.legacyItem && item.legacyItem.modelRecovery);
+  assert.equal(visibleInterruptedNotices.length, 0, 'the recovery notice must not duplicate the timeline error card');
+}
+
+// ── Review follow-up: closure, child exclusion, identity and live race ──────
+{
+  const foregroundReceipt = {
+    operation_id: 'review-fg-1', state: 'waiting', attempt: 2, max_attempts: 20,
+    next_retry_at_ms: 1900000000000,
+  };
+  const persistedUser = { messages: [{ role: 'user', content: [{ type: 'text', text: 'turn' }] }] };
+
+  // Non-waiting follow-up and terminal closure must not reload a waiting row.
+  for (const closingEvents of [
+    [{ turn_id: 'turn-1', event: 'model_recovery', timestamp: 1002,
+      model_recovery: { ...foregroundReceipt, state: 'cancelled' } }],
+    [{ turn_id: 'turn-1', event: 'model_recovery_terminal', timestamp: 1002, agent_id: 'child-x' }],
+  ]) {
+    const lane = createNativeLane();
+    hydrateNativeLane(lane, persistedUser, [
+      { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
+      { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundReceipt },
+      ...closingEvents,
+    ], { language: 'en', busy: true });
+    if (closingEvents[0].event === 'model_recovery_terminal') {
+      // Terminal for a different child agent does not close a foreground wait.
+      assert.equal(lane.items.filter(item => item.modelRecovery?.operation_id === 'review-fg-1').length, 1);
+      assert.equal(lane.items.some(item => item.modelRecovery?.agent_id), false,
+        'persisted child agent rows must never enter foreground items');
+    } else {
+      assert.equal(lane.items.some(item => item.modelRecovery?.operation_id === 'review-fg-1'), false,
+        'a non-waiting follow-up closes the persisted wait');
+    }
+  }
+
+  // Persisted child waiting rows stay out of foreground items; a live child
+  // wait is still settled by a fetched model_recovery_terminal.
+  const childPersisted = createNativeLane();
+  hydrateNativeLane(childPersisted, persistedUser, [
+    { turn_id: 'agent:child-c', event: 'model_recovery', timestamp: 1001,
+      model_recovery: { ...foregroundReceipt, agent_id: 'child-c', operation_id: 'child-op' } },
+  ], { language: 'en', busy: true });
+  assert.equal(childPersisted.items.some(item => item.modelRecovery), false,
+    'persisted child waits never materialize as foreground items, even for a live turn');
+  const liveChild = createNativeLane();
+  applyNativeChatEvent(liveChild, 'chat:transient_error', {
+    model_recovery: { ...foregroundReceipt, agent_id: 'child-live', operation_id: 'child-live-op' },
+  }, { language: 'en' });
+  hydrateNativeLane(liveChild, persistedUser, [
+    { turn_id: 'agent:child-live', event: 'model_recovery', timestamp: 1001,
+      model_recovery: { ...foregroundReceipt, agent_id: 'child-live', operation_id: 'child-live-op' } },
+    { turn_id: 'agent:child-live', event: 'model_recovery_terminal', timestamp: 1002, agent_id: 'child-live' },
+  ], { language: 'en' });
+  assert.equal(liveChild.items.some(item => item.modelRecovery?.agent_id === 'child-live'), false,
+    'fetched terminal must drop a stale live child waiting notice');
+
+  // A later user_start supersedes an abandoned foreground wait from an older turn.
+  const abandoned = createNativeLane();
+  hydrateNativeLane(abandoned, persistedUser, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundReceipt },
+    { turn_id: 'turn-2', event: 'user_start', timestamp: 2000 },
+  ], { language: 'en', busy: true });
+  assert.equal(abandoned.items.some(item => item.modelRecovery?.operation_id === 'review-fg-1'), false,
+    'abandoned foreground wait must not attach to a later turn');
+  const superseded = createNativeLane();
+  const currentReceipt = { ...foregroundReceipt, operation_id: 'review-fg-current' };
+  hydrateNativeLane(superseded, persistedUser, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundReceipt },
+    { turn_id: 'turn-2', event: 'user_start', timestamp: 2000 },
+    { turn_id: 'turn-2', event: 'model_recovery', timestamp: 2001, model_recovery: currentReceipt },
+  ], { language: 'en', busy: true });
+  const supersededRows = superseded.items.filter(item => item.modelRecovery);
+  assert.equal(supersededRows.length, 1);
+  assert.equal(supersededRows[0].modelRecovery.operation_id, 'review-fg-current');
+
+  // Stale live waiting notice closed by the fetched timeline is dropped.
+  const staleLive = createNativeLane();
+  applyNativeChatEvent(staleLive, 'chat:transient_error', { model_recovery: foregroundReceipt }, { language: 'en' });
+  hydrateNativeLane(staleLive, persistedUser, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundReceipt },
+    { turn_id: 'turn-1', event: 'assistant_done', timestamp: 1002, status: 'Completed', error: null },
+  ], { language: 'en' });
+  assert.equal(staleLive.items.some(item => item.modelRecovery?.operation_id === 'review-fg-1'), false,
+    'authoritatively closed live notice must be reconciled away');
+
+  // Missing operation_id on one retry lineage: sequential attempts on the same
+  // owning turn are retry heartbeats of ONE lineage, so attempt 2 supersedes
+  // attempt 1 in a single waiting card instead of stranding attempt 1. Repeated
+  // hydration stays idempotent; equal-content receipts on different turns still
+  // stay separate (covered below). On one foreground owning turn a single
+  // retry loop materializes one bubble even across mixed op/no-op forms.
+  const missingOp = createNativeLane();
+  const noOpAttempt1 = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000 };
+  const noOpAttempt2 = { ...noOpAttempt1, attempt: 2 };
+  const missingTimeline = [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: noOpAttempt1 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1002, model_recovery: noOpAttempt2 },
+  ];
+  hydrateNativeLane(missingOp, persistedUser, missingTimeline, { language: 'en', busy: true });
+  assert.deepEqual(missingOp.items
+    .filter(item => item.modelRecovery)
+    .map(item => item.modelRecovery.attempt), [2], 'one no-op lineage restores one latest-attempt card');
+  hydrateNativeLane(missingOp, persistedUser, missingTimeline, { language: 'en', busy: true });
+  assert.equal(missingOp.items.filter(item => item.modelRecovery).length, 1);
+  assert.equal(missingOp.items.find(item => item.modelRecovery).modelRecovery.attempt, 2);
+
+  const liveNullOp = createNativeLane();
+  appendLocalUserMessage(liveNullOp, 'null op turn');
+  applyNativeChatEvent(liveNullOp, 'chat:transient_error', { model_recovery: noOpAttempt2 }, { language: 'en' });
+  hydrateNativeLane(liveNullOp, persistedUser, [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001,
+      model_recovery: { ...noOpAttempt2, operation_id: 'persisted-op-2' } },
+  ], { language: 'en' });
+  const nullOpRows = liveNullOp.items.filter(item => item.modelRecovery);
+  assert.equal(nullOpRows.length, 1, 'one foreground retry loop merges mixed null-op and op receipts into one bubble');
+  assert.ok(nullOpRows.every(item => item.modelRecovery.attempt === 2));
+
+  // Missing operation_id across distinct owning turns: equal-content receipts
+  // must both survive the hydration merge (the owning turn id is part of the
+  // fallback dedup key; a content-only key drops the second turn's history).
+  {
+    const sameReceipt = { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 1900000000000 };
+    const multiTurn = createNativeLane();
+    hydrateNativeLane(multiTurn, persistedUser, [
+      { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
+      { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: sameReceipt },
+      { turn_id: 'turn-2', event: 'user_start', timestamp: 2000 },
+      { turn_id: 'turn-2', event: 'model_recovery', timestamp: 2001, model_recovery: sameReceipt },
+    ], { language: 'en', busy: true });
+    // The first hydration's fetched timeline already carries the turn-2
+    // recovery row; the second (partial) hydrate must keep both turns'
+    // receipts instead of collapsing equal-content rows across turns.
+    const priorRow = multiTurn.timeline.find(event => event.event === 'model_recovery' && event.turn_id === 'turn-2');
+    assert.ok(priorRow, 'precondition: turn-2 recovery row exists');
+    hydrateNativeLane(multiTurn, persistedUser, [
+      { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
+      { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: sameReceipt },
+      { turn_id: 'turn-2', event: 'user_start', timestamp: 2000 },
+    ], { language: 'en', busy: true });
+    const rows = multiTurn.timeline.filter(event => event.event === 'model_recovery' && event.model_recovery?.state === 'waiting');
+    assert.equal(rows.length, 2, 'equal-content missing-operation receipts on distinct turns must both survive');
+    assert.deepEqual(rows.map(row => row.turn_id).sort((left, right) => left.localeCompare(right)), ['turn-1', 'turn-2']);
+  }
+
+  // Live events raced with loadSession are merged rather than overwritten.
+  // Realistic clock: backend snapshot and local events share t0-era timestamps,
+  // with local ui_native_* outer turn_id differing from backend turn_* timing id.
+  {
+    const persisted = { messages: [{ role: 'user', content: [{ type: 'text', text: 'live waiting turn' }] }] };
+    const liveWaitReceipt = {
+      operation_id: 'race-wait-1', state: 'waiting', attempt: 2, max_attempts: 20,
+      next_retry_at_ms: Date.now() + 120_000,
+    };
+    const raceWaiting = createNativeLane();
+    appendLocalUserMessage(raceWaiting, 'live waiting turn');
+    applyNativeChatEvent(raceWaiting, 'chat:transient_error', { model_recovery: liveWaitReceipt }, { language: 'en' });
+    const liveRecoveryRow = raceWaiting.timeline.find(event => event.event === 'model_recovery');
+    assert.equal(liveRecoveryRow.ts, new Date(liveRecoveryRow.timestamp).toISOString(),
+      'native local recovery row must carry ts');
+    const snapshotTimeline = [
+      { turn_id: 'turn_backend_wait', event: 'user_start', timestamp: liveRecoveryRow.timestamp - 50 },
+      { turn_id: 'turn_backend_wait', event: 'model_recovery', timestamp: liveRecoveryRow.timestamp - 20, model_recovery: { ...liveWaitReceipt, attempt: 1 } },
+    ];
+    hydrateNativeLane(raceWaiting, persisted, snapshotTimeline, { language: 'en' });
+    assert.ok(raceWaiting.timeline.some(event => event.event === 'model_recovery'
+      && event.model_recovery.operation_id === 'race-wait-1'), 'raced live recovery event must survive hydration');
+    const starts = raceWaiting.timeline.filter(event => event.event === 'user_start');
+    assert.equal(starts.length, 1, 'local and backend user_start pair into one turn, not parallel turn records');
+    assert.equal(starts[0].turn_id, 'turn_backend_wait');
+    assert.ok(raceWaiting.timeline.filter(event => event.event === 'model_recovery')
+      .every(event => event.turn_id === 'turn_backend_wait'), 'surviving local recovery rows bind to owning timing turn_id');
+    assert.equal(raceWaiting.items.filter(item => item.modelRecovery?.operation_id === 'race-wait-1'
+      && item.modelRecovery.state === 'waiting').length, 1, 'live and persisted waits merge to one item');
+  }
+
+  // Fetched snapshot has only waiting for operation X, while local lane raced to
+  // interrupted + chat:done(Interrupted): both timeline rows survive, outer
+  // turn_id rebinds to backend turn, and only one collapsed rate_limit card shows.
+  {
+    const t0 = Date.now() - 60_000;
+    const waitingReceipt = {
+      operation_id: 'race-int-1', state: 'waiting', attempt: 1, max_attempts: 20,
+      next_retry_at_ms: t0 + 30_000,
+    };
+    const interruptedReceipt = {
+      ...waitingReceipt, state: 'interrupted', attempt: 3, next_retry_at_ms: t0 + 90_000,
+    };
+    const raceInterrupted = createNativeLane();
+    appendLocalUserMessage(raceInterrupted, 'live interrupted turn');
+    applyNativeChatEvent(raceInterrupted, 'chat:transient_error', {
+      error: 'Rate limit exceeded: fixture', model_recovery: waitingReceipt,
+    }, { language: 'en' });
+    applyNativeChatEvent(raceInterrupted, 'chat:transient_error', {
+      error: 'Rate limit exceeded: fixture', model_recovery: interruptedReceipt,
+    }, { language: 'en' });
+    const localInterruptedRow = [...raceInterrupted.timeline].reverse()
+      .find(event => event.event === 'model_recovery' && event.model_recovery.state === 'interrupted');
+    assert.equal(localInterruptedRow.turn_id.startsWith('ui_native_'), true);
+    const snapshotTimeline = [
+      { turn_id: 'turn_backend_int', event: 'user_start', timestamp: t0 + 10 },
+      { turn_id: 'turn_backend_int', event: 'model_recovery', timestamp: t0 + 20, model_recovery: waitingReceipt },
+    ];
+    hydrateNativeLane(raceInterrupted, {
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'live interrupted turn' }] }],
+    }, snapshotTimeline, { language: 'en', busy: true });
+    const recoveryRows = raceInterrupted.timeline
+      .filter(event => event.event === 'model_recovery' && event.model_recovery?.operation_id === 'race-int-1');
+    assert.deepEqual(recoveryRows.map(row => row.model_recovery.state).sort((a, b) => a.localeCompare(b)), ['interrupted', 'waiting'],
+      'content-key merge keeps both waiting and later interrupted rows for one operation_id');
+    assert.ok(recoveryRows.every(row => row.turn_id === 'turn_backend_int'),
+      'local interrupted row rebinds from ui_native_* to owning backend timing turn_id');
+    assert.equal(raceInterrupted.items.filter(item => item.modelRecovery).length, 0,
+      'interrupted notices come solely from collapsed timeline card, never a preserved bubble');
+    applyNativeChatEvent(raceInterrupted, 'chat:done', {
+      status: 'Interrupted', error: 'Rate limit exceeded: fixture',
+    }, { language: 'en' });
+    const raceProjection = projectNativeLane(raceInterrupted, 'race-session', { language: 'en' });
+    assert.equal(raceProjection.turns.length, 1);
+    const raceTurn = raceProjection.turns[0];
+    assert.equal(raceTurn.userError?.recoveryOperationId, 'race-int-1');
+    assert.equal(raceTurn.userError?.kind, 'rate_limit');
+    assert.equal(raceTurn.presentation.filter(item => item.type === 'system_notice').length, 0,
+      'no leftover recovery system_notice bubble alongside the collapsed card');
+    assert.equal(raceProjection.turns.flatMap(turn => turn.items).filter(item => item.type === 'system_notice').length, 0,
+      'projectNativeLane items list also has no duplicate error/notice bubble');
+  }
+}
+
+// ── Verified review regressions: merge, multi-turn, liveness, identity ──────
+{
+  const t0 = Date.now() - 60_000;
+  const deadline = t0 + 90_000;
+  const userMsg = text => ({ role: 'user', content: [{ type: 'text', text }] });
+  const asstMsg = text => ({ role: 'assistant', content: [{ type: 'text', text }] });
+
+  // Higher attempt / later retry deadline replaces older live attempt for same op.
+  {
+    const lane = createNativeLane();
+    lane.items.push({ id: 1, type: 'user', text: 'newer attempt' });
+    lane.items.push({
+      id: 2, type: 'system', turnErrorNotice: true, text: 'stale live attempt 1',
+      modelRecovery: { operation_id: 'op-newer', state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: deadline },
+    });
+    lane.timeline.push(
+      { turn_id: 'ui_native_newer', event: 'user_start', timestamp: t0 + 1, ui_turn_index: 0 },
+      { turn_id: 'ui_native_newer', event: 'model_recovery', timestamp: t0 + 2, model_recovery: {
+        operation_id: 'op-newer', state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: deadline,
+      } },
+    );
+    hydrateNativeLane(lane, { messages: [userMsg('newer attempt')] }, [
+      { turn_id: 'turn_newer', event: 'user_start', timestamp: t0 + 10 },
+      { turn_id: 'turn_newer', event: 'model_recovery', timestamp: t0 + 20, model_recovery: {
+        operation_id: 'op-newer', state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline + 30_000,
+      } },
+    ], { language: 'en', busy: true });
+    const rows = lane.items.filter(item => item.modelRecovery?.operation_id === 'op-newer');
+    assert.equal(rows.length, 1, 'same identity live + persisted dedupes to one notice');
+    assert.equal(rows[0].modelRecovery.attempt, 2, 'higher persisted attempt wins over stale live attempt');
+  }
+
+  // Multi-turn rehydrate: turn 1 Interrupted rate-limit card stays on turn 1;
+  // turn 2 Completed has no turn-1 notice and turn pairing stays 2 clean records.
+  {
+    const lane = createNativeLane();
+    appendLocalUserMessage(lane, 'turn one prompt');
+    const r1Wait = { operation_id: 'multi-t1-op', state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: deadline };
+    const r1Int = { ...r1Wait, state: 'interrupted', attempt: 2 };
+    applyNativeChatEvent(lane, 'chat:transient_error', { error: 'Rate limit exceeded: fixture', model_recovery: r1Wait }, { language: 'en' });
+    applyNativeChatEvent(lane, 'chat:transient_error', { error: 'Rate limit exceeded: fixture', model_recovery: r1Int }, { language: 'en' });
+    applyNativeChatEvent(lane, 'chat:done', { status: 'Interrupted', error: 'Rate limit exceeded: fixture' }, { language: 'en' });
+    appendLocalUserMessage(lane, 'turn two prompt');
+    applyNativeChatEvent(lane, 'chat:delta', { text: 'answer two' }, { language: 'en' });
+    applyNativeChatEvent(lane, 'chat:done', { status: 'Completed' }, { language: 'en' });
+
+    const starts = lane.timeline.filter(event => event.event === 'user_start');
+    const dones = lane.timeline.filter(event => event.event === 'assistant_done');
+    const intRow = lane.timeline.find(event => event.event === 'model_recovery' && event.model_recovery.state === 'interrupted');
+    const fetched = [
+      { turn_id: 'turn_be_1', event: 'user_start', timestamp: starts[0].timestamp + 2 },
+      { turn_id: 'turn_be_1', event: 'model_recovery', timestamp: intRow.timestamp - 1, model_recovery: r1Wait },
+      { turn_id: 'turn_be_1', event: 'assistant_done', timestamp: Math.max(dones[0].timestamp, intRow.timestamp + 1), status: 'Interrupted', error: 'Rate limit exceeded: fixture' },
+      { turn_id: 'turn_be_2', event: 'user_start', timestamp: starts[1].timestamp + 2 },
+      { turn_id: 'turn_be_2', event: 'assistant_done', timestamp: dones[1].timestamp + 2, status: 'Completed', error: null },
+    ];
+    hydrateNativeLane(lane, {
+      messages: [userMsg('turn one prompt'), asstMsg('partial'), userMsg('turn two prompt'), asstMsg('answer two')],
+    }, fetched, { language: 'en', busy: false });
+    assert.deepEqual(lane.timeline.filter(event => event.event === 'user_start').map(event => event.turn_id),
+      ['turn_be_1', 'turn_be_2'], 'backend user_start pairs replace duplicate local ui_native_* user_starts');
+    assert.deepEqual(lane.timeline.filter(event => event.event === 'assistant_done').map(event => event.turn_id),
+      ['turn_be_1', 'turn_be_2'], 'no parallel local assistant_done turn records after rehydrate');
+    assert.equal(lane.timeline.find(event => event.event === 'model_recovery'
+      && event.model_recovery?.operation_id === 'multi-t1-op' && event.model_recovery.state === 'interrupted').turn_id,
+    'turn_be_1', 'local interrupted row attaches to turn 1 backend turn_id');
+
+    const projection = projectNativeLane(lane, 'multi-session', { language: 'en' });
+    assert.equal(projection.turns.length, 2);
+    assert.equal(projection.turns[0].userError?.recoveryOperationId, 'multi-t1-op');
+    assert.equal(projection.turns[0].userError?.kind, 'rate_limit');
+    assert.equal(projection.turns[1].status, 'Completed');
+    assert.equal(projection.turns[1].userError, null);
+    assert.equal(projection.turns[1].presentation.filter(item => item.type === 'system_notice').length, 0,
+      'turn 2 Completed has no stray turn-1 recovery notice');
+    assert.equal(lane.items.filter(item => item.modelRecovery).length, 0, 'closed/interrupted items are not reinserted');
+  }
+
+  // Cold reopen after crash/force-quit (busy=false): unclosed user_start + waiting
+  // never materializes a Stop bubble; subsequent completed turn stays clean too.
+  {
+    const crashReceipt = { operation_id: 'crash-op', state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: deadline };
+    const crashRows = [
+      { turn_id: 'turn_crash', event: 'user_start', timestamp: t0 },
+      { turn_id: 'turn_crash', event: 'model_recovery', timestamp: t0 + 10, model_recovery: crashReceipt },
+    ];
+    for (const busyOption of [false, undefined]) {
+      const cold = createNativeLane();
+      const opts = busyOption === undefined ? { language: 'en' } : { language: 'en', busy: busyOption };
+      hydrateNativeLane(cold, { messages: [userMsg('crashed turn')] }, crashRows, opts);
+      assert.equal(cold.items.filter(item => item.modelRecovery).length, 0,
+        `cold reopen (busy=${String(busyOption)}) must not resurrect dead waiting bubble`);
+      applyNativeChatEvent(cold, 'chat:user_message', { session_id: 'crash-s', content: 'new turn after reopen' }, { language: 'en' });
+      applyNativeChatEvent(cold, 'chat:done', { session_id: 'crash-s', status: 'Completed' }, { language: 'en' });
+      assert.equal(cold.items.filter(item => item.modelRecovery && item.modelRecovery.state === 'waiting').length, 0,
+        'subsequent completed turn still has no resurrected waiting bubble');
+    }
+  }
+
+  // Webview reload of still-running turn (busy=true): persisted unclosed waiting
+  // is restored once, placed in its owning turn, and idempotent on re-hydration.
+  {
+    const liveTurnRows = [
+      { turn_id: 'turn_done_1', event: 'user_start', timestamp: t0 },
+      { turn_id: 'turn_done_1', event: 'assistant_done', timestamp: t0 + 500, status: 'Completed' },
+      { turn_id: 'turn_live_2', event: 'user_start', timestamp: t0 + 1000 },
+      { turn_id: 'turn_live_2', event: 'model_recovery', timestamp: t0 + 1100, model_recovery: {
+        operation_id: 'live-reload-op', state: 'waiting', attempt: 3, max_attempts: 20, next_retry_at_ms: deadline,
+      } },
+    ];
+    const saved = { messages: [userMsg('done first'), asstMsg('done answer'), userMsg('still running second')] };
+    const lane = createNativeLane();
+    hydrateNativeLane(lane, saved, liveTurnRows, { language: 'en', busy: true });
+    for (let pass = 0; pass < 2; pass += 1) {
+      const notices = lane.items.filter(item => item.modelRecovery?.operation_id === 'live-reload-op');
+      assert.equal(notices.length, 1, 'still-running reload restores waiting bubble exactly once (idempotent)');
+      assert.equal(notices[0].type, 'system');
+      assert.equal(notices[0].turnErrorNotice, true);
+      assert.equal(notices[0].modelRecovery.state, 'waiting');
+      assert.ok(notices[0].text, 'notice text comes from recoveryNotice i18n');
+      const userIndices = lane.items.map((item, index) => (item.type === 'user' ? index : -1)).filter(index => index >= 0);
+      const noticeIndex = lane.items.indexOf(notices[0]);
+      assert.ok(noticeIndex > userIndices[1], 'notice placed inside its owning turn 2 slice, after turn 2 user bubble');
+      hydrateNativeLane(lane, saved, liveTurnRows, { language: 'en', busy: true });
+    }
+
+    // Non-last turn placement: a live child wait attached to turn 1 stays before turn 2 user message.
+    const childLane = createNativeLane();
+    childLane.items.push({ id: 1, type: 'user', text: 'first user' });
+    childLane.items.push({
+      id: 2, type: 'system', turnErrorNotice: true, text: 'child wait',
+      modelRecovery: { agent_id: 'child-place', operation_id: 'child-place-op', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline },
+    });
+    childLane.items.push({ id: 3, type: 'user', text: 'second user' });
+    hydrateNativeLane(childLane, { messages: [userMsg('first user'), userMsg('second user')] }, [
+      { turn_id: 'turn_a', event: 'user_start', timestamp: t0 },
+      { turn_id: 'turn_b', event: 'user_start', timestamp: t0 + 5000 },
+    ], { language: 'en', busy: false });
+    const childNoticeIdx = childLane.items.findIndex(item => item.modelRecovery?.operation_id === 'child-place-op');
+    const secondUserIdx = childLane.items.findIndex(item => item.type === 'user' && item.text === 'second user');
+    assert.ok(childNoticeIdx > 0 && childNoticeIdx < secondUserIdx,
+      'preserved notice for turn 1 is inserted inside turn 1 slice, never after later turn messages');
+  }
+
+  // Non-preserved cancelled prior item (and cross-turn attempt fallback) never
+  // suppresses a persisted open waiting receipt for a new live turn.
+  {
+    const lane = createNativeLane();
+    lane.busy = false;
+    lane.items.push({ id: 1, type: 'user', text: 'turn one' });
+    lane.items.push({
+      id: 2, type: 'system', turnErrorNotice: true, text: 'old cancelled',
+      modelRecovery: { operation_id: 'new-open-op', state: 'cancelled', attempt: 1, max_attempts: 20, next_retry_at_ms: null },
+    });
+    lane.items.push({ id: 3, type: 'user', text: 'turn two' });
+    hydrateNativeLane(lane, { messages: [userMsg('turn one'), userMsg('turn two')] }, [
+      { turn_id: 'turn_old', event: 'user_start', timestamp: t0 },
+      { turn_id: 'turn_old', event: 'assistant_done', timestamp: t0 + 200, status: 'Interrupted' },
+      { turn_id: 'turn_new', event: 'user_start', timestamp: t0 + 1000 },
+      { turn_id: 'turn_new', event: 'model_recovery', timestamp: t0 + 1010, model_recovery: {
+        operation_id: 'new-open-op', state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: deadline,
+      } },
+    ], { language: 'en', busy: true });
+    const openRows = lane.items.filter(item => item.modelRecovery?.operation_id === 'new-open-op');
+    assert.equal(openRows.length, 1, 'cancelled prior item does not suppress persisted open waiting for new turn');
+    assert.equal(openRows[0].modelRecovery.state, 'waiting');
+    const secondUserIdx = lane.items.findIndex(item => item.type === 'user' && item.text === 'turn two');
+    assert.ok(lane.items.indexOf(openRows[0]) > secondUserIdx, 'open waiting attaches to its owning turn 2');
+  }
+
+  // Live lane settlement: new user turn supersedes prior foreground waiting
+  // (child waits survive), and foreground interrupted does not linger on Completed.
+  {
+    const lane = createNativeLane();
+    appendLocalUserMessage(lane, 'first turn');
+    applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: {
+      operation_id: 'prior-wait', state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: deadline,
+    } }, { language: 'en' });
+    applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: {
+      agent_id: 'child-live-keep', operation_id: 'child-keep-op', state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: deadline,
+    } }, { language: 'en' });
+    appendLocalUserMessage(lane, 'second turn supersedes wait');
+    const priorFg = lane.items.find(item => item.modelRecovery?.operation_id === 'prior-wait');
+    assert.notEqual(priorFg.modelRecovery.state, 'waiting', 'prior foreground wait settled to non-waiting on new turn');
+    assert.equal(lane.items.find(item => item.modelRecovery?.operation_id === 'child-keep-op').modelRecovery.state, 'waiting',
+      'child waiting is not settled by unrelated new foreground user turn');
+
+    applyNativeChatEvent(lane, 'chat:transient_error', {
+      error: 'Rate limit exceeded: fixture',
+      model_recovery: { operation_id: 'aux-int-op', state: 'interrupted', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline },
+    }, { language: 'en' });
+    assert.ok(lane.items.some(item => item.modelRecovery?.operation_id === 'aux-int-op' && !item.legacyConversationOnly));
+    applyNativeChatEvent(lane, 'chat:done', { status: 'Completed' }, { language: 'en' });
+    const turn = projectNativeLane(lane, 'completed-session', { language: 'en' }).turns.at(-1);
+    assert.equal(turn.status, 'Completed');
+    assert.equal(turn.userError, null);
+    assert.equal(turn.presentation.filter(item => item.legacyItem?.modelRecovery && !item.legacyItem.modelRecovery.agent_id).length, 0,
+      'Completed turn hides lingering foreground interrupted bubble');
+  }
+}
+
+// ── Round-2 MAJOR: receipt identity transition keeps one analyzer lineage ───
+{
+  // Direct analyzer assertions: the harness copies the real model-recovery.js
+  // into the temp module dir, so analyzeRecoveryTimeline is importable here.
+  const { analyzeRecoveryTimeline } = await import(
+    `${pathToFileURL(path.join(temp, 'features', 'conversation', 'model-recovery.js')).href}?t=${Date.now()}`
+  );
+  const persistedUser = { messages: [{ role: 'user', content: [{ type: 'text', text: 'lineage turn' }] }] };
+
+  // Cold-remount mixed forms: a turn interrupted during a recovery wait
+  // persists a heartbeat WITHOUT the operation id and a terminal WITH it, and
+  // no assistant_done ever lands. The op transition must adopt the turn-keyed
+  // entry (one lineage), not split it — otherwise the ambiguity fallback in
+  // matchEntry fails and a stale "waiting, retrying" card resurrects.
+  const noOpHeartbeat = { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 1900000000000 };
+  const opTerminal = { ...noOpHeartbeat, operation_id: 'lineage-op-1', state: 'recovered', next_retry_at_ms: null };
+  const mixedTimeline = [
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: noOpHeartbeat },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1002, model_recovery: opTerminal },
+  ];
+  const lineage = analyzeRecoveryTimeline(mixedTimeline);
+  assert.equal(lineage.entries.length, 1, 'op transition must adopt the turn-keyed entry, not split the lineage');
+  assert.equal(lineage.isReceiptClosed(opTerminal, 'turn-1'), true, 'op-form receipt must read closed');
+  assert.equal(lineage.isReceiptClosed(noOpHeartbeat, 'turn-1'), true,
+    'no-op-form receipt must read closed through the adopted entry');
+  assert.deepEqual(lineage.waitingForegroundReceipts(), [],
+    'a recovered lineage must not restore a stale waiting card');
+  const staleLane = createNativeLane();
+  hydrateNativeLane(staleLane, persistedUser, mixedTimeline, { language: 'en', busy: true });
+  assert.equal(staleLane.items.filter(item => item.modelRecovery).length, 0,
+    'cold remount of the mixed-form lineage restores no waiting card');
+
+  // Mirror shape: a no-op heartbeat replayed after the op-keyed identity
+  // updates that entry in place (newer state wins, operation id preserved) so
+  // mixed-form heartbeats do not duplicate the waiting card.
+  const opHeartbeat = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000, operation_id: 'mirror-op-1' };
+  const lateNoOpHeartbeat = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000001 };
+  const mirror = analyzeRecoveryTimeline([
+    { turn_id: 'turn-2', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-2', event: 'model_recovery', timestamp: 1001, model_recovery: opHeartbeat },
+    { turn_id: 'turn-2', event: 'model_recovery', timestamp: 1002, model_recovery: lateNoOpHeartbeat },
+  ]);
+  assert.equal(mirror.entries.length, 1, 'a late no-op heartbeat must merge into the op-keyed entry');
+  assert.equal(mirror.entries[0].receipt.operation_id, 'mirror-op-1', 'merged entry keeps the operation identity');
+  assert.equal(mirror.entries[0].receipt.next_retry_at_ms, 1900000000001, 'newer event state wins in the merge');
+  assert.deepEqual(mirror.waitingForegroundReceipts().map(receipt => receipt.operation_id), ['mirror-op-1'],
+    'mirror merge keeps one waiting foreground card, not duplicates');
+  const mirrorLane = createNativeLane();
+  hydrateNativeLane(mirrorLane, persistedUser, [
+    { turn_id: 'turn-2', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-2', event: 'model_recovery', timestamp: 1001, model_recovery: opHeartbeat },
+    { turn_id: 'turn-2', event: 'model_recovery', timestamp: 1002, model_recovery: lateNoOpHeartbeat },
+  ], { language: 'en', busy: true });
+  assert.equal(mirrorLane.items.filter(item => item.modelRecovery).length, 1,
+    'mixed-form heartbeats reload one waiting card');
+}
 
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {

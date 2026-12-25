@@ -2348,9 +2348,39 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     state.scheduledTaskPendingGuide = null;
     state.activeSessionId = saved.metadata.id;
     const cachedBuffer = sessionStates[id];
-    const childRecoveryNotices = (cachedBuffer?.chatItems || []).filter(function (item) {
-      return globalThis.PinvouModelRecovery?.isActiveChildRecoveryNotice?.(item);
-    });
+    // Preserve cached waiting notices still open in the freshly loaded timing
+    // log and reconstruct unclosed persisted foreground waiting rows on cold
+    // reopen (closed rows stay dropped; dedupe by identity). Computed lazily
+    // via getCachedRecoveryNotices so live-presentation merges never analyze.
+    let cachedRecoveryNoticesMemo = null;
+    const getCachedRecoveryNotices = () => {
+      if (!cachedRecoveryNoticesMemo) {
+        const helper = globalThis.PinvouModelRecovery;
+        const cachedNotices = globalThis.PinvouModelRecovery?.filterUnclosedRecoveryItems?.(
+          cachedBuffer?.chatItems,
+          turnTimeline,
+        ) || [];
+        // Cold reopen (no cached live buffer, or an idle cached restore) also
+        // materializes unclosed persisted foreground waiting rows from the
+        // freshly loaded timing log. Dedupe against cached live notices by
+        // identity so the same wait never renders twice — including attempt
+        // progression: a cached attempt-N card and the persisted attempt-N+1
+        // reconstruction of the same op-less wait dedupe to the newer
+        // persisted copy. Shared with the tauri sessions lane via
+        // PinvouBridgeShared (keep in sync there is automatic — one body, no
+        // twin to drift).
+        const persistedNotices = helper?.persistedForegroundRecoveryItems?.(
+          turnTimeline,
+          state.settings && state.settings.language,
+        ) || [];
+        cachedRecoveryNoticesMemo = window.PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices(
+          cachedNotices,
+          persistedNotices,
+          helper,
+        );
+      }
+      return cachedRecoveryNoticesMemo;
+    };
     if (hydrateLiveSession) {
       const liveBuffer = cachedBuffer || freshBuffer();
       loadWorkingSetFrom(liveBuffer);
@@ -2378,10 +2408,16 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       // chat:tool_end.
       rerenderFromMessages({ keepLiveToolMeta: true });
       if (hasLivePresentation) {
-        currentStreamId = mergeHydratedChatItems(liveChatItems, liveCurrentStreamId);
+        const recoveryHelper = globalThis.PinvouModelRecovery;
+        const recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || []);
+        const unclosedLiveChatItems = liveChatItems.filter(function (item) {
+          return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline, item.recoveryTurnId || null));
+        });
+        currentStreamId = mergeHydratedChatItems(unclosedLiveChatItems, liveCurrentStreamId);
       } else {
         resetPendingAssistant();
-        if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
+        const cachedRecoveryNotices = getCachedRecoveryNotices();
+        if (cachedRecoveryNotices.length) mergeHydratedChatItems(cachedRecoveryNotices, 0);
       }
       liveBuffer.loadedFromDisk = true;
       liveBuffer.sessionRevision = String(saved.transcript_revision || saved.transcriptRevision || "");
@@ -2403,7 +2439,8 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       state.artifacts = mergeHydratedArtifacts(saved.artifacts, []);
       state.artifacts = filterSessionArtifacts(state.artifacts, state.activeSessionId);
       rerenderFromMessages();
-      if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
+      const cachedRecoveryNotices = getCachedRecoveryNotices();
+      if (cachedRecoveryNotices.length) mergeHydratedChatItems(cachedRecoveryNotices, 0);
     }
     // The full-load path rebuilds tool cards after the active workspace is
     // selected. Start Shell reconciliation only after that rebuild; polling
@@ -5348,10 +5385,21 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
   // 可恢复的瞬态错误（SSE idle timeout / 瞬态工具失败）：turn 没结束，引擎会 retry，
   // 绝不 setBusy(false)，只飘一条 ⚠️ 提示。
   listen("chat:transient_error", function (e) {
-    const childRecovery = !!e.payload?.model_recovery?.agent_id;
+    const recoveryReceipt = e.payload?.model_recovery;
+    const recoveryApi = window.PinvouModelRecovery
+      || (typeof globalThis === "undefined" ? null : globalThis.PinvouModelRecovery);
+    // Foreground/child split resolves through the shared recoveryAgentId
+    // predicate directly (agent_id 0 is a real child id; null/undefined/''
+    // are foreground) — no inline duplicate to drift from it.
+    const childRecovery = Boolean(recoveryReceipt && typeof recoveryApi?.recoveryAgentId === "function"
+      && recoveryApi.recoveryAgentId(recoveryReceipt) !== null);
     onSessionEvent(e, function () {
       if (!childRecovery && e.payload?.session_id) turnUsageDirty[e.payload.session_id] = true; // 重试轮 usage 含重发请求
       const error = e.payload && e.payload.error;
+      if (e.payload && e.payload.model_recovery) {
+        window.PinvouBridgeShared.recordModelRecoveryTimeline(
+          state, latestOpenTimelineStart(), e.payload.model_recovery);
+      }
       if (error) {
         const messages = bridgeMessages();
         if (!(typeof messages.addModelServiceErrorNotice === "function" && messages.addModelServiceErrorNotice(e.payload || {}, state, addSystemItem, false))) {
@@ -6415,6 +6463,9 @@ async function submitUserInput(itemId, toolCallId, answers, questions) { return 
     resetPendingAssistant();
     state.chatItems = [];
     rerenderFromMessages({ keepItemIdSequence: true });
+    // Only child waits survive turn supersession; foreground waits are
+    // superseded by the new user turn like regular sends. Rollback restores
+    // the prior foreground notices via restoreChildRecoveryNotices below.
     state.chatItems.push(...previous.chatItems.filter(item => globalThis.PinvouModelRecovery?.isActiveChildRecoveryNotice?.(item)));
     state.busy = true;
     startThinking();

@@ -6,7 +6,9 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import './helpers/i18n-all.js';
-import { isActiveChildRecoveryNotice, restoreChildRecoveryNotices, upsertRecoveryNotice } from '../src/features/conversation/model-recovery.js';
+import * as modelRecovery from '../src/features/conversation/model-recovery.js';
+
+const { isActiveChildRecoveryNotice, upsertRecoveryNotice } = modelRecovery;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const interactionBridgeSource = fs.readFileSync(path.join(here, '..', 'src', 'platform', 'tauri', 'bridge', 'interaction.js'), 'utf8');
@@ -21,7 +23,7 @@ const bridgeMessagesSource = fs.readFileSync(path.join(here, '..', 'src', 'share
 // （in-flight 清空）后旧读取才返回。只靠瞬时 in-flight 集合识别不了这种
 // 顺序——epoch 校验必须在场（审计 P1）。
 function loadInteractionRuntime() {
-  const root = { PinvouModelRecovery: { isActiveChildRecoveryNotice, restoreChildRecoveryNotices } };
+  const root = { PinvouModelRecovery: modelRecovery };
   vm.runInNewContext(bridgeMessagesSource + '\n' + fs.readFileSync(path.join(here, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8') + '\n' + interactionBridgeSource, { window: root, globalThis: root });
   // 真实共享 userMessageDisplayText（PinvouBridgeShared 工厂闭包内定义）：
   // editLastTurn 的乐观切片经它 → isInternalUserMessage 读真实 classic 分类器。
@@ -282,6 +284,46 @@ test('a rejected edit preserves new child receipts and does not resurrect a reco
   assert.equal(waitingAfterRollback.length, 1);
   assert.equal(waitingAfterRollback[0].modelRecovery.agent_id, 'child-b');
   assert.ok(waitingAfterRollback[0].id > original.id);
+});
+
+test('editLastTurn accepted edit drops old foreground waiting while keeping child wait', async () => {
+  const rt = loadInteractionRuntime();
+  const edit = rt.defer('edit_last_turn');
+  rt.state.messages = [{ role: 'user', content: [{ type: 'text', text: 'old prompt' }] }];
+  const fg = { state: 'waiting', attempt: 1, max_attempts: 20, operation_id: 'fg-edit-drop' };
+  const child = { state: 'waiting', attempt: 1, max_attempts: 20, agent_id: 'child-keep-edit', operation_id: 'child-edit-keep' };
+  const addNotice = (text, extra) => rt.state.chatItems.push({ id: rt.nextChatItemId(), type: 'system', text, ...extra });
+  upsertRecoveryNotice(fg, rt.state.chatItems, addNotice, 'en');
+  upsertRecoveryNotice(child, rt.state.chatItems, addNotice, 'en');
+  const activeFg = items => items.filter(item => modelRecovery.isActiveRecoveryNotice(item) && !item.modelRecovery.agent_id);
+
+  const result = rt.api.editLastTurn('accepted replacement');
+  assert.equal(activeFg(rt.state.chatItems).length, 0,
+    'optimistic accepted edit must not carry old foreground waiting into new turn');
+  assert.equal(rt.state.chatItems.filter(isActiveChildRecoveryNotice).length, 1,
+    'optimistic edit still keeps active child waiting');
+  edit.resolve({ ok: true });
+  await result;
+  assert.equal(activeFg(rt.state.chatItems).length, 0);
+  assert.equal(rt.state.chatItems.filter(isActiveChildRecoveryNotice).length, 1);
+});
+
+test('editLastTurn rejected edit rollback restores prior foreground waiting notice', async () => {
+  const rt = loadInteractionRuntime();
+  const edit = rt.defer('edit_last_turn');
+  rt.state.messages = [{ role: 'user', content: [{ type: 'text', text: 'old prompt' }] }];
+  const fg = { state: 'waiting', attempt: 1, max_attempts: 20, operation_id: 'fg-edit-restore' };
+  const addNotice = (text, extra) => rt.state.chatItems.push({ id: rt.nextChatItemId(), type: 'system', text, ...extra });
+  upsertRecoveryNotice(fg, rt.state.chatItems, addNotice, 'en');
+  const activeFg = items => items.filter(item => modelRecovery.isActiveRecoveryNotice(item) && !item.modelRecovery.agent_id);
+
+  const result = rt.api.editLastTurn('rejected replacement');
+  assert.equal(activeFg(rt.state.chatItems).length, 0);
+  edit.reject(new Error('edit rejected'));
+  await result;
+  const restored = activeFg(rt.state.chatItems);
+  assert.equal(restored.length, 1, 'rejected Tauri edit rollback restores prior foreground waiting');
+  assert.equal(restored[0].modelRecovery.operation_id, 'fg-edit-restore');
 });
 
 test('editLastTurn 失败恢复定向触发会话：切走后 busy/错误提示不砸进当前会话', async () => {

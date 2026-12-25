@@ -1,0 +1,856 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import './helpers/i18n-all.js';
+import * as modelRecovery from '../src/features/conversation/model-recovery.js';
+import {
+  isRecoveryNoticeClosedInTimeline,
+  filterUnclosedRecoveryItems,
+  analyzeRecoveryTimeline,
+  restoreChildRecoveryNotices,
+  upsertRecoveryNotice,
+  sameRecoveryReceiptIdentity,
+} from '../src/features/conversation/model-recovery.js';
+import {
+  createNativeLane,
+  applyNativeChatEvent,
+  appendLocalUserMessage,
+  removeLocalUserMessage,
+  hydrateNativeLane,
+  projectNativeLane,
+  loadNativeSessionLaneSnapshot,
+} from '../src/features/codex/code-native-lane.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const appRoot = path.join(here, '..');
+const readSrc = relative => fs.readFileSync(path.join(appRoot, relative), 'utf8');
+const deadline = Date.now() + 120_000;
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+const userMsg = text => ({ role: 'user', content: [{ type: 'text', text }] });
+const visibleWaits = items => items.filter(item => (
+  item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly
+));
+
+function bootWebBridge() {
+  const storage = new Map();
+  const localStorage = {
+    getItem(key) { return storage.has(key) ? storage.get(key) : null; },
+    setItem(key, value) { storage.set(key, String(value)); },
+    removeItem(key) { storage.delete(key); },
+  };
+  const documentObject = {
+    readyState: 'loading',
+    addEventListener() {},
+    createElement() { return { click() {}, remove() {}, style: {}, setAttribute() {} }; },
+    body: { appendChild() {} },
+  };
+  const handlers = {};
+  const listeners = {};
+  const windowListeners = {};
+  const commandAliases = {
+    web_access_list_sessions: 'list_sessions',
+    web_access_create_session: 'create_session',
+    web_access_load_session_chunk: 'load_session_chunk',
+  };
+  const resolveCommand = name => commandAliases[name] || name;
+  const windowObject = {
+    PinvouPlatform: {
+      kind: 'web', isWeb: true, capabilities: {},
+      can: () => false, canInvoke: () => false, areInvokeCapabilitiesReady: () => true,
+    },
+    __TAURI__: {
+      core: { invoke: (name, args) => {
+        const command = resolveCommand(name);
+        if (handlers[command]) return handlers[command](args);
+        if (handlers[name]) return handlers[name](args);
+        return Promise.resolve(null);
+      } },
+      event: { listen: async (name, fn) => { (listeners[name] = listeners[name] || []).push(fn); return function () {}; } },
+      dialog: { open: async () => null },
+    },
+    location: { search: '', href: 'https://example.test/pinvou3/remote/' },
+    localStorage,
+    crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000000' },
+    performance: { now: () => 0 },
+    atob: value => Buffer.from(String(value), 'base64').toString('binary'),
+    btoa: value => Buffer.from(String(value), 'binary').toString('base64'),
+    addEventListener(name, listener) { (windowListeners[name] = windowListeners[name] || []).push(listener); },
+    removeEventListener(name, listener) { windowListeners[name] = (windowListeners[name] || []).filter(candidate => candidate !== listener); },
+    dispatchEvent(event) { [...(windowListeners[event.type] || [])].forEach(listener => listener(event)); return true; },
+    setTimeout,
+    clearTimeout,
+  };
+  const context = vm.createContext({
+    PinvouModelRecovery: modelRecovery,
+    window: windowObject,
+    document: documentObject,
+    navigator: { mediaDevices: null },
+    localStorage,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    structuredClone,
+    URL,
+    URLSearchParams,
+    Blob,
+    Uint8Array,
+    ArrayBuffer,
+    TextEncoder,
+    TextDecoder,
+  });
+  vm.runInContext(readSrc('src/shared/bridge-shared-helpers.js'), context);
+  vm.runInContext(readSrc('src/shared/bridge-messages.js'), context);
+  vm.runInContext(readSrc('src/platform/web/bridge.js'), context);
+  vm.runInContext(readSrc('src/platform/web/bridge/turn-terminal.js'), context);
+  const flat = windowObject.TauriBridge;
+  vm.runInContext(readSrc('src/platform/web/bridge/domain-adapter.js'), context);
+  const api = windowObject.TauriBridge;
+  return {
+    flat,
+    view() { return flat.getState(); },
+    emit(name, payload) { (listeners[name] || []).forEach(fn => fn({ event: name, payload })); },
+    setHandler(name, fn) { handlers[name] = fn; },
+    sessions: api.sessions,
+  };
+}
+
+function chunkResponse(saved) {
+  const encoded = Buffer.from(JSON.stringify(saved), 'utf8');
+  return {
+    offset: 0, total: encoded.length, download_id: 'dl-recovery-review',
+    data_base64: encoded.toString('base64'), eof: true,
+  };
+}
+
+function savedChunk(id, revision = 'fixture-rev-1') {
+  return chunkResponse({
+    metadata: { id, title: id },
+    artifacts: [],
+    transcript_revision: revision,
+    messages: [userMsg('Durable parent turn')],
+  });
+}
+
+// ── Finding 1: inner receipt.turn_id vs outer event.turn_id namespace ─────────
+
+test('Finding 1: no-op foreground waits closed by terminal rows or assistant_done are recognized closed', () => {
+  const closedByStates = ['interrupted', 'stopped', 'cancelled', 'recovered'];
+  for (const state of closedByStates) {
+    const waiting = { agent_id: null, turn_id: 'engine-turn-1', attempt: 2, max_attempts: 5, state: 'waiting', next_retry_at_ms: deadline };
+    const timeline = [
+      { turn_id: 'ui_sess_100_0', event: 'user_start', timestamp: 1000 },
+      { turn_id: 'ui_sess_100_0', event: 'model_recovery', timestamp: 1001, model_recovery: waiting },
+      { turn_id: 'ui_sess_100_0', event: 'model_recovery', timestamp: 1002, model_recovery: { ...waiting, state, next_retry_at_ms: null } },
+    ];
+    const analysis = analyzeRecoveryTimeline(timeline);
+    assert.equal(isRecoveryNoticeClosedInTimeline(waiting, analysis), true, `closed by ${state} without turn filter`);
+    assert.equal(isRecoveryNoticeClosedInTimeline(waiting, timeline), true, `closed by ${state} via timeline array`);
+    assert.equal(analysis.isReceiptClosed(waiting, 'ui_sess_100_0'), true, 'explicit outer turn id filter still finds entry');
+    assert.equal(filterUnclosedRecoveryItems([
+      { type: 'system', turnErrorNotice: true, modelRecovery: waiting },
+    ], timeline).length, 0, `${state} closed wait filtered out`);
+  }
+  const waiting = { turn_id: 'eng-xyz', attempt: 1, max_attempts: 5, state: 'waiting', next_retry_at_ms: deadline };
+  const doneTimeline = [
+    { turn_id: 'turn_1000_1_sess', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn_1000_1_sess', event: 'model_recovery', timestamp: 1001, model_recovery: waiting },
+    { turn_id: 'turn_1000_1_sess', event: 'assistant_done', timestamp: 1002, status: 'Completed' },
+  ];
+  assert.equal(isRecoveryNoticeClosedInTimeline(waiting, doneTimeline), true, 'assistant_done closes no-op foreground wait');
+});
+
+test('Finding 1: native hydrateNativeLane drops closed child and foreground no-op notices', () => {
+  for (const closeState of ['interrupted', 'stopped', 'cancelled', 'recovered']) {
+    const lane = createNativeLane();
+    const childWait = { agent_id: 'child-X', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+    applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: childWait }, { language: 'en' });
+    hydrateNativeLane(lane, { messages: [userMsg('q')] }, [
+      { turn_id: 'agent:child-X', event: 'model_recovery', timestamp: 1001, model_recovery: { ...childWait, turn_id: 'origin-eng-77' } },
+      { turn_id: 'agent:child-X', event: 'model_recovery', timestamp: 1002, model_recovery: { ...childWait, turn_id: 'origin-eng-77', state: closeState, next_retry_at_ms: null } },
+    ], { language: 'en', busy: true });
+    assert.equal(lane.items.filter(item => item.modelRecovery).length, 0,
+      `live child wait closed by ${closeState} receipt row (no model_recovery_terminal, no closedAgents fallback)`);
+  }
+  const fgWait = { state: 'waiting', attempt: 2, max_attempts: 5, turn_id: 'engine-turn-9', next_retry_at_ms: deadline };
+  const lane = createNativeLane();
+  applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: { ...fgWait, turn_id: undefined } }, { language: 'en' });
+  hydrateNativeLane(lane, { messages: [userMsg('q')] }, [
+    { turn_id: 'turn_outer_1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn_outer_1', event: 'model_recovery', timestamp: 1001, model_recovery: fgWait },
+    { turn_id: 'turn_outer_1', event: 'model_recovery', timestamp: 1002, model_recovery: { ...fgWait, state: 'stopped', next_retry_at_ms: null } },
+  ], { language: 'en', busy: true });
+  assert.equal(visibleWaits(lane.items).length, 0, 'closed foreground no-op wait with inner turn_id dropped on hydrate');
+});
+
+test('Finding 1: real Web bridge reopen does not resurrect closed no-op foreground wait with inner turn_id', async () => {
+  const rt = bootWebBridge();
+  const t0 = Date.now() - 60_000;
+  const receipt = { state: 'waiting', attempt: 2, max_attempts: 5, turn_id: 'eng-uuid-1', next_retry_at_ms: t0 + 120_000 };
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedChunk(id));
+  assert.equal(await rt.sessions.switchToSession('parent'), true);
+  rt.emit('chat:turn_started', { session_id: 'parent' });
+  rt.emit('chat:transient_error', { session_id: 'parent', error: 'Rate limit exceeded: fixture', model_recovery: receipt });
+  assert.equal(visibleWaits(rt.view().chatItems).length, 1);
+  const outerTurnId = rt.view().activeTurnTimelineId;
+  assert.ok(outerTurnId && outerTurnId !== receipt.turn_id, 'outer turn id differs from inner receipt turn_id');
+  assert.equal(await rt.sessions.switchToSession('other'), true);
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: outerTurnId, event: 'user_start', timestamp: t0 },
+    { turn_id: outerTurnId, event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+    { turn_id: outerTurnId, event: 'model_recovery', timestamp: t0 + 20, model_recovery: { ...receipt, state: 'interrupted', next_retry_at_ms: null } },
+    { turn_id: outerTurnId, event: 'assistant_done', timestamp: t0 + 30, status: 'Interrupted' },
+  ]);
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedChunk(id, 'fixture-rev-2'));
+  assert.equal(await rt.sessions.switchToSession('parent'), true);
+  assert.equal(visibleWaits(rt.view().chatItems).length, 0, 'reopened session must not show a stranded retry wait bubble');
+});
+
+// ── Finding 2: adoption stays on genuine single-lineage transitions ──────────
+
+test('Finding 2: interleaved no-op tool wait, op main wait, and no-op tool recovered keep main wait open', () => {
+  const toolWait = { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const mainWait = { operation_id: 'op-main', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const toolRec = { ...toolWait, state: 'recovered', next_retry_at_ms: null };
+  const timeline = [
+    { turn_id: 'turn_1000_1_sess', event: 'user_start', timestamp: 990 },
+    { turn_id: 'turn_1000_1_sess', event: 'model_recovery', timestamp: 1000, model_recovery: toolWait },
+    { turn_id: 'turn_1000_1_sess', event: 'model_recovery', timestamp: 1100, model_recovery: mainWait },
+    { turn_id: 'turn_1000_1_sess', event: 'model_recovery', timestamp: 1200, model_recovery: toolRec },
+  ];
+  const analysis = analyzeRecoveryTimeline(timeline);
+  assert.equal(analysis.isReceiptClosed(mainWait), false, 'op-main lineage never merged or closed by unrelated tool recovery');
+  assert.deepEqual(analysis.waitingForegroundEntries().map(entry => entry.receipt.operation_id), ['op-main']);
+
+  const lane = createNativeLane();
+  for (const receipt of [toolWait, mainWait]) {
+    applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: receipt }, { language: 'en' });
+  }
+  hydrateNativeLane(lane, { messages: [userMsg('hi')] }, timeline, { language: 'en', busy: true });
+  const openMain = lane.items.filter(item => item.modelRecovery?.operation_id === 'op-main' && item.modelRecovery.state === 'waiting');
+  assert.equal(openMain.length, 1, 'native hydration keeps op-main visible after tool recovery');
+});
+
+test('Finding 2: adoption refuses closed targets and concurrent lineage hijack', () => {
+  // Two concurrent no-op/op child lineages on the same agent/attempt stay separate in both orders.
+  for (const order of ['no-op-first', 'op-first']) {
+    const a = { turn_id: 'agent:c1', event: 'model_recovery', timestamp: 1000, model_recovery: { agent_id: 'c1', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline } };
+    const b = { turn_id: 'agent:c1', event: 'model_recovery', timestamp: 1010, model_recovery: { agent_id: 'c1', operation_id: 'op-B', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline + 60_000 } };
+    const rows = order === 'no-op-first' ? [a, b] : [b, a];
+    const analysis = analyzeRecoveryTimeline(rows);
+    assert.equal(analysis.entries.length, 2, `distinct concurrent lineages not merged (${order})`);
+    assert.equal(analysis.entries.filter(entry => !entry.closed).length, 2);
+  }
+  // Closed candidate is never adopted into and never reopened by adoption.
+  const closedTarget = analyzeRecoveryTimeline([
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1 },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 2, model_recovery: { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline } },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 3, model_recovery: { state: 'recovered', attempt: 2, max_attempts: 20, next_retry_at_ms: null } },
+    { turn_id: 'turn-1', event: 'model_recovery', timestamp: 4, model_recovery: { operation_id: 'late-op', state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline } },
+  ]);
+  assert.equal(closedTarget.isReceiptClosed({ operation_id: 'late-op', attempt: 2, max_attempts: 20 }), false,
+    'closed no-op entry is not hijacked by unrelated op receipt');
+  assert.equal(closedTarget.entries[0].closedState, 'recovered', 'prior closed entry state untouched');
+});
+
+// ── Finding 3: child no-op lineage spans attempts; rollback key carries turn ─
+
+test('Finding 3: child no-op retry updates one notice card and one analyzer entry across attempts', () => {
+  const items = [];
+  const add = (text, extra) => items.push({ text, ...extra });
+  const base = { agent_id: 'child-1', max_attempts: 5, next_retry_at_ms: deadline };
+  upsertRecoveryNotice({ ...base, state: 'waiting', attempt: 1 }, items, add, 'en', 'agent:child-1');
+  upsertRecoveryNotice({ ...base, state: 'waiting', attempt: 2 }, items, add, 'en', 'agent:child-1');
+  assert.equal(items.length, 1, 'attempt 2 updates attempt 1 card in place');
+  assert.equal(items[0].modelRecovery.attempt, 2);
+  upsertRecoveryNotice({ ...base, state: 'stopped', attempt: 2, next_retry_at_ms: null }, items, add, 'en', 'agent:child-1');
+  assert.equal(items.length, 1);
+  assert.equal(items[0].modelRecovery.state, 'stopped');
+
+  const analysis = analyzeRecoveryTimeline([
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 1, model_recovery: { ...base, state: 'waiting', attempt: 1 } },
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 2, model_recovery: { ...base, state: 'waiting', attempt: 2 } },
+  ]);
+  assert.equal(analysis.entries.length, 1, 'one child lineage entry');
+  assert.equal(analysis.entries[0].receipt.attempt, 2);
+  assert.equal(analysis.waitingForegroundEntries().length, 0, 'child entries never in foreground list');
+
+  const closedAnalysis = analyzeRecoveryTimeline([
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 1, model_recovery: { ...base, state: 'waiting', attempt: 1 } },
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 2, model_recovery: { ...base, state: 'waiting', attempt: 2 } },
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 3, model_recovery: { ...base, state: 'stopped', attempt: 2, next_retry_at_ms: null } },
+  ]);
+  assert.equal(closedAnalysis.entries.filter(entry => !entry.closed).length, 0, 'terminal closes lineage across attempts');
+  assert.equal(closedAnalysis.isReceiptClosed({ ...base, state: 'waiting', attempt: 1 }), true);
+
+  // Higher-attempt recovered also closes prior open child attempt without stranding entry.
+  const recAnalysis = analyzeRecoveryTimeline([
+    { turn_id: 'agent:child-2', event: 'model_recovery', timestamp: 1, model_recovery: { ...base, agent_id: 'child-2', state: 'waiting', attempt: 1 } },
+    { turn_id: 'agent:child-2', event: 'model_recovery', timestamp: 2, model_recovery: { ...base, agent_id: 'child-2', state: 'recovered', attempt: 2, next_retry_at_ms: null } },
+  ]);
+  assert.equal(recAnalysis.entries.filter(entry => !entry.closed).length, 0);
+});
+
+test('Finding 3: restoreChildRecoveryNotices keys no-op items by turn and never cross-assigns', () => {
+  const previous = [
+    { text: 'A', modelRecovery: { state: 'interrupted', attempt: 1, max_attempts: 5, turn_id: 'turn-A' } },
+    { text: 'B', modelRecovery: { state: 'interrupted', attempt: 1, max_attempts: 5, turn_id: 'turn-B' } },
+  ];
+  const current = [
+    { text: 'B-live', modelRecovery: { state: 'waiting', attempt: 1, max_attempts: 5, turn_id: 'turn-B' } },
+  ];
+  const restored = restoreChildRecoveryNotices(previous, current);
+  assert.equal(restored.length, 2);
+  assert.equal(restored[0].modelRecovery.turn_id, 'turn-A');
+  assert.equal(restored[0].text, 'A', 'turn A historical card not rewritten with turn B receipt');
+  assert.equal(restored[1].modelRecovery.state, 'waiting');
+
+  // Even without turn_id on receipts, a single current item never overwrites two previous items.
+  const noTurnPrev = [
+    { text: 'first', modelRecovery: { agent_id: 'c', state: 'waiting', attempt: 1, max_attempts: 5 } },
+    { text: 'second', modelRecovery: { agent_id: 'c', state: 'waiting', attempt: 1, max_attempts: 5 } },
+  ];
+  const noTurnCurr = [{ text: 'updated', modelRecovery: { agent_id: 'c', state: 'stopped', attempt: 1, max_attempts: 5 } }];
+  const out = restoreChildRecoveryNotices(noTurnPrev, noTurnCurr);
+  assert.equal(out.length, 2);
+  assert.equal(out[0].text, 'updated');
+  assert.equal(out[0].modelRecovery.state, 'stopped');
+  assert.equal(out[1].text, 'second', 'consumed current item cannot be assigned twice');
+  assert.equal(out[1].modelRecovery.state, 'waiting');
+});
+
+// ── Finding 4: closure monotonicity and assistant_done turn-terminal memory ──
+
+test('Finding 4: analyzer never regresses closed or finished turns on stale waiting', () => {
+  const o1 = { operation_id: 'O1', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const afterRecovered = analyzeRecoveryTimeline([
+    { turn_id: 'T1', event: 'user_start', timestamp: 1 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 2, model_recovery: o1 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 3, model_recovery: { ...o1, state: 'recovered', next_retry_at_ms: null } },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 4, model_recovery: o1 },
+  ]);
+  assert.equal(afterRecovered.isReceiptClosed(o1), true);
+  assert.equal(afterRecovered.waitingForegroundReceipts().length, 0);
+
+  const o2 = { operation_id: 'O2', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const afterDone = analyzeRecoveryTimeline([
+    { turn_id: 'T1', event: 'user_start', timestamp: 1 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 2, model_recovery: o2 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: 3, status: 'Completed' },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 4, model_recovery: o2 },
+  ]);
+  assert.equal(afterDone.waitingForegroundEntries().length, 0, 'completed turn never reports open retry wait');
+  assert.equal(isRecoveryNoticeClosedInTimeline(o2, [
+    { turn_id: 'T1', event: 'user_start', timestamp: 1 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 2, model_recovery: o2 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: 3, status: 'Completed' },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 4, model_recovery: o2 },
+  ]), true);
+
+  const superseded = analyzeRecoveryTimeline([
+    { turn_id: 'T1', event: 'user_start', timestamp: 1 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 2, model_recovery: o2 },
+    { turn_id: 'T1', event: 'user_start', timestamp: 3 },
+    { turn_id: 'T2', event: 'user_start', timestamp: 4 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 5, model_recovery: o2 },
+  ]);
+  assert.equal(superseded.waitingForegroundEntries().length, 0, 'superseding user_start blocks stale waiting reopen');
+
+  // Out-of-order stale row on an already superseded turn that had no entry yet.
+  const lateAbandoned = analyzeRecoveryTimeline([
+    { turn_id: 'T1', event: 'user_start', timestamp: 1 },
+    { turn_id: 'T2', event: 'user_start', timestamp: 2 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 3, model_recovery: o2 },
+  ]);
+  assert.equal(lateAbandoned.waitingForegroundEntries().length, 0,
+    'stale waiting on previously superseded turn never opens an entry');
+
+  // Genuine reopen contract: waiting(1) -> cancelled(2) -> waiting(3).
+  const reopen = analyzeRecoveryTimeline([
+    { turn_id: 'T1', event: 'user_start', timestamp: 1 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 2, model_recovery: { ...o1, attempt: 1 } },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 3, model_recovery: { ...o1, state: 'cancelled', attempt: 2, next_retry_at_ms: null } },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 4, model_recovery: { ...o1, attempt: 3 } },
+  ]);
+  assert.equal(reopen.waitingForegroundReceipts().length, 1, 'cancelled then strictly newer waiting reopens');
+  assert.equal(reopen.waitingForegroundReceipts()[0].attempt, 3);
+});
+
+test('Finding 4: upsertRecoveryNotice and end-to-end native live + hydrate ignore stale waits', () => {
+  const items = [];
+  const add = (text, extra) => items.push({ text, ...extra });
+  const o1 = { operation_id: 'live-O1', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  upsertRecoveryNotice(o1, items, add, 'en', 'T1');
+  upsertRecoveryNotice({ ...o1, state: 'recovered' }, items, add, 'en', 'T1');
+  assert.equal(items[0].legacyConversationOnly, true);
+  upsertRecoveryNotice(o1, items, add, 'en', 'T1');
+  assert.equal(items.length, 1);
+  assert.equal(items[0].legacyConversationOnly, true, 'stale waiting never clears legacyConversationOnly');
+  assert.equal(items[0].modelRecovery.state, 'recovered');
+
+  const lane = createNativeLane();
+  appendLocalUserMessage(lane, 'go');
+  applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: o1 }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: { ...o1, state: 'recovered' } }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: o1 }, { language: 'en' });
+  assert.equal(visibleWaits(lane.items).length, 0, 'live lane ignores same-attempt stale wait after recovered');
+
+  const now = Date.now();
+  // Lagging disk timeline has only the open waiting row and an earlier timestamp.
+  hydrateNativeLane(lane, { messages: [userMsg('go')] }, [
+    { turn_id: 'T_disk', event: 'user_start', timestamp: now - 10_000 },
+    { turn_id: 'T_disk', event: 'model_recovery', timestamp: now - 9_000, model_recovery: o1 },
+  ], { language: 'en', busy: true });
+  assert.equal(visibleWaits(lane.items).length, 0, 'lagging disk stale waiting does not materialize fresh bubble');
+  assert.equal(lane.items.filter(item => item.modelRecovery && !item.legacyConversationOnly).length, 0, 'no visible recovery bubble resurrected');
+
+  // Timestamp-inverted local/fetched rows also keep terminal closure.
+  const lane2 = createNativeLane();
+  appendLocalUserMessage(lane2, 'go2');
+  const opLate = { operation_id: 'op-late', state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline };
+  const fetchedInverted = [
+    { turn_id: 'T_disk', event: 'user_start', timestamp: now - 10_000 },
+    { turn_id: 'T_disk', event: 'model_recovery', timestamp: now + 5_000, model_recovery: opLate },
+    { turn_id: 'T_disk', event: 'model_recovery', timestamp: now - 5_000, model_recovery: { ...opLate, state: 'stopped', next_retry_at_ms: null } },
+  ];
+  hydrateNativeLane(lane2, { messages: [userMsg('go2')] }, fetchedInverted, { language: 'en', busy: true });
+  assert.equal(visibleWaits(lane2.items).length, 0, 'sorted timeline closes stop even when input order inverted');
+});
+
+// ── Finding 5: transitive identity and cross-turn scoped upsert ──────────────
+
+test('Finding 5: sameRecoveryReceiptIdentity is transitive on turn triples and upsert never hijacks prior turn', () => {
+  const noOp = { state: 'interrupted', attempt: 2, max_attempts: 20, next_retry_at_ms: null };
+  const a = { ...noOp, turn_id: 'T1' };
+  const b = { ...noOp, turn_id: null };
+  const c = { ...noOp, turn_id: 'T2' };
+  assert.equal(sameRecoveryReceiptIdentity(a, b), false);
+  assert.equal(sameRecoveryReceiptIdentity(b, c), false);
+  assert.equal(sameRecoveryReceiptIdentity(a, c), false);
+  const x = { ...noOp, agent_id: 'ch' };
+  const y = { ...noOp, agent_id: 'ch', turn_id: 'TY' };
+  assert.equal(sameRecoveryReceiptIdentity(x, y), false, 'wildcard one-sided missing turn removed');
+  assert.equal(sameRecoveryReceiptIdentity(x, { ...x, attempt: 3 }), true, 'child no-op identity is lineage scoped');
+
+  const items = [];
+  const add = (text, extra) => items.push({ text, ...extra });
+  upsertRecoveryNotice(noOp, items, add, 'en', 'turn-1');
+  const firstCard = items[0];
+  const firstSnapshot = { text: firstCard.text, state: firstCard.modelRecovery.state, attempt: firstCard.modelRecovery.attempt };
+  upsertRecoveryNotice({ ...noOp, state: 'waiting', next_retry_at_ms: deadline }, items, add, 'en', 'turn-2');
+  assert.equal(items.length, 2, 'turn 2 waiting creates a new item instead of hijacking turn 1');
+  assert.equal(items[0], firstCard, 'turn 1 card stays at its original position');
+  assert.equal(items[0].modelRecovery.state, firstSnapshot.state);
+  assert.equal(items[0].text, firstSnapshot.text);
+  assert.equal(items[1].modelRecovery.state, 'waiting');
+});
+
+test('Finding 5: real Web bridge turn-2 no-op wait never overwrites turn-1 interrupted bubble', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedChunk(id));
+  assert.equal(await rt.sessions.switchToSession('parent'), true);
+  rt.emit('chat:turn_started', { session_id: 'parent' });
+  rt.emit('chat:transient_error', {
+    session_id: 'parent',
+    error: 'Rate limit exceeded: fixture',
+    model_recovery: { state: 'interrupted', attempt: 2, max_attempts: 20, next_retry_at_ms: null },
+  });
+  const turn1Item = rt.view().chatItems.find(item => item.modelRecovery?.state === 'interrupted');
+  assert.ok(turn1Item, 'turn 1 interrupted bubble rendered');
+  rt.emit('chat:done', { session_id: 'parent', status: 'interrupted', error: 'Rate limit exceeded: fixture' });
+  rt.emit('chat:turn_started', { session_id: 'parent' });
+  rt.emit('chat:transient_error', {
+    session_id: 'parent',
+    error: 'Rate limit exceeded: fixture',
+    model_recovery: { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline },
+  });
+  const items = rt.view().chatItems;
+  assert.equal(items.filter(item => item.modelRecovery).length, 2, 'two distinct turn recovery items coexist');
+  assert.equal(items.find(item => item.modelRecovery)?.modelRecovery.state, 'interrupted');
+  assert.ok(visibleWaits(items).some(item => item.modelRecovery.attempt === 2), 'turn 2 waiting card appended after history');
+});
+
+// ── Finding 6: native session open fetches fresh pending after load + fences ─
+
+test('Finding 6: get_pending_user_inputs is fetched after load and survives live question race', async () => {
+  const lane = createNativeLane();
+  const loadD = deferred();
+  const timelineD = deferred();
+  const calls = [];
+  let pendingSnapshot = [];
+  const invoke = cmd => {
+    calls.push(cmd);
+    if (cmd === 'load_session') return loadD.promise;
+    if (cmd === 'get_session_timeline') return timelineD.promise;
+    if (cmd === 'get_pending_user_inputs') {
+      return Promise.resolve({ busy: true, pending: pendingSnapshot });
+    }
+    return Promise.resolve([]);
+  };
+  const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 's1', language: 'en', invoke });
+  assert.equal(calls.includes('get_pending_user_inputs'), false, 'pending not fetched concurrently before load resolves');
+  applyNativeChatEvent(lane, 'chat:user_input_required', {
+    session_id: 's1', id: 'req-new', questions: [{ question: 'Pick one' }],
+  });
+  pendingSnapshot = [{ id: 'req-new', questions: [{ question: 'Pick one' }] }];
+  loadD.resolve({ messages: [userMsg('hi')] });
+  timelineD.resolve([]);
+  const result = await run;
+  assert.equal(result.stale, false);
+  assert.ok(calls.indexOf('get_pending_user_inputs') > calls.indexOf('load_session'));
+  const cards = result.lane.items.filter(item => item.type === 'user_input' && item.toolCallId === 'req-new');
+  assert.equal(cards.length, 1, 'live question preserved exactly once');
+  assert.equal(cards[0].resolved, false);
+  assert.equal(result.lane.busy, true);
+});
+
+test('Finding 6: chat:done during final pending fetch fences stale busy and pending replay', async () => {
+  const lane = createNativeLane();
+  const pendD = deferred();
+  const pendingCalled = deferred();
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('hi')] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([]);
+    if (cmd === 'get_pending_user_inputs') {
+      pendingCalled.resolve();
+      return pendD.promise;
+    }
+    return Promise.resolve([]);
+  };
+  const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 's1', language: 'en', invoke });
+  // get_pending_user_inputs is invoked after terminalFence capture, so resolving
+  // here deterministically guarantees the fence was captured (no timer needed).
+  await pendingCalled.promise;
+  applyNativeChatEvent(lane, 'chat:done', { session_id: 's1', status: 'Completed' }, { language: 'en' });
+  assert.equal(lane.busy, false);
+  pendD.resolve({ busy: true, pending: [{ id: 'req-stale', questions: [{ question: 'Late?' }] }] });
+  const result = await run;
+  assert.equal(result.fenceChanged, true);
+  assert.equal(result.lane.busy, false, 'stale busy=true ignored after chat:done');
+  assert.equal(result.lane.thinking, null);
+  assert.equal(result.lane.items.filter(item => item.type === 'user_input').length, 0, 'stale question not replayed');
+});
+
+test('Finding 6: answered question card is never reset to unresolved; busy null falls back to hadLiveTurn', async () => {
+  const lane = createNativeLane();
+  lane.busy = true; // hadLiveTurn trace for busy:null fallback
+  const saved = { messages: [
+    userMsg('hi'),
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'req-done', name: 'request_user_input', input: { questions: [{ question: 'Done?' }] } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'req-done', content: 'answered' }] },
+  ] };
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve(saved);
+    if (cmd === 'get_session_timeline') return Promise.resolve([]);
+    if (cmd === 'get_pending_user_inputs') return Promise.resolve({ busy: null, pending: [{ id: 'req-done', questions: [{ question: 'Done?' }] }] });
+    return Promise.resolve([]);
+  };
+  const result = await loadNativeSessionLaneSnapshot({ lane, sessionId: 's1', language: 'en', invoke });
+  const cards = result.lane.items.filter(item => item.type === 'user_input');
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].resolved, true, 'already-answered question stays resolved');
+  assert.equal(result.lane.busy, true, 'non-boolean pending busy falls back to hadLiveTurn');
+
+  // Session switch guard aborts after pending fetch without mutating lane.
+  const lane2 = createNativeLane();
+  let stale = false;
+  const invoke2 = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('hi')] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([]);
+    if (cmd === 'get_pending_user_inputs') return Promise.resolve().then(() => { stale = true; return { busy: true, pending: [{ id: 'x', questions: [{ question: 'x' }] }] }; });
+    return Promise.resolve([]);
+  };
+  const out2 = await loadNativeSessionLaneSnapshot({ lane: lane2, sessionId: 's1', language: 'en', invoke: invoke2, isStale: () => stale });
+  assert.equal(out2.stale, true);
+  assert.equal(Boolean(lane2.hydrated), false);
+  assert.equal(lane2.items.length, 0);
+});
+
+test('Finding 6: CodexAcpView native branch delegates to loadNativeSessionLaneSnapshot', () => {
+  const source = readSrc('src/features/codex/CodexAcpView.jsx');
+  const callStart = source.indexOf('loadNativeSessionLaneSnapshot({');
+  assert.ok(callStart >= 0, 'native branch calls loadNativeSessionLaneSnapshot');
+  const callEnd = source.indexOf('});', callStart);
+  assert.ok(callEnd > callStart, 'native loadNativeSessionLaneSnapshot call closes cleanly');
+  const nativeCallBlock = source.slice(callStart, callEnd + 3);
+  assert.match(nativeCallBlock, /isStale:\s*\(\)\s*=>\s*sessionLoadRequestRef\.current\s*!==\s*requestId/,
+    'native loadNativeSessionLaneSnapshot call must pass the sessionLoadRequestRef guard');
+  const nativeBranchStart = source.lastIndexOf('if (nativeSessionIdsRef.current.has(id))', callStart);
+  assert.ok(nativeBranchStart >= 0 && nativeBranchStart < callStart, 'native branch guard located before call');
+  const nativeBranchBlock = source.slice(nativeBranchStart, callEnd + 3);
+  assert.doesNotMatch(nativeBranchBlock, /invoke\('get_pending_user_inputs'/,
+    'native branch must not race a raw get_pending_user_inputs fetch outside the snapshot loader');
+});
+
+// ── Finding 7: closedAgents cleared on new child waiting ─────────────────────
+
+test('Finding 7: old model_recovery_terminal never suppresses a later new child waiting observation', () => {
+  const oldWait = { agent_id: 'child-1', operation_id: 'op-c-old', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const newWait = { agent_id: 'child-1', turn_id: 'origin-eng-2', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const timeline = [
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 1, model_recovery: oldWait },
+    { turn_id: 'agent:child-1', event: 'model_recovery_terminal', timestamp: 2, agent_id: 'child-1' },
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 3, model_recovery: newWait },
+  ];
+  const analysis = analyzeRecoveryTimeline(timeline);
+  assert.equal(isRecoveryNoticeClosedInTimeline(oldWait, analysis), true, 'oldWait is closed by model_recovery_terminal');
+  assert.equal(analysis.isReceiptClosed(oldWait, null), true, 'analyzer marks oldWait closed');
+  assert.equal(isRecoveryNoticeClosedInTimeline(newWait, analysis), false);
+  assert.equal(isRecoveryNoticeClosedInTimeline(newWait, timeline), false);
+  const openItem = { type: 'system', turnErrorNotice: true, modelRecovery: newWait };
+  const closedItem = { type: 'system', turnErrorNotice: true, modelRecovery: oldWait };
+  const filtered = filterUnclosedRecoveryItems([openItem, closedItem], timeline);
+  assert.equal(filtered.length, 1, 'filter keeps exactly the open item out of two distinct candidates');
+  assert.equal(filtered[0], openItem, 'surviving filter item is the new open wait, not oldWait');
+
+  // Distinct-operation new child waiting whose row is still queued in the async
+  // writer (omitted from disk): closedAgents from the older terminal must fail open.
+  const unpersistedOpWait = { agent_id: 'child-1', operation_id: 'op-c-brand-new', turn_id: 'origin-eng-3', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const diskWithoutNewRow = timeline.slice(0, 2);
+  const unpersistedAnalysis = analyzeRecoveryTimeline(diskWithoutNewRow);
+  assert.equal(isRecoveryNoticeClosedInTimeline(unpersistedOpWait, unpersistedAnalysis), false,
+    'op-bearing unpersisted child wait is not closed by stale closedAgents');
+  const unpersistedItem = { type: 'system', turnErrorNotice: true, modelRecovery: unpersistedOpWait };
+  assert.deepEqual(filterUnclosedRecoveryItems([unpersistedItem], diskWithoutNewRow), [unpersistedItem],
+    'filter keeps unpersisted op-bearing wait when disk lags behind model_recovery_terminal');
+
+  // Op-less child terminal fallback uses closedAgents when no entry matches:
+  // pins closedAgents.add and its clearing on a subsequent child waiting row.
+  const terminalOnlyDisk = [
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 1, model_recovery: { ...oldWait, operation_id: undefined } },
+    { turn_id: 'agent:child-1', event: 'model_recovery_terminal', timestamp: 2, agent_id: 'child-1' },
+  ];
+  const lateOpLessReceipt = { agent_id: 'child-1', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  // Outer filter matches no entry so matchEntry returns null and only the
+  // closedAgents fallback can decide (isolates closedAgents.add for mutation).
+  assert.equal(analyzeRecoveryTimeline(terminalOnlyDisk).isReceiptClosed(lateOpLessReceipt, 'agent:other-outer'), true,
+    'closedAgents closes an unmatched op-less child receipt after model_recovery_terminal');
+
+  const reopenedDisk = [
+    ...terminalOnlyDisk,
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 3, model_recovery: { ...lateOpLessReceipt, turn_id: 'origin-after-terminal' } },
+  ];
+  assert.equal(analyzeRecoveryTimeline(reopenedDisk).isReceiptClosed(lateOpLessReceipt, 'agent:unrelated-group'), false,
+    'later child waiting clears closedAgents so unmatched queries on other groups do not report closed');
+
+  const lane = createNativeLane();
+  applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: newWait }, { language: 'en' });
+  hydrateNativeLane(lane, { messages: [userMsg('q')] }, timeline, { language: 'en', busy: false });
+  assert.equal(visibleWaits(lane.items).filter(item => item.modelRecovery.agent_id === 'child-1').length, 1,
+    'native hydration preserves new live child wait after old agent terminal');
+});
+
+test('Finding 7: real Web bridge reopen keeps new no-op child wait after earlier agent terminal', async () => {
+  const rt = bootWebBridge();
+  const oldWait = { agent_id: 'child-1', operation_id: 'op-c-old', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const newWait = { agent_id: 'child-1', turn_id: 'origin-eng-2', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedChunk(id));
+  await rt.sessions.switchToSession('parent');
+  rt.emit('chat:transient_error', { session_id: 'parent', error: 'Rate limit exceeded: fixture', model_recovery: newWait });
+  assert.equal(visibleWaits(rt.view().chatItems).length, 1);
+  await rt.sessions.switchToSession('other');
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 1, model_recovery: oldWait },
+    { turn_id: 'agent:child-1', event: 'model_recovery_terminal', timestamp: 2, agent_id: 'child-1' },
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 3, model_recovery: newWait },
+  ]);
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedChunk(id, 'rev-after-terminal'));
+  await rt.sessions.switchToSession('parent');
+  assert.equal(visibleWaits(rt.view().chatItems).filter(item => item.modelRecovery.agent_id === 'child-1').length, 1);
+});
+
+// ── Finding 8: uiTurnIndex >= 0 guard and single candidate group per lineage ──
+
+test('Finding 8: orphaned recovery notice with uiTurnIndex -1 is appended after first user bubble', () => {
+  const lane = createNativeLane();
+  appendLocalUserMessage(lane, 'q1');
+  applyNativeChatEvent(lane, 'chat:transient_error', {
+    model_recovery: { agent_id: 'c8', operation_id: 'c8-op', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline },
+  }, { language: 'en' });
+  removeLocalUserMessage(lane, lane.items.find(item => item.type === 'user').id);
+  appendLocalUserMessage(lane, 'q2');
+  hydrateNativeLane(lane, { messages: [userMsg('q2')] }, [
+    { turn_id: 'Tq2', event: 'user_start', timestamp: Date.now() },
+  ], { language: 'en', busy: true });
+  const noticeIdx = lane.items.findIndex(item => item.modelRecovery?.operation_id === 'c8-op');
+  const userIdx = lane.items.findIndex(item => item.type === 'user');
+  assert.ok(noticeIdx > userIdx, `notice at ${noticeIdx} must come after user bubble at ${userIdx}`);
+});
+
+test('Finding 8: live candidate with inner turn_id and persisted candidate with concrete turnId merge once', () => {
+  const lane = createNativeLane();
+  lane.items.push({
+    id: 1, type: 'system', turnErrorNotice: true, text: 'live wait',
+    modelRecovery: { operation_id: 'opA', turn_id: 'inner-eng-1', state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline },
+  });
+  lane.items.push({ id: 2, type: 'user', text: 'q' });
+  hydrateNativeLane(lane, { messages: [userMsg('q')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: Date.now() - 1000 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: Date.now() - 900, model_recovery: { operation_id: 'opA', state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline } },
+  ], { language: 'en', busy: true });
+  const rows = lane.items.filter(item => item.modelRecovery?.operation_id === 'opA');
+  assert.equal(rows.length, 1, 'no duplicate foreground notices from split turn groups');
+  const turn = projectNativeLane(lane, 's1', { language: 'en' }).turns.at(-1);
+  assert.equal(turn.presentation.filter(item => item.type === 'system_notice').length, 1);
+});
+
+// ── Classic hydrateLiveSession: true branch on Web bridge ────────────────────
+
+let revisionSeq = 0;
+for (const bufferBusy of [false, true]) {
+  test(`Web hydrateLiveSession=true (buffer busy=${bufferBusy}) keeps open fg waits and drops closed`, async () => {
+    const rt = bootWebBridge();
+    const t0 = Date.now() - 60_000;
+    const openNoOp = { state: 'waiting', attempt: 2, max_attempts: 5, turn_id: 'inner-open', next_retry_at_ms: t0 + 120_000 };
+    const closedOp = { state: 'waiting', attempt: 1, max_attempts: 5, operation_id: 'web-live-closed-op', next_retry_at_ms: t0 + 120_000 };
+    rt.setHandler('web_access_load_session_chunk', ({ id }) => savedChunk(id, `rev-${++revisionSeq}`));
+    assert.equal(await rt.sessions.switchToSession('sched-live-web'), true);
+    rt.emit('chat:turn_started', { session_id: 'sched-live-web' });
+    if (!bufferBusy) rt.emit('chat:done', { session_id: 'sched-live-web', status: 'running' });
+    rt.emit('chat:transient_error', { session_id: 'sched-live-web', error: 'Rate limit exceeded: open', model_recovery: openNoOp });
+    rt.emit('chat:transient_error', { session_id: 'sched-live-web', error: 'Rate limit exceeded: closed', model_recovery: closedOp });
+    assert.equal(await rt.sessions.switchToSession('other'), true);
+    rt.setHandler('get_session_timeline', async () => [
+      { turn_id: 'turn-web-live', event: 'user_start', timestamp: t0 },
+      { turn_id: 'turn-web-live', event: 'model_recovery', timestamp: t0 + 10, model_recovery: openNoOp },
+      { turn_id: 'turn-web-live', event: 'model_recovery', timestamp: t0 + 12, model_recovery: closedOp },
+      { turn_id: 'turn-web-live', event: 'model_recovery', timestamp: t0 + 14, model_recovery: { ...closedOp, state: 'recovered' } },
+    ]);
+    assert.equal(await rt.flat.openScheduledRunChat({
+      sessionId: 'sched-live-web', status: 'running', automationId: 'task', runId: 'run',
+    }, { id: 'task' }), true);
+    const kept = rt.view().chatItems.filter(item => item.modelRecovery);
+    assert.equal(closedOpItems(rt.view().chatItems).length, 0, 'closed op wait dropped in hydrateLiveSession branch');
+    assert.equal(kept.length, 1, 'open no-op wait kept and closed wait dropped in hydrateLiveSession branch');
+    assert.equal(kept[0].modelRecovery.turn_id, 'inner-open');
+  });
+}
+
+function closedOpItems(items) {
+  return items.filter(item => item.modelRecovery?.operation_id === 'web-live-closed-op');
+}
+
+// ── Tauri chat-events.js chat:transient_error recorder behavioral coverage ────
+
+test('Tauri chat-events recorder writes model_recovery row with ts for foreground and skips child receipts', () => {
+  const root = { PinvouModelRecovery: modelRecovery };
+  const listeners = {};
+  const sandbox = {
+    window: root, globalThis: root, PinvouModelRecovery: modelRecovery, setTimeout, clearTimeout, console,
+  };
+  vm.runInNewContext([
+    readSrc('src/shared/bridge-shared-helpers.js'),
+    readSrc('src/shared/bridge-messages.js'),
+    readSrc('src/platform/tauri/bridge/chat-events.js'),
+  ].join('\n'), sandbox, { filename: 'tauri-recovery-harness.js' });
+  const factory = root.__PINVOU_TAURI_BRIDGE_FEATURES__['chat-events'];
+  assert.equal(typeof factory, 'function');
+  const state = {
+    settings: { language: 'en' },
+    chatItems: [],
+    messages: [],
+    modeState: { mode: 'auto', multiAgent: false, askOnGuardrail: true },
+    sessions: [{ id: 's1' }],
+    activeSessionId: 's1',
+    activeTurnTimelineId: 'ui_s1_100_0',
+    turnTimeline: [{ turn_id: 'ui_s1_100_0', event: 'user_start', timestamp: Date.now() - 100, ui_turn_index: 0 }],
+    artifacts: [],
+    turnUsageDirty: {},
+    tokens: { input: 0, max: 0 },
+  };
+  const defaults = {
+    state,
+    listen: (event, handler) => { listeners[event] = handler; },
+    notify: () => {},
+    onSessionEvent: (_e, fn) => fn(),
+    runSyncOnSession: (_sid, fn) => fn(),
+    addChatItem: item => { state.chatItems.push(item); },
+    addSystemItem: (text, meta) => { state.chatItems.push({ type: 'system', text, ...meta }); },
+    bt: key => key,
+    timeStr: () => '',
+    invoke: () => Promise.resolve({}),
+    turnUsageDirty: {},
+    sessionStates: {},
+    itemIdSeq: { value: 0 },
+    toolMeta: {},
+    pendingAssistantText: { value: '' },
+    pendingAssistantBlocks: { value: [] },
+    currentStreamText: { value: '' },
+    currentStreamId: { value: 0 },
+  };
+  const context = new Proxy(defaults, {
+    get(target, prop) {
+      if (prop in target) return target[prop];
+      return () => {};
+    },
+  });
+  factory(context);
+  const foreground = { state: 'waiting', operation_id: 'tauri-fg-op', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  listeners['chat:transient_error']({
+    event: 'chat:transient_error',
+    payload: { session_id: 's1', error: 'Rate limit exceeded: fixture', model_recovery: foreground },
+  });
+  const rows = state.turnTimeline.filter(event => event.event === 'model_recovery');
+  assert.equal(rows.length, 1, 'foreground recovery row recorded on turn timeline');
+  assert.equal(rows[0].turn_id, 'ui_s1_100_0');
+  assert.equal(rows[0].ts, new Date(rows[0].timestamp).toISOString());
+  assert.equal(rows[0].model_recovery.operation_id, 'tauri-fg-op');
+
+  for (const agentId of ['child-t', 0]) {
+    listeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: { session_id: 's1', error: 'Rate limit exceeded: fixture', model_recovery: { ...foreground, agent_id: agentId } },
+    });
+  }
+  assert.equal(state.turnTimeline.filter(event => event.event === 'model_recovery').length, 1,
+    'child receipts (including agent_id 0) skipped on foreground timeline');
+  const recoveryItems = state.chatItems.filter(item => item?.modelRecovery);
+  assert.equal(recoveryItems.length, 3,
+    'real upsertRecoveryNotice added one foreground and two child notices (agent_id 0 included)');
+  assert.ok(recoveryItems.some(item => item.modelRecovery.agent_id === 0 && item.modelRecovery.state === 'waiting'),
+    'agent_id 0 child notice upserted by the real shared helper');
+});
+
+
+test('Review follow-up: restoreChildRecoveryNotices appends only unmatched recovery notices', () => {
+  const previous = [
+    { type: 'user', text: 'old question' },
+    { type: 'assistant', text: 'old answer' },
+    { text: 'waiting notice', modelRecovery: { agent_id: 'c', state: 'waiting', attempt: 1, max_attempts: 5 } },
+  ];
+  const current = [
+    { type: 'user', text: 'optimistic question' },
+    { type: 'assistant', text: '', streaming: true },
+    { text: 'other notice', modelRecovery: { agent_id: 'd', state: 'waiting', attempt: 1, max_attempts: 5 } },
+  ];
+  const restored = restoreChildRecoveryNotices(previous, current);
+  assert.equal(restored.length, 4, 'prior transcript plus one unmatched recovery notice');
+  assert.equal(restored[0].text, 'old question');
+  assert.equal(restored[1].text, 'old answer');
+  assert.equal(restored[2].modelRecovery.agent_id, 'c');
+  assert.equal(restored[3].modelRecovery.agent_id, 'd');
+  assert.ok(!restored.some(item => item.text === 'optimistic question'), 'optimistic user row must not duplicate');
+});
+
+test('Review follow-up: agent_id 0 is a child in the native lane owning-turn scope', () => {
+  const lane = createNativeLane();
+  applyNativeChatEvent(lane, 'chat:transient_error', {
+    model_recovery: { state: 'waiting', agent_id: 0, attempt: 1, max_attempts: 5, next_retry_at_ms: deadline },
+  }, { language: 'en' });
+  const notice = lane.items.find(item => item.modelRecovery);
+  assert.ok(notice, 'agent_id 0 child notice exists');
+  assert.equal(notice.recoveryTurnId, 'agent:0', 'numeric 0 is a real child agent id');
+  assert.equal(lane.timeline.filter(event => event.event === 'model_recovery').length, 0,
+    'child receipt with agent_id 0 stays off the foreground timeline');
+});
