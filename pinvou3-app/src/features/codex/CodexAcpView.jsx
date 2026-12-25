@@ -57,6 +57,7 @@ import {
   appendNativeSystemItem,
   createNativeLane,
   loadNativeSessionLaneSnapshot,
+  markNativeLaneAuthoritativeReload,
   nativeModelServiceContext,
   projectNativeLane,
   replayNativePendingApprovals,
@@ -2237,6 +2238,12 @@ export function CodexAcpView({
   // 加载并冻结其流式输出。已切走则跳过重载——磁盘已是目标状态，切回时
   // loadSession 自然重注水；notice 补发走 pendingNotice 暂存。
   function guardedReload(sessionId, options = {}) {
+    // Persist the authority requirement on the lane before (and even if) we
+    // skip the immediate reload because the user already switched away: the
+    // next loadSession for this session must still drop truncated turns.
+    if (options.authoritative === true && nativeSessionIdsRef.current.has(sessionId)) {
+      markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+    }
     return activeIdRef.current === sessionId
       ? loadSession(sessionId, options)
       : Promise.resolve(null);
@@ -2269,6 +2276,11 @@ export function CodexAcpView({
     }
     const sessionId = activeId;
     rewindInFlightRef.current = sessionId;
+    // Mark before the backend mutation: a switch-away while rewind/undo is in
+    // flight must not let a later switch-back hydrate non-authoritatively.
+    if (nativeSessionIdsRef.current.has(sessionId)) {
+      markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+    }
     setRewinding(true);
     setRewindError('');
     try {
@@ -2348,6 +2360,9 @@ export function CodexAcpView({
     const sessionId = activeId;
     const reloadOnly = Boolean(entry.reloadFailed);
     rewindUndoInFlightRef.current = sessionId;
+    if (nativeSessionIdsRef.current.has(sessionId)) {
+      markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+    }
     setRewindUndoing(true);
     setRewindUndoError('');
     try {
