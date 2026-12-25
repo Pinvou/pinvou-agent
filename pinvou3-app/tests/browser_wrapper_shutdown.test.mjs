@@ -1076,3 +1076,113 @@ test('queued rejection flooding a full stdout still runs exactly one shutdown pa
     }, bodyError);
   }
 });
+
+test('queued rejection flood fully delivers every rejection once on a draining stdout peer', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+  let bodyError = null;
+
+  try {
+    wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+    await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'flood-drain-shutdown-test', version: '0' },
+    });
+    wrapper.notify('notifications/initialized');
+    const warmUp = await wrapper.requestOnce('warmup-pages', 'tools/call', {
+      name: 'list_pages',
+      arguments: {},
+    });
+    assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
+
+    host.state.deferBeginOperation = true;
+    wrapper.request('flood-drain-blocker', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'flood-drain-blocker' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `flood blocker did not block in begin_agent_operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    // Unlike the paused-peer flood above, stdout keeps being consumed here, so
+    // the periodic yield in the rejection pass must let the protocol write
+    // chain drain each batch: every queued request is rejected exactly once
+    // without ever tripping the 1MB queued backlog cap.
+    const FLOOD_SIZE = 12_000;
+    const floodBatch = [];
+    for (let i = 0; i < FLOOD_SIZE; i += 1) {
+      floodBatch.push({
+        jsonrpc: '2.0',
+        id: `flood-${i}`,
+        method: 'tools/call',
+        params: { name: 'click', arguments: { uid: `flood-${i}` } },
+      });
+    }
+    wrapper.sendBatch(floodBatch);
+    await wrapper.requestOnce('flood-sentinel', 'tools/list', {});
+
+    triggerUpstreamExit(fixture, 7);
+    await waitUntil(
+      () => wrapper.stderrText().includes('"phase":"shutdown-pass-started"'),
+      () => `shutdown pass did not start; stderr: ${wrapper.stderrText().slice(-1000)}`,
+      5_000,
+    );
+    host.releaseDeferredBegins();
+
+    const outcome = await wrapper.waitForClose(20_000);
+    assert.equal(
+      outcome.code,
+      7,
+      `child-exit shutdown without a protocol failure must exit 7; stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+    );
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i,
+    );
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /queued backlog limit|protocol stdout failed/,
+      'a draining peer must never trip the queued backlog cap during the rejection pass',
+    );
+
+    const rejectionsById = new Map();
+    for (const message of wrapper.messages) {
+      if (typeof message?.id === 'string' && /^flood-\d+$/.test(message.id)) {
+        rejectionsById.set(message.id, (rejectionsById.get(message.id) ?? 0) + 1);
+      }
+    }
+    assert.equal(rejectionsById.size, FLOOD_SIZE, 'every flood id must receive a rejection');
+    for (let i = 0; i < FLOOD_SIZE; i += 1) {
+      const responses = wrapper.responsesFor(`flood-${i}`);
+      assert.equal(
+        responses.length,
+        1,
+        `flood id flood-${i} must be rejected exactly once; got ${responses.length}`,
+      );
+      assert.deepEqual(responses[0].error, { code: -32000, message: SHUTTING_DOWN_ERROR });
+    }
+
+    assertCleanNdjsonStdout(wrapper);
+    const passStartedLines = wrapper.stderrText().split(/\r?\n/).filter((line) =>
+      line.includes('"phase":"shutdown-pass-started"')
+    );
+    assert.equal(
+      passStartedLines.length,
+      1,
+      `shutdown body must run exactly one pass on a draining peer; got ${passStartedLines.length}: ${passStartedLines.join(' | ')}`,
+    );
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    await safeCleanup(() => {
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
+  }
+});
