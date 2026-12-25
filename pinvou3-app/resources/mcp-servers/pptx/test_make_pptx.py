@@ -575,6 +575,47 @@ def test_publish_claim_takes_next_free_name():
             assert f.read() == b"previous artifact", "已发布产物不得被覆盖"
 
 
+@case("发布占位: 候选后缀步进有界,到顶优雅失败(make_pptx 转错误 dict)")
+def test_publish_claim_suffix_stepping_is_bounded():
+    # 对抗性占用上限钉。两个变异面:
+    #   - 删除 _PUBLISH_CLAIM_MAX_SUFFIX_STEPS 常量 → patch.object(下方)抛
+    #     AttributeError 立即红;
+    #   - 只删循环内的到顶检查 → 本测试按构造挂死(os.link 永远 EEXIST、循环
+    #     无界),挂死无法在套件内变红 —— 常量存在性断言是变异可见性的兜底,
+    #     运行时防护靠 native runner 的 timeout 判红。
+    assert hasattr(server, "_PUBLISH_CLAIM_MAX_SUFFIX_STEPS"), \
+        "bounded-step 常量被删除:无界步进变异会让下面的测试挂死而非变红"
+    calls = []
+
+    def counting_link(src, dst, *args, **kwargs):
+        calls.append(dst)
+        raise FileExistsError(errno.EEXIST, "occupied")
+
+    with patch.object(server, "_PUBLISH_CLAIM_MAX_SUFFIX_STEPS", 50):
+        with patch.object(os, "link", side_effect=counting_link):
+            with patch.object(os.path, "lexists", return_value=True):
+                # 上限边界:恰好尝试 50 个候选(n=0..49)后到顶抛错,不空转。
+                try:
+                    server._publish_claim("pending", "unused-dir", "result", ".pptx")
+                except OSError as exc:
+                    assert "no free artifact name after 50 candidates" in str(exc), exc
+                else:
+                    raise AssertionError("expected the bounded-step OSError")
+        assert len(calls) == 50, len(calls)
+        # make_pptx 已把该 OSError 转成错误 dict(优雅失败,不炸 handler、不留可见产物)。
+        with patch.object(os, "link", side_effect=counting_link):
+            with patch.object(os.path, "lexists", return_value=True):
+                with tempfile.TemporaryDirectory(dir=_TMP) as art:
+                    with patch.object(server, "_session_artifacts_dir", art):
+                        result = server.make_pptx(
+                            slides=[{"layout": "cover", "title": "上限钉"}],
+                            filename="capped",
+                        )
+                    assert result.get("ok") is False, result
+                    assert "no free artifact name" in result.get("error", ""), result
+                    assert os.listdir(art) == [], os.listdir(art)
+
+
 # ── 4. 9 套主题全渲染 ────────────────────────────────────────────────────
 @case("4. 9 套主题全部能渲染")
 def test_all_themes():

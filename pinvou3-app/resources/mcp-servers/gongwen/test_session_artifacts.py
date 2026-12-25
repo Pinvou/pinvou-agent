@@ -421,6 +421,45 @@ class GongwenStagingGuardTest(_IsolatedTestCase):
             with open(existing, "rb") as handle:
                 self.assertEqual(handle.read(), b"previous artifact", "已发布产物不得被覆盖")
 
+    def test_publish_claim_suffix_stepping_is_bounded(self):
+        # 对抗性占用上限钉。两个变异面:
+        #   - 删除 _PUBLISH_CLAIM_MAX_SUFFIX_STEPS 常量 → patch.object(下方)抛
+        #     AttributeError 立即红;
+        #   - 只删循环内的到顶检查 → 本测试按构造挂死(os.link 永远 EEXIST、循环
+        #     无界),挂死无法在套件内变红 —— 常量存在性断言是变异可见性的兜底,
+        #     运行时防护靠 native runner 的 timeout 判红。
+        self.assertTrue(hasattr(server, "_PUBLISH_CLAIM_MAX_SUFFIX_STEPS"),
+                        "bounded-step 常量被删除:无界步进变异会让下面的测试挂死而非变红")
+        calls = []
+
+        def counting_link(src, dst, *args, **kwargs):
+            calls.append(dst)
+            raise FileExistsError(errno.EEXIST, "occupied")
+
+        with patch.object(server, "_PUBLISH_CLAIM_MAX_SUFFIX_STEPS", 50):
+            with patch.object(os, "link", side_effect=counting_link):
+                with patch.object(os.path, "lexists", return_value=True):
+                    # 上限边界:恰好尝试 50 个候选(n=1..50)后到顶抛错,不空转。
+                    with self.assertRaises(OSError) as ctx:
+                        server._publish_claim("pending", "unused-dir", "result")
+                    self.assertIn(
+                        "no free artifact name after 50 candidates", str(ctx.exception)
+                    )
+        self.assertEqual(len(calls), 50, calls)
+        # make_gongwen 已把该 OSError 转成错误 dict(优雅失败,不炸 handler、
+        # 不留可见产物)。
+        fields = dict(REQUEST["params"]["arguments"])
+        fields.pop("filename")
+        with patch.object(server, "_PUBLISH_CLAIM_MAX_SUFFIX_STEPS", 50):
+            with patch.object(os, "link", side_effect=counting_link):
+                with patch.object(os.path, "lexists", return_value=True):
+                    with tempfile.TemporaryDirectory() as art:
+                        with patch.object(server, "_session_artifacts_dir", art):
+                            result = server.make_gongwen(filename="capped", **fields)
+                        self.assertFalse(result["ok"], result)
+                        self.assertIn("no free artifact name", result["error"], result)
+                        self.assertEqual(os.listdir(art), [], os.listdir(art))
+
     def test_sweep_does_not_follow_symlinked_artifacts_root(self):
         with tempfile.TemporaryDirectory() as root:
             target = os.path.join(root, "outside")

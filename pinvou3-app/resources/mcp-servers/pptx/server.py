@@ -14,6 +14,7 @@ pinvou_pptx —— spec 驱动的本地 PPT 渲染器（Phase A：10 版式 + 3 
 import argparse
 import difflib
 import copy
+import errno
 import json
 import os
 import shutil
@@ -547,10 +548,11 @@ def _inject_thumbnail(pptx_path, jpeg_bytes):
     前端读不到缩略图即回退紧凑图标态。两种模式共用同一次包重写。"""
     import zipfile
     import re
-    # 重写走隐藏临时名(与会话清单/暂存目录的隐藏名约定一致):非会话模式下
-    # pptx_path 直接位于可见产物目录,半途失败不得留下可见的 .tmp 垃圾;finally
-    # 兜底删除,成功 replace 后临时名已不存在,清理是空操作。发布仍是原子
-    # os.replace(同一目录内)。
+    # 重写走隐藏临时名(与会话清单/暂存目录的隐藏名约定一致):pptx_path 总是
+    # 隐藏 stage 里的 pending 文件(make_pptx 的 .pptx-* stage),缩略图临时文件
+    # 与其半途失败都只留在隐藏 stage 内,绝不落到可见产物目录;finally 兜底删除,
+    # 成功 replace 后临时名已不存在,清理是空操作。发布仍是原子 os.replace
+    # (同一目录内)。
     tmp = os.path.join(os.path.dirname(pptx_path), "." + os.path.basename(pptx_path) + ".tmp")
     try:
         with zipfile.ZipFile(pptx_path, "r") as zin:
@@ -647,6 +649,12 @@ def _sanitize_filename(name):
 # intentionally duplicated — every guard/security fix must be applied to BOTH
 # copies (gongwen/server.py). Suffix styles intentionally differ per server's
 # pre-PR convention: pptx 名(1).ext, gongwen 标题 (2).ext.
+# 对抗性占用上限:每个候选名都被永久占据(如攻击者铺满 stem(1..N).ext)时,
+# 后缀步进只烧 CPU、终止性无保证 —— 到顶抛 OSError 交由 make_pptx 的
+# try/except 转成错误 dict,优雅失败而非无限空转。
+_PUBLISH_CLAIM_MAX_SUFFIX_STEPS = 10000
+
+
 def _publish_claim(pending, directory, stem, ext):
     """Publish the staged deck to the first free visible name, never overwriting.
 
@@ -662,10 +670,18 @@ def _publish_claim(pending, directory, stem, ext):
     and the post-open lstat before copying; non-EEXIST errors from os.open
     propagate immediately rather than spinning. Fallback unlinks `pending` after
     a complete copy (and on partial-write failure removes the claimed output);
-    stage cleanup by the caller tolerates a missing pending.
+    stage cleanup by the caller tolerates a missing pending. Known tradeoff: a
+    SIGKILL/OOM mid-copy on a link-less filesystem can leave a partial file under
+    the claimed visible name (never overwrites anything; the next publish takes
+    the next suffix).
     """
     n = 0
     while True:
+        if n >= _PUBLISH_CLAIM_MAX_SUFFIX_STEPS:
+            raise OSError(
+                errno.EEXIST,
+                "no free artifact name after %d candidates" % _PUBLISH_CLAIM_MAX_SUFFIX_STEPS,
+            )
         out = (os.path.join(directory, stem + ext) if n == 0
                else "%s(%d)%s" % (os.path.join(directory, stem), n, ext))
         n += 1

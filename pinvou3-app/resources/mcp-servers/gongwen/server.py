@@ -8,7 +8,7 @@
 写作(文种/话术/序号)由 skill 指导模型产出进字段;此 server 只做确定性套版与校验,
 一个字不改写内容。渲染细节见同目录 gbt9704_styles.py。
 """
-import sys, os, json, re, shutil, stat, tempfile, time, argparse, difflib
+import sys, os, json, re, errno, shutil, stat, tempfile, time, argparse, difflib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gbt9704_styles  # noqa: E402
@@ -180,6 +180,12 @@ def _sanitize_filename(name):
 # intentionally duplicated — every guard/security fix must be applied to BOTH
 # copies (pptx/server.py). Suffix styles intentionally differ per server's
 # pre-PR convention: gongwen 标题 (2).ext, pptx 名(1).ext.
+# 对抗性占用上限:每个候选名都被永久占据(如攻击者铺满 base (2..N).ext)时,
+# 后缀步进只烧 CPU、终止性无保证 —— 到顶抛 OSError 交由 make_gongwen 的
+# try/except 转成错误 dict,优雅失败而非无限空转。
+_PUBLISH_CLAIM_MAX_SUFFIX_STEPS = 10000
+
+
 def _publish_claim(pending, directory, base, ext=".docx"):
     """把隐藏 stage 里的 pending 发布成 directory 下第一个空位的可见名(绝不覆盖)。
 
@@ -190,9 +196,17 @@ def _publish_claim(pending, directory, base, ext=".docx"):
     CreateFile(CREATE_NEW) 会跟随悬空符号链接创建其目标(CPython #160446),故 fallback
     先用 lexists 预检、并在 open 后 lstat 确认是普通文件再拷贝。os.open 的非 EEXIST
     错误(如目录无写权限)直接抛出,不空转。fallback 完整拷贝后删除 pending(半成品失败
-    时同样删除已占用的 out);调用方清理 stage 目录容忍 pending 已删。"""
+    时同样删除已占用的 out);调用方清理 stage 目录容忍 pending 已删。已知取舍:
+    无硬链接文件系统上拷贝中途被 SIGKILL/OOM 杀死,可能在已占用的可见名下留下半个
+    文件(绝不覆盖任何已有文件;下一次发布会取下一个后缀)。"""
     n = 1
     while True:
+        # 后缀号 n 已尝试 n 个候选(n=1 起步):n=CAP+1 时恰好试满 CAP 个候选。
+        if n > _PUBLISH_CLAIM_MAX_SUFFIX_STEPS:
+            raise OSError(
+                errno.EEXIST,
+                "no free artifact name after %d candidates" % _PUBLISH_CLAIM_MAX_SUFFIX_STEPS,
+            )
         out = (os.path.join(directory, base + ext) if n == 1
                else os.path.join(directory, "%s (%d)%s" % (base, n, ext)))
         n += 1
