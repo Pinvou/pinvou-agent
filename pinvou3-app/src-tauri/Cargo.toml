@@ -259,7 +259,7 @@ age = { version = "0.13", default-features = false, features = ["legacy"] }
 # image dependency anymore), input injection via enigo 0.6 (Result-only,
 # Windows/macOS/X11). Both APIs are fully synchronous with unsafe FFI inside; always
 # construct/use/drop them on computer_use's dedicated worker thread.
-xcap = "0.9.8"
+xcap = "0.11.0"
 enigo = "0.6"
 
 # keyring 不再直接依赖 —— 凭证走底座 codewhale-secrets(它内部按平台引 keyring)。
