@@ -8,8 +8,8 @@
 //! 内被调用(飞书/钉钉/企微 ensure_cli),该线程上没有可 `.await` 的异步运行时;
 //! 强行 `block_on` 嵌套运行时会与外层 tauri runtime 冲突,属于 force-fit。故异步
 //! helper 只服务 voice 一路;同步侧收敛为 [`download_verified_blocking`]
-//! 候选循环骨架(#817 B5,原 connectors native_installer 与 marketplace
-//! python_dependencies 各自手写的孪生体),两条路线不合并。
+//! 候选循环骨架(#817 B5),连接器归档与 Python wheel 两条下载车道共用同一实现,
+//! 两条路线不合并。
 //!
 //! 复用 [`crate::platform::hashing::sha256_file`] 做校验,不重复实现 sha256。
 
@@ -145,16 +145,16 @@ pub const ARTIFACT_DOWNLOAD_TOTAL_TIMEOUT: std::time::Duration =
 /// instead of a drifting copy).
 pub const NPM_MIRROR_REGISTRY: &str = "https://registry.npmmirror.com";
 
-/// Redact userinfo (`user:pass@host`) before showing a candidate URL in
-/// logs/errors: users may paste credentials into an acceleration prefix, and
-/// diagnostic output must not leak them. Parse failures must not echo the
-/// original string either — an invalid string may carry mistyped userinfo
-/// (e.g. a `https://user:secret@` concatenation producing an empty host), so
-/// fail closed with a fixed placeholder; such a URL would be skipped at the
-/// HTTPS gate anyway and never requested. Lives in platform so the candidate
-/// download loops of the connectors and marketplace features can share it
-/// (features must not depend on each other), and both must skip candidates
-/// the same way.
+/// Redact userinfo (`user:pass@host`) and sensitive query/fragment values
+/// before showing a candidate URL in logs/errors: users may paste credentials
+/// into an acceleration prefix, and diagnostic output must not leak them.
+/// Parse failures must not echo the original string either — an invalid string
+/// may carry mistyped userinfo (e.g. a `https://user:secret@` concatenation
+/// producing an empty host), so fail closed with a fixed placeholder; such a
+/// URL would be skipped at the HTTPS gate anyway and never requested. Lives in
+/// platform so the candidate download loops of the connectors and marketplace
+/// features can share it (features must not depend on each other), and both
+/// must skip candidates the same way.
 pub(crate) fn redact_url_credentials(url_text: &str) -> String {
     let mut parsed = match reqwest::Url::parse(url_text) {
         Ok(parsed) => parsed,
@@ -164,63 +164,271 @@ pub(crate) fn redact_url_credentials(url_text: &str) -> String {
         let _ = parsed.set_username("");
         let _ = parsed.set_password(None);
     }
-    parsed.to_string()
+    let text = parsed.to_string();
+    redact_url_query_fragment(&text)
 }
 
-/// Round-40 review: free-text form of `redact_url_credentials`. Error
-/// `Display` impls embed the requested URL (`reqwest` prints
-/// `... for url (https://...)`), and the connectors' labels-only aggregation
-/// rule promises never to echo a candidate URL — mirror prefixes can carry
-/// userinfo. Scans the text for embedded `http(s)://` runs (bounded by the
-/// usual delimiters) and redacts userinfo in each; non-URL text passes
-/// through unchanged.
-pub fn redact_url_credentials_in_text(text: &str) -> String {
-    let delimiters = |c: char| {
-        matches!(
-            c,
-            ' ' | '\t' | '\n' | '\r' | ')' | '"' | '\'' | ';' | ',' | '<' | '>'
-        )
-    };
-    let mut result = String::with_capacity(text.len());
-    let mut rest = text;
-    // Round-42 review: take the EARLIEST scheme occurrence, not the first
-    // scheme in list order — `find_map` over `["https://", "http://"]` lets
-    // a later `https://` anywhere in the text win over an earlier
-    // `http://user:pass@…`, pushing that userinfo through unredacted (the
-    // exact input this function exists to scrub: multi-candidate download
-    // error chains embed several URLs).
-    // Round-48 review: match the scheme ASCII-CASE-INSENSITIVELY — a
-    // hand-embedded `HTTPS://user:pass@…` in free text slipped the
-    // case-sensitive scan (the single-URL form never had the hole:
-    // `Url::parse` lowercases the scheme). ASCII-only folding on an
-    // ASCII needle cannot split a multi-byte char, so byte offsets stay
-    // char-boundary safe.
-    while let Some(position) = ["https://", "http://"]
-        .iter()
-        .filter_map(|scheme| find_ascii_case_insensitive(rest, scheme))
-        .min()
-    {
-        let (before, after) = rest.split_at(position);
-        result.push_str(before);
-        let end = after.find(delimiters).unwrap_or(after.len());
-        result.push_str(&redact_url_credentials(&after[..end]));
-        rest = &after[end..];
+fn percent_decode_query_key(key: &str) -> String {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
     }
-    result.push_str(rest);
-    result
+
+    let bytes = key.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded)
+        .to_ascii_lowercase()
+        .replace('-', "_")
 }
 
-/// Byte-offset finder for an ASCII needle in arbitrary text, ASCII-folded:
-/// returns the first position where `needle` occurs regardless of ASCII
-/// case. UTF-8 continuation bytes always have the high bit set and can
-/// never equal an ASCII byte, so a match index is always a char boundary.
-/// `needle` must be non-empty (an empty needle would panic in `windows`):
-/// the only callers pass the non-empty `"https://"` / `"http://"` literals.
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+/// Shared sensitive query/fragment parameter name policy for URL redaction
+/// (pip logs and candidate-download diagnostics): normalized (percent-decoded,
+/// lowercased, `-` folded to `_`) exact names plus compound suffixes covering
+/// cloud presigned URLs, OAuth fields and `*_api_key`/`*_key` shapes.
+pub(crate) fn is_sensitive_query_key(key: &str) -> bool {
+    let normalized = percent_decode_query_key(key.trim_start_matches(['?', '#']));
+    let exact = matches!(
+        normalized.as_str(),
+        "token"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "auth"
+            | "sig"
+            | "credential"
+            | "signature"
+            | "authorization"
+            | "access_key"
+            | "secret_key"
+            | "private_key"
+            | "x_api_key"
+            | "aws_access_key_id"
+            | "aws_secret_access_key"
+    );
+    exact
+        || [
+            "_token",
+            "_secret",
+            "_password",
+            "_signature",
+            "_credential",
+            "_api_key",
+            "_key",
+            "_authorization",
+        ]
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
+}
+
+fn push_redacted_pair(pair: &str, out: &mut String) {
+    match pair.split_once('=') {
+        Some((key, value)) if !value.is_empty() && is_sensitive_query_key(key) => {
+            out.push_str(key);
+            out.push_str("=[REDACTED]");
+        }
+        _ => out.push_str(pair),
+    }
+}
+
+/// Splits query/fragment pairs on `&` always, and on `;` only when the next
+/// segment looks like a new `key=value` pair. A `;` inside a sensitive value
+/// (`token=abc;def`) therefore stays attached to the value and is redacted with
+/// it instead of spilling `def` into the output.
+pub(crate) fn redact_query_pairs(pairs_text: &str) -> String {
+    let mut out = String::with_capacity(pairs_text.len());
+    let mut start = 0;
+    let mut index = 0;
+    while index < pairs_text.len() {
+        let Some(ch) = pairs_text[index..].chars().next() else {
+            break;
+        };
+        let split = if ch == '&' {
+            true
+        } else if ch == ';' {
+            let after = &pairs_text[index + 1..];
+            let next_end = after.find(['&', ';']).unwrap_or(after.len());
+            after[..next_end].contains('=')
+        } else {
+            false
+        };
+        if split {
+            push_redacted_pair(&pairs_text[start..index], &mut out);
+            out.push(ch);
+            start = index + ch.len_utf8();
+        }
+        index += ch.len_utf8();
+    }
+    push_redacted_pair(&pairs_text[start..], &mut out);
+    out
+}
+
+/// Redacts sensitive query and fragment values in a URL path/query/fragment
+/// slice (`[?query][#fragment]`), keeping the URL legible otherwise.
+pub(crate) fn redact_url_query_fragment(path_part: &str) -> String {
+    let fragment_start = path_part.find('#');
+    let before_fragment = match fragment_start {
+        Some(pos) => &path_part[..pos],
+        None => path_part,
+    };
+    let mut out = String::with_capacity(path_part.len());
+    if let Some(query_pos) = before_fragment.find('?') {
+        out.push_str(&before_fragment[..=query_pos]);
+        out.push_str(&redact_query_pairs(&before_fragment[query_pos + 1..]));
+    } else {
+        out.push_str(before_fragment);
+    }
+    if let Some(pos) = fragment_start {
+        out.push('#');
+        out.push_str(&redact_query_pairs(&path_part[pos + 1..]));
+    }
+    out
+}
+
+/// One `http(s)://` span in free text, used by every platform/pip redactor as
+/// the single owner of the scheme-length, authority-delimiter and
+/// rest-delimiter walk.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UrlSpan {
+    pub(crate) start: usize,
+    pub(crate) scheme_end: usize,
+    pub(crate) authority_len: usize,
+    pub(crate) rest_len: usize,
+}
+
+impl UrlSpan {
+    pub(crate) fn end(&self) -> usize {
+        self.scheme_end + self.authority_len + self.rest_len
+    }
+}
+
+fn starts_with_http_scheme(lower: &str) -> bool {
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+fn is_authority_delimiter(ch: char) -> bool {
+    ch == '/' || ch == '?' || ch == '#' || ch.is_whitespace() || matches!(ch, '"' | '<' | '>')
+}
+
+/// Finds the next `http(s)://` span in `text` at or after `cursor`, using
+/// `lower` (`text.to_ascii_lowercase()`) for the case-insensitive scheme
+/// search. The authority ends at a structural delimiter or at an embedded
+/// `http(s)://` (so `https://a,https://user:pass@b` and an acceleration
+/// prefix `https://user:pass@proxy.example/https://user2:pass2@host` become
+/// separately re-scanned spans instead of swallowing the second URL's
+/// credentials). The rest ends at whitespace/angle/quote delimiters or at the
+/// next embedded scheme; apostrophes stay inside the rest so a sensitive
+/// query value like `?token=abc'def` is redacted whole. Bare commas and
+/// semicolons stay inside the span because they are legal in path/query
+/// values; only a following embedded scheme starts a new span.
+pub(crate) fn next_url_span(lower: &str, text: &str, cursor: usize) -> Option<UrlSpan> {
+    let next_http = lower[cursor..].find("http://").map(|pos| cursor + pos);
+    let next_https = lower[cursor..].find("https://").map(|pos| cursor + pos);
+    let start = match (next_http, next_https) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    let scheme_len = if lower[start..].starts_with("https://") {
+        8
+    } else {
+        7
+    };
+    let scheme_end = start + scheme_len;
+    let after_scheme = &text[scheme_end..];
+    let after_scheme_lower = &lower[scheme_end..];
+    let authority_len =
+        after_scheme
+            .char_indices()
+            .find_map(|(index, ch)| {
+                let embedded_scheme =
+                    starts_with_http_scheme(&after_scheme_lower[index..])
+                        && (index == 0
+                            || after_scheme_lower[..index].chars().next_back().is_some_and(
+                                |prev| matches!(prev, ',' | ';' | ')' | '(' | '\'' | '"' | '@'),
+                            ));
+                (is_authority_delimiter(ch) || embedded_scheme).then_some(index)
+            })
+            .unwrap_or(after_scheme.len());
+    let rest = &after_scheme[authority_len..];
+    let rest_lower = &after_scheme_lower[authority_len..];
+    let mut rest_len = rest.len();
+    for (index, ch) in rest.char_indices() {
+        if ch.is_whitespace() || matches!(ch, '"' | '<' | '>') {
+            rest_len = index;
+            break;
+        }
+        if starts_with_http_scheme(&rest_lower[index..]) {
+            rest_len = index;
+            break;
+        }
+    }
+    Some(UrlSpan {
+        start,
+        scheme_end,
+        authority_len,
+        rest_len,
+    })
+}
+
+fn redact_url_span_credentials(span_text: &str) -> String {
+    let lower = span_text.to_ascii_lowercase();
+    let Some(span) = next_url_span(&lower, span_text, 0) else {
+        return span_text.to_string();
+    };
+    let mut out = String::with_capacity(span_text.len());
+    out.push_str(&span_text[..span.scheme_end]);
+    let after_scheme = &span_text[span.scheme_end..];
+    let authority = &after_scheme[..span.authority_len];
+    match authority.rfind('@') {
+        Some(at) => out.push_str(&authority[at + 1..]),
+        None => out.push_str(authority),
+    }
+    out.push_str(&redact_url_query_fragment(
+        &after_scheme[span.authority_len..],
+    ));
+    out
+}
+
+/// Free-text form of [`redact_url_credentials`]: error `Display` impls embed
+/// the requested URL (`reqwest` prints `... for url (https://...)`), and the
+/// connectors' labels-only aggregation rule promises never to echo a candidate
+/// URL — mirror prefixes can carry userinfo. Uses the shared span scanner
+/// (authority password may contain `, ; ) '`; embedded/nested schemes are
+/// re-scanned) and also scrubs sensitive query/fragment values such as
+/// `?X-Amz-Signature=...`; non-URL text passes through unchanged.
+pub fn redact_url_credentials_in_text(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut result = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(span) = next_url_span(&lower, text, cursor) {
+        result.push_str(&text[cursor..span.start]);
+        let span_end = span.end();
+        result.push_str(&redact_url_span_credentials(&text[span.start..span_end]));
+        cursor = span_end;
+    }
+    result.push_str(&text[cursor..]);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -280,6 +488,40 @@ pub(crate) enum BlockingDownloadError {
     },
 }
 
+/// Shared exhausted-candidate summary for the artifact download lanes
+/// (connector archives and Python wheels). `failures` holds one localized
+/// diagnostic per failed candidate; rejected invalid/HTTPS-gate candidates are
+/// included, so the wording says "failed candidate(s)" rather than claiming
+/// each was dialed/attempted. `budget_reason` is present only when the loop
+/// stopped early on total budget exhaustion.
+pub(crate) fn blocked_download_exhausted_summary(
+    subject: &str,
+    no_urls_message: &str,
+    failures: &[String],
+    budget_reason: Option<&str>,
+) -> String {
+    match (failures, budget_reason) {
+        ([], None) => no_urls_message.to_string(),
+        ([], Some(reason)) => format!(
+            "{subject} download failed (0 failed candidate(s); stopped on total budget timeout): {reason}"
+        ),
+        (list, None) => format!(
+            "{subject} download failed ({} failed candidate(s)): {}",
+            list.len(),
+            list.join("; ")
+        ),
+        (list, Some(reason)) => {
+            let mut reasons = list.to_vec();
+            reasons.push(reason.to_string());
+            format!(
+                "{subject} download failed ({} failed candidate(s) before total budget timeout; remaining candidates not tried): {}",
+                list.len(),
+                reasons.join("; ")
+            )
+        }
+    }
+}
+
 /// 同步下载骨架的调用方差异。机制见 [`download_verified_blocking`]。
 pub(crate) struct BlockingArtifactDownload<'a> {
     /// HTTP User-Agent(连接器与 wheel 各有自标识)。
@@ -315,6 +557,12 @@ pub(crate) struct BlockingArtifactDownload<'a> {
 /// and to each body `read()` with a fresh relative clock, so clamping to this
 /// window prevents a late-header stall from inheriting a second full budget.
 const BLOCKING_DOWNLOAD_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Upper bound for a caller-provided blocking total timeout: sane lanes use
+/// seconds to minutes, and clamping keeps the absolute deadline arithmetic in
+/// `download_verified_blocking_inner` from overflowing `Instant`.
+const MAX_BLOCKING_TOTAL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
 
 fn blocking_window_timeout_with_cap(
     remaining: std::time::Duration,
@@ -391,10 +639,31 @@ fn download_verified_blocking_inner(
     idle_cap: std::time::Duration,
     allow_plain_http: bool,
 ) -> Result<String, BlockingDownloadError> {
+    // Clamp pathological caller timeouts so the absolute deadline can never
+    // overflow `Instant::checked_add` (which previously fell into the None arm
+    // and silently disabled the whole-lane deadline).
+    let total_timeout = total_timeout.min(MAX_BLOCKING_TOTAL_TIMEOUT);
     let deadline = std::time::Instant::now().checked_add(total_timeout);
     // reqwest 的 Policy 闭包要求 'static:先把 fn 指针拷出(副本无借用),
     // 闭包内只触这个指针,不借 `spec`。
     let redirect_guard = spec.redirect_guard;
+    // Build one blocking client for the whole candidate loop (building it per
+    // candidate spawned a runtime thread/TLS config for every candidate,
+    // including rejected ones). Per-request `.timeout(window_timeout)` reflects
+    // each candidate's remaining budget and the idle ceiling; reqwest's
+    // blocking Response re-arms that window per body read, so an actively
+    // streaming large artifact is never killed by one fixed total cap.
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::custom(
+            move |attempt| match redirect_guard(attempt.previous().len(), attempt.url()) {
+                Some(reason) => attempt.error(reason),
+                None => attempt.follow(),
+            },
+        ))
+        .user_agent(spec.user_agent)
+        .build()
+        .map_err(|e| BlockingDownloadError::ClientBuild(e.to_string()))?;
 
     let mut failures: Vec<String> = Vec::new();
     let mut budget_reason: Option<String> = None;
@@ -420,24 +689,6 @@ fn download_verified_blocking_inner(
             None => total_timeout,
         };
         let window_timeout = blocking_window_timeout_with_cap(remaining, idle_cap);
-        // Build the client per candidate so its reqwest window timeout reflects
-        // this candidate's remaining budget and the idle ceiling.
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(
-                remaining
-                    .min(std::time::Duration::from_secs(15))
-                    .max(std::time::Duration::from_millis(1)),
-            )
-            .timeout(window_timeout)
-            .redirect(reqwest::redirect::Policy::custom(
-                move |attempt| match redirect_guard(attempt.previous().len(), attempt.url()) {
-                    Some(reason) => attempt.error(reason),
-                    None => attempt.follow(),
-                },
-            ))
-            .user_agent(spec.user_agent)
-            .build()
-            .map_err(|e| BlockingDownloadError::ClientBuild(e.to_string()))?;
 
         // 无效候选(mistyped 环境变量前缀、非 HTTPS 等)只跳过并记录,不整次
         // 失败:镜像/官方源 fallback 不被单条坏候选拖垮。
@@ -456,7 +707,7 @@ fn download_verified_blocking_inner(
                 continue;
             }
         };
-        match download_one_verified(&client, &url, spec, destination, deadline) {
+        match download_one_verified(&client, &url, spec, destination, deadline, window_timeout) {
             Ok(()) => return Ok(url_text.clone()),
             Err(failure) => {
                 // 非默认端口写进前缀,同主机多候选在错误里可区分。
@@ -489,9 +740,11 @@ fn download_one_verified(
     spec: &BlockingArtifactDownload<'_>,
     destination: &Path,
     deadline: Option<std::time::Instant>,
+    window_timeout: std::time::Duration,
 ) -> Result<(), BlockingDownloadFailure> {
     let response = client
         .get(url.clone())
+        .timeout(window_timeout)
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
         .map_err(|e| {
@@ -503,7 +756,7 @@ fn download_one_verified(
     {
         return Err(BlockingDownloadFailure::TooLarge);
     }
-    let mut reader = response.take(spec.max_bytes + 1);
+    let mut reader = response.take(spec.max_bytes.saturating_add(1));
     persist_verified_download_with_sync(
         &mut reader,
         destination,
@@ -617,8 +870,10 @@ where
 /// (声明在 `File` 之前,Windows 上句柄未关闭时 remove 会失败);成功 rename
 /// 后 `disarm`。
 ///
-/// `deadline` is the absolute cutoff for the whole body copy (`None` leaves
-/// callers' existing per-operation bounds unchanged).
+/// `deadline` is the absolute cutoff for the download and its verify/finalize
+/// tail (`None` leaves callers' existing per-operation bounds unchanged): it is
+/// checked before every body chunk and again before sync, hash and the atomic
+/// promote, so an expired lane budget never finalizes a file.
 pub(crate) fn persist_verified_download_with_sync<R, S>(
     reader: &mut R,
     destination: &Path,
@@ -635,16 +890,27 @@ where
     let partial = destination.with_extension(part_extension);
     let _ = std::fs::remove_file(&partial);
     let mut guard = PartGuard::new(&partial);
+    let check_deadline = || -> Result<(), BlockingDownloadFailure> {
+        if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+            return Err(BlockingDownloadFailure::ReadBody(
+                "download body read timed out: total timeout budget exceeded".to_string(),
+            ));
+        }
+        Ok(())
+    };
     let copied = (|| -> Result<u64, BlockingDownloadFailure> {
         let mut file = File::create(&partial)
             .map_err(|e| BlockingDownloadFailure::CreatePart(e.to_string()))?;
         let copied = copy_with_deadline(reader, &mut file, deadline, max_bytes)?;
+        check_deadline()?;
         sync(&file).map_err(|e| BlockingDownloadFailure::SyncPart(e.to_string()))?;
+        check_deadline()?;
         Ok(copied)
     })()?;
     if copied > max_bytes {
         return Err(BlockingDownloadFailure::TooLarge);
     }
+    check_deadline()?;
     let actual = crate::platform::hashing::sha256_file(&partial)
         .map_err(|e| BlockingDownloadFailure::HashRead(e.to_string()))?;
     if actual != expected_sha256 {
@@ -653,6 +919,7 @@ where
             actual,
         });
     }
+    check_deadline()?;
     if destination.exists() {
         std::fs::remove_file(destination)
             .map_err(|e| BlockingDownloadFailure::ReplaceDest(e.to_string()))?;
@@ -1429,6 +1696,121 @@ mod tests {
         );
     }
 
+    /// Shared span scanner: authority passwords may contain commas/semicolons
+    /// (the old delimiter cut leaked their suffix), embedded/nested schemes are
+    /// re-scanned, and sensitive query/fragment values (presigned URLs included)
+    /// are scrubbed.
+    #[test]
+    fn redact_in_text_handles_password_delimiters_nested_urls_and_sensitive_queries() {
+        let comma_password =
+            redact_url_credentials_in_text("https://alice:pa,ssword@mirror.example/x");
+        assert!(!comma_password.contains("ssword"), "{comma_password}");
+        assert!(
+            !comma_password.contains("<invalid URL>"),
+            "{comma_password}"
+        );
+        assert!(
+            comma_password.contains("https://mirror.example/x"),
+            "{comma_password}"
+        );
+
+        let nested = redact_url_credentials_in_text(
+            "failed https://user:p@a;https://user2:p2@b and https://host/x?next=https://user3:p3@c",
+        );
+        for forbidden in ["user:p", "user2:p2", "user3:p3"] {
+            assert!(!nested.contains(forbidden), "{nested}");
+        }
+
+        let presigned = redact_url_credentials_in_text(
+            "GET https://bucket.example/file?X-Amz-Signature=secretsig&X-Amz-Credential=credvalue&part=1 failed",
+        );
+        assert!(!presigned.contains("secretsig"), "{presigned}");
+        assert!(!presigned.contains("credvalue"), "{presigned}");
+        assert!(
+            presigned.contains("X-Amz-Signature=[REDACTED]"),
+            "{presigned}"
+        );
+        assert!(
+            presigned.contains("X-Amz-Credential=[REDACTED]"),
+            "{presigned}"
+        );
+        assert!(
+            presigned.contains("part=1"),
+            "benign query pairs must survive: {presigned}"
+        );
+
+        let fragment = redact_url_credentials_in_text("https://host/x#?token=fragsecret");
+        assert!(!fragment.contains("fragsecret"), "{fragment}");
+
+        let semicolon_value = redact_url_credentials_in_text("https://host/x?token=abc;defsecret");
+        assert!(!semicolon_value.contains("defsecret"), "{semicolon_value}");
+    }
+
+    #[test]
+    fn redact_url_credentials_scrubs_sensitive_query_values() {
+        let redacted = redact_url_credentials(
+            "https://bucket.example/file?X-Amz-Signature=secretsig&X-Amz-Credential=credvalue",
+        );
+        assert!(!redacted.contains("secretsig"), "{redacted}");
+        assert!(!redacted.contains("credvalue"), "{redacted}");
+        assert!(
+            redacted.contains("X-Amz-Signature=[REDACTED]"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("X-Amz-Credential=[REDACTED]"),
+            "{redacted}"
+        );
+    }
+
+    /// Candidate 1 fails (connection refused), candidate 2 succeeds: the loop
+    /// must advance to the next candidate (the TUNA-style fallback shape).
+    #[test]
+    fn blocking_loop_falls_back_to_next_candidate_after_a_failure() {
+        let (served_url, server) = serve_once(b"hello world".to_vec());
+        let dir = scratch_dir("blocking_fallback");
+        let destination = dir.join("payload.bin");
+        let candidates = vec![
+            "https://127.0.0.1:9/payload".to_string(),
+            served_url.clone(),
+        ];
+        let result = download_verified_blocking_with_options(
+            &blocking_spec(HELLO_SHA, 1024 * 1024),
+            &candidates,
+            &destination,
+            &test_localize,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(5),
+            true,
+        );
+        server.join().unwrap();
+        assert_eq!(result.expect("second candidate must succeed"), served_url);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"hello world");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `max_bytes == u64::MAX` (the async sibling's "no limit" sentinel) must
+    /// not overflow `max_bytes + 1` when taking the response body.
+    #[test]
+    fn blocking_download_accepts_u64_max_max_bytes_without_overflow() {
+        let (served_url, server) = serve_once(b"hello world".to_vec());
+        let dir = scratch_dir("blocking_u64_max");
+        let destination = dir.join("payload.bin");
+        let result = download_verified_blocking_with_options(
+            &blocking_spec(HELLO_SHA, u64::MAX),
+            &[served_url],
+            &destination,
+            &test_localize,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(5),
+            true,
+        );
+        server.join().unwrap();
+        result.expect("u64::MAX max_bytes must be accepted without overflow");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"hello world");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // -------------------------------------------------------------------------
     // 同步候选下载骨架(#817 B5):persist 层走注入 reader/sync(与 wheel 侧
     // 测试同一 seam),候选循环层走 HTTPS 门与连接拒绝聚合(本地 fixture 是
@@ -1626,6 +2008,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The absolute deadline is re-checked after the body copy and before the
+    /// atomic promote: an expired budget must never finalize a verified file.
+    #[test]
+    fn persist_deadline_expired_during_sync_rejects_without_promoting() {
+        let dir = scratch_dir("persist_deadline_finalize");
+        let destination = dir.join("payload.bin");
+        let started = std::time::Instant::now();
+        let result = persist_verified_download_with_sync(
+            &mut Cursor::new(b"hello world"),
+            &destination,
+            HELLO_SHA,
+            1024 * 1024,
+            "part-blocktest",
+            |_file| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Ok(())
+            },
+            Some(started + std::time::Duration::from_millis(50)),
+        );
+        match result {
+            Err(BlockingDownloadFailure::ReadBody(text)) => {
+                assert!(text.contains("timed out"), "{text}")
+            }
+            other => panic!("expected a deadline ReadBody failure, got {other:?}"),
+        }
+        assert!(!destination.exists(), "expired deadline must not promote");
+        assert!(!destination.with_extension("part-blocktest").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 候选循环:非 HTTPS/无效候选被门拦下(脱敏进聚合、不整次失败),
     /// 全败时返回 Exhausted 且汇总条数等于候选数;`.part` 不曾创建。
     /// 带 userinfo 的候选必须两个环节都被脱敏(门拒文本与 reqwest 错误文本
@@ -1707,7 +2119,14 @@ mod tests {
         let dir = scratch_dir("request_redact");
         let destination = dir.join("payload.bin");
         let spec = blocking_spec(HELLO_SHA, 1024 * 1024);
-        let result = download_one_verified(&client, &url, &spec, &destination, None);
+        let result = download_one_verified(
+            &client,
+            &url,
+            &spec,
+            &destination,
+            None,
+            std::time::Duration::from_secs(60),
+        );
         server.join().unwrap();
         match result {
             Err(BlockingDownloadFailure::Request(text)) => {
@@ -1897,6 +2316,7 @@ mod tests {
             &spec,
             &destination,
             Some(started + std::time::Duration::from_millis(300)),
+            std::time::Duration::from_secs(5),
         );
         let elapsed = started.elapsed();
         stop.store(true, Ordering::Relaxed);
@@ -2001,7 +2421,7 @@ mod tests {
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(std::time::Duration::from_millis(100));
             if stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n")
                 .is_err()
@@ -2025,8 +2445,8 @@ mod tests {
             &candidates,
             &destination,
             &test_localize,
-            std::time::Duration::from_millis(1000),
-            std::time::Duration::from_millis(350),
+            std::time::Duration::from_millis(2000),
+            std::time::Duration::from_millis(400),
             true,
         );
         let elapsed = started.elapsed();
@@ -2034,7 +2454,7 @@ mod tests {
         server.join().unwrap();
 
         assert!(
-            elapsed < std::time::Duration::from_millis(900),
+            elapsed < std::time::Duration::from_millis(1200),
             "body read must time out on the capped idle window rather than a fresh full budget window (took {elapsed:?})"
         );
         let Err(BlockingDownloadError::Exhausted { failures, .. }) = result else {

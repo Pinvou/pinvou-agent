@@ -790,7 +790,7 @@ fn aws_key_shape(trimmed: &str, prefix: &str) -> bool {
             .is_some_and(|tail| tail.chars().all(|c| !c.is_ascii_alphanumeric()))
 }
 
-fn is_secret_like(value: &str) -> bool {
+fn is_known_secret_shape(value: &str) -> bool {
     let trimmed = value.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';');
     if trimmed.len() < 8 {
         return false;
@@ -832,9 +832,67 @@ fn is_secret_like(value: &str) -> bool {
         // review: the family claimed Slack shapes but skipped it).
         || lower.starts_with("xoxr-")
         || lower.starts_with("xapp-")
-        || (trimmed.len() >= 24
-            && trimmed.chars().any(|c| c.is_ascii_digit())
-            && trimmed.chars().any(|c| c.is_ascii_alphabetic()))
+}
+
+/// The generic length+digit heuristic (a >=24-char word with both a digit and
+/// a letter) is appropriate for short credential-bearing error fields, but far
+/// too blunt for diagnostic logs: it redacts package specs
+/// (`opencv-python-headless==4.10.0.84`), wheel filenames and traceback paths.
+fn is_generic_secret_like(value: &str) -> bool {
+    let trimmed = value.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';');
+    trimmed.len() >= 24
+        && trimmed.chars().any(|c| c.is_ascii_digit())
+        && trimmed.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+fn is_secret_like(value: &str) -> bool {
+    is_known_secret_shape(value) || is_generic_secret_like(value)
+}
+
+/// Like [`redact_secret`], but applies only fixed-prefix/shape and `Bearer`
+/// token rules (never the generic length+digit heuristic), and tokenizes on
+/// punctuation boundaries too so a secret glued after a delimiter — e.g.
+/// `https://host/simple,ghp_...` — is still caught. Intended for diagnostic
+/// text (pip output) where ordinary package names, wheel filenames and paths
+/// must stay legible; use [`redact_secret`] for credential-bearing error
+/// fields that need the broad fallback.
+pub(crate) fn redact_secret_known_shapes(input: &str) -> String {
+    fn is_boundary(ch: char) -> bool {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                ',' | ';' | '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+    }
+
+    let mut output = String::with_capacity(input.len());
+    let mut word_start: Option<usize> = None;
+    let mut redact_next = false;
+    let flush = |word: &str, output: &mut String, redact_next: &mut bool| {
+        if *redact_next || is_known_secret_shape(word) {
+            output.push_str("[REDACTED]");
+            *redact_next = false;
+        } else {
+            output.push_str(word);
+            *redact_next = word
+                .trim_matches(|character: char| matches!(character, '"' | '\'' | ',' | ';' | ':'))
+                .eq_ignore_ascii_case("bearer");
+        }
+    };
+    for (index, ch) in input.char_indices() {
+        if is_boundary(ch) {
+            if let Some(start) = word_start.take() {
+                flush(&input[start..index], &mut output, &mut redact_next);
+            }
+            output.push(ch);
+        } else if word_start.is_none() {
+            word_start = Some(index);
+        }
+    }
+    if let Some(start) = word_start {
+        flush(&input[start..], &mut output, &mut redact_next);
+    }
+    output
 }
 
 #[cfg(test)]
