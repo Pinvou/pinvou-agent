@@ -1691,12 +1691,13 @@ pub async fn rebind_workspace_root(
         // fence: a blanket `map_err` on the publish closure would strip the
         // typed population back off the failure.
         crate::features::assistant::pending_approvals::commit_rebind_publication(
-            || {
-                agents
-                    .rebind_workspace_prefix(&from_for_agents, &to_for_agents)
-            },
+            || agents.rebind_workspace_prefix(&from_for_agents, &to_for_agents),
             |outcome| match outcome {
-                Ok(outcome) => outcome.affected.iter().map(|(sid, _)| sid.clone()).collect(),
+                Ok(outcome) => outcome
+                    .affected
+                    .iter()
+                    .map(|(sid, _)| sid.clone())
+                    .collect(),
                 Err(error) => error
                     .downcast_ref::<crate::features::codex_acp::RebindPrefixError>()
                     .map(|typed| {
