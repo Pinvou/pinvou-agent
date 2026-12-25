@@ -25,7 +25,7 @@ const bridgeDir = path.join(here, '..', 'src', 'platform', 'tauri', 'bridge');
 function loadSessionsFeature(overrides) {
   const root = { PinvouModelRecovery: { isActiveChildRecoveryNotice } };
   const src = fs.readFileSync(path.join(bridgeDir, 'sessions.js'), 'utf8');
-  vm.runInNewContext(fs.readFileSync(path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js'), 'utf8') + '\n' + src, { window: root, globalThis: root, setTimeout, clearTimeout });
+  vm.runInNewContext(fs.readFileSync(path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js'), 'utf8') + '\n' + src, { window: root, globalThis: root, setTimeout, clearTimeout, console });
   const factory = root.__PINVOU_TAURI_BRIDGE_FEATURES__.sessions;
   const state = {
     activeSessionId: null,
@@ -39,6 +39,8 @@ function loadSessionsFeature(overrides) {
     composerDraft: '',
     pendingDraftMultiAgent: false,
     scheduledRunContext: null,
+    compactingSessions: {},
+    compactionStarts: {},
     scheduledTaskPendingGuide: null,
     mountedCollections: [],
     mountedCollectionsRevision: 0,
@@ -67,8 +69,11 @@ function loadSessionsFeature(overrides) {
     invoke(name, args) {
       calls.invoke.push(name);
       if (deferreds[name] && deferreds[name].promise) return deferreds[name].promise;
+      if (name === 'list_sessions') return Promise.resolve([...state.sessions]);
+      if (name === 'list_archived_sessions') return Promise.resolve([...state.archivedSessions]);
       return Promise.resolve({});
     },
+    purgeSessionBuffer(id) { delete sessionStates[id]; },
     runSyncOnSession(sid, fn) { fn(); },
     persistMessagesFor() {},
     resetPendingAssistant() {},
@@ -84,7 +89,9 @@ function loadSessionsFeature(overrides) {
     clearScheduledTaskSelection() {},
     invalidateScheduledRecentRunsForSession() {},
     refreshHistoryListForRun() { return Promise.resolve(); },
-    turnUsageDirty: false,
+    turnUsageDirty: {},
+    evictedSessionDrafts: {},
+    loadWorkingSetFrom() {},
     basename(p) { return String(p || '').split('/').pop(); },
     isAbsPath() { return false; },
     filterSessionArtifacts(list) { return list; },
@@ -236,4 +243,262 @@ test('archiveSession（scheduled run）：归档失败且无导航 → active/co
   assert.equal(await p, false);
   assert.equal(rt.state.activeSessionId, 'sched-run-1', '无新导航时成对回滚');
   assert.deepEqual(rt.state.scheduledRunContext, { sessionId: 'sched-run-1' });
+});
+
+test('archiveSession（scheduled run）：归档 Err 无淘汰事件、runs 磁盘真值无此 id → 不拽回 ghost，不复活行', async () => {
+  // 半提交归档 Err 的形态：session:deleted 未送达，但 runs 回读（定时运行
+  // 会话的磁盘真值，refreshHistoryList 只管普通会话）里该 id 已消失——
+  // 与普通会话分支的 ghost 守卫同源：回滚不得把 ghost id 拽回
+  // active/scheduledRunContext，乐观回滚的 recentRuns 行也不得复活。
+  const rt = loadSessionsFeature({
+    loadScheduledTaskRecentRuns() {
+      rt.state.scheduledTaskRecentRuns = [];
+      return Promise.resolve([]);
+    },
+  });
+  rt.state.activeSessionId = 'sched-run-1';
+  rt.state.scheduledRunContext = { sessionId: 'sched-run-1' };
+  rt.state.scheduledTaskRecentRuns = [{ sessionId: 'sched-run-1', runId: 'run-1' }];
+  const set = rt.defer('set_session_archived');
+  const p = rt.api.archiveSession('sched-run-1');
+  await new Promise(r => { setTimeout(r, 0); });
+  set.reject(new Error('backend down'));
+  assert.equal(await p, false);
+  assert.equal(rt.state.activeSessionId, null, '磁盘真值已无此 id，回滚不得留下 ghost activeSessionId');
+  assert.equal(rt.state.scheduledRunContext, null, 'ghost id 的 scheduledRunContext 不得成对复活');
+  assert.deepEqual(rt.state.scheduledTaskRecentRuns, [], '已消失会话的 recentRuns 行不得复活');
+});
+
+// ── retention_evicted consumption and half-committed Err disk-truth refresh (PR #1025 review) ──
+
+test('toggleSessionPinned：unpin 返回 retention_evicted → 调用删除清理（列表/缓冲/监听器）', async () => {
+  const deleted = [];
+  const rt = loadSessionsFeature({
+    invoke(name) {
+      if (name === 'set_session_pinned') return Promise.resolve({ id: 'chat-a', action: 'unpinned', retention_evicted: true });
+      if (name === 'list_sessions') return Promise.resolve([{ id: 'chat-a', pinned: false }]);
+      return Promise.resolve([]);
+    },
+  });
+  rt.api.onSessionDeleted(id => deleted.push(id));
+  rt.state.sessions = [{ id: 'chat-a', pinned: true }];
+  rt.sessionStates['chat-a'] = { loadedFromDisk: true, messages: [] };
+  await rt.api.toggleSessionPinned('chat-a', false);
+  assert.equal(rt.state.sessions.length, 0, 'retention 淘汰后即使刷新拿到旧行也须从本地移除');
+  assert.equal(rt.sessionStates['chat-a'], undefined, '会话缓冲须清理');
+  assert.deepEqual(deleted, ['chat-a']);
+});
+
+test('toggleSessionPinned：未发生 retention_evicted → 不触发删除清理', async () => {
+  const deleted = [];
+  const rt = loadSessionsFeature({
+    invoke(name) {
+      if (name === 'set_session_pinned') return Promise.resolve({ id: 'chat-a', action: 'unpinned' });
+      if (name === 'list_sessions') return Promise.resolve([{ id: 'chat-a', pinned: false }]);
+      return Promise.resolve([]);
+    },
+  });
+  rt.api.onSessionDeleted(id => deleted.push(id));
+  rt.state.sessions = [{ id: 'chat-a', pinned: true }];
+  await rt.api.toggleSessionPinned('chat-a', false);
+  assert.equal(rt.state.sessions.length, 1);
+  assert.deepEqual(deleted, []);
+});
+
+test('archiveSession：archive 返回 retention_evicted → 调用删除清理', async () => {
+  const deleted = [];
+  const rt = loadSessionsFeature({
+    invoke(name) {
+      if (name === 'set_session_archived') return Promise.resolve({ id: 'chat-a', action: 'archived', retention_evicted: true });
+      // Stale rows from a racing backend snapshot: applyDeletedSession must
+      // still remove them from both lists and purge the session buffer.
+      if (name === 'list_sessions') return Promise.resolve([{ id: 'chat-a', pinned: false }]);
+      if (name === 'list_archived_sessions') return Promise.resolve([{ id: 'chat-a', archived: true }]);
+      return Promise.resolve([]);
+    },
+  });
+  rt.api.onSessionDeleted(id => deleted.push(id));
+  rt.state.sessions = [{ id: 'chat-a', pinned: true }];
+  rt.state.archivedSessions = [];
+  rt.sessionStates['chat-a'] = { loadedFromDisk: true, messages: [{ role: 'user', text: 'old' }] };
+  assert.equal(await rt.api.archiveSession('chat-a'), true);
+  assert.equal(rt.state.sessions.length, 0, 'refreshed stale row must be removed');
+  assert.equal(rt.state.archivedSessions.length, 0, 'refreshed archived stale row must be removed');
+  assert.equal(rt.sessionStates['chat-a'], undefined, 'session buffer must be purged');
+  assert.deepEqual(deleted, ['chat-a']);
+});
+
+test('archiveSession：半落盘淘汰 Err → catch 回滚后按磁盘真值刷新移除幽灵会话', async () => {
+  let listCalls = 0;
+  const rt = loadSessionsFeature({
+    invoke(name) {
+      if (name === 'set_session_archived') return Promise.reject(new Error('hidden persist failed; retention evicted'));
+      if (name === 'list_sessions') { listCalls += 1; return Promise.resolve([]); }
+      return Promise.resolve([]);
+    },
+  });
+  rt.state.sessions = [{ id: 'chat-a', title: 'A' }];
+  rt.state.activeSessionId = 'chat-a';
+  assert.equal(await rt.api.archiveSession('chat-a'), false);
+  assert.ok(listCalls > 0, 'archive Err 后必须刷新历史列表以对齐磁盘真值');
+  assert.equal(rt.state.sessions.length, 0, '磁盘已删除的记录不得因本地回滚复活');
+  assert.equal(rt.state.activeSessionId, null, '回滚不得留下指向已删除会话的幽灵 activeSessionId');
+});
+
+
+test('archiveSession：session:deleted 先于 Err 到达 → 不回滚复活已删会话 activeSessionId/缓冲', async () => {
+  let rejectArchive;
+  const listeners = {};
+  const box = { rt: null };
+  const rt = loadSessionsFeature({
+    listen(name, cb) {
+      listeners[name] = cb;
+      return Promise.resolve(() => {});
+    },
+    purgeSessionBuffer(id) {
+      delete box.rt.sessionStates[id];
+      if (box.rt.state.activeSessionId === id) box.rt.state.activeSessionId = null;
+    },
+    invoke(name) {
+      if (name === 'set_session_archived') {
+        return new Promise((_resolve, reject) => { rejectArchive = reject; });
+      }
+      if (name === 'list_sessions') return Promise.resolve([]);
+      if (name === 'list_archived_sessions') return Promise.resolve([]);
+      return Promise.resolve({});
+    },
+  });
+  box.rt = rt;
+  rt.state.sessions = [{ id: 'chat-a', title: 'A' }];
+  rt.state.activeSessionId = 'chat-a';
+  const pending = rt.api.archiveSession('chat-a');
+  assert.ok(rejectArchive, 'set_session_archived invoke must be in flight');
+  listeners['session:deleted']({ payload: { id: 'chat-a' } });
+  assert.equal(rt.state.activeSessionId, null);
+  rejectArchive(new Error('hidden persist failed; retention evicted'));
+  assert.equal(await pending, true, 'evicted session archive outcome is already landed on disk');
+  assert.equal(rt.state.activeSessionId, null, 'activeSessionId 不得被 Err 回滚拽回已删除会话');
+  assert.equal(rt.state.sessions.length, 0);
+  assert.equal(rt.state.archivedSessions.length, 0);
+  assert.equal(rt.sessionStates['chat-a'], undefined, '已删除会话不得重建空缓冲');
+});
+
+test('archiveSession（scheduled run）：session:deleted 先于 Err → 不复活 active/context/recentRuns', async () => {
+  let rejectArchive;
+  const listeners = {};
+  const box = { rt: null };
+  const rt = loadSessionsFeature({
+    listen(name, cb) {
+      listeners[name] = cb;
+      return Promise.resolve(() => {});
+    },
+    purgeSessionBuffer(id) {
+      delete box.rt.sessionStates[id];
+      if (box.rt.state.activeSessionId === id) box.rt.state.activeSessionId = null;
+    },
+    invoke(name) {
+      if (name === 'set_session_archived') {
+        return new Promise((_resolve, reject) => { rejectArchive = reject; });
+      }
+      if (name === 'list_sessions') return Promise.resolve([]);
+      if (name === 'list_archived_sessions') return Promise.resolve([]);
+      return Promise.resolve({});
+    },
+  });
+  box.rt = rt;
+  rt.state.scheduledTaskRecentRuns = [{ sessionId: 'sched-run-1', title: 'run' }];
+  rt.state.activeSessionId = 'sched-run-1';
+  rt.state.scheduledRunContext = { sessionId: 'sched-run-1' };
+  const pending = rt.api.archiveSession('sched-run-1');
+  assert.ok(rejectArchive);
+  listeners['session:deleted']({ payload: { id: 'sched-run-1' } });
+  rejectArchive(new Error('hidden persist failed; retention evicted'));
+  assert.equal(await pending, true);
+  assert.equal(rt.state.activeSessionId, null);
+  assert.equal(rt.state.scheduledRunContext, null);
+  assert.deepEqual(rt.state.scheduledTaskRecentRuns, []);
+  assert.equal(rt.sessionStates['sched-run-1'], undefined);
+});
+
+test('archiveSession（非列表会话）：confirmed eviction 事件先于 Err → 返回 true 并清理缓冲', async () => {
+  let rejectArchive;
+  const listeners = {};
+  const box = { rt: null };
+  const rt = loadSessionsFeature({
+    listen(name, cb) {
+      listeners[name] = cb;
+      return Promise.resolve(() => {});
+    },
+    purgeSessionBuffer(id) {
+      delete box.rt.sessionStates[id];
+      if (box.rt.state.activeSessionId === id) box.rt.state.activeSessionId = null;
+    },
+    invoke(name) {
+      if (name === 'set_session_archived') {
+        return new Promise((_resolve, reject) => { rejectArchive = reject; });
+      }
+      if (name === 'list_sessions') return Promise.resolve([]);
+      if (name === 'list_archived_sessions') return Promise.resolve([]);
+      return Promise.resolve({});
+    },
+  });
+  box.rt = rt;
+  rt.state.activeSessionId = 'codex-1';
+  rt.state.archivedSessions = [{ id: 'codex-1', title: 'C' }];
+  rt.sessionStates['codex-1'] = { loadedFromDisk: true, messages: [] };
+  const pending = rt.api.archiveSession('codex-1');
+  assert.ok(rejectArchive, 'set_session_archived invoke must be in flight');
+  listeners['session:deleted']({ payload: { id: 'codex-1' } });
+  rejectArchive(new Error('hidden persist failed; retention evicted'));
+  assert.equal(await pending, true, 'confirmed eviction archive outcome is already landed on disk');
+  assert.equal(rt.state.activeSessionId, null, 'activeSessionId 不得被 Err 回滚拽回已删除会话');
+  assert.equal(rt.state.archivedSessions.length, 0);
+  assert.equal(rt.sessionStates['codex-1'], undefined, '已删除会话不得重建缓冲');
+});
+
+test('archiveSession（非列表会话）：归档失败且无淘汰事件 → 刷新后返回 false', async () => {
+  let listCalls = 0;
+  const rt = loadSessionsFeature({
+    invoke(name) {
+      if (name === 'set_session_archived') return Promise.reject(new Error('backend down'));
+      if (name === 'list_sessions') { listCalls += 1; return Promise.resolve([]); }
+      if (name === 'list_archived_sessions') return Promise.resolve([]);
+      return Promise.resolve({});
+    },
+  });
+  rt.state.archivedSessions = [{ id: 'codex-1', title: 'C' }];
+  assert.equal(await rt.api.archiveSession('codex-1'), false);
+  assert.ok(listCalls > 0, 'archive Err 后必须刷新历史列表以对齐磁盘真值');
+  assert.equal(rt.state.archivedSessions.length, 0, '本地归档列表须与磁盘刷新结果对齐');
+});
+
+test('session:list_changed retention_evicted → 非发起客户端清理已淘汰 active 会话缓冲', async () => {
+  const listeners = {};
+  const box = { rt: null };
+  const rt = loadSessionsFeature({
+    listen(name, cb) {
+      listeners[name] = cb;
+      return Promise.resolve(() => {});
+    },
+    purgeSessionBuffer(id) {
+      delete box.rt.sessionStates[id];
+      if (box.rt.state.activeSessionId === id) box.rt.state.activeSessionId = null;
+    },
+  });
+  box.rt = rt;
+  rt.state.sessions = [{ id: 'chat-a', title: 'A' }];
+  rt.state.activeSessionId = 'chat-a';
+  rt.sessionStates['chat-a'] = { messages: [{ role: 'user', text: 'old' }] };
+  assert.ok(listeners['session:list_changed'], 'session:list_changed listener registered');
+  await listeners['session:list_changed']({ payload: { id: 'chat-a', action: 'archived', retention_evicted: true } });
+  assert.equal(rt.state.activeSessionId, null);
+  assert.equal(rt.state.sessions.length, 0);
+  assert.equal(rt.sessionStates['chat-a'], undefined);
+  // Non-eviction list_changed events must not delete buffers.
+  rt.state.sessions = [{ id: 'chat-b' }];
+  rt.state.activeSessionId = 'chat-b';
+  rt.sessionStates['chat-b'] = { messages: [] };
+  await listeners['session:list_changed']({ payload: { id: 'chat-b', action: 'renamed' } });
+  assert.equal(rt.state.activeSessionId, 'chat-b');
+  assert.ok(rt.sessionStates['chat-b']);
 });

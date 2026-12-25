@@ -6757,6 +6757,10 @@ fn rewind_truncates_at_turn_boundary_with_interleaved_tool_results() {
         transcript_revision(&kept).expect("kept revision")
     );
     assert_eq!(record.pre_restore_checkpoint_id, None);
+    assert_eq!(
+        record.kept_message_count, 4,
+        "keptMessageCount records the kept prefix length (messages[..cut]) for durable stale-reconcile evidence"
+    );
     assert_eq!(record.removed_messages, messages[4..]);
 }
 
@@ -6792,6 +6796,13 @@ fn rewound_sidecar_stays_readable_by_older_readers() {
         }]
     });
     let sidecar = paths::sessions_root().join("_rewound_turns.json");
+    let legacy_record: super::rewind::RewoundTurnsRecord =
+        serde_json::from_value(legacy[id_a.as_str()][0].clone())
+            .expect("legacy record without keptMessageCount must deserialize");
+    assert_eq!(
+        legacy_record.kept_message_count, 0,
+        "a legacy record missing keptMessageCount deserializes as 0 (no prefix evidence)"
+    );
     std::fs::write(&sidecar, serde_json::to_vec_pretty(&legacy).expect("json"))
         .expect("write legacy sidecar");
 
@@ -6838,6 +6849,21 @@ fn rewound_sidecar_stays_readable_by_older_readers() {
         new_record[0].original_revision,
         transcript_revision(&messages_b).expect("pre-truncation revision"),
         "original_revision must be the full pre-truncation transcript revision"
+    );
+    assert_eq!(
+        new_record[0].kept_message_count, 2,
+        "the newly rewritten record must carry keptMessageCount (kept prefix = user1 + assistant1)"
+    );
+    let raw: serde_json::Value = serde_json::from_slice(&bytes).expect("raw sidecar json");
+    assert_eq!(
+        raw[id_a.as_str()][0]["keptMessageCount"].as_u64(),
+        Some(0),
+        "a legacy record rewritten by this build preserves its unknown prefix as 0"
+    );
+    assert_eq!(
+        raw[id_b.as_str()][0]["keptMessageCount"].as_u64(),
+        Some(2),
+        "the camelCase field is what older-compatible readers see on disk"
     );
 }
 
@@ -12808,6 +12834,112 @@ fn external_unpin_reconciles_on_fresh_metadata_not_the_boot_snapshot() {
     );
 }
 
+/// GUI unpin/archive reconcile path (review BLOCKER fix): the command layer
+/// clears the exemption and immediately reconciles on fresh metadata under
+/// `scheduled_mutation`; at the cap the just-unpinned/archived session is the
+/// oldest counted record and the sweep evicts it, and the caller observes the
+/// absence (`retention_evicted`).
+#[test]
+fn visibility_change_reconcile_evicts_the_oldest_record_at_the_cap() {
+    let (store, _g) = isolated_store();
+    let rewrite_updated_at = |store: &SessionStore, id: &str, age_minutes: i64| {
+        let path = store.manager.sessions_dir().join(format!("{id}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["metadata"]["updated_at"] = serde_json::json!(
+            (chrono::Utc::now() - chrono::Duration::minutes(age_minutes)).to_rfc3339()
+        );
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    let record_path = |id: &str| store.manager.sessions_dir().join(format!("{id}.json"));
+
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = store
+            .create_new("test-model".into(), None, std::env::temp_dir())
+            .expect("create filler");
+        filler_ids.push(session.metadata.id);
+    }
+    for (index, id) in filler_ids.iter().enumerate() {
+        rewrite_updated_at(&store, id, 600 - index as i64);
+    }
+    store.list_sessions_cached().expect("refill the cache");
+
+    let protagonist = store
+        .create_new("/protagonist".into(), None, std::env::temp_dir())
+        .expect("create protagonist");
+    let protagonist_id = protagonist.metadata.id.clone();
+    assert!(
+        !record_path(&filler_ids[0]).exists(),
+        "fixture setup: the create-time reconcile evicts the oldest filler"
+    );
+    store.set_pinned(&protagonist_id, true).expect("pin");
+    store
+        .create_new("test-model".into(), None, std::env::temp_dir())
+        .expect("create the refill record");
+    rewrite_updated_at(&store, &protagonist_id, 900);
+
+    // GUI unpin sequence: clear the pin, reconcile fresh, observe eviction.
+    store.set_pinned(&protagonist_id, false).expect("unpin");
+    store.reconcile_retention_with_fresh_metadata("unpin");
+    assert!(
+        store.durable_session_record_is_absent(&protagonist_id),
+        "the just-unpinned oldest record must be evicted by the GUI reconciliation"
+    );
+    let survivors = filler_ids
+        .iter()
+        .filter(|id| record_path(id).exists())
+        .count();
+    assert_eq!(
+        survivors, 499,
+        "only the protagonist takes the eviction (filler#0 was already gone)"
+    );
+
+    // GUI archive sequence on a fresh pinned oldest record: archive clears
+    // the pin, then the fresh-metadata reconcile evicts it as well.
+    let archived_oldest = store
+        .create_new("/archived-oldest".into(), None, std::env::temp_dir())
+        .expect("create archive protagonist");
+    let archived_id = archived_oldest.metadata.id.clone();
+    store
+        .set_pinned(&archived_id, true)
+        .expect("pin archive target");
+    store
+        .create_new("test-model".into(), None, std::env::temp_dir())
+        .expect("refill after pin");
+    rewrite_updated_at(&store, &archived_id, 1200);
+    store.set_hidden(&archived_id, true).expect("archive");
+    store.reconcile_retention_with_fresh_metadata("archive");
+    assert!(
+        store.durable_session_record_is_absent(&archived_id),
+        "the just-archived oldest record must be evicted by the GUI reconciliation"
+    );
+}
+
+/// The GUI fresh-metadata reconciliation is serialized with every other store
+/// mutation through `scheduled_mutation`: holding the guard must block the
+/// destructive sweep (a concurrent save/delete cannot race it and resurrect a
+/// stale transcript over the deletion).
+#[test]
+fn fresh_metadata_reconcile_waits_for_scheduled_mutation() {
+    let (store, _g) = isolated_store();
+    let held = store.scheduled_mutation.lock();
+    let worker_store = store.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = started_tx.send(());
+        worker_store.reconcile_retention_with_fresh_metadata("test locked reconcile");
+    });
+    started_rx.recv().expect("worker started");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(
+        !worker.is_finished(),
+        "fresh-metadata reconciliation must wait on scheduled_mutation instead of sweeping concurrently"
+    );
+    drop(held);
+    worker.join().expect("no panic");
+}
+
 #[test]
 fn explicit_retention_reconciliation_is_never_throttled() {
     let (store, _g) = isolated_store();
@@ -12860,5 +12992,290 @@ fn retention_sweep_min_interval_stays_at_60s() {
     assert!(
         !probe.exists(),
         "an update persist 61s past the last sweep must sweep while the interval is 60s"
+    );
+}
+
+/// Rewind admission exclusion for `SessionStore::delete` (cross-platform flock):
+/// while a peer holds the rewind admission flock, delete must neither remove the
+/// record nor unlink `index.json.lock` mid-rewind. A short injected wait budget
+/// fails fast with Err and record intact; the real public `delete` parks on the
+/// flock and completes once the peer releases it. Invalid ids are refused before
+/// ever acquiring the admission lock.
+#[test]
+fn store_delete_respects_rewind_admission_and_fails_cleanly_on_timeout() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create session");
+    let id = session.metadata.id.clone();
+
+    let peer = super::rewind::lock_rewound_turns_file().expect("peer admission flock");
+    let timeout_err = store
+        .delete_with_admission(&id, || {
+            super::rewind::lock_rewound_turns_file_with_wait(
+                std::time::Duration::from_millis(80),
+                true,
+            )
+        })
+        .expect_err("delete under held admission must time out instead of deleting");
+    assert!(
+        format!("{timeout_err:#}").contains("回退准入"),
+        "timeout error should name the admission lock: {timeout_err:#}"
+    );
+    assert!(
+        format!("{timeout_err:#}")
+            .contains("acquiring rewind admission lock failed; session deletion aborted"),
+        "delete-side admission context must be English: {timeout_err:#}"
+    );
+    assert!(
+        !store.durable_session_record_is_absent(&id),
+        "refused delete must leave the session record intact"
+    );
+
+    let invalid = store.delete_with_admission("bad/id", || {
+        panic!("invalid session id must be refused before acquiring admission")
+    });
+    assert!(invalid.is_err());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = {
+        let store = store.clone();
+        let id = id.clone();
+        std::thread::spawn(move || {
+            let result = store.delete(&id);
+            let _ = tx.send(());
+            result
+        })
+    };
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "public delete must park on the peer's admission flock, not delete concurrently"
+    );
+    assert!(!store.durable_session_record_is_absent(&id));
+    drop(peer);
+
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("delete must complete promptly after admission release");
+    worker
+        .join()
+        .expect("worker thread did not panic")
+        .expect("delete succeeds once admission is free");
+    assert!(store.durable_session_record_is_absent(&id));
+}
+
+/// Retention deletions are best-effort gated by `try_lock` on rewind admission:
+/// with admission held (by a peer, or self under rewind) the destructive pass
+/// skips immediately and deletes nothing; after release the same sweep evicts.
+#[test]
+fn retention_deletions_skip_while_rewind_admission_is_held() {
+    let (store, _g) = isolated_store();
+    let aux_id = "aux-rewind-gate-probe";
+    seed_orphan_aux_record(&store, aux_id);
+    store.invalidate_list_cache();
+
+    let peer = super::rewind::lock_rewound_turns_file().expect("peer admission flock");
+    store.reconcile_retention_with_fresh_metadata("test admission held");
+    assert!(
+        !store.durable_session_record_is_absent(aux_id),
+        "sweep must skip deletions while rewind admission is held"
+    );
+    store
+        .enforce_session_retention_locked()
+        .expect("non-blocking skip still returns Ok");
+    assert!(
+        !store.durable_session_record_is_absent(aux_id),
+        "direct enforce_session_retention_locked must also skip without deleting"
+    );
+    drop(peer);
+
+    store.reconcile_retention_with_fresh_metadata("test admission released");
+    assert!(
+        store.durable_session_record_is_absent(aux_id),
+        "once admission is released the next sweep reclaims the orphan aux"
+    );
+}
+
+/// The pure scheduled-run prefix refusal runs before the admission flock:
+/// a `sched-*` delete is refused by policy without ever acquiring admission.
+#[test]
+fn store_delete_refuses_sched_prefix_before_acquiring_admission() {
+    let (store, _g) = isolated_store();
+    let error = store
+        .delete_with_admission("sched-prefix-probe", || {
+            panic!("sched prefix refusal must precede admission acquisition")
+        })
+        .expect_err("a scheduled-run prefixed id must be refused");
+    assert!(
+        format!("{error:#}").contains("Scheduled-run sessions"),
+        "the refusal must be the scheduled-run policy error: {error:#}"
+    );
+}
+
+/// Bounded admission wait for the headless-gated delete path: a short budget
+/// times out promptly with the admission timeout text and leaves the record.
+#[test]
+fn store_delete_with_admission_wait_bounds_timeout() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create session");
+    let id = session.metadata.id.clone();
+    let peer = super::rewind::lock_rewound_turns_file().expect("peer admission flock");
+
+    let started = std::time::Instant::now();
+    let error = store
+        .delete_with_admission_wait(&id, std::time::Duration::from_millis(80))
+        .expect_err("short admission wait must time out while a peer holds the flock");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the short injected wait budget must return promptly"
+    );
+    let detail = format!("{error:#}");
+    assert!(
+        detail.contains("回退准入锁超时"),
+        "the error must be the admission timeout: {detail}"
+    );
+    assert!(
+        detail.contains("acquiring rewind admission lock failed; session deletion aborted"),
+        "the delete-side context must be English: {detail}"
+    );
+    assert!(
+        !store.durable_session_record_is_absent(&id),
+        "a timed-out delete must leave the session record intact"
+    );
+    drop(peer);
+
+    store
+        .delete_with_admission_wait(&id, std::time::Duration::from_millis(500))
+        .expect("delete succeeds once admission is free");
+    assert!(store.durable_session_record_is_absent(&id));
+}
+
+/// Tri-state admission handling in retention: an unusable lock path is an
+/// Error (not silently folded into "contended"), still skips deletions
+/// fail-safe, and still reconciles stale scheduled profiles.
+#[test]
+fn retention_lock_error_skips_deletions_and_still_reconciles_profiles() {
+    let (store, _g) = isolated_store();
+    let stale = store
+        .create_scheduled_run(scheduled_profile("task-lockerr-stale"))
+        .expect("create scheduled run")
+        .metadata
+        .id;
+    std::fs::remove_file(store.manager.sessions_dir().join(format!("{stale}.json")))
+        .expect("remove transcript to make the profile stale");
+    let aux_id = "aux-lockerr-probe";
+    seed_orphan_aux_record(&store, aux_id);
+    store.invalidate_list_cache();
+
+    let lock_path = paths::sessions_root().join("_rewound_turns.json.lock");
+    if lock_path.is_file() {
+        std::fs::remove_file(&lock_path).expect("remove the lock file");
+    }
+    std::fs::create_dir_all(&lock_path).expect("plant a directory at the lock path");
+
+    let error = store
+        .enforce_session_retention_locked()
+        .expect_err("an unusable lock path must surface as Err, not silently Ok");
+    std::fs::remove_dir_all(&lock_path).expect("remove the lock-path directory");
+    assert!(
+        format!("{error:#}").contains("rewind admission lock"),
+        "the error must name the admission lock: {error:#}"
+    );
+    assert!(
+        !store.durable_session_record_is_absent(aux_id),
+        "lock-path errors must skip deletions fail-safe"
+    );
+    assert!(
+        store.scheduled_profile(&stale).is_none(),
+        "scheduled profile reconciliation must still run when admission is unavailable"
+    );
+}
+
+/// Admission contention skips only deletions: scheduled profiles still
+/// reconcile, and the save-path throttle is restored so the next persist
+/// retries instead of waiting a full interval.
+#[test]
+fn retention_admission_contention_reconciles_profiles_and_keeps_throttle_due() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let stale = store
+        .create_scheduled_run(scheduled_profile("task-contended-stale"))
+        .expect("create scheduled run")
+        .metadata
+        .id;
+    std::fs::remove_file(store.manager.sessions_dir().join(format!("{stale}.json")))
+        .expect("remove transcript to make the profile stale");
+
+    let peer = super::rewind::lock_rewound_turns_file().expect("peer admission flock");
+    store.clear_last_retention_sweep_for_test();
+    let aux_id = "aux-contended-probe";
+    let probe = store.manager.sessions_dir().join(format!("{aux_id}.json"));
+    seed_orphan_aux_record(&store, aux_id);
+    store
+        .persist_then_reconcile(&session, "contended update")
+        .expect("persist");
+    assert!(
+        probe.exists(),
+        "save-path sweep must skip deletions under admission contention"
+    );
+    assert!(
+        store.scheduled_profile(&stale).is_none(),
+        "scheduled profile reconciliation must still run under admission contention"
+    );
+    drop(peer);
+
+    // Contention did not consume the throttle (it was reset to due): the very
+    // next update persist must immediately retry and reclaim the orphan.
+    store
+        .persist_then_reconcile(&session, "retry update")
+        .expect("persist");
+    assert!(
+        !probe.exists(),
+        "the next persist after contention must retry the sweep immediately"
+    );
+}
+
+/// Lock-order source pin (PR #1025 review blocker 5): inside
+/// `SessionStore::delete_with_admission` the cross-process rewind admission
+/// flock must be acquired BEFORE the in-process `scheduled_mutation` mutex —
+/// the whole point of that body is "bounded global flock first, then the
+/// cheap process-local lock" (`delete`/`delete_with_admission_wait` funnel
+/// here). A swap mutant (mutation mutex first, admission after) serializes
+/// process-local state behind a 180 s global-flock wait and reorders the
+/// documented lock graph (turn_lock → pool → scheduled_mutation; admission
+/// is upstream of scheduled_mutation by contract); whitespace-squeezed
+/// adjacency pin, mirroring the idiom of app/commands/checkpoints.rs's
+/// order pins, so the mutant turns this test red.
+#[test]
+fn delete_with_admission_acquires_admission_before_scheduled_mutation() {
+    let source = include_str!("store.rs");
+    let start = source
+        .find("pub(crate) fn delete_with_admission<F>")
+        .expect("delete_with_admission must exist");
+    let end = source[start..]
+        .find("pub(crate) fn delete_with_admission_wait")
+        .expect("the bounded-wait twin must follow delete_with_admission");
+    let region = &source[start..start + end];
+    // Whitespace-squeeze so rustfmt line breaks cannot flake the pin, while
+    // any real reorder (or an inserted statement between the two acquisitions)
+    // breaks the adjacency.
+    let squeezed: String = region.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        squeezed.contains(
+            "let _admission = acquire_admission() .context(\"acquiring rewind admission \
+             lock failed; session deletion aborted\")?; let _mutation = \
+             self.scheduled_mutation.lock();",
+        ),
+        "the admission flock must be acquired immediately before scheduled_mutation \
+         inside delete_with_admission; region was: {region}"
+    );
+    assert_eq!(
+        region.matches("acquire_admission()").count(),
+        1,
+        "delete_with_admission must acquire admission exactly once"
     );
 }

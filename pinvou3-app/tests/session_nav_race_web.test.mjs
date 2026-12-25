@@ -516,7 +516,7 @@ test('web archiveSession（普通会话）：归档失败但等待期间再进�
   assert.equal(rt.view().activeSessionId, null);
   rt.leave(); // 归档等待期间用户再进草稿：token 前移、active 仍为 null
   set.reject(new Error('backend down'));
-  list2.resolve([]);
+  list2.resolve([{ id: 'chat-a', title: 'A', updated_at: 1 }]);
   assert.equal(await p, false);
   assert.equal(rt.view().activeSessionId, null, '失败回滚不得把用户拽回归档会话（劫持新草稿）');
   assert.equal(rt.view().sessions.length, 1, '会话列表仍按失败语义回滚恢复');
@@ -541,7 +541,7 @@ test('web archiveSession（普通会话）：归档失败且无导航 → 回滚
   const p = rt.sessions.archiveSession('chat-a');
   await new Promise(r => { setTimeout(r, 0); });
   set.reject(new Error('backend down'));
-  list2.resolve([]);
+  list2.resolve([{ id: 'chat-a', title: 'A', updated_at: 1 }]);
   assert.equal(await p, false);
   assert.equal(rt.view().activeSessionId, 'chat-a', '无新导航时仍应回滚恢复 active');
 });
@@ -567,11 +567,15 @@ test('web archiveSession（scheduled run）：归档失败且无导航 → activ
   await primeScheduledRun(rt, 'sched-run-1');
 
   const list = rt.defer('list_sessions');
+  // 失败回滚分支现在回读 runs（定时运行会话的磁盘真值）；「backend down」
+  // 场景磁盘未变，runs 真值仍含该 id → 非 ghost → 成对回滚保持。
+  const runs = rt.defer('list_scheduled_runs');
   const set = rt.defer('set_session_archived');
   const p = rt.sessions.archiveSession('sched-run-1');
   await new Promise(r => { setTimeout(r, 0); });
   set.reject(new Error('backend down'));
   list.resolve([]);
+  runs.resolve([{ id: 'run-1', automationId: 'task-1', sessionId: 'sched-run-1', status: 'completed', archived: false }]);
   assert.equal(await p, false);
   assert.equal(rt.view().activeSessionId, 'sched-run-1', '无新导航时成对回滚');
 });
@@ -979,4 +983,53 @@ test('web approval replay：正常顺序（无终态介入）保持既有补读�
     '正常顺序的补读必须落等待通告（栅栏只拦终态后的迟到快照）');
   assert.equal(rt.view().busy, true,
     '在途审批补读必须复原 busy/remoteTurnActive 面（停止键可见）');
+});
+
+// ── session:list_changed retention_evicted（web 桥镜像）──────────────
+test('web session:list_changed retention_evicted → 清理已淘汰 active 会话的列表与缓冲', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  rt.setHandler('web_access_list_sessions', () => [{ id: 'chat-a', title: 'A' }]);
+  rt.setHandler('web_access_list_archived_sessions', () => [{ id: 'chat-a', title: 'A' }]);
+  assert.equal(await rt.sessions.switchToSession('chat-a'), true);
+  await rt.sessions.toggleSessionPinned('chat-a', false);
+  assert.equal(rt.view().activeSessionId, 'chat-a', 'precondition: chat-a active');
+  assert.equal(rt.view().sessions.length, 1, 'precondition: stale row listed');
+
+  rt.setHandler('web_access_list_sessions', () => []);
+  rt.setHandler('web_access_list_archived_sessions', () => []);
+  rt.emit('session:list_changed', { id: 'chat-a', action: 'archived', retention_evicted: true });
+  assert.equal(rt.view().activeSessionId, null, 'evicted active session must be cleared');
+  assert.equal(rt.view().sessions.length, 0, 'evicted row removed from sessions');
+  assert.equal(rt.view().archivedSessions.length, 0, 'evicted row removed from archived sessions');
+  assert.equal(rt.view().sessionBusy['chat-a'], undefined, 'eviction purges the session buffer');
+
+  // Non-eviction list_changed must not delete the active session's buffer.
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  rt.setHandler('web_access_list_sessions', () => [{ id: 'chat-b', title: 'B' }]);
+  rt.setHandler('web_access_list_archived_sessions', () => []);
+  assert.equal(await rt.sessions.switchToSession('chat-b'), true);
+  await rt.sessions.toggleSessionPinned('chat-b', false);
+  rt.setHandler('web_access_list_sessions', () => [{ id: 'chat-b', title: 'B2' }]);
+  rt.emit('session:list_changed', { id: 'chat-b', action: 'renamed' });
+  assert.equal(rt.view().activeSessionId, 'chat-b', 'non-eviction event must not clear active session');
+});
+
+test('web archiveSession（非列表会话）：confirmed eviction 事件先于 Err → 返回 true 并清理缓冲', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  rt.setHandler('web_access_list_sessions', () => [{ id: 'codex-1', title: 'C' }]);
+  rt.setHandler('web_access_list_archived_sessions', () => []);
+  assert.equal(await rt.sessions.switchToSession('codex-1'), true);
+  assert.equal(rt.view().activeSessionId, 'codex-1', 'precondition: non-list session active');
+  // Empty presentation list → archiveSession takes the non-list path.
+  rt.setHandler('web_access_list_sessions', () => []);
+  const set = rt.defer('set_session_archived');
+  const pending = rt.sessions.archiveSession('codex-1');
+  await new Promise(r => { setTimeout(r, 0); });
+  rt.emit('session:deleted', { id: 'codex-1' });
+  set.reject(new Error('hidden persist failed; retention evicted'));
+  assert.equal(await pending, true, 'confirmed eviction archive outcome is already landed on disk');
+  assert.equal(rt.view().activeSessionId, null, '已删除会话不得留下幽灵 activeSessionId');
+  assert.equal(rt.view().sessions.length, 0);
 });

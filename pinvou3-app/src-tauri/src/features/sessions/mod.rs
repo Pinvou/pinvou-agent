@@ -159,6 +159,8 @@ pub use self::scheduled::{
 // Only the benchmark-gated headless runner (agentic_task) mints headless ids
 // and warns about retention eviction, so both re-exports follow its gate.
 // Retention itself reaches `store` directly and needs neither.
+/// Sidecar record type re-exported for checkpoint reconciliation helpers.
+pub use self::rewind::RewoundTurnsRecord;
 /// Re-export the cross-process rewind-backup flock for the rewind
 /// orchestration's operation-level admission token (limits-audit review P2):
 /// `rewind_to_turn` takes it before the backup precheck and holds it across
@@ -169,6 +171,19 @@ pub use self::scheduled::{
 /// the same admission before mutating the workspace. The rewind module
 /// itself stays private.
 pub use self::rewind::lock_rewound_turns_file;
+/// Test-only collapsing twin of [`try_lock_rewind_admission_tri_state`]: the
+/// production sweeper uses the tri-state so its skip log can tell a held
+/// lock from a broken lock path. Crate-internal because the rewind module
+/// stays private.
+#[cfg(test)]
+pub(crate) use self::rewind::try_lock_rewind_admission;
+/// Operation-level rewind admission lock with the 180 s budget (workspace
+/// restore runs under admission), shared by desktop and CLI orchestrators.
+pub use self::rewind::{REWIND_ADMISSION_LOCK_WAIT, lock_rewind_admission};
+/// Tri-state twin so the sweeper's skip log can report a broken lock path
+/// ([`TryLockRewind::Error`]) differently from a held lock (`Contended`);
+/// the enum rides along for the caller's match arms.
+pub(crate) use self::rewind::{TryLockRewind, try_lock_rewind_admission_tri_state};
 /// Re-export the headless session id prefix: the runner mints ids from it and
 /// retention keys the separate headless eviction budget on it, so the two must
 /// not drift into separate literals.

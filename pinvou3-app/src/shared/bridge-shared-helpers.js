@@ -2293,8 +2293,11 @@
     }
     notify();
     try {
-      await invoke("set_session_pinned", { id, pinned: !!pinned });
+      const outcome = await invoke("set_session_pinned", { id, pinned: !!pinned });
       await refreshHistoryList();
+      if (outcome && outcome.retention_evicted === true) {
+        applyDeletedSession(id);
+      }
     } catch (e) {
       if (s) {
         s.pinned = prev;
@@ -2309,6 +2312,41 @@
     }
   }
 
+  async function finishDeletedArchive(id) {
+    // Session was evicted and session:deleted already purged it: refresh from
+    // disk truth and run idempotent deletion cleanup, never roll back active.
+    await refreshHistoryList().catch(function () {});
+    applyDeletedSession(id);
+    notify();
+    return true;
+  }
+
+  async function archiveNonListSession(id) {
+    let deletedDuringArchive = false;
+    let offSessionDeleted = function () {};
+    try {
+      offSessionDeleted = onSessionDeleted(function (deletedId) {
+        deletedDuringArchive = deletedDuringArchive || deletedId === id;
+      });
+      const outcome = await invoke("set_session_archived", { id, archived: true });
+      await refreshHistoryList();
+      if (outcome && outcome.retention_evicted === true) {
+        applyDeletedSession(id);
+      }
+      return true;
+    } catch (e) {
+      // Confirmed eviction: the backend emits session:deleted before the Err
+      // (hidden-persist failed but retention evicted the record), so the
+      // session is already gone on disk and the archive outcome landed.
+      if (deletedDuringArchive) return await finishDeletedArchive(id);
+      console.warn("set_session_archived failed", e);
+      await refreshHistoryList().catch(function () {});
+      return false;
+    } finally {
+      offSessionDeleted();
+    }
+  }
+
   // web+tauriSessions 共享
   async function archiveSession(id) {
     invalidateScheduledRecentRunsForSession(id);
@@ -2317,35 +2355,35 @@
       // 定时运行会话不在 state.sessions;收起 = 从侧边栏记录移除,进设置页归档列表。
       const scheduledRun = recentScheduledRunForSession(id);
       // Codex 等独立会话也不在 state.sessions；交给后端判定并刷新统一历史列表。
-      if (!scheduledRun) {
-        try {
-          await invoke("set_session_archived", { id, archived: true });
-          await refreshHistoryList();
-          return true;
-        } catch (e) {
-          console.warn("set_session_archived failed", e);
-          return false;
-        }
-      }
+      if (!scheduledRun) return archiveNonListSession(id);
       const previousRuns = state.scheduledTaskRecentRuns || [];
       const wasViewingRun = state.activeSessionId === id;
       const previousContext = state.scheduledRunContext;
+      let deletedDuringArchive = false;
+      let offSessionDeleted = function () {};
       // 归档等待期间的导航 token：失败回滚时「activeSessionId === null」不足以
       // 证明无新导航——用户再进草稿也保持 null（enterDraft 只推进 token），
       // 仅 token 未前移才允许把 active 拽回归档会话（三审 P1）。
       const navToken = sessionSwitchRequestToken.value;
-      // 与普通会话收纳同语义:保留 buffer(还能从设置页还原后重开),但要离开当前视图。
-      if (wasViewingRun) saveWorkingSetTo(getBuffer(id));
-      state.scheduledTaskRecentRuns = previousRuns.filter(function (run) {
-        return !run || run.sessionId !== id;
-      });
-      leaveSessionView(id);
-      notify();
       try {
-        await invoke("set_session_archived", { id, archived: true });
+        offSessionDeleted = onSessionDeleted(function (deletedId) {
+          deletedDuringArchive = deletedDuringArchive || deletedId === id;
+        });
+        // 与普通会话收纳同语义:保留 buffer(还能从设置页还原后重开),但要离开当前视图。
+        if (wasViewingRun) saveWorkingSetTo(getBuffer(id));
+        state.scheduledTaskRecentRuns = previousRuns.filter(function (run) {
+          return !run || run.sessionId !== id;
+        });
+        leaveSessionView(id);
+        notify();
+        const outcome = await invoke("set_session_archived", { id, archived: true });
         await refreshHistoryList();
+        if (outcome && outcome.retention_evicted === true) {
+          applyDeletedSession(id);
+        }
         return true;
       } catch (e) {
+        if (deletedDuringArchive) return await finishDeletedArchive(id);
         state.scheduledTaskRecentRuns = previousRuns;
         // 回滚 active 仅当用户没有新导航（leaveSessionView 已置 null）：
         // await 期间切到别的会话/再进草稿都不得劫持 active（审计、三审 P1）。
@@ -2358,8 +2396,24 @@
           loadWorkingSetFrom(getBuffer(id));
         }
         console.warn("set_session_archived failed", e);
+        // When the backend returns Err after confirming eviction, the record is no longer on disk: refresh the list from disk facts so a ghost row cannot reappear.
+        await refreshHistoryList().catch(function () {});
+        // 与普通会话分支的磁盘真值守卫同源（半提交归档 Err 后 runs 磁盘真值
+        // 已无此 id）：回滚不得把 ghost id 拽回 active/scheduledRunContext，
+        // 乐观回滚的 recentRuns 行也不得复活已消失的会话。定时运行会话不在
+        // refreshHistoryList 的普通列表里，runs 回读才是它的磁盘真值；读不到
+        // runs 真值时保守维持回滚现状，不得踢出可能仍存活的会话。
+        const runsOnDisk = await loadScheduledTaskRecentRuns().catch(function () { return null; });
+        const ghost = !!runsOnDisk
+          && (state.sessions || []).every(function (session) { return !session || session.id !== id; })
+          && (runsOnDisk || []).every(function (run) { return !run || run.sessionId !== id; });
+        if (ghost && state.activeSessionId === id) {
+          leaveSessionView(id);
+        }
         notify();
         return false;
+      } finally {
+        offSessionDeleted();
       }
     }
     const s = state.sessions[idx];
@@ -2368,16 +2422,25 @@
     // 与 scheduled 分支同源：失败回滚须以导航 token 证明「无新导航」——
     // 归档等待期间再进草稿 activeSessionId 仍为 null（三审 P1）。
     const navToken = sessionSwitchRequestToken.value;
-    if (wasActive) saveWorkingSetTo(getBuffer(id));
-    state.sessions.splice(idx, 1);
-    state.archivedSessions = [archived, ...(state.archivedSessions || []).filter(function (x) { return x.id !== id; })];
-    leaveSessionView(id);
-    notify();
+    let deletedDuringArchive = false;
+    let offSessionDeleted = function () {};
     try {
-      await invoke("set_session_archived", { id, archived: true });
+      offSessionDeleted = onSessionDeleted(function (deletedId) {
+        deletedDuringArchive = deletedDuringArchive || deletedId === id;
+      });
+      if (wasActive) saveWorkingSetTo(getBuffer(id));
+      state.sessions.splice(idx, 1);
+      state.archivedSessions = [archived, ...(state.archivedSessions || []).filter(function (x) { return x.id !== id; })];
+      leaveSessionView(id);
+      notify();
+      const outcome = await invoke("set_session_archived", { id, archived: true });
       await refreshHistoryList();
+      if (outcome && outcome.retention_evicted === true) {
+        applyDeletedSession(id);
+      }
       return true;
     } catch (e) {
+      if (deletedDuringArchive) return await finishDeletedArchive(id);
       state.sessions.splice(idx, 0, s);
       state.archivedSessions = (state.archivedSessions || []).filter(function (x) { return x.id !== id; });
       // 回滚 active 仅当用户没有新导航（leaveSessionView 已置 null）：
@@ -2388,8 +2451,18 @@
         loadWorkingSetFrom(getBuffer(id));
       }
       console.warn("set_session_archived failed", e);
+      await refreshHistoryList().catch(function () {});
+      // The disk-truth list may confirm the session is gone (half-committed
+      // archive Err): a rollback must not leave a ghost active session
+      // pointing at a deleted id.
+      if (state.activeSessionId === id
+          && (state.sessions || []).every(function (session) { return !session || session.id !== id; })) {
+        leaveSessionView(id);
+      }
       notify();
       return false;
+    } finally {
+      offSessionDeleted();
     }
   }
 
