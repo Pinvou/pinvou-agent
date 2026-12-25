@@ -225,6 +225,8 @@ pub(crate) fn is_sensitive_query_key(key: &str) -> bool {
             | "x_api_key"
             | "aws_access_key_id"
             | "aws_secret_access_key"
+            | "awsaccesskeyid"
+            | "googleaccessid"
     );
     exact
         || [
@@ -241,9 +243,16 @@ pub(crate) fn is_sensitive_query_key(key: &str) -> bool {
         .any(|suffix| normalized.ends_with(suffix))
 }
 
+fn pair_is_sensitive(pair: &str) -> bool {
+    match pair.split_once('=') {
+        Some((key, value)) => !value.is_empty() && is_sensitive_query_key(key),
+        None => false,
+    }
+}
+
 fn push_redacted_pair(pair: &str, out: &mut String) {
     match pair.split_once('=') {
-        Some((key, value)) if !value.is_empty() && is_sensitive_query_key(key) => {
+        Some((key, _)) if pair_is_sensitive(pair) => {
             out.push_str(key);
             out.push_str("=[REDACTED]");
         }
@@ -251,10 +260,12 @@ fn push_redacted_pair(pair: &str, out: &mut String) {
     }
 }
 
-/// Splits query/fragment pairs on `&` always, and on `;` only when the next
-/// segment looks like a new `key=value` pair. A `;` inside a sensitive value
-/// (`token=abc;def`) therefore stays attached to the value and is redacted with
-/// it instead of spilling `def` into the output.
+/// Query/fragment separator policy: `&` always starts a new pair. A `;` after
+/// a non-sensitive pair starts a new pair only when the next `;`/`&` segment
+/// looks like `key=value` (so `a=b;token=secret` redacts `token`); a `;` inside
+/// a sensitive pair's value never splits (so `token=abc;def` and
+/// `token=abc;def=1` redact the whole value through the next `&` instead of
+/// leaking `def`). This is pinned by tests in this module and connectors.
 pub(crate) fn redact_query_pairs(pairs_text: &str) -> String {
     let mut out = String::with_capacity(pairs_text.len());
     let mut start = 0;
@@ -266,9 +277,13 @@ pub(crate) fn redact_query_pairs(pairs_text: &str) -> String {
         let split = if ch == '&' {
             true
         } else if ch == ';' {
-            let after = &pairs_text[index + 1..];
-            let next_end = after.find(['&', ';']).unwrap_or(after.len());
-            after[..next_end].contains('=')
+            if pair_is_sensitive(&pairs_text[start..index]) {
+                false
+            } else {
+                let after = &pairs_text[index + 1..];
+                let next_end = after.find(['&', ';']).unwrap_or(after.len());
+                after[..next_end].contains('=')
+            }
         } else {
             false
         };
@@ -280,6 +295,22 @@ pub(crate) fn redact_query_pairs(pairs_text: &str) -> String {
         index += ch.len_utf8();
     }
     push_redacted_pair(&pairs_text[start..], &mut out);
+    out
+}
+
+/// Fragment key extraction: fragment content may carry a query-like nested
+/// `?` (`#frag?token=secret`); every `?` segment is pair-redacted so the nested
+/// query key is normalized/trimmed like a top-level query parameter.
+fn redact_fragment_pairs(fragment: &str) -> String {
+    let mut out = String::with_capacity(fragment.len());
+    let mut start = 0;
+    while let Some(relative) = fragment[start..].find('?') {
+        let position = start + relative;
+        out.push_str(&redact_query_pairs(&fragment[start..position]));
+        out.push('?');
+        start = position + 1;
+    }
+    out.push_str(&redact_query_pairs(&fragment[start..]));
     out
 }
 
@@ -300,7 +331,7 @@ pub(crate) fn redact_url_query_fragment(path_part: &str) -> String {
     }
     if let Some(pos) = fragment_start {
         out.push('#');
-        out.push_str(&redact_query_pairs(&path_part[pos + 1..]));
+        out.push_str(&redact_fragment_pairs(&path_part[pos + 1..]));
     }
     out
 }
@@ -326,8 +357,13 @@ fn starts_with_http_scheme(lower: &str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://")
 }
 
+/// Authority/userinfo delimiters. Quotes and angle brackets are deliberately
+/// NOT authority delimiters: inside userinfo they are legal password
+/// characters just like `, ; ( ) '` (e.g. `https://user:pa"ss@host`), and
+/// stopping there used to leak the password suffix. They still terminate the
+/// rest/path span below.
 fn is_authority_delimiter(ch: char) -> bool {
-    ch == '/' || ch == '?' || ch == '#' || ch.is_whitespace() || matches!(ch, '"' | '<' | '>')
+    ch == '/' || ch == '?' || ch == '#' || ch.is_whitespace()
 }
 
 /// Finds the next `http(s)://` span in `text` at or after `cursor`, using
@@ -1694,6 +1730,96 @@ mod tests {
             redact_url_credentials_in_text("no urls in here"),
             "no urls in here"
         );
+    }
+
+    #[test]
+    fn query_keys_cover_legacy_cloud_names_and_nested_fragment_queries() {
+        for (case_index, (input, expected_fragment)) in [
+            (
+                "https://h/x?AWSAccessKeyId=awsaccesssecret",
+                "AWSAccessKeyId=[REDACTED]",
+            ),
+            (
+                "https://h/x?GoogleAccessId=googleaccesssecret",
+                "GoogleAccessId=[REDACTED]",
+            ),
+            (
+                "https://h/x#frag?token=fragnestedsecret",
+                "frag?token=[REDACTED]",
+            ),
+            (
+                "https://h/x#a=1?b=2&token=nestedsecret",
+                "a=1?b=2&token=[REDACTED]",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let redacted = redact_url_credentials_in_text(input);
+            for forbidden in [
+                "awsaccesssecret",
+                "googleaccesssecret",
+                "fragnestedsecret",
+                "nestedsecret",
+            ] {
+                assert!(
+                    !redacted.contains(forbidden),
+                    "query/fragment key gap leaked in case {case_index}: {redacted}"
+                );
+            }
+            assert!(
+                redacted.contains(expected_fragment),
+                "case {case_index} expected key preserved/redacted: {redacted}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_semicolon_policy_is_pinned() {
+        assert_eq!(
+            redact_url_query_fragment("/x?token=abc;def"),
+            "/x?token=[REDACTED]",
+            "a semicolon inside a sensitive value must stay in the redacted value"
+        );
+        assert_eq!(
+            redact_url_query_fragment("/x?token=abc;def=1"),
+            "/x?token=[REDACTED]",
+            "a sensitive value consumes later ;-segments until the next &"
+        );
+        assert_eq!(
+            redact_url_query_fragment("/x?a=b;token=secret"),
+            "/x?a=b;token=[REDACTED]",
+            "a semicolon after a non-sensitive pair may start a new key=value pair"
+        );
+        assert_eq!(
+            redact_url_query_fragment("/x?a=b;notapair"),
+            "/x?a=b;notapair",
+            "a ;-segment without = is not split off a non-sensitive pair"
+        );
+        assert_eq!(
+            redact_url_query_fragment("/x?token=abc;def&keep=1"),
+            "/x?token=[REDACTED]&keep=1",
+            "& always starts a new pair"
+        );
+    }
+
+    #[test]
+    fn userinfo_passwords_with_quote_or_angle_delimiters_are_redacted_whole() {
+        for password_url in [
+            "https://alice:pa\"ssword@mirror.example/x",
+            "https://alice:pa<ssword@mirror.example/x",
+            "https://alice:pa>ssword@mirror.example/x",
+        ] {
+            let redacted = redact_url_credentials_in_text(password_url);
+            assert!(
+                !redacted.contains("ssword"),
+                "quote/angle password suffix leaked: {redacted}"
+            );
+            assert!(
+                redacted.contains("mirror.example/x"),
+                "host/path must survive: {redacted}"
+            );
+        }
     }
 
     /// Shared span scanner: authority passwords may contain commas/semicolons
