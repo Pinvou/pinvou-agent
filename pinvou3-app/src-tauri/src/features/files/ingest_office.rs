@@ -142,16 +142,21 @@ pub(super) fn ingest_spreadsheet(
     byte_size: u64,
     kind: &str,
 ) -> IngestResult {
-    // (markdown, warning)：calamine 取到「至少一个工作表的值」才算成功；
-    // 抽取只余诊断注记（全部工作表的值读取都失败）时必须保留回退资格
-    // ——诊断注记让 body 非空，却不含任何值，若按原样成功返回，回退
-    // 就永远不会发生，而附件消费者会把 Some(markdown) 渲染成「完整内
-    // 容」（round-20 review P2）。回退也失败时：注记照留（工作表级原
-    // 因是用户的证据），但如实带 warning——markdown 是诊断不是完整值。
-    // 「有值」≠「完整」：部分工作表读出值、其余工作表仅余值不可用注记
-    // 的混合工作簿同样按成功返回，warning 必须如实携带不完整（复审
-    // P2：另一 sheet 的注记可能落在附件预览窗口之外，结构化信号才能
-    // 同时抵达 inline 与落盘两个消费者）。
+    // Verdict contract over `(body, has_content, unavailable_sheet_count)`:
+    // the calamine extraction is a success when its body holds real content —
+    // sheet values OR uncached-formula notes. Formula notes count as
+    // extracted content, not diagnostic residue. The CSV fallback runs only
+    // when there are neither values nor formula content: a body of pure
+    // diagnostic annotations must keep fallback eligibility, otherwise no
+    // fallback would ever happen and attachment consumers would render it as
+    // "complete content" (round-20 review P2). When the fallback also fails,
+    // non-empty diagnostics still surface as markdown with the original
+    // error as the warning — they are sheet-level evidence, not complete
+    // values. Mixed workbooks (some sheets with values, some unavailable)
+    // succeed but must carry the incompleteness warning (review P2: another
+    // sheet's annotations can fall outside the attachment preview window, so
+    // the structured signal must reach both the inline and persisted
+    // consumers).
     let (markdown, warning) = spreadsheet_ingest_result(spreadsheet_all_sheets_text(path), || {
         libreoffice_convert_text(path, "csv:Text - txt - csv (StarCalc)", "csv")
     });
@@ -219,6 +224,25 @@ fn spreadsheet_all_sheets_text(path: &Path) -> Result<(String, bool, usize), Str
 /// 「有值但不完整」信号（复审 workbook-completeness P2 要求与「有值」
 /// 分开携带，附件消费者据此不得把部分证据当完整内容）。
 fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize), String> {
+    spreadsheet_text_from_bytes_impl(bytes, &FormulaScanBudget::new())
+}
+
+/// Test-only entry running the extraction core with explicit scan budgets and
+/// returning how many scans actually began streaming, so mechanism tests can
+/// assert that budgeted skips really happen (round-2 P2-2).
+#[cfg(test)]
+fn spreadsheet_text_from_bytes_with_budget(
+    bytes: &[u8],
+    scan_budget: &FormulaScanBudget,
+) -> (Result<(String, bool, usize), String>, usize) {
+    let result = spreadsheet_text_from_bytes_impl(bytes, scan_budget);
+    (result, scan_budget.started_scans.get())
+}
+
+fn spreadsheet_text_from_bytes_impl(
+    bytes: &[u8],
+    scan_budget: &FormulaScanBudget,
+) -> Result<(String, bool, usize), String> {
     // DataType trait provides Data::is_empty() (method on calamine types).
     use calamine::{Data, DataType, Reader, Sheets, open_workbook_auto_from_rs};
 
@@ -245,6 +269,29 @@ fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize), St
     let mut formula_content_sheets = 0usize;
     let mut unavailable_sheets = 0usize;
     let mut annotations_incomplete = false;
+    // The structure pass runs before the sheet loop so the empty-range branch
+    // can consult per-sheet cell visibility: a sheetData with no `<c>`
+    // elements cannot contain formulas, so its second (scan) stream is
+    // skipped entirely instead of being budget-starved only after the fact.
+    let mut structure_incomplete = false;
+    let structure = if is_xlsx {
+        match super::spreadsheet_structure::xlsx_structure_annotations(bytes) {
+            Ok(annotations) => {
+                structure_incomplete = annotations.incomplete;
+                Some(annotations)
+            }
+            Err(error) => {
+                structure_incomplete = true;
+                log::warn!("XLSX structure extraction failed: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let sheets_with_cells = structure
+        .as_ref()
+        .map(|structure| &structure.sheets_with_cells);
     let names: Vec<String> = wb.sheet_names().clone();
     for name in names {
         let range = match wb.worksheet_range(&name) {
@@ -253,7 +300,7 @@ fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize), St
                 log::warn!("spreadsheet sheet {name} skipped: {error}");
                 unavailable_sheets += 1;
                 out.push_str("## 工作表：");
-                out.push_str(&name);
+                out.push_str(&super::spreadsheet_structure::flatten_text(&name));
                 out.push('\n');
                 out.push_str(&format!("(values unavailable: {error})\n\n"));
                 continue;
@@ -265,16 +312,30 @@ fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize), St
             // under the span guard rather than dropping them silently. XLSX
             // chartsheets skip cleanly via worksheet_cells_reader NotAWorksheet.
             if matches!(&wb, Sheets::Xlsx(_) | Sheets::Xlsb(_)) {
-                let mut formula_notes = String::new();
-                if !append_guarded_formulas(&mut wb, &name, &mut formula_notes) {
-                    annotations_incomplete = true;
-                }
-                if !formula_notes.is_empty() {
-                    out.push_str("## 工作表：");
-                    out.push_str(&name);
-                    out.push_str("\n\n");
-                    out.push_str(&formula_notes);
-                    formula_content_sheets += 1;
+                // Cell visibility from the structure pass: a missing map
+                // (global structure failure) or a missing entry (per-sheet
+                // parse failure, non-worksheet part) means "unknown" and keeps
+                // scanning — residual junk-stream exposure is one extra full
+                // pass bounded by the per-sheet budget, already disclosed by
+                // the omission note on breach. A parsed sheet with zero `<c>`
+                // elements is provably formula-free, so the whole scan pass is
+                // skipped (round-2 P2-1b: a junk `<sheetData>` would otherwise
+                // stream twice with zero budget ticks).
+                let seen_cells = sheets_with_cells
+                    .and_then(|sheets| sheets.get(&name))
+                    .copied();
+                if seen_cells.unwrap_or(true) {
+                    let mut formula_notes = String::new();
+                    if !append_guarded_formulas(&mut wb, &name, &mut formula_notes, scan_budget) {
+                        annotations_incomplete = true;
+                    }
+                    if !formula_notes.is_empty() {
+                        out.push_str("## 工作表：");
+                        out.push_str(&super::spreadsheet_structure::flatten_text(&name));
+                        out.push_str("\n\n");
+                        out.push_str(&formula_notes);
+                        formula_content_sheets += 1;
+                    }
                 }
             }
             continue;
@@ -282,7 +343,7 @@ fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize), St
         // 空表（零行）不算「读出值」——它与全表失败一样只该保留回退资格。
         values_sheets += 1;
         out.push_str("## 工作表：");
-        out.push_str(&name);
+        out.push_str(&super::spreadsheet_structure::flatten_text(&name));
         out.push('\n');
         for row in range.rows() {
             let cells: Vec<String> = row.iter().map(&cell).collect();
@@ -294,24 +355,16 @@ fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize), St
             out.push('\n');
         }
         out.push('\n');
-        if !append_guarded_formulas(&mut wb, &name, &mut out) {
+        if !append_guarded_formulas(&mut wb, &name, &mut out, scan_budget) {
             annotations_incomplete = true;
         }
     }
-    if is_xlsx {
-        match super::spreadsheet_structure::xlsx_structure_annotations(bytes) {
-            Ok((structure, incomplete)) => {
-                if let Some(structure) = structure {
-                    out.push_str(&structure);
-                }
-                annotations_incomplete |= incomplete;
-            }
-            Err(error) => {
-                annotations_incomplete = true;
-                log::warn!("XLSX structure extraction failed: {error}");
-            }
+    if let Some(annotations) = &structure {
+        if let Some(rendered) = &annotations.rendered {
+            out.push_str(rendered);
         }
     }
+    annotations_incomplete |= structure_incomplete;
     // Disclose formula/structure note omissions inline in the markdown itself:
     // assistant inline prompts, staged large files, and Codex ACP all embed
     // markdown, while `warning` stays reserved for value-level incompleteness so
@@ -337,6 +390,72 @@ const FORMULA_STRUCTURE_OMISSION_NOTE: &str =
 /// ingest worker for minutes.
 const MAX_FORMULA_SCAN_SECONDS: u64 = 10;
 
+/// Wall-clock budget shared across ALL of a workbook's streaming formula
+/// scans. A hostile workbook with many individually-cheap sheets must not
+/// multiply the per-sheet budget by sheet count inside one blocking, timeout-
+/// less ingest (round-2 P2-1a). The deadline is checked before each sheet's
+/// scan starts; on breach that sheet and all remaining ones skip the scan and
+/// the omission note is disclosed via the existing incomplete-annotation path.
+const MAX_FORMULA_SCAN_WORKBOOK_SECONDS: u64 = 60;
+
+/// Shared workbook-level scan budget state threaded through the XLSX/XLSB
+/// scan call sites. The workbook clock is stamped lazily at the first sheet's
+/// scan entry ("started before the first sheet's scan"), so value passes do
+/// not consume the scan budget and one clock bounds the whole workbook.
+struct FormulaScanBudget {
+    started: std::cell::OnceCell<std::time::Instant>,
+    per_sheet: std::time::Duration,
+    workbook: std::time::Duration,
+    /// cfg(test) counter of scans that passed the entry gates and began
+    /// streaming. Per-ingest rather than process-global: parallel test
+    /// execution would race on a static counter, while mechanism tests still
+    /// get to assert that budgeted skips really happen.
+    #[cfg(test)]
+    started_scans: std::cell::Cell<usize>,
+}
+
+impl FormulaScanBudget {
+    fn new() -> Self {
+        Self {
+            started: std::cell::OnceCell::new(),
+            per_sheet: std::time::Duration::from_secs(MAX_FORMULA_SCAN_SECONDS),
+            workbook: std::time::Duration::from_secs(MAX_FORMULA_SCAN_WORKBOOK_SECONDS),
+            #[cfg(test)]
+            started_scans: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Test injection point replacing the production consts (round-2 P2-2
+    /// mechanism pin); production always reads the consts via [`Self::new`].
+    #[cfg(test)]
+    fn for_test(per_sheet: std::time::Duration, workbook: std::time::Duration) -> Self {
+        Self {
+            started: std::cell::OnceCell::new(),
+            per_sheet,
+            workbook,
+            started_scans: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Elapsed since the first scan started, stamping the shared workbook
+    /// clock on first use.
+    fn workbook_elapsed(&self) -> std::time::Duration {
+        self.started.get_or_init(std::time::Instant::now).elapsed()
+    }
+
+    /// Workbook deadline gate: checked before each sheet's scan starts so a
+    /// breached budget skips that sheet and every remaining one.
+    fn workbook_deadline_exceeded(&self) -> bool {
+        self.workbook_elapsed() >= self.workbook
+    }
+
+    /// Records that a scan passed the entry gates and began streaming.
+    fn note_scan_started(&self) {
+        #[cfg(test)]
+        self.started_scans.set(self.started_scans.get() + 1);
+    }
+}
+
 /// Guard predicate kept for direct tests; production extraction reuses the
 /// scanned cells so the sheet is parsed once.
 #[cfg(test)]
@@ -345,9 +464,10 @@ fn formula_span_allows<RS: std::io::Read + std::io::Seek>(
     name: &str,
 ) -> bool {
     use calamine::Sheets;
+    let scan_budget = FormulaScanBudget::new();
     match wb {
-        Sheets::Xlsx(xlsx) => scan_xlsx_formulas(xlsx, name).is_some(),
-        Sheets::Xlsb(xlsb) => scan_xlsb_formulas(xlsb, name).is_some(),
+        Sheets::Xlsx(xlsx) => scan_xlsx_formulas(xlsx, name, &scan_budget).is_some(),
+        Sheets::Xlsb(xlsb) => scan_xlsb_formulas(xlsb, name, &scan_budget).is_some(),
         // XLS/ODS formula ranges are built at open time (calamine caps them at
         // MAX_CELLS); no post-open span precheck needed.
         _ => true,
@@ -356,13 +476,23 @@ fn formula_span_allows<RS: std::io::Read + std::io::Seek>(
 
 /// Streams XLSX formula cells using calamine's public
 /// `worksheet_cells_reader` + `next_formula` (exact same parser and
-/// `.find(name)` lookup as `worksheet_formula`), enforcing the span cap and a
-/// wall-clock budget before allocating/returning the collected cells.
+/// `.find(name)` lookup as `worksheet_formula`), enforcing the span cap, the
+/// shared workbook deadline and a per-sheet wall-clock budget before
+/// allocating/returning the collected cells.
 fn scan_xlsx_formulas<RS: std::io::Read + std::io::Seek>(
     xlsx: &mut calamine::Xlsx<RS>,
     name: &str,
+    scan_budget: &FormulaScanBudget,
 ) -> Option<Vec<calamine::Cell<String>>> {
     use calamine::XlsxError;
+    // Workbook-level deadline gate, checked before every sheet's stream so a
+    // hostile many-sheet workbook cannot stack per-sheet budgets (round-2
+    // P2-1a): once breached, this sheet and all remaining ones skip the scan.
+    if scan_budget.workbook_deadline_exceeded() {
+        log::warn!("xlsx formula scan skipped for sheet {name}: workbook scan budget exhausted");
+        return None;
+    }
+    scan_budget.note_scan_started();
     let mut reader = match xlsx.worksheet_cells_reader(name) {
         Ok(reader) => reader,
         Err(XlsxError::NotAWorksheet(_)) => return Some(Vec::new()),
@@ -372,7 +502,7 @@ fn scan_xlsx_formulas<RS: std::io::Read + std::io::Seek>(
         }
     };
     let started = std::time::Instant::now();
-    let budget = std::time::Duration::from_secs(MAX_FORMULA_SCAN_SECONDS);
+    let budget = scan_budget.per_sheet;
     let mut bounds = super::spreadsheet_structure::FormulaSpanBounds::new();
     let mut cells = Vec::new();
     let mut scanned = 0usize;
@@ -403,14 +533,32 @@ fn scan_xlsx_formulas<RS: std::io::Read + std::io::Seek>(
 }
 
 /// Streams XLSB formula cells via calamine's `formulas()` (same call
-/// `worksheet_formula` makes) and reuses the returned sparse vector.
+/// `worksheet_formula` makes) and reuses the returned sparse vector. A single
+/// calamine `formulas()` call cannot be interrupted (calamine API
+/// limitation), so the workbook deadline and the per-sheet budget are
+/// enforced before the call and re-checked after it returns; the worst-case
+/// overshoot is one full `formulas()` call — the disclosed residual for the
+/// XLSB path.
 fn scan_xlsb_formulas<RS: std::io::Read + std::io::Seek>(
     xlsb: &mut calamine::Xlsb<RS>,
     name: &str,
+    scan_budget: &FormulaScanBudget,
 ) -> Option<Vec<calamine::Cell<String>>> {
+    if scan_budget.workbook_deadline_exceeded() {
+        log::warn!("xlsb formula scan skipped for sheet {name}: workbook scan budget exhausted");
+        return None;
+    }
+    scan_budget.note_scan_started();
+    let started = std::time::Instant::now();
     match xlsb.worksheet_cells_reader(name) {
         Ok(mut reader) => match reader.formulas() {
             Ok(cells) => {
+                if scan_budget.workbook_deadline_exceeded()
+                    || started.elapsed() >= scan_budget.per_sheet
+                {
+                    log::warn!("xlsb formula scan exceeded time budget for sheet {name}");
+                    return None;
+                }
                 let mut bounds = super::spreadsheet_structure::FormulaSpanBounds::new();
                 let mut kept = Vec::with_capacity(cells.len());
                 for cell in cells {
@@ -444,10 +592,11 @@ fn append_guarded_formulas<RS: std::io::Read + std::io::Seek>(
     wb: &mut calamine::Sheets<RS>,
     name: &str,
     out: &mut String,
+    scan_budget: &FormulaScanBudget,
 ) -> bool {
     use calamine::{Reader, Sheets};
     match wb {
-        Sheets::Xlsx(xlsx) => match scan_xlsx_formulas(xlsx, name) {
+        Sheets::Xlsx(xlsx) => match scan_xlsx_formulas(xlsx, name, scan_budget) {
             Some(cells) => append_formula_cells(out, name, &cells),
             None => {
                 log::warn!(
@@ -456,7 +605,7 @@ fn append_guarded_formulas<RS: std::io::Read + std::io::Seek>(
                 false
             }
         },
-        Sheets::Xlsb(xlsb) => match scan_xlsb_formulas(xlsb, name) {
+        Sheets::Xlsb(xlsb) => match scan_xlsb_formulas(xlsb, name, scan_budget) {
             Some(cells) => append_formula_cells(out, name, &cells),
             None => {
                 log::warn!(
@@ -732,6 +881,20 @@ mod tests {
         );
         assert_eq!(markdown.as_deref(), Some("(values unavailable: boom)"));
         assert_eq!(warning.as_deref(), Some("soffice 不可用"));
+        // Calamine Err + fallback Err (production branch: extraction body
+        // empty / absent): no markdown at all, and the ORIGINAL calamine
+        // error surfaces as the warning — the fallback error only wins when
+        // there is no original to report.
+        let (markdown, warning) =
+            super::spreadsheet_ingest_result(Err("calamine 解析失败: boom".into()), || {
+                Err("soffice 不可用".into())
+            });
+        assert!(markdown.is_none(), "double failure must not fabricate body");
+        assert_eq!(
+            warning.as_deref(),
+            Some("calamine 解析失败: boom"),
+            "original calamine error must be the warning"
+        );
     }
 
     #[test]
@@ -1128,6 +1291,270 @@ mod tests {
         assert!(!txt.contains("=SUM(1)\n"), "公式文本不得携带原始换行");
     }
 
+    /// Single-sheet workbook whose `<sheet name>` carries an entity-encoded
+    /// name (workbook XML differs from [`single_sheet_workbook_fixture`]).
+    /// `sheet_body_xml` is the inner `<sheetData>` content; the helper wraps
+    /// it in the `<worksheet>` root so the parsers see a closed document.
+    fn workbook_with_named_sheet(encoded_name: &str, sheet_body_xml: &str) -> Vec<u8> {
+        let workbook = format!(
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{encoded_name}" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+        );
+        let sheet_xml = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{sheet_body_xml}</sheetData></worksheet>"#
+        );
+        super::super::spreadsheet_structure::xlsx_fixture(&[
+            (
+                "[Content_Types].xml",
+                super::super::spreadsheet_structure::TEST_CONTENT_TYPES,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            ("xl/workbook.xml", workbook.as_str()),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", sheet_xml.as_str()),
+        ])
+    }
+
+    #[test]
+    fn per_sheet_formula_budget_breach_discloses_omission_end_to_end() {
+        // 300 formula cells so the amortized in-loop budget check (every 256
+        // scanned cells) fires mid-stream; a zero per-sheet budget breaches at
+        // the first check regardless of machine speed (round-2 P2-2: the
+        // budget itself must be pinned, not just the span cap).
+        let rows: String = (1..=300)
+            .map(|n| {
+                format!(
+                    r#"<row r="{n}"><c r="A{n}"><v>{n}</v></c><c r="B{n}"><f>SUM(1)</f></c></row>"#
+                )
+            })
+            .collect();
+        let bytes = single_sheet_body(&rows);
+        let (result, scans) = spreadsheet_text_from_bytes_with_budget(
+            &bytes,
+            &FormulaScanBudget::for_test(
+                std::time::Duration::ZERO,
+                std::time::Duration::from_secs(MAX_FORMULA_SCAN_WORKBOOK_SECONDS),
+            ),
+        );
+        let (txt, has_content, _unavailable) = result.expect("ingest must not fail");
+        assert_eq!(scans, 1, "the scan must start and then breach mid-stream");
+        assert!(!txt.contains("### 工作表公式"), "no formula notes: {txt}");
+        assert!(
+            txt.contains("公式或结构注记未全部提取"),
+            "breach must disclose the omission note: {txt}"
+        );
+        assert!(
+            txt.contains("## 工作表：Map") && txt.contains("300"),
+            "{txt}"
+        );
+        assert!(has_content, "values still count as content");
+        // End-to-end verdict: values are complete, so no CSV fallback and no
+        // value-incomplete warning — the omission stays inline only.
+        let (markdown, warning) =
+            super::spreadsheet_ingest_result(Ok((txt.clone(), has_content, 0)), || {
+                panic!("值路径成功时绝不允许发起 CSV 回退")
+            });
+        assert_eq!(markdown.as_deref(), Some(txt.as_str()));
+        assert!(
+            markdown.unwrap().contains("公式或结构注记未全部提取"),
+            "omission note must survive into the final markdown"
+        );
+        assert_eq!(warning, None, "values complete: {warning:?}");
+    }
+
+    #[test]
+    fn workbook_formula_budget_skips_remaining_sheets() {
+        // 3-sheet formula workbook: sheet 1 streams enough XML (~900 KB) that
+        // its scan alone exceeds the 10 microsecond workbook budget with
+        // certainty, so sheets 2-3 must skip at the entry gate (round-2
+        // P2-1a: per-sheet budgets must not multiply by sheet count). Sheet
+        // 1 carries only 3 formulas (far below the per-sheet note cap) so
+        // the incompleteness flag attributes cleanly to the skips.
+        let big_rows: String = (1..=20_000)
+            .map(|n| {
+                if n <= 3 {
+                    format!(
+                        r#"<row r="{n}"><c r="A{n}"><v>1</v></c><c r="C{n}"><f>SUM(1)</f></c></row>"#
+                    )
+                } else {
+                    format!(r#"<row r="{n}"><c r="A{n}"><v>1</v></c></row>"#)
+                }
+            })
+            .collect();
+        let big_sheet = sheet_xml_body(&big_rows);
+        let f2 = sheet_xml_body(r#"<row r="1"><c r="A1"><f>SUM(2)</f></c></row>"#);
+        let f3 = sheet_xml_body(r#"<row r="1"><c r="A1"><f>SUM(3)</f></c></row>"#);
+        let workbook = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Big" sheetId="1" r:id="rId1"/><sheet name="F2" sheetId="2" r:id="rId2"/><sheet name="F3" sheetId="3" r:id="rId3"/></sheets></workbook>"#;
+        let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/></Relationships>"#;
+        let bytes = super::super::spreadsheet_structure::xlsx_fixture(&[
+            (
+                "[Content_Types].xml",
+                super::super::spreadsheet_structure::TEST_CONTENT_TYPES,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/worksheets/sheet1.xml", big_sheet.as_str()),
+            ("xl/worksheets/sheet2.xml", f2.as_str()),
+            ("xl/worksheets/sheet3.xml", f3.as_str()),
+        ]);
+        let (result, scans) = spreadsheet_text_from_bytes_with_budget(
+            &bytes,
+            &FormulaScanBudget::for_test(
+                std::time::Duration::from_secs(MAX_FORMULA_SCAN_SECONDS),
+                std::time::Duration::from_micros(10),
+            ),
+        );
+        let (txt, _has_content, _unavailable) = result.expect("ingest must not fail");
+        assert_eq!(
+            scans, 1,
+            "exactly the first sheet's scan may start; later sheets skip"
+        );
+        assert!(txt.contains("## 工作表：Big"), "{txt}");
+        assert!(
+            txt.contains("### 工作表公式：Big") && txt.contains("C1: =SUM(1)"),
+            "first sheet's scan must run to completion and extract: {txt}"
+        );
+        assert!(
+            !txt.contains("SUM(2)") && !txt.contains("SUM(3)"),
+            "later sheets must be skipped: {txt}"
+        );
+        assert!(
+            !txt.contains("### 工作表公式：F2") && !txt.contains("### 工作表公式：F3"),
+            "{txt}"
+        );
+        assert!(
+            txt.contains("公式或结构注记未全部提取"),
+            "workbook-budget skip must disclose the omission note: {txt}"
+        );
+    }
+
+    #[test]
+    fn junk_comment_only_sheet_skips_the_scan_stream() {
+        // A sheetData holding only an XML comment materializes zero cells, so
+        // the structure pass reports seen_cell = false and the whole scan
+        // pass is skipped (round-2 P2-1b: calamine's next_formula would
+        // otherwise stream the junk twice with zero budget ticks). The 60 KB
+        // comment makes a would-be scan expensive, never cheap.
+        let junk = format!("<!-- {} -->", "junk ".repeat(10_000));
+        let junk_sheet = sheet_xml_body(&junk);
+
+        // Junk-only workbook: no scan may start at all.
+        let bytes = single_sheet_body(&junk);
+        let (result, scans) = spreadsheet_text_from_bytes_with_budget(
+            &bytes,
+            &FormulaScanBudget::for_test(
+                std::time::Duration::from_secs(MAX_FORMULA_SCAN_SECONDS),
+                std::time::Duration::from_secs(MAX_FORMULA_SCAN_WORKBOOK_SECONDS),
+            ),
+        );
+        let (txt, has_content, _unavailable) = result.expect("ingest must not fail");
+        assert_eq!(scans, 0, "junk-only sheet must not start a scan");
+        assert!(!has_content, "junk sheet contributes no content: {txt}");
+        assert!(!txt.contains("### 工作表公式"), "{txt}");
+        assert!(
+            !txt.contains("公式或结构注记未全部提取"),
+            "a provably formula-free sheet is not an omission: {txt}"
+        );
+
+        // With a healthy sibling, only the sibling's scan starts (skip is
+        // per-sheet, not a blanket suppression).
+        let data_sheet = sheet_xml_body(r#"<row r="1"><c r="A1"><v>7</v></c></row>"#);
+        let bytes = custom_two_sheet_workbook(
+            r#"<sheet name="Data" r:id="rData"/>"#,
+            r#"<sheet name="Junk" r:id="rJunk"/>"#,
+            r#"<Relationship Id="rData" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/small.xml"/><Relationship Id="rJunk" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/big.xml"/>"#,
+            &data_sheet,
+            &junk_sheet,
+        );
+        let (result, scans) = spreadsheet_text_from_bytes_with_budget(
+            &bytes,
+            &FormulaScanBudget::for_test(
+                std::time::Duration::from_secs(MAX_FORMULA_SCAN_SECONDS),
+                std::time::Duration::from_secs(MAX_FORMULA_SCAN_WORKBOOK_SECONDS),
+            ),
+        );
+        let (txt, has_content, _unavailable) = result.expect("ingest must not fail");
+        assert_eq!(scans, 1, "only the Data sheet starts a scan");
+        assert!(has_content, "{txt}");
+        assert!(txt.contains("7"), "{txt}");
+        assert!(!txt.contains("### 工作表公式"), "{txt}");
+        assert!(!txt.contains("公式或结构注记未全部提取"), "{txt}");
+    }
+
+    #[test]
+    fn formula_note_truncation_marks_annotations_incomplete() {
+        // 2049 uncached formula cells: MAX_FORMULAS_PER_SHEET truncates the
+        // note list, and `append_formula_entries`' `!truncated` return must
+        // reach annotations_incomplete (reverting that return value would
+        // otherwise pass the whole suite — round-2 P2-2).
+        let rows: String = (1..=2049)
+            .map(|n| format!(r#"<row r="{n}"><c r="A{n}"><f>SUM({n})</f></c></row>"#))
+            .collect();
+        let bytes = single_sheet_body(&rows);
+        let (txt, has_content, _unavailable) =
+            spreadsheet_text_from_bytes(&bytes).expect("ingest must not fail");
+        assert!(has_content, "formula notes are real content: {txt}");
+        assert!(txt.contains("### 工作表公式"), "{txt}");
+        assert!(txt.contains("A1: =SUM(1)"), "{txt}");
+        assert!(
+            txt.contains("- 公式过多，以上列表已截断"),
+            "truncation marker must render: {txt}"
+        );
+        assert!(
+            !txt.contains("A2049: "),
+            "capped list dropped the tail: {txt}"
+        );
+        assert!(
+            txt.contains("公式或结构注记未全部提取"),
+            "truncation must flag annotations incomplete: {txt}"
+        );
+    }
+
+    #[test]
+    fn raw_sheet_names_are_flattened_in_headers() {
+        // A `&#10;` entity decodes to a real newline in calamine's sheet
+        // names; an un-flattened `## 工作表：` header would let it forge
+        // `###` sections (same threat shape as the structure annotations).
+        let bytes = workbook_with_named_sheet(
+            "Evil&#10;### forged",
+            r#"<row r="1"><c r="A1"><v>7</v></c></row>"#,
+        );
+        let (txt, _has_content, _unavailable) =
+            spreadsheet_text_from_bytes(&bytes).expect("ingest must not fail");
+        assert!(
+            txt.contains("## 工作表：Evil ### forged"),
+            "value header must stay one line: {txt}"
+        );
+        assert!(!txt.contains("Evil\n"), "{txt}");
+        assert_eq!(
+            txt.lines().filter(|line| line.starts_with("### ")).count(),
+            0,
+            "no forged ### section: {txt}"
+        );
+
+        // The formula-only branch header flattens too.
+        let bytes = workbook_with_named_sheet(
+            "F&#10;org",
+            r#"<row r="1"><c r="A1"><f>SUM(1)</f></c></row>"#,
+        );
+        let (txt, _has_content, _unavailable) =
+            spreadsheet_text_from_bytes(&bytes).expect("ingest must not fail");
+        assert!(
+            txt.contains("## 工作表：F org\n\n### 工作表公式：F org"),
+            "formula-only header must be flattened: {txt}"
+        );
+        assert!(!txt.contains("F\n"), "{txt}");
+    }
+
     fn xlsb_rec(out: &mut Vec<u8>, typ: u16, payload: &[u8]) {
         if typ < 0x80 {
             out.push(typ as u8);
@@ -1159,9 +1586,9 @@ mod tests {
         out
     }
 
-    /// Synthetic minimal XLSB zip: cells `(row, col, cached_value, has_formula)`.
-    fn xlsb_fixture(cells: &[(u32, u32, f64, bool)]) -> Vec<u8> {
-        use std::io::Write;
+    /// Workbook-level part of the synthetic minimal XLSB: one visible sheet
+    /// named "Data".
+    fn xlsb_workbook_bin() -> Vec<u8> {
         let mut wb_bin = Vec::new();
         xlsb_rec(&mut wb_bin, 0x0099, &[0]); // BrtWbProp
         let relid = "rId1";
@@ -1177,7 +1604,33 @@ mod tests {
         xlsb_rec(&mut wb_bin, 0x009C, &bundle); // BrtBundleSh
         xlsb_rec(&mut wb_bin, 0x0090, &[]); // BrtEndBundleShs
         xlsb_rec(&mut wb_bin, 0x009D, &[]); // post-names record -> read_workbook returns
+        wb_bin
+    }
 
+    /// Zip wrapper for the synthetic XLSB parts.
+    fn xlsb_zip(wb_bin: &[u8], sh_bin: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.bin"></Relationship></Relationships>"#;
+        let mut zip_bytes = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut zip_bytes);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("xl/workbook.bin", wb_bin),
+                ("xl/worksheets/sheet1.bin", sh_bin),
+            ] {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.start_file("xl/_rels/workbook.bin.rels", opts).unwrap();
+            zip.write_all(rels.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        zip_bytes.into_inner()
+    }
+
+    /// Synthetic minimal XLSB zip: cells `(row, col, cached_value, has_formula)`.
+    fn xlsb_fixture(cells: &[(u32, u32, f64, bool)]) -> Vec<u8> {
         let max_row = cells.iter().map(|c| c.0).max().unwrap_or(0);
         let max_col = cells.iter().map(|c| c.1).max().unwrap_or(0);
         let mut sh_bin = Vec::new();
@@ -1203,24 +1656,75 @@ mod tests {
             }
         }
         xlsb_rec(&mut sh_bin, 0x0092, &[]); // BrtEndSheetData
+        xlsb_zip(&xlsb_workbook_bin(), &sh_bin)
+    }
 
-        let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.bin"></Relationship></Relationships>"#;
-        let mut zip_bytes = std::io::Cursor::new(Vec::new());
-        {
-            let mut zip = zip::ZipWriter::new(&mut zip_bytes);
-            let opts = zip::write::SimpleFileOptions::default();
-            for (name, data) in [
-                ("xl/workbook.bin", &wb_bin),
-                ("xl/worksheets/sheet1.bin", &sh_bin),
-            ] {
-                zip.start_file(name, opts).unwrap();
-                zip.write_all(data).unwrap();
-            }
-            zip.start_file("xl/_rels/workbook.bin.rels", opts).unwrap();
-            zip.write_all(rels.as_bytes()).unwrap();
-            zip.finish().unwrap();
+    /// Synthetic XLSB with a shared formula: master BrtFmlaNum at B1 (PtgInt
+    /// 7), a BrtShrFmla record over B1:B3 whose tokens are PtgInt 9, and
+    /// consumer cells at B2/B3 whose only token is a lone PtgExp back to the
+    /// anchor row 0 — calamine's `formulas()` expands the shared tokens
+    /// anchored at each consumer position (mirrors the BrtFmlaNum framing
+    /// above; BrtShrFmla carries no cell prefix, only range + tokens).
+    fn xlsb_shared_formula_fixture() -> Vec<u8> {
+        let mut sh_bin = Vec::new();
+        let mut dim = Vec::new();
+        for v in [0u32, 2, 0, 1] {
+            dim.extend_from_slice(&v.to_le_bytes());
         }
-        zip_bytes.into_inner()
+        xlsb_rec(&mut sh_bin, 0x0094, &dim); // BrtWsDim
+        xlsb_rec(&mut sh_bin, 0x0091, &[]); // BrtBeginSheetData
+        // Master cell B1 (row 0, col 1), cached value 7, tokens PtgInt 7.
+        xlsb_rec(&mut sh_bin, 0x0000, &0u32.to_le_bytes()); // BrtRowHdr row 0
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&[0, 0, 0, 0]); // style ref
+        payload.extend_from_slice(&7f64.to_le_bytes());
+        payload.extend_from_slice(&[0, 0]); // formula flags
+        payload.extend_from_slice(&3u32.to_le_bytes()); // cce
+        payload.extend_from_slice(&[0x1E, 0x07, 0x00]); // PtgInt 7
+        xlsb_rec(&mut sh_bin, 0x0009, &payload); // BrtFmlaNum
+        // BrtShrFmla: range B1:B3 as (rwFirst, rwLast, colFirst, colLast),
+        // then cce + PtgInt 9 tokens — the expanded shared text.
+        let mut shared = Vec::new();
+        for v in [0u32, 2, 1, 1] {
+            shared.extend_from_slice(&v.to_le_bytes());
+        }
+        shared.extend_from_slice(&3u32.to_le_bytes()); // cce
+        shared.extend_from_slice(&[0x1E, 0x09, 0x00]); // PtgInt 9
+        xlsb_rec(&mut sh_bin, 0x01AB, &shared); // BrtShrFmla
+        // Consumer cells B2/B3: cached value 9, lone PtgExp token (0x01 +
+        // anchor row u32 = 0) pointing back at the master row.
+        for row in [1u32, 2] {
+            xlsb_rec(&mut sh_bin, 0x0000, &row.to_le_bytes()); // BrtRowHdr
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            payload.extend_from_slice(&[0, 0, 0, 0]); // style ref
+            payload.extend_from_slice(&9f64.to_le_bytes());
+            payload.extend_from_slice(&[0, 0]); // formula flags
+            payload.extend_from_slice(&5u32.to_le_bytes()); // cce of PtgExp
+            payload.extend_from_slice(&[0x01, 0, 0, 0, 0]); // PtgExp -> row 0
+            xlsb_rec(&mut sh_bin, 0x0009, &payload); // BrtFmlaNum
+        }
+        xlsb_rec(&mut sh_bin, 0x0092, &[]); // BrtEndSheetData
+        xlsb_zip(&xlsb_workbook_bin(), &sh_bin)
+    }
+
+    #[test]
+    fn xlsb_shared_formula_expands_in_bounded_extraction() {
+        let bytes = xlsb_shared_formula_fixture();
+        let result = ingest_spreadsheet_for_test(&bytes, "shared.xlsb");
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains("### 工作表公式：Data"), "{markdown}");
+        assert!(markdown.contains("B1: =7"), "master formula: {markdown}");
+        assert!(
+            markdown.contains("B2: =9") && markdown.contains("B3: =9"),
+            "consumer cells must carry the expanded shared text: {markdown}"
+        );
+        assert!(
+            !markdown.contains("公式或结构注记未全部提取"),
+            "bounded shared extraction is complete: {markdown}"
+        );
+        assert_eq!(result.warning, None);
     }
 
     #[test]

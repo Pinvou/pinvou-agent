@@ -97,16 +97,37 @@ struct SheetAnnotations {
     merged_ranges: Vec<String>,
     style_cells_truncated: bool,
     merges_truncated: bool,
+    /// Whether any `<c>` element (start or self-closing) was seen in this
+    /// sheet's XML. A sheetData with no cells cannot contain formulas, so the
+    /// ingest scan pass can be skipped for such sheets entirely instead of
+    /// streaming the XML twice with zero budget ticks.
+    seen_cell: bool,
 }
 
-/// Returns `(markdown, incomplete)`. Per-sheet relationship/XML/parse/budget
-/// failures omit only that sheet's structure notes and set `incomplete = true`,
-/// preserving healthy sheets' annotations; non-worksheet parts (chartsheets etc.)
-/// carry no cell fill/merge notes and are skipped without flagging incompleteness.
-/// Global failures (unreadable workbook/rels) still return `Err`.
-pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<(Option<String>, bool), String> {
+/// Aggregated output of the structure pass: rendered per-sheet notes, the
+/// incompleteness disclosure flag, and per-sheet cell visibility used by the
+/// ingest scan skip.
+#[derive(Debug)]
+pub(super) struct XlsxStructureAnnotations {
+    pub(super) rendered: Option<String>,
+    pub(super) incomplete: bool,
+    /// Sheet name → whether the structure pass saw any `<c>` element in that
+    /// sheet. Names absent from the map (relationship/parse/ambiguity
+    /// failures, non-worksheet parts) are "unknown" and must keep scanning;
+    /// duplicate sheet names OR-merge (scan if any namesake has cells).
+    pub(super) sheets_with_cells: HashMap<String, bool>,
+}
+
+/// Returns the rendered notes, the incompleteness disclosure flag and the
+/// per-sheet cell visibility (see [`XlsxStructureAnnotations`]). Per-sheet
+/// relationship/XML/parse/budget failures omit only that sheet's structure
+/// notes and set `incomplete = true`, preserving healthy sheets' annotations;
+/// non-worksheet parts (chartsheets etc.) carry no cell fill/merge notes and
+/// are skipped without flagging incompleteness. Global failures (unreadable
+/// workbook/rels) still return `Err`.
+pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<XlsxStructureAnnotations, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|error| format!("打开 XLSX 结构失败: {error}"))?;
+        .map_err(|error| format!("failed to open XLSX structure: {error}"))?;
     let indices = normalized_zip_indices(&archive);
     let mut scanned_bytes = 0u64;
     let (base, workbook_name) = workbook_location(&mut archive, &indices, &mut scanned_bytes)?;
@@ -116,14 +137,14 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<(Option<String>
         &format!("{base}{workbook_name}"),
         &mut scanned_bytes,
     )?
-    .ok_or_else(|| "XLSX 缺少 workbook.xml".to_string())?;
+    .ok_or_else(|| "XLSX is missing workbook.xml".to_string())?;
     let relationships = read_zip_text_at(
         &mut archive,
         &indices,
         &format!("{base}_rels/{workbook_name}.rels"),
         &mut scanned_bytes,
     )?
-    .ok_or_else(|| "XLSX 缺少 workbook relationships".to_string())?;
+    .ok_or_else(|| "XLSX is missing workbook relationships".to_string())?;
     let mut incomplete = false;
     let style_fills = match read_zip_text_at(
         &mut archive,
@@ -132,16 +153,21 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<(Option<String>
         &mut scanned_bytes,
     ) {
         Ok(Some(styles)) => match parse_style_fills(&styles) {
-            Ok(fills) => fills,
+            Ok((fills, truncated)) => {
+                // Silent tail-drop past the style caps must be disclosed like
+                // every other omission (round-2 P3).
+                incomplete |= truncated;
+                fills
+            }
             Err(error) => {
-                log::warn!("XLSX styles.xml 解析失败，填充注记省略: {error}");
+                log::warn!("XLSX styles.xml parse failed, fill annotations omitted: {error}");
                 incomplete = true;
                 Vec::new()
             }
         },
         Ok(None) => Vec::new(),
         Err(error) => {
-            log::warn!("XLSX styles.xml 读取失败，填充注记省略: {error}");
+            log::warn!("XLSX styles.xml read failed, fill annotations omitted: {error}");
             incomplete = true;
             Vec::new()
         }
@@ -150,9 +176,12 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<(Option<String>
     let sheets = parse_sheets(&workbook)?;
 
     let mut rendered = String::new();
+    let mut sheets_with_cells: HashMap<String, bool> = HashMap::new();
     for (sheet_name, relationship_id) in sheets {
         let Some((target, rel_type)) = relationship_targets.get(&relationship_id) else {
-            log::warn!("XLSX 工作表缺少关系，跳过其结构注记: {relationship_id}");
+            log::warn!(
+                "XLSX sheet is missing its relationship, skipping its structure annotations: {relationship_id}"
+            );
             incomplete = true;
             continue;
         };
@@ -163,12 +192,14 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<(Option<String>
         let xml = match read_zip_text_at(&mut archive, &indices, &path, &mut scanned_bytes) {
             Ok(Some(xml)) => xml,
             Ok(None) => {
-                log::warn!("XLSX 工作表 XML 缺失，跳过其结构注记: {path}");
+                log::warn!("XLSX sheet XML is missing, skipping its structure annotations: {path}");
                 incomplete = true;
                 continue;
             }
             Err(error) => {
-                log::warn!("XLSX 工作表 XML 读取失败，跳过其结构注记: {path}: {error}");
+                log::warn!(
+                    "XLSX sheet XML read failed, skipping its structure annotations: {path}: {error}"
+                );
                 incomplete = true;
                 continue;
             }
@@ -176,11 +207,19 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<(Option<String>
         let annotations = match parse_sheet_annotations(&xml, &style_fills) {
             Ok(annotations) => annotations,
             Err(error) => {
-                log::warn!("XLSX 工作表结构解析失败，跳过其结构注记: {path}: {error}");
+                log::warn!(
+                    "XLSX sheet structure parse failed, skipping its structure annotations: {path}: {error}"
+                );
                 incomplete = true;
                 continue;
             }
         };
+        // Only successfully parsed worksheet XML contributes cell visibility:
+        // unknown sheets must stay conservatively scannable in the ingest.
+        sheets_with_cells
+            .entry(sheet_name.clone())
+            .and_modify(|seen| *seen |= annotations.seen_cell)
+            .or_insert(annotations.seen_cell);
         if annotations.fills.is_empty() && annotations.merged_ranges.is_empty() {
             continue;
         }
@@ -207,7 +246,11 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<(Option<String>
         }
         rendered.push('\n');
     }
-    Ok(((!rendered.is_empty()).then_some(rendered), incomplete))
+    Ok(XlsxStructureAnnotations {
+        rendered: (!rendered.is_empty()).then_some(rendered),
+        incomplete,
+        sheets_with_cells,
+    })
 }
 
 /// Mirrors calamine `normalize_zip_path`: `\` → `/`, ASCII lowercase.
@@ -262,11 +305,11 @@ fn read_zip_entry_capped<R: Read + Seek>(
 ) -> Result<String, String> {
     let remaining_budget = MAX_STRUCTURE_SCAN_BYTES.saturating_sub(*scanned_bytes);
     if remaining_budget == 0 {
-        return Err("XLSX 结构累计读取预算耗尽".to_string());
+        return Err("XLSX structure cumulative read budget exhausted".to_string());
     }
     let file = archive
         .by_index(index)
-        .map_err(|error| format!("读取 XLSX 条目失败: {error}"))?;
+        .map_err(|error| format!("failed to read XLSX entry: {error}"))?;
     // Read one byte beyond the remaining cumulative budget so a straddling
     // entry is detected as budget exhaustion instead of being silently
     // truncated and accepted as complete XML.
@@ -276,17 +319,17 @@ fn read_zip_entry_capped<R: Read + Seek>(
     let mut bytes = Vec::new();
     let read_result = file.take(read_limit).read_to_end(&mut bytes);
     *scanned_bytes = (*scanned_bytes).saturating_add(bytes.len() as u64);
-    read_result.map_err(|error| format!("读取 XLSX XML 失败: {error}"))?;
+    read_result.map_err(|error| format!("failed to read XLSX XML: {error}"))?;
     if bytes.len() as u64 > MAX_XML_ENTRY_BYTES {
         return Err(format!(
-            "XLSX XML 条目超过 {} MiB 限制",
+            "XLSX XML entry exceeds the {} MiB limit",
             MAX_XML_ENTRY_BYTES / 1024 / 1024
         ));
     }
     if bytes.len() as u64 > remaining_budget || *scanned_bytes > MAX_STRUCTURE_SCAN_BYTES {
-        return Err("XLSX 结构累计读取预算耗尽".to_string());
+        return Err("XLSX structure cumulative read budget exhausted".to_string());
     }
-    String::from_utf8(bytes).map_err(|error| format!("XLSX XML 非 UTF-8: {error}"))
+    String::from_utf8(bytes).map_err(|error| format!("XLSX XML is not UTF-8: {error}"))
 }
 
 /// Mirror of calamine `Xlsx::read_package_relationships`: the workbook
@@ -299,7 +342,8 @@ fn workbook_location<R: Read + Seek>(
     indices: &HashMap<Vec<u8>, Option<usize>>,
     scanned_bytes: &mut u64,
 ) -> Result<(String, String), String> {
-    let root_index = lookup_zip_index(indices, "_rels/.rels").ok_or("_rels/.rels 缺失或歧义")?;
+    let root_index =
+        lookup_zip_index(indices, "_rels/.rels").ok_or("_rels/.rels is missing or ambiguous")?;
     let root_rels = read_zip_entry_capped(archive, root_index, scanned_bytes)?;
     let mut reader = Reader::from_str(&root_rels);
     let config = reader.config_mut();
@@ -310,8 +354,10 @@ fn workbook_location<R: Read + Seek>(
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) if element.local_name().as_ref() == "Relationships" => break,
-            Ok(Event::Eof) => return Err("XLSX 根 relationships 缺少 <Relationships>".to_string()),
-            Err(error) => return Err(format!("解析 XLSX 根 relationships 失败: {error}")),
+            Ok(Event::Eof) => {
+                return Err("XLSX root relationships is missing <Relationships>".to_string());
+            }
+            Err(error) => return Err(format!("failed to parse XLSX root relationships: {error}")),
             _ => {}
         }
     }
@@ -330,12 +376,12 @@ fn workbook_location<R: Read + Seek>(
                 }
             }
             Ok(Event::End(element)) if element.local_name().as_ref() == "Relationships" => break,
-            Ok(Event::Eof) => return Err("XLSX 根 relationships 未闭合".to_string()),
-            Err(error) => return Err(format!("解析 XLSX 根 relationships 失败: {error}")),
+            Ok(Event::Eof) => return Err("XLSX root relationships is not closed".to_string()),
+            Err(error) => return Err(format!("failed to parse XLSX root relationships: {error}")),
             _ => {}
         }
     }
-    let target = target.ok_or("XLSX 根 relationships 缺少 officeDocument")?;
+    let target = target.ok_or("XLSX root relationships is missing officeDocument")?;
     let (directory, name) = match target.rfind('/') {
         Some(index) => {
             let (directory, name) = target.split_at(index + 1);
@@ -368,7 +414,7 @@ fn read_zip_text_at<R: Read + Seek>(
 ) -> Result<Option<String>, String> {
     match indices.get(&normalize_zip_path(path.as_bytes())) {
         None => Ok(None),
-        Some(None) => Err(format!("XLSX 条目路径歧义: {path}")),
+        Some(None) => Err(format!("XLSX entry path is ambiguous: {path}")),
         Some(Some(index)) => read_zip_entry_capped(archive, *index, scanned_bytes).map(Some),
     }
 }
@@ -408,7 +454,7 @@ fn raw_attributes(element: &BytesStart<'_>) -> Result<Vec<(String, String)>, Str
             pos += 1;
         }
         if pos >= len {
-            return Err("解析 XLSX 属性失败: missing '='".to_string());
+            return Err("failed to parse XLSX attribute: missing '='".to_string());
         }
         let key = raw[key_start..pos].trim_ascii_end().to_string();
         pos += 1;
@@ -417,7 +463,7 @@ fn raw_attributes(element: &BytesStart<'_>) -> Result<Vec<(String, String)>, Str
         }
         let quote = bytes.get(pos).copied();
         if quote != Some(b'"') && quote != Some(b'\'') {
-            return Err("解析 XLSX 属性失败: unquoted value".to_string());
+            return Err("failed to parse XLSX attribute: unquoted value".to_string());
         }
         let quote = quote.unwrap_or(b'"');
         pos += 1;
@@ -426,7 +472,7 @@ fn raw_attributes(element: &BytesStart<'_>) -> Result<Vec<(String, String)>, Str
             pos += 1;
         }
         if pos >= len {
-            return Err("解析 XLSX 属性失败: unterminated value".to_string());
+            return Err("failed to parse XLSX attribute: unterminated value".to_string());
         }
         let value = raw[value_start..pos].to_string();
         pos += 1;
@@ -453,7 +499,7 @@ fn decoded_attr(element: &BytesStart<'_>, key: &str) -> Result<Option<String>, S
     match raw_attr(element, key)? {
         Some(raw) => unescape(&raw)
             .map(|value| Some(value.into_owned()))
-            .map_err(|error| format!("解析 XLSX 属性失败: {error}")),
+            .map_err(|error| format!("failed to parse XLSX attribute: {error}")),
         None => Ok(None),
     }
 }
@@ -516,7 +562,10 @@ fn apply_fill_element(current_fill: &mut Option<Fill>, element: &BytesStart<'_>)
     }
 }
 
-fn parse_style_fills(xml: &str) -> Result<Vec<Option<String>>, String> {
+/// Returns the per-xf fill labels and whether any entries were dropped by the
+/// `MAX_STYLE_FILLS`/`MAX_STYLE_XFS` caps (the caller must disclose that
+/// truncation rather than dropping tail entries silently, round-2 P3).
+fn parse_style_fills(xml: &str) -> Result<(Vec<Option<String>>, bool), String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut fills = Vec::new();
@@ -525,6 +574,7 @@ fn parse_style_fills(xml: &str) -> Result<Vec<Option<String>>, String> {
     let mut in_fills = false;
     let mut in_cell_xfs = false;
     let mut closed = false;
+    let mut truncated = false;
 
     loop {
         match reader.read_event() {
@@ -542,6 +592,8 @@ fn parse_style_fills(xml: &str) -> Result<Vec<Option<String>>, String> {
                                 .and_then(|value| value.parse::<usize>().ok())
                                 .unwrap_or(0),
                         );
+                    } else {
+                        truncated = true;
                     }
                 }
                 _ => {}
@@ -554,6 +606,8 @@ fn parse_style_fills(xml: &str) -> Result<Vec<Option<String>>, String> {
                     let fill = current_fill.take().unwrap_or_default();
                     if fills.len() < MAX_STYLE_FILLS {
                         fills.push(fill);
+                    } else {
+                        truncated = true;
                     }
                 }
                 "patternFill" | "fgColor" | "bgColor" => {
@@ -566,6 +620,8 @@ fn parse_style_fills(xml: &str) -> Result<Vec<Option<String>>, String> {
                                 .and_then(|value| value.parse::<usize>().ok())
                                 .unwrap_or(0),
                         );
+                    } else {
+                        truncated = true;
                     }
                 }
                 "styleSheet" => closed = true,
@@ -576,6 +632,8 @@ fn parse_style_fills(xml: &str) -> Result<Vec<Option<String>>, String> {
                     let fill = current_fill.take().unwrap_or_default();
                     if fills.len() < MAX_STYLE_FILLS {
                         fills.push(fill);
+                    } else {
+                        truncated = true;
                     }
                 }
                 "fills" => in_fills = false,
@@ -585,19 +643,20 @@ fn parse_style_fills(xml: &str) -> Result<Vec<Option<String>>, String> {
             },
             Ok(Event::Eof) => {
                 if !closed {
-                    return Err("解析 XLSX 样式失败: XML 未闭合".to_string());
+                    return Err("failed to parse XLSX styles: XML is not closed".to_string());
                 }
                 break;
             }
-            Err(error) => return Err(format!("解析 XLSX 样式失败: {error}")),
+            Err(error) => return Err(format!("failed to parse XLSX styles: {error}")),
             _ => {}
         }
     }
 
-    Ok(cell_fill_ids
+    let labels = cell_fill_ids
         .into_iter()
         .map(|fill_id| fills.get(fill_id).and_then(Fill::label))
-        .collect())
+        .collect();
+    Ok((labels, truncated))
 }
 
 /// `Id -> (Target, Type)`. Mirrors calamine `read_relationships`: advance to
@@ -613,8 +672,10 @@ fn parse_relationship_targets(xml: &str) -> Result<HashMap<String, (String, Stri
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) if element.local_name().as_ref() == "Relationships" => break,
-            Ok(Event::Eof) => return Err("XLSX relationships 缺少 <Relationships>".to_string()),
-            Err(error) => return Err(format!("解析 XLSX relationships 失败: {error}")),
+            Ok(Event::Eof) => {
+                return Err("XLSX relationships is missing <Relationships>".to_string());
+            }
+            Err(error) => return Err(format!("failed to parse XLSX relationships: {error}")),
             _ => {}
         }
     }
@@ -629,8 +690,8 @@ fn parse_relationship_targets(xml: &str) -> Result<HashMap<String, (String, Stri
                 }
             }
             Ok(Event::End(element)) if element.local_name().as_ref() == "Relationships" => break,
-            Ok(Event::Eof) => return Err("XLSX relationships 未闭合".to_string()),
-            Err(error) => return Err(format!("解析 XLSX relationships 失败: {error}")),
+            Ok(Event::Eof) => return Err("XLSX relationships is not closed".to_string()),
+            Err(error) => return Err(format!("failed to parse XLSX relationships: {error}")),
             _ => {}
         }
     }
@@ -656,8 +717,8 @@ fn parse_sheets(xml: &str) -> Result<Vec<(String, String)>, String> {
                 sheets.push((name, id));
             }
             Ok(Event::End(element)) if element.local_name().as_ref() == "workbook" => break,
-            Ok(Event::Eof) => return Err("XLSX workbook 未闭合".to_string()),
-            Err(error) => return Err(format!("解析 XLSX 工作表失败: {error}")),
+            Ok(Event::Eof) => return Err("XLSX workbook is not closed".to_string()),
+            Err(error) => return Err(format!("failed to parse XLSX sheets: {error}")),
             _ => {}
         }
     }
@@ -676,6 +737,10 @@ fn parse_sheet_annotations(
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) if element.local_name().as_ref() == "c" => {
+                // Count both start and self-closing cells: only a sheet with
+                // no `<c>` of any kind is provably formula-free for the scan
+                // skip.
+                annotations.seen_cell = true;
                 if let (Some(cell), Some(style_id)) = (
                     decoded_attr(&element, "r")?,
                     decoded_attr(&element, "s")?.and_then(|value| value.parse::<usize>().ok()),
@@ -695,6 +760,7 @@ fn parse_sheet_annotations(
                 }
             }
             Ok(Event::Empty(element)) if element.local_name().as_ref() == "c" => {
+                annotations.seen_cell = true;
                 if let (Some(cell), Some(style_id)) = (
                     decoded_attr(&element, "r")?,
                     decoded_attr(&element, "s")?.and_then(|value| value.parse::<usize>().ok()),
@@ -727,9 +793,9 @@ fn parse_sheet_annotations(
             Ok(Event::End(element)) if element.local_name().as_ref() == "worksheet" => break,
             Ok(Event::Empty(element)) if element.local_name().as_ref() == "worksheet" => break,
             Ok(Event::Eof) => {
-                return Err("解析 XLSX 工作表结构失败: XML 未闭合".to_string());
+                return Err("failed to parse XLSX sheet structure: XML is not closed".to_string());
             }
-            Err(error) => return Err(format!("解析 XLSX 工作表结构失败: {error}")),
+            Err(error) => return Err(format!("failed to parse XLSX sheet structure: {error}")),
             _ => {}
         }
     }
@@ -1112,7 +1178,7 @@ mod tests {
     const DIFF_ONE_SHEET_WORKBOOK: &str = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
 
     fn structure_annotations_ok(bytes: &[u8]) -> Result<Option<String>, String> {
-        xlsx_structure_annotations(bytes).map(|(text, _)| text)
+        xlsx_structure_annotations(bytes).map(|annotations| annotations.rendered)
     }
 
     #[test]
@@ -1349,12 +1415,12 @@ mod tests {
     #[test]
     fn missing_sheet_xml_keeps_healthy_structure_and_flags_incomplete() {
         let zip = two_sheet_zip("worksheets/absent.xml", false, &[]);
-        let (text, incomplete) = xlsx_structure_annotations(&zip).unwrap();
+        let annotations = xlsx_structure_annotations(&zip).unwrap();
         assert!(
-            incomplete,
+            annotations.incomplete,
             "missing sheet XML must report partial structure omission"
         );
-        let text = text.unwrap();
+        let text = annotations.rendered.unwrap();
         assert!(
             text.contains("fill #00FF00: A1") && text.contains("合并区域: A1:B1"),
             "{text}"
@@ -1385,12 +1451,12 @@ mod tests {
             ),
         ];
         let zip = xlsx_fixture(&files);
-        let (text, incomplete) = xlsx_structure_annotations(&zip).unwrap();
+        let annotations = xlsx_structure_annotations(&zip).unwrap();
         assert!(
-            !incomplete,
-            "chartsheet parts must not fail worksheet annotations: {text:?}"
+            !annotations.incomplete,
+            "chartsheet parts must not fail worksheet annotations: {annotations:?}"
         );
-        assert!(text.unwrap().contains("fill #00FF00: A1"));
+        assert!(annotations.rendered.unwrap().contains("fill #00FF00: A1"));
     }
 
     #[test]
@@ -1400,12 +1466,12 @@ mod tests {
             true,
             &[("XL/STYLES.XML", synthetic_styles_xml())],
         );
-        let (text, incomplete) = xlsx_structure_annotations(&zip).unwrap();
+        let annotations = xlsx_structure_annotations(&zip).unwrap();
         assert!(
-            incomplete,
+            annotations.incomplete,
             "ambiguous styles.xml must flag partial structure omission"
         );
-        let text = text.unwrap();
+        let text = annotations.rendered.unwrap();
         assert!(text.contains("合并区域: A1:B1"), "{text}");
         assert!(
             !text.contains("fill #00FF00"),
@@ -1498,9 +1564,12 @@ mod tests {
             ),
         ];
         let zip = xlsx_fixture(&files);
-        let (text, incomplete) = xlsx_structure_annotations(&zip).unwrap();
-        assert!(incomplete, "malformed styles must flag partial omission");
-        let text = text.unwrap();
+        let annotations = xlsx_structure_annotations(&zip).unwrap();
+        assert!(
+            annotations.incomplete,
+            "malformed styles must flag partial omission"
+        );
+        let text = annotations.rendered.unwrap();
         assert!(text.contains("合并区域: A1:B1"), "{text}");
         assert!(!text.contains("fill "), "{text}");
     }
@@ -1569,7 +1638,8 @@ mod tests {
         let xml = format!(
             "<styleSheet><fills><fill><patternFill patternType=\"{long}\"><fgColor indexed=\"{long}\"/></patternFill></fill></fills><cellXfs><xf fillId=\"0\"/></cellXfs></styleSheet>"
         );
-        let fills = parse_style_fills(&xml).unwrap();
+        let (fills, truncated) = parse_style_fills(&xml).unwrap();
+        assert!(!truncated);
         assert_eq!(fills.len(), 1);
         let label = fills[0].as_ref().expect("solid-like fill label");
         assert!(
@@ -1577,5 +1647,99 @@ mod tests {
             "label length {} exceeds cap",
             label.chars().count()
         );
+    }
+
+    #[test]
+    fn parse_sheet_annotations_reports_seen_cells() {
+        // A sheetData with no `<c>` of any kind (junk comments/PIs only) must
+        // report seen_cell = false so the ingest scan pass can skip it; both
+        // start and self-closing cells count.
+        let junk = parse_sheet_annotations(
+            "<worksheet><sheetData><!-- comment only --></sheetData></worksheet>",
+            &[],
+        )
+        .unwrap();
+        assert!(!junk.seen_cell);
+        assert!(junk.fills.is_empty());
+
+        let start_cell = parse_sheet_annotations(
+            "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f>SUM(1)</f><v>1</v></c></row></sheetData></worksheet>",
+            &[],
+        )
+        .unwrap();
+        assert!(start_cell.seen_cell);
+
+        let self_closing_cell = parse_sheet_annotations(
+            "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" s=\"0\"/></row></sheetData></worksheet>",
+            &[],
+        )
+        .unwrap();
+        assert!(self_closing_cell.seen_cell);
+    }
+
+    #[test]
+    fn style_caps_report_truncation() {
+        // One fill past MAX_STYLE_FILLS must be disclosed, not dropped
+        // silently (round-2 P3: the cell/merge caps disclose, these did not).
+        let filler = "<fill><patternFill patternType=\"none\"/></fill>";
+        let xml = format!(
+            "<styleSheet><fills>{filler}</fills><cellXfs><xf fillId=\"0\"/></cellXfs></styleSheet>",
+            filler = filler.repeat(MAX_STYLE_FILLS + 1)
+        );
+        let (fills, truncated) = parse_style_fills(&xml).unwrap();
+        // The return value is per-xf fill labels: one `<xf fillId="0"/>` maps
+        // to exactly one label even though the FILL list overflowed its cap.
+        assert_eq!(fills.len(), 1);
+        assert!(truncated, "fill cap overflow must report truncation");
+
+        let xf = "<xf fillId=\"0\"/>";
+        let xml = format!(
+            "<styleSheet><fills><fill><patternFill patternType=\"none\"/></fill></fills><cellXfs>{xf}</cellXfs></styleSheet>",
+            xf = xf.repeat(MAX_STYLE_XFS + 1)
+        );
+        let (labels, truncated) = parse_style_fills(&xml).unwrap();
+        assert_eq!(labels.len(), MAX_STYLE_XFS);
+        assert!(truncated, "xf cap overflow must report truncation");
+    }
+
+    #[test]
+    fn style_fill_cap_truncation_flags_incomplete_and_keeps_healthy_fills() {
+        // End-to-end: 4097 fills overflow the cap, the healthy fill still
+        // renders, and the truncation reaches the `incomplete` flag so the
+        // ingest prepends the omission note.
+        let filler = "<fill><patternFill patternType=\"none\"/></fill>";
+        let styles = format!(
+            "<styleSheet><fills>{healthy}{filler}</fills><cellXfs count=\"1\"><xf fillId=\"0\"/></cellXfs></styleSheet>",
+            healthy = "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF00FF00\"/></patternFill></fill>",
+            filler = filler.repeat(MAX_STYLE_FILLS)
+        );
+        let files = [
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                "<Relationships><Relationship Id=\"r1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
+            ),
+            (
+                "xl/workbook.xml",
+                "<workbook><sheets><sheet name=\"Map\" r:id=\"rG\"/></sheets></workbook>",
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                "<Relationships><Relationship Id=\"rG\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/good.xml\"/></Relationships>",
+            ),
+            ("xl/styles.xml", styles.as_str()),
+            (
+                "xl/worksheets/good.xml",
+                "<worksheet><sheetData><row r=\"2\"><c r=\"B2\" s=\"0\"/></row></sheetData></worksheet>",
+            ),
+        ];
+        let zip = xlsx_fixture(&files);
+        let annotations = xlsx_structure_annotations(&zip).unwrap();
+        assert!(
+            annotations.incomplete,
+            "fill cap truncation must flag incomplete"
+        );
+        let text = annotations.rendered.unwrap();
+        assert!(text.contains("fill #00FF00: B2"), "{text}");
     }
 }
