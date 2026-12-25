@@ -45,32 +45,47 @@ except ModuleNotFoundError:  # file-path loaders keep scripts/ off sys.path
 
 
 def turn_blocks(root, report, turn):
+    # Validate turn/case shape before early-returning on a missing transcript:
+    # malformed receipt rows (turn=-1/True/"0") must never be accepted just
+    # because the session file is absent. A truly minimal legacy trial with no
+    # case.json and no session still reads as an empty trace for turn 0.
+    case_file = root / "case.json"
+    if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
+        raise ValueError(
+            f"{case_file}: unreadable trial case (turn {turn!r} is not a valid index into prompts)")
+    prompts = None
+    try:
+        case_text = case_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        case_text = None
+    except OSError as error:
+        raise ValueError(f"{case_file}: unreadable trial case ({error})") from error
+    if case_text is not None:
+        try:
+            case_data = json.loads(case_text)
+            if not isinstance(case_data, dict):
+                raise ValueError("case.json is not a JSON object")
+            prompts = case_data["prompts"]
+            if not isinstance(prompts, list) or not prompts or not all(isinstance(p, str) for p in prompts):
+                raise ValueError("prompts must be a non-empty list of strings")
+            if turn >= len(prompts):
+                raise ValueError(f"turn {turn!r} is not a valid index into prompts")
+        except (ValueError, KeyError, TypeError, RecursionError) as error:
+            raise ValueError(f"{case_file}: unreadable trial case ({error})") from error
     # session_id 来自被评测系统输出的 report：带路径分隔符或 ".." 的值会把
     # 读取点移出可信 trial 根（suite 已用 _trial_file_path 关闭同一向量，
     # round-3 复审把本读取点收敛到同一入口：super:: 逃逸按缺失处理）。
     session_id = str(report.get("session_id", ""))
     if Path(session_id).name != session_id:
         return []
-    case_file = root / "case.json"
     try:
         session_text = sandbox.trial_file_text(root, Path("home/sessions") / f"{session_id}.json")
     except OSError:
         session_text = None
     if session_text is None:
         return []
-    # 读取失败点名路径（round-6 评审 m-4 族，与 manifest 读取端同口径）：
-    # 裸 json.loads/KeyError 在多目录审计时无从定位坏文件。
-    try:
-        case_data = json.loads(case_file.read_text(encoding="utf-8"))
-        if not isinstance(case_data, dict):
-            raise ValueError("case.json is not a JSON object")
-        prompts = case_data["prompts"]
-        if not isinstance(prompts, list) or not prompts or not all(isinstance(p, str) for p in prompts):
-            raise ValueError("prompts must be a non-empty list of strings")
-        if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0 or turn >= len(prompts):
-            raise ValueError(f"turn {turn!r} is not a valid index into prompts")
-    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
-        raise ValueError(f"{case_file}: unreadable trial case ({error})") from error
+    if prompts is None:
+        raise ValueError(f"{case_file}: unreadable trial case (No such file or directory)")
     try:
         data = json.loads(session_text)
         # JSON 合法但顶层不是对象（null/[]/42）：["messages"] 以裸 TypeError
@@ -183,8 +198,13 @@ def code_oracle(root):
         edge_calls=([100, 20], [50, 0], [100, 100], [125, 10], [0, 50]))
 
 
+MAX_SAFE_METRIC_INT = 2 ** 53
+
+
 def _finite_metric_number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return False
+    if isinstance(value, int) and value > MAX_SAFE_METRIC_INT:
         return False
     try:
         return math.isfinite(float(value))
@@ -192,18 +212,48 @@ def _finite_metric_number(value):
         return False
 
 
+def normalize_usage(usage):
+    """Return a strict finite non-negative numeric usage dict, else None.
+
+    A malformed report/row usage (non-dict, empty dict, string/bool fields,
+    non-finite or out-of-float-range integers) is unrepresentable evidence;
+    callers fail closed, mark usage partial, and fall back to finite
+    model_requests sums instead of emitting poisoned metrics.
+    """
+    if usage is None or not isinstance(usage, dict) or not usage:
+        return None
+    cleaned = {}
+    for key, value in usage.items():
+        if not isinstance(key, str) or not _finite_metric_number(value):
+            return None
+        cleaned[key] = value
+    return cleaned
+
+
 def _sum_finite_metric(requests, field):
     total = 0
+    seen = False
+    invalid = False
     for request in requests if isinstance(requests, list) else []:
-        value = request.get(field) if isinstance(request, dict) else None
-        if not _finite_metric_number(value):
+        if not isinstance(request, dict):
             continue
+        if field not in request or request.get(field) is None:
+            continue
+        value = request.get(field)
+        if not _finite_metric_number(value):
+            invalid = True
+            continue
+        seen = True
         try:
             total += value
-        except OverflowError:
+            # An int sum beyond float range stays an int and would otherwise
+            # bypass the isinstance(total, float) check below.
+            if not math.isfinite(float(total)):
+                return None
+        except (OverflowError, ValueError):
             return None
-        if isinstance(total, float) and not math.isfinite(total):
-            return None
+    if invalid and not seen:
+        return None
     return total
 
 
@@ -289,10 +339,11 @@ def audit(directory, unsandboxed_verifier=False):
         row["tool_names"] = names
         row["tool_failure_kinds"] = dict(Counter(event.get("failure_kind", "tool_error")
                                                   for event in events if event["failed"] is True))
-        row["usage_partial"] = row.get("usage") is None
+        row["usage"] = normalize_usage(row.get("usage"))
+        row["usage_partial"] = row["usage"] is None
         row["model_request_scope"] = "main_session"
         row["usage_scope"] = "completed_main_requests_only" if row["usage_partial"] else "whole_turn_including_children"
-        row["observed_usage"] = row.get("usage")
+        row["observed_usage"] = row["usage"]
         model_requests = receipt_field(row, "model_requests", receipt_file, number)
         if model_requests is not None and not isinstance(model_requests, list):
             raise ValueError(f"{receipt_file}:{number}: receipt row model_requests must be a list")
@@ -305,8 +356,13 @@ def audit(directory, unsandboxed_verifier=False):
         row["tool_accounting_changed"] = row["product_reported_tools"] != {
             key: row[key] for key in ("tool_calls", "failed_tools", "tool_names")}
         raw_checks = receipt_field(row, "checks", receipt_file, number)
-        if not isinstance(raw_checks, dict) or not all(isinstance(v, bool) for v in raw_checks.values()):
+        if not isinstance(raw_checks, dict) or not all(type(v) is bool for v in raw_checks.values()):
             raise ValueError(f"{receipt_file}:{number}: receipt row checks must be an object of booleans")
+        if "completed" not in raw_checks:
+            # Empty or key-deleted checks must not launder a failed receipt
+            # into a recomputed pass: completed is the one universally present
+            # essential check across every historical scenario shape.
+            raise ValueError(f"{receipt_file}:{number}: receipt row checks missing essential completed check")
         checks = dict(raw_checks)
         checks["turn_trace_available"] = bool(blocks)
         case = scenario
@@ -366,6 +422,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     available = sandbox.isolation_available()
     if available:
+        # Broken-but-present bubblewrap (unknown probe error, no-op shim) is
+        # classified available; the real isolation self-test fails closed
+        # before any receipt is audited or any sandboxed oracle runs.
+        sandbox.self_test()
         configure_verifier_subprocess()
     elif not args.allow_unsandboxed_verifier:
         raise SystemExit(

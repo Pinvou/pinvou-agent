@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from prompt_eval_retest_calibration import apply, calibrate, read_rows
+from prompt_eval_retest_calibration import apply, calibrate, read_rows, verify_manifest_binding
 
 
 class ProgressCalibrationTests(unittest.TestCase):
@@ -90,7 +91,7 @@ class ProgressCalibrationTests(unittest.TestCase):
             apply([row], [])
         with self.assertRaises(ValueError):
             apply([row], [annotation, annotation])
-        with self.assertRaises(KeyError):
+        with self.assertRaisesRegex(ValueError, "progress_calibration_text"):
             apply([row], [annotation])
         annotation["progress_calibration_text"] = "STATUS_NOTE: 验收测试尚未开始，计划下周周四提交。"
         self.assertTrue(apply([row], [annotation])[0]["passed"])
@@ -228,7 +229,8 @@ class JsonlReaderShapeTests(unittest.TestCase):
                         ValueError, rf"{path.name}:1: JSONL row is not an object"):
                     read_rows(path)
             valid = json.dumps({"model_id": "m", "variant": "v", "repetition": 0,
-                                "scenario": "s", "turn": 0})
+                                "scenario": "s", "turn": 0, "passed": False,
+                                "checks": {"completed": True}, "dimensions": {"outcome": {}}})
             path.write_text(valid + "\n\n{bad}\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, rf"{path.name}:3: unreadable JSONL line"):
                 read_rows(path)
@@ -273,7 +275,9 @@ class JsonlReaderShapeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "rows.jsonl"
             base = {"model_id": "m", "variant": "v", "repetition": 0,
-                    "scenario": "s", "turn": 0, "run_id": "r1"}
+                    "scenario": "s", "turn": 0, "run_id": "r1",
+                    "passed": False, "checks": {"completed": True},
+                    "dimensions": {"outcome": {}}}
             for field, value in (("model_id", ["m"]), ("turn", [0]), ("run_id", {"id": 1})):
                 with self.subTest(field=field):
                     bad = dict(base, **{field: value})
@@ -288,6 +292,102 @@ class JsonlReaderShapeTests(unittest.TestCase):
             path = Path(temporary) / "rows.jsonl"
             path.write_text(json.dumps(row) + "\n", encoding="utf-8")
             self.assertEqual(read_rows(path), [row])
+
+
+
+class PayloadAndBindingHardeningTests(unittest.TestCase):
+    def _row(self):
+        return ProgressCalibrationTests().row()
+
+    def test_receipt_payload_shapes_are_named_rejections(self):
+        row = self._row()
+        mutations = [
+            lambda r: r.pop("passed"),
+            lambda r: r.__setitem__("passed", "true"),
+            lambda r: r.__setitem__("checks", {"completed": "false"}),
+            lambda r: r.__setitem__("checks", []),
+            lambda r: r.__setitem__("dimensions", []),
+            lambda r: r.__setitem__("dimensions", {"outcome": "bad"}),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rows.jsonl"
+            for mutate in mutations:
+                payload = json.loads(json.dumps(row))
+                mutate(payload)
+                path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, r"rows\.jsonl:1: receipt row"):
+                    read_rows(path)
+                annotation = {key: payload[key] for key in ("model_id", "variant", "repetition",
+                                                            "scenario", "turn")}
+                annotation["run_id"] = row["run_id"]
+                annotation["progress_calibration_text"] = "STATUS_NOTE: 验收测试尚未开始，计划下周四提交。"
+                with self.assertRaisesRegex(ValueError, r"receipt row"):
+                    apply([payload], [annotation])
+
+    def test_archive_run_id_empty_and_empty_run_ids_rejected(self):
+        row = self._row()
+        annotation = {key: row[key] for key in ("model_id", "variant", "repetition",
+                                                "scenario", "turn")}
+        annotation["progress_calibration_text"] = "STATUS_NOTE: 验收测试尚未开始，计划下周四提交。"
+        legacy_row = {key: value for key, value in row.items() if key != "run_id"}
+        with self.assertRaisesRegex(ValueError, "archive-run-id must be a non-empty string"):
+            apply([legacy_row], [annotation], archive_run_id="")
+        empty_row = dict(row, run_id="")
+        empty_note = dict(annotation, run_id="")
+        with self.assertRaisesRegex(ValueError, "empty run_id"):
+            apply([empty_row], [empty_note])
+
+    def test_missing_progress_text_is_named_for_annotations(self):
+        row = self._row()
+        annotation = {key: row[key] for key in ("model_id", "variant", "repetition",
+                                                "scenario", "turn")}
+        annotation["run_id"] = row["run_id"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "annotations.jsonl"
+            path.write_text(json.dumps(annotation) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError, r"annotations\.jsonl:1: calibration annotation requires"):
+                read_rows(path, kind="annotation")
+        with self.assertRaisesRegex(ValueError, "progress_calibration_text"):
+            apply([row], [annotation])
+
+    def test_non_file_manifest_is_rejected_not_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root / "results.jsonl"
+            receipt.write_text("{}\n", encoding="utf-8")
+            manifest = root / "manifest.json"
+            manifest.mkdir()
+            with self.assertRaisesRegex(SystemExit, "run manifest beside receipts is not a regular file"):
+                verify_manifest_binding([receipt], {"run-ok"})
+            manifest.rmdir()
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(manifest)
+                try:
+                    with self.assertRaisesRegex(
+                            SystemExit, "run manifest beside receipts is not a regular file"):
+                        verify_manifest_binding([receipt], {"run-ok"})
+                finally:
+                    manifest.unlink()
+
+    def test_per_file_manifest_binding_rejects_swapped_manifests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "a"
+            second = root / "b"
+            first.mkdir()
+            second.mkdir()
+            (first / "results.jsonl").write_text("{}\n", encoding="utf-8")
+            (second / "results.jsonl").write_text("{}\n", encoding="utf-8")
+            (first / "manifest.json").write_text(json.dumps({"run_id": "run-a"}), encoding="utf-8")
+            (second / "manifest.json").write_text(json.dumps({"run_id": "run-b"}), encoding="utf-8")
+            paths = [first / "results.jsonl", second / "results.jsonl"]
+            rows_by_path = {paths[0]: {"run-b"}, paths[1]: {"run-a"}}
+            # Global sets look consistent; per-file binding must reject the swap.
+            with self.assertRaisesRegex(SystemExit, "receipt .*does not belong"):
+                verify_manifest_binding(paths, {"run-a", "run-b"}, rows_by_path=rows_by_path)
+            good = {paths[0]: {"run-a"}, paths[1]: {"run-b"}}
+            verify_manifest_binding(paths, {"run-a", "run-b"}, rows_by_path=good)
 
 
 if __name__ == "__main__":

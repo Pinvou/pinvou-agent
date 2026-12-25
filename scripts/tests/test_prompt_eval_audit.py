@@ -35,7 +35,7 @@ class TrustedRootReadConvergenceTests(unittest.TestCase):
             (root / "results.jsonl").write_text(json.dumps({
                 "model_id": "m1", "repetition": 0, "scenario": "artifact",
                 "turn": 1, "passed": True, "tool_calls": 0, "failed_tools": 0,
-                "tool_names": [], "checks": {}, "usage": None,
+                "tool_names": [], "checks": {"completed": True}, "usage": None,
                 "model_requests": []}) + "\n")
             (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}))
             sink = io.StringIO()
@@ -287,7 +287,8 @@ class ReceiptReadNamingTests(unittest.TestCase):
     def _receipt_row():
         return {"model_id": "m1", "repetition": 0, "scenario": "artifact",
                 "turn": 1, "passed": True, "tool_calls": 0, "failed_tools": 0,
-                "tool_names": [], "checks": {}, "usage": None, "model_requests": []}
+                "tool_names": [], "checks": {"completed": True}, "usage": None,
+                "model_requests": []}
 
     def test_undecodable_receipt_names_path(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -553,6 +554,80 @@ class CodeOracleSpawnFaultTests(unittest.TestCase):
                                  "pycache cleanup failure must fail closed, not crash")
             finally:
                 audit.sandbox._force_remove_tree = original
+
+
+
+class AuditHardeningPins(unittest.TestCase):
+    def test_empty_checks_cannot_launder_failed_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = dict(model_id="m1", repetition=0, scenario="consult", turn=0,
+                       status="failed", passed=False, tool_calls=0, failed_tools=0,
+                       tool_names=[], checks={}, usage=None, model_requests=[])
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                                encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError, r"results\.jsonl:1: receipt row checks missing essential completed"):
+                audit.audit(root)
+
+    def test_audit_stdout_escapes_surrogate_tool_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-consult"
+            (trial / "home/sessions").mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0"]}),
+                                             encoding="utf-8")
+            (trial / "response-0.json").write_text(json.dumps({"session_id": "session"}),
+                                                   encoding="utf-8")
+            messages = [
+                {"role": "user", "content": [{"type": "text", "text": "p0"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "\ud800", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "is_error": False}]},
+            ]
+            (trial / "home/sessions/session.json").write_text(
+                json.dumps({"messages": messages}), encoding="utf-8")
+            row = dict(model_id="m1", repetition=0, scenario="consult", turn=0,
+                       passed=False, tool_calls=0, failed_tools=0, tool_names=[],
+                       checks={"completed": True, "no_tools": False}, usage=None,
+                       model_requests=[])
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                                encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            written = out.getvalue()
+            self.assertNotIn("\ud800", written)
+            self.assertIn("\\ud800", written)
+            parsed = json.loads(written.strip())
+            self.assertEqual(parsed["tool_names"], ["\ud800"])
+
+    def test_audit_response_recursion_error_is_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-consult"
+            trial.mkdir()
+            (trial / "response-0.json").write_text('{"deep": "audit-response-recursion"}',
+                                                   encoding="utf-8")
+            row = dict(model_id="m1", repetition=0, scenario="consult", turn=0,
+                       passed=False, tool_calls=0, failed_tools=0, tool_names=[],
+                       checks={"completed": True}, usage=None, model_requests=[])
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                                encoding="utf-8")
+            original = audit.json.loads
+
+            def loads(text, *args, **kwargs):
+                if "audit-response-recursion" in text:
+                    raise RecursionError("deep response")
+                return original(text, *args, **kwargs)
+
+            with patch.object(audit.json, "loads", side_effect=loads):
+                with self.assertRaisesRegex(ValueError, r"response-0\.json: unreadable response"):
+                    audit.audit(root)
 
 
 if __name__ == "__main__":

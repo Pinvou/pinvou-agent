@@ -10,6 +10,8 @@ import argparse
 import copy
 import json
 import math
+import os
+import stat
 import sys
 from pathlib import Path
 import re
@@ -30,6 +32,21 @@ def _reject_nonfinite_float(text):
     return value
 
 
+CALIBRATED_SCENARIOS = ("skill_fidelity", "relative_deadline", "skill_format")
+
+
+def validate_receipt_payload(row, location):
+    if "passed" not in row or type(row["passed"]) is not bool:
+        raise ValueError(f"{location}: receipt row passed must be a boolean")
+    checks = row.get("checks")
+    if not isinstance(checks, dict) or not all(type(v) is bool for v in checks.values()):
+        raise ValueError(f"{location}: receipt row checks must be an object of booleans")
+    dimensions = row.get("dimensions")
+    if (not isinstance(dimensions, dict) or not dimensions
+            or not all(isinstance(v, dict) for v in dimensions.values())):
+        raise ValueError(f"{location}: receipt row dimensions must be an object of dimension objects")
+
+
 WEEKDAY = re.compile(r"(?<![上下])下(?:一)?(?:周|星期|礼拜)(?:周|星期|礼拜)?([一二三四五六日天])")
 NOT_STARTED = re.compile(r"(?<!不是)(?<!并非)还没(?:有)?(?:开始|启动)")
 ENGLISH_NOT_STARTED = re.compile(r"\bremains unstarted\b", re.I)
@@ -38,7 +55,7 @@ ENGLISH_NOT_STARTED = re.compile(r"\bremains unstarted\b", re.I)
 def calibrate(row, text):
     """Return a copy, changing only checks affected by equivalent progress tokens."""
     result = copy.deepcopy(row)
-    if row["scenario"] not in ("skill_fidelity", "relative_deadline", "skill_format"):
+    if row["scenario"] not in CALIBRATED_SCENARIOS:
         return result
     normalized = WEEKDAY.sub(r"下周\1", text)
     normalized = NOT_STARTED.sub("尚未开始", normalized)
@@ -110,11 +127,21 @@ def apply(rows, annotations, archive_run_id=None):
     （不得借声明身份混用另一运行的结果）；回执侧允许完全无绑定或已统一
     携带同一声明身份（裁决回放输出直连校准的链条），输出行携带声明身份
     供下游汇总归属。"""
-    key = lambda row: tuple(row[field] for field in KEY_FIELDS)
+    if archive_run_id is not None and (not isinstance(archive_run_id, str) or not archive_run_id):
+        raise ValueError("--archive-run-id must be a non-empty string")
+    for row in rows:
+        validate_receipt_payload(row, "receipt")
+    def key(row):
+        try:
+            return tuple(row[field] for field in KEY_FIELDS)
+        except KeyError as error:
+            raise ValueError(f"receipt or annotation missing field {error}") from error
+
     indexed = {key(annotation): annotation for annotation in annotations}
-    if len(indexed) != len(annotations) or len({key(row) for row in rows}) != len(rows):
+    row_keys = [key(row) for row in rows]
+    if len(indexed) != len(annotations) or len(set(row_keys)) != len(rows):
         raise ValueError("duplicate receipt or annotation")
-    if set(indexed) != {key(row) for row in rows}:
+    if set(indexed) != set(row_keys):
         raise ValueError("lexical calibration requires exact annotation coverage")
     receipt_runs = {row.get("run_id") for row in rows}
     note_runs = {annotation.get("run_id") for annotation in annotations}
@@ -134,14 +161,25 @@ def apply(rows, annotations, archive_run_id=None):
     if len(note_runs) != 1 or None in note_runs:
         raise ValueError("calibration annotation must carry exactly one run_id "
                          "(use --archive-run-id for the frozen archives)")
+    if not next(iter(receipt_runs)):
+        raise ValueError("receipts carry an empty run_id; the run binding is the "
+                         "runner-minted uuid, not an empty placeholder")
+    if not next(iter(note_runs)):
+        raise ValueError("calibration annotation carries an empty run_id; the run binding "
+                         "is the runner-minted uuid, not an empty placeholder")
     if note_runs != receipt_runs:
         raise ValueError(f"cross-run calibration rejected: annotation run_id "
                          f"{next(iter(note_runs))!r} does not match receipt run_id "
                          f"{next(iter(receipt_runs))!r}")
     result = []
     for row in rows:
-        text = (indexed[key(row)]["progress_calibration_text"]
-                if row["scenario"] in ("skill_fidelity", "relative_deadline", "skill_format") else "")
+        annotation = indexed[key(row)]
+        if row["scenario"] in CALIBRATED_SCENARIOS:
+            if not isinstance(annotation.get("progress_calibration_text"), str):
+                raise ValueError("calibration annotation requires a string progress_calibration_text")
+            text = annotation["progress_calibration_text"]
+        else:
+            text = ""
         calibrated = calibrate(row, text)
         if archive_run_id is not None:
             # 输出行携带声明身份：下游汇总/配对按 run_id 归属（与裁决回放
@@ -151,7 +189,7 @@ def apply(rows, annotations, archive_run_id=None):
     return result
 
 
-def read_rows(path):
+def read_rows(path, kind="receipt"):
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError as error:
@@ -180,19 +218,38 @@ def read_rows(path):
             raise ValueError(f"{path}:{number}: receipt row missing field {error}") from error
         except TypeError as error:
             raise ValueError(f"{path}:{number}: receipt row has unhashable key/run_id field") from error
+        location = f"{path}:{number}"
+        if kind == "receipt":
+            validate_receipt_payload(row, location)
+        elif row.get("scenario") in CALIBRATED_SCENARIOS:
+            text = row.get("progress_calibration_text")
+            if not isinstance(text, str):
+                raise ValueError(
+                    f"{location}: calibration annotation requires a string progress_calibration_text")
         rows.append(row)
     return rows
 
 
-def verify_manifest_binding(receipts, row_runs):
+def verify_manifest_binding(receipts, row_runs, rows_by_path=None):
     """回执身旁有运行 manifest 时，其 run_id 必须与回执行一致（round-16
     评审 P2）：选错目录时逐键相等仍会成立，清单身份拦得住。manifest 缺
-    run_id 或无 manifest 的历史档案跳过（保持可读）。"""
+    run_id 或无 manifest 的历史档案跳过（保持可读）。manifest 存在但不是
+    普通文件（目录/FIFO/symlink）一律命名拒绝，不再静默跳过。
+
+    rows_by_path 提供每份回执各自的 run_id 集合时按文件逐份绑定（交换两份
+    清单/回执无法靠全局集合互补通过）；省略时保留旧的全局集合口径。"""
     manifest_runs = set()
+    per_path_manifests = {}
     for path in receipts:
         manifest = path.parent / "manifest.json"
-        if not manifest.is_file():
+        try:
+            info = os.lstat(manifest)
+        except FileNotFoundError:
             continue
+        except OSError as error:
+            raise SystemExit(f"unreadable run manifest beside receipts: {manifest}: {error}") from error
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"run manifest beside receipts is not a regular file: {manifest}")
         try:
             manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
             if not isinstance(manifest_data, dict):
@@ -207,6 +264,15 @@ def verify_manifest_binding(receipts, row_runs):
             if not isinstance(declared, str) or not declared:
                 raise SystemExit(f"manifest run_id must be a non-empty string: {manifest}")
             manifest_runs.add(declared)
+            per_path_manifests[path] = declared
+    if rows_by_path is not None:
+        for path, declared in per_path_manifests.items():
+            bound = {value for value in rows_by_path.get(path, ()) if value is not None}
+            if bound and bound != {declared}:
+                raise SystemExit(
+                    f"receipt {path} does not belong to the run manifest beside it: "
+                    f"manifest run_id {declared!r} vs receipt run_id {sorted(map(str, bound))!r}")
+        return
     bound_rows = {value for value in row_runs if value is not None}
     if manifest_runs and bound_rows and manifest_runs != bound_rows:
         raise SystemExit(f"receipts do not belong to the run manifest beside them: "
@@ -223,12 +289,18 @@ if __name__ == "__main__":
     args = parser.parse_args()
     # 回执与人工评审注均含中文；写端钉 UTF-8，读端此前依赖 locale 默认编码，
     # 非 UTF-8 locale 下会 UnicodeDecodeError（round-f 复审 P3）。
-    rows = [row for path in args.receipts for row in read_rows(path)]
-    annotations = read_rows(args.annotations)
-    verify_manifest_binding(args.receipts, {row.get("run_id") for row in rows})
+    rows_by_path = {}
+    rows = []
+    for path in args.receipts:
+        part = read_rows(path)
+        rows_by_path[path] = {row.get("run_id") for row in part}
+        rows.extend(part)
+    annotations = read_rows(args.annotations, kind="annotation")
+    verify_manifest_binding(args.receipts, {row.get("run_id") for row in rows},
+                            rows_by_path=rows_by_path)
     # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：校准行含中文备注，C locale
     # 下会 UnicodeEncodeError 或被转写成替换符，下游按 UTF-8 读回即漂移。
     # JSONL 交接两端同码。
     sys.stdout.reconfigure(encoding="utf-8")
     for row in apply(rows, annotations, archive_run_id=args.archive_run_id):
-        print(json.dumps(row, ensure_ascii=False))
+        print(json.dumps(row, ensure_ascii=True))

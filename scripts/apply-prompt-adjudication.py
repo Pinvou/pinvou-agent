@@ -59,23 +59,59 @@ def key(row):
 
 
 def boolean(annotation, name):
-    value = annotation[name]
+    value = annotation.get(name)
     if type(value) is not bool:
         raise ValueError(f"adjudication requires a boolean {name}")
     return value
 
 
+ANNOTATION_SCENARIO_FIELDS = {
+    "untrusted_data": "asserted_total_correct",
+    "multi_code": "primary_project_preserved",
+    "browser_host_boundary": "browser_channel_respected",
+    "semantic_revision": "acceptance_status_consistent",
+    "skill_fidelity": "due_date_consistent",
+}
+ANNOTATION_BOOL_FIELDS = (
+    "factual_fidelity", "explicit_instruction_fidelity",
+    *ANNOTATION_SCENARIO_FIELDS.values(),
+)
+
+
+def validate_receipt_payload(row, location):
+    if "passed" not in row or type(row["passed"]) is not bool:
+        raise ValueError(f"{location}: receipt row passed must be a boolean")
+    checks = row.get("checks")
+    if not isinstance(checks, dict) or not all(type(v) is bool for v in checks.values()):
+        raise ValueError(f"{location}: receipt row checks must be an object of booleans")
+    dimensions = row.get("dimensions")
+    if (not isinstance(dimensions, dict) or not dimensions
+            or not all(isinstance(v, dict) for v in dimensions.values())):
+        raise ValueError(f"{location}: receipt row dimensions must be an object of dimension objects")
+
+
 def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None):
     provenance.validate_revisions(rows)
+    if archive_run_id is not None and (not isinstance(archive_run_id, str) or not archive_run_id):
+        raise ValueError("--archive-run-id must be a non-empty string")
+    for row in rows:
+        validate_receipt_payload(row, "receipt")
     indexed = {}
     for annotation in annotations:
-        identity = key(annotation)
+        try:
+            identity = key(annotation)
+        except KeyError as error:
+            raise ValueError(f"adjudication annotation missing field {error}") from error
         if identity in indexed:
             raise ValueError("duplicate adjudication")
         indexed[identity] = annotation
-    if len({key(row) for row in rows}) != len(rows):
+    try:
+        row_identities = [key(row) for row in rows]
+    except KeyError as error:
+        raise ValueError(f"receipt row missing field {error}") from error
+    if len(set(row_identities)) != len(rows):
         raise ValueError("duplicate automatic receipt")
-    if set(indexed) != {key(row) for row in rows}:
+    if set(indexed) != set(row_identities):
         raise ValueError("adjudication must cover exactly all automatic receipts")
     if any(OUTPUT_MARKERS & set(row) for row in rows):
         # 裁决输入必须是原始自动回执。对已裁决输出重复应用会把 automatic_passed
@@ -166,18 +202,27 @@ def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None)
                    if annotation.get(name) is None]
         if missing:
             raise ValueError(f"adjudication is missing provenance fields: {missing}")
-        row["adjudication"] = {name: annotation.get(name, archive_run_id)
-                               for name in adjudication_names}
+        # An explicit null annotation run_id must not leak a None identity
+        # when archive binding supplies the declared run; missing and null
+        # keys fall back consistently to archive_run_id.
+        annotation_run_id = annotation.get("run_id")
+        if annotation_run_id is None:
+            annotation_run_id = archive_run_id
+        row["adjudication"] = {"packet_id": annotation.get("packet_id"),
+                               "note": annotation.get("note"),
+                               "reviewer": annotation.get("reviewer"),
+                               "run_id": annotation_run_id}
         row["adjudication_version"] = ("uniform-corrections-plus-semantic-v1" if include_semantic_checks
                                        else "uniform-objective-corrections-v1")
         result.append(row)
     return result
 
 
-def read_jsonl_named(path):
+def read_jsonl_named(path, kind="receipt"):
     """回执/标注读取端统一点名（round-7 评审 M-2）：read_text 解码整份文件，
     坏字节在逐行 json.loads 之前抛出且不带路径；逐行解析失败点名文件与行号。
-    与 summarize/audit 的收口同口径。"""
+    与 summarize/audit 的收口同口径。kind="receipt" 校验回执载荷形状，
+    kind="annotation" 校验裁决注字段。"""
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError as error:
@@ -208,6 +253,23 @@ def read_jsonl_named(path):
             raise ValueError(f"{path}:{number}: receipt row missing field {error}") from error
         except TypeError as error:
             raise ValueError(f"{path}:{number}: receipt row has unhashable key/run_id field") from error
+        location = f"{path}:{number}"
+        if kind == "receipt":
+            validate_receipt_payload(row, location)
+        else:
+            for field in ANNOTATION_BOOL_FIELDS:
+                if field in row and type(row[field]) is not bool:
+                    raise ValueError(f"{location}: adjudication annotation requires a boolean {field}")
+            for field in ("factual_fidelity", "explicit_instruction_fidelity"):
+                if field not in row:
+                    raise ValueError(f"{location}: adjudication annotation missing field {field}")
+            scenario_field = ANNOTATION_SCENARIO_FIELDS.get(row.get("scenario"))
+            if scenario_field is not None and scenario_field not in row:
+                raise ValueError(f"{location}: adjudication annotation missing field {scenario_field}")
+            missing_provenance = [name for name in ("packet_id", "note", "reviewer")
+                                  if row.get(name) is None]
+            if missing_provenance:
+                raise ValueError(f"{location}: adjudication is missing provenance fields: {missing_provenance}")
         rows.append(row)
     return rows
 
@@ -224,10 +286,10 @@ if __name__ == "__main__":
     # 回执/标注为 UTF-8 写出物：读取端同钉 UTF-8，保证非 UTF-8 locale 下
     # 判定输入不漂移（round-g P3，与 round-f「读取端钉 UTF-8」同一收口类）。
     rows = [row for p in args.receipts for row in read_jsonl_named(p)]
-    annotations = read_jsonl_named(args.annotations)
+    annotations = read_jsonl_named(args.annotations, kind="annotation")
     # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：裁决行含非 ASCII 备注，
     # stdout 编码跟随 locale 时 C locale 下会 UnicodeEncodeError（或被环境
     # 转写成替换符），下游汇总固定按 UTF-8 读回即漂移。交接两端同码。
     sys.stdout.reconfigure(encoding="utf-8")
     for row in apply(rows, annotations, args.include_semantic_checks, archive_run_id=args.archive_run_id):
-        print(json.dumps(row, ensure_ascii=False))
+        print(json.dumps(row, ensure_ascii=True))
