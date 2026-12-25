@@ -1186,3 +1186,91 @@ test('queued rejection flood fully delivers every rejection once on a draining s
     }, bodyError);
   }
 });
+
+test('stdin-end cancel shutdown abandons active and queued managed requests with zero responses', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+  let bodyError = null;
+
+  try {
+    wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+    await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'cancel-shutdown-test', version: '0' },
+    });
+    wrapper.notify('notifications/initialized');
+    const warmUp = await wrapper.requestOnce('warmup-pages', 'tools/call', {
+      name: 'list_pages',
+      arguments: {},
+    });
+    assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
+
+    host.state.deferBeginOperation = true;
+    wrapper.request('cancel-blocker', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'cancel-blocker' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `cancel blocker did not block in begin_agent_operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    wrapper.sendBatch([
+      { jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'click', arguments: { uid: 'cancel-zero' } } },
+      { jsonrpc: '2.0', id: 'cancel-str', method: 'tools/call', params: { name: 'click', arguments: { uid: 'cancel-str' } } },
+      { jsonrpc: '2.0', id: 'cancel-queued-2', method: 'tools/call', params: { name: 'click', arguments: { uid: 'cancel-two' } } },
+    ]);
+    await sleep(100);
+    assert.equal(
+      host.state.deferredBegins.length,
+      1,
+      'proxy queue must still be blocked behind the active operation before shutdown',
+    );
+
+    // Ending stdin is the platform-portable cancel flavor (works on win32 and
+    // POSIX alike, unlike SIGTERM): a caller disconnect abandons every accepted
+    // request, so cancelled queued ids must be skipped by the rejection pass
+    // and never receive any response.
+    wrapper.child.stdin.end();
+    await sleep(200);
+    host.releaseDeferredBegins();
+
+    const outcome = await wrapper.waitForClose(10_000);
+    assert.equal(
+      outcome.code,
+      0,
+      `stdin-end cancel shutdown must exit 0; stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+    );
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(wrapper.stderrText(), /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i);
+
+    for (const id of ['cancel-blocker', 0, 'cancel-str', 'cancel-queued-2']) {
+      assert.equal(
+        wrapper.responsesFor(id).length,
+        0,
+        `cancelled id ${String(id)} must be abandoned without any response`,
+      );
+    }
+    assertCleanNdjsonStdout(wrapper);
+
+    const passStartedLines = wrapper.stderrText().split(/\r?\n/).filter((line) =>
+      line.includes('"phase":"shutdown-pass-started"')
+    );
+    assert.equal(
+      passStartedLines.length,
+      1,
+      `cancel shutdown must run exactly one pass; got ${passStartedLines.length}: ${passStartedLines.join(' | ')}`,
+    );
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    await safeCleanup(() => {
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
+  }
+});
