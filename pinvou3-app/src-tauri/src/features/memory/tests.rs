@@ -2174,6 +2174,62 @@ fn memory_review_wire_body_matches_engine_on_official_routes() {
     assert!(custom.get("max_completion_tokens").is_none());
 }
 
+/// The official OpenAI picker's Responses route (`pinvou_responses`) has no
+/// foundation provider identity, so the aux lanes must reclassify it the way
+/// review does (`features::review` `review_chat_wire_api`): an
+/// `openai_responses` record × a gpt-5.x reasoning-family model swaps the
+/// token field to `max_completion_tokens` on the wire body — the plain
+/// `Custom` fallback would send `max_tokens` and 400 against OpenAI-style
+/// backends while review on the same record works. Non-family models on the
+/// slug keep `max_tokens`.
+#[test]
+fn memory_review_wire_body_reclassifies_the_responses_route_like_review() {
+    assert_eq!(
+        crate::core::model_wire::RESPONSES_ROUTE_PROVIDER,
+        crate::features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER,
+        "model_wire restates the bridge Responses-route slug; keep them equal"
+    );
+    let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+        crate::features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER,
+        "https://api.openai.com/v1",
+        "gpt-5.5",
+    );
+    assert_eq!(wire_model, "gpt-5.5");
+    let token_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+        crate::features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER,
+        "https://api.openai.com/v1",
+        &wire_model,
+    );
+    assert_eq!(token_field, "max_completion_tokens");
+    let mut body = memory_review_request_body(&wire_model, "sys", "user", 900, token_field);
+    apply_memory_review_reasoning_controls(
+        &mut body,
+        ModelPreset::OpenaiResponses,
+        crate::features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER,
+        "https://api.openai.com/v1",
+        &wire_model,
+    );
+    crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+        crate::features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER,
+        &mut body,
+        "https://api.openai.com/v1",
+        &wire_model,
+    );
+    assert_eq!(body["model"], "gpt-5.5");
+    assert_eq!(body["max_completion_tokens"], 900);
+    assert!(body.get("max_tokens").is_none());
+    assert!(body.get("thinking").is_none());
+    assert!(body.get("reasoning_effort").is_none());
+
+    // A non-family model on the same slug keeps the Custom shape.
+    let plain_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+        crate::features::assistant::platform::bridge::RESPONSES_ROUTE_PROVIDER,
+        "https://api.openai.com/v1",
+        "gpt-4.1-mini",
+    );
+    assert_eq!(plain_field, "max_tokens");
+}
+
 /// The memory review prompt body carries no language constraint of its own; the
 /// output-language directive is appended per locale (`content` follows the UI
 /// language, enum values stay ASCII); zh-Hans/unknown → no-op. The en/ja
