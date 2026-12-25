@@ -2894,8 +2894,8 @@ fn memory_review_reasoning_controls_keep_kimi_gate_on_url_path() {
     }
 
     // ModelPreset::Kimi: direct k2.6 keeps its model-only disable contract,
-    // while membership aliases only disable on the exact Kimi Code / Moonshot
-    // platform routes (never on an arbitrary relay).
+    // while membership aliases only disable on the exact Kimi Code route
+    // (never on direct Moonshot, an arbitrary relay, or a lookalike).
     let mut k26_relay = json!({});
     apply_memory_review_reasoning_controls(
         &mut k26_relay,
@@ -2912,8 +2912,6 @@ fn memory_review_reasoning_controls_keep_kimi_gate_on_url_path() {
     for (base_url, model) in [
         ("https://api.kimi.com/coding/v1", "kimi-for-coding"),
         ("https://api.kimi.ai/coding/v1", "kimi-for-coding-highspeed"),
-        ("https://api.moonshot.ai/v1", "kimi-for-coding"),
-        ("https://api.moonshot.ai", "kimi-for-coding-highspeed"),
     ] {
         let mut body = json!({});
         apply_memory_review_reasoning_controls(
@@ -2936,6 +2934,9 @@ fn memory_review_reasoning_controls_keep_kimi_gate_on_url_path() {
             "https://api.kimi.ai.evil.example/coding/v1",
             "kimi-for-coding",
         ),
+        // Direct Moonshot platform routes reject membership aliases.
+        ("https://api.moonshot.ai/v1", "kimi-for-coding"),
+        ("https://api.moonshot.ai", "kimi-for-coding-highspeed"),
     ] {
         let mut body = json!({});
         apply_memory_review_reasoning_controls(
@@ -2964,6 +2965,46 @@ fn memory_review_reasoning_controls_keep_kimi_gate_on_url_path() {
             "Kimi preset {model} must stay always-thinking"
         );
     }
+    // Provider identity wins over a conflicting preset: an openrouter record
+    // on a Kimi preset row must not receive Moonshot controls, while a Moonshot
+    // provider identity wins even under an OpenaiCompatible preset.
+    let mut openrouter_kimi = json!({});
+    apply_memory_review_reasoning_controls(
+        &mut openrouter_kimi,
+        ModelPreset::Kimi,
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+        "kimi-k2.6",
+    );
+    assert!(
+        openrouter_kimi.as_object().expect("body object").is_empty(),
+        "openrouter provider on a Kimi preset must not get Moonshot controls: {openrouter_kimi}"
+    );
+    let mut openai_kimi = json!({});
+    apply_memory_review_reasoning_controls(
+        &mut openai_kimi,
+        ModelPreset::Kimi,
+        "openai",
+        "https://relay.example/v1",
+        "kimi-k2.6",
+    );
+    assert!(
+        openai_kimi.as_object().expect("body object").is_empty(),
+        "concrete openai provider identity must beat the Kimi preset: {openai_kimi}"
+    );
+    let mut moonshot_wins = json!({});
+    apply_memory_review_reasoning_controls(
+        &mut moonshot_wins,
+        ModelPreset::OpenaiCompatible,
+        "moonshot",
+        "https://relay.example/v1",
+        "kimi-k2.6",
+    );
+    assert_eq!(
+        moonshot_wins["thinking"],
+        json!({ "type": "disabled" }),
+        "Moonshot provider identity must win over a generic preset: {moonshot_wins}"
+    );
 }
 
 // ---- Explicit remember-signal reliability and memory organize tests ----

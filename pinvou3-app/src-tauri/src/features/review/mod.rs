@@ -4310,8 +4310,9 @@ mod tests {
         assert!(
             region.contains("chat_completions_url("),
             "model_review must build its chat/completions URL via \
-             chat_completions_url so bare official Moonshot authorities dial \
-             the /v1 endpoint instead of 404ing"
+             chat_completions_url so version-less bases (including bare official \
+             Moonshot authorities) dial the engine's versioned endpoint instead \
+             of 404ing"
         );
         assert!(
             region.contains("post_anthropic_messages("),

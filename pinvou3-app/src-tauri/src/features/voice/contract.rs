@@ -39,6 +39,7 @@ use std::time::Duration;
 pub use super::platform::engine_binary_name;
 pub use super::voice_asr::{AsrModelSpec, asr_dir, asr_download_max_bytes, current_model_spec};
 pub use crate::core::reasoning_dialect::{
+    AuxProviderIdentity, aux_provider_identity, aux_provider_is_generic,
     kimi_supports_disabled_thinking, kimi_supports_disabled_thinking_on_route,
 };
 

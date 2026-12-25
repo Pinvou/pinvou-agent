@@ -99,8 +99,9 @@ use std::time::{Duration, Instant};
 use crate::support::{family_lock, file_is_sha256, render, success};
 use crate::{CliError, CliOutcome, OutputMode};
 use pinvou3_lib::features::voice::contract::{
-    VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES, VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS,
-    VOICE_NATIVE_ASR_TIMEOUT_SECS, asr_dir, asr_download_max_bytes, current_model_spec,
+    AuxProviderIdentity, VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES,
+    VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS, VOICE_NATIVE_ASR_TIMEOUT_SECS, asr_dir,
+    asr_download_max_bytes, aux_provider_identity, aux_provider_is_generic, current_model_spec,
     engine_binary_name, kimi_supports_disabled_thinking_on_route,
     sanitize_voice_postprocess_output, truncate_voice_postprocess_input,
     voice_postprocess_input_clipped, voice_postprocess_max_tokens, voice_postprocess_prompt,
@@ -2425,47 +2426,78 @@ fn apply_postprocess_reasoning_controls(
     base_url: &str,
     model: &str,
 ) {
-    if provider == "vllm" || preset == pinvou3_lib::platform::prefs::ModelPreset::LocalVllm {
-        body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
-        return;
-    }
-    if provider == "deepseek" || preset == pinvou3_lib::platform::prefs::ModelPreset::Deepseek {
-        body["thinking"] = serde_json::json!({ "type": "disabled" });
-        return;
-    }
-    if preset == pinvou3_lib::platform::prefs::ModelPreset::Kimi {
-        // Same model gate as the GUI (`kimi_supports_disabled_thinking`):
-        // direct kimi-k2.5/k2.6 and the Kimi Code membership aliases
-        // (kimi-for-coding / kimi-for-coding-highspeed) accept the disable
-        // body; thinking variants, the k2.7 family, and always-thinking
-        // K3/K3.1 get no reasoning control at all.
+    use pinvou3_lib::platform::prefs::ModelPreset;
+    let identity = aux_provider_identity(provider);
+    let write_kimi_disable = |body: &mut serde_json::Value| {
         if kimi_supports_disabled_thinking_on_route(base_url, model) {
             body["thinking"] = serde_json::json!({ "type": "disabled" });
         }
+    };
+    if identity == Some(AuxProviderIdentity::Local)
+        || (identity.is_none() && preset == ModelPreset::LocalVllm)
+    {
+        body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
         return;
     }
-    if matches!(
-        preset,
-        pinvou3_lib::platform::prefs::ModelPreset::Doubao
-            | pinvou3_lib::platform::prefs::ModelPreset::Glm
-            | pinvou3_lib::platform::prefs::ModelPreset::Mimo
-    ) {
+    if identity == Some(AuxProviderIdentity::Deepseek)
+        || (identity.is_none() && preset == ModelPreset::Deepseek)
+    {
         body["thinking"] = serde_json::json!({ "type": "disabled" });
         return;
     }
-    if preset == pinvou3_lib::platform::prefs::ModelPreset::Minimax {
-        // Same pair of fields as the GUI's `ReasoningDialect::Minimax`: the
-        // disable body plus the split marker that keeps reasoning out of
-        // `content`.
-        body["thinking"] = serde_json::json!({ "type": "disabled" });
-        body["reasoning_split"] = serde_json::json!(true);
-        return;
+    match identity {
+        // Provider identity wins over the preset (mirrors the GUI/memory
+        // dispatch and the JS/prefs resolver order): an openrouter record on a
+        // Kimi preset row must not receive Moonshot controls.
+        Some(AuxProviderIdentity::Moonshot) => {
+            write_kimi_disable(body);
+            return;
+        }
+        Some(AuxProviderIdentity::Qwen) => {
+            body["enable_thinking"] = serde_json::json!(false);
+            return;
+        }
+        Some(AuxProviderIdentity::Volcengine)
+        | Some(AuxProviderIdentity::Zai)
+        | Some(AuxProviderIdentity::XiaomiMimo) => {
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+            return;
+        }
+        Some(AuxProviderIdentity::Minimax) => {
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+            body["reasoning_split"] = serde_json::json!(true);
+            return;
+        }
+        Some(AuxProviderIdentity::Other) => {}
+        Some(AuxProviderIdentity::Local | AuxProviderIdentity::Deepseek) | None => {}
+    }
+    if identity.is_none() {
+        match preset {
+            ModelPreset::Kimi if aux_provider_is_generic(provider) => {
+                write_kimi_disable(body);
+                return;
+            }
+            // Concrete non-Moonshot identity (e.g. openai) wins over the
+            // preset and falls through to the model-name fallback.
+            ModelPreset::Kimi => {}
+            ModelPreset::Qwen => {
+                body["enable_thinking"] = serde_json::json!(false);
+                return;
+            }
+            ModelPreset::Doubao | ModelPreset::Glm | ModelPreset::Mimo => {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+                return;
+            }
+            ModelPreset::Minimax => {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+                body["reasoning_split"] = serde_json::json!(true);
+                return;
+            }
+            _ => {}
+        }
     }
     let lower = model.to_ascii_lowercase();
-    if provider == "qwen"
-        || preset == pinvou3_lib::platform::prefs::ModelPreset::Qwen
-        || lower.contains("qwen")
-    {
+    if provider == "qwen" || lower.contains("qwen") {
         body["enable_thinking"] = serde_json::json!(false);
         return;
     }
@@ -3310,7 +3342,7 @@ content-length: {}\r\n\r\n{}",
         assert_eq!(body["thinking"], disabled);
         assert_eq!(body["reasoning_split"], serde_json::json!(true));
         // Kimi direct k2.5/k2.6 disable anywhere; membership aliases disable
-        // only on the exact Kimi Code / Moonshot platform routes.
+        // only on the exact Kimi Code route.
         for model in ["kimi-k2.6", "kimi-k2.5"] {
             let mut body = serde_json::json!({ "model": model });
             apply_postprocess_reasoning_controls(
@@ -3325,8 +3357,6 @@ content-length: {}\r\n\r\n{}",
         for (base_url, model) in [
             ("https://api.kimi.com/coding/v1", "kimi-for-coding"),
             ("https://api.kimi.ai/coding/v1", "kimi-for-coding-highspeed"),
-            ("https://api.moonshot.ai/v1", "kimi-for-coding"),
-            ("https://api.moonshot.ai", "kimi-for-coding-highspeed"),
         ] {
             let mut body = serde_json::json!({ "model": model });
             apply_postprocess_reasoning_controls(
@@ -3348,6 +3378,8 @@ content-length: {}\r\n\r\n{}",
                 "https://api.kimi.ai.evil.example/coding/v1",
                 "kimi-for-coding",
             ),
+            ("https://api.moonshot.ai/v1", "kimi-for-coding"),
+            ("https://api.moonshot.ai", "kimi-for-coding-highspeed"),
         ] {
             let mut body = serde_json::json!({ "model": model });
             apply_postprocess_reasoning_controls(
@@ -3425,6 +3457,44 @@ content-length: {}\r\n\r\n{}",
             "a deepseek model name must disable thinking: {body}"
         );
         assert!(body.get("enable_thinking").is_none());
+
+        // Provider identity wins over a conflicting preset.
+        let mut openrouter_kimi = serde_json::json!({ "model": "kimi-k2.6" });
+        apply_postprocess_reasoning_controls(
+            &mut openrouter_kimi,
+            ModelPreset::Kimi,
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "kimi-k2.6",
+        );
+        assert!(
+            openrouter_kimi.get("thinking").is_none(),
+            "openrouter provider on a Kimi preset must not get Moonshot controls: {openrouter_kimi}"
+        );
+        let mut openai_kimi = serde_json::json!({ "model": "kimi-k2.6" });
+        apply_postprocess_reasoning_controls(
+            &mut openai_kimi,
+            ModelPreset::Kimi,
+            "openai",
+            relay,
+            "kimi-k2.6",
+        );
+        assert!(
+            openai_kimi.get("thinking").is_none(),
+            "concrete openai provider identity must beat the Kimi preset: {openai_kimi}"
+        );
+        let mut moonshot_wins = serde_json::json!({ "model": "kimi-k2.6" });
+        apply_postprocess_reasoning_controls(
+            &mut moonshot_wins,
+            ModelPreset::OpenaiCompatible,
+            "moonshot",
+            relay,
+            "kimi-k2.6",
+        );
+        assert_eq!(
+            moonshot_wins["thinking"], disabled,
+            "Moonshot provider identity must win over a generic preset: {moonshot_wins}"
+        );
     }
 
     #[test]

@@ -142,7 +142,16 @@ pub(crate) fn chat_token_limit_field_for_provider_string(
 /// are inferred; custom and unknown routes return `None` (caller treats them
 /// as `Custom`).
 pub(crate) fn api_provider_for_base_url(base_url: &str) -> Option<ApiProvider> {
-    if is_exact_kimi_code_route(base_url) || is_exact_moonshot_platform_route(base_url) {
+    if is_exact_kimi_code_route(base_url)
+        || is_exact_moonshot_platform_route(base_url)
+        // Foundation officialness also covers version-less Kimi Code spellings
+        // such as `https://api.kimi.com/coding` (loose superset used by
+        // `wire_model_for_provider_route`'s custom-endpoint gate).
+        || codewhale_config::provider_base_url_is_official(
+            codewhale_config::ProviderKind::Moonshot,
+            base_url,
+        )
+    {
         return Some(ApiProvider::Moonshot);
     }
     if is_exact_minimax_chat_route(base_url) {
@@ -159,10 +168,25 @@ pub(crate) fn api_provider_for_base_url(base_url: &str) -> Option<ApiProvider> {
             codewhale_config::ProviderKind::XiaomiMimo,
             ApiProvider::XiaomiMimo,
         ),
+        (
+            codewhale_config::ProviderKind::Together,
+            ApiProvider::Together,
+        ),
     ] {
         if codewhale_config::provider_base_url_is_official(kind, base_url) {
             return Some(api);
         }
+    }
+    if codewhale_config::provider_base_url_is_official(
+        codewhale_config::ProviderKind::Siliconflow,
+        base_url,
+    ) {
+        let normalized = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        return Some(if normalized.ends_with("api.siliconflow.cn/v1") {
+            ApiProvider::SiliconflowCn
+        } else {
+            ApiProvider::Siliconflow
+        });
     }
     None
 }
@@ -667,6 +691,53 @@ mod tests {
             "kimi-k3.1-pro"
         ));
         assert_eq!(body, json!({ "reasoning_effort": "low" }));
+    }
+
+    #[test]
+    fn base_url_provider_inference_covers_siliconflow_together_and_kimi_code() {
+        assert_eq!(
+            api_provider_for_base_url("https://api.siliconflow.com/v1"),
+            Some(ApiProvider::Siliconflow)
+        );
+        assert_eq!(
+            api_provider_for_base_url("https://api.siliconflow.cn/v1"),
+            Some(ApiProvider::SiliconflowCn)
+        );
+        assert_eq!(
+            api_provider_for_base_url("https://api.together.xyz/v1"),
+            Some(ApiProvider::Together)
+        );
+        // Version-less official Kimi Code shape: foundation officialness treats
+        // it as Moonshot even though the exact route predicate requires `/v1`.
+        assert_eq!(
+            api_provider_for_base_url("https://api.kimi.com/coding"),
+            Some(ApiProvider::Moonshot)
+        );
+        assert_eq!(
+            api_provider_for_base_url("https://api.kimi.ai/coding/"),
+            Some(ApiProvider::Moonshot)
+        );
+        // Canonicalization now matches the engine's route model namespace.
+        assert_eq!(
+            canonical_wire_model_for_base_url("https://api.siliconflow.com/v1", "deepseek-chat"),
+            "deepseek-ai/DeepSeek-V4-Flash"
+        );
+        assert_eq!(
+            canonical_wire_model_for_base_url("https://api.siliconflow.cn/v1", "deepseek-chat"),
+            "deepseek-ai/DeepSeek-V4-Flash"
+        );
+        assert_eq!(
+            canonical_wire_model_for_base_url("https://api.together.xyz/v1", "deepseek-chat"),
+            "deepseek-ai/DeepSeek-V4-Flash"
+        );
+        assert_eq!(
+            canonical_wire_model_for_base_url("https://api.kimi.com/coding", "kimi-k2-6"),
+            "kimi-k2.6"
+        );
+        assert_eq!(
+            canonical_wire_model_for_base_url("https://api.kimi.com/coding", "kimi"),
+            "kimi-k3"
+        );
     }
 
     #[test]

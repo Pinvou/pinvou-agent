@@ -621,7 +621,7 @@ assert.doesNotMatch(
 // Voice's reasoning dialect delegates to core like review/memory; no more hand-copied fourth version.
 assert.match(
   rustVoiceSource,
-  /crate::core::reasoning_dialect::reasoning_dialect_from_base_url\(base_url, model\)/,
+  /reasoning_dialect_from_url_or_model\(base_url, model\)/,
   "voice reasoning dialect must delegate to core/reasoning_dialect.rs",
 );
 assert.doesNotMatch(

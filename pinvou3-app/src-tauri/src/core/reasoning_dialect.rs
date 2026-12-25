@@ -62,19 +62,93 @@ pub fn kimi_supports_disabled_thinking(model: &str) -> bool {
 /// Route-aware variant for the preset-driven auxiliary lanes (memory review,
 /// GUI/CLI voice). The membership aliases (`kimi-for-coding` /
 /// `kimi-for-coding-highspeed`) are Kimi Code membership ids: they only carry
-/// the disabled-thinking contract on the official Kimi Code membership route or
-/// the direct Moonshot platform route, never on an arbitrary relay merely
-/// because the record carries a Kimi/Moonshot preset. Direct `kimi-k2.5` /
+/// the disabled-thinking contract on the exact Kimi Code membership route
+/// (mirroring foundation `is_moonshot_legacy_disableable_thinking_route`),
+/// never on a direct Moonshot route, an arbitrary relay, or merely because
+/// the record carries a Kimi/Moonshot preset. Direct `kimi-k2.5` /
 /// `kimi-k2.6` keep their existing model-only contract.
 pub fn kimi_supports_disabled_thinking_on_route(base_url: &str, model: &str) -> bool {
     let lowered = model.trim().to_ascii_lowercase();
     let is_membership_alias =
         lowered == "kimi-for-coding" || lowered == "kimi-for-coding-highspeed";
     if is_membership_alias {
-        return crate::core::model_wire::is_exact_kimi_code_route(base_url)
-            || crate::core::model_wire::is_exact_moonshot_platform_route(base_url);
+        return crate::core::model_wire::is_exact_kimi_code_route(base_url);
     }
     kimi_supports_disabled_thinking(model)
+}
+
+/// Resolved auxiliary-lane provider family for the preset-vs-provider dispatch
+/// (memory review, GUI/CLI voice). The bridge's `provider()` string wins over
+/// the preset whenever it names a distinct vendor family; generic/ambiguous
+/// strings return `None` so those lanes keep their legacy preset fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuxProviderIdentity {
+    Local,
+    Deepseek,
+    Moonshot,
+    Qwen,
+    Volcengine,
+    Zai,
+    XiaomiMimo,
+    Minimax,
+    /// Recognized provider identity without a dedicated auxiliary preset
+    /// dialect (aggregators, native Messages providers, OpenAI/xAI, etc.).
+    Other,
+}
+
+/// Maps a resolved provider slug to its auxiliary dispatch identity. Returns
+/// `None` for ambiguous/generic slugs (`openai`, `openai_compatible`,
+/// `custom`, empty) where callers keep preset fallback (`openai` is returned
+/// by the bridge for Qwen/Gemini/OpenAI-compatible rows as well).
+pub fn aux_provider_identity(provider: &str) -> Option<AuxProviderIdentity> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "vllm" | "tachyon" | "local_vllm" => Some(AuxProviderIdentity::Local),
+        "deepseek" | "deepseek-cn" | "deepseek_china" | "deepseekcn" | "deepseek-anthropic" => {
+            Some(AuxProviderIdentity::Deepseek)
+        }
+        "moonshot" | "kimi" | "moonshotai" | "moonshot-ai" | "kimi-code" => {
+            Some(AuxProviderIdentity::Moonshot)
+        }
+        "qwen" => Some(AuxProviderIdentity::Qwen),
+        "volcengine" | "doubao" => Some(AuxProviderIdentity::Volcengine),
+        "zai" | "glm" | "zhipu" => Some(AuxProviderIdentity::Zai),
+        "xiaomi-mimo" | "mimo" | "xiaomi" => Some(AuxProviderIdentity::XiaomiMimo),
+        "minimax" | "minimax-anthropic" => Some(AuxProviderIdentity::Minimax),
+        "openrouter" | "orcarouter" | "novita" | "together" | "siliconflow" | "siliconflow-cn"
+        | "arcee" | "fireworks" | "deepinfra" | "nvidia-nim" | "openai-codex" | "xai"
+        | "google" | "ollama" | "ollama-cloud" | "anthropic" | "gemini" => {
+            Some(AuxProviderIdentity::Other)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the provider string is a generic/ambiguous placeholder whose lane
+/// should still use preset fallback (`openai_compatible` in tests/legacy rows,
+/// empty or literal custom). A real `openai` identity is deliberately not
+/// generic: provider identity wins when the user stamped a non-Kimi vendor on
+/// a Kimi preset row.
+pub fn aux_provider_is_generic(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "" | "openai_compatible" | "openai-compatible" | "custom"
+    )
+}
+
+/// Shared URL-sniff plus model-name fallback used by the memory-review and GUI
+/// voice lanes when no deterministic provider/preset arm applies.
+pub fn reasoning_dialect_from_url_or_model(base_url: &str, model: &str) -> ReasoningDialect {
+    let dialect = reasoning_dialect_from_base_url(base_url, model);
+    if matches!(dialect, ReasoningDialect::None) {
+        let lower = model.to_ascii_lowercase();
+        if lower.contains("qwen") {
+            return ReasoningDialect::QwenEnableThinking;
+        }
+        if lower.contains("deepseek") {
+            return ReasoningDialect::ThinkingDisabled;
+        }
+    }
+    dialect
 }
 
 /// Extracts the ASCII-lowercased host from a base URL structurally.
@@ -356,14 +430,11 @@ mod tests {
         for base in [
             "https://api.kimi.com/coding/v1",
             "https://api.kimi.ai/coding/v1",
-            "https://api.moonshot.ai/v1",
-            "https://api.moonshot.ai",
-            "https://api.moonshot.cn",
         ] {
             for model in ["kimi-for-coding", "kimi-for-coding-highspeed"] {
                 assert!(
                     kimi_supports_disabled_thinking_on_route(base, model),
-                    "{model} @ {base} is on an exact Kimi/Moonshot route"
+                    "{model} @ {base} is on the exact Kimi Code membership route"
                 );
             }
         }
@@ -373,11 +444,16 @@ mod tests {
             "https://api.moonshot.ai.evil.example/v1",
             "http://api.moonshot.ai/v1",
             "https://api.moonshot.ai:443/v1",
+            // Foundation allows membership aliases only on the exact Kimi Code
+            // route; the direct Moonshot platform route rejects these ids.
+            "https://api.moonshot.ai/v1",
+            "https://api.moonshot.ai",
+            "https://api.moonshot.cn",
         ] {
             for model in ["kimi-for-coding", "kimi-for-coding-highspeed"] {
                 assert!(
                     !kimi_supports_disabled_thinking_on_route(base, model),
-                    "{model} @ {base} must not disable thinking on a relay/lookalike"
+                    "{model} @ {base} must not disable thinking outside the exact Kimi Code route"
                 );
             }
         }
@@ -386,6 +462,34 @@ mod tests {
             "https://relay.example/v1",
             "kimi-k2.6"
         ));
+    }
+
+    #[test]
+    fn aux_provider_identity_maps_bridge_slugs_and_keeps_generic_fallback() {
+        assert_eq!(
+            aux_provider_identity("moonshot"),
+            Some(AuxProviderIdentity::Moonshot)
+        );
+        assert_eq!(
+            aux_provider_identity("kimi"),
+            Some(AuxProviderIdentity::Moonshot)
+        );
+        assert_eq!(
+            aux_provider_identity("openrouter"),
+            Some(AuxProviderIdentity::Other)
+        );
+        assert_eq!(aux_provider_identity("openai"), None);
+        assert!(aux_provider_is_generic("openai_compatible"));
+        assert!(!aux_provider_is_generic("openrouter"));
+        assert!(!aux_provider_is_generic("openai"));
+        assert_eq!(
+            reasoning_dialect_from_url_or_model("https://example.invalid/v1", "qwen3-32b"),
+            ReasoningDialect::QwenEnableThinking
+        );
+        assert_eq!(
+            reasoning_dialect_from_url_or_model("https://api.deepseek.com/v1", "qwen3-32b"),
+            ReasoningDialect::ThinkingDisabled
+        );
     }
 
     #[test]
