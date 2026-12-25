@@ -691,10 +691,12 @@ async fn ladder_openai_url(
     }
 }
 
-/// 本地短路的 OpenAI 兼容阶梯：`models_probe_url` 已按引擎
-/// `versioned_base_url` 规则给无版本 base 补 `/v1`（裸本地地址
-/// `http://127.0.0.1:8000` 直接打 `/v1/models`），因此不再需要旧的
-/// `{base}/models` 404 后再补发 `/v1/models` 的回退腿。
+/// OpenAI-compatible ladder that short-circuits locally: `models_probe_url`
+/// already appends `/v1` to a version-less base per the engine's
+/// `versioned_base_url` rule (a bare local address such as
+/// `http://127.0.0.1:8000` dials `/v1/models` directly), so the old fallback
+/// leg — retrying `{base}/models` after a 404 and then `/v1/models` — is no
+/// longer needed.
 async fn ladder_openai_local(base_url: &str, api_key: Option<&str>, timeout: Duration) -> Terminal {
     ladder_openai(base_url, api_key, timeout).await
 }

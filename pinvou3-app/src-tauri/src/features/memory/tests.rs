@@ -2883,19 +2883,18 @@ fn memory_review_reasoning_controls_prefer_url_over_model_fallback() {
 #[test]
 fn memory_review_reasoning_controls_keep_kimi_gate_on_url_path() {
     // After the Kimi gate was unified: when the URL host hits the moonshot/kimi
-    // family, direct k2.5/k2.6 and the Kimi Code membership aliases get the
-    // injection while k2.7, thinking variants, and always-thinking K3/K3.1 do
-    // not (k2.7 is an always-thinking model; stopping the injection is a fix,
-    // not a regression).
+    // family, direct k2.5/k2.6 and the Kimi Code membership aliases on the
+    // exact Kimi Code route get the injection while k2.7, thinking variants,
+    // and always-thinking K3/K3.1 do not (k2.7 is an always-thinking model;
+    // stopping the injection is a fix, not a regression). The URL fallback is
+    // route-gated like the preset-driven lanes: membership aliases only
+    // disable on the exact membership route, never on a neighboring
+    // Kimi-hosted path or a direct Moonshot authority.
     for (base_url, model) in [
         ("https://api.moonshot.cn/v1", "kimi-k2.6-0908"),
         ("https://api.moonshot.ai", "kimi-k2.5"),
         ("https://api.kimi.com/coding/v1", "kimi-for-coding"),
         ("https://api.kimi.ai/coding/v1", "kimi-for-coding-highspeed"),
-        (
-            "https://api.kimi.ai/coding/v1/chat/completions",
-            "KIMI-FOR-CODING",
-        ),
     ] {
         let mut body = json!({});
         apply_memory_review_reasoning_controls(
@@ -2919,6 +2918,13 @@ fn memory_review_reasoning_controls_keep_kimi_gate_on_url_path() {
         ("https://api.kimi.com/coding/v1", "kimi-for-coding-thinking"),
         ("https://api.kimi.ai/coding/v1", "k3"),
         ("https://api.kimi.ai/coding/v1", "k3.1-pro"),
+        // Route-gated URL fallback: a neighboring Kimi-hosted path is not the
+        // exact membership route, so the membership alias must not inherit the
+        // disabled-thinking contract there.
+        (
+            "https://api.kimi.ai/coding/v1/chat/completions",
+            "KIMI-FOR-CODING",
+        ),
         // Structural host matching: lookalikes/userinfo/path fragments must
         // not inherit official Kimi-family shaping.
         (

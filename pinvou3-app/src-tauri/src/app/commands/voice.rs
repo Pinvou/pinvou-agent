@@ -1835,14 +1835,14 @@ mod voice_postprocess_tests {
                 "Kimi preset {model} must stay always-thinking"
             );
         }
-        // URL sniff fallback for an OpenaiCompatible preset covers both Kimi
-        // Code hosts and bare Moonshot authorities, while lookalike hosts do
-        // not.
+        // URL sniff fallback for an OpenaiCompatible preset: the membership
+        // alias disables on the exact Kimi Code route (route-gated like the
+        // preset-driven lanes — a direct Moonshot authority is not the
+        // membership route and must not disable), while lookalike hosts do
+        // not sniff at all.
         for base in [
             "https://api.kimi.com/coding/v1",
             "https://api.kimi.ai/coding/v1",
-            "https://api.moonshot.ai",
-            "https://api.moonshot.cn/v1",
         ] {
             assert_eq!(
                 voice_reasoning_dialect(
@@ -1856,6 +1856,8 @@ mod voice_postprocess_tests {
             );
         }
         for base in [
+            "https://api.moonshot.ai",
+            "https://api.moonshot.cn/v1",
             "https://api.kimi.ai.evil.example/coding/v1",
             "https://api.kimi.ai@evil.example/coding/v1",
             "https://evil.example/api.kimi.ai/coding/v1",
@@ -1869,7 +1871,9 @@ mod voice_postprocess_tests {
                     "kimi-for-coding"
                 ),
                 ReasoningDialect::None,
-                "{base} must not be sniffed as an official Kimi route"
+                "{base}: lookalike hosts must not sniff as Kimi, and direct \
+                 Moonshot authorities are not the exact membership route, so \
+                 the membership alias must not disable thinking"
             );
         }
         // Provider identity wins over a conflicting preset.

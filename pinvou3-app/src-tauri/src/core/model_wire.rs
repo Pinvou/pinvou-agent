@@ -2,10 +2,20 @@
 //! Chat Completions requests (review, memory review, voice postprocess, and
 //! the image-capability probe).
 //!
-//! The canonical model table and the token-limit field swap mirror the
-//! foundation's `wire_model_for_provider_route` / `apply_provider_token_limit`
-//! so every auxiliary lane sends the same `model` and `max_tokens` /
-//! `max_completion_tokens` pair as the main chat engine on the same route.
+//! These lanes apply a deliberate
+//! aux-only canonicalization policy: the token-limit field swap mirrors the
+//! foundation's `apply_provider_token_limit`, and the canonical model tables
+//! mirror the foundation's `wire_model_for_provider_route` arm-for-arm for
+//! the Zai/Minimax/Mimo/DeepSeek/Siliconflow(-CN)/Together families, but the
+//! Moonshot arm deliberately canonicalizes retired aliases to current ids
+//! where the engine does not. Engine chat passes model ids through verbatim
+//! for the whole Moonshot provider (`provider_passes_model_through`
+//! short-circuits before the canonical table, CodeWhale
+//! crates/tui/src/config.rs:10190-10213), so hand-typed aliases such as
+//! `kimi-k2-6` reach the API raw there while this mirror sends the current
+//! id (`kimi-k2.6`). The divergence is disclosed here and in the
+//! `canonical_wire_model` notes; unifying the aux lanes onto the foundation
+//! `wire_model_for_provider_route` shape remains a follow-up.
 //!
 //! One route class needs explicit reclassification: the official OpenAI
 //! picker's Responses route (`pinvou_responses`) has no foundation
@@ -244,52 +254,83 @@ pub(crate) fn chat_token_limit_field_for_base_url(base_url: &str, model: &str) -
     chat_token_limit_field(api, base_url, model)
 }
 
-/// 线材型号按引擎同款表规范化（`wire_model_for_provider_route` 的
-/// canonical/slug 两半臂，CodeWhale crates/tui/src/config.rs:1360-1470 +
-/// model_for_provider 10418-10475 与 crates/config/src/lib.rs:4858-4927 同源；
-/// canonical/slug 常数 = provider_defaults.rs:33-42,84-85,114-115 +
-/// config/models.rs:29-30）。引擎主对话在 build_chat_wire_body 先规范化再上
-/// 线材（`glm-5-3` → `GLM-5.3`、`minimax-m-3` → `MiniMax-M3`、mimo 别名 →
-/// 规范 id，各表只认本族别名、未收录原样透传），审查一次性请求原样发存储名
-/// 会 model_not_found——官方端点不认手写别名（2026-11-09 r5 审 m1，MiniMax
-/// 形态三路复审独立命中）；决策端同吃规范 id——GLM 别名此前连 forced-thinking
-/// 臂都不进，档位漂到 API 文档默认 max（r5 审 m2）。归一规则与底座逐字同款
-/// （trim + 小写 + `_`/空格 → `-`；DeepSeek 门例外：无该改写、另有字符集门与
-/// 紧凑别名表，见 normalize_deepseek_model_name）。k3/K3.1/gpt-* 底座
-/// 本就 passthrough（`provider_passes_model_through` 在 canonical 之前短路）
-/// ——原样透传=与旧审查线材逐字节一致。
+/// Canonicalizes the wire model with the engine's own table shape
+/// (`wire_model_for_provider_route`'s canonical/slug half-arms, CodeWhale
+/// crates/tui/src/config.rs:1360-1470 + model_for_provider 10418-10475,
+/// same-sourced with crates/config/src/lib.rs:4858-4927; canonical/slug
+/// constants = provider_defaults.rs:33-42,84-85,114-115 +
+/// config/models.rs:29-30). The engine's main chat canonicalizes before
+/// sending (`glm-5-3` -> `GLM-5.3`, `minimax-m-3` -> `MiniMax-M3`, mimo
+/// aliases -> canonical ids; each table only folds its own family's aliases,
+/// uncited ids pass through raw), so a one-shot aux request sending the
+/// stored name verbatim gets model_not_found - official endpoints reject
+/// hand-typed aliases (2026-11-09 r5 review m1, hit independently by three
+/// review lanes on the MiniMax shape); the decision endpoint eats canonical
+/// ids too - GLM aliases previously did not even enter the forced-thinking
+/// arm and their effort tier drifted to the API-doc default max (r5 review
+/// m2). Folding rules are verbatim with the foundation (trim + lowercase +
+/// `_`/space -> `-`; the DeepSeek gate is the exception: no such rewrite, a
+/// separate charset gate and a compact alias table instead, see
+/// `normalize_deepseek_model_name`).
 ///
-/// **镜像面（与引擎逐字同款）**：Zai/Minimax/Mimo 家族表；DeepSeek 直营门
-/// （Deepseek/DeepseekCN/DeepseekAnthropic：退休别名 `deepseek-chat`/
-/// `deepseek-reasoner`→`deepseek-v4-flash`、紧凑/`deepseek-ai/`前缀拼写收敛
-/// 裸 canonical、有效 id 保调用方大小写、未知/外语 id 原样透传——别名带退休
-/// 日期，引擎主对话已改写、审查原样发=review-splits-from-engine 在本应用同名
-/// 路由上的残留，2026-11-10 r7 审 M1）；Siliconflow(-CN)（canonical 半臂
-/// 12 拼写收敛裸 canonical 后 slug 半臂翻 `deepseek-ai/` 前缀线材 slug，两半
-/// 臂保持引擎组合次序）；Together 行（env `DEEPSEEK_PROVIDER=together` 才可达，
-/// vendor 表无 together；inkling 三拼写收敛 `thinkingmachines/inkling`——不收
-/// 则审查的 Inkling effort-only 例外对别名拼写不命中、多发引擎已摘除的
-/// `thinking:{enabled}`，r7 审 m）。
+/// **Moonshot arm is an aux-only policy, not engine parity.** The engine's
+/// model passthrough covers the ENTIRE Moonshot provider:
+/// `provider_passes_model_through` (crates/tui/src/config.rs:10190-10213)
+/// short-circuits BEFORE the canonical table, so main chat sends hand-typed
+/// ids (`kimi`, `kimi-k2-6`, `kimi-code`, `moonshot-kimi-k2.6`, ...) through
+/// verbatim. This mirror instead canonicalizes the retired alias spellings to
+/// current ids (the `canonical_moonshot_model_id` rows below) - a deliberate
+/// aux-only divergence disclosed here and in the module header; unifying the
+/// aux lanes onto the foundation passthrough shape is a follow-up. The gpt-*
+/// half of the retired claim was passthrough for a different reason: the
+/// whole `Openai` provider sits in the same passthrough set.
 ///
-/// **刻意不收（窄于引擎全集，分歧在此记载）**：Openrouter/Arcee 的近期型号
-/// 大表（arcee/gemma/glm/kimi/minimax/nemotron/qwen canonical 行 + deepseek
-/// slug 行）、aggregator canonical 半臂对 Volcengine/WanjieArk（引擎对 Doubao
-/// 路由的裸 deepseek 别名先 canonical 再 slug；宿主 vendor 表产得出 Volces/
-/// Openrouter 身份（bridge.rs:1285,1292），故这几条**不是**仅 env pin 可达，
-/// r9 审订正旧注）、NIM/Novita/Fireworks/Sglang/Vllm/Deepinfra 的 deepseek
-/// slug 行与 OpencodeGo 允许表——底座均为私有 fn（公开 API 只暴露 custom 门，
-/// 公开包装不覆盖型号表；手抄即再造一张要随底座漂移的表）。可达形态兜底：官方
-/// 目录/UI 存 vendor 前缀存储形，裸别名属手写配置——引擎收敛、审查透传时发
-/// raw 以**可见** model_not_found 失败（非静默腐蚀），先见错再补镜像；若日后
-/// 底座公开型号表或目录改收裸别名，先补镜像再删本段。
+/// **Mirrored arms (engine-verbatim)**: Zai/Minimax/Mimo family tables; the
+/// DeepSeek direct gates (Deepseek/DeepseekCN/DeepseekAnthropic: retired
+/// aliases `deepseek-chat`/`deepseek-reasoner` -> `deepseek-v4-flash`,
+/// compact/`deepseek-ai/`-prefixed spellings fold to the bare canonical,
+/// valid ids keep the caller's case, unknown/foreign ids pass raw - the
+/// aliases carry retirement dates, engine main chat already rewrites them,
+/// and review sending raw is the review-splits-from-engine residue on the
+/// app's same-named routes, 2026-11-10 r7 review M1); Siliconflow(-CN) (the
+/// canonical half-arm folds the 12 spellings to the bare canonical, then the
+/// slug half-arm flips the `deepseek-ai/`-prefixed wire slug; both half-arms
+/// keep the engine's combination order); the Together row (only reachable
+/// with env `DEEPSEEK_PROVIDER=together`; the vendor table has no together;
+/// the three inkling spellings fold to `thinkingmachines/inkling` - without
+/// that, review's Inkling effort-only exception misses the alias spellings
+/// and sends the engine-removed `thinking:{enabled}`, r7 review m).
 ///
-/// 引擎同款 custom-endpoint 前置门（`wire_model_for_provider_route` 首臂，
-/// crates/tui/src/config.rs:1497；契约 crates/config/src/lib.rs:4921——自定义
-/// 端点必须收到用户提供的原样选择器，官方端点才可安全收敛已知别名）：自定义
-/// 端点保有模型 id 命名空间，原样透传 trim 后的存储名——漏门的 relay 上主对话
-/// 发 raw 成功、审查发 canonical 400 model_not_found（2026-11-10 r6 审 M1）。
-/// 门数学直接复用 codewhale_config 公开包装（不重抄官方端点表，底座表动则
-/// 门随动）。
+/// **Deliberately not collected (narrower than the engine's full set; the
+/// divergence is recorded here)**: Openrouter/Arcee's recent-model big table
+/// (arcee/gemma/glm/kimi/minimax/nemotron/qwen canonical rows + deepseek
+/// slug rows), the aggregator canonical half-arm for Volcengine/WanjieArk
+/// (the engine canonicalizes then slugs bare deepseek aliases on Doubao
+/// routes; the host vendor table can produce Volces/Openrouter identities
+/// (bridge.rs:1285,1292), so these rows are NOT reachable only behind an env
+/// pin, r9 review corrected the old note), and the NIM/Novita/Fireworks/
+/// Sglang/Vllm/Deepinfra deepseek slug rows plus the OpencodeGo allow table -
+/// all of these are private fns in the foundation (the public API only
+/// exposes the custom gate; the public wrappers do not cover the model
+/// tables; hand-copying them would rebuild a table that drifts with the
+/// foundation). Fallback for reachable shapes: the official catalog/UI
+/// stores vendor-prefixed stored forms and bare aliases only occur in
+/// hand-written config - the engine folds them, and an aux request passing
+/// them raw fails with a VISIBLE model_not_found (not silent corruption):
+/// see the error first, then mirror. If the foundation later exposes the
+/// model tables or the catalog starts accepting bare aliases, mirror them
+/// first and delete this paragraph.
+///
+/// Engine-style custom-endpoint front gate (`wire_model_for_provider_route`'s
+/// first arm, crates/tui/src/config.rs:1497; contract
+/// crates/config/src/lib.rs:4921 - a custom endpoint must receive the user's
+/// verbatim selector; only official endpoints may safely fold known
+/// aliases): custom endpoints keep their model-id namespace and pass the
+/// trimmed stored name through verbatim - on a gate-missing relay, main chat
+/// sends raw successfully while an aux request sending canonical gets a 400
+/// model_not_found (2026-11-10 r6 review M1). The gate math directly reuses
+/// the codewhale_config public wrappers (no re-copying the official endpoint
+/// table; when the foundation table moves, the gate moves with it).
 pub(crate) fn canonical_wire_model(api: ApiProvider, base_url: &str, model: &str) -> String {
     let kind = api
         .kind()
@@ -326,9 +367,12 @@ pub(crate) fn canonical_wire_model(api: ApiProvider, base_url: &str, model: &str
             _ => None,
         },
         ApiProvider::Moonshot => match normalized.as_str() {
-            // Foundation `canonical_moonshot_model_id` mirror: only the legacy
-            // aliases map; kimi-k3 / K3.1 ids (and `[1m]` declaration
+            // Rows mirror foundation `canonical_moonshot_model_id`: only the
+            // legacy aliases map; kimi-k3 / K3.1 ids (and `[1m]` declaration
             // spellings, rejected by the validator) pass through verbatim.
+            // The engine never applies that fn to Moonshot routes
+            // (`provider_passes_model_through` short-circuits first), so this
+            // arm is the deliberate aux-only policy documented above.
             "kimi" | "kimi-k2" | "kimi-code" => Some("kimi-k3"),
             "kimi-k2.7"
             | "kimi-k2-7"
@@ -659,8 +703,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Aux-only policy pin: the engine passes the whole Moonshot provider
+    /// through verbatim (`provider_passes_model_through` short-circuits
+    /// before the canonical table, CodeWhale crates/tui/src/config.rs:10190-
+    /// 10213), so main chat sends these hand-typed aliases raw. This mirror
+    /// deliberately canonicalizes retired aliases to current ids for the aux
+    /// lanes (see the module header and the `canonical_wire_model` notes).
+    /// This test pins that policy, NOT engine parity.
     #[test]
-    fn moonshot_canonical_alias_arm_matches_foundation() {
+    fn aux_wire_canonicalizes_retired_moonshot_aliases_as_deliberate_policy() {
         assert_eq!(
             canonical_wire_model(
                 ApiProvider::Moonshot,
@@ -758,7 +809,10 @@ mod tests {
             api_provider_for_base_url("https://api.kimi.ai/coding/"),
             Some(ApiProvider::Moonshot)
         );
-        // Canonicalization now matches the engine's route model namespace.
+        // Aux-only policy on official Moonshot routes: retired aliases fold to
+        // current ids even under base-url inference (the engine passes the
+        // whole Moonshot provider through verbatim; see the Moonshot arm note
+        // on `canonical_wire_model`).
         assert_eq!(
             canonical_wire_model_for_base_url("https://api.siliconflow.com/v1", "deepseek-chat"),
             "deepseek-ai/DeepSeek-V4-Flash"
