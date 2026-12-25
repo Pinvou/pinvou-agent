@@ -187,7 +187,7 @@ test('Finding 1: native hydrateNativeLane drops closed child and foreground no-o
   const lane = createNativeLane();
   applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: { ...fgWait, turn_id: undefined } }, { language: 'en' });
   hydrateNativeLane(lane, { messages: [userMsg('q')] }, [
-    { turn_id: 'turn_outer_1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn_outer_1', event: 'user_start', timestamp: 1000 },
     { turn_id: 'turn_outer_1', event: 'model_recovery', timestamp: 1001, model_recovery: fgWait },
     { turn_id: 'turn_outer_1', event: 'model_recovery', timestamp: 1002, model_recovery: { ...fgWait, state: 'stopped', next_retry_at_ms: null } },
   ], { language: 'en', busy: true });
@@ -207,7 +207,7 @@ test('Finding 1: real Web bridge reopen does not resurrect closed no-op foregrou
   assert.ok(outerTurnId && outerTurnId !== receipt.turn_id, 'outer turn id differs from inner receipt turn_id');
   assert.equal(await rt.sessions.switchToSession('other'), true);
   rt.setHandler('get_session_timeline', async () => [
-    { turn_id: outerTurnId, event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+    { turn_id: outerTurnId, event: 'user_start', timestamp: t0 },
     { turn_id: outerTurnId, event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
     { turn_id: outerTurnId, event: 'model_recovery', timestamp: t0 + 20, model_recovery: { ...receipt, state: 'interrupted', next_retry_at_ms: null } },
     { turn_id: outerTurnId, event: 'assistant_done', timestamp: t0 + 30, status: 'Interrupted' },
@@ -242,7 +242,7 @@ test('Finding 2: interleaved no-op tool wait, op main wait, and no-op tool recov
   assert.equal(openMain.length, 1, 'native hydration keeps op-main visible after tool recovery');
 });
 
-test('Finding 2: adoption refuses closed targets, op-wait hijack, and clobbering byKey mappings', () => {
+test('Finding 2: adoption refuses closed targets and concurrent lineage hijack', () => {
   // Two concurrent no-op/op child lineages on the same agent/attempt stay separate in both orders.
   for (const order of ['no-op-first', 'op-first']) {
     const a = { turn_id: 'agent:c1', event: 'model_recovery', timestamp: 1000, model_recovery: { agent_id: 'c1', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline } };
@@ -409,7 +409,7 @@ test('Finding 4: upsertRecoveryNotice and end-to-end native live + hydrate ignor
   const now = Date.now();
   // Lagging disk timeline has only the open waiting row and an earlier timestamp.
   hydrateNativeLane(lane, { messages: [userMsg('go')] }, [
-    { turn_id: 'T_disk', event: 'user_start', timestamp: now - 10_000, ui_turn_index: 0 },
+    { turn_id: 'T_disk', event: 'user_start', timestamp: now - 10_000 },
     { turn_id: 'T_disk', event: 'model_recovery', timestamp: now - 9_000, model_recovery: o1 },
   ], { language: 'en', busy: true });
   assert.equal(visibleWaits(lane.items).length, 0, 'lagging disk stale waiting does not materialize fresh bubble');
@@ -420,7 +420,7 @@ test('Finding 4: upsertRecoveryNotice and end-to-end native live + hydrate ignor
   appendLocalUserMessage(lane2, 'go2');
   const opLate = { operation_id: 'op-late', state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline };
   const fetchedInverted = [
-    { turn_id: 'T_disk', event: 'user_start', timestamp: now - 10_000, ui_turn_index: 0 },
+    { turn_id: 'T_disk', event: 'user_start', timestamp: now - 10_000 },
     { turn_id: 'T_disk', event: 'model_recovery', timestamp: now + 5_000, model_recovery: opLate },
     { turn_id: 'T_disk', event: 'model_recovery', timestamp: now - 5_000, model_recovery: { ...opLate, state: 'stopped', next_retry_at_ms: null } },
   ];
@@ -681,7 +681,7 @@ test('Finding 8: orphaned recovery notice with uiTurnIndex -1 is appended after 
   removeLocalUserMessage(lane, lane.items.find(item => item.type === 'user').id);
   appendLocalUserMessage(lane, 'q2');
   hydrateNativeLane(lane, { messages: [userMsg('q2')] }, [
-    { turn_id: 'Tq2', event: 'user_start', timestamp: Date.now(), ui_turn_index: 0 },
+    { turn_id: 'Tq2', event: 'user_start', timestamp: Date.now() },
   ], { language: 'en', busy: true });
   const noticeIdx = lane.items.findIndex(item => item.modelRecovery?.operation_id === 'c8-op');
   const userIdx = lane.items.findIndex(item => item.type === 'user');
@@ -696,7 +696,7 @@ test('Finding 8: live candidate with inner turn_id and persisted candidate with 
   });
   lane.items.push({ id: 2, type: 'user', text: 'q' });
   hydrateNativeLane(lane, { messages: [userMsg('q')] }, [
-    { turn_id: 'T1', event: 'user_start', timestamp: Date.now() - 1000, ui_turn_index: 0 },
+    { turn_id: 'T1', event: 'user_start', timestamp: Date.now() - 1000 },
     { turn_id: 'T1', event: 'model_recovery', timestamp: Date.now() - 900, model_recovery: { operation_id: 'opA', state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline } },
   ], { language: 'en', busy: true });
   const rows = lane.items.filter(item => item.modelRecovery?.operation_id === 'opA');
@@ -722,7 +722,7 @@ for (const bufferBusy of [false, true]) {
     rt.emit('chat:transient_error', { session_id: 'sched-live-web', error: 'Rate limit exceeded: closed', model_recovery: closedOp });
     assert.equal(await rt.sessions.switchToSession('other'), true);
     rt.setHandler('get_session_timeline', async () => [
-      { turn_id: 'turn-web-live', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+      { turn_id: 'turn-web-live', event: 'user_start', timestamp: t0 },
       { turn_id: 'turn-web-live', event: 'model_recovery', timestamp: t0 + 10, model_recovery: openNoOp },
       { turn_id: 'turn-web-live', event: 'model_recovery', timestamp: t0 + 12, model_recovery: closedOp },
       { turn_id: 'turn-web-live', event: 'model_recovery', timestamp: t0 + 14, model_recovery: { ...closedOp, state: 'recovered' } },

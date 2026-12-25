@@ -27,11 +27,11 @@ for (const persistFetchedReceipt of [false, true]) {
     };
     applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: receipt }, { language: 'en' });
     const fetched = [
-      { turn_id: 'turn_be_1', event: 'user_start', timestamp: t3 - 100_000, ui_turn_index: 0 },
+      { turn_id: 'turn_be_1', event: 'user_start', timestamp: t3 - 100_000 },
       { turn_id: 'turn_be_1', event: 'assistant_done', timestamp: t3 - 90_000, status: 'Completed' },
-      { turn_id: 'turn_be_2', event: 'user_start', timestamp: t3 - 60_000, ui_turn_index: 1 },
+      { turn_id: 'turn_be_2', event: 'user_start', timestamp: t3 - 60_000 },
       { turn_id: 'turn_be_2', event: 'assistant_done', timestamp: t3 - 50_000, status: 'Completed' },
-      { turn_id: 'turn_be_3', event: 'user_start', timestamp: t3 - 10, ui_turn_index: 2 },
+      { turn_id: 'turn_be_3', event: 'user_start', timestamp: t3 - 10 },
     ];
     if (persistFetchedReceipt) {
       fetched.push({
@@ -92,7 +92,7 @@ test('send_error ghost turn is never a turn-mapping target and never swallows lo
   }, [
     { turn_id: 'turn_be_1', event: 'user_start', timestamp: base + 95 },
     { turn_id: 'turn_be_1', event: 'assistant_done', timestamp: base + 290, status: 'Completed' },
-    { turn_id: 'turn_ghost', event: 'user_start', timestamp: base + 200, ui_turn_index: 1 },
+    { turn_id: 'turn_ghost', event: 'user_start', timestamp: base + 200 },
     { turn_id: 'turn_ghost', event: 'assistant_done', timestamp: base + 205, status: 'send_error' },
     { turn_id: 'turn_be_2', event: 'user_start', timestamp: base + 395 },
   ], { language: 'en', busy: true });

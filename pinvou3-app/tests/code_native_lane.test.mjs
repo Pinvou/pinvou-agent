@@ -301,7 +301,7 @@ try {
       { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c2', content: 'answers', is_error: false }] },
     ],
   }, [
-    { turn_id: 't1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 't1', event: 'user_start', timestamp: 1000 },
     { turn_id: 't1', event: 'assistant_done', timestamp: 2000, status: 'Completed', usage: { input_tokens: 10, output_tokens: 5, context_window: 64000 } },
     // Hydration must prefer the unpaired compaction snapshot over the older completed turn.
     { turn_id: 'context-snapshot-3000', event: 'context_snapshot', timestamp: 3000, usage: { input_tokens: 4, context_window: 64000 } },
@@ -1331,19 +1331,19 @@ try {
   const timedLane = createNativeLane();
   const timedT0 = Date.now() - 60_000;
   hydrateNativeLane(timedLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'persisted' }] }] }, [
-    { turn_id: 'turn-1', event: 'user_start', timestamp: timedT0, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'user_start', timestamp: timedT0 },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: timedT0 + 1, model_recovery: foregroundWaiting },
   ], { language: 'en', busy: true });
   assert.equal(timedLane.items.filter(item => item.modelRecovery?.operation_id === 'fg-wait-1').length, 1, 'persisted waiting row reloads on live turn reload');
   hydrateNativeLane(timedLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'persisted' }] }] }, [
-    { turn_id: 'turn-1', event: 'user_start', timestamp: timedT0, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'user_start', timestamp: timedT0 },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: timedT0 + 1, model_recovery: foregroundWaiting },
   ], { language: 'en', busy: true });
   assert.equal(timedLane.items.filter(item => item.modelRecovery?.operation_id === 'fg-wait-1').length, 1, 'repeated hydration must not duplicate a persisted wait');
 
   const closedLane = createNativeLane();
   hydrateNativeLane(closedLane, { messages: [{ role: 'user', content: [{ type: 'text', text: 'closed' }] }] }, [
-    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundWaiting },
     { turn_id: 'turn-1', event: 'assistant_done', timestamp: 1002, status: 'Completed', error: null },
   ], { language: 'en' });
@@ -1387,7 +1387,7 @@ try {
   ]) {
     const lane = createNativeLane();
     hydrateNativeLane(lane, persistedUser, [
-      { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+      { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
       { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundReceipt },
       ...closingEvents,
     ], { language: 'en', busy: true });
@@ -1408,8 +1408,9 @@ try {
   hydrateNativeLane(childPersisted, persistedUser, [
     { turn_id: 'agent:child-c', event: 'model_recovery', timestamp: 1001,
       model_recovery: { ...foregroundReceipt, agent_id: 'child-c', operation_id: 'child-op' } },
-  ], { language: 'en' });
-  assert.equal(childPersisted.items.some(item => item.modelRecovery), false);
+  ], { language: 'en', busy: true });
+  assert.equal(childPersisted.items.some(item => item.modelRecovery), false,
+    'persisted child waits never materialize as foreground items, even for a live turn');
   const liveChild = createNativeLane();
   applyNativeChatEvent(liveChild, 'chat:transient_error', {
     model_recovery: { ...foregroundReceipt, agent_id: 'child-live', operation_id: 'child-live-op' },
@@ -1425,18 +1426,18 @@ try {
   // A later user_start supersedes an abandoned foreground wait from an older turn.
   const abandoned = createNativeLane();
   hydrateNativeLane(abandoned, persistedUser, [
-    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundReceipt },
-    { turn_id: 'turn-2', event: 'user_start', timestamp: 2000, ui_turn_index: 1 },
+    { turn_id: 'turn-2', event: 'user_start', timestamp: 2000 },
   ], { language: 'en', busy: true });
   assert.equal(abandoned.items.some(item => item.modelRecovery?.operation_id === 'review-fg-1'), false,
     'abandoned foreground wait must not attach to a later turn');
   const superseded = createNativeLane();
   const currentReceipt = { ...foregroundReceipt, operation_id: 'review-fg-current' };
   hydrateNativeLane(superseded, persistedUser, [
-    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundReceipt },
-    { turn_id: 'turn-2', event: 'user_start', timestamp: 2000, ui_turn_index: 1 },
+    { turn_id: 'turn-2', event: 'user_start', timestamp: 2000 },
     { turn_id: 'turn-2', event: 'model_recovery', timestamp: 2001, model_recovery: currentReceipt },
   ], { language: 'en', busy: true });
   const supersededRows = superseded.items.filter(item => item.modelRecovery);
@@ -1447,7 +1448,7 @@ try {
   const staleLive = createNativeLane();
   applyNativeChatEvent(staleLive, 'chat:transient_error', { model_recovery: foregroundReceipt }, { language: 'en' });
   hydrateNativeLane(staleLive, persistedUser, [
-    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: foregroundReceipt },
     { turn_id: 'turn-1', event: 'assistant_done', timestamp: 1002, status: 'Completed', error: null },
   ], { language: 'en' });
@@ -1464,7 +1465,7 @@ try {
   const noOpAttempt1 = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000 };
   const noOpAttempt2 = { ...noOpAttempt1, attempt: 2 };
   const missingTimeline = [
-    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: noOpAttempt1 },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1002, model_recovery: noOpAttempt2 },
   ];
@@ -1480,7 +1481,7 @@ try {
   appendLocalUserMessage(liveNullOp, 'null op turn');
   applyNativeChatEvent(liveNullOp, 'chat:transient_error', { model_recovery: noOpAttempt2 }, { language: 'en' });
   hydrateNativeLane(liveNullOp, persistedUser, [
-    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001,
       model_recovery: { ...noOpAttempt2, operation_id: 'persisted-op-2' } },
   ], { language: 'en' });
@@ -1495,9 +1496,9 @@ try {
     const sameReceipt = { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 1900000000000 };
     const multiTurn = createNativeLane();
     hydrateNativeLane(multiTurn, persistedUser, [
-      { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+      { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
       { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: sameReceipt },
-      { turn_id: 'turn-2', event: 'user_start', timestamp: 2000, ui_turn_index: 1 },
+      { turn_id: 'turn-2', event: 'user_start', timestamp: 2000 },
       { turn_id: 'turn-2', event: 'model_recovery', timestamp: 2001, model_recovery: sameReceipt },
     ], { language: 'en', busy: true });
     // Prior live timeline carries a ui_native_* row for the second turn that
@@ -1505,9 +1506,9 @@ try {
     const priorRow = multiTurn.timeline.find(event => event.event === 'model_recovery' && event.turn_id === 'turn-2');
     assert.ok(priorRow, 'precondition: turn-2 recovery row exists');
     hydrateNativeLane(multiTurn, persistedUser, [
-      { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+      { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
       { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: sameReceipt },
-      { turn_id: 'turn-2', event: 'user_start', timestamp: 2000, ui_turn_index: 1 },
+      { turn_id: 'turn-2', event: 'user_start', timestamp: 2000 },
     ], { language: 'en', busy: true });
     const rows = multiTurn.timeline.filter(event => event.event === 'model_recovery' && event.model_recovery?.state === 'waiting');
     assert.equal(rows.length, 2, 'equal-content missing-operation receipts on distinct turns must both survive');
@@ -1530,7 +1531,7 @@ try {
     assert.equal(liveRecoveryRow.ts, new Date(liveRecoveryRow.timestamp).toISOString(),
       'native local recovery row must carry ts');
     const snapshotTimeline = [
-      { turn_id: 'turn_backend_wait', event: 'user_start', timestamp: liveRecoveryRow.timestamp - 50, ui_turn_index: 0 },
+      { turn_id: 'turn_backend_wait', event: 'user_start', timestamp: liveRecoveryRow.timestamp - 50 },
       { turn_id: 'turn_backend_wait', event: 'model_recovery', timestamp: liveRecoveryRow.timestamp - 20, model_recovery: { ...liveWaitReceipt, attempt: 1 } },
     ];
     hydrateNativeLane(raceWaiting, persisted, snapshotTimeline, { language: 'en' });
@@ -1569,7 +1570,7 @@ try {
       .find(event => event.event === 'model_recovery' && event.model_recovery.state === 'interrupted');
     assert.equal(localInterruptedRow.turn_id.startsWith('ui_native_'), true);
     const snapshotTimeline = [
-      { turn_id: 'turn_backend_int', event: 'user_start', timestamp: t0 + 10, ui_turn_index: 0 },
+      { turn_id: 'turn_backend_int', event: 'user_start', timestamp: t0 + 10 },
       { turn_id: 'turn_backend_int', event: 'model_recovery', timestamp: t0 + 20, model_recovery: waitingReceipt },
     ];
     hydrateNativeLane(raceInterrupted, {
@@ -1620,7 +1621,7 @@ try {
       } },
     );
     hydrateNativeLane(lane, { messages: [userMsg('newer attempt')] }, [
-      { turn_id: 'turn_newer', event: 'user_start', timestamp: t0 + 10, ui_turn_index: 0 },
+      { turn_id: 'turn_newer', event: 'user_start', timestamp: t0 + 10 },
       { turn_id: 'turn_newer', event: 'model_recovery', timestamp: t0 + 20, model_recovery: {
         operation_id: 'op-newer', state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline + 30_000,
       } },
@@ -1648,10 +1649,10 @@ try {
     const dones = lane.timeline.filter(event => event.event === 'assistant_done');
     const intRow = lane.timeline.find(event => event.event === 'model_recovery' && event.model_recovery.state === 'interrupted');
     const fetched = [
-      { turn_id: 'turn_be_1', event: 'user_start', timestamp: starts[0].timestamp + 2, ui_turn_index: 0 },
+      { turn_id: 'turn_be_1', event: 'user_start', timestamp: starts[0].timestamp + 2 },
       { turn_id: 'turn_be_1', event: 'model_recovery', timestamp: intRow.timestamp - 1, model_recovery: r1Wait },
       { turn_id: 'turn_be_1', event: 'assistant_done', timestamp: Math.max(dones[0].timestamp, intRow.timestamp + 1), status: 'Interrupted', error: 'Rate limit exceeded: fixture' },
-      { turn_id: 'turn_be_2', event: 'user_start', timestamp: starts[1].timestamp + 2, ui_turn_index: 1 },
+      { turn_id: 'turn_be_2', event: 'user_start', timestamp: starts[1].timestamp + 2 },
       { turn_id: 'turn_be_2', event: 'assistant_done', timestamp: dones[1].timestamp + 2, status: 'Completed', error: null },
     ];
     hydrateNativeLane(lane, {
@@ -1681,7 +1682,7 @@ try {
   {
     const crashReceipt = { operation_id: 'crash-op', state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: deadline };
     const crashRows = [
-      { turn_id: 'turn_crash', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+      { turn_id: 'turn_crash', event: 'user_start', timestamp: t0 },
       { turn_id: 'turn_crash', event: 'model_recovery', timestamp: t0 + 10, model_recovery: crashReceipt },
     ];
     for (const busyOption of [false, undefined]) {
@@ -1701,9 +1702,9 @@ try {
   // is restored once, placed in its owning turn, and idempotent on re-hydration.
   {
     const liveTurnRows = [
-      { turn_id: 'turn_done_1', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+      { turn_id: 'turn_done_1', event: 'user_start', timestamp: t0 },
       { turn_id: 'turn_done_1', event: 'assistant_done', timestamp: t0 + 500, status: 'Completed' },
-      { turn_id: 'turn_live_2', event: 'user_start', timestamp: t0 + 1000, ui_turn_index: 1 },
+      { turn_id: 'turn_live_2', event: 'user_start', timestamp: t0 + 1000 },
       { turn_id: 'turn_live_2', event: 'model_recovery', timestamp: t0 + 1100, model_recovery: {
         operation_id: 'live-reload-op', state: 'waiting', attempt: 3, max_attempts: 20, next_retry_at_ms: deadline,
       } },
@@ -1733,8 +1734,8 @@ try {
     });
     childLane.items.push({ id: 3, type: 'user', text: 'second user' });
     hydrateNativeLane(childLane, { messages: [userMsg('first user'), userMsg('second user')] }, [
-      { turn_id: 'turn_a', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
-      { turn_id: 'turn_b', event: 'user_start', timestamp: t0 + 5000, ui_turn_index: 1 },
+      { turn_id: 'turn_a', event: 'user_start', timestamp: t0 },
+      { turn_id: 'turn_b', event: 'user_start', timestamp: t0 + 5000 },
     ], { language: 'en', busy: false });
     const childNoticeIdx = childLane.items.findIndex(item => item.modelRecovery?.operation_id === 'child-place-op');
     const secondUserIdx = childLane.items.findIndex(item => item.type === 'user' && item.text === 'second user');
@@ -1754,9 +1755,9 @@ try {
     });
     lane.items.push({ id: 3, type: 'user', text: 'turn two' });
     hydrateNativeLane(lane, { messages: [userMsg('turn one'), userMsg('turn two')] }, [
-      { turn_id: 'turn_old', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+      { turn_id: 'turn_old', event: 'user_start', timestamp: t0 },
       { turn_id: 'turn_old', event: 'assistant_done', timestamp: t0 + 200, status: 'Interrupted' },
-      { turn_id: 'turn_new', event: 'user_start', timestamp: t0 + 1000, ui_turn_index: 1 },
+      { turn_id: 'turn_new', event: 'user_start', timestamp: t0 + 1000 },
       { turn_id: 'turn_new', event: 'model_recovery', timestamp: t0 + 1010, model_recovery: {
         operation_id: 'new-open-op', state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: deadline,
       } },
@@ -1816,7 +1817,7 @@ try {
   const noOpHeartbeat = { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 1900000000000 };
   const opTerminal = { ...noOpHeartbeat, operation_id: 'lineage-op-1', state: 'recovered', next_retry_at_ms: null };
   const mixedTimeline = [
-    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-1', event: 'user_start', timestamp: 1000 },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1001, model_recovery: noOpHeartbeat },
     { turn_id: 'turn-1', event: 'model_recovery', timestamp: 1002, model_recovery: opTerminal },
   ];
@@ -1838,7 +1839,7 @@ try {
   const opHeartbeat = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000, operation_id: 'mirror-op-1' };
   const lateNoOpHeartbeat = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000001 };
   const mirror = analyzeRecoveryTimeline([
-    { turn_id: 'turn-2', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-2', event: 'user_start', timestamp: 1000 },
     { turn_id: 'turn-2', event: 'model_recovery', timestamp: 1001, model_recovery: opHeartbeat },
     { turn_id: 'turn-2', event: 'model_recovery', timestamp: 1002, model_recovery: lateNoOpHeartbeat },
   ]);
@@ -1849,7 +1850,7 @@ try {
     'mirror merge keeps one waiting foreground card, not duplicates');
   const mirrorLane = createNativeLane();
   hydrateNativeLane(mirrorLane, persistedUser, [
-    { turn_id: 'turn-2', event: 'user_start', timestamp: 1000, ui_turn_index: 0 },
+    { turn_id: 'turn-2', event: 'user_start', timestamp: 1000 },
     { turn_id: 'turn-2', event: 'model_recovery', timestamp: 1001, model_recovery: opHeartbeat },
     { turn_id: 'turn-2', event: 'model_recovery', timestamp: 1002, model_recovery: lateNoOpHeartbeat },
   ], { language: 'en', busy: true });

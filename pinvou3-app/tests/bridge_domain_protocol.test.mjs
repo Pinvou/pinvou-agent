@@ -288,10 +288,12 @@ const expectedProtocolHashes = {
   // keeps its routing, and the chat:done drain containment remains inside
   // the captured listener span. Event names and payload shapes stay unchanged.
   // Recomputed for main's merged #1026/#1036/#1040 surface combined with PR
-  // #1037: the chat hash changes ONLY from adding recordModelRecoveryTimeline(...)
-  // inside the chat:transient_error listen(...) callback. Hydration/merge and
-  // cached-restore/edit predicates sit outside the hashed invoke/listen spans.
-  chat: '52d37d294e9347de0ff424ee46d25f4792088efd1c5d479e7307a8823fa007da',
+  // #1037: the chat hash changes from adding recordModelRecoveryTimeline(...)
+  // and the shared agent_id/child-recovery routing inside the
+  // chat:transient_error listen(...) callback (agent_id 0 stays
+  // presentation-only). Hydration/merge and cached-restore/edit predicates sit
+  // outside the hashed invoke/listen spans.
+  chat: 'f081e1185178fbab1ce905b0105070fb61351b793c8341846b6710d80a8253ec',
 
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
@@ -507,11 +509,12 @@ const expectedProtocolHashes = {
   // the tombstone outside the session working set and clears the indexed
   // notice; chat:done sweeps waiting notices + tombstones ids; the admission
   // comment was corrected. No new command or event surface.
-  // Recomputed for PR #1037: the webWireSurface hash changes ONLY from adding
-  // recordModelRecoveryTimeline(...) inside the chat:transient_error listen(...)
-  // callback. Cached restore, authority reconcile, and editLastTurn predicate
-  // changes sit outside the hashed invoke/listen call spans.
-  webWireSurface: '53857118d4b56fdf1001c63365152a121bcb94624bb774e1c95bd10be69b0872',
+  // Recomputed for PR #1037 fix wave: the webWireSurface hash changes from
+  // adding recordModelRecoveryTimeline(...) and the shared agent_id/child
+  // routing inside the chat:transient_error listen(...) callback. Cached
+  // restore, authority reconcile, and editLastTurn predicate changes sit
+  // outside the hashed invoke/listen call spans.
+  webWireSurface: '034e14b85fea712cd32db63a9888d7f7ad8283fbe95ff2b83f07043479cf4ec3',
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {

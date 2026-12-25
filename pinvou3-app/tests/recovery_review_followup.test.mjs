@@ -25,6 +25,7 @@ import {
   projectNativeLane,
   loadNativeSessionLaneSnapshot,
 } from '../src/features/codex/code-native-lane.js';
+import { pairDeepSeekTimeline, projectDeepSeekConversation } from '../src/features/conversation/deepseek-conversation.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.join(here, '..');
@@ -555,7 +556,7 @@ test('late regressive waiting after interrupted yields one 3/20 rate_limit card 
     applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: lateWait, error: 'Rate limit exceeded: fixture' }, { language: 'en' });
     if (withHydrate) {
       hydrateNativeLane(lane, { messages: [userMsg('q')] }, [
-        { turn_id: 'turn_be_late', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+        { turn_id: 'turn_be_late', event: 'user_start', timestamp: t0 },
         { turn_id: 'turn_be_late', event: 'model_recovery', timestamp: t0 + 20_000, model_recovery: wait1 },
       ], { language: 'en', busy: true });
     }
@@ -705,6 +706,21 @@ test('bridge-messages owningTurnId and recordModelRecoveryTimeline turn_id use i
   assert.ok(bubble, 'bubble created via upsert');
   assert.equal(bubble.recoveryTurnId, row.turn_id, 'bubble recoveryTurnId matches timeline row turn_id');
 
+  // Distinguish latest-open from a naive reverse scan: the last array start T2
+  // is already completed, so the remaining open start T1 is the owning turn.
+  const stateCompletedLast = {
+    settings: { language: 'en' },
+    chatItems: [],
+    activeTurnTimelineId: null,
+    turnTimeline: [
+      { turn_id: 'T1', event: 'user_start', timestamp: 10 },
+      { turn_id: 'T2', event: 'user_start', timestamp: 20 },
+      { turn_id: 'T2', event: 'assistant_done', timestamp: 30, status: 'Completed' },
+    ],
+  };
+  const rowCompleted = shared.recordModelRecoveryTimeline(stateCompletedLast, null, receipt);
+  assert.equal(rowCompleted.turn_id, 'T1', 'recorder skips completed last start and uses remaining open turn');
+
   // Standalone fallback (no PinvouBridgeShared on window) also picks the same open turn.
   const standaloneWindow = {};
   standaloneWindow.PinvouModelRecovery = modelRecovery;
@@ -714,6 +730,11 @@ test('bridge-messages owningTurnId and recordModelRecoveryTimeline turn_id use i
   standaloneWindow.PinvouBridgeMessages.addModelServiceErrorNotice({ model_recovery: receipt, error: 'Rate limit exceeded' }, state2,
     (text, extra) => state2.chatItems.push({ type: 'system', text, ...extra }), false);
   assert.equal(state2.chatItems[0].recoveryTurnId, 'T2', 'standalone bridge-messages fallback also uses latest open start');
+  const state3 = { settings: { language: 'en' }, chatItems: [],
+    turnTimeline: stateCompletedLast.turnTimeline.map(event => ({ ...event })) };
+  standaloneWindow.PinvouBridgeMessages.addModelServiceErrorNotice({ model_recovery: receipt, error: 'Rate limit exceeded' }, state3,
+    (text, extra) => state3.chatItems.push({ type: 'system', text, ...extra }), false);
+  assert.equal(state3.chatItems[0].recoveryTurnId, 'T1', 'standalone fallback also skips completed last start');
 });
 
 test('commitReconciledWorkingSet computes recovery analysis lazily once and keeps only child waits', () => {
@@ -823,4 +844,665 @@ test('Web session switch drops closed turn-1 cached notice, keeps unpersisted op
   await rt2.sessions.switchToSession('C1');
   const keptB = rt2.view().chatItems.filter(item => item.modelRecovery?.operation_id === 'op-B-new' && !item.legacyConversationOnly);
   assert.equal(keptB.length, 1, 'live child op-B notice kept across switch even though its row has not hit disk');
+});
+
+
+// ── Fix-wave regressions: P1/P2 review findings ─────────────────────────────
+
+test('P1-1 classic bridge resolves local ui_* recoveryTurnId against backend turn_* timeline (cached, live, cold)', async () => {
+  const rt = bootWebBridge();
+  const t0 = Date.now() - 60_000;
+  const receipt = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 };
+  let revision = 0;
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedChunk(id, `ns-rev-${++revision}`));
+  rt.setHandler('get_session_timeline', async () => []);
+  assert.equal(await rt.sessions.switchToSession('parent'), true);
+  rt.emit('chat:turn_started', { session_id: 'parent' });
+  rt.emit('chat:transient_error', {
+    session_id: 'parent', error: 'Rate limit exceeded: fixture', model_recovery: receipt,
+  });
+  const cached = visibleWaits(rt.view().chatItems);
+  assert.equal(cached.length, 1);
+  const localTurnId = cached[0].recoveryTurnId;
+  assert.ok(localTurnId && localTurnId.startsWith('ui_'), 'cached notice carries local ui_* turn id');
+
+  await rt.sessions.switchToSession('other');
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'turn_be_open', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_be_open', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+    { turn_id: 'turn_be_open', event: 'model_recovery', timestamp: t0 + 20,
+      model_recovery: { ...receipt, state: 'interrupted', next_retry_at_ms: null } },
+    { turn_id: 'turn_be_open', event: 'assistant_done', timestamp: t0 + 30, status: 'Interrupted' },
+  ]);
+  // Live-presentation restore path (hydrateLiveSession=true) with the cached ui_* notice.
+  rt.emit('chat:turn_started', { session_id: 'other' });
+  rt.emit('chat:transient_error', {
+    session_id: 'other', error: 'Rate limit exceeded: fixture', model_recovery: receipt,
+  });
+  await rt.sessions.switchToSession('parent');
+  assert.equal(visibleWaits(rt.view().chatItems).length, 0,
+    'cached restore drops op-less foreground wait closed by backend turn terminal');
+
+  // Cold reopen (no cached buffer) reconstructs an unclosed persisted foreground wait.
+  const coldReceipt = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 };
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'turn_be_cold', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_be_cold', event: 'model_recovery', timestamp: t0 + 10, model_recovery: coldReceipt },
+  ]);
+  assert.equal(await rt.sessions.switchToSession('cold-foreground'), true);
+  const coldWait = visibleWaits(rt.view().chatItems);
+  assert.equal(coldWait.length, 1, 'cold reopen materializes unclosed persisted foreground wait');
+  assert.equal(coldWait[0].recoveryTurnId, 'turn_be_cold');
+});
+
+test('P1-1 classic bridge live hydrate drops closed ui_* no-op wait against backend turn id', async () => {
+  const rt = bootWebBridge();
+  const t0 = Date.now() - 60_000;
+  const receipt = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 };
+  let revision = 0;
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedChunk(id, `live-ns-${++revision}`));
+  assert.equal(await rt.sessions.switchToSession('sched-live-ns'), true);
+  rt.emit('chat:turn_started', { session_id: 'sched-live-ns' });
+  rt.emit('chat:transient_error', {
+    session_id: 'sched-live-ns', error: 'Rate limit exceeded: fixture', model_recovery: receipt,
+  });
+  const liveWait = visibleWaits(rt.view().chatItems);
+  assert.equal(liveWait.length, 1);
+  assert.ok(String(liveWait[0].recoveryTurnId || '').startsWith('ui_'));
+  await rt.sessions.switchToSession('other');
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'turn_other_backend', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_other_backend', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+    { turn_id: 'turn_other_backend', event: 'model_recovery', timestamp: t0 + 20,
+      model_recovery: { ...receipt, state: 'stopped', next_retry_at_ms: null } },
+  ]);
+  assert.equal(await rt.flat.openScheduledRunChat({
+    sessionId: 'sched-live-ns', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  assert.equal(visibleWaits(rt.view().chatItems).length, 0,
+    'hydrateLiveSession cached filter consults backend turn_* timeline despite local ui_* recoveryTurnId');
+});
+
+test('P1-2 attempt N to N+1 cross-form adoption closes foreground and child waits', () => {
+  const wait = { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const terminal = { operation_id: 'op-adopt-n1', state: 'interrupted', attempt: 2, max_attempts: 5, next_retry_at_ms: null };
+  const analysis = analyzeRecoveryTimeline([
+    { turn_id: 'T1', event: 'user_start', timestamp: 1 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 2, model_recovery: wait },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 3, model_recovery: terminal },
+  ]);
+  assert.equal(analysis.entries.length, 1, 'foreground attempt N+1 terminal adopts attempt N wait');
+  assert.equal(analysis.isReceiptClosed(wait), true);
+  assert.equal(analysis.waitingForegroundEntries().length, 0);
+
+  const lane = createNativeLane();
+  applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: wait }, { language: 'en' });
+  hydrateNativeLane(lane, { messages: [userMsg('q')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 1001, model_recovery: wait },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 1002, model_recovery: terminal },
+  ], { language: 'en', busy: true });
+  assert.equal(visibleWaits(lane.items).length, 0, 'hydration materializes no stale attempt-1 wait');
+
+  const childWait = { agent_id: 'c-n1', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const childRecovered = { agent_id: 'c-n1', operation_id: 'child-n1-op', state: 'recovered', attempt: 2, max_attempts: 5, next_retry_at_ms: null };
+  const childAnalysis = analyzeRecoveryTimeline([
+    { turn_id: 'agent:c-n1', event: 'model_recovery', timestamp: 1, model_recovery: childWait },
+    { turn_id: 'agent:c-n1', event: 'model_recovery', timestamp: 2, model_recovery: childRecovered },
+  ]);
+  assert.equal(childAnalysis.entries.length, 1, 'child attempt N+1 adoption closes attempt N wait');
+  assert.equal(childAnalysis.isReceiptClosed(childWait), true);
+  assert.equal(childAnalysis.entries[0].receipt.operation_id, 'child-n1-op');
+
+  // A stale lower-attempt terminal must not adopt/close a higher-attempt wait.
+  const higherWait = { ...wait, attempt: 3 };
+  const lowerTerminal = { ...terminal, operation_id: 'op-lower', attempt: 2 };
+  const lowerAnalysis = analyzeRecoveryTimeline([
+    { turn_id: 'T1', event: 'user_start', timestamp: 1 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 2, model_recovery: higherWait },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 3, model_recovery: lowerTerminal },
+  ]);
+  assert.equal(lowerAnalysis.isReceiptClosed(higherWait), false, 'lower attempt terminal never closes higher attempt wait');
+  assert.equal(lowerAnalysis.waitingForegroundEntries().length, 1);
+});
+
+test('P1-3 live events during pending await survive hydration and rehydration preserves stream', async () => {
+  const lane = createNativeLane();
+  const pendingReached = deferred();
+  const pendingReply = deferred();
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([]);
+    if (cmd === 'get_pending_user_inputs') {
+      pendingReached.resolve();
+      return pendingReply.promise;
+    }
+    return Promise.resolve([]);
+  };
+  const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 'live1', language: 'en', invoke });
+  await pendingReached.promise;
+  applyNativeChatEvent(lane, 'chat:user_message', { session_id: 'live1', content: 'hello live' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:tool_start', { session_id: 'live1', id: 'tool-1', name: 'shell', args: {} }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:delta', { session_id: 'live1', text: 'partial stream' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:user_input_required', {
+    session_id: 'live1', id: 'req-live-1', questions: [{ id: 'q', question: 'Pick?' }],
+  }, { language: 'en' });
+  pendingReply.resolve({ busy: true, pending: [{ id: 'req-live-1', questions: [{ id: 'q', question: 'Pick?' }] }] });
+  const result = await run;
+  assert.equal(result.lane.busy, true);
+  assert.equal(result.lane.streamText, 'partial stream', 'live delta stream survives hydration');
+  assert.equal(result.lane.items.filter(item => item.type === 'user' && item.text === 'hello live').length, 1);
+  assert.equal(result.lane.items.filter(item => item.type === 'tool' && item.toolId === 'tool-1').length, 1);
+  assert.equal(result.lane.items.filter(item => item.type === 'user_input' && item.toolCallId === 'req-live-1').length, 1);
+  assert.equal(result.lane.items.filter(item => item.type === 'assistant' && item.streaming).length, 1);
+
+  // Reconnect/switch-back rehydration must not wipe the accumulated live stream.
+  const pendingAgain = deferred();
+  const pendingReachedAgain = deferred();
+  const invokeAgain = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([]);
+    if (cmd === 'get_pending_user_inputs') {
+      pendingReachedAgain.resolve();
+      return pendingAgain.promise;
+    }
+    return Promise.resolve([]);
+  };
+  const rerun = loadNativeSessionLaneSnapshot({ lane, sessionId: 'live1', language: 'en', invoke: invokeAgain });
+  await pendingReachedAgain.promise;
+  pendingAgain.resolve({ busy: true, pending: [] });
+  const second = await rerun;
+  assert.equal(second.lane.streamText, 'partial stream', 'reconnect rehydration keeps accumulated stream');
+  assert.equal(second.lane.items.filter(item => item.type === 'assistant' && item.streaming).length, 1,
+    'rehydration does not duplicate the streaming assistant item');
+  assert.equal(second.lane.items.filter(item => item.type === 'tool' && item.toolId === 'tool-1').length, 1);
+  assert.equal(second.lane.items.filter(item => item.type === 'user' && item.text === 'hello live').length, 1);
+
+  // Optimistic send re-echo after hydration must not create a duplicate local start.
+  const optimistic = createNativeLane();
+  appendLocalUserMessage(optimistic, 'optimistic prompt');
+  const optPending = deferred();
+  const optReached = deferred();
+  const optInvoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([]);
+    if (cmd === 'get_pending_user_inputs') {
+      optReached.resolve();
+      return optPending.promise;
+    }
+    return Promise.resolve([]);
+  };
+  const optRun = loadNativeSessionLaneSnapshot({ lane: optimistic, sessionId: 'opt1', language: 'en', invoke: optInvoke });
+  await optReached.promise;
+  optPending.resolve({ busy: true, pending: [] });
+  await optRun;
+  applyNativeChatEvent(optimistic, 'chat:user_message', { session_id: 'opt1', content: 'optimistic prompt' }, { language: 'en' });
+  assert.equal(optimistic.items.filter(item => item.type === 'user' && item.text === 'optimistic prompt').length, 1);
+  assert.equal(optimistic.timeline.filter(event => event.event === 'user_start').length, 1,
+    'echo after hydration reuses the single local start');
+});
+
+test('P1-4 busy/liveness reconciliation: stale busy false, start-then-done, cold busy thinking', async () => {
+  // (a) stale busy=false must not override a live new turn.
+  {
+    const lane = createNativeLane();
+    const pendingReached = deferred();
+    const pendingReply = deferred();
+    const invoke = cmd => {
+      if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('old')] });
+      if (cmd === 'get_session_timeline') return Promise.resolve([
+        { turn_id: 'T0', event: 'user_start', timestamp: Date.now() - 5000 },
+        { turn_id: 'T0', event: 'assistant_done', timestamp: Date.now() - 4000, status: 'Completed' },
+      ]);
+      if (cmd === 'get_pending_user_inputs') { pendingReached.resolve(); return pendingReply.promise; }
+      return Promise.resolve([]);
+    };
+    const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 'livea', language: 'en', invoke });
+    await pendingReached.promise;
+    applyNativeChatEvent(lane, 'chat:user_message', { session_id: 'livea', content: 'new live turn' }, { language: 'en' });
+    pendingReply.resolve({ busy: false, pending: [] });
+    const result = await run;
+    assert.equal(result.lane.busy, true, 'stale pending busy=false does not clear live new turn');
+    assert.ok(result.lane.thinking && result.lane.thinking.active, 'live thinking retained');
+  }
+  // (b) start-then-done during await must not stay busy on stale busy=true.
+  {
+    const lane = createNativeLane();
+    const pendingReached = deferred();
+    const pendingReply = deferred();
+    const invoke = cmd => {
+      if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('old')] });
+      if (cmd === 'get_session_timeline') return Promise.resolve([]);
+      if (cmd === 'get_pending_user_inputs') { pendingReached.resolve(); return pendingReply.promise; }
+      return Promise.resolve([]);
+    };
+    const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 'liveb', language: 'en', invoke });
+    await pendingReached.promise;
+    applyNativeChatEvent(lane, 'chat:done', { session_id: 'liveb', status: 'Completed' }, { language: 'en' });
+    applyNativeChatEvent(lane, 'chat:user_message', { session_id: 'liveb', content: 'turn two' }, { language: 'en' });
+    applyNativeChatEvent(lane, 'chat:done', { session_id: 'liveb', status: 'Completed' }, { language: 'en' });
+    pendingReply.resolve({ busy: true, pending: [] });
+    const result = await run;
+    assert.equal(result.lane.busy, false, 'start-then-done stays idle despite stale pending busy=true');
+    assert.equal(result.lane.thinking, null);
+  }
+  // (c) cold busy restore synthesizes thinking.
+  {
+    const lane = createNativeLane();
+    const invoke = cmd => {
+      if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('cold')] });
+      if (cmd === 'get_session_timeline') return Promise.resolve([
+        { turn_id: 'Tc', event: 'user_start', timestamp: Date.now() - 1000 },
+      ]);
+      if (cmd === 'get_pending_user_inputs') return Promise.resolve({ busy: true, pending: [] });
+      return Promise.resolve([]);
+    };
+    const result = await loadNativeSessionLaneSnapshot({ lane, sessionId: 'coldb', language: 'en', invoke });
+    assert.equal(result.lane.busy, true);
+    assert.ok(result.lane.thinking && result.lane.thinking.active, 'cold busy restore synthesizes active thinking');
+  }
+});
+
+test('P1-5 fenceChanged keeps fresh pending question replay for a live new turn', async () => {
+  const lane = createNativeLane();
+  const pendingReached = deferred();
+  const pendingReply = deferred();
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('q1')] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([
+      { turn_id: 'T1', event: 'user_start', timestamp: Date.now() - 10_000 },
+      { turn_id: 'T1', event: 'assistant_done', timestamp: Date.now() - 9_000, status: 'Completed' },
+    ]);
+    if (cmd === 'get_pending_user_inputs') { pendingReached.resolve(); return pendingReply.promise; }
+    return Promise.resolve([]);
+  };
+  const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 'fenceq', language: 'en', invoke });
+  await pendingReached.promise;
+  applyNativeChatEvent(lane, 'chat:done', { session_id: 'fenceq', status: 'Completed' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:user_message', { session_id: 'fenceq', content: 'q2' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:user_input_required', {
+    session_id: 'fenceq', id: 'req-turn2', questions: [{ id: 'x', question: 'Pick?' }],
+  }, { language: 'en' });
+  pendingReply.resolve({ busy: true, pending: [{ id: 'req-turn2', questions: [{ id: 'x', question: 'Pick?' }] }] });
+  const result = await run;
+  assert.equal(result.fenceChanged, true);
+  assert.equal(result.lane.busy, true);
+  const cards = result.lane.items.filter(item => item.type === 'user_input' && item.toolCallId === 'req-turn2');
+  assert.equal(cards.length, 1, 'active question card preserved/replayed for live new turn');
+  assert.equal(cards[0].resolved, false);
+  assert.equal(cards[0].cardState, 'active');
+});
+
+test('P1-6 stale local ui_turn_index never overwrites hydrated turn error and 30s skew maps', () => {
+  const t0 = Date.now() - 60_000;
+  const lane = createNativeLane();
+  appendLocalUserMessage(lane, 'q2');
+  applyNativeChatEvent(lane, 'chat:done', { status: 'Completed' }, { language: 'en' });
+  assert.ok(lane.timeline.find(event => event.event === 'user_start').ui_turn_index === 0,
+    'precondition: local live turn carries stale index 0');
+  hydrateNativeLane(lane, { messages: [userMsg('q1'), userMsg('q2')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: t0 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: t0 + 1000, status: 'Interrupted', error: 'Rate limit exceeded: turn1' },
+  ], { language: 'en', busy: false });
+  const turns = projectNativeLane(lane, 'stale-index', { language: 'en' }).turns;
+  assert.equal(turns[0].status, 'Interrupted', 'hydrated T1 keeps Interrupted status');
+  assert.ok(String(turns[0].error || '').includes('Rate limit exceeded: turn1'), 'hydrated T1 keeps its error');
+  assert.equal(turns[1].status, 'Completed', 'unpaired local turn maps to its own user bubble');
+
+  // 30s client clock skew: local start still maps to backend turn without duplication.
+  const skewT0 = Date.now() - 30_000;
+  const skewLane = createNativeLane();
+  appendLocalUserMessage(skewLane, 'skew turn');
+  const localStart = skewLane.timeline.find(event => event.event === 'user_start');
+  const skewReceipt = { operation_id: 'skew-op', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  applyNativeChatEvent(skewLane, 'chat:transient_error', { model_recovery: skewReceipt }, { language: 'en' });
+  hydrateNativeLane(skewLane, { messages: [userMsg('skew turn')] }, [
+    { turn_id: 'turn_skew', event: 'user_start', timestamp: localStart.timestamp + 30_000 },
+    { turn_id: 'turn_skew', event: 'model_recovery', timestamp: localStart.timestamp + 30_010, model_recovery: skewReceipt },
+    { turn_id: 'turn_skew', event: 'assistant_done', timestamp: localStart.timestamp + 30_020, status: 'Interrupted' },
+  ], { language: 'en', busy: false });
+  assert.deepEqual(skewLane.timeline.filter(event => event.event === 'user_start').map(event => event.turn_id),
+    ['turn_skew'], '30s skew local start pairs onto backend start');
+  assert.ok(skewLane.timeline.filter(event => event.event === 'model_recovery')
+    .every(event => event.turn_id === 'turn_skew'), 'recovery row stays on mapped backend turn');
+  assert.ok(skewT0);
+});
+
+test('P1-7 rewind/undo authoritative reload drops prior timeline extras', () => {
+  const t0 = Date.now() - 60_000;
+  const lane = createNativeLane();
+  hydrateNativeLane(lane, {
+    messages: [userMsg('one'), asstMsg('a1'), userMsg('two'), asstMsg('a2'), userMsg('three')],
+  }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: t0 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: t0 + 1000, status: 'Interrupted', error: 'Rate limit exceeded: turn1' },
+    { turn_id: 'T2', event: 'user_start', timestamp: t0 + 2000 },
+    { turn_id: 'T2', event: 'assistant_done', timestamp: t0 + 3000, status: 'Failed', error: 'boom' },
+    { turn_id: 'T3', event: 'user_start', timestamp: t0 + 4000 },
+  ], { language: 'en', busy: true });
+  hydrateNativeLane(lane, { messages: [userMsg('one'), asstMsg('a1')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: t0 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: t0 + 1000, status: 'Interrupted', error: 'Rate limit exceeded: turn1' },
+  ], { language: 'en', busy: false, authoritative: true });
+  const turns = projectNativeLane(lane, 'rewind', { language: 'en' }).turns;
+  assert.equal(turns.length, 1, 'rewind authoritative reload drops truncated turns');
+  assert.equal(turns[0].status, 'Interrupted');
+  assert.ok(String(turns[0].error || '').includes('Rate limit exceeded: turn1'), 'kept turn keeps its own error');
+  assert.ok(!String(turns[0].error || '').includes('boom'), 'dropped T2 error never re-pairs onto kept turn');
+});
+
+test('P1-8 failed pending fetch is not treated as idle and keeps persisted foreground wait', async () => {
+  const lane = createNativeLane();
+  let pendingCalls = 0;
+  const t0 = Date.now() - 1000;
+  const wait = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 };
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('q')] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([
+      { turn_id: 'Tf', event: 'user_start', timestamp: t0 },
+      { turn_id: 'Tf', event: 'model_recovery', timestamp: t0 + 10, model_recovery: wait },
+    ]);
+    if (cmd === 'get_pending_user_inputs') {
+      pendingCalls += 1;
+      return Promise.reject(new Error('pending read failed'));
+    }
+    return Promise.resolve([]);
+  };
+  const result = await loadNativeSessionLaneSnapshot({ lane, sessionId: 'pendingfail', language: 'en', invoke });
+  assert.ok(pendingCalls >= 2, 'pending fetch retried before giving up');
+  assert.equal(result.pendingUnavailable, true);
+  assert.equal(result.lane.busy, true, 'unavailable pending registry does not force idle while wait is open');
+  assert.equal(visibleWaits(result.lane.items).length, 1, 'persisted open foreground wait is kept conservatively');
+});
+
+test('P1-9 crossFormRecoveryItemMatch requires XOR operation_id presence', () => {
+  const opA = { text: 'A', modelRecovery: { agent_id: 'c', operation_id: 'op-A', state: 'waiting', attempt: 1, max_attempts: 5 } };
+  const opB = { text: 'B', modelRecovery: { agent_id: 'c', operation_id: 'op-B', state: 'waiting', attempt: 1, max_attempts: 5 } };
+  const restored = restoreChildRecoveryNotices([opA, opB], [opB]);
+  assert.deepEqual(restored.map(item => item.modelRecovery.operation_id), ['op-A', 'op-B'],
+    'two distinct operation ids never steal/duplicate each other');
+  const cross = restoreChildRecoveryNotices([opA], [opB]);
+  assert.deepEqual(cross.map(item => item.modelRecovery.operation_id), ['op-A', 'op-B'],
+    'different operation id never replaces previous op-bearing card');
+  const fgA = { text: 'fgA', modelRecovery: { operation_id: 'fg-A', state: 'waiting', attempt: 1, max_attempts: 5 } };
+  const fgB = { text: 'fgB', modelRecovery: { operation_id: 'fg-B', state: 'waiting', attempt: 1, max_attempts: 5 } };
+  const fgRestored = restoreChildRecoveryNotices([fgA], [fgB]);
+  assert.deepEqual(fgRestored.map(item => item.modelRecovery.operation_id), ['fg-A'],
+    'foreground op-bearing card is not stolen by a different operation id');
+});
+
+test('P1-10 recovered/interrupted finality resists equal/lower-attempt stopped/cancelled (analyzer + live)', () => {
+  for (const finalState of ['recovered', 'interrupted']) {
+    for (const staleState of ['stopped', 'cancelled']) {
+      const wait = { operation_id: `final-${finalState}`, state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline };
+      const analysis = analyzeRecoveryTimeline([
+        { turn_id: 'T1', event: 'model_recovery', timestamp: 1, model_recovery: wait },
+        { turn_id: 'T1', event: 'model_recovery', timestamp: 2, model_recovery: { ...wait, state: finalState, next_retry_at_ms: null } },
+        { turn_id: 'T1', event: 'model_recovery', timestamp: 3, model_recovery: { ...wait, state: staleState, attempt: 2, next_retry_at_ms: null } },
+      ]);
+      assert.equal(analysis.entries[0].receipt.state, finalState,
+        `${finalState} not overwritten by equal-attempt ${staleState}`);
+      assert.equal(analysis.isReceiptClosed(wait), true, `${finalState} stays closed`);
+      assert.equal(analysis.waitingForegroundEntries().length, 0, 'recovered/interrupted episode never reopens');
+
+      const items = [];
+      const add = (text, extra) => items.push({ text, ...extra });
+      upsertRecoveryNotice(wait, items, add, 'en', 'T1');
+      upsertRecoveryNotice({ ...wait, state: finalState, next_retry_at_ms: null }, items, add, 'en', 'T1');
+      upsertRecoveryNotice({ ...wait, state: staleState, attempt: 2, next_retry_at_ms: null }, items, add, 'en', 'T1');
+      upsertRecoveryNotice({ ...wait, state: 'waiting', attempt: 3, next_retry_at_ms: deadline }, items, add, 'en', 'T1');
+      assert.equal(items.length, 1);
+      assert.equal(items[0].modelRecovery.state, finalState,
+        `live upsert keeps ${finalState} finality against stale ${staleState}`);
+    }
+  }
+});
+
+test('P2-1 live upsert and analyzer agree: op-less terminal never closes op-bearing wait; hydrate round-trip', () => {
+  const opWait = { operation_id: 'op-keep-open', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const opLessInterrupted = { state: 'interrupted', attempt: 2, max_attempts: 5, next_retry_at_ms: null };
+  const lane = createNativeLane();
+  appendLocalUserMessage(lane, 'q');
+  applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: opWait }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: opLessInterrupted }, { language: 'en' });
+  assert.equal(visibleWaits(lane.items).filter(item => item.modelRecovery.operation_id === 'op-keep-open').length, 1,
+    'live op-bearing card stays open against op-less terminal');
+  const analysis = analyzeRecoveryTimeline(lane.timeline);
+  assert.equal(analysis.isReceiptClosed(opWait, null), false, 'analyzer keeps op-bearing wait open');
+  hydrateNativeLane(lane, { messages: [userMsg('q')] }, lane.timeline.map(event => ({ ...event })), { language: 'en', busy: true });
+  assert.equal(visibleWaits(lane.items).filter(item => item.modelRecovery.operation_id === 'op-keep-open').length, 1,
+    'hydrate round-trip agrees with live upsert');
+});
+
+test('P2-2 restoreChildRecoveryNotices dedupes mixed-form one lineage across attempts', () => {
+  const previous = [
+    { text: 'wait-mid', recoveryTurnId: 'agent:c', modelRecovery: { agent_id: 'c', state: 'waiting', attempt: 1, max_attempts: 5 } },
+  ];
+  const current = [
+    { text: 'wait-op', recoveryTurnId: 'agent:c', modelRecovery: { agent_id: 'c', operation_id: 'op-mixed', state: 'waiting', attempt: 2, max_attempts: 5 } },
+  ];
+  const restored = restoreChildRecoveryNotices(previous, current);
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0].modelRecovery.operation_id, 'op-mixed');
+});
+
+test('P2-3 agent_id 0 classic listener keeps presentationOnly and skips turnUsageDirty', () => {
+  const root = { PinvouModelRecovery: modelRecovery };
+  const listeners = {};
+  const seenOptions = [];
+  const state = {
+    settings: { language: 'en' },
+    chatItems: [],
+    messages: [],
+    modeState: { mode: 'auto', multiAgent: false, askOnGuardrail: true },
+    sessions: [{ id: 's1' }],
+    activeSessionId: 's1',
+    activeTurnTimelineId: 'ui_s1_100_0',
+    turnTimeline: [{ turn_id: 'ui_s1_100_0', event: 'user_start', timestamp: Date.now() - 100 }],
+    artifacts: [],
+    turnUsageDirty: {},
+    tokens: { input: 0, max: 0 },
+  };
+  const defaults = {
+    state,
+    listen: (event, handler) => { listeners[event] = handler; },
+    notify: () => {},
+    onSessionEvent: (_e, fn, options) => { seenOptions.push(options); fn(); },
+    runSyncOnSession: (_sid, fn) => fn(),
+    addChatItem: item => { state.chatItems.push(item); },
+    addSystemItem: (text, meta) => { state.chatItems.push({ type: 'system', text, ...meta }); },
+    bt: key => key,
+    timeStr: () => '',
+    invoke: () => Promise.resolve({}),
+    turnUsageDirty: state.turnUsageDirty,
+    sessionStates: {},
+    itemIdSeq: { value: 0 },
+    toolMeta: {},
+    pendingAssistantText: { value: '' },
+    pendingAssistantBlocks: { value: [] },
+    currentStreamText: { value: '' },
+    currentStreamId: { value: 0 },
+  };
+  const context = new Proxy(defaults, {
+    get(target, prop) {
+      if (prop in target) return target[prop];
+      return () => {};
+    },
+  });
+  const sandbox = {
+    window: root, globalThis: root, PinvouModelRecovery: modelRecovery,
+    setTimeout, clearTimeout, console,
+  };
+  vm.runInNewContext([
+    readSrc('src/shared/bridge-shared-helpers.js'),
+    readSrc('src/shared/bridge-messages.js'),
+    readSrc('src/platform/tauri/bridge/chat-events.js'),
+  ].join('\n'), sandbox, { filename: 'tauri-agent0-harness.js' });
+  const factory = root.__PINVOU_TAURI_BRIDGE_FEATURES__['chat-events'];
+  factory(context);
+  const childReceipt = {
+    agent_id: 0, operation_id: 'child-zero-op', state: 'waiting', attempt: 1, max_attempts: 5,
+    next_retry_at_ms: deadline,
+  };
+  listeners['chat:transient_error']({
+    event: 'chat:transient_error',
+    payload: { session_id: 's1', error: 'Rate limit exceeded: child', model_recovery: childReceipt },
+  });
+  assert.equal(seenOptions.at(-1).presentationOnly, true, 'agent_id 0 is routed presentation-only');
+  assert.equal(state.turnUsageDirty.s1, undefined, 'agent_id 0 child does not mark retry usage dirty');
+  const foregroundReceipt = { ...childReceipt, agent_id: undefined, operation_id: 'fg-op' };
+  listeners['chat:transient_error']({
+    event: 'chat:transient_error',
+    payload: { session_id: 's1', error: 'Rate limit exceeded: fg', model_recovery: foregroundReceipt },
+  });
+  assert.equal(seenOptions.at(-1).presentationOnly, false, 'foreground receipt keeps normal presentation');
+  assert.equal(state.turnUsageDirty.s1, true, 'foreground retry marks turn usage dirty');
+});
+
+test('P2-3 web background agent_id 0 child event stays presentationOnly', async () => {
+  const rt = bootWebBridge();
+  let durableLoads = 0;
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => { durableLoads += 1; return savedChunk(id); });
+  rt.setHandler('get_session_timeline', async () => []);
+  assert.equal(await rt.sessions.switchToSession('parent'), true);
+  const before = durableLoads;
+  rt.emit('chat:transient_error', {
+    session_id: 'bg-zero-child',
+    error: 'Rate limit exceeded: child',
+    model_recovery: { agent_id: 0, operation_id: 'zero-bg-op', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline },
+  });
+  assert.equal(await rt.sessions.switchToSession('bg-zero-child'), true);
+  assert.equal(durableLoads, before + 1,
+    'agent_id 0 child is presentation-only and must not mark the background buffer as a remote turn');
+});
+
+test('P2-4 untagged closed fallback tie fails closed', () => {
+  const a = { state: 'stopped', attempt: 1, max_attempts: 5, next_retry_at_ms: null };
+  const b = { ...a };
+  const analysis = analyzeRecoveryTimeline([
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 1, model_recovery: a },
+    { turn_id: 'T2', event: 'model_recovery', timestamp: 2, model_recovery: b },
+  ]);
+  const query = { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  assert.equal(analysis.matchEntry(query), null, 'two closed candidates tie -> no arbitrary match');
+  assert.equal(analysis.isReceiptClosed(query), true, 'all-closed tie fails closed');
+});
+
+test('P2-5 deepseek terminal enrichment handles trailing/op-less receipt and dedupes legacy card', () => {
+  const events = [
+    { turn_id: 'T1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: 2000, status: 'Interrupted', error: 'Rate limit exceeded: fixture' },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 3000, model_recovery: {
+      state: 'interrupted', attempt: 2, max_attempts: 5, next_retry_at_ms: null,
+    } },
+  ];
+  const paired = pairDeepSeekTimeline(events, { language: 'en' });
+  assert.equal(paired[0].userError.kind, 'rate_limit', 'trailing receipt enriches terminal');
+  assert.ok(paired[0].userError.message.includes('2/5'), paired[0].userError.message);
+  const projected = projectDeepSeekConversation({
+    chatItems: [
+      { id: 1, type: 'user', text: 'q' },
+      { id: 2, type: 'system', text: 'legacy interrupted', turnErrorNotice: true,
+        modelRecovery: { state: 'interrupted', attempt: 2, max_attempts: 5, next_retry_at_ms: null } },
+    ],
+    busy: false,
+    tokens: null,
+    sessionId: 'ds-opless',
+    timelineEvents: events,
+    language: 'en',
+  });
+  assert.equal(projected.turns[0].userError?.kind, 'rate_limit');
+  assert.equal(projected.turns[0].presentation.filter(item => item.type === 'system_notice'
+    && item.legacyItem?.modelRecovery).length, 0, 'op-less legacy interrupted card hidden beside typed error');
+
+  // agent_id 0 child interrupted notice is NOT hidden even when its operation id matches.
+  const childProjected = projectDeepSeekConversation({
+    chatItems: [
+      { id: 1, type: 'user', text: 'q' },
+      { id: 2, type: 'system', text: 'child 0 interrupted', turnErrorNotice: true,
+        modelRecovery: { agent_id: 0, operation_id: 'shared-op-0', state: 'interrupted', attempt: 2, max_attempts: 5, next_retry_at_ms: null } },
+    ],
+    busy: false,
+    tokens: null,
+    sessionId: 'ds-child0',
+    timelineEvents: [
+      { turn_id: 'T1', event: 'user_start', timestamp: 1000 },
+      { turn_id: 'T1', event: 'assistant_done', timestamp: 2000, status: 'Interrupted', error: 'Rate limit exceeded: fixture' },
+      { turn_id: 'T1', event: 'model_recovery', timestamp: 3000, model_recovery: {
+        operation_id: 'shared-op-0', state: 'interrupted', attempt: 1, max_attempts: 5, next_retry_at_ms: null,
+      } },
+    ],
+    language: 'en',
+  });
+  assert.equal(childProjected.turns[0].userError?.recoveryOperationId, 'shared-op-0');
+  assert.equal(childProjected.turns[0].presentation.filter(item => item.type === 'system_notice'
+    && item.legacyItem?.modelRecovery?.agent_id === 0).length, 1, 'agent_id 0 child card stays visible');
+});
+
+test('P2-6 optimistic rollback across hydration never removes fetched start or restores stale busy', () => {
+  const t0 = Date.now();
+  const lane = createNativeLane();
+  hydrateNativeLane(lane, { messages: [userMsg('old')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: t0 - 5000 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: t0 - 4000, status: 'Completed' },
+  ], { language: 'en', busy: false });
+  const wait = { operation_id: 'op-undo-hydro', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  hydrateNativeLane(lane, { messages: [userMsg('old')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: t0 - 5000 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: t0 - 4000, status: 'Completed' },
+    { turn_id: 'T2', event: 'user_start', timestamp: t0 - 1000 },
+    { turn_id: 'T2', event: 'model_recovery', timestamp: t0 - 900, model_recovery: wait },
+  ], { language: 'en', busy: true });
+  const id = appendLocalUserMessage(lane, 'optimistic two');
+  const localStart = lane.timeline.find(event => event.event === 'user_start' && String(event.turn_id).startsWith('ui_native'));
+  assert.ok(localStart);
+  // Hydration lands while the optimistic chat invoke is still in flight: backend
+  // snapshot has an open turn T3 and authoritative busy=true.
+  hydrateNativeLane(lane, { messages: [userMsg('old')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: t0 - 5000 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: t0 - 4000, status: 'Completed' },
+    { turn_id: 'T2', event: 'user_start', timestamp: t0 - 1000 },
+    { turn_id: 'T3', event: 'user_start', timestamp: localStart.timestamp + 5 },
+  ], { language: 'en', busy: true });
+  removeLocalUserMessage(lane, id);
+  const starts = lane.timeline.filter(event => event.event === 'user_start').map(event => event.turn_id);
+  assert.ok(starts.includes('T3'), 'rollback never removes a fetched user_start');
+  assert.equal(lane.items.filter(item => item.type === 'user' && item.text === 'optimistic two').length, 0);
+  assert.equal(lane.busy, true, 'rollback keeps hydrated busy state instead of stale pre-send false');
+  assert.ok(lane.thinking && lane.thinking.active);
+});
+
+test('P2-7 stale regressive waiting receipt creates no phantom notice bubble', () => {
+  const lane = createNativeLane();
+  const wait = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline };
+  hydrateNativeLane(lane, { messages: [userMsg('q')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 1001, model_recovery: wait },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 1002, model_recovery: { ...wait, state: 'interrupted', next_retry_at_ms: null } },
+  ], { language: 'en', busy: true });
+  assert.equal(lane.items.filter(item => item.modelRecovery).length, 0, 'precondition: interrupted has no live card');
+  applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: wait }, { language: 'en' });
+  assert.equal(lane.items.filter(item => item.modelRecovery).length, 0,
+    'stale regressive waiting does not create a phantom card when timeline already interrupted');
+});
+
+test('P2-3 model_recovery_terminal rejects regressive attempt and keeps closedAgents closed', () => {
+  const waiting3 = { agent_id: 'c-term', operation_id: 'op-term', state: 'waiting', attempt: 3, max_attempts: 5, next_retry_at_ms: deadline };
+  const regressive = analyzeRecoveryTimeline([
+    { turn_id: 'agent:c-term', event: 'model_recovery', timestamp: 1, model_recovery: waiting3 },
+    { turn_id: 'agent:c-term', event: 'model_recovery_terminal', timestamp: 2, agent_id: 'c-term' },
+    { turn_id: 'agent:c-term', event: 'model_recovery', timestamp: 3, model_recovery: { ...waiting3, attempt: 1 } },
+  ]);
+  assert.equal(regressive.isReceiptClosed(waiting3, null), true, 'agent terminal rejects stale lower-attempt reopen');
+
+  // A rejected stale waiting after recovered + terminal must not clear closedAgents.
+  const stale = analyzeRecoveryTimeline([
+    { turn_id: 'agent:c2', event: 'model_recovery', timestamp: 1, model_recovery: { agent_id: 'c2', operation_id: 'op-c2', state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline } },
+    { turn_id: 'agent:c2', event: 'model_recovery', timestamp: 2, model_recovery: { agent_id: 'c2', operation_id: 'op-c2', state: 'recovered', attempt: 2, max_attempts: 5, next_retry_at_ms: null } },
+    { turn_id: 'agent:c2', event: 'model_recovery_terminal', timestamp: 3, agent_id: 'c2' },
+    { turn_id: 'agent:c2', event: 'model_recovery', timestamp: 4, model_recovery: { agent_id: 'c2', operation_id: 'op-c2', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline } },
+  ]);
+  const unmatchedOpLess = { agent_id: 'c2', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  assert.equal(stale.isReceiptClosed(unmatchedOpLess, 'unrelated-group'), true,
+    'rejected stale wait leaves closedAgents tombstone intact');
 });

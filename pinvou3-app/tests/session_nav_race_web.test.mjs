@@ -404,7 +404,7 @@ test('Web recovery slow disk hydration retains cached foreground waiting when di
     return savedWithParentTurn(id);
   });
   rt.setHandler('get_session_timeline', async () => [
-    { turn_id: 'turn-open-disk', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+    { turn_id: 'turn-open-disk', event: 'user_start', timestamp: t0 },
     { turn_id: 'turn-open-disk', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
   ]);
   await rt.sessions.switchToSession('scheduled-foreground');
@@ -433,7 +433,7 @@ test('Web recovery slow disk hydration drops stale cached foreground waiting clo
   };
   rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
   rt.setHandler('get_session_timeline', async () => [
-    { turn_id: 'turn-closed-disk', event: 'user_start', timestamp: t0, ui_turn_index: 0 },
+    { turn_id: 'turn-closed-disk', event: 'user_start', timestamp: t0 },
     { turn_id: 'turn-closed-disk', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
     { turn_id: 'turn-closed-disk', event: 'model_recovery', timestamp: t0 + 20,
       model_recovery: { ...receipt, state: 'stopped', next_retry_at_ms: null } },
