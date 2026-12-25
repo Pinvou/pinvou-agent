@@ -2322,7 +2322,12 @@
   }
 
   async function archiveNonListSession(id) {
+    let deletedDuringArchive = false;
+    let offSessionDeleted = function () {};
     try {
+      offSessionDeleted = onSessionDeleted(function (deletedId) {
+        deletedDuringArchive = deletedDuringArchive || deletedId === id;
+      });
       const outcome = await invoke("set_session_archived", { id, archived: true });
       await refreshHistoryList();
       if (outcome && outcome.retention_evicted === true) {
@@ -2330,9 +2335,15 @@
       }
       return true;
     } catch (e) {
+      // Confirmed eviction: the backend emits session:deleted before the Err
+      // (hidden-persist failed but retention evicted the record), so the
+      // session is already gone on disk and the archive outcome landed.
+      if (deletedDuringArchive) return await finishDeletedArchive(id);
       console.warn("set_session_archived failed", e);
       await refreshHistoryList().catch(function () {});
       return false;
+    } finally {
+      offSessionDeleted();
     }
   }
 
@@ -2349,21 +2360,22 @@
       const wasViewingRun = state.activeSessionId === id;
       const previousContext = state.scheduledRunContext;
       let deletedDuringArchive = false;
-      const offSessionDeleted = onSessionDeleted(function (deletedId) {
-        deletedDuringArchive = deletedDuringArchive || deletedId === id;
-      });
+      let offSessionDeleted = function () {};
       // 归档等待期间的导航 token：失败回滚时「activeSessionId === null」不足以
       // 证明无新导航——用户再进草稿也保持 null（enterDraft 只推进 token），
       // 仅 token 未前移才允许把 active 拽回归档会话（三审 P1）。
       const navToken = sessionSwitchRequestToken.value;
-      // 与普通会话收纳同语义:保留 buffer(还能从设置页还原后重开),但要离开当前视图。
-      if (wasViewingRun) saveWorkingSetTo(getBuffer(id));
-      state.scheduledTaskRecentRuns = previousRuns.filter(function (run) {
-        return !run || run.sessionId !== id;
-      });
-      leaveSessionView(id);
-      notify();
       try {
+        offSessionDeleted = onSessionDeleted(function (deletedId) {
+          deletedDuringArchive = deletedDuringArchive || deletedId === id;
+        });
+        // 与普通会话收纳同语义:保留 buffer(还能从设置页还原后重开),但要离开当前视图。
+        if (wasViewingRun) saveWorkingSetTo(getBuffer(id));
+        state.scheduledTaskRecentRuns = previousRuns.filter(function (run) {
+          return !run || run.sessionId !== id;
+        });
+        leaveSessionView(id);
+        notify();
         const outcome = await invoke("set_session_archived", { id, archived: true });
         await refreshHistoryList();
         if (outcome && outcome.retention_evicted === true) {
@@ -2399,15 +2411,16 @@
     // 归档等待期间再进草稿 activeSessionId 仍为 null（三审 P1）。
     const navToken = sessionSwitchRequestToken.value;
     let deletedDuringArchive = false;
-    const offSessionDeleted = onSessionDeleted(function (deletedId) {
-      deletedDuringArchive = deletedDuringArchive || deletedId === id;
-    });
-    if (wasActive) saveWorkingSetTo(getBuffer(id));
-    state.sessions.splice(idx, 1);
-    state.archivedSessions = [archived, ...(state.archivedSessions || []).filter(function (x) { return x.id !== id; })];
-    leaveSessionView(id);
-    notify();
+    let offSessionDeleted = function () {};
     try {
+      offSessionDeleted = onSessionDeleted(function (deletedId) {
+        deletedDuringArchive = deletedDuringArchive || deletedId === id;
+      });
+      if (wasActive) saveWorkingSetTo(getBuffer(id));
+      state.sessions.splice(idx, 1);
+      state.archivedSessions = [archived, ...(state.archivedSessions || []).filter(function (x) { return x.id !== id; })];
+      leaveSessionView(id);
+      notify();
       const outcome = await invoke("set_session_archived", { id, archived: true });
       await refreshHistoryList();
       if (outcome && outcome.retention_evicted === true) {
@@ -2427,6 +2440,13 @@
       }
       console.warn("set_session_archived failed", e);
       await refreshHistoryList().catch(function () {});
+      // The disk-truth list may confirm the session is gone (half-committed
+      // archive Err): a rollback must not leave a ghost active session
+      // pointing at a deleted id.
+      if (state.activeSessionId === id
+          && (state.sessions || []).every(function (session) { return !session || session.id !== id; })) {
+        leaveSessionView(id);
+      }
       notify();
       return false;
     } finally {

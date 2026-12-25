@@ -122,7 +122,7 @@ pub fn lock_rewind_admission() -> Result<std::fs::File> {
     lock_rewound_turns_file_with_wait(REWIND_ADMISSION_LOCK_WAIT, true)
 }
 
-pub(super) fn lock_rewound_turns_file_with_wait(
+pub(crate) fn lock_rewound_turns_file_with_wait(
     wait: std::time::Duration,
     admission: bool,
 ) -> Result<std::fs::File> {
@@ -181,6 +181,31 @@ fn open_lock_file() -> std::io::Result<std::fs::File> {
     )
 }
 
+/// Outcome of a non-blocking rewind flock attempt. `Contended` is the
+/// expected "another writer (or this process's admission holder) owns the
+/// lock" case that best-effort callers may skip; `Error` means the lock path
+/// itself is unusable (open/lock failure), which must be reported instead of
+/// being silently collapsed into "contended" (that used to permanently disable
+/// retention deletions on a broken/unopenable lock path).
+pub(crate) enum TryLockRewind {
+    Acquired(std::fs::File),
+    Contended,
+    Error(std::io::Error),
+}
+
+/// Tri-state non-blocking attempt on the same `.json.lock` inode.
+pub(crate) fn try_lock_rewound_turns_file_tri_state() -> TryLockRewind {
+    let file = match open_lock_file() {
+        Ok(file) => file,
+        Err(error) => return TryLockRewind::Error(error),
+    };
+    match file.try_lock() {
+        Ok(()) => TryLockRewind::Acquired(file),
+        Err(std::fs::TryLockError::WouldBlock) => TryLockRewind::Contended,
+        Err(std::fs::TryLockError::Error(error)) => TryLockRewind::Error(error),
+    }
+}
+
 /// Non-blocking twin of [`lock_rewound_turns_file`] for callers that must
 /// degrade instead of wait: `None` means the lock is held (or the lock file
 /// could not be opened) and the caller skips with a note. Round-42 review:
@@ -188,11 +213,19 @@ fn open_lock_file() -> std::io::Result<std::fs::File> {
 /// blocking acquire — a peer wedged while holding the flock would hang the
 /// delete/retention caller forever instead of skipping.
 pub(super) fn try_lock_rewound_turns_file() -> Option<std::fs::File> {
-    let file = open_lock_file().ok()?;
-    match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(std::fs::TryLockError::WouldBlock) => None,
-        Err(std::fs::TryLockError::Error(_)) => None,
+    match try_lock_rewound_turns_file_tri_state() {
+        TryLockRewind::Acquired(file) => Some(file),
+        TryLockRewind::Contended | TryLockRewind::Error(_) => None,
+    }
+}
+
+/// Non-blocking admission acquisition for best-effort sweepers (e.g. the
+/// engine pool's late-sweep cleanup): `Some(file)` on acquire, `None` on
+/// contention or an open/lock error — the caller skips instead of waiting.
+pub(crate) fn try_lock_rewind_admission() -> Option<std::fs::File> {
+    match try_lock_rewound_turns_file_tri_state() {
+        TryLockRewind::Acquired(file) => Some(file),
+        TryLockRewind::Contended | TryLockRewind::Error(_) => None,
     }
 }
 
@@ -274,6 +307,15 @@ pub struct RewoundTurnsRecord {
     /// 字段（空串），跳过本校验、退回 turn 数弱代理。
     #[serde(default)]
     pub truncated_revision: String,
+    /// Number of kept prefix messages at truncation time (`messages[..cut]`).
+    /// Durable stale-reconcile prefix evidence: unlike `truncated_revision`,
+    /// which is invalidated by any post-truncation edit or new turn, the kept
+    /// prefix length survives suffix growth so reconciliation can still verify
+    /// `current_messages[..kept_message_count]` against `truncated_revision`.
+    /// Legacy records lack this field and deserialize as `0` — the stale
+    /// reconciler treats `0` as "no prefix evidence" and skips.
+    #[serde(default)]
+    pub kept_message_count: usize,
     /// 被截掉的消息：第 N+1 个用户 turn prompt 起，含其后的 assistant/tool_result。
     pub removed_messages: Vec<Message>,
 }
@@ -501,12 +543,20 @@ fn quarantine_and_continue(
                 "[sessions] corrupt rewind backup quarantined as {}; continuing empty: {parse_error:#}",
                 quarantine.display()
             );
+            Ok(HashMap::new())
         }
         Err(error) => {
+            // Mirror the oversized path: without a successful rename the
+            // corrupt evidence stays at the active path, so continuing empty
+            // would let precheck pass and make landing fail only after the
+            // workspace restore (or overwrite the evidence). Refuse instead.
             eprintln!("[sessions] failed to quarantine the corrupt rewind backup: {error:#}");
+            Err(anyhow::anyhow!(
+                "回退备份损坏且无法隔离: {}: {parse_error:#}: {error:#}",
+                path.display()
+            ))
         }
     }
-    Ok(HashMap::new())
 }
 
 fn persist_rewound_turns_map(map: &HashMap<String, Vec<RewoundTurnsRecord>>) -> Result<()> {
@@ -672,9 +722,12 @@ impl SessionStore {
     /// （备份是被截对话唯一的留存，不能裸截）。
     ///
     /// `pre_restore_checkpoint_id`：编排命令在恢复代码步骤拿到的本次回退专属
-    /// 备份准入预检（review P2，编排次序）：在不动任何内存/磁盘状态的前提下，
-    /// 按 truncate_to_user_turn 的同一构造口径构建临时记录，跑同一组准入检查
-    /// （单条上限 + 全局预算余量，含「各会话最后一条保留」后的可淘汰量）。
+    /// 备份准入预检（review P2，编排次序）：按 truncate_to_user_turn 的同一构造
+    /// 口径构建临时记录，跑同一组准入检查（单条上限 + 全局预算余量，含「各
+    /// 会话最后一条保留」后的可淘汰量），不修改 transcript 或追加备份记录。
+    /// The only disk side effect is the locked loader's own sidecar quarantine
+    /// (rename to `corrupt-*` / oversize refusal) when the sidecar is unusable;
+    /// precheck therefore refuses exactly the states landing would refuse.
     /// Orchestrating commands call it before restoring the workspace, so the
     /// "over-limit refusal" happens before any irreversible change and the
     /// deadlock shape "workspace rewound, truncation refused, no Undo entry,
@@ -691,7 +744,7 @@ impl SessionStore {
 
     /// Locked precheck for orchestrators already holding the rewind admission
     /// flock (`lock_rewind_admission`). Uses the same `CallerHoldsLock` sidecar
-    /// loader (quarantine + unquarantinable-oversize refusal) as
+    /// loader (quarantine + unquarantinable corrupt/oversize refusal) as
     /// [`Self::truncate_to_user_turn_locked`] so precheck never passes a sidecar
     /// state on which the landing then fails after workspace restore. Passing
     /// `_admission` ties the call lifetime to the held guard without re-locking.
@@ -737,6 +790,7 @@ impl SessionStore {
             kept_turns: keep_turns,
             pre_restore_checkpoint_id: Some("P".repeat(64)),
             truncated_revision,
+            kept_message_count: cut,
             removed_messages: session.messages[cut..].to_vec(),
         };
         let record_len = rewound_record_serialized_len(&record);
@@ -847,6 +901,7 @@ impl SessionStore {
         // this build never reads it back.
         let original_revision = transcript_revision(&session.messages)?;
         let removed_messages: Vec<Message> = session.messages.split_off(cut);
+        let kept_message_count = session.messages.len();
         // New revision after truncation (undo re-check condition; the same data is counted only once).
         let truncated_revision = transcript_revision(&session.messages)?;
 
@@ -858,6 +913,7 @@ impl SessionStore {
             kept_turns: keep_turns,
             pre_restore_checkpoint_id,
             truncated_revision,
+            kept_message_count,
             removed_messages,
         };
         // 单条字节上限（r11 review M6）：在动任何磁盘状态之前如实拒绝。此处
@@ -927,6 +983,45 @@ impl SessionStore {
     pub fn rewound_turns_records(&self, id: &str) -> Result<Vec<RewoundTurnsRecord>> {
         validate_session_id(id)?;
         Ok(load_rewound_turns_map_for_read()?
+            .get(id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// [`Self::latest_rewound_turns_record`] for callers that already hold the
+    /// rewind admission flock (`lock_rewind_admission`).
+    ///
+    /// Reads through the `CallerHoldsLock` loader (the landing/precheck
+    /// discipline) instead of the unlocked `TryLockAndRecheck` variant: a
+    /// second-fd `try_lock` under a held admission flock deterministically
+    /// returns `None`, which would hide a corrupt/oversized sidecar behind an
+    /// empty map and skip the locked-only quarantine/refusal. The caller must
+    /// hold the admission rewind flock; the method does not re-acquire it
+    /// (passing the guard is unnecessary — the orchestrator already scopes the
+    /// call under its held guard).
+    pub fn latest_rewound_turns_record_under_admission(
+        &self,
+        id: &str,
+    ) -> Result<Option<RewoundTurnsRecord>> {
+        validate_session_id(id)?;
+        let _backup_guard = REWIND_BACKUP_LOCK.lock();
+        Ok(load_rewound_turns_map()?
+            .get(id)
+            .and_then(|records| records.last().cloned()))
+    }
+
+    /// [`Self::rewound_turns_records`] for callers that already hold the rewind
+    /// admission flock (`lock_rewind_admission`). Same `CallerHoldsLock`
+    /// loader and ordering as [`Self::latest_rewound_turns_record_under_admission`]:
+    /// loader quarantine runs against the held admission rather than being
+    /// hidden by self-conflicting `try_lock`.
+    pub fn rewound_turns_records_under_admission(
+        &self,
+        id: &str,
+    ) -> Result<Vec<RewoundTurnsRecord>> {
+        validate_session_id(id)?;
+        let _backup_guard = REWIND_BACKUP_LOCK.lock();
+        Ok(load_rewound_turns_map()?
             .get(id)
             .cloned()
             .unwrap_or_default())
@@ -1125,11 +1220,17 @@ impl SessionStore {
         let _cross_process = if caller_holds_flock {
             None
         } else {
-            match try_lock_rewound_turns_file() {
-                Some(guard) => Some(guard),
-                None => {
+            match try_lock_rewound_turns_file_tri_state() {
+                TryLockRewind::Acquired(guard) => Some(guard),
+                TryLockRewind::Contended => {
                     eprintln!(
                         "[sessions] rewind backup lock held by another writer, purge skipped (orphaned records are the documented worst case)"
+                    );
+                    return;
+                }
+                TryLockRewind::Error(error) => {
+                    eprintln!(
+                        "[sessions] rewind backup lock unavailable, purge skipped (orphaned records are the documented worst case): {error}"
                     );
                     return;
                 }
@@ -1210,6 +1311,7 @@ mod tests {
             kept_turns: 1,
             pre_restore_checkpoint_id: None,
             truncated_revision: String::new(),
+            kept_message_count: 0,
             removed_messages: vec![Message {
                 role: "user".into(),
                 content: vec![deepseek_tui::models::ContentBlock::Text {
@@ -1309,6 +1411,7 @@ mod tests {
             kept_turns: 1,
             pre_restore_checkpoint_id: id.map(|s| s.to_string()),
             truncated_revision: String::new(),
+            kept_message_count: 0,
             removed_messages: vec![Message {
                 role: "user".into(),
                 content: vec![deepseek_tui::models::ContentBlock::Text {
@@ -2567,22 +2670,59 @@ mod tests {
         let admission = lock_rewind_admission().expect("admission flock");
         std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o555))
             .expect("chmod 0o555 sessions dir");
-        let precheck_err = store
-            .precheck_rewind_truncate_locked(&id, 1, &admission)
-            .err()
-            .map(|error| format!("{error:#}"));
-        let landing_err = store
-            .truncate_to_user_turn_locked(&id, 1, None, &admission)
-            .err()
-            .map(|error| format!("{error:#}"));
+        let fault_induced =
+            std::fs::write(sessions_dir.join(".oversized-quarantine-fault-probe"), b"x").is_err();
+        let precheck_err = if fault_induced {
+            Some(
+                store
+                    .precheck_rewind_truncate_locked(&id, 1, &admission)
+                    .err()
+                    .map(|error| format!("{error:#}")),
+            )
+        } else {
+            None
+        };
+        let landing_err = if fault_induced {
+            Some(
+                store
+                    .truncate_to_user_turn_locked(&id, 1, None, &admission)
+                    .err()
+                    .map(|error| format!("{error:#}")),
+            )
+        } else {
+            None
+        };
+        let reader_err = if fault_induced {
+            Some(
+                store
+                    .rewound_turns_records_under_admission(&id)
+                    .err()
+                    .map(|error| format!("{error:#}")),
+            )
+        } else {
+            None
+        };
         // Restore permissions BEFORE asserting or dropping env/temp state.
         std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o755))
             .expect("restore sessions dir permissions");
         drop(admission);
+        if !fault_induced {
+            eprintln!(
+                "skipping oversized quarantine-failure test: chmod read-only not enforced on this host"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
 
-        let precheck_msg =
-            precheck_err.expect("locked precheck must refuse unquarantinable oversized sidecar");
-        let landing_msg = landing_err.expect("landing must refuse the same sidecar");
+        let precheck_msg = precheck_err
+            .expect("fault_induced branch")
+            .expect("locked precheck must refuse unquarantinable oversized sidecar");
+        let landing_msg = landing_err
+            .expect("fault_induced branch")
+            .expect("landing must refuse the same sidecar");
+        let reader_msg = reader_err
+            .expect("fault_induced branch")
+            .expect("locked reader must refuse the unquarantinable oversized sidecar");
         assert!(
             precheck_msg.contains("读取上限") || precheck_msg.contains("隔离"),
             "precheck error should name cap/quarantine refusal: {precheck_msg}"
@@ -2590,6 +2730,10 @@ mod tests {
         assert!(
             landing_msg.contains("读取上限") || landing_msg.contains("隔离"),
             "landing error should name cap/quarantine refusal: {landing_msg}"
+        );
+        assert!(
+            reader_msg.contains("读取上限") || reader_msg.contains("隔离"),
+            "locked reader error should name cap/quarantine refusal: {reader_msg}"
         );
         assert!(
             sidecar.exists(),
@@ -2649,6 +2793,311 @@ mod tests {
             corrupt_files, 0,
             "no .corrupt-* files may be produced on read refusal"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn non_blocking_lock_helpers_are_tri_state_and_admission_twin() {
+        let (_lock, _env, tmp) = isolated_home();
+        match try_lock_rewound_turns_file_tri_state() {
+            TryLockRewind::Acquired(guard) => {
+                match try_lock_rewound_turns_file_tri_state() {
+                    TryLockRewind::Contended => {}
+                    _ => panic!("second non-blocking attempt must report Contended"),
+                }
+                assert!(
+                    try_lock_rewind_admission().is_none(),
+                    "admission twin must report contention as None"
+                );
+                drop(guard);
+            }
+            _ => panic!("free lock path must Acquire"),
+        }
+        assert!(
+            try_lock_rewind_admission().is_some(),
+            "free admission must acquire via the non-blocking twin"
+        );
+        let guard = lock_rewound_turns_file().expect("blocking acquire");
+        assert!(try_lock_rewind_admission().is_none());
+        drop(guard);
+
+        // A lock path that cannot be opened is an Error, never Contended.
+        let lock_path = rewound_turns_path().with_extension("json.lock");
+        std::fs::remove_file(&lock_path).expect("remove lock file");
+        std::fs::create_dir_all(&lock_path).expect("plant a directory at the lock path");
+        match try_lock_rewound_turns_file_tri_state() {
+            TryLockRewind::Error(_) => {}
+            _ => panic!("unopenable lock path must report Error"),
+        }
+        assert!(
+            try_lock_rewind_admission().is_none(),
+            "lock-path errors collapse to None for the best-effort admission twin"
+        );
+        std::fs::remove_dir_all(&lock_path).expect("cleanup lock path directory");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn locked_readers_use_caller_holds_lock_under_held_admission() {
+        let (_lock, _env, tmp) = isolated_home();
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let session = store
+            .create_new("/model".into(), None, std::env::temp_dir())
+            .expect("create");
+        let id = session.metadata.id.clone();
+        let sidecar = rewound_turns_path();
+        let sessions_dir = sidecar.parent().expect("sessions dir").to_path_buf();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(&sidecar, b"{not json").unwrap();
+        let corrupt_copies = || {
+            std::fs::read_dir(&sessions_dir)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"))
+                .count()
+        };
+
+        let admission = lock_rewind_admission().expect("admission flock");
+        // Unlocked readers under a held admission: TryLockAndRecheck's
+        // second-fd try_lock self-conflicts, so they answer empty and leave
+        // the corrupt sidecar untouched (no quarantine).
+        assert!(
+            store
+                .latest_rewound_turns_record(&id)
+                .expect("unlocked read")
+                .is_none()
+        );
+        assert!(
+            store
+                .rewound_turns_records(&id)
+                .expect("unlocked records")
+                .is_empty()
+        );
+        assert!(
+            sidecar.exists(),
+            "unlocked reader must not quarantine under a held admission flock"
+        );
+        assert_eq!(corrupt_copies(), 0);
+
+        // Locked readers run the CallerHoldsLock loader: quarantine + empty.
+        assert!(
+            store
+                .latest_rewound_turns_record_under_admission(&id)
+                .expect("locked read")
+                .is_none()
+        );
+        assert!(
+            !sidecar.exists(),
+            "locked reader must quarantine the corrupt sidecar"
+        );
+        assert_eq!(corrupt_copies(), 1, "quarantine evidence must be preserved");
+        assert!(
+            store
+                .rewound_turns_records_under_admission(&id)
+                .expect("locked records")
+                .is_empty()
+        );
+
+        // Oversized sidecar under held admission: the locked reader
+        // quarantines it instead of hiding it behind a self-conflicting lock.
+        let mut bytes = serde_json::to_vec(&serde_json::json!({})).unwrap();
+        bytes.resize((REWIND_SIDECAR_READ_CAP + 1024) as usize, b' ');
+        std::fs::write(&sidecar, &bytes).unwrap();
+        assert!(
+            store
+                .rewound_turns_records_under_admission(&id)
+                .expect("locked oversized read")
+                .is_empty()
+        );
+        assert!(
+            !sidecar.exists(),
+            "locked reader must quarantine an oversized sidecar"
+        );
+        assert_eq!(
+            corrupt_copies(),
+            2,
+            "oversized quarantine evidence preserved"
+        );
+
+        // A valid sidecar still reads back through both locked methods.
+        let mut seeded = HashMap::new();
+        seeded.insert(
+            id.clone(),
+            vec![padded_rewound_record("2026-05-01T00:00:00+00:00", 8)],
+        );
+        std::fs::write(
+            &sidecar,
+            serde_json::to_vec_pretty(&seeded).expect("serialize seed"),
+        )
+        .expect("seed valid sidecar");
+        let records = store
+            .rewound_turns_records_under_admission(&id)
+            .expect("valid locked records");
+        assert_eq!(records.len(), 1);
+        let latest = store
+            .latest_rewound_turns_record_under_admission(&id)
+            .expect("valid locked latest")
+            .expect("record present");
+        assert_eq!(latest.rewound_at, "2026-05-01T00:00:00+00:00");
+        assert!(
+            store
+                .rewound_turns_records_under_admission("bad/id")
+                .is_err(),
+            "locked readers still validate session ids"
+        );
+        drop(admission);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locked_precheck_refuses_unquarantinable_corrupt_sidecar_before_landing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_lock, _env, tmp) = isolated_home();
+        let store = SessionStore::boot_with_scheduled_root(tmp.join("scheduled")).expect("boot");
+        let session = store
+            .create_new("/model".into(), None, std::env::temp_dir())
+            .expect("create");
+        let id = session.metadata.id.clone();
+        let messages = vec![
+            test_message("user", "turn one".into()),
+            test_message("assistant", "answer one".into()),
+            test_message("user", "turn two".into()),
+            test_message("assistant", "answer two".into()),
+        ];
+        store
+            .update_messages(&id, messages.clone())
+            .expect("seed messages");
+
+        let sidecar = rewound_turns_path();
+        let sessions_dir = sidecar.parent().expect("sessions dir").to_path_buf();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(&sidecar, b"{not json").unwrap();
+
+        let admission = lock_rewind_admission().expect("admission flock");
+        let original_mode = std::fs::metadata(&sessions_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod 0o555 sessions dir");
+        let fault_induced =
+            std::fs::write(sessions_dir.join(".quarantine-fault-probe"), b"x").is_err();
+        let precheck_err = if fault_induced {
+            Some(
+                store
+                    .precheck_rewind_truncate_locked(&id, 1, &admission)
+                    .err()
+                    .map(|error| format!("{error:#}")),
+            )
+        } else {
+            None
+        };
+        let landing_err = if fault_induced {
+            Some(
+                store
+                    .truncate_to_user_turn_locked(&id, 1, None, &admission)
+                    .err()
+                    .map(|error| format!("{error:#}")),
+            )
+        } else {
+            None
+        };
+        let reader_err = if fault_induced {
+            Some(
+                store
+                    .rewound_turns_records_under_admission(&id)
+                    .err()
+                    .map(|error| format!("{error:#}")),
+            )
+        } else {
+            None
+        };
+        // Unlocked readers degrade to empty without touching the file.
+        let unlocked_while_read_only = store
+            .rewound_turns_records(&id)
+            .expect("unlocked reader degrades to empty even under held admission");
+        std::fs::set_permissions(
+            &sessions_dir,
+            std::fs::Permissions::from_mode(original_mode),
+        )
+        .expect("restore sessions dir permissions");
+        if !fault_induced {
+            drop(admission);
+            eprintln!(
+                "skipping corrupt quarantine-failure test: chmod read-only not enforced on this host"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        let precheck_msg = precheck_err
+            .expect("fault_induced branch")
+            .expect("locked precheck must refuse an unquarantinable corrupt sidecar");
+        let landing_msg = landing_err
+            .expect("fault_induced branch")
+            .expect("landing must refuse the same corrupt sidecar");
+        let reader_msg = reader_err
+            .expect("fault_induced branch")
+            .expect("locked reader must refuse the unquarantinable corrupt sidecar");
+        assert!(
+            precheck_msg.contains("隔离"),
+            "precheck error should name quarantine refusal: {precheck_msg}"
+        );
+        assert!(
+            landing_msg.contains("隔离"),
+            "landing error should name quarantine refusal: {landing_msg}"
+        );
+        assert!(
+            reader_msg.contains("隔离"),
+            "locked reader error should name quarantine refusal: {reader_msg}"
+        );
+        assert!(
+            sidecar.exists(),
+            "failed quarantine rename must leave the corrupt sidecar in place"
+        );
+        assert!(
+            unlocked_while_read_only.is_empty(),
+            "unlocked reader under held admission sees an empty map (the unlocked degradation the locked reader replaces)"
+        );
+        assert_eq!(
+            store.load(&id).expect("load").messages,
+            messages,
+            "refused precheck and landing must leave the transcript untouched"
+        );
+
+        // Success path: once the directory is writable, the locked loader
+        // quarantines the corrupt evidence and both precheck and landing pass.
+        assert!(
+            store
+                .rewound_turns_records_under_admission(&id)
+                .expect("locked reader quarantines once writable")
+                .is_empty()
+        );
+        assert!(
+            !sidecar.exists(),
+            "successful quarantine moves the corrupt sidecar away"
+        );
+        let evidence = std::fs::read_dir(&sessions_dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("_rewound_turns.json.corrupt-")
+            });
+        assert!(
+            evidence,
+            "corrupt evidence must be preserved under corrupt-*"
+        );
+        store
+            .precheck_rewind_truncate_locked(&id, 1, &admission)
+            .expect("precheck passes after the corrupt sidecar is quarantined");
+        store
+            .truncate_to_user_turn_locked(&id, 1, None, &admission)
+            .expect("landing passes after the corrupt sidecar is quarantined");
+        drop(admission);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

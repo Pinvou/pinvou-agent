@@ -980,3 +980,52 @@ test('web approval replay：正常顺序（无终态介入）保持既有补读�
   assert.equal(rt.view().busy, true,
     '在途审批补读必须复原 busy/remoteTurnActive 面（停止键可见）');
 });
+
+// ── session:list_changed retention_evicted（web 桥镜像）──────────────
+test('web session:list_changed retention_evicted → 清理已淘汰 active 会话的列表与缓冲', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  rt.setHandler('web_access_list_sessions', () => [{ id: 'chat-a', title: 'A' }]);
+  rt.setHandler('web_access_list_archived_sessions', () => [{ id: 'chat-a', title: 'A' }]);
+  assert.equal(await rt.sessions.switchToSession('chat-a'), true);
+  await rt.sessions.toggleSessionPinned('chat-a', false);
+  assert.equal(rt.view().activeSessionId, 'chat-a', 'precondition: chat-a active');
+  assert.equal(rt.view().sessions.length, 1, 'precondition: stale row listed');
+
+  rt.setHandler('web_access_list_sessions', () => []);
+  rt.setHandler('web_access_list_archived_sessions', () => []);
+  rt.emit('session:list_changed', { id: 'chat-a', action: 'archived', retention_evicted: true });
+  assert.equal(rt.view().activeSessionId, null, 'evicted active session must be cleared');
+  assert.equal(rt.view().sessions.length, 0, 'evicted row removed from sessions');
+  assert.equal(rt.view().archivedSessions.length, 0, 'evicted row removed from archived sessions');
+  assert.equal(rt.view().sessionBusy['chat-a'], undefined, 'eviction purges the session buffer');
+
+  // Non-eviction list_changed must not delete the active session's buffer.
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  rt.setHandler('web_access_list_sessions', () => [{ id: 'chat-b', title: 'B' }]);
+  rt.setHandler('web_access_list_archived_sessions', () => []);
+  assert.equal(await rt.sessions.switchToSession('chat-b'), true);
+  await rt.sessions.toggleSessionPinned('chat-b', false);
+  rt.setHandler('web_access_list_sessions', () => [{ id: 'chat-b', title: 'B2' }]);
+  rt.emit('session:list_changed', { id: 'chat-b', action: 'renamed' });
+  assert.equal(rt.view().activeSessionId, 'chat-b', 'non-eviction event must not clear active session');
+});
+
+test('web archiveSession（非列表会话）：confirmed eviction 事件先于 Err → 返回 true 并清理缓冲', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  rt.setHandler('web_access_list_sessions', () => [{ id: 'codex-1', title: 'C' }]);
+  rt.setHandler('web_access_list_archived_sessions', () => []);
+  assert.equal(await rt.sessions.switchToSession('codex-1'), true);
+  assert.equal(rt.view().activeSessionId, 'codex-1', 'precondition: non-list session active');
+  // Empty presentation list → archiveSession takes the non-list path.
+  rt.setHandler('web_access_list_sessions', () => []);
+  const set = rt.defer('set_session_archived');
+  const pending = rt.sessions.archiveSession('codex-1');
+  await new Promise(r => { setTimeout(r, 0); });
+  rt.emit('session:deleted', { id: 'codex-1' });
+  set.reject(new Error('hidden persist failed; retention evicted'));
+  assert.equal(await pending, true, 'confirmed eviction archive outcome is already landed on disk');
+  assert.equal(rt.view().activeSessionId, null, '已删除会话不得留下幽灵 activeSessionId');
+  assert.equal(rt.view().sessions.length, 0);
+});

@@ -286,15 +286,21 @@ test('archiveSession：archive 返回 retention_evicted → 调用删除清理',
   const rt = loadSessionsFeature({
     invoke(name) {
       if (name === 'set_session_archived') return Promise.resolve({ id: 'chat-a', action: 'archived', retention_evicted: true });
-      if (name === 'list_sessions') return Promise.resolve([]);
+      // Stale rows from a racing backend snapshot: applyDeletedSession must
+      // still remove them from both lists and purge the session buffer.
+      if (name === 'list_sessions') return Promise.resolve([{ id: 'chat-a', pinned: false }]);
+      if (name === 'list_archived_sessions') return Promise.resolve([{ id: 'chat-a', archived: true }]);
       return Promise.resolve([]);
     },
   });
   rt.api.onSessionDeleted(id => deleted.push(id));
   rt.state.sessions = [{ id: 'chat-a', pinned: true }];
   rt.state.archivedSessions = [];
+  rt.sessionStates['chat-a'] = { loadedFromDisk: true, messages: [{ role: 'user', text: 'old' }] };
   assert.equal(await rt.api.archiveSession('chat-a'), true);
-  assert.equal(rt.state.sessions.length, 0);
+  assert.equal(rt.state.sessions.length, 0, 'refreshed stale row must be removed');
+  assert.equal(rt.state.archivedSessions.length, 0, 'refreshed archived stale row must be removed');
+  assert.equal(rt.sessionStates['chat-a'], undefined, 'session buffer must be purged');
   assert.deepEqual(deleted, ['chat-a']);
 });
 
@@ -312,6 +318,7 @@ test('archiveSession：半落盘淘汰 Err → catch 回滚后按磁盘真值刷
   assert.equal(await rt.api.archiveSession('chat-a'), false);
   assert.ok(listCalls > 0, 'archive Err 后必须刷新历史列表以对齐磁盘真值');
   assert.equal(rt.state.sessions.length, 0, '磁盘已删除的记录不得因本地回滚复活');
+  assert.equal(rt.state.activeSessionId, null, '回滚不得留下指向已删除会话的幽灵 activeSessionId');
 });
 
 
@@ -387,6 +394,58 @@ test('archiveSession（scheduled run）：session:deleted 先于 Err → 不复�
   assert.equal(rt.state.scheduledRunContext, null);
   assert.deepEqual(rt.state.scheduledTaskRecentRuns, []);
   assert.equal(rt.sessionStates['sched-run-1'], undefined);
+});
+
+test('archiveSession（非列表会话）：confirmed eviction 事件先于 Err → 返回 true 并清理缓冲', async () => {
+  let rejectArchive;
+  const listeners = {};
+  const box = { rt: null };
+  const rt = loadSessionsFeature({
+    listen(name, cb) {
+      listeners[name] = cb;
+      return Promise.resolve(() => {});
+    },
+    purgeSessionBuffer(id) {
+      delete box.rt.sessionStates[id];
+      if (box.rt.state.activeSessionId === id) box.rt.state.activeSessionId = null;
+    },
+    invoke(name) {
+      if (name === 'set_session_archived') {
+        return new Promise((_resolve, reject) => { rejectArchive = reject; });
+      }
+      if (name === 'list_sessions') return Promise.resolve([]);
+      if (name === 'list_archived_sessions') return Promise.resolve([]);
+      return Promise.resolve({});
+    },
+  });
+  box.rt = rt;
+  rt.state.activeSessionId = 'codex-1';
+  rt.state.archivedSessions = [{ id: 'codex-1', title: 'C' }];
+  rt.sessionStates['codex-1'] = { loadedFromDisk: true, messages: [] };
+  const pending = rt.api.archiveSession('codex-1');
+  assert.ok(rejectArchive, 'set_session_archived invoke must be in flight');
+  listeners['session:deleted']({ payload: { id: 'codex-1' } });
+  rejectArchive(new Error('hidden persist failed; retention evicted'));
+  assert.equal(await pending, true, 'confirmed eviction archive outcome is already landed on disk');
+  assert.equal(rt.state.activeSessionId, null, 'activeSessionId 不得被 Err 回滚拽回已删除会话');
+  assert.equal(rt.state.archivedSessions.length, 0);
+  assert.equal(rt.sessionStates['codex-1'], undefined, '已删除会话不得重建缓冲');
+});
+
+test('archiveSession（非列表会话）：归档失败且无淘汰事件 → 刷新后返回 false', async () => {
+  let listCalls = 0;
+  const rt = loadSessionsFeature({
+    invoke(name) {
+      if (name === 'set_session_archived') return Promise.reject(new Error('backend down'));
+      if (name === 'list_sessions') { listCalls += 1; return Promise.resolve([]); }
+      if (name === 'list_archived_sessions') return Promise.resolve([]);
+      return Promise.resolve({});
+    },
+  });
+  rt.state.archivedSessions = [{ id: 'codex-1', title: 'C' }];
+  assert.equal(await rt.api.archiveSession('codex-1'), false);
+  assert.ok(listCalls > 0, 'archive Err 后必须刷新历史列表以对齐磁盘真值');
+  assert.equal(rt.state.archivedSessions.length, 0, '本地归档列表须与磁盘刷新结果对齐');
 });
 
 test('session:list_changed retention_evicted → 非发起客户端清理已淘汰 active 会话缓冲', async () => {

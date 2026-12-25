@@ -59,7 +59,7 @@
 
 - 快照 = `add -A` + `write-tree` + orphan `commit-tree` + `refs/checkpoints/<id>` 保持可达；`autocrlf=false` 字节保真；内容与上一条相同则复用 commit（空 turn 无冗余对象）。
   - 读取大工作区可能触及单个 Git 子命令既有的 120 秒超时；超时导致快照失败时，该轮可能没有回退点。
-  - （损坏索引账本的读取/隔离语义随对应 App 代码批次另行回流，暂不展开——开源树现行为：解析失败即就地隔离损坏账本文件，无锁。）
+  - 损坏的 checkpoint 索引账本只在持有 `index.json.lock` 的新鲜 RMW 读取下隔离改名（纯读不就地隔离、不重建）；隔离改名失败则 fail closed 不重建。回退备份 sidecar 的损坏/超大隔离同样只在持有跨进程锁时进行（准入持锁方直接隔离，未持锁读方先 try-lock 并重读确认；隔离失败如实报错而非静默丢弃）。
 - 恢复 = `read-tree` + `checkout-index -f -a` + `clean -fd`（不用 `-x`，不误删 node_modules 等 ignored 目录）；**恢复前强制打 PreRestore 快照，失败则中止回滚**。
 - 影子 exclude 列表（.git/node_modules/target/dist 等）+ checkpoint 目录自身排除（临时会话两根相同时防自递归）。
 - 安全闸：session_id validate、checkpoint_id 字符集校验、写操作 work-tree 恒为执行根。
@@ -84,22 +84,27 @@ feat 分支没有的部分，本方案新增：
 ```text
 1. 忙碌门：本会话 reserve_turn + 执行根互斥 flag（§6 防线二加固版）；同执行根其他会话忙碌 → 拒绝
 2. 定位 checkpoint：turn N+1 的 Turn 快照；不存在（LRU 淘汰/快照失败）→ 降级为「仅回退对话」，文案明示
-3. feature 层 restore_checkpoint（内部强制 PreRestore）
+3. feature 层 restore_checkpoint_preserving_deferred（内部强制 PreRestore；PreRestore 触发的
+   淘汰 ref 删除/清扫/gc 以 `CheckpointRefCleanup` 延后到准入锁释放后执行）
 4. SessionStore 截断到第 N 轮 + sidecar 备份
 5. 作废旧分支快照：index 中 turn > N 的 Turn 条目移除并删 ref（清理性质，失败只 warn；
    被截分支的代码状态已由步骤 3 的 PreRestore 兜底）。conversation_only 降级同样作废——
    对话已截断，turn 复用冲突与是否恢复代码无关。独立的 restore_checkpoint IPC 命令
    已移除（无前端调用方，且「只恢复代码不动对话」恰是本特性要消除的分叉形态）。
    作废失败或进程在「截断落盘后、作废前」崩溃时残留的旧分支快照由**预检和解**兜底：
-   每次回退预检按 `_rewound_turns.json` 的记录重放作废，但备份先于截断落盘，记录存在
-   本身不证明截断已提交：仅当记录的 `truncated_revision` 非空且当前 transcript revision
-   （`transcript_revision` 对消息序列序列化后的 SHA-256）与之精确相等时才作废
-   （`should_reconcile_stale_turn`）——截断前失败的记录（当前仍是 `original_revision`）、
-   旧版空 `truncated_revision` 记录、回退后普通编辑或新轮导致 revision 漂移的记录一律跳过；
-   通过门控后 `turn > kept_turns` 且创建于该次回退之前的 Turn 快照必属被弃分支
-   （新分支同号快照创建于回退后，不受波及；秒级时间戳下同秒条目无法区分归属，按被弃
-   处理——误删只令后续回退降级，漏删会重新引入 first-wins 劫持），作废最终一致、自愈
-   （2026-09-02 评审 finding 修复，`invalidate_stale_turn_checkpoints` + 回归测试锚定）
+   每次回退预检按 `_rewound_turns.json` 的记录调用
+   `reconcile_stale_turn_checkpoints_deferred` 重放作废。备份先于截断落盘，记录存在本身
+   不证明截断已提交，因此用**保留前缀证据**：记录落盘 `kept_message_count` 与截断后保留
+   前缀的 `truncated_revision`（`transcript_revision` 对消息序列序列化后的 SHA-256）；
+   `should_reconcile_stale_turn` 在当前 transcript 的前 `kept_message_count` 条消息哈希
+   与 `truncated_revision` 精确相等、且被删尾部没有仍紧跟在保留前缀之后（排除截断前失败
+   的 S5→S6 崩溃窗口，当前仍是未截断原文）时才作废——回退后继续编辑或发新轮次，保留
+   前缀不变仍可和解；截断前失败的记录、旧版空 `truncated_revision` 记录、保留前缀被编辑
+   的记录一律跳过。通过门控后 `turn > kept_turns` 且创建于该次回退之前的 Turn 快照必属
+   被弃分支（新分支同号快照创建于回退后，不受波及；秒级时间戳下同秒条目无法区分归属，
+   按被弃处理——误删只令后续回退降级，漏删会重新引入 first-wins 劫持）。index RMW 在
+   准入锁内同步完成，慢速 ref 删除/清扫/gc 作为 `CheckpointRefCleanup` 延后到准入锁
+   释放后执行（与步骤 3 restore 淘汰的清理同一延迟机制）
 6. 回收 engine 实例
 7. 返回 { restoredCheckpoint, rewoundTurns, degraded, hadCompaction } 供前端刷新与提示
 ```

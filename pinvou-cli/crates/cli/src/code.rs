@@ -5804,6 +5804,25 @@ fn resolve_rewind_plan(
         })
 }
 
+/// Newest matching prior rewind record's bound PreRestore id (if any): same
+/// kept turn count and non-empty `original_revision` equal to the current
+/// transcript revision. Used to fail BEFORE restore when a prior uncommitted
+/// retry's rollback point is no longer live.
+fn matching_prior_retry_bound_id<'a>(
+    prev_records: &'a [pinvou3_lib::features::sessions::RewoundTurnsRecord],
+    keep_turns: u32,
+    current_revision: Option<&str>,
+) -> Option<&'a str> {
+    let current_revision = current_revision?;
+    prev_records.iter().rev().find_map(|prev| {
+        (prev.kept_turns == keep_turns
+            && !prev.original_revision.is_empty()
+            && prev.original_revision == current_revision)
+            .then_some(prev.pre_restore_checkpoint_id.as_deref())
+            .flatten()
+    })
+}
+
 /// `code checkpoints rewind <session> <turn> --yes`: the headless mirror of
 /// the GUI `rewind_to_turn` orchestration — stale-snapshot reconciliation,
 /// checkpoint restore (auto PreRestore), transcript truncation with the
@@ -5825,6 +5844,21 @@ fn checkpoints_rewind(
     let store = open_store()?;
     let agents = SessionAgentStore::load_or_empty();
     let (ledger, execution) = require_native_code_session(&store, &agents, session)?;
+
+    // Operation-level rewind admission: acquire BEFORE the per-root lock,
+    // stale reconciliation/precheck, and hold through restore, truncate, and
+    // the abandoned-branch index RMW. Lock order is consistently admission →
+    // root lock: a waiter parked on the 180s admission budget
+    // (`REWIND_ADMISSION_LOCK_WAIT`) holds no per-root lock that would block
+    // rewinds on that root. Slow external git ref/gc cleanup runs after the
+    // guard is
+    // dropped (the index RMW itself is serialized by the per-ledger lock);
+    // workspace restore itself runs under admission.
+    let admission = pinvou3_lib::features::sessions::lock_rewind_admission().map_err(|error| {
+        CliError::failed(format!(
+            "code checkpoints rewind: admission lock failed, aborting before any change: {error:#}"
+        ))
+    })?;
     // Second lock keyed by the (canonical) execution root: two CLI processes
     // rewinding *different* sessions bound to the same project directory must
     // not interleave file restores on one working tree.
@@ -5832,20 +5866,9 @@ fn checkpoints_rewind(
     let mut root_lock = execution_root_lock(&root, "rewind")?;
     let _root_guard = lock_root_for_mutation(&mut root_lock, &root, "rewind", session)?;
 
-    // Operation-level rewind admission: acquire BEFORE stale reconciliation/
-    // precheck and hold through restore, truncate, and the abandoned-branch
-    // index RMW. Slow external git ref/gc cleanup runs after the guard is
-    // dropped (the index RMW itself is serialized by the per-ledger lock);
-    // workspace restore itself runs under admission, budgeted by the 180s
-    // admission wait (`REWIND_ADMISSION_LOCK_WAIT`).
-    let admission = pinvou3_lib::features::sessions::lock_rewind_admission().map_err(|error| {
-        CliError::failed(format!(
-            "code checkpoints rewind: admission lock failed, aborting before any change: {error:#}"
-        ))
-    })?;
-
-    // Load once up front: stale reconciliation is gated on the current
-    // transcript revision (sidecar records persist before transcript commit).
+    // Load once up front: stale reconciliation is keyed on the current
+    // messages against each record's kept-prefix evidence (sidecar records
+    // persist before transcript commit).
     let loaded = store.load(session).map_err(|error| {
         crate::support::store_error("code", "checkpoints rewind", session, error)
     })?;
@@ -5865,21 +5888,25 @@ fn checkpoints_rewind(
             None
         }
     };
-    let prev_records = match store.rewound_turns_records(session) {
+    // Admission is already held: use the caller-holds-lock reader so a
+    // corrupt/oversized sidecar is surfaced (and quarantined under the held
+    // lock) instead of self-conflicting in TryLockAndRecheck.
+    let prev_records = match store.rewound_turns_records_under_admission(session) {
         Ok(records) => records,
         Err(error) => {
             note!("[pinvou-cli] reading rewind backups failed (reconciliation skipped): {error:#}");
             Vec::new()
         }
     };
-    // Stale Turn snapshot reconciliation (same shared helper as the GUI).
+    // Stale Turn snapshot reconciliation (same shared helper as the GUI),
+    // keyed on current messages against each record's kept-prefix evidence.
     // Index RMW is per-ledger-locked; collect the slow git ref cleanups to
     // finish after the broad admission guard is released (on both success and
     // error paths).
-    let deferred_cleanups = checkpoints::reconcile_stale_turn_checkpoints_deferred(
+    let mut deferred_cleanups = checkpoints::reconcile_stale_turn_checkpoints_deferred(
         &ledger,
         &prev_records,
-        current_revision.as_deref(),
+        &loaded.messages,
         current_turns,
     );
 
@@ -5909,22 +5936,57 @@ fn checkpoints_rewind(
                 CliError::failed(format!("code checkpoints rewind: backup precheck failed, aborting before any change: {error:#}"))
             })?;
 
-        // 1) Restore the code snapshot (restore_checkpoint forces a PreRestore
-        //    rollback point and returns it for the undo bookkeeping).
-        let undo = checkpoints::restore_checkpoint(&ledger, &execution, &checkpoint.id).map_err(
-            |error| {
-                crate::support::store_error("code", "checkpoints rewind", &checkpoint.id, error)
-            },
-        )?;
+        // Retry PreRestore binding precheck: if a prior uncommitted rewind for
+        // the same keep_turns bound P1 and P1 is no longer live in the
+        // pre-restore index, fail BEFORE restoring the workspace (code
+        // untouched). A still-live P1 is pinned through the restore's
+        // automatic PreRestore eviction via `preserve_p1`.
+        let preserve_p1 = checkpoints::matching_retry_pre_restore_id(
+            &prev_records,
+            keep_turns,
+            current_revision.as_deref(),
+            &entries,
+        );
+        if let Some(bound_id) =
+            matching_prior_retry_bound_id(&prev_records, keep_turns, current_revision.as_deref())
+        {
+            if preserve_p1.as_deref() != Some(bound_id) {
+                return Err(CliError::failed(format!(
+                    "code checkpoints rewind: prior uncommitted retry's pre-restore checkpoint \
+                     {bound_id} is no longer in the index; refusing to restore code (code not \
+                     restored, prior rollback point unavailable), target checkpoint {}",
+                    checkpoint.id
+                )));
+            }
+        }
+
+        // 1) Restore the code snapshot (restore_checkpoint_preserving_deferred
+        //    forces a PreRestore rollback point, preserves P1 via
+        //    extra_preserve, and returns slow eviction ref/sweep/gc cleanup as
+        //    deferred work for after the admission guard drops).
+        let preserve: Vec<String> = preserve_p1.iter().cloned().collect();
+        let (undo, restore_cleanup) = checkpoints::restore_checkpoint_preserving_deferred(
+            &ledger,
+            &execution,
+            &checkpoint.id,
+            &preserve.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .map_err(|error| {
+            crate::support::store_error("code", "checkpoints rewind", &checkpoint.id, error)
+        })?;
+        deferred_cleanups.extend(restore_cleanup);
         // 2) Truncate the transcript to the end of turn N (backs up the removed
         //    messages into the rewind sidecar, bound to the PreRestore id — or
         //    rebound to the prior attempt's P1 on a crash-retry before commit).
         //    Admission is already held (acquired before the precheck), so the
         //    truncate goes through the locked variant with the guard — the
         //    public variant would re-acquire the same flock and self-timeout.
-        // Pass post-restore live entries so P1 evicted by this restore is never
-        // bound from a stale snapshot; missing P1 on an uncommitted retry aborts
-        // before truncate rather than falling back to P2 (already-restored tree).
+        // Retry binding after restore: compare the fresh PreRestore tree against
+        // the restored target tree; P1 is rebound only when the trees match
+        // (positive evidence no workspace edits happened between the failed
+        // attempt and this retry), otherwise bind the fresh PreRestore.
+        let workspace_matches_target =
+            checkpoints::checkpoint_trees_match(&ledger, &undo.commit, &checkpoint.commit);
         let live_entries = checkpoints::list_checkpoints(&ledger).map_err(|error| {
             crate::support::store_error("code", "checkpoints rewind", session, error)
         })?;
@@ -5934,10 +5996,16 @@ fn checkpoints_rewind(
             current_revision.as_deref(),
             &live_entries,
             Some(undo.id.clone()),
+            workspace_matches_target,
         )
         .map_err(|error| {
+            // Code was already restored: disclose that and the fresh
+            // PreRestore id (mirroring the truncate-failure wording).
             CliError::failed(format!(
-                "code checkpoints rewind: retry rollback-point binding failed, aborting before transcript truncation: {error:#}"
+                "code checkpoints rewind: code was restored (original code kept in rollback point \
+                 {}), but retry rollback-point binding failed: {error:#}. Retry the rewind to \
+                 complete the truncation",
+                undo.id
             ))
         })?;
         let outcome = store
@@ -5953,31 +6021,23 @@ fn checkpoints_rewind(
         // 3) Invalidate the abandoned branch snapshots (best-effort, same as
         //    GUI): the index RMW runs under the per-ledger lock while the
         //    admission guard is still held; its slow git ref/gc cleanup is
-        //    returned to finish after the guard drops.
-        let invalidate_cleanup = match checkpoints::invalidate_turn_checkpoints_after_deferred(
-            &ledger, keep_turns,
-        ) {
-            Ok((_, cleanup)) => Some(cleanup),
+        //    queued to finish after the guard drops.
+        match checkpoints::invalidate_turn_checkpoints_after_deferred(&ledger, keep_turns) {
+            Ok((_, cleanup)) => deferred_cleanups.push(cleanup),
             Err(error) => {
                 note!(
                     "[pinvou-cli] invalidating abandoned checkpoints failed (rewind already applied): {error:#}"
                 );
-                None
             }
-        };
-        Ok((undo, outcome, invalidate_cleanup))
+        }
+        Ok((undo, outcome))
     })();
-    let (execution_result, invalidate_cleanup) = match execution_result {
-        Ok((undo, outcome, cleanup)) => (Ok((undo, outcome)), cleanup),
-        Err(error) => (Err(error), None),
-    };
     // Release the broad admission flock BEFORE the slow external git ref
-    // cleanup (per-ledger index RMW is already committed above).
+    // cleanup (per-ledger index RMW is already committed above). The list
+    // includes stale reconciliation, restore eviction, and abandoned-branch
+    // cleanups, and is finished on error too.
     drop(admission);
     for cleanup in deferred_cleanups {
-        cleanup.finish();
-    }
-    if let Some(cleanup) = invalidate_cleanup {
         cleanup.finish();
     }
     let (undo, outcome) = execution_result?;
@@ -6033,7 +6093,7 @@ fn resolve_undo_state(
     session: &str,
 ) -> Result<Option<UndoState>, CliError> {
     let Some(record) = store
-        .latest_rewound_turns_record(session)
+        .latest_rewound_turns_record_under_admission(session)
         .map_err(|error| crate::support::store_error("code", "checkpoints undo", session, error))?
     else {
         return Ok(None);
@@ -6129,26 +6189,28 @@ fn checkpoints_undo(session: &str, yes: bool, output: OutputMode) -> Result<CliO
     let store = open_store()?;
     let agents = SessionAgentStore::load_or_empty();
     let (ledger, execution) = require_native_code_session(&store, &agents, session)?;
-    let root = canonical_execution_root(&execution);
-    let mut root_lock = execution_root_lock(&root, "undo")?;
-    let _root_guard = lock_root_for_mutation(&mut root_lock, &root, "undo", session)?;
     // Operation-level rewind admission (limits-audit review P2): the same
-    // cross-process flock, taken BEFORE the undoability precheck and the
-    // working-tree restore, held across both restores. The old order
-    // restored the tree first and only then entered `restore_rewound_turns`,
-    // which acquires the in-process locks and the flock inside: a peer
-    // rewind on a DIFFERENT execution root (the sidecar flock is global
-    // while the root lock above is per-root) could park this undo for the
-    // bounded wait AFTER the tree had already been restored, then fail
-    // there — tree restored, transcript not. Admission first fails clean
-    // (bounded 180s admission timeout covering workspace restore holds) with
-    // the tree untouched, and the order matches the forward rewind (flock
-    // before any workspace mutation) in both directions.
+    // cross-process flock, taken BEFORE the per-root lock, the undoability
+    // precheck, and the working-tree restore, held across both restores.
+    // Lock order is consistently admission → root lock (a waiter on the 180s
+    // admission budget holds no per-root lock). The old order restored the
+    // tree first and only then entered `restore_rewound_turns`, which
+    // acquires the in-process locks and the flock inside: a peer rewind on a
+    // DIFFERENT execution root (the sidecar flock is global while the root
+    // lock is per-root) could park this undo for the bounded wait AFTER the
+    // tree had already been restored, then fail there — tree restored,
+    // transcript not. Admission first fails clean (bounded 180s admission
+    // timeout covering workspace restore holds) with the tree untouched, and
+    // the order matches the forward rewind (flock before any workspace
+    // mutation) in both directions.
     let admission = pinvou3_lib::features::sessions::lock_rewind_admission().map_err(|error| {
         CliError::failed(format!(
             "code checkpoints undo: admission lock failed, aborting before any change: {error:#}"
         ))
     })?;
+    let root = canonical_execution_root(&execution);
+    let mut root_lock = execution_root_lock(&root, "undo")?;
+    let _root_guard = lock_root_for_mutation(&mut root_lock, &root, "undo", session)?;
     let info = resolve_undo_state(&store, &ledger, session)?.ok_or_else(|| {
         CliError::failed(
             "no_undoable_rewind: nothing to undo (no rewind happened, or new turns were created \
@@ -6156,44 +6218,65 @@ fn checkpoints_undo(session: &str, yes: bool, output: OutputMode) -> Result<CliO
         )
     })?;
     let checkpoint_id = info.checkpoint_id.clone();
-    if let Some(checkpoint_id) = checkpoint_id.as_deref() {
-        checkpoints::restore_checkpoint(&ledger, &execution, checkpoint_id).map_err(|error| {
-            crate::support::store_error("code", "checkpoints undo", checkpoint_id, error)
-        })?;
-    }
-    // Transcript restore goes through the locked variant with the guard
-    // acquired above — the public variant would re-acquire the same flock
-    // and self-timeout. The classification below re-derives the undo state
-    // while the guard is still alive: no writer can change the sidecar
-    // mid-classification, so the retryable/condition-broken verdict reads a
-    // stable record.
-    let restored_messages = store
-        .restore_rewound_turns_locked(session, &admission)
-        .map_err(|error| {
-            let detail = format!("{error:#}");
-            // The store fails *non-retryably* when the transcript changed after
-            // the rewind (new turns produced, turn content edited, or the bound
-            // checkpoint vanished). Retrying cannot succeed and would steer
-            // the user wrong, so mirror the GUI's condition_broken classification
-            // (app/commands/checkpoints.rs undo_last_rewind): report that the
-            // record was NOT left consumable-by-retry and the truncated messages
-            // remain in the rewind backup for manual handling.
-            //
-            // The discriminator is the re-derived undo state, never the store's
-            // message text (the GUI's `detail.contains("不可反悔")` breaks the
-            // moment the store's copy changes; an arbitrary rewording must not
-            // reclassify an IO failure as non-retryable or vice versa).
-            // `resolve_undo_state` re-validates exactly the preconditions the
-            // store guards — kept turn count, truncated revision, and the bound
-            // PreRestore checkpoint — so `Ok(None)` on the retry means the
-            // precondition genuinely no longer holds; `Ok(Some(_))` means the
-            // state is still undoable and the failure is something else (IO
-            // etc.), which leaves the record unconsumed and retryable. Every
-            // other failure falls to the retryable branch, matching the GUI.
-            let condition_broken = matches!(resolve_undo_state(&store, &ledger, session), Ok(None));
-            undo_restore_failure(condition_broken, session, checkpoint_id.as_deref(), &detail)
-        })?;
+    let mut deferred_cleanups = Vec::new();
+    let restore_result: Result<usize, CliError> = (|| {
+        if let Some(checkpoint_id) = checkpoint_id.as_deref() {
+            // Slow eviction ref/sweep/gc cleanup is returned deferred and
+            // finished after the admission guard drops (also on later errors).
+            let (_, cleanup) = checkpoints::restore_checkpoint_preserving_deferred(
+                &ledger,
+                &execution,
+                checkpoint_id,
+                &[],
+            )
+            .map_err(|error| {
+                crate::support::store_error("code", "checkpoints undo", checkpoint_id, error)
+            })?;
+            deferred_cleanups.extend(cleanup);
+        }
+        // Transcript restore goes through the locked variant with the guard
+        // acquired above — the public variant would re-acquire the same flock
+        // and self-timeout. The classification below re-derives the undo state
+        // while the guard is still alive: no writer can change the sidecar
+        // mid-classification, so the retryable/condition-broken verdict reads a
+        // stable record.
+        store
+            .restore_rewound_turns_locked(session, &admission)
+            .map_err(|error| {
+                let detail = format!("{error:#}");
+                // The store fails *non-retryably* when the transcript changed
+                // after the rewind (new turns produced, turn content edited,
+                // or the bound checkpoint vanished). Retrying cannot succeed
+                // and would steer the user wrong, so mirror the GUI's
+                // condition_broken classification (app/commands/checkpoints.rs
+                // undo_last_rewind): report that the record was NOT left
+                // consumable-by-retry and the truncated messages remain in the
+                // rewind backup for manual handling.
+                //
+                // The discriminator is the re-derived undo state, never the
+                // store's message text (the GUI's `detail.contains("不可反悔")`
+                // breaks the moment the store's copy changes; an arbitrary
+                // rewording must not reclassify an IO failure as non-retryable
+                // or vice versa). `resolve_undo_state` re-validates exactly
+                // the preconditions the store guards — kept turn count,
+                // truncated revision, and the bound PreRestore checkpoint — so
+                // `Ok(None)` on the retry means the precondition genuinely no
+                // longer holds; `Ok(Some(_))` means the state is still
+                // undoable and the failure is something else (IO etc.), which
+                // leaves the record unconsumed and retryable. Every other
+                // failure falls to the retryable branch, matching the GUI.
+                let condition_broken =
+                    matches!(resolve_undo_state(&store, &ledger, session), Ok(None));
+                undo_restore_failure(condition_broken, session, checkpoint_id.as_deref(), &detail)
+            })
+    })();
+    // Release the broad admission flock BEFORE the slow external git ref
+    // cleanup; finish the deferred list on both success and error.
     drop(admission);
+    for cleanup in deferred_cleanups {
+        cleanup.finish();
+    }
+    let restored_messages = restore_result?;
     let value = serde_json::json!({
         "session": session,
         "restoredMessages": restored_messages,
@@ -6497,7 +6580,7 @@ max_context_size = 1000
             .find("precheck_rewind_truncate_locked(")
             .expect("the backup admission precheck must stay wired in checkpoints_rewind");
         let restore = region
-            .find("checkpoints::restore_checkpoint")
+            .find("checkpoints::restore_checkpoint_preserving_deferred(")
             .expect("the restore step must stay present");
         assert!(
             precheck < restore,
@@ -6506,13 +6589,15 @@ max_context_size = 1000
     }
     /// limits-audit review P2: the precheck-then-refused race is closed in
     /// the CLI exactly as on the desktop — the cross-process rewind flock is
-    /// acquired BEFORE the precheck and held across precheck → tree restore →
-    /// truncate via the locked truncate variant. Without the held flock, a
-    /// competing writer (the sidecar flock is global; the root lock is
-    /// per-root) could consume the budget between the precheck and the
-    /// authoritative landing inside truncate, rejecting the rewind AFTER the
-    /// workspace had already been restored and before any bound Undo record
-    /// existed. Same source-scan shape as the pin above; the region is the
+    /// acquired BEFORE the per-root lock, stale reconciliation, precheck and
+    /// held across precheck → deferred tree restore → truncate via the locked
+    /// truncate variant. Without the held flock, a competing writer (the
+    /// sidecar flock is global; the root lock is per-root) could consume the
+    /// budget between the precheck and the authoritative landing inside
+    /// truncate, rejecting the rewind AFTER the workspace had already been
+    /// restored and before any bound Undo record existed; taking the flock
+    /// after the root lock makes an admission waiter hold a root lock. Same
+    /// source-scan shape as the pin above; the region is the
     /// `checkpoints_rewind` production body, so test code cannot satisfy it.
     #[test]
     fn rewind_admission_lock_spans_precheck_through_truncate() {
@@ -6527,21 +6612,43 @@ max_context_size = 1000
         let flock = region
             .find("pinvou3_lib::features::sessions::lock_rewind_admission(")
             .expect("checkpoints_rewind must take the operation-level admission flock itself");
+        let root_lock = region
+            .find("execution_root_lock(")
+            .expect("the per-root lock must stay wired");
+        let root_mutation = region
+            .find("lock_root_for_mutation(")
+            .expect("the per-root mutation guard must stay wired");
         let reconcile = region
-            .find("store.rewound_turns_records(session)")
-            .expect("stale turn snapshot reconciliation must stay wired");
+            .find("store.rewound_turns_records_under_admission(session)")
+            .expect("stale turn snapshot reconciliation must use the locked reader");
+        let reconcile_call = region
+            .find("reconcile_stale_turn_checkpoints_deferred(")
+            .expect("the shared stale-turn reconciler must stay wired");
         let precheck = region
             .find("precheck_rewind_truncate_locked(")
             .expect("the backup admission precheck must stay wired");
+        let preserve = region
+            .find("matching_retry_pre_restore_id(")
+            .expect("the pre-restore retry binding decision must stay wired");
         let restore = region
-            .find("checkpoints::restore_checkpoint")
+            .find("checkpoints::restore_checkpoint_preserving_deferred(")
             .expect("the restore step must stay present");
+        let workspace_match = region
+            .find("checkpoint_trees_match(")
+            .expect("the post-restore workspace tree match evidence must stay wired");
+        let resolver = region
+            .find("resolve_retry_pre_restore_id(")
+            .expect("the retry pre-restore resolver must stay wired");
         let truncate = region
             .find("truncate_to_user_turn_locked(")
             .expect("the truncate must go through the locked variant that receives the held guard");
-        let guard_arg = region
-            .find("&admission)")
-            .expect("the locked truncate must receive the held admission guard");
+        let guard_arg = {
+            let tail = &region[truncate..];
+            truncate
+                + tail
+                    .find("&admission)")
+                    .expect("the locked truncate must receive the held admission guard")
+        };
         let invalidate = region
             .find("invalidate_turn_checkpoints_after_deferred(")
             .expect("abandoned-branch invalidation must stay wired");
@@ -6552,8 +6659,17 @@ max_context_size = 1000
             .find("cleanup.finish()")
             .expect("slow checkpoint ref cleanup must finish outside the admission guard");
         assert!(
-            flock < reconcile && reconcile < precheck && precheck < restore && restore < truncate,
-            "admission must precede stale reconciliation and the precheck, and no workspace mutation may precede admission (fail closed with the tree untouched)"
+            flock < root_lock
+                && root_lock < root_mutation
+                && root_mutation < reconcile
+                && reconcile < reconcile_call
+                && reconcile_call < precheck
+                && precheck < preserve
+                && preserve < restore
+                && restore < workspace_match
+                && workspace_match < resolver
+                && resolver < truncate,
+            "admission must precede the root lock, stale reconciliation, precheck, retry binding, restore, and truncate (no workspace mutation may precede admission; an admission waiter must not hold the root lock)"
         );
         assert!(
             guard_arg < drop_guard && truncate < invalidate && invalidate < drop_guard,
@@ -6562,6 +6678,26 @@ max_context_size = 1000
         assert!(
             drop_guard < finish,
             "slow git ref/gc cleanup must run AFTER the broad admission guard is released (holding it across 120s git subprocesses parks admission waiters)"
+        );
+        assert!(
+            region.contains("deferred_cleanups.extend(restore_cleanup)"),
+            "restore's deferred eviction cleanup must be queued for after the admission guard drops"
+        );
+        assert!(
+            region.contains("&loaded.messages"),
+            "stale reconciliation must receive the current messages (kept-prefix evidence)"
+        );
+        assert!(
+            region.contains("workspace_matches_target"),
+            "the retry resolver must receive the post-restore workspace tree-match evidence"
+        );
+        assert!(
+            region.contains("but retry rollback-point binding failed"),
+            "a post-restore retry-binding failure must disclose that the code was already restored (mirroring the truncate-failure wording)"
+        );
+        assert!(
+            !region.contains("checkpoints::restore_checkpoint("),
+            "the CLI rewind must use the deferred restore variant (eviction cleanup must not run inside admission)"
         );
         assert_eq!(
             region.matches("lock_rewind_admission(").count(),
@@ -6585,9 +6721,10 @@ max_context_size = 1000
     /// execution root could park the undo for the bounded wait after the
     /// tree was already restored, then fail there (tree restored, transcript
     /// not). The pin holds the fixed order in the `checkpoints_undo`
-    /// production region: admission flock → undoability precheck → tree
-    /// restore → locked transcript restore, guard released after that
-    /// restore, and the self-locking public restore variant must stay gone.
+    /// production region: admission flock → root lock → undoability precheck
+    /// → deferred tree restore → locked transcript restore, guard released
+    /// after that restore, deferred cleanup finished after release, and the
+    /// self-locking public restore variant must stay gone.
     #[test]
     fn undo_admission_lock_spans_the_precheck_through_both_restores() {
         let source = include_str!("code.rs");
@@ -6601,28 +6738,49 @@ max_context_size = 1000
         let flock = region
             .find("pinvou3_lib::features::sessions::lock_rewind_admission(")
             .expect("checkpoints_undo must take the operation-level admission flock itself");
+        let root_lock = region
+            .find("execution_root_lock(")
+            .expect("the per-root lock must stay wired");
+        let root_mutation = region
+            .find("lock_root_for_mutation(")
+            .expect("the per-root mutation guard must stay wired");
         let precheck = region
             .find("resolve_undo_state(&store, &ledger, session)")
             .expect("the undoability precheck must stay wired");
         let restore = region
-            .find("checkpoints::restore_checkpoint")
+            .find("checkpoints::restore_checkpoint_preserving_deferred(")
             .expect("the working-tree restore step must stay present");
         let transcript_restore = region
             .find("restore_rewound_turns_locked(")
             .expect("the transcript restore must go through the locked variant that receives the held guard");
-        let guard_arg = region
-            .find("&admission)")
-            .expect("the locked restore must receive the held admission guard");
+        let guard_arg = {
+            let tail = &region[transcript_restore..];
+            transcript_restore
+                + tail
+                    .find("&admission)")
+                    .expect("the locked restore must receive the held admission guard")
+        };
         let drop_guard = region
             .find("drop(admission);")
             .expect("the admission guard must be released at a deterministic point");
+        let finish = region
+            .find("cleanup.finish()")
+            .expect("slow checkpoint ref cleanup must finish outside the admission guard");
         assert!(
-            flock < precheck && precheck < restore && restore < transcript_restore,
-            "admission must precede the precheck, and no workspace mutation may precede admission (fail closed with the tree untouched)"
+            flock < root_lock
+                && root_lock < root_mutation
+                && root_mutation < precheck
+                && precheck < restore
+                && restore < transcript_restore,
+            "admission must precede the root lock, precheck, and both restores (no workspace mutation may precede admission; an admission waiter must not hold the root lock)"
         );
         assert!(
-            guard_arg < drop_guard && transcript_restore < drop_guard,
-            "the admission guard must be released only AFTER the transcript restore returns"
+            guard_arg < drop_guard && transcript_restore < drop_guard && drop_guard < finish,
+            "the admission guard must be released only AFTER the transcript restore returns, and deferred cleanup must finish after release"
+        );
+        assert!(
+            !region.contains("checkpoints::restore_checkpoint("),
+            "the CLI undo must use the deferred restore variant (eviction cleanup must not run inside admission)"
         );
         assert_eq!(
             region.matches("lock_rewind_admission(").count(),
@@ -6636,6 +6794,29 @@ max_context_size = 1000
         assert!(
             !region.contains("restore_rewound_turns("),
             "the CLI undo must not call the self-locking public restore (it would re-acquire the held flock = self-timeout)"
+        );
+    }
+
+    /// The CLI undoability probe runs while admission is held, so it must use
+    /// the caller-holds-lock reader (a corrupt/oversized sidecar would
+    /// otherwise self-conflict in TryLockAndRecheck and read as absent).
+    #[test]
+    fn undo_probe_uses_the_locked_reader_under_admission() {
+        let source = include_str!("code.rs");
+        let start = source
+            .find("fn resolve_undo_state(")
+            .expect("resolve_undo_state must exist");
+        let end = source[start..]
+            .find("fn undo_restore_failure(")
+            .expect("resolve_undo_state body end marker");
+        let region = &source[start..start + end];
+        assert!(
+            region.contains("latest_rewound_turns_record_under_admission(session)"),
+            "undo probe must use the caller-holds-lock reader"
+        );
+        assert!(
+            !region.contains("latest_rewound_turns_record(session)"),
+            "undo probe must not use the unlocked reader (self-conflicts while admission is held)"
         );
     }
 }

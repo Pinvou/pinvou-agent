@@ -171,6 +171,10 @@ pub use self::rewind::RewoundTurnsRecord;
 /// the same admission before mutating the workspace. The rewind module
 /// itself stays private.
 pub use self::rewind::lock_rewound_turns_file;
+/// Non-blocking rewind admission attempt for best-effort cleanup paths (the
+/// engine pool's late sweep): `Some(file)` on acquire, `None` on contention
+/// or lock-path error. Crate-internal because the rewind module stays private.
+pub(crate) use self::rewind::try_lock_rewind_admission;
 /// Operation-level rewind admission lock with the 180 s budget (workspace
 /// restore runs under admission), shared by desktop and CLI orchestrators.
 pub use self::rewind::{REWIND_ADMISSION_LOCK_WAIT, lock_rewind_admission};

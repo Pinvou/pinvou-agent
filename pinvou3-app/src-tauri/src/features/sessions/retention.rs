@@ -69,6 +69,17 @@ use std::path::PathBuf;
 pub(crate) const RETENTION_SWEEP_MIN_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(60);
 
+/// Outcome of one [`SessionStore::enforce_session_retention_locked`] pass.
+/// `SkippedAdmission` means the destructive deletion pass was skipped because
+/// the non-blocking rewind admission flock was held (peer or self under an
+/// in-flight rewind); scheduled-profile reconciliation still ran, and the
+/// save-path throttle caller restores its stamp so a later persist retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetentionSweepOutcome {
+    Ran,
+    SkippedAdmission,
+}
+
 /// Absolute lifetime total from the spawn-time durable base plus the
 /// engine-cumulative usage accumulated since that spawn. The single encoding
 /// shared by `persist_scheduled_engine_state` and
@@ -337,7 +348,7 @@ impl SessionStore {
         Ok(plain >= MAX_SESSIONS_PER_KIND)
     }
 
-    pub(crate) fn enforce_session_retention_locked(&self) -> Result<()> {
+    pub(crate) fn enforce_session_retention_locked(&self) -> Result<RetentionSweepOutcome> {
         let sessions = self
             .list_sessions_cached()
             .context("list sessions for retention")?
@@ -355,24 +366,86 @@ impl SessionStore {
                  (the pin file is unusable, or absent after an earlier fault such as a \
                  quarantine), so evicting could delete pinned sessions"
             );
-            return Ok(());
+            return Ok(RetentionSweepOutcome::Ran);
         };
         // Rewind admission exclusion for destructive deletions: deleting a
         // session removes its checkpoint shadow repo and unlinks the held
         // per-ledger `index.json.lock`. Never BLOCK on this flock here — this
         // sweep also runs inside `persist_then_reconcile` while rewind itself
-        // holds admission (a blocking acquire would self-timeout). On `None`
+        // holds admission (a blocking acquire would self-timeout). Contention
         // (a peer holds admission, or this process already holds it under an
-        // in-flight rewind) skip deletions for this pass; a later sweep
-        // retries. Guard stays alive across every `delete_session_record`
-        // below; purge hooks inside deletion only `try_lock`, never block on
-        // the flock or `REWIND_BACKUP_LOCK`.
-        let Some(rewind_admission_guard) = super::rewind::try_lock_rewound_turns_file() else {
-            eprintln!(
-                "[sessions] retention deletions skipped: rewind admission lock is unavailable or already held"
-            );
-            return Ok(());
+        // in-flight rewind) skips ONLY the deletion pass; scheduled-profile
+        // reconciliation still runs and the caller can retry deletions on a
+        // later sweep. A lock-open/lock error is distinct from contention: it
+        // still skips deletions (fail-safe) and reconciles profiles, but is
+        // returned as an error instead of being silently folded into "ok".
+        let (rewind_admission_guard, admission_error) =
+            match super::rewind::try_lock_rewound_turns_file_tri_state() {
+                super::rewind::TryLockRewind::Acquired(guard) => (Some(guard), None),
+                super::rewind::TryLockRewind::Contended => (None, None),
+                super::rewind::TryLockRewind::Error(error) => {
+                    eprintln!(
+                        "[sessions] retention deletions skipped: rewind admission lock is unusable: {error:#}"
+                    );
+                    (
+                        None,
+                        Some(anyhow::Error::new(error).context(
+                            "acquire rewind admission lock for retention; deletions skipped",
+                        )),
+                    )
+                }
+            };
+        let admission_skipped = rewind_admission_guard.is_none();
+        let (deleted_ids, delete_error) = match rewind_admission_guard {
+            Some(rewind_admission_guard) => {
+                self.delete_retention_victims_locked(&sessions, &mut pinned, rewind_admission_guard)
+            }
+            None => (Vec::new(), None),
         };
+        if !deleted_ids.is_empty() {
+            // Sessions deleted by the retention policy stale the list snapshot;
+            // partial failures (JSON already removed, Err bubbling early)
+            // stale it just the same — we must not honor only the Ok branch,
+            // otherwise a ghost entry lingers until the next arbitrary write.
+            self.invalidate_list_cache();
+        }
+        #[cfg(feature = "benchmark-hooks")]
+        self.record_retention_evictions(&deleted_ids);
+        self.purge_session_side_maps(&deleted_ids);
+        let reconcile_error = self.reconcile_scheduled_profiles_locked().err();
+        let outcome = if admission_skipped {
+            RetentionSweepOutcome::SkippedAdmission
+        } else {
+            RetentionSweepOutcome::Ran
+        };
+        let mut errors = [delete_error, reconcile_error, admission_error]
+            .into_iter()
+            .flatten();
+        match (errors.next(), errors.next()) {
+            (None, _) => Ok(outcome),
+            (Some(single), None) => Err(single),
+            (Some(first), Some(second)) => {
+                let mut message = format!(
+                    "{first:#}; scheduled profile reconciliation / admission also failed: {second:#}"
+                );
+                for rest in errors {
+                    message.push_str(&format!("; {rest:#}"));
+                }
+                Err(anyhow::anyhow!(message))
+            }
+        }
+    }
+
+    /// Destructive half of [`Self::enforce_session_retention_locked`], run only
+    /// while the caller holds the rewind admission guard. Returns the deleted
+    /// ids and the first delete error. The guard is dropped when this helper
+    /// returns, so the caller's side-map purges never self-contend on it.
+    fn delete_retention_victims_locked(
+        &self,
+        sessions: &[SessionMetadata],
+        pinned: &mut std::collections::HashSet<String>,
+        rewind_admission_guard: std::fs::File,
+    ) -> (Vec<String>, Option<anyhow::Error>) {
         // Aux records ride the same snapshot for the pair-liveness ordering
         // below — the one derived-id (round-30 B8) consumer that needs
         // `updated_at`; the orphan reclaim reads the raw directory instead
@@ -402,18 +475,22 @@ impl SessionStore {
         // still holding the user's side-chat text. NotFound-only: a
         // transient stat fault on the main record counts as "unknown", and
         // unknown is never "absent" in a destructive path.
-        let aux_record_ids: Vec<String> = std::fs::read_dir(self.manager.sessions_dir())
-            .context("scan session records for orphan aux reclaim")?
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let id = name.to_str()?.strip_suffix(".json")?;
-                // Only the exact lowercase prefix a derived id carries is
-                // classified; a case-variant alias file is not a record this
-                // pass can classify, so it is left alone.
-                id.starts_with("aux-").then(|| id.to_string())
-            })
-            .collect();
+        let aux_record_ids: Vec<String> = (match std::fs::read_dir(self.manager.sessions_dir())
+            .context("scan session records for orphan aux reclaim")
+        {
+            Ok(entries) => entries,
+            Err(error) => return (Vec::new(), Some(error)),
+        })
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let id = name.to_str()?.strip_suffix(".json")?;
+            // Only the exact lowercase prefix a derived id carries is
+            // classified; a case-variant alias file is not a record this
+            // pass can classify, so it is left alone.
+            id.starts_with("aux-").then(|| id.to_string())
+        })
+        .collect();
         for aux_id in aux_record_ids {
             // `get(4..)` instead of slicing: ids reach here from filenames,
             // and a multibyte char at the boundary must not panic (the
@@ -653,25 +730,7 @@ impl SessionStore {
         // non-blocking `try_lock` on the sidecar flock is not self-contended by
         // this held guard on a second file description.
         drop(rewind_admission_guard);
-        if !deleted_ids.is_empty() {
-            // Sessions deleted by the retention policy stale the list snapshot;
-            // partial failures (JSON already removed, Err bubbling early)
-            // stale it just the same — we must not honor only the Ok branch,
-            // otherwise a ghost entry lingers until the next arbitrary write.
-            self.invalidate_list_cache();
-        }
-        #[cfg(feature = "benchmark-hooks")]
-        self.record_retention_evictions(&deleted_ids);
-        self.purge_session_side_maps(&deleted_ids);
-        let reconcile_error = self.reconcile_scheduled_profiles_locked().err();
-        match (delete_error, reconcile_error) {
-            (Some(delete), Some(reconcile)) => Err(anyhow::anyhow!(
-                "{delete:#}; scheduled profile reconciliation also failed: {reconcile:#}"
-            )),
-            (Some(delete), None) => Err(delete),
-            (None, Some(reconcile)) => Err(reconcile),
-            (None, None) => Ok(()),
-        }
+        (deleted_ids, delete_error)
     }
 
     pub(crate) fn persist_then_reconcile(
@@ -727,8 +786,20 @@ impl SessionStore {
             .save_session_atomic(session)
             .with_context(save_context)?;
         if reconcile_retention && self.claim_save_path_retention_sweep(record_is_new) {
-            if let Err(error) = self.enforce_session_retention_locked() {
-                eprintln!("[sessions] retention reconciliation failed after {event}: {error:#}");
+            match self.enforce_session_retention_locked() {
+                Ok(RetentionSweepOutcome::Ran) => {}
+                Ok(RetentionSweepOutcome::SkippedAdmission) => {
+                    // The throttle was claimed (stamp taken) but admission
+                    // contention skipped every deletion; restore the "due"
+                    // state so the next persist retries instead of waiting a
+                    // full interval with deletion disabled.
+                    self.mark_retention_reconciliation_due();
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[sessions] retention reconciliation failed after {event}: {error:#}"
+                    );
+                }
             }
         }
         Ok(path)
@@ -743,8 +814,10 @@ impl SessionStore {
     /// added. The save-path gate's fast path only knows about record
     /// additions, so it would otherwise skip the sweep inside
     /// [`RETENTION_SWEEP_MIN_INTERVAL`]. Called after a durable, successful
-    /// unpin; a failed pin persist rolls back and must not touch the
-    /// throttle.
+    /// unpin (a failed pin persist rolls back and must not touch the
+    /// throttle), and by the save path when a claimed sweep was skipped
+    /// because the rewind admission flock was contended
+    /// ([`RetentionSweepOutcome::SkippedAdmission`]) so a later persist retries.
     pub(crate) fn mark_retention_reconciliation_due(&self) {
         *self.last_retention_sweep_at.lock() = None;
     }
@@ -761,7 +834,9 @@ impl SessionStore {
     /// The stamp is taken whether or not the sweep itself then succeeds, so a
     /// sweep that fails on a listing or delete fault cannot turn every persist
     /// into a full-directory rescan (a broken/unknown pin file is a no-op
-    /// `Ok`, not a sweep failure).
+    /// `Ok`, not a sweep failure). The sole exception is admission contention,
+    /// where the sweep deleted nothing and the caller resets the stamp so the
+    /// next persist retries.
     fn claim_save_path_retention_sweep(&self, record_is_new: bool) -> bool {
         let mut last = self.last_retention_sweep_at.lock();
         let now = std::time::Instant::now();
