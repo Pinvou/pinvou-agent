@@ -8,17 +8,20 @@
 写作(文种/话术/序号)由 skill 指导模型产出进字段;此 server 只做确定性套版与校验,
 一个字不改写内容。渲染细节见同目录 gbt9704_styles.py。
 """
-import sys, os, io, json, re, shutil, stat, tempfile, time, argparse
+import sys, os, io, json, re, shutil, stat, tempfile, time, argparse, difflib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gbt9704_styles  # noqa: E402
 
-# Windows 默认 stdout/stdin 是 GBK;MCP 协议要求 UTF-8 且 stdout 只能有 JSON-RPC。
-# 与 pptx/server.py 相同的 win32 门控:在非 Windows 平台重包 pytest 的 capture
-# 流会在回收阶段抛 "I/O operation on closed file",使整个测试会话不可收集。
-if sys.platform == "win32" and hasattr(sys.stdout, "buffer"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
-    sys.stdin = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
+# MCP 协议要求 UTF-8 stdio:Windows 默认 GBK,引擎透传的 C/legacy POSIX
+# locale 也会让中文 JSON 编解码失败。用 reconfigure 保留 stream 对象(直接
+# 替换 TextIOWrapper 会在 pytest capture 回收时抛 "I/O operation on closed
+# file");捕获流不支持 reconfigure 时保持原样。
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
 
 
 # ── 工具实现 ────────────────────────────────────────────────────────────────
@@ -177,9 +180,11 @@ def _publish_claim(pending, directory, base, ext=".docx"):
     按 `base + ext`、`base (2)ext`… 顺序用 os.link 原子占位:EEXIST(含悬空符号链接)
     换下一个空位。硬链接不可用或其它 OSError(EPERM/EACCES/EXDEV/ENOTSUP)时,退回
     O_CREAT|O_EXCL 独占创建候选名,而非原子硬链接发布 —— 并发读者在拷贝期间可能短暂
-    看到文件增长,但绝不覆盖已有文件或悬空符号链接,并发发布者也不会抢到同名。os.open
-    的非 EEXIST 错误(如目录无写权限)直接抛出,不空转。fallback 完整拷贝后删除
-    pending(半成品失败时同样删除已占用的 out);调用方清理 stage 目录容忍 pending 已删。"""
+    看到文件增长,但绝不覆盖已有文件或悬空符号链接,并发发布者也不会抢到同名。Windows
+    CreateFile(CREATE_NEW) 会跟随悬空符号链接创建其目标(CPython #160446),故 fallback
+    先用 lexists 预检、并在 open 后 lstat 确认是普通文件再拷贝。os.open 的非 EEXIST
+    错误(如目录无写权限)直接抛出,不空转。fallback 完整拷贝后删除 pending(半成品失败
+    时同样删除已占用的 out);调用方清理 stage 目录容忍 pending 已删。"""
     n = 1
     while True:
         out = (os.path.join(directory, base + ext) if n == 1
@@ -192,16 +197,33 @@ def _publish_claim(pending, directory, base, ext=".docx"):
             continue
         except OSError:
             pass
+        if os.path.lexists(out):
+            continue
         try:
             fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
         except FileExistsError:
-            # O_EXCL 对悬空符号链接同样报 EEXIST(POSIX;Windows 为 CREATE_NEW 语义)。
             continue
+        fd_owned = True
         try:
-            with os.fdopen(fd, "wb") as handle:
+            entry = os.lstat(out)
+            if (stat.S_ISLNK(entry.st_mode)
+                    or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or not stat.S_ISREG(entry.st_mode)):
+                # Race: a link/reparse point appeared after the lexists preflight.
+                os.close(fd)
+                fd_owned = False
+                continue
+            handle = os.fdopen(fd, "wb")
+            fd_owned = False
+            with handle:
                 with open(pending, "rb") as source:
                     shutil.copyfileobj(source, handle)
-        except Exception:
+        except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(out)
             except OSError:
@@ -221,21 +243,34 @@ def _publish_claim(pending, directory, base, ext=".docx"):
 _session_artifacts_dir = None
 
 
+class _SessionArtifactsInvalidError(OSError):
+    """Configured artifacts path is relative/malformed (path is never echoed)."""
+
+
+class _SessionArtifactsRedirectError(OSError):
+    """Session/artifacts directory is a symlink/junction redirect."""
+
+
 def _prepare_session_artifacts_dir(directory):
     # 先词法归一再守卫:尾随分隔符/「.」后缀会被 dirname 剥掉、并让 os.lstat
     # 解析(跟随)末组件 —— 符号链接重定向会因此绕过下面的检查。normpath 不
     # 解析符号链接,恰好让 lstat 看到末组件本体;普通路径归一后不变。返回归一后的目录。
     directory = os.path.normpath(directory)
     if not os.path.isabs(directory):
-        raise OSError("Invalid session output directory")
+        raise _SessionArtifactsInvalidError("Invalid session output directory")
+    if os.name == "nt" and not os.path.splitdrive(directory)[0]:
+        raise _SessionArtifactsInvalidError("Invalid session output directory")
+    session = os.path.dirname(directory)
+    if session == directory:
+        raise _SessionArtifactsInvalidError("Invalid session output directory")
     # 会话根之上允许重定位;会话目录与产物目录本体不得是符号链接/重解析点。
-    for path in (os.path.dirname(directory), directory):
+    for path in (session, directory):
         os.makedirs(path, exist_ok=True)
         metadata = os.lstat(path)
         if not stat.S_ISDIR(metadata.st_mode) or (
             getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
         ):
-            raise OSError("Redirected session output directory")
+            raise _SessionArtifactsRedirectError("Redirected session output directory")
     return directory
 
 
@@ -250,6 +285,18 @@ def _session_artifacts_root():
 
 def _artifacts_dir():
     return _prepare_session_artifacts_dir(_session_artifacts_root())
+
+
+def _looks_like_session_artifacts_flag(token):
+    """True for abbreviations/near-miss spellings of --session-artifacts-dir."""
+    if not token.startswith("-") or token in ("-", "--"):
+        return False
+    name = token.split("=", 1)[0].lstrip("-").lower().replace("_", "-")
+    if not name:
+        return False
+    if name.startswith(("session", "sessions", "sesion")):
+        return True
+    return difflib.SequenceMatcher(None, name, "session-artifacts-dir").ratio() >= 0.6
 
 
 def _parse_session_artifacts_arg(argv):
@@ -270,9 +317,9 @@ def _parse_session_artifacts_arg(argv):
     for token in unknown:
         # allow_abbrev=False 已挡掉前缀缩写;这里再拦近似拼写。拼写正确的旗标
         # 会被解析器识别,不会落入 unknown。
-        if token.startswith("--session-artif"):
-            print("Unknown flag: %s (expected --session-artifacts-dir)" % token,
-                  file=sys.stderr)
+        if _looks_like_session_artifacts_flag(token):
+            print("Unknown flag: %s (expected --session-artifacts-dir)"
+                  % token.split("=", 1)[0], file=sys.stderr)
             raise SystemExit(2)
     value = args.session_artifacts_dir
     if value is not None and not value.strip():
@@ -423,14 +470,12 @@ def make_gongwen(filename=None, **fields):
         fname = "公文-" + fname
     try:
         directory = _artifacts_dir()
-    except OSError as e:
-        # Differentiate guard causes without leaking configured paths:
-        # "Redirected" = symlink/junction rejection, "Invalid" = relative or
-        # otherwise malformed path, any other OSError = creation failure.
-        if "Redirected" in str(e):
+    except (ValueError, OSError) as e:
+        # Structured exception types never echo the configured path.
+        if isinstance(e, _SessionArtifactsRedirectError):
             return {"ok": False,
                     "error": "配置的会话产物目录是符号链接/junction 重定向，已拒绝写入。"}
-        if "Invalid" in str(e):
+        if isinstance(e, (_SessionArtifactsInvalidError, ValueError)):
             return {"ok": False, "error": "已配置的会话产物目录路径无效（必须是绝对路径）。"}
         return {"ok": False, "error": "无法创建已配置的公文产物目录。"}
     try:
@@ -550,7 +595,13 @@ def main():
         if requested is not None:
             _session_artifacts_dir = _prepare_session_artifacts_dir(requested)
     except (ValueError, OSError) as exc:
-        print("Invalid session artifacts directory: %s" % exc, file=sys.stderr)
+        if isinstance(exc, _SessionArtifactsRedirectError):
+            reason = "redirected path"
+        elif isinstance(exc, (_SessionArtifactsInvalidError, ValueError)):
+            reason = "invalid or relative path"
+        else:
+            reason = "creation failed"
+        print("Invalid session artifacts directory: %s" % reason, file=sys.stderr)
         raise SystemExit(2)
     # 清扫与发布共用的解析根(旗标覆盖环境变量)。
     _sweep_stale_stage_dirs(_session_artifacts_root())
