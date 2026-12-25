@@ -116,17 +116,97 @@ assert.match(
   /\[Math\]::Ceiling\(\$StagedResourceBytes \/ 1KB\)/u,
   "staged size must stay in KiB to match the bundler's estimated_size units",
 );
-// Round-2 space safety: trailing separators are stripped from the staging
+// Trailing-separator safety: trailing separators are stripped from the staging
 // source and destination before the native robocopy call (PowerShell 5.1
 // parses a trailing backslash before a closing quote as a literal quote,
-// corrupting the argument for checkout paths containing spaces). Both call
-// sites are load-bearing — dropping either one corrupts one side of the
-// robocopy invocation — so the pin counts occurrences, not mere presence.
+// corrupting the argument for checkout paths containing spaces). Source,
+// destination, and robocopy argument sites all strip separators, so the pin
+// counts occurrences rather than mere presence.
 assert.ok(
   (stageScript.match(/TrimEnd\('\\',\s*'\/'\)/gu) || []).length >= 2,
-  "staging source and destination paths must both strip trailing separators before robocopy (both call sites)",
+  "staging source and destination paths must strip trailing separators before native calls",
 );
-assert.match(stageScript, /Measure-Object -Property Length -Sum/u);
+// The byte walk must go through the \\?\ device namespace (same long-path
+// rule as the staged tree in resolve-runtime.ps1): plain Get-ChildItem
+// -Recurse throws past MAX_PATH, and this sum feeds the installer's
+// EstimatedSize. Three call sites share the staged-tree walk (relative files,
+// directories, byte sum) — a per-site revert must fail even though the other
+// two still match, so the walk pin counts occurrences, not mere presence.
+assert.ok(
+  (stageScript.match(/Get-StagedTreeEntries -Root \$stagingResourcesRoot/gu) || []).length >= 3,
+  "all three staged-tree consumers must go through the long-path walk (counts call sites, not mere presence)",
+);
+// The extended FileInfo read is statement-anchored (whole-line context, no
+// comment marker allowed on the line): a same-function comment decoy must
+// not satisfy the pin the way a substring pin can.
+assert.match(
+  stageScript,
+  /^[^\r\n#]*\[System\.IO\.FileInfo\]::new\(\(Get-StageExtendedPath \$path\)\)\)\.Length/mu,
+  "the byte walk must stat each file through the extended path form (statement-anchored: a comment decoy must not satisfy it)",
+);
+assert.match(
+  stageScript,
+  /\$total = \[long\]0/u,
+  "the byte sum must accumulate in Int64 — an Int32 accumulator throws mid-walk once staged bytes exceed 2 GiB",
+);
+// The per-mapping inventory walks the SOURCE side of each mapping, and the
+// runtime overlay maps target/windows-runtime/<stageId>/expanded/node/ — the
+// documented 263-char MAX_PATH failure. The source walk must use the same \\?\
+// device-namespace pattern as the staged tree; reverting it to provider
+// enumeration (Get-ChildItem -Recurse) re-introduces the exact throw the
+// long-path work exists to remove, on the deeper of the two walks. Both
+// enumeration statements are statement-anchored like the byte walk.
+assert.match(
+  stageScript,
+  /Get-NsisMappedSourceFiles -SourcePath \$sourcePath -DestinationSpec \$destinationSpec/u,
+  "the directory mapping must build its inventory through the normalized long-path source walk",
+);
+assert.match(
+  stageScript,
+  /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateFiles\(\$directory, '\*'\)/mu,
+  "the source walk body must enumerate files through the extended-path form (statement-anchored)",
+);
+assert.match(
+  stageScript,
+  /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateDirectories\(\$directory, '\*'\)/mu,
+  "the source walk must recurse directories through the extended-path form too (statement-anchored)",
+);
+// The destination staged-tree walk mirrors the same enumeration shape, so
+// the walk statements are pinned inside each function body alone: neither
+// walk's identical lines may satisfy a revert of the other.
+const stagedWalkFn = stageScript.slice(
+  stageScript.indexOf("function Get-StagedTreeEntries"),
+  stageScript.indexOf("function Get-SourceTreeEntries"),
+);
+assert.match(
+  stagedWalkFn,
+  /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateFiles\(\$directory, '\*'\)/mu,
+  "Get-StagedTreeEntries itself must enumerate files through the extended-path form (function-scoped)",
+);
+assert.match(
+  stagedWalkFn,
+  /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateDirectories\(\$directory, '\*'\)/mu,
+  "Get-StagedTreeEntries itself must recurse directories through the extended-path form (function-scoped)",
+);
+const sourceWalkFn = stageScript.slice(
+  stageScript.indexOf("function Get-SourceTreeEntries"),
+  stageScript.indexOf("function Get-StagedResourceBytes"),
+);
+assert.match(
+  sourceWalkFn,
+  /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateFiles\(\$directory, '\*'\)/mu,
+  "Get-SourceTreeEntries itself must enumerate files through the extended-path form (function-scoped)",
+);
+assert.match(
+  sourceWalkFn,
+  /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateDirectories\(\$directory, '\*'\)/mu,
+  "Get-SourceTreeEntries itself must recurse directories through the extended-path form (function-scoped)",
+);
+assert.doesNotMatch(
+  stageScript,
+  /Get-ChildItem -LiteralPath \$sourcePath -Recurse/u,
+  "the source inventory must not revert to provider enumeration (MAX_PATH cliff)",
+);
 assert.match(stageScript, /File \/a \/r/u);
 assert.match(stageScript, /!macro PINVOU_UNINSTALL_STAGED_RESOURCES/u);
 assert.match(stageScript, /function Get-StagedRelativeDirectories/u);
@@ -134,10 +214,132 @@ assert.match(stageScript, /Delete \/REBOOTOK/u);
 assert.match(stageScript, /RMDir \/REBOOTOK/u);
 assert.doesNotMatch(stageScript, /RMDir \/r/u);
 assert.match(stageScript, /NSIS staging installer hooks changed after collection/u);
-assert.match(stageScript, /schemaVersion = 2/u);
+// Schema 3 adds the per-mapping file inventory (mappings[].files) that the
+// exact-coverage guards consume: the -ValidateOnly reader and the writer both
+// require the mappings to cover the staged file set exactly. Keep the literal
+// pinned so a bump is a conscious, reviewed edit.
+assert.match(stageScript, /schemaVersion = 3/u);
+assert.match(stageScript, /schemaVersion -ne 3/u);
+assert.match(
+  stageScript,
+  /NSIS staging mapping inventory does not exactly cover the staged file set\./u,
+  "the -ValidateOnly reader must reject mappings that do not exactly cover the staged set",
+);
+assert.match(
+  stageScript,
+  /NSIS resource mappings must exactly cover every staged file\./u,
+  "the writer must require exact mapping coverage before publishing the manifest",
+);
+// Counts occurrences, not mere presence: dropping -CaseSensitive from any of
+// the three inventory compares must turn this red on its own.
+assert.ok(
+  (stageScript.match(/Compare-Object -CaseSensitive -ReferenceObject/gu) || []).length >= 3,
+  "all three staged/mapping file-set compares must compare case-sensitively (counts occurrences, not mere presence)",
+);
 assert.match(
   stageScript,
   /NSIS staging config must only remove the original Tauri resource mappings/u,
+);
+// Nulling each original Tauri resource mapping (in
+// New-NsisResourceNullOverrides) stops Tauri from enumerating and re-verifying
+// pre-signed staged binaries; pin the assignment statement itself.
+assert.match(
+  stageScript,
+  /^[^\r\n#]*\$resourceOverrides\[\$sourceSpec\] = \$null[^\r\n]*$/mu,
+  "the producer must null the original Tauri resource mappings so Tauri never enumerates the pre-signed staged binaries (statement-anchored)",
+);
+assert.match(
+  stageScript,
+  /^[^\r\n#]*Where-Object \{ \$null -ne \$_\.Value \}\)\.Count -ne 0/mu,
+  "the -ValidateOnly reader must reject any non-null override of the original mappings (statement-anchored)",
+);
+// The staging-root traversal guard keeps every staged path inside the stage
+// root. The check is pinned inside the function body so an identical check
+// elsewhere cannot satisfy it, and the body must contain no early return —
+// an inserted return would neuter the guard while every pinned statement
+// stays textually present.
+const childPathFn = stageScript.slice(
+  stageScript.indexOf("function Assert-ChildPath"),
+  stageScript.indexOf("function Write-Utf8WithoutBom"),
+);
+assert.match(
+  childPathFn,
+  /^[^\r\n#]*if \(-not \$pathFull\.StartsWith\(\$rootFull, \[System\.StringComparison\]::OrdinalIgnoreCase\)\)/mu,
+  "the staging-root traversal guard must stay the OrdinalIgnoreCase containment check that throws outside-root paths (statement-anchored inside Assert-ChildPath)",
+);
+assert.doesNotMatch(
+  childPathFn,
+  /return/m,
+  "Assert-ChildPath must not gain an early return ahead of the containment check",
+);
+// Both manifest codec failure throws must stay named and contextual (a bare
+// throw loses the regeneration guidance). PowerShell 5.1's ConvertFrom-Json /
+// ConvertTo-Json raise JavaScriptSerializer.MaxJsonLength to Int32.MaxValue, so
+// the cmdlets do NOT fail at the 2 MB default of a standalone serializer; the
+// script must neither enforce nor claim a 2 MB cap nor assign MaxJsonLength
+// itself (Int32.MaxValue assignment is not portable serializer guidance).
+assert.match(
+  stageScript,
+  /^[^\r\n#]*throw "NSIS staging manifest\.json could not be parsed \(/mu,
+  "the reader's manifest parse throw must stay named (statement-anchored)",
+);
+assert.match(
+  stageScript,
+  /^[^\r\n#]*throw "NSIS staging manifest\.json could not be serialized \(/mu,
+  "the writer's manifest serialize throw must stay named (statement-anchored)",
+);
+const stageCodeLines = stageScript
+  .split(/\r?\n/u)
+  .filter((line) => !line.trimStart().startsWith("#"))
+  .join("\n");
+assert.doesNotMatch(
+  stageCodeLines,
+  /2\s*MB/iu,
+  "NSIS staging code/messages must not claim or enforce a 2 MB JSON cap",
+);
+assert.doesNotMatch(
+  stageScript,
+  /MaxJsonLength\s*=/u,
+  "NSIS staging must rely on ConvertFrom-Json/ConvertTo-Json rather than assigning MaxJsonLength",
+);
+
+// Robocopy exit handling: 0-7 succeed, negative crash codes and >=8 fail, and
+// $LASTEXITCODE must be reset before the native call and read immediately into
+// a local before output pipelines run.
+const copyContentsFn = stageScript.slice(
+  stageScript.indexOf("function Copy-DirectoryContents"),
+  stageScript.indexOf("function Clear-StagingTree"),
+);
+assert.ok(
+  copyContentsFn.length > 0 &&
+    copyContentsFn.includes("function Copy-DirectoryContents") &&
+    copyContentsFn.includes("& robocopy"),
+  "Copy-DirectoryContents function slice must locate the robocopy call",
+);
+assert.match(
+  copyContentsFn,
+  /& robocopy\.exe[^\r\n]*\/XJ/u,
+  "Copy-DirectoryContents must keep robocopy /XJ so junction targets are not copied",
+);
+assert.match(
+  copyContentsFn,
+  /^[^\r\n#]*\$robocopyExitCode = \$LASTEXITCODE\s*$/mu,
+  "Copy-DirectoryContents must capture $LASTEXITCODE into a local variable (statement-anchored)",
+);
+assert.match(
+  copyContentsFn,
+  /^[^\r\n#]*if \(\$robocopyExitCode -lt 0 -or \$robocopyExitCode -ge 8\) \{/mu,
+  "Copy-DirectoryContents must reject both negative exit codes and robocopy failure codes >= 8 (statement-anchored)",
+);
+assert.match(
+  copyContentsFn,
+  /robocopy exit code \$robocopyExitCode/u,
+  "Copy-DirectoryContents failure message must report the captured robocopy exit code, not a mutable $LASTEXITCODE",
+);
+assert.match(
+  copyContentsFn,
+  /\$global:LASTEXITCODE = 0\s*\r?\n\s*\$robocopyOutput = & robocopy\.exe[^\r\n]*\r?\n\s*\$robocopyExitCode = \$LASTEXITCODE/u,
+  "Copy-DirectoryContents must reset $global:LASTEXITCODE immediately before robocopy and capture $LASTEXITCODE on the very next line",
 );
 
 assert.match(installerTemplate, /!insertmacro PINVOU_INSTALL_STAGED_RESOURCES/u);
@@ -248,6 +450,19 @@ assert.match(
   baseInstallerHooks,
   /組み込みランタイム環境/u,
   "installer failure copy must cover Japanese alongside Chinese and English",
+);
+// The trilingual completion added Japanese sentences to the exec_failed and
+// exit_failed dialogs; pin each fragment so a dialog reverting to zh+en only
+// fails here instead of silently shipping English-only again.
+assert.match(
+  baseInstallerHooks,
+  /Redistributable のインストーラーを起動できませんでした/u,
+  "the exec_failed dialog must keep its Japanese sentence",
+);
+assert.match(
+  baseInstallerHooks,
+  /Redistributable のインストールに失敗しました。終了コード: \$5/u,
+  "the exit_failed dialog must keep its Japanese sentence with the exit code",
 );
 const runtimeEnvMacroBody = baseInstallerHooks.slice(
   baseInstallerHooks.indexOf("!macro PinvouRunRuntimeEnv"),
@@ -801,6 +1016,71 @@ assert.ok(
   "bundle:nsis must validate staging before build.js skips runtime staging",
 );
 assert.match(packageJson.scripts["bundle:nsis"], /tauri\.nsis-stage\.conf\.json/u);
+
+// Repeat-collection cleanup: the long-path collection creates staged
+// trees the old plain Remove-Item could not delete, which left the root
+// behind and made the next collection abort at the fail-closed root-exists
+// check. The cleanup must go through the long-path-aware helper and stay
+// statement-anchored so a comment decoy cannot satisfy the call-site pin.
+assert.match(
+  stageScript,
+  /^[^\r\n#]*Clear-StagingTree -Path \$stagingRoot/mu,
+  "the staging body must clear the root through the long-path-aware helper (statement-anchored: a comment decoy must not satisfy it)",
+);
+assert.ok(
+  !/Remove-Item -LiteralPath \$stagingRoot -Recurse/.test(stageScript),
+  "the staging body must not fall back to the plain Remove-Item cleanup that cannot delete deep staged trees",
+);
+const clearFnStart = stageScript.indexOf("function Clear-StagingTree");
+const importOnlyIndex = stageScript.indexOf("if ($ImportFunctionsOnly) {");
+assert.ok(
+  clearFnStart >= 0 && importOnlyIndex > clearFnStart,
+  "the long-path cleanup helper must exist before the behavior-suite import seam",
+);
+const clearFnBody = stageScript.slice(clearFnStart, importOnlyIndex);
+assert.match(
+  clearFnBody,
+  /ReparsePoint/u,
+  "cleanup must delete reparse-point directories as links without descending into their targets",
+);
+assert.match(
+  clearFnBody,
+  /IsReadOnly = \$false/u,
+  "cleanup must clear the read-only attribute like the old Remove-Item -Force pass did",
+);
+assert.match(
+  clearFnBody,
+  /Sort-Object \{ \$_\.Length \} -Descending/u,
+  "cleanup must delete directories longest-path first so a child always precedes its parent",
+);
+assert.match(
+  clearFnBody,
+  /\[System\.IO\.Directory\]::Delete\(\$root, \$false\)/u,
+  "cleanup must remove the staging root itself through the extended-path namespace",
+);
+const rootStackPushIndex = clearFnBody.indexOf("$pendingDirectories.Push($root)");
+assert.ok(rootStackPushIndex > 0, "Clear-StagingTree must still walk a real directory root");
+const clearRootSetup = clearFnBody.slice(0, rootStackPushIndex);
+assert.match(
+  clearRootSetup,
+  /ReparsePoint/u,
+  "Clear-StagingTree must inspect the root itself for ReparsePoint before pushing it onto the walk stack",
+);
+assert.match(
+  clearRootSetup,
+  /return/u,
+  "Clear-StagingTree's root-reparse branch must return after unlinking without enumerating the target",
+);
+assert.match(
+  stageScript,
+  /\[switch\]\$ImportFunctionsOnly/u,
+  "the behavior-suite import seam must stay declared on the staging script",
+);
+assert.match(
+  packageJson.scripts["test:nsis-resource-staging"],
+  /windows_nsis_staging_behavior\.ps1/u,
+  "repeat-collection cleanup must keep its functional witness in the shipped-host suite",
+);
 
 if (signScript !== null) {
   assert.doesNotMatch(

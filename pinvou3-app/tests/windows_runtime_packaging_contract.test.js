@@ -81,6 +81,40 @@ const runtimeManifestHarness = readApp(
   "scripts",
   "test-runtime-manifest-contract.ps1",
 );
+const releaseAssetsScript = readApp(
+  "src-tauri",
+  "packaging",
+  "windows",
+  "runtime",
+  "scripts",
+  "release-assets.ps1",
+);
+const runtimeReleaseBody = readApp(
+  "src-tauri",
+  "packaging",
+  "windows",
+  "runtime",
+  "scripts",
+  "RuntimeReleaseBody.cs",
+);
+const runtimeReleaseTunnel = readApp(
+  "src-tauri",
+  "packaging",
+  "windows",
+  "runtime",
+  "scripts",
+  "RuntimeReleaseTunnel.cs",
+);
+// PR-added pin groups run independently so one failed assertion is reported
+// alongside the other groups' failures instead of hiding them.
+const addedPinFailures = [];
+function runAddedPins(label, body) {
+  try {
+    body();
+  } catch (error) {
+    addedPinFailures.push(`${label}: ${error.message}`);
+  }
+}
 const installerHook = readApp(
   "src-tauri",
   "packaging",
@@ -145,12 +179,12 @@ for (const contract of [
   "manifest SHA-256",
   "Test-LfsPointer",
   "Test-ManagedArchiveExpansion",
-  "Assert-WindowsRuntimeStagedFilesExact",
+  "Test-StagedFilesAgainstTrustedManifest",
   "System.IO.Compression.ZipFile",
   "Write-Utf8WithoutBom",
   "Write-Utf8Atomically",
-  "Test-StageInventory",
-  ".verified-stage.json",
+  "Test-StageManifest",
+  ".stage-manifest.json",
   "Get-CachedVerifiedManifest",
   "Enter-ResolverLock",
   ".resolver.lock",
@@ -179,6 +213,36 @@ assert.match(
   /Test-PythonDependencyTargets/,
   "verified stage reuse must revalidate bundled Python ABI and wheel locks",
 );
+runAddedPins("stage reuse gates", () => {
+  const reuseSlice = runtimeScript.slice(reusableStageStart, freshStageStart);
+  const reuseTreeCheck = reuseSlice.indexOf(
+    "Test-StagedFilesAgainstTrustedManifest -Root $stagingRoot -TrustedEntries $Manifest.stagedFiles",
+  );
+  const reuseManifestCheck = reuseSlice.indexOf(
+    "Test-StageManifest -ManifestPath $stageManifestPath -TrustedEntries $Manifest.stagedFiles",
+  );
+  assert.ok(reuseTreeCheck >= 0 && reuseManifestCheck > reuseTreeCheck);
+});
+runAddedPins("stage manifest reuse has no 2 MB size refusal", () => {
+  const testStageManifestStart = runtimeScript.indexOf("function Test-StageManifest");
+  const testStageManifestEnd = runtimeScript.indexOf("function Find-ComponentArchive", testStageManifestStart);
+  assert.ok(testStageManifestStart >= 0 && testStageManifestEnd > testStageManifestStart);
+  const testStageManifestBody = runtimeScript.slice(testStageManifestStart, testStageManifestEnd);
+  assert.doesNotMatch(
+    testStageManifestBody,
+    /2\s*MB/iu,
+    "Test-StageManifest must not refuse reuse by a 2 MB manifest size cap: PS 5.1 ConvertFrom-Json allows Int32.MaxValue and reuse already compares identity + per-entry sha256",
+  );
+  assert.match(testStageManifestBody, /ConvertFrom-Json/u);
+  const contentFnStart = runtimeScript.indexOf("function Get-StageManifestContent");
+  const contentFnEnd = runtimeScript.indexOf("function Write-StageManifest", contentFnStart);
+  assert.ok(contentFnStart >= 0 && contentFnEnd > contentFnStart);
+  assert.doesNotMatch(
+    runtimeScript.slice(contentFnStart, contentFnEnd),
+    /2\s*MB/iu,
+    "Get-StageManifestContent must not claim a false ~2 MB Windows PowerShell 5.1 serializer cap",
+  );
+});
 assert.match(
   runtimeScript.slice(freshStageStart, onnxDescriptorStart),
   /Assert-FreshStagePythonDependencies/,
@@ -200,10 +264,23 @@ assert.match(
   "the windows runtime npm chain must execute the python dependency contract, or the ps1 loses its only CI runner",
 );
 assert.match(runtimeScript, /Get-Sha256 -Path \$sourcePath/u);
-assert.match(runtimeScript, /schemaVersion -notin @\(1, 2\)/u);
+runAddedPins("release manifest schema gates", () => {
+  assert.match(runtimeScript, /\[int\]\$manifest\.schemaVersion -ne 2/u);
+  assert.doesNotMatch(runtimeScript, /schemaVersion -notin/u);
+  assert.match(releaseAssetsScript, /\[int\]\$manifest\.schemaVersion -ne 2/u);
+  assert.doesNotMatch(releaseAssetsScript, /schemaVersion -notin/u);
+  const reader = runtimeScript.slice(
+    runtimeScript.indexOf("function Read-CompatibleRuntimeManifest"),
+    runtimeScript.indexOf("function Test-LfsPointer"),
+  );
+  assert.match(reader, /-not \$manifest\.stagedFiles/u);
+  assert.match(
+    runtimeScript,
+    /Test-StagedFilesAgainstTrustedManifest -Root \$temporaryRoot -TrustedEntries \$Manifest\.stagedFiles/u,
+  );
+});
 assert.match(runtimeManifestContract, /Manifest\.stagedFiles/u);
 assert.match(runtimeScript, /runtime-manifest-contract\.ps1/u);
-assert.match(runtimeScript, /Assert-WindowsRuntimeStagedFilesDeclared -Manifest \$manifest/u);
 assert.match(runtimeManifestContract, /Get-CanonicalWindowsRuntimeManifestPath/u);
 assert.match(runtimeManifestContract, /\$null -eq \$Manifest\.stagedFiles/u);
 assert.match(runtimeManifestContract, /Dictionary\[string, object\]/u);
@@ -237,24 +314,35 @@ assert.ok(
     runtimeScript.indexOf("Add-Type -AssemblyName"),
   "the resolver must dot-source the shared library before Add-Type so the module path is restored first",
 );
-const stagedFilesCheck = runtimeScript.indexOf("Assert-WindowsRuntimeStagedFilesExact");
-const derivedVcStage = runtimeScript.indexOf("Preparing descriptor-owned VC++ runtime component");
-const payloadCleanup = runtimeScript.indexOf("Remove-Item -LiteralPath $stageContext.PayloadRoot");
-const verifiedStageWrite = runtimeScript.indexOf(
-  'Write-Utf8WithoutBom -Path (Join-Path $stageContext.TemporaryRoot ".verified-stage.json")',
-);
-assert.ok(stagedFilesCheck >= 0 && stagedFilesCheck < derivedVcStage);
-assert.ok(stagedFilesCheck < payloadCleanup);
-assert.ok(
-  verifiedStageWrite >= 0 && stagedFilesCheck < verifiedStageWrite,
-  "runtime verification must finish before the verified-stage marker is written",
-);
+runAddedPins("fresh stage publication order", () => {
+  const stagedFilesCheck = runtimeScript.indexOf("Test-StagedFilesAgainstTrustedManifest -Root $temporaryRoot");
+  const stageManifestWrite = runtimeScript.indexOf("$temporaryStageManifestPath = Write-StageManifest -Root $temporaryRoot");
+  const stageMarkerWrite = runtimeScript.indexOf(
+    'Write-Utf8WithoutBom -Path (Join-Path $temporaryRoot ".verified-lock")',
+  );
+  const stagePublish = runtimeScript.indexOf(
+    "Move-Item -LiteralPath $stageContext.TemporaryRoot -Destination $stagingRoot",
+  );
+  assert.ok(stagedFilesCheck >= 0 && stagedFilesCheck < stageManifestWrite);
+  assert.ok(stageManifestWrite < stageMarkerWrite && stageMarkerWrite < stagePublish);
+  assert.match(runtimeScript, /vcRedistRelativePath = "payload\/vc_redist\/VC_redist\.x64\.exe"/u);
+  assert.doesNotMatch(runtimeScript, /Remove-Item -LiteralPath \$stageContext\.PayloadRoot/u);
+  assert.match(runtimeScript, /onnxruntime-win-x64-\*-runtime\.zip/u);
+});
 assert.match(runtimeScript, /vcRedist\.minimumVersion/u);
 assert.match(runtimeScript, /System\.Diagnostics\.FileVersionInfo/u);
 assert.match(runtimeScript, /\$vcActualVersion -lt \$vcMinimumVersion/u);
 assert.match(runtimeScript, /HashSet\[string\]/u);
 assert.match(runtimeScript, /Remove-Item -LiteralPath \$bundledAsrModelPath/u);
-assert.match(runtimeScript, /Remove-Item -LiteralPath \$stageContext\.PayloadRoot/u);
+// The payload tree is retained as part of the stagedFiles lifecycle snapshot:
+// the runtime descriptor reads the VC++ redistributable from it, and
+// Test-StagedFilesAgainstTrustedManifest would fail a payload-less tree.
+assert.match(runtimeScript, /vcRedistRelativePath = "payload\/vc_redist\/VC_redist\.x64\.exe"/u);
+assert.doesNotMatch(
+  runtimeScript,
+  /Remove-Item -LiteralPath \$stageContext\.PayloadRoot/u,
+  "the staged payload must stay in place",
+);
 for (const destination of [
   "runtime/poppler",
   "runtime/pandoc",
@@ -273,17 +361,17 @@ assert.doesNotMatch(
   "download-on-first-use ASR model must not be mapped into the installer",
 );
 assert.doesNotMatch(runtimeScript, /Stage-NsisBootstrapper/u);
-assert.match(initScript, /git lfs pull/);
-assert.match(initScript, /--include=/);
+assert.doesNotMatch(initScript, /git lfs pull/u, "payloads must come from the pinned Release transport, not git lfs pull");
+assert.doesNotMatch(initScript, /lfs\.storage=/u, "the lfs-storage cache is superseded by release-assets");
 assert.match(initScript, /\[switch\]\$OnnxOnly/);
 // Pin the set-call, not just the token: the restore line also mentions
 // GIT_LFS_SKIP_SMUDGE, so a plain token grep would survive its removal.
 assert.match(initScript, /\[Environment\]::SetEnvironmentVariable\("GIT_LFS_SKIP_SMUDGE", "1", "Process"\)/u);
-// Pin the relocated LFS storage: downloads must land in the resolver cache
-// (target\windows-runtime\lfs-storage), not the submodule git directory.
-assert.match(initScript, /lfs\.storage=\$lfsStorageRoot/u);
-assert.match(initScript, /Join-Path \$resolverCacheRoot "lfs-storage"/u);
-assert.match(initScript, /onnxruntime-win-x64-\*-runtime\.zip/);
+assert.match(initScript, /Join-Path \$resolverCacheRoot "release-assets"/u);
+assert.match(initScript, /\. \(Join-Path \$PSScriptRoot "release-assets\.ps1"\)/u);
+assert.match(initScript, /Sync-RuntimeReleaseAssets -RuntimeRoot \$runtimeRoot/u);
+assert.match(initScript, /-Lock \$runtimeLock -Commit \$expectedCommit/u);
+assert.match(releaseAssetsScript, /component -ceq 'onnxruntime'/u);
 assert.match(initScript, /pinvou3-windows-runtime-\$cacheSchema-\$expectedCommit/);
 assert.match(
   initScript,
@@ -294,7 +382,7 @@ assert.match(initScript, /Get-RuntimeLockSha256/);
 assert.match(initScript, /Enter-RuntimeResolverLock/);
 assert.match(
   initScript,
-  /\$cacheSchema = "v5"/u,
+  /\$cacheSchema = "v6"/u,
   "the cache schema literal must stay pinned so a bump is a conscious, reviewed edit",
 );
 assert.ok(
@@ -426,6 +514,83 @@ assert.match(initScript, /\$ErrorActionPreference = "Continue"/);
 assert.match(initScript, /\$exitCode = \$LASTEXITCODE/);
 assert.match(initScript, /\$ErrorActionPreference = \$previousErrorActionPreference/);
 assert.match(initScript, /if \(\$exitCode -ne 0\)/);
+
+runAddedPins("release download integrity and cache publication", () => {
+  const syncFn = releaseAssetsScript.slice(releaseAssetsScript.indexOf("function Sync-RuntimeReleaseAssets"));
+  assert.match(syncFn, /manifest SHA256 differs from the parent lock; no assets were downloaded/u);
+  assert.match(syncFn, /Pinned runtime Release asset size\/SHA256 mismatch/u);
+  assert.match(releaseAssetsScript, /if \(\$ExpectedBytes -le 0 -or \$ExpectedBytes -ge 2GB\)/u);
+  assert.match(releaseAssetsScript, /'runtime-' \+ \$Commit/u);
+  assert.doesNotMatch(releaseAssetsScript, /latest\//u);
+  assert.match(releaseAssetsScript, /function Move-RuntimeReleaseFile/u);
+  assert.match(releaseAssetsScript, /\[IO\.File\]::Replace\(\$sourceExt, \$destExt/u);
+  const cacheCopy = releaseAssetsScript.indexOf("[IO.File]::Copy((Get-ReleaseExtendedPath $cached), (Get-ReleaseExtendedPath $temporary), $false)");
+  const cacheReVerify = releaseAssetsScript.indexOf(
+    "Test-RuntimeReleaseFile -Path $temporary -Entry $entry)) { throw 'Runtime cache changed while copying.' }",
+  );
+  const cachePublish = releaseAssetsScript.indexOf(
+    "Move-RuntimeReleaseFile -Temporary $temporary -Destination $target",
+  );
+  assert.ok(cacheCopy >= 0 && cacheCopy < cacheReVerify && cacheReVerify < cachePublish);
+});
+
+runAddedPins("redirect loop and HttpClient settings", () => {
+  const redirectLoopStart = releaseAssetsScript.indexOf("for ($redirect = 0; $redirect -le 5; $redirect++)");
+  const redirectLoopEnd = releaseAssetsScript.indexOf("throw 'Too many redirects downloading the pinned runtime Release asset.'");
+  const perHopAllowlist = releaseAssetsScript.indexOf("Assert-RuntimeReleaseUri -Uri $Uri", redirectLoopStart);
+  assert.ok(redirectLoopStart >= 0 && perHopAllowlist > redirectLoopStart && perHopAllowlist < redirectLoopEnd);
+  assert.match(releaseAssetsScript, /AllowAutoRedirect = \$false/u);
+  assert.match(releaseAssetsScript, /\$address\.UserName = ''; \$address\.Password = ''/u);
+  assert.match(releaseAssetsScript, /HTTPS_PROXY userinfo contains an invalid percent-escape/u);
+  assert.match(releaseAssetsScript, /\$client\.Timeout = \[TimeSpan\]::FromMinutes\(10\)/u);
+  assert.match(releaseAssetsScript, /if \(\$Direct\) \{\s*\$handler\.UseProxy = \$false/u);
+  assert.match(releaseAssetsScript, /-Direct:\(\$bypassed\)/u);
+  assert.match(releaseAssetsScript, /\$bypass = @\(Get-RuntimeReleaseBypassPatterns -Environment \$Environment\)/u);
+  assert.match(releaseAssetsScript, /\$proxy\.BypassList = \[string\[\]\]\$bypass/u);
+});
+
+runAddedPins("https proxy tunnel selection glue", () => {
+  const downloadFn = releaseAssetsScript.slice(
+    releaseAssetsScript.indexOf("function Write-RuntimeReleaseDownload"),
+    releaseAssetsScript.indexOf("function Connect-RuntimeReleaseTunnel"),
+  );
+  assert.match(downloadFn, /if \(Test-RuntimeReleaseUseTunnel -Proxy \$proxy -Bypassed \$bypassed\)/u);
+  assert.match(downloadFn, /Connect-RuntimeReleaseTunnel -Proxy \$proxy -Target \$Uri/u);
+  assert.match(downloadFn, /\$tunnel\.SendRequest\(/u);
+  const tunnelPredicate = releaseAssetsScript.slice(
+    releaseAssetsScript.indexOf("function Test-RuntimeReleaseUseTunnel"),
+    releaseAssetsScript.indexOf("function Get-ReleaseExtendedPath"),
+  );
+  assert.match(
+    tunnelPredicate,
+    /\$null -ne \$Proxy -and -not \$bypassed -and \[string\]\$Proxy\.Address\.Scheme -ceq 'https' -and \$PSMajorVersion -lt 6/u,
+  );
+  assert.match(packageJson.scripts["test:windows-runtime"], /windows_runtime_transport_behavior\.ps1/u);
+  assert.match(packageJson.scripts["test:windows-runtime"], /windows_runtime_release_behavior\.ps1/u);
+});
+
+runAddedPins("streaming body and C# tunnel safeguards", () => {
+  assert.match(runtimeReleaseBody, />= 2L \* 1024 \* 1024 \* 1024\)/u);
+  assert.match(runtimeReleaseBody, /input\.Dispose\(\);/u);
+  assert.match(runtimeReleaseBody, /expectedBytes - total \+ 1/u);
+  assert.match(runtimeReleaseBody, /Runtime Release body exceeds the locked size/u);
+  assert.match(runtimeReleaseBody, /Runtime Release body differs from the locked size/u);
+  assert.match(runtimeReleaseTunnel, /new SslStream\(connection\.GetStream\(\), false, proxyValidation\)/u);
+  assert.match(runtimeReleaseTunnel, /new SslStream\(proxyTls, false, targetValidation\)/u);
+  assert.match(runtimeReleaseTunnel, /Append\("CONNECT "\)\.Append\(authority\)/u);
+  assert.match(runtimeReleaseTunnel, /"Proxy-Authorization: Basic "/u);
+  assert.ok((runtimeReleaseTunnel.match(/SslProtocols\.Tls12/gu) || []).length >= 2);
+  assert.match(runtimeReleaseTunnel, /HeadLimitBytes = 64 \* 1024/u);
+  assert.match(runtimeReleaseTunnel, /code < 200 \|\| code >= 300/u);
+  assert.match(runtimeReleaseTunnel, /new TcpClient\(candidates\[index\]\.AddressFamily\)/u);
+  const sendRequestFn = runtimeReleaseTunnel.slice(
+    runtimeReleaseTunnel.indexOf("public int SendRequest"),
+    runtimeReleaseTunnel.indexOf("private int ParseResponseHead"),
+  );
+  assert.match(sendRequestFn, /cancellation\.Register\(delegate/u);
+  assert.match(sendRequestFn, /guard\.Dispose\(\)/u);
+  assert.match(sendRequestFn, /catch \(IOException\)[\s\S]*?cancellation\.ThrowIfCancellationRequested\(\);/u);
+});
 
 assert.match(runtimeWrapper, /runtime-descriptor\.json/);
 assert.match(runtimeWrapper, /cleanupLegacyWindowsNodeStaging/);
@@ -592,6 +757,14 @@ assert.doesNotMatch(
   /Write-Output "(?:Repaired|required|Created|Machine|\$Target)/iu,
   "preflight diagnostics must not contaminate PowerShell function return values",
 );
+runAddedPins("vcredist temp preflight module path", () => {
+  assert.match(
+    vcRedistTempPreflight,
+    /\$systemModulePath = Join-Path \$env:SystemRoot "System32\\WindowsPowerShell\\v1\.0\\Modules"/u,
+  );
+  assert.doesNotMatch(vcRedistTempPreflight, /Join-Path \$WindowsRoot "System32/u);
+});
+
 if (process.platform === "win32") {
   // Run the real script twice against a fake Windows root: the first run
   // creates the directories, the second must be idempotent. Machine-level
@@ -878,4 +1051,7 @@ assert.match(
   /build_required: \$\{\{ steps\.release\.outputs\.build_required \}\}/,
 );
 
+if (addedPinFailures.length > 0) {
+  throw new Error("Added Windows runtime pins failed:\n" + addedPinFailures.join("\n"));
+}
 console.log("Windows runtime packaging contract: ok");

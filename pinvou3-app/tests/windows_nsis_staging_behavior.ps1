@@ -1,0 +1,279 @@
+$ErrorActionPreference = "Stop"
+
+# Functional witness for long-path-aware repeat staging cleanup on the shipped
+# host: the node contract suite pins the source, and this suite runs the real
+# Clear-StagingTree against fixtures the old Remove-Item cleanup provably
+# cannot remove (deep past MAX_PATH, read-only, hidden, junctioned), twice in
+# a row, on the same Windows PowerShell the shipped pipeline entry points
+# spawn. Two consecutive collections must both succeed -- the pre-fix failure
+# mode left the root behind and made the next collection abort at the
+# fail-closed root-exists check.
+
+$appRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$stagingScriptPath = Join-Path $appRoot "src-tauri\packaging\windows\nsis\scripts\stage-resources.ps1"
+. $stagingScriptPath -ImportFunctionsOnly
+
+function Assert-True {
+  param([bool]$Condition, [string]$Message)
+  if (-not $Condition) {
+    throw $Message
+  }
+}
+
+$fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("pinvou-nsis-staging-behavior-" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $fixtureRoot -Force | Out-Null
+
+# The junction control points outside the tree: cleanup must delete the link
+# itself and never descend into its target.
+$canaryRoot = Join-Path $fixtureRoot "canary-target"
+New-Item -ItemType Directory -Path $canaryRoot -Force | Out-Null
+$canaryPath = Join-Path $canaryRoot "canary.txt"
+[System.IO.File]::WriteAllText($canaryPath, "must survive cleanup")
+
+function New-DeepStageFixture {
+  param([string]$Root)
+  # Grow segment-wise until the full path clears 300 characters: plain
+  # Remove-Item -Recurse fails past MAX_PATH (260) wherever the host's temp
+  # directory sits, and the deterministic >300 target keeps the witness valid
+  # on every runner.
+  $current = $Root
+  $segment = "collection-segment-" + ("d" * 24)
+  # The deep CREATION itself goes through the \?\ extended namespace:
+  # a plain New-Item/WriteAllText past MAX_PATH
+  # depends on the host's long-path opt-in and dies with
+  # DirectoryNotFoundException on stock Win10 hosts, before cleanup runs.
+  while ($current.Length -le 300) {
+    $current = Join-Path $current $segment
+    $null = [System.IO.Directory]::CreateDirectory((Get-StageExtendedPath $current))
+  }
+  # A deep leaf with a long name, made read-only like shipped payload files
+  # can be, plus a hidden marker at the root.
+  $longName = "leaf-" + ("f" * 100) + ".bin"
+  $leafPath = Join-Path $current $longName
+  [System.IO.File]::WriteAllText((Get-StageExtendedPath $leafPath), "deep leaf payload")
+  $leaf = [System.IO.FileInfo]::new((Get-StageExtendedPath $leafPath))
+  $leaf.IsReadOnly = $true
+  $hiddenPath = Join-Path $Root ".hidden-marker"
+  [System.IO.File]::WriteAllText($hiddenPath, "hidden")
+  $hidden = [System.IO.FileInfo]::new($hiddenPath)
+  $hidden.Attributes = $hidden.Attributes -bor [System.IO.FileAttributes]::Hidden
+  # A junction pointing outside the tree: cleanup must remove the link only.
+  $junctionPath = Join-Path $Root "linked-resources"
+  $null = New-Item -ItemType Junction -Path $junctionPath -Target $canaryRoot
+  return @{ RootPath = $Root; LeafPath = $leafPath; JunctionPath = $junctionPath }
+}
+
+try {
+  # Collection one.
+  $stageOne = New-DeepStageFixture -Root (Join-Path $fixtureRoot "nsis-stage-1")
+  Assert-True ($stageOne.LeafPath.Length -gt 300) "the deep fixture must clear MAX_PATH before cleanup runs"
+  Clear-StagingTree -Path $stageOne.RootPath
+  Assert-True (-not (Test-Path -LiteralPath $stageOne.RootPath)) "the first collection's deep staging tree must be removed (plain Remove-Item leaves it behind past MAX_PATH)"
+  Assert-True (Test-Path -LiteralPath $canaryPath) "cleanup must never follow a junction into its target"
+  Assert-True (-not (Test-Path -LiteralPath $stageOne.JunctionPath)) "the junction link itself must be removed with the tree"
+
+  # Collection two, then a repeat collection at the same path: the shipped
+  # shape is stage -> clear -> stage again into the same root.
+  $stageTwo = New-DeepStageFixture -Root (Join-Path $fixtureRoot "nsis-stage-2")
+  Clear-StagingTree -Path $stageTwo.RootPath
+  Assert-True (-not (Test-Path -LiteralPath $stageTwo.RootPath)) "the second collection's deep staging tree must be removed"
+
+  $stageThree = New-DeepStageFixture -Root $stageTwo.RootPath
+  # The >MAX_PATH leaf must be probed through the extended namespace too:
+  # a plain Test-Path is MAX_PATH-bound and reports the just-created leaf
+  # as missing on hosts without the long-path opt-in (the same host
+  # dependence the fixture creation had).
+  Assert-True ([System.IO.File]::Exists((Get-StageExtendedPath $stageThree.LeafPath))) "the repeat collection must rebuild into the cleared root"
+  Clear-StagingTree -Path $stageThree.RootPath
+  Assert-True (-not (Test-Path -LiteralPath $stageThree.RootPath)) "the repeat collection at the same path must clear again"
+
+  # An absent path is a no-op, matching the old SilentlyContinue semantics.
+  Clear-StagingTree -Path $stageThree.RootPath
+
+  # Child symbolic-link directory nested below a regular directory must be
+  # unlinked like any junction, never walked into.
+  $childLinkTree = Join-Path $fixtureRoot "child-symlink-tree"
+  $childSubDir = Join-Path $childLinkTree "nested/sub"
+  New-Item -ItemType Directory -Path $childSubDir -Force | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $childLinkTree "local.txt"), "staged")
+  $childSymlink = Join-Path $childSubDir "child-link"
+  $childLinkItemType = if ([System.IO.Path]::DirectorySeparatorChar -eq '\') { 'Junction' } else { 'SymbolicLink' }
+  New-Item -ItemType $childLinkItemType -Path $childSymlink -Target $canaryRoot -ErrorAction Stop | Out-Null
+  Clear-StagingTree -Path $childLinkTree
+  Assert-True (-not (Test-Path -LiteralPath $childLinkTree)) "tree with a nested child symlink directory must be removed"
+  Assert-True (Test-Path -LiteralPath $canaryPath) "child symlink directory must never be descended into during cleanup"
+  Assert-True ((Get-Content -LiteralPath $canaryPath -Raw) -eq "must survive cleanup") "canary target contents must stay intact"
+
+  # A staging ROOT that is itself a junction or symlink (a common cache
+  # redirection layout) must be unlinked without enumerating its target.
+  $rootTarget = Join-Path $fixtureRoot "root-link-target"
+  New-Item -ItemType Directory -Path (Join-Path $rootTarget "deep/sub") -Force | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $rootTarget "root-canary.txt"), "outside root canary")
+  [System.IO.File]::WriteAllText((Join-Path $rootTarget "deep/sub/deep-canary.txt"), "outside nested canary")
+  $rootCanaries = @(
+    (Join-Path $rootTarget "root-canary.txt"),
+    (Join-Path $rootTarget "deep/sub/deep-canary.txt")
+  )
+
+  $onWindowsHost = [System.IO.Path]::DirectorySeparatorChar -eq '\'
+  foreach ($linkKind in @("Junction", "SymbolicLink")) {
+    $rootLink = Join-Path $fixtureRoot ("root-link-" + $linkKind)
+    if ($linkKind -eq "SymbolicLink" -and $onWindowsHost) {
+      # Directory symlink creation on Windows needs Developer Mode/elevation;
+      # junction coverage above already exercises Windows root reparse points.
+      try {
+        New-Item -ItemType SymbolicLink -Path $rootLink -Target $rootTarget -ErrorAction Stop | Out-Null
+      } catch {
+        continue
+      }
+    } else {
+      New-Item -ItemType $linkKind -Path $rootLink -Target $rootTarget -ErrorAction Stop | Out-Null
+    }
+    $fixtureAttrs = [System.IO.DirectoryInfo]::new($rootLink).Attributes
+    Assert-True (($fixtureAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) "root $linkKind fixture must be a reparse point"
+    Clear-StagingTree -Path $rootLink
+    Assert-True (-not (Test-Path -LiteralPath $rootLink)) "root $linkKind must be unlinked by Clear-StagingTree"
+    foreach ($canary in $rootCanaries) {
+      Assert-True (Test-Path -LiteralPath $canary) "root $linkKind target files must survive link cleanup: $canary"
+    }
+  }
+
+  # A broken root link (target already gone) is still a reparse point and must
+  # not survive to confuse the caller's fail-closed root check or New-Item.
+  if (-not $onWindowsHost) {
+    $brokenRoot = Join-Path $fixtureRoot "broken-root-link"
+    New-Item -ItemType SymbolicLink -Path $brokenRoot -Target (Join-Path $fixtureRoot "does-not-exist-target") -ErrorAction Stop | Out-Null
+    Clear-StagingTree -Path $brokenRoot
+    $brokenLeftover = $false
+    try {
+      $leftoverAttrs = [System.IO.DirectoryInfo]::new($brokenRoot).Attributes
+      $brokenLeftover = ([int]$leftoverAttrs -ne -1)
+    } catch { $brokenLeftover = $false }
+    Assert-True (-not $brokenLeftover) "a broken root reparse-point link must be unlinked even though Test-Path follows targets"
+  }
+
+  # Robocopy exit-code boundary: 0-7 succeed (and do not leak $LASTEXITCODE),
+  # negative crash codes and >=8 fail, output capture survives, and a stale
+  # caller $LASTEXITCODE cannot leak into a fresh invocation.
+  $script:robocopyShimCode = 0
+  $script:robocopyShimSetCode = $true
+  $script:robocopyShimArgs = @()
+  function robocopy.exe {
+    $script:robocopyShimArgs = @($args)
+    foreach ($n in 1..8) { "robocopy-line-$n" }
+    if ($script:robocopyShimSetCode) {
+      $global:LASTEXITCODE = $script:robocopyShimCode
+    }
+  }
+  $copySource = Join-Path $fixtureRoot "copy-source"
+  $copyDest = Join-Path $fixtureRoot "copy-dest"
+  New-Item -ItemType Directory -Path $copySource -Force | Out-Null
+  try {
+    foreach ($okCode in @(0, 1, 3, 7)) {
+      $script:robocopyShimSetCode = $true
+      $script:robocopyShimCode = $okCode
+      $global:LASTEXITCODE = 9
+      Copy-DirectoryContents -Source ($copySource + '\') -Destination ($copyDest + '\')
+      Assert-True ($LASTEXITCODE -eq 0) "robocopy success code $okCode must not leak as a non-zero LASTEXITCODE"
+      Assert-True ($script:robocopyShimArgs -contains '/XJ') "robocopy invocation must keep /XJ so junctions are not copied/descended"
+      Assert-True (-not ($script:robocopyShimArgs[0].EndsWith('\') -or $script:robocopyShimArgs[0].EndsWith('/'))) "robocopy source trailing separator must be stripped"
+      Assert-True (-not ($script:robocopyShimArgs[1].EndsWith('\') -or $script:robocopyShimArgs[1].EndsWith('/'))) "robocopy destination trailing separator must be stripped"
+    }
+
+    # Stale exit code from an earlier native command with a shim/wrapper that
+    # never assigns LASTEXITCODE: pre-call reset must make this succeed.
+    $script:robocopyShimSetCode = $false
+    $global:LASTEXITCODE = 8
+    Copy-DirectoryContents -Source $copySource -Destination $copyDest
+    Assert-True ($LASTEXITCODE -eq 0) "stale prior LASTEXITCODE must be reset before invoking robocopy"
+
+    foreach ($failCode in @(-1073741510, -1, 8, 16)) {
+      $script:robocopyShimSetCode = $true
+      $script:robocopyShimCode = $failCode
+      $global:LASTEXITCODE = 0
+      $thrownMessage = $null
+      try {
+        Copy-DirectoryContents -Source $copySource -Destination $copyDest
+      } catch {
+        $thrownMessage = $_.Exception.Message
+      }
+      Assert-True ($null -ne $thrownMessage) "robocopy exit code $failCode must fail staging"
+      Assert-True ($thrownMessage -match [regex]::Escape("robocopy exit code $failCode")) "failure must report actual robocopy exit code $failCode, got: $thrownMessage"
+      Assert-True ($thrownMessage.Contains('robocopy-line-8') -and $thrownMessage.Contains('robocopy-line-4') -and -not $thrownMessage.Contains('robocopy-line-3')) "failure must include the last 5 output lines as its tail"
+    }
+  } finally {
+    Remove-Item -LiteralPath Function:\robocopy.exe -Force -ErrorAction SilentlyContinue
+    $global:LASTEXITCODE = 0
+  }
+
+  # End-to-end -ValidateOnly parse of a >2 MB NSIS manifest.json on the running
+  # PowerShell edition (PS 5.1 on Windows CI, pwsh locally). Proves the real
+  # ConvertFrom-Json path handles large staged inventories on every edition
+  # and that the catch blocks are only named failure guards, not size gates.
+  $sandboxTauri = Join-Path $fixtureRoot "sandbox\src-tauri"
+  $sandboxScriptDir = Join-Path $sandboxTauri "packaging\windows\nsis\scripts"
+  New-Item -ItemType Directory -Path $sandboxScriptDir -Force | Out-Null
+  $sandboxScript = Join-Path $sandboxScriptDir "stage-resources.ps1"
+  Copy-Item -LiteralPath $stagingScriptPath -Destination $sandboxScript -Force
+  Copy-Item -LiteralPath (Join-Path $appRoot "src-tauri\packaging\windows\nsis\installer-hooks.nsh") -Destination (Join-Path $sandboxTauri "packaging\windows\nsis\installer-hooks.nsh") -Force
+
+  $sandboxRelease = Join-Path $sandboxTauri "target\release"
+  $sandboxStage = Join-Path $sandboxRelease "nsis-stage"
+  $sandboxResources = Join-Path $sandboxStage "resources"
+  $sandboxVcRedistDir = Join-Path $sandboxTauri "target\windows-runtime\nsis\vc_redist"
+  New-Item -ItemType Directory -Path $sandboxResources -Force | Out-Null
+  New-Item -ItemType Directory -Path $sandboxVcRedistDir -Force | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $sandboxRelease "pinvou3-tauri.exe"), "stub")
+  [System.IO.File]::WriteAllText((Join-Path $sandboxVcRedistDir "VC_redist.x64.exe"), "stub")
+
+  $mappingSource = "target/windows-runtime/stage/expanded/node/"
+  $sandboxRelFiles = [System.Collections.Generic.List[string]]::new()
+  for ($d = 0; $d -lt 28; $d++) {
+    $dirName = "d" + $d.ToString("00") + "-" + ("s" * 170)
+    New-Item -ItemType Directory -Path (Join-Path (Join-Path $sandboxResources "res") $dirName) -Force | Out-Null
+    for ($f = 0; $f -lt 100; $f++) {
+      $index = $d * 100 + $f
+      $rel = "res/$dirName/file-$index-" + ("n" * 225) + ".txt"
+      $fullLeaf = Join-Path $sandboxResources $rel
+      [System.IO.File]::WriteAllText((Get-StageExtendedPath $fullLeaf), "x")
+      $sandboxRelFiles.Add($rel)
+    }
+  }
+  $sandboxStagingFiles = @($sandboxRelFiles)
+  $sandboxManifest = [ordered]@{
+    schemaVersion = 3
+    generatedAtUtc = [DateTime]::UtcNow.ToString("o")
+    appVersion = "0.0.0-test"
+    mainBinary = "target/release/pinvou3-tauri.exe"
+    installerHooks = "target/release/nsis-stage/installer-hooks.nsh"
+    resourceFileCount = $sandboxStagingFiles.Count
+    resourceBytes = [long]$sandboxStagingFiles.Count
+    mappings = @([ordered]@{ source = $mappingSource; files = $sandboxStagingFiles })
+    files = $sandboxStagingFiles
+  }
+  Write-Utf8WithoutBom -Path (Join-Path $sandboxStage "manifest.json") -Content ($sandboxManifest | ConvertTo-Json -Depth 8)
+  $sandboxManifestBytes = [long]([System.IO.FileInfo]::new((Join-Path $sandboxStage "manifest.json"))).Length
+  Assert-True ($sandboxManifestBytes -gt 2MB) "sandbox NSIS manifest.json fixture must exceed 2 MB, got $sandboxManifestBytes bytes"
+
+  $sandboxConfig = [ordered]@{
+    bundle = [ordered]@{
+      resources = [ordered]@{ $mappingSource = $null }
+      windows = [ordered]@{ nsis = [ordered]@{ installerHooks = "target/release/nsis-stage/installer-hooks.nsh" } }
+    }
+  }
+  Write-Utf8WithoutBom -Path (Join-Path $sandboxStage "tauri.nsis-stage.conf.json") -Content ($sandboxConfig | ConvertTo-Json -Depth 8)
+
+  $hostExe = (Get-Process -Id $PID).Path
+  $sandboxHooksPath = Join-Path $sandboxStage "installer-hooks.nsh"
+  & $hostExe -NoProfile -ExecutionPolicy Bypass -Command ". '$sandboxScript' -ImportFunctionsOnly; Write-Utf8WithoutBom -Path '$sandboxHooksPath' -Content (New-StagingInstallerHooksContent -StagedResourceBytes (Get-StagedResourceBytes))" | Out-Null
+  Assert-True ($LASTEXITCODE -eq 0) "sandbox expected installer hooks generation failed (exit $LASTEXITCODE)"
+
+  $validateOutput = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $sandboxScript -ValidateOnly
+  Assert-True ($LASTEXITCODE -eq 0) "stage-resources.ps1 -ValidateOnly must succeed on a >2 MB manifest.json ($sandboxManifestBytes bytes) under this PowerShell edition (exit $LASTEXITCODE): $validateOutput"
+  Assert-True ("$validateOutput" -match "Validated NSIS staging: 2800 resource files") "sandbox validation must report all 2800 staged files, got: $validateOutput"
+
+  Write-Host "Windows NSIS staging behavior: ok"
+} finally {
+  Clear-StagingTree -Path $fixtureRoot
+  Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
