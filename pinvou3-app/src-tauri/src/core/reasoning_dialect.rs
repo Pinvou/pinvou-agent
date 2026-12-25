@@ -224,7 +224,11 @@ pub fn reasoning_dialect_from_base_url(base_url: &str, model: &str) -> Reasoning
     } else if base_url_host_matches(base_url, DASHSCOPE_HOSTS) {
         ReasoningDialect::QwenEnableThinking
     } else if base_url_host_matches(base_url, KIMI_HOSTS) {
-        if kimi_supports_disabled_thinking(model) {
+        // Route-gated like the preset-driven lanes: the membership aliases
+        // (`kimi-for-coding` / `kimi-for-coding-highspeed`) only carry the
+        // disabled-thinking contract on the exact Kimi Code membership route,
+        // never on a direct Moonshot host or a neighboring Kimi-hosted path.
+        if kimi_supports_disabled_thinking_on_route(base_url, model) {
             ReasoningDialect::ThinkingDisabled
         } else {
             ReasoningDialect::None
@@ -405,12 +409,6 @@ mod tests {
         for base in [
             "https://api.kimi.com/coding/v1",
             "https://api.kimi.ai/coding/v1",
-            "https://api.kimi.ai/coding/v1/chat/completions",
-            "https://api.moonshot.ai/v1",
-            "https://api.moonshot.cn/v1",
-            "https://api.moonshot.ai",
-            "https://api.moonshot.cn//",
-            "https://moonshot.cn",
         ] {
             assert_eq!(
                 reasoning_dialect_from_base_url(base, "kimi-for-coding"),
@@ -421,6 +419,30 @@ mod tests {
                 reasoning_dialect_from_base_url(base, "k3"),
                 ReasoningDialect::None,
                 "{base}: direct kimi-k3 and K3.1 are always-thinking; membership k3/k3-256k route engine off to non-thinking K2.8 Preview, conservatively excluded here"
+            );
+        }
+        // Route-gated like the preset-driven lanes: direct Moonshot hosts and
+        // neighboring Kimi-hosted paths must not disable thinking for
+        // membership ids through the URL-sniff fallback (those ids only carry
+        // the contract on the exact Kimi Code membership route; the same gate
+        // `kimi_supports_disabled_thinking_on_route` applies).
+        for base in [
+            "https://api.moonshot.ai/v1",
+            "https://api.moonshot.cn/v1",
+            "https://api.moonshot.ai",
+            "https://api.moonshot.cn//",
+            "https://moonshot.cn",
+            "https://api.kimi.ai/coding/v1/chat/completions",
+        ] {
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, "kimi-for-coding"),
+                ReasoningDialect::None,
+                "{base}: membership aliases must not disable thinking off the exact Kimi Code route"
+            );
+            assert_eq!(
+                reasoning_dialect_from_base_url(base, "k3"),
+                ReasoningDialect::None,
+                "{base}: always-thinking k3 must not disable"
             );
         }
     }
@@ -528,13 +550,25 @@ mod tests {
             "https://api.moonshot.cn./v1",
             &["moonshot.cn"]
         ));
+        // The root-dot host still sniffs as the Kimi family (model-only
+        // contract applies), but the membership alias is route-gated: the
+        // root-dot authority is not an exact first-party route, so it must not
+        // disable thinking.
+        assert_eq!(
+            reasoning_dialect_from_base_url("https://api.moonshot.cn./v1", "kimi-k2.6"),
+            ReasoningDialect::ThinkingDisabled
+        );
         assert_eq!(
             reasoning_dialect_from_base_url("https://api.moonshot.cn./v1", "kimi-for-coding"),
+            ReasoningDialect::None
+        );
+        assert_eq!(
+            reasoning_dialect_from_base_url("https://api.kimi.ai./coding/v1", "kimi-k2.6"),
             ReasoningDialect::ThinkingDisabled
         );
         assert_eq!(
             reasoning_dialect_from_base_url("https://api.kimi.ai./coding/v1", "kimi-for-coding"),
-            ReasoningDialect::ThinkingDisabled
+            ReasoningDialect::None
         );
         assert_eq!(
             base_url_host("https://api.moonshot.cn../v1").as_deref(),
