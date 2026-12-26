@@ -584,35 +584,42 @@ const fpWebBridge = fs.readFileSync(path.join(bridgeDir, 'web', 'bridge.js'), 'u
 const fpSharedHelpers = fs.readFileSync(path.join(here, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8').replace(/\r\n/g, '\n');
 
 // tauri: authoritative convergence + read fallbacks.
-assert.match(fpTauriBridge, /mode: st\.mode \|\| "auto"/,
-  'tauri authoritative fallback must display auto for a missing mode');
+assert.match(fpTauriBridge, /mode: \["plan", "auto", "yolo"\]\.includes\(st\.mode\) \? st\.mode : null/,
+  'tauri authoritative fallback must leave a missing mode unconfirmed');
 assert.doesNotMatch(fpTauriBridge, /st\.mode \|\| "yolo"/,
   'tauri authoritative fallback must never fall back to yolo');
 assert.match(fpTauriBridge, /modeState: \{ mode: "auto" \}/,
   'tauri freshBuffer must initialize the generic default as auto');
-assert.match(fpTauriInteraction, /mode: ms\.mode \|\| "auto"/,
-  'tauri interaction read fallback must display auto');
+assert.match(fpTauriInteraction, /mode: \["plan", "auto", "yolo"\]\.includes\(ms\.mode\) \? ms\.mode : null/,
+  'tauri interaction read failure must leave active mode unconfirmed');
 assert.doesNotMatch(fpTauriInteraction, /ms\.mode \|\| "yolo"/,
   'tauri interaction read fallback must never fall back to yolo');
-assert.match(fpTauriInteraction, /\{ mode: "auto", multiAgent: false, askOnGuardrail: true \}/,
-  'tauri interaction absence fallback must be the auto shape');
+assert.match(fpTauriInteraction, /state\.modeState = \{ \.\.\.state\.modeState, mode: null \}/,
+  'tauri interaction failed read clears only the unconfirmed mode');
 
 // web: bootstrap restore, syncModeState catch, mapModeState, authoritative convergence.
-assert.match(fpWebBridge, /: \{ mode: "auto", multiAgent: false, askOnGuardrail: true \}/,
-  'web bootstrap absence fallback must be the auto shape');
-assert.match(fpWebBridge, /mode: \(ms && ms\.mode\) \|\| "auto"/,
-  'web mapModeState fallback must display auto');
-assert.match(fpWebBridge, /mode: st\.mode \|\| "auto"/,
-  'web authoritative convergence fallback must display auto');
+assert.match(fpWebBridge, /state\.modeState = mapModeState\(mode\.ok \? mode\.value : null\)/,
+  'web bootstrap must use the authoritative mapper for unknown modes');
+assert.match(fpWebBridge, /function confirmedWebMode\(mode\) \{\s*return \["plan", "auto", "yolo"\]\.includes\(mode\) \? mode : null;/,
+  'web mode mapper must leave an unknown mode unconfirmed');
+assert.match(fpWebBridge, /mode: confirmedWebMode\(ms\?\.mode\)/,
+  'web read must use the authoritative mode mapper');
+assert.match(fpWebBridge, /mode: confirmedWebMode\(st\.mode\)/,
+  'web authoritative events must use the same mode mapper');
 assert.doesNotMatch(fpWebBridge, /\(ms && ms\.mode\) \|\| "yolo"/,
   'web mapModeState fallback must never fall back to yolo');
 assert.doesNotMatch(fpWebBridge, /st\.mode \|\| "yolo"/,
   'web authoritative convergence fallback must never fall back to yolo');
 
-// shared: freshBuffer generic default is auto (the draft override remains
-// load-bearing — lane defaults may legitimately be plan/yolo).
-assert.match(fpSharedHelpers, /modeState: \{ mode: "auto" \}/,
-  'shared freshBuffer generic default must be auto');
+// The shared default remains auto for legacy callers; desktop sessions
+// start with an unconfirmed mode until native hydration completes.
+const fpTauriSessions = fs.readFileSync(path.join(bridgeDir, 'tauri', 'bridge', 'sessions.js'), 'utf8');
+assert.match(fpSharedHelpers, /initialSessionMode = "auto"/,
+  'shared freshBuffer generic default must remain auto');
+assert.match(fpSharedHelpers, /modeState: \{ mode: initialSessionMode \}/,
+  'shared freshBuffer must apply the lane initial mode');
+assert.match(fpTauriSessions, /create\("tauriSessions", \{ initialSessionMode: null,/,
+  'desktop session buffers must wait for native mode hydration');
 
 // ── round-11: pin gaps closed by the fresh-review mutation probes ──────────────
 // 1) tauri unbound-draft landing fallback: flipping `boundDraft ? "plan" : "auto"`
@@ -730,7 +737,7 @@ function bootGateHarness() {
   const script = [
     extractGateFunction(src, 'async function resolveBindingForGate(sid)'),
     extractGateFunction(src, 'async function chatYoloGateAllows(gateSid, action)'),
-    extractGateFunction(src, 'async function handleModeChipSwitch(target, { isPlan } = {})'),
+    extractGateFunction(src, 'async function handleModeChipSwitch(target, { isPlan, reconfirm } = {})'),
     'globalThis.__gate = { chatYoloGateAllows, handleModeChipSwitch };',
   ].join('\n');
   vm.runInContext(script, context, { filename: 'ChatView.jsx#yolo-gate' });

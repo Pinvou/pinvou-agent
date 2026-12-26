@@ -1519,10 +1519,10 @@ try {
     // Web 端无法完成的流程）。
     assert.match(web, /invoke\("get_mode_state", \{ sessionId: sid \}\)/,
       'web 发送受理前必须解析会话姿态');
-    assert.match(web, /let modeState = await invoke\("get_mode_state", \{ sessionId: sid \}\)\.catch\(function \(\) \{ return null; \}\);\s*\n\s*if \(!modeState\) \{\s*\n\s*modeState = await invoke\("get_mode_state"/,
+    assert.match(web, /let modeState = await invoke\("get_mode_state", \{ sessionId: sid \}\)\.catch\(function \(\) \{ return null; \}\);\s*\n\s*if \(!confirmedWebMode\(modeState\?\.mode\)\) \{\s*\n\s*modeState = await invoke\("get_mode_state"/,
       '姿态查找失败必须先即时重试一次（瞬态远程 RPC 失败是常态）');
-    assert.match(web, /if \(!modeState\) \{\s*\n\s*webPostureUnknownAndThrow\(sid\);\s*\n\s*\}\s*\n\s*if \(modeState\.mode === "auto"\)/,
-      '重试后仍未知必须受理前 fail-closed 拒绝（webPostureUnknown 可重试文案），Auto 门检在非空 modeState 上进行');
+    assert.match(web, /if \(!confirmedWebMode\(modeState\?\.mode\)\) \{\s*\n\s*webPostureUnknownAndThrow\(sid\);\s*\n\s*\}\s*\n\s*if \(modeState\.mode === "auto"\)/,
+      '重试后模式仍未知必须受理前 fail-closed 拒绝（webPostureUnknown 可重试文案），Auto 门检在有效 modeState 上进行');
     assert.match(web, /modeState\.mode === "auto"[\s\S]{0,120}webAutoNoticeAndThrow\(sid\);/,
       'Auto 姿态必须在受理前显式拒绝（经共享拒绝助手，webAutoSendBlocked 三语文案）');
     assert.match(web, /function webPostureUnknownAndThrow\(sid\) \{[\s\S]{0,400}?addSystemItem\(bt\("webPostureUnknown"\)\);[\s\S]{0,200}?throw new Error\(bt\("webPostureUnknown"\)\);/,
@@ -1581,7 +1581,7 @@ try {
       '回读也失败（会话已删/桥断）必须保持朴素失败文案——不得伪称已生效');
     assert.match(sharedBase, /const effectiveMode = currentMode && \(currentMode\.mode \|\| "auto"\);\s*\n\s*const rejectionProven = preMode != null && requestedMode != null &&\s*\n\s*requestedMode !== preMode && effectiveMode === preMode;\s*\n\s*if \(rejectionProven\) \{[\s\S]{0,400}?modeSyncUnresolvedSids\.delete\(sid\);\s*\n\s*modeSyncUnresolvedArmedBy\.delete\(sid\);\s*\n\s*\}\s*\n\s*addSystemItemFor\(sid, failCopy \+ error\);\s*\n\s*return;\s*\n\s*\}\s*\n\s*if \(effectiveMode === preMode\) \{/,
       'pre-write 拒绝判别（review P2+same-mode 对照）：仅当回读等于派发前模式且请求目标不同 ⇒ 命令在落地前被拒——朴素失败文案、不伪称已生效、仅解除本次武装的编辑守卫；same-mode/未钉目标的等值回读不得解除守卫（写可能已落地而发布失败）');
-    assert.match(sharedBase, /if \(!settleModeSwitchSuccess\(sid, switchAttempt\)\) \{ notify\(\); return; \}[\s\S]{0,200}?applyAuthoritativeModeState\(sid, st\);[\s\S]{0,300}?\} catch \(e\) \{ await handleModeSwitchFailure\(sid, e, bt\("switchModeFailed"\), switchAttempt, preSwitchMode, "plan"\); \}/,
+    assert.match(sharedBase, /if \(!settleModeSwitchSuccess\(sid, switchAttempt\)\) \{ notify\(\); return; \}[\s\S]{0,200}?applyAuthoritativeModeState\(sid, st, "plan"\);[\s\S]{0,300}?\} catch \(e\) \{ await handleModeSwitchFailure\(sid, e, bt\("switchModeFailed"\), switchAttempt, preSwitchMode, "plan"\); \}/,
       '共享 setPlanModeNext 成功臂必须先取结算受理门再投影/落注记（陈旧成功零效果）,失败臂携带派发前模式供拒绝判别');
     for (const [laneName, laneSource] of [
       ['tauri', tauriInteraction],
@@ -1608,7 +1608,7 @@ try {
     }
     assert.match(web, /\} catch \(laneModeError\) \{[\s\S]{0,400}?await pinvouSharedweb\(\)\.handleModeSwitchFailure\(meta\.id, laneModeError, bt\("switchModeFailed"\), laneAttempt, lanePreMode, laneDefault\);/,
       'web lane-default 物化的切换失败臂同样必须收敛并携带派发前模式与请求目标');
-    assert.match(sharedBase, /async function exitPlanToYolo\(targetSessionId\) \{[\s\S]{0,900}?const switchAttempt = beginModeSwitchAttempt\(\);[\s\S]{0,700}?if \(!settleModeSwitchSuccess\(sid, switchAttempt\)\) \{ notify\(\); return; \}[\s\S]{0,400}?await handleModeSwitchFailure\(sid, e, bt\("exitPlanFailed"\), switchAttempt, preSwitchMode, "yolo"\); \}/,
+    assert.match(sharedBase, /async function exitPlanToYolo\(targetSessionId, options\) \{[\s\S]{0,900}?const switchAttempt = beginModeSwitchAttempt\(\);[\s\S]{0,700}?if \(!settleModeSwitchSuccess\(sid, switchAttempt\)\) \{ notify\(\); return; \}[\s\S]{0,400}?await handleModeSwitchFailure\(sid, e, bt\("exitPlanFailed"\), switchAttempt, preSwitchMode, "yolo"\); \}/,
       '共享 exitPlanToYolo（main 收编位置）必须携带完整派发序栅栏+结算受理门+pre-write 拒绝判别机器（attempt 分配不再收 sid——死 Map 移除）');
     assert.match(web, /lane 只保留转发壳[\s\S]{0,200}?async function discardPlan\(itemId, planId\) \{ return pinvouSharedweb\(\)\.discardPlan/,
       'web lane 对 discardPlan/exitPlanToYolo 只保留转发壳（实现统一在共享基座）');

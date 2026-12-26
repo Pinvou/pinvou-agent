@@ -112,6 +112,39 @@ async function primeSessionA(rt) {
 
 const tick = () => new Promise(r => { setTimeout(r, 0); });
 
+test('web explicitly rejects desktop mode-bound shared operations without sending or cancelling', async () => {
+  const rt = bootWebBridge();
+  await primeSessionA(rt);
+  let rpcCalls = 0;
+  for (const command of ['get_mode_state', 'web_access_chat', 'exit_plan_to_yolo', 'cancel_generation']) {
+    rt.setHandler(command, () => { rpcCalls++; return Promise.resolve({}); });
+  }
+  await assert.rejects(rt.flat.sendMessageToSession('chat-a', 'bound reply', null, 'plan'), /web_mode_binding_unsupported/);
+  await assert.rejects(rt.flat.resolvePinvouReview({}, [], 'plan'), /web_mode_binding_unsupported/);
+  await assert.rejects(rt.flat.exitPlanToYolo('chat-a', { resumeQueued: true }), /web_mode_binding_unsupported/);
+  assert.equal(rpcCalls, 0);
+  assert.equal(rt.view().queued.length, 0);
+});
+
+test('web keeps an unrecognized authoritative mode unconfirmed and fails admission closed', async () => {
+  const rt = bootWebBridge();
+  await primeSessionA(rt);
+  rt.emit('chat:mode_changed', { session_id: 'chat-a', mode: 'future-mode' });
+  await tick();
+  assert.equal(rt.view().modeState.mode, null);
+  let lookups = 0;
+  let sendCalls = 0;
+  rt.setHandler('get_mode_state', () => {
+    lookups++;
+    return Promise.resolve({ mode: 'future-mode' });
+  });
+  rt.setHandler('web_access_chat', () => { sendCalls++; return Promise.resolve({}); });
+  const result = await rt.flat.sendMessageToSession('chat-a', 'retry after mode is known');
+  assert.equal((await result.completion).ok, false);
+  assert.equal(lookups, 2);
+  assert.equal(sendCalls, 0);
+});
+
 test('web 排队受理 FIFO：姿态门在途窗口内的重入触发不得越过队首', async () => {
   const rt = bootWebBridge();
   await primeSessionA(rt);
@@ -1515,7 +1548,7 @@ const sharedStripped = readSharedHelpers()
   .replace(/\/\*[\s\S]*?\*\//g, ' ')
   .replace(/\/\/[^\n]*/g, ' ');
 assert.equal(
-  (sharedStripped.match(/try \{\s*notify\(\);\s*\} catch \{/g) || []).length,
+  (sharedStripped.match(/function notifyContained\(\) \{\s*try \{\s*notify\(\);\s*\} catch \{/g) || []).length,
   1,
   '共享体 notifyContained 必须以 try/catch 收容订阅者异常（round-34 M2）'
 );

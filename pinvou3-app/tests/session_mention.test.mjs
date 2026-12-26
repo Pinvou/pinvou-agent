@@ -1340,7 +1340,7 @@ test('secondary send surfaces ride the composer refs (welcome card / plan option
       stashSessionMentionDraft,
       restoreSessionMentionDraft,
       sessionRefs: REFS,
-      sendChatMessage: async (outgoing) => { calls.sent.push(outgoing); return accepted; },
+      sendChatMessage: async (outgoing, options) => { calls.sent.push(outgoing); calls.recoveryText = options?.unsentDraftText; return accepted; },
       setSessionRefs: (value) => { live.refs = typeof value === 'function' ? value(live.refs) : value; },
       console,
     };
@@ -1352,6 +1352,7 @@ test('secondary send surfaces ride the composer refs (welcome card / plan option
     const verdict = await sandbox.sendWithSessionRefs('总结一下当前进度');
     assert.equal(verdict, true);
     assert.equal(calls.sent[0], buildSessionMentionBlock(REFS) + '总结一下当前进度');
+    assert.equal(calls.recoveryText, '总结一下当前进度');
     assert.deepEqual([...live.refs], [], 'an accepted secondary send consumes the serialized refs');
   }
   {
@@ -1756,7 +1757,7 @@ test('steer-loss branches route the notice on the restore verdict (round-8 M1)',
   assert.match(chatSource, /addSystemItem\("⚠️ " \+ bt\(restored \? "steerFailed" : refsOnlyKey\)\)/);
   // Watchdog withdraw timeout/err/not_pending: chip dropped, never degraded
   // into an auto-resend, refs-only reports the unconfirmed variant.
-  assert.match(chatSource, /q\.splice\(q\.indexOf\(item\), 1\);\s*\n\s*restoreSteerWithNotice\(sid, item\.text, "steerFailedUnconfirmed"\);/);
+  assert.match(chatSource, /liveQueue\.splice\(liveQueue\.indexOf\(item\), 1\);\s*\n\s*restoreSteerWithNotice\(sid, item\.text, "steerFailedUnconfirmed"\);/);
   // Outcome-reconcile expiry routes through the same helper.
   assert.match(chatSource, /restoreSteerWithNotice\(sid, text, "steerFailedUnconfirmed"\);\s*\}\);\s*function clearOutcomeReconcileWatchdog/);
   // detachQueuedForMutation settlement timeout (limbo → unconfirmed) and
@@ -1810,10 +1811,16 @@ test('pre-dispatch abandon paths resolve on the restore verdict (round-8 M1)', (
   // Switch-path abandons: refs-only resolves false so the caller keeps the
   // chips armed (four tauri sites, two web sites — each lane routes through
   // one abandonToOwnSession helper that owns the verdict-shaped return).
-  assert.equal((chatSource.match(/return abandonToOwnSession\(\);/g) || []).length, 4);
-  assert.equal((webSource.match(/return abandonToOwnSession\(\);/g) || []).length, 2);
-  assert.match(chatSource, /function abandonToOwnSession\(\) \{\s*abandonPreparedAttachments\(\);\s*return restoreSteerText\(sid, text\) \? "restored" : false;/);
-  assert.match(webSource, /function abandonToOwnSession\(\) \{\s*return restoreComposerText\(sid, text\) \? "restored" : false;/);
+  // Late Web rejection is covered in session_nav_race_web.test.mjs.
+  const admissionStart = webSource.indexOf('accepted = await doSendFor(');
+  assert.ok(admissionStart > 0);
+  const webBeforeAdmission = webSource.slice(0, admissionStart);
+  assert.equal((chatSource.match(/return abandonToOwnSession\(\);/g) || []).length, 5);
+  assert.equal((webSource.match(/return abandonToOwnSession\(\);/g) || []).length, 3);
+  assert.equal((chatSource.match(/if \(composerSource\.deleted \|\| state\.activeSessionId !== sid\) \{\s*return abandonToOwnSession\(\);/g) || []).length, 4);
+  assert.equal((webBeforeAdmission.match(/if \(composerSource\.deleted \|\| state\.activeSessionId !== sid\) \{\s*(?:(?:\/\/[^\n]*)\n\s*)*return abandonToOwnSession\(\);/g) || []).length, 2);
+  assert.match(chatSource, /function abandonToOwnSession\(\) \{\s*abandonPreparedAttachments\(\);\s*if \(options\?\.restoreToDraft === false\) return false;\s*if \(!composerSource\.deleted && restoreSteerText\(sid, text\)\) return "restored";\s*return retainComposerUnsentDraft\(text, options\) \? "restored" : false;/);
+  assert.match(webSource, /function abandonToOwnSession\(\) \{\s*if \(options\?\.restoreToDraft === false\) return false;\s*if \(!composerSource\.deleted && restoreComposerText\(sid, text\)\) return "restored";\s*return retainComposerUnsentDraft\(text, options\) \? "restored" : false;/);
   // Materialize abort: the scoped recovery restores the stripped body, and
   // a refs-only message (nothing restorable) resolves "restored" as well —
   // the abort semantics are unchanged and the caller's failure tail needs
@@ -3054,6 +3061,8 @@ test('an unmounted-window materialization is recorded by the send closure; the f
   refsRef.current = [...REFS];
   let sawPendingAtDispatch = false;
   const sendSandbox = {
+    activeSessionIdRef: { current: null },
+    draftEpochRef: { current: 3 },
     mentionDraftKeyRef: keyRef,
     sessionMentionEnabledRef: { current: true },
     mentionPendingDraftSendsRef: pendingDraftSends,
@@ -3233,7 +3242,7 @@ test('the plain send lane carries a real meta object through the whole funnel: t
   const handleSendFn = extractChatViewFunction('async function handleSend()');
   const recordFn = extractChatViewFunction('const recordSendMaterialization = (draftKey, meta) => {');
   const sendChatMessageFn = extractChatViewFunction('const sendChatMessage = useCallback(async (text, voiceContext) => {');
-  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner) => {');
+  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner, unsentDraftReservation, unsentDraftText) => {');
   const scrubKeys = () => {
     for (const key of ['draft:3', 'session:NEW']) {
       clearDraftMaterialization(key);
@@ -3274,8 +3283,10 @@ test('the plain send lane carries a real meta object through the whole funnel: t
     };
     const draftCleanup = runEffect({ activeSessionId: null, draftEpoch: 3 });
     refsRef.current = [...REFS];
+    const inputTextRef = { current: '正文' };
     const sandbox = {
       // settle tail + closure recording + both funnel layers
+      composerMode: 'yolo',
       mentionDraftKeyRef: keyRef,
       sessionMentionEnabledRef: { current: true },
       mentionPendingDraftSendsRef: pendingDraftSends,
@@ -3283,9 +3294,9 @@ test('the plain send lane carries a real meta object through the whole funnel: t
       canSend: true,
       chatVoice: null,
       inputText: '正文',
-      inputTextRef: { current: '正文' },
+      inputTextRef,
       constrainChatInput: (value) => ({ text: value, truncated: false }),
-      setInputText: (value) => { observed.textRestores.push(value); },
+      setInputText: (value) => { inputTextRef.current = value; observed.textRestores.push(value); },
       sessionMentionEnabled: true,
       buildSessionMentionBlock,
       dedupeSessionRefs,
@@ -3319,6 +3330,7 @@ test('the plain send lane carries a real meta object through the whole funnel: t
       setSceneStatusForSession: () => {},
       resolveSendCapabilityStatus: () => null,
       activeSessionId: null,
+      draftEpoch: 3,
       pendingModeScopeMigrationRef: { current: null },
       pinvouModeStateRef: { current: null },
       activeSessionIdRef: { current: null },
@@ -3385,7 +3397,7 @@ test('the plain send lane carries a real meta object through the whole funnel: t
     );
     assert.deepEqual(restoreSessionMentionDraft('draft:3'), []);
     // handleSend owns the text back on false (empty-vs-typed restore)
-    assert.ok(funnel.observed.prefills.includes('正文'), 'the caller-owned text recovery fires on false');
+    assert.ok(funnel.observed.textRestores.includes('正文'), 'the caller-owned text recovery fires on false');
     scrubKeys();
   }
 
@@ -3408,6 +3420,29 @@ test('the plain send lane carries a real meta object through the whole funnel: t
     assert.equal(materializationCarry('draft:3'), null, 'the entry settles');
     assert.ok(!funnel.observed.textRestores.includes('正文'), 'no composer re-restore: the bridge already placed the text');
     assert.equal(funnel.observed.prefills.length, 0, 'no prefill either');
+    scrubKeys();
+  }
+
+  // A completed preflight cannot use another conversation's composer after navigation.
+  {
+    const funnel = makeFunnel(true, null);
+    const { sandbox, observed } = funnel;
+    let active = { activeSessionId: null, draftEpoch: 3 };
+    let finishPreflight;
+    const recovery = [];
+    sandbox.bridge.state = { get: () => active };
+    sandbox.bridge.chat.retainUnsentDraft = text => { recovery.push(splitSessionMentionBlock(text).text); return true; };
+    sandbox.runSharedWelcomeOptIn = () => new Promise(resolve => { finishPreflight = resolve; });
+    const send = sandbox.handleSend();
+    active = { activeSessionId: 'OTHER', draftEpoch: 4 };
+    sandbox.activeSessionIdRef.current = 'OTHER';
+    sandbox.draftEpochRef.current = 4;
+    sandbox.inputTextRef.current = 'destination text';
+    finishPreflight({});
+    await send;
+    assert.equal(observed.plainMetaObject, null, 'the new conversation must not receive the request');
+    assert.deepEqual(recovery, ['正文']);
+    assert.equal(sandbox.inputTextRef.current, 'destination text');
     scrubKeys();
   }
 });
@@ -3536,7 +3571,7 @@ test('an accepted send settling while unmounted keeps the carry in the stash (ro
   const handleSendFn = extractChatViewFunction('async function handleSend()');
   const recordFn = extractChatViewFunction('const recordSendMaterialization = (draftKey, meta) => {');
   const sendChatMessageFn = extractChatViewFunction('const sendChatMessage = useCallback(async (text, voiceContext) => {');
-  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner) => {');
+  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner, unsentDraftReservation, unsentDraftText) => {');
   const store = recordingDraftStore();
   const keyRef = { current: null };
   const refsRef = { current: [] };
@@ -3578,6 +3613,7 @@ test('an accepted send settling while unmounted keeps the carry in the stash (ro
   const draftCleanup = runEffect({ activeSessionId: null, draftEpoch: 3 });
   refsRef.current = [...REFS];
   const sandbox = {
+    composerMode: 'yolo',
     mentionDraftKeyRef: keyRef,
     sessionMentionEnabledRef: { current: true },
     mentionPendingDraftSendsRef: pendingDraftSends,
@@ -3828,7 +3864,7 @@ test('mid-await navigation then a committed create re-records the ledger target;
   const handleSendFn = extractChatViewFunction('async function handleSend()');
   const recordFn = extractChatViewFunction('const recordSendMaterialization = (draftKey, meta) => {');
   const sendChatMessageFn = extractChatViewFunction('const sendChatMessage = useCallback(async (text, voiceContext) => {');
-  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner) => {');
+  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner, unsentDraftReservation, unsentDraftText) => {');
   const store = recordingDraftStore();
   const keyRef = { current: null };
   const refsRef = { current: [] };
@@ -3870,6 +3906,7 @@ test('mid-await navigation then a committed create re-records the ledger target;
   refsRef.current = [...REFS];
   const liveApplied = [];
   const sandbox = {
+    composerMode: 'yolo',
     mentionDraftKeyRef: keyRef,
     sessionMentionEnabledRef: { current: true },
     mentionPendingDraftSendsRef: pendingDraftSends,
@@ -3981,7 +4018,7 @@ test('a reported-less failure after mid-await navigation keeps the chips on the 
   const handleSendFn = extractChatViewFunction('async function handleSend()');
   const recordFn = extractChatViewFunction('const recordSendMaterialization = (draftKey, meta) => {');
   const sendChatMessageFn = extractChatViewFunction('const sendChatMessage = useCallback(async (text, voiceContext) => {');
-  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner) => {');
+  const dispatchFn = extractChatViewFunction('const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner, unsentDraftReservation, unsentDraftText) => {');
   const store = recordingDraftStore();
   const keyRef = { current: null };
   const refsRef = { current: [] };
@@ -4022,6 +4059,7 @@ test('a reported-less failure after mid-await navigation keeps the chips on the 
   refsRef.current = [...REFS];
   const liveApplied = [];
   const sandbox = {
+    composerMode: 'yolo',
     mentionDraftKeyRef: keyRef,
     sessionMentionEnabledRef: { current: true },
     mentionPendingDraftSendsRef: pendingDraftSends,

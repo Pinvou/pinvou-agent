@@ -10,7 +10,7 @@
 
 let pinvouSharedwebCache = null;
 function pinvouSharedweb() {
-  if (!pinvouSharedwebCache) pinvouSharedwebCache = window.PinvouBridgeShared.create("web", { state, BT_TABLE: { get value() { return BT_TABLE; } }, PINVOU_SCENE_EVENTS_STORAGE_PREFIX: { get value() { return PINVOU_SCENE_EVENTS_STORAGE_PREFIX; } }, invoke, sessionStates: { get value() { return sessionStates; } }, restoreEvictedSessionDraft, sessionBufferTouchClock: { get value() { return sessionBufferTouchClock; }, set value(v) { sessionBufferTouchClock = v; } }, pruneScheduledSessionBuffers, pruneSessionBuffers, scheduledRunSessionOwners: { get value() { return scheduledRunSessionOwners; } }, scheduledRunOwnerTouchClock: { get value() { return scheduledRunOwnerTouchClock; }, set value(v) { scheduledRunOwnerTouchClock = v; } }, MAX_SCHEDULED_RUN_SESSION_OWNERS: { get value() { return MAX_SCHEDULED_RUN_SESSION_OWNERS; } }, recordAuthoritySyncDiagnostic, runSyncOnSession, notify, SCHEDULED_TEMPLATE_SOURCE_STORAGE_KEY, scheduledTaskTemplateSources: { get value() { return scheduledTaskTemplateSources; } }, persistScheduledTaskTemplateSources, scheduledTaskRequestTokens: { get value() { return scheduledTaskRequestTokens; } }, scheduledTaskRefreshInFlight: { get value() { return scheduledTaskRefreshInFlight; }, set value(v) { scheduledTaskRefreshInFlight = v; } }, scheduledRecentRunsRequestToken: { get value() { return scheduledRecentRunsRequestToken; }, set value(v) { scheduledRecentRunsRequestToken = v; } }, scheduledRunEventRefreshTimer: { get value() { return scheduledRunEventRefreshTimer; }, set value(v) { scheduledRunEventRefreshTimer = v; } }, scheduledTaskPendingLoads: { get value() { return scheduledTaskPendingLoads; } }, scheduledTaskSelectionGeneration: { get value() { return scheduledTaskSelectionGeneration; }, set value(v) { scheduledTaskSelectionGeneration = v; } }, scheduledRunShortcutRefreshes: { get value() { return scheduledRunShortcutRefreshes; } }, SCHEDULED_LINK_POLL_DEADLINE_MS: { get value() { return SCHEDULED_LINK_POLL_DEADLINE_MS; } }, SCHEDULED_LINK_POLL_FAST_ATTEMPTS: { get value() { return SCHEDULED_LINK_POLL_FAST_ATTEMPTS; } }, SCHEDULED_LINK_POLL_FAST_MS: { get value() { return SCHEDULED_LINK_POLL_FAST_MS; } }, SCHEDULED_LINK_POLL_SLOW_MS: { get value() { return SCHEDULED_LINK_POLL_SLOW_MS; } }, scheduledTaskBackendInput, forgetScheduledTaskTemplateSource, scheduledTaskAutoCreateSeq: { get value() { return scheduledTaskAutoCreateSeq; }, set value(v) { scheduledTaskAutoCreateSeq = v; } }, scheduledTaskAutoCreateInFlight: { get value() { return scheduledTaskAutoCreateInFlight; } }, personaSyncSeq: { get value() { return personaSyncSeq; }, set value(v) { personaSyncSeq = v; } }, addChatItem, candidateCardPatcher: patchItemByIdFor, enterDraft, evictedSessionDrafts: { get value() { return evictedSessionDrafts; } }, MAX_EVICTED_SESSION_DRAFT_CHARS: { get value() { return MAX_EVICTED_SESSION_DRAFT_CHARS; } }, MAX_EVICTED_SESSION_DRAFTS: { get value() { return MAX_EVICTED_SESSION_DRAFTS; } }, switchToSessionInternal, openScheduledRunChatOnce, scheduledRunOpenInFlight: { get value() { return scheduledRunOpenInFlight; } }, purgeSessionBuffer, personaPlaceholderTitles: { get value() { return personaPlaceholderTitles; } }, refreshHistoryList, sessionSwitchRequestToken: { get value() { return sessionSwitchRequestToken; }, set value(v) { sessionSwitchRequestToken = v; } }, reportSidecarReadFailure, historyRefreshTimer: { get value() { return historyRefreshTimer; }, set value(v) { historyRefreshTimer = v; } }, historyRefreshPending: { get value() { return historyRefreshPending; }, set value(v) { historyRefreshPending = v; } }, currentStreamText: { get value() { return currentStreamText; }, set value(v) { currentStreamText = v; } }, currentStreamId: { get value() { return currentStreamId; }, set value(v) { currentStreamId = v; } }, toolMeta: { get value() { return toolMeta; }, set value(v) { toolMeta = v; } }, SHELL_TOOL_NAMES: { get value() { return SHELL_TOOL_NAMES; } }, normalizeTerminalTail, latestShellToolIsWaitObserver, shellPollState: { get value() { return shellPollState; } }, DELIVERABLE_EXTS: { get value() { return DELIVERABLE_EXTS; } }, hasCommand: canInvoke, artifactInfo, monitorBaseline: { get value() { return monitorBaseline; }, set value(v) { monitorBaseline = v; } }, clearMonitorBaseline, monitorIntervalId: { get value() { return monitorIntervalId; }, set value(v) { monitorIntervalId = v; } }, gpuUtilHistory: { get value() { return gpuUtilHistory; }, set value(v) { gpuUtilHistory = v; } }, monitorPollInFlight: { get value() { return monitorPollInFlight; }, set value(v) { monitorPollInFlight = v; } }, settingsWriteQueue: { get value() { return settingsWriteQueue; }, set value(v) { settingsWriteQueue = v; } }, modelsLoadSeq: { get value() { return modelsLoadSeq; }, set value(v) { modelsLoadSeq = v; } }, loadSessionModel, setActiveModel, currentDraftModeState, memoryOverviewSeq: { get value() { return memoryOverviewSeq; }, set value(v) { memoryOverviewSeq = v; } }, setDraftMode, applyAuthoritativeModeState, sendMessage, pushUserEcho, dialogOpen, addAttachmentByPath, personaPoolCache: { get value() { return personaPoolCache; }, set value(v) { personaPoolCache = v; } }, deletedPersonaIds: { get value() { return deletedPersonaIds; } }, lastEquippedSid: { get value() { return lastEquippedSid; }, set value(v) { lastEquippedSid = v; } }, mountedCollectionDraftTarget: { get value() { return mountedCollectionDraftTarget; }, set value(v) { mountedCollectionDraftTarget = v; } }, ensureSession, mountedCollectionUpdate: { get value() { return mountedCollectionUpdate; }, set value(v) { mountedCollectionUpdate = v; } }, activeVoiceInput: { get value() { return activeVoiceInput; }, set value(v) { activeVoiceInput = v; } }, stopMediaTracks, VOICE_DEVICE_REQUEST_TIMEOUT_MS: { get value() { return VOICE_DEVICE_REQUEST_TIMEOUT_MS; } }, voiceOperations: { get value() { return voiceOperations; } }, pendingStreamNotifications: { get value() { return pendingStreamNotifications; } }, pendingAssistantText: { get value() { return pendingAssistantText; }, set value(v) { pendingAssistantText = v; } }, pendingAssistantBlocks: { get value() { return pendingAssistantBlocks; }, set value(v) { pendingAssistantBlocks = v; } }, finalizeAssistantStreamBeforeReasoning, flushPendingTextBlock, finishVoiceInput, ensureSessionBufferLoaded, reconcileRemoteTurn, doSendFor, flushQueued, itemIdSeq: { get value() { return itemIdSeq; }, set value(v) { itemIdSeq = v; } }, turnUsageDirty, rerenderFromMessages, resetPendingAssistant, mergeHydratedChatItems });
+  if (!pinvouSharedwebCache) pinvouSharedwebCache = window.PinvouBridgeShared.create("web", { state, BT_TABLE: { get value() { return BT_TABLE; } }, PINVOU_SCENE_EVENTS_STORAGE_PREFIX: { get value() { return PINVOU_SCENE_EVENTS_STORAGE_PREFIX; } }, invoke, sessionStates: { get value() { return sessionStates; } }, restoreEvictedSessionDraft, sessionBufferTouchClock: { get value() { return sessionBufferTouchClock; }, set value(v) { sessionBufferTouchClock = v; } }, pruneScheduledSessionBuffers, pruneSessionBuffers, scheduledRunSessionOwners: { get value() { return scheduledRunSessionOwners; } }, scheduledRunOwnerTouchClock: { get value() { return scheduledRunOwnerTouchClock; }, set value(v) { scheduledRunOwnerTouchClock = v; } }, MAX_SCHEDULED_RUN_SESSION_OWNERS: { get value() { return MAX_SCHEDULED_RUN_SESSION_OWNERS; } }, recordAuthoritySyncDiagnostic, runSyncOnSession, notify, SCHEDULED_TEMPLATE_SOURCE_STORAGE_KEY, scheduledTaskTemplateSources: { get value() { return scheduledTaskTemplateSources; } }, persistScheduledTaskTemplateSources, scheduledTaskRequestTokens: { get value() { return scheduledTaskRequestTokens; } }, scheduledTaskRefreshInFlight: { get value() { return scheduledTaskRefreshInFlight; }, set value(v) { scheduledTaskRefreshInFlight = v; } }, scheduledRecentRunsRequestToken: { get value() { return scheduledRecentRunsRequestToken; }, set value(v) { scheduledRecentRunsRequestToken = v; } }, scheduledRunEventRefreshTimer: { get value() { return scheduledRunEventRefreshTimer; }, set value(v) { scheduledRunEventRefreshTimer = v; } }, scheduledTaskPendingLoads: { get value() { return scheduledTaskPendingLoads; } }, scheduledTaskSelectionGeneration: { get value() { return scheduledTaskSelectionGeneration; }, set value(v) { scheduledTaskSelectionGeneration = v; } }, scheduledRunShortcutRefreshes: { get value() { return scheduledRunShortcutRefreshes; } }, SCHEDULED_LINK_POLL_DEADLINE_MS: { get value() { return SCHEDULED_LINK_POLL_DEADLINE_MS; } }, SCHEDULED_LINK_POLL_FAST_ATTEMPTS: { get value() { return SCHEDULED_LINK_POLL_FAST_ATTEMPTS; } }, SCHEDULED_LINK_POLL_FAST_MS: { get value() { return SCHEDULED_LINK_POLL_FAST_MS; } }, SCHEDULED_LINK_POLL_SLOW_MS: { get value() { return SCHEDULED_LINK_POLL_SLOW_MS; } }, scheduledTaskBackendInput, forgetScheduledTaskTemplateSource, scheduledTaskAutoCreateSeq: { get value() { return scheduledTaskAutoCreateSeq; }, set value(v) { scheduledTaskAutoCreateSeq = v; } }, scheduledTaskAutoCreateInFlight: { get value() { return scheduledTaskAutoCreateInFlight; } }, personaSyncSeq: { get value() { return personaSyncSeq; }, set value(v) { personaSyncSeq = v; } }, addChatItem, candidateCardPatcher: patchItemByIdFor, enterDraft, evictedSessionDrafts: { get value() { return evictedSessionDrafts; } }, MAX_EVICTED_SESSION_DRAFT_CHARS: { get value() { return MAX_EVICTED_SESSION_DRAFT_CHARS; } }, MAX_EVICTED_SESSION_DRAFTS: { get value() { return MAX_EVICTED_SESSION_DRAFTS; } }, switchToSessionInternal, openScheduledRunChatOnce, scheduledRunOpenInFlight: { get value() { return scheduledRunOpenInFlight; } }, purgeSessionBuffer, personaPlaceholderTitles: { get value() { return personaPlaceholderTitles; } }, refreshHistoryList, sessionSwitchRequestToken: { get value() { return sessionSwitchRequestToken; }, set value(v) { sessionSwitchRequestToken = v; } }, reportSidecarReadFailure, historyRefreshTimer: { get value() { return historyRefreshTimer; }, set value(v) { historyRefreshTimer = v; } }, historyRefreshPending: { get value() { return historyRefreshPending; }, set value(v) { historyRefreshPending = v; } }, currentStreamText: { get value() { return currentStreamText; }, set value(v) { currentStreamText = v; } }, currentStreamId: { get value() { return currentStreamId; }, set value(v) { currentStreamId = v; } }, toolMeta: { get value() { return toolMeta; }, set value(v) { toolMeta = v; } }, SHELL_TOOL_NAMES: { get value() { return SHELL_TOOL_NAMES; } }, normalizeTerminalTail, latestShellToolIsWaitObserver, shellPollState: { get value() { return shellPollState; } }, DELIVERABLE_EXTS: { get value() { return DELIVERABLE_EXTS; } }, hasCommand: canInvoke, artifactInfo, monitorBaseline: { get value() { return monitorBaseline; }, set value(v) { monitorBaseline = v; } }, clearMonitorBaseline, monitorIntervalId: { get value() { return monitorIntervalId; }, set value(v) { monitorIntervalId = v; } }, gpuUtilHistory: { get value() { return gpuUtilHistory; }, set value(v) { gpuUtilHistory = v; } }, monitorPollInFlight: { get value() { return monitorPollInFlight; }, set value(v) { monitorPollInFlight = v; } }, settingsWriteQueue: { get value() { return settingsWriteQueue; }, set value(v) { settingsWriteQueue = v; } }, modelsLoadSeq: { get value() { return modelsLoadSeq; }, set value(v) { modelsLoadSeq = v; } }, loadSessionModel, setActiveModel, currentDraftModeState, memoryOverviewSeq: { get value() { return memoryOverviewSeq; }, set value(v) { memoryOverviewSeq = v; } }, setDraftMode, applyAuthoritativeModeState, sendMessage, pushUserEcho, dialogOpen, addAttachmentByPath, personaPoolCache: { get value() { return personaPoolCache; }, set value(v) { personaPoolCache = v; } }, deletedPersonaIds: { get value() { return deletedPersonaIds; } }, lastEquippedSid: { get value() { return lastEquippedSid; }, set value(v) { lastEquippedSid = v; } }, mountedCollectionDraftTarget: { get value() { return mountedCollectionDraftTarget; }, set value(v) { mountedCollectionDraftTarget = v; } }, ensureSession, mountedCollectionUpdate: { get value() { return mountedCollectionUpdate; }, set value(v) { mountedCollectionUpdate = v; } }, activeVoiceInput: { get value() { return activeVoiceInput; }, set value(v) { activeVoiceInput = v; } }, stopMediaTracks, VOICE_DEVICE_REQUEST_TIMEOUT_MS: { get value() { return VOICE_DEVICE_REQUEST_TIMEOUT_MS; } }, voiceOperations: { get value() { return voiceOperations; } }, pendingStreamNotifications: { get value() { return pendingStreamNotifications; } }, pendingAssistantText: { get value() { return pendingAssistantText; }, set value(v) { pendingAssistantText = v; } }, pendingAssistantBlocks: { get value() { return pendingAssistantBlocks; }, set value(v) { pendingAssistantBlocks = v; } }, finalizeAssistantStreamBeforeReasoning, flushPendingTextBlock, finishVoiceInput, ensureSessionBufferLoaded, reconcileRemoteTurn, doSendFor: sendSharedWebMessage, flushQueued, itemIdSeq: { get value() { return itemIdSeq; }, set value(v) { itemIdSeq = v; } }, turnUsageDirty, rerenderFromMessages, resetPendingAssistant, mergeHydratedChatItems });
   return pinvouSharedwebCache;
 }
 
@@ -449,6 +449,8 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       acceptPlanFailed: "⚠️ accept_plan failed: ",
       planDiscarded: "🚪 Plan discarded", discardPlanFailed: "⚠️ discard_plan failed: ", exitPlanFailed: "⚠️ Failed to exit Plan: ", switchModeFailed: "⚠️ Failed to switch mode: ", planContinueFailed: "⚠️ Failed to send continue instruction: ", modePersistFailed: "⚠️ Mode applied but NOT saved — a restart keeps whatever part was saved: ",modeAskPersistFailed: "The switch is effective, but the ask-on-guardrail setting failed to save: ", modeSyncFailedEffective: "The switch is effective, but the live engine sync failed; toggle the mode again to repair it: ", editResendSyncPending: "The last mode switch failed its live engine sync, so the edit resend is not accepted — toggle the mode again and retry", webPostureUnknown: "⚠️ Could not determine this session's approval posture — the request was not accepted, please retry", 
       replanRequested: "📋 Asking the AI to re-plan…",
+      unsentDraftLimitReached: "Unsent draft storage is full. Restore or discard an existing draft before trying again.",
+      sessionModeChanged: "The work mode changed or could not be confirmed. Check it and send again.",
       openFailed: "⚠️ Open failed: ", pasteImageFailed: "⚠️ Paste image failed: ",
       filePickUnavailable: "⚠️ File picker unavailable", filePickFailed: "⚠️ File selection failed: ",
       equipFailed: "⚠️ Equip failed: ",
@@ -586,6 +588,8 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       acceptPlanFailed: "⚠️ accept_plan に失敗: ",
       planDiscarded: "🚪 プランを破棄", discardPlanFailed: "⚠️ discard_plan に失敗: ", exitPlanFailed: "⚠️ Plan の終了に失敗: ", switchModeFailed: "⚠️ モード切替に失敗: ", planContinueFailed: "⚠️ 継続指示の送信に失敗: ", modePersistFailed: "⚠️ モードは反映されましたが未保存です——再起動後は保存できた部分が維持されます: ",modeAskPersistFailed: "モードは有効になりましたが、「ガードレール命中時に確認」の設定の保存に失敗しました: ", modeSyncFailedEffective: "モードは有効になりましたが、エンジンとの即時同期に失敗しました。再度切り替えると修復できます: ", editResendSyncPending: "前回のモード切り替えでエンジンとの同期に失敗したため、編集の再送は受理されません。もう一度モードを切り替えてから再試行してください", webPostureUnknown: "⚠️ このセッションの承認モードを確認できなかったため、リクエストは受理されませんでした。再試行してください", 
       replanRequested: "📋 AI にプランを出し直させています…",
+      unsentDraftLimitReached: "未送信の下書きが上限に達しました。既存の下書きを復元または破棄してから、もう一度お試しください。",
+      sessionModeChanged: "作業モードが変更されたか、確認できませんでした。確認して再送信してください。",
       openFailed: "⚠️ 開けませんでした: ", pasteImageFailed: "⚠️ 画像の貼り付けに失敗: ",
       filePickUnavailable: "⚠️ ファイル選択を利用できません", filePickFailed: "⚠️ ファイル選択に失敗: ",
       equipFailed: "⚠️ 装備に失敗: ",
@@ -723,6 +727,8 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       acceptPlanFailed: "⚠️ accept_plan 失败: ",
       planDiscarded: "🚪 已放弃此方案", discardPlanFailed: "⚠️ discard_plan 失败: ", exitPlanFailed: "⚠️ 退出 Plan 失败: ", switchModeFailed: "⚠️ 切换模式失败: ", planContinueFailed: "⚠️ 发送继续执行指令失败: ", modePersistFailed: "⚠️ 模式已生效但未保存——重启后以已保存的部分为准： ",modeAskPersistFailed: "模式已生效，但 ask-on-guardrail 设置未保存： ", modeSyncFailedEffective: "模式已生效，但引擎实时同步失败；重新切换一次可修复： ", editResendSyncPending: "上一次模式切换与引擎实时同步失败，编辑重发暂不受理——请重新切换一次模式后再试", webPostureUnknown: "⚠️ 未能确定该会话的审批档位，本次未受理——请重试", 
       replanRequested: "📋 让 AI 重出方案…",
+      unsentDraftLimitReached: "未发送草稿已达上限。请先恢复或丢弃已有草稿，再重试。",
+      sessionModeChanged: "工作模式已变更或未能确认，请确认后重新发送。",
       openFailed: "⚠️ 打开失败: ", pasteImageFailed: "⚠️ 粘贴图片失败: ",
       filePickUnavailable: "⚠️ 文件选择不可用", filePickFailed: "⚠️ 选择文件失败: ",
       equipFailed: "⚠️ 加持失败: ",
@@ -1422,6 +1428,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
     const bg = sessionStates[sid]; if (!bg) return;
     touchSessionBuffer(sid, bg, isScheduledRunSession(sid));
     const realId = state.activeSessionId;
+    const { pinvouModal, pinvouSummoning } = state;
     const draftComposer = realId ? "" : (state.composerDraft || "");
     // A null active id no longer guarantees an empty draft: WebUI can already
     // be showing an optimistic first message while its Session is being
@@ -1442,6 +1449,7 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedweb().ro
       // its optimistic first message or unsent composer text.
       if (!realId) restoreBuffer.composerDraft = draftComposer;
       loadWorkingSetFrom(restoreBuffer);
+      Object.assign(state, { pinvouModal, pinvouSummoning });
     }
   }
   // 事件监听器统一入口:按 payload.session_id 路由同步逻辑;后台变更后补一次 notify 刷新列表。
@@ -2130,13 +2138,7 @@ function reportSessionSwitchFailure(error, errorScope) { return pinvouSharedweb(
     // tri-mode sub-state (reviewer P3): ask_on_guardrail must be preserved with the authoritative
     // read; dropping it makes the mounted read-only indicator display ON-by-default when the remote
     // has chosen OFF. A missing key projects as the backend's default_true (old payloads do not flip the toggle off).
-    state.modeState = mode.ok && mode.value
-      ? {
-        mode: mode.value.mode || "auto",
-        multiAgent: !!mode.value.multi_agent,
-        askOnGuardrail: mode.value.ask_on_guardrail == null ? true : !!mode.value.ask_on_guardrail,
-      }
-      : { mode: "auto", multiAgent: false, askOnGuardrail: true };
+    state.modeState = mapModeState(mode.ok ? mode.value : null);
     state.activePersona = persona.ok && persona.value && !deletedPersonaIds.has(persona.value.id) ? persona.value : null;
     if (snapshot.ok && snapshot.value && Array.isArray(snapshot.value.collections)) {
       applyMountedCollections(snapshot.value);
@@ -2380,6 +2382,9 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       if (hasLivePresentation) {
         currentStreamId = mergeHydratedChatItems(liveChatItems, liveCurrentStreamId);
       } else {
+        // A Plan-stuck card is a live action even after a remote turn ends.
+        // The persisted transcript cannot reconstruct its retry state.
+        mergeHydratedChatItems(liveChatItems.filter((item) => item?.type === "plan_stuck"), 0);
         resetPendingAssistant();
         if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
       }
@@ -2941,10 +2946,10 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
     // result. One immediate retry first: a transient remote-RPC failure is
     // the common case (this lookup is a cross-process call on the web lane).
     let modeState = await invoke("get_mode_state", { sessionId: sid }).catch(function () { return null; });
-    if (!modeState) {
+    if (!confirmedWebMode(modeState?.mode)) {
       modeState = await invoke("get_mode_state", { sessionId: sid }).catch(function () { return null; });
     }
-    if (!modeState) {
+    if (!confirmedWebMode(modeState?.mode)) {
       webPostureUnknownAndThrow(sid);
     }
     if (modeState.mode === "auto") {
@@ -3368,7 +3373,23 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
     }
   }
 
-  async function sendMessageToSession(sessionId, text, meta) { return pinvouSharedweb().sendMessageToSession(sessionId, text, meta); }
+  // The web lane keeps its server-side posture admission. An explicitly
+  // mode-bound desktop request must never be silently sent unbound here.
+  function requireUnboundWebSend(expectedMode) {
+    if (expectedMode !== undefined) throw new Error("web_mode_binding_unsupported");
+  }
+
+  function sendSharedWebMessage(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure, expectedMode) {
+    requireUnboundWebSend(expectedMode);
+    // The web doSendFor's final argument belongs exclusively to its internal
+    // admission owner, not the shared helper's optional expected mode.
+    return doSendFor(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure);
+  }
+
+  async function sendMessageToSession(sessionId, text, meta, expectedMode) {
+    requireUnboundWebSend(expectedMode);
+    return pinvouSharedweb().sendMessageToSession(sessionId, text, meta);
+  }
 
   // ── Aux chat ─────────────────────────────────────────────────────
   // The domain bodies live in the shared lane (cluster "auxChat" in
@@ -3623,8 +3644,28 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
   // - false        nothing dispatched and the text was NOT restored
   //                (notice-only early returns / admission rejected) — the
   //                caller owns putting the draft back.
+  // Shared composer calls supply their rendered mode on both platforms.
+  // Web retains its fresh RPC posture admission; it does not claim the
+  // desktop native expected-mode reservation contract.
+  function sendMessage(text, meta, voiceOwner, _composerMode, options) {
+    const supplied = options?.unsentDraftReservation;
+    const originSessionId = meta?.followUpSessionId || (voiceOwner ? voiceOwner.sessionId : state.activeSessionId || null);
+    const recoveryText = options?.unsentDraftText ?? stripMentionBlockForComposerRestore(text);
+    const reservation = supplied || (options?.restoreToDraft === false ? null : reserveUnsentDraft(recoveryText, originSessionId));
+    if (reservation === false) return Promise.resolve(false);
+    if (supplied && !window.PinvouBridgeShared.fitUnsentDraftReservation(
+      state, supplied, recoveryText)) {
+      reportUnsentDraftLimit();
+      return Promise.resolve(false);
+    }
+    return window.PinvouBridgeShared.trackComposerSend(state, composerSource =>
+      sendComposerMessage(text, meta, voiceOwner, _composerMode,
+        { ...options, unsentDraftReservation: reservation }, composerSource))
+      .finally(() => { if (!supplied) releaseUnsentDraft(reservation); });
+  }
+
   // eslint-disable-next-line sonarjs/cognitive-complexity -- single send state machine mirroring the tauri lane (ownership guard + first-turn materialization + admission); split tracked separately
-  async function sendMessage(text, meta, voiceOwner) {let pinvouSharedwebN247496Cache = null;
+  async function sendComposerMessage(text, meta, voiceOwner, _composerMode, options, composerSource) {let pinvouSharedwebN247496Cache = null;
 function pinvouSharedwebN247496() {
   if (!pinvouSharedwebN247496Cache) pinvouSharedwebN247496Cache = window.PinvouBridgeShared.create("web:247496", { state, sid: { get value() { return sid; } } });
   return pinvouSharedwebN247496Cache;
@@ -3636,6 +3677,13 @@ function pinvouSharedwebN247496() {
     // current active session/draft as our owner (mirrors the tauri lane).
     if (voiceOwner && ((state.activeSessionId || null) !== voiceOwner.sessionId
       || (!voiceOwner.sessionId && Number(state.draftEpoch || 0) !== voiceOwner.draftEpoch))) return false;
+    function isVisibleModeAllowed() {
+      if (!options?.requiredVisibleMode || state.modeState.mode === options.requiredVisibleMode) return true;
+      addSystemItem(bt("sessionModeChanged"));
+      notify();
+      return false;
+    }
+    if (!isVisibleModeAllowed()) return false;
     text = (text || "").trim();
     const readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
     if (!text && readyAttachments.length === 0) return false;
@@ -3723,6 +3771,7 @@ function pinvouSharedwebN247496() {
       }
     }
     const sid = state.activeSessionId;
+    composerSource.sessionId = sid;
     // In-bridge submission gate (mirrors the tauri chat bridge): any future
     // dispatch path carrying a voice operation id parks here, so a cancel
     // racing the send waits for admission instead of recording a
@@ -3759,7 +3808,9 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     // refs-only message restores nothing: resolve false so the caller's
     // non-dispatch recovery keeps its chips armed (round-8 M1).
     function abandonToOwnSession() {
-      return restoreComposerText(sid, text) ? "restored" : false;
+      if (options?.restoreToDraft === false) return false;
+      if (!composerSource.deleted && restoreComposerText(sid, text)) return "restored";
+      return retainComposerUnsentDraft(text, options) ? "restored" : false;
     }
     function queuePrepared(prepared) {
       state.queued.push(makeQueuedMessage(
@@ -3811,7 +3862,7 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     }
     if (activeTurnBuffer && activeTurnBuffer.remoteTurnActive &&
         !(await reconcileRemoteTurn(sid))) {
-      if (state.activeSessionId !== sid) {
+      if (composerSource.deleted || state.activeSessionId !== sid) {
         // The user navigated away during the hydrate: the text goes back to
         // the session it was typed in (buffer draft), never into the session
         // now on screen (issue #406).
@@ -3825,9 +3876,10 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
     }
     // The authoritative hydrate above is asynchronous. Never let an input that
     // originated in Session A drift into Session B if the user navigated away.
-    if (state.activeSessionId !== sid) {
+    if (composerSource.deleted || state.activeSessionId !== sid) {
       return abandonToOwnSession();
     }
+    if (!isVisibleModeAllowed()) return false;
     // During the authoritative hydrate an admission may already be in flight / the queue may have piled up: queue like above, a direct send must not jump ahead.
     if (isBusyFor(sid) || state.queued.length > 0 || flushAdmissionSids.has(sid)) {
       const racedQueuePreparation = consumeUiTurnState();
@@ -3881,6 +3933,9 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
       settleAcceptedVoiceSubmission(meta, sid);
       return true;
     }
+    if (composerSource.deleted || state.activeSessionId !== sid) {
+      return abandonToOwnSession();
+    }
     // Admission rejected: nothing was dispatched, so the cleared composer
     // draft is the caller's to restore (issue #406 — it used to resolve
     // undefined here and the draft was silently lost). The Auto send-gate
@@ -3926,6 +3981,41 @@ function prefillComposer(text, append) { return pinvouSharedweb().prefillCompose
     const current = String(buffer.composerDraft || "");
     buffer.composerDraft = current ? current + "\n" + value : value;
     return true;
+  }
+
+  function reportUnsentDraftLimit() {
+    try {
+      addSystemItem(bt("unsentDraftLimitReached"));
+      notify();
+    } catch {
+      // The refusal is already determined; a subscriber cannot admit it.
+    }
+  }
+
+  function reserveUnsentDraft(text, originSessionId = state.activeSessionId || null) {
+    const token = window.PinvouBridgeShared.reserveUnsentDraft(state, text, originSessionId);
+    if (token === false) reportUnsentDraftLimit();
+    return token;
+  }
+
+  function releaseUnsentDraft(token) {
+    window.PinvouBridgeShared.releaseUnsentDraft(state, token);
+  }
+
+  function retainUnsentDraft(text, token, raw = false) {
+    const body = raw ? text : stripMentionBlockForComposerRestore(text);
+    const retained = window.PinvouBridgeShared.retainUnsentDraft(state, body, notify, token);
+    if (body && !retained) reportUnsentDraftLimit();
+    return retained;
+  }
+
+  function retainComposerUnsentDraft(text, options) {
+    const raw = options?.unsentDraftText;
+    return retainUnsentDraft(raw ?? text, options?.unsentDraftReservation, raw !== undefined);
+  }
+
+  function takeUnsentDraft(id, destination) {
+    return window.PinvouBridgeShared.takeUnsentDraft(state, id, notify, destination, setComposerDraft);
   }
 
   // Retained recovery for a task draft whose send was abandoned mid-await:
@@ -4107,7 +4197,10 @@ function inspectPinvou(focus) { return pinvouSharedweb().inspectPinvou(focus); }
 
   // §2 按勾选裁决:resolution 已由前端写回 review 对象(引用→sidecar),这里持久化 +
   // 把勾「让AI改」的条目走 B1 发定向修订指令(只改对应段落、禁全文重写)。Boss 驾驶,非自动。
-async function resolvePinvouReview(resolutions, actions) { return pinvouSharedweb().resolvePinvouReview(resolutions, actions); }
+  async function resolvePinvouReview(resolutions, actions, expectedMode) {
+    requireUnboundWebSend(expectedMode);
+    return pinvouSharedweb().resolvePinvouReview(resolutions, actions);
+  }
 
   // 整卡跳过:Boss 看了不处理这次检阅 → 直接关窗(sidecar entry 留着、无 resolution,无害)。
 function dismissPinvouReview() { return pinvouSharedweb().dismissPinvouReview(); }
@@ -5682,11 +5775,13 @@ async function refreshSuperPerm() { return pinvouSharedweb().refreshSuperPerm();
   // sub-state ask_on_guardrail must be preserved with the read — the mappers used to drop the key, projecting
   // the mounted read-only indicator ON-by-default for a missing value while the remote had chosen OFF. A missing
   // key projects as the backend's default_true (old payloads do not flip the toggle off); the read-failure fallback is likewise on.
+  function confirmedWebMode(mode) {
+    return ["plan", "auto", "yolo"].includes(mode) ? mode : null;
+  }
+
   function mapModeState(ms) {
     return {
-      // A missing key displays the conservative Auto lane default, never a lying Yolo (round-10 review,
-      // the same convention as the tauri lane's round-8 L7-4).
-      mode: (ms && ms.mode) || "auto",
+      mode: confirmedWebMode(ms?.mode),
       multiAgent: !!(ms && ms.multi_agent),
       askOnGuardrail: !ms || ms.ask_on_guardrail == null ? true : !!ms.ask_on_guardrail,
     };
@@ -5713,7 +5808,7 @@ async function refreshSuperPerm() { return pinvouSharedweb().refreshSuperPerm();
     } catch {
       if (seq !== modeSyncSeq) return;
       if (state.activeSessionId !== sid) return;
-      state.modeState = { mode: "auto", multiAgent: false, askOnGuardrail: true };
+      state.modeState = mapModeState(null);
     }
   }
 
@@ -6002,7 +6097,7 @@ function stopThinking() { return pinvouSharedweb().stopThinking(); }
     // a missing ask_on_guardrail defaults to on (backend default_true; old payloads do not flip the
     // toggle off); a missing multi_agent = the payload does not carry the field — keep the current display value, never mis-set false.
     state.modeState = {
-      mode: st.mode || "auto",
+      mode: confirmedWebMode(st.mode),
       multiAgent: st.multi_agent === undefined
         ? !!(state.modeState && state.modeState.multiAgent)
         : !!st.multi_agent,
@@ -6199,7 +6294,10 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedweb().is
   // （tauri 车道同段逐字一致）；lane 只保留转发壳。回执收敛/派发序栅栏/结算
   // 受理门在共享实现内（tri-mode settlement machinery, review P2）。
   async function discardPlan(itemId, planId) { return pinvouSharedweb().discardPlan(itemId, planId); }
-  async function exitPlanToYolo(targetSessionId) { return pinvouSharedweb().exitPlanToYolo(targetSessionId); }
+  async function exitPlanToYolo(targetSessionId, options) {
+    if (options?.resumeQueued) throw new Error("web_mode_binding_unsupported");
+    return pinvouSharedweb().exitPlanToYolo(targetSessionId);
+  }
   // tri-mode unified mode switch (review P2: the web face's Auto→Yolo escape used to be a dead button —
   // ChatView's existence guard early-returned, and the Auto session's send gate locked the user into a
   // mode they cannot send from). The sid capture follows the exitPlanToYolo contract: callers may pin
@@ -6251,7 +6349,12 @@ function isActionablePlanCard(sid, itemId, planId) { return pinvouSharedweb().is
   // 灯泡 toggle：plan ↔ yolo
 async function setPlanModeNext() { return pinvouSharedweb().setPlanModeNext(); }
   // plan-stuck / fallback / execution-stuck 卡片动作
-async function planStuckReplan(itemId) { return pinvouSharedweb().planStuckReplan(itemId); }
+  async function planStuckReplan(itemId) {
+    return pinvouSharedweb().planStuckReplan(itemId, {
+      restoreToDraft: false,
+      requiredVisibleMode: "plan",
+    });
+  }
   async function planStuckGo(itemId, targetSessionId) {
     // Explicit target session (same contract as the tauri bridge): the
     // plan-stuck card's session is adjudicated in ChatView; no-arg legacy
@@ -7652,6 +7755,10 @@ function appendVoiceText(base, text) { return pinvouSharedweb().appendVoiceText(
     retryFirstTurn,
     prefillComposer,
     restoreTaskDraft,
+    reserveUnsentDraft,
+    releaseUnsentDraft,
+    retainUnsentDraft,
+    takeUnsentDraft,
     removeQueued,
     prioritizeQueued,
     editQueued,

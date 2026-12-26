@@ -134,6 +134,7 @@ function loadInteractionRuntime() {
     sendMessageToSession: async (sid) => {
       calls.push('sendMessageToSession:' + sid);
       if (runtime.failSendMessageToSession) throw new Error('target session missing');
+      return { accepted: true, queued: false, completion: Promise.resolve({ ok: true }) };
     },
     reconcileRemoteTurn: async () => true,
     isBusyFor() { return false; },

@@ -255,7 +255,9 @@ const EXPECTED_SURFACE = {
   // `flushQueued` — both already destructured deps the consuming clusters
   // (web, tauriChat) pass for the arms' previous bare calls; no cluster
   // literal gains a dep — count only (+2 → 340 after the main rebase).
-  sharedFnCount: 344,
+  // Keep the mode-refusal and review-transfer helpers in the composed shared lane.
+  // Two retained #969 shared helpers: isModeRejection and reviewTransferPrompt.
+  sharedFnCount: 346,
   // PR #1040 review fixes (+4): settleModeSwitchFailure, isModeSwitchAttemptStale,
   // rememberConfirmedAskOnGuardrail, lastConfirmedAskOnGuardrail are pure base-local
   // helpers over the module-scope mode fence/confirmed-ask maps — no cluster literal
@@ -381,6 +383,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'pushUserEcho',
     'runSyncOnSession',
     'sendMessage',
+    'sessionStates',
     'setDraftMode',
     'state',
   ],
@@ -513,6 +516,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'evictedSessionDrafts',
     'historyRefreshPending',
     'historyRefreshTimer',
+    'initialSessionMode',
     'invalidateScheduledRecentRunsForSession',
     'invoke',
     'itemIdSeq',

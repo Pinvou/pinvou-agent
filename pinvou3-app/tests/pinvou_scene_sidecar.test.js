@@ -3,19 +3,20 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'chat.js'), 'utf8');
-const chatViewSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'chat', 'ChatView.jsx'), 'utf8');
-const tauriBridgeSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge.js'), 'utf8') +
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
-const webBridgeSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'), 'utf8') +
+const readSource = file => fs.readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
+const source = readSource(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'chat.js'));
+const chatViewSource = readSource(path.join(__dirname, '..', 'src', 'features', 'chat', 'ChatView.jsx'));
+const tauriBridgeSource = readSource(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge.js')) +
+  readSource(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'));
+const webBridgeSource = readSource(path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js')) +
   // normalizePinvouScene 已随 dead-code dedup 移入共享 payload；正则 pin 需把 payload 一并纳入。
-  fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
-const sessionsRustSource = fs.readFileSync(path.join(__dirname, '..', 'src-tauri', 'src', 'app', 'commands', 'sessions.rs'), 'utf8');
+  readSource(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'));
+const sessionsRustSource = readSource(path.join(__dirname, '..', 'src-tauri', 'src', 'app', 'commands', 'sessions.rs'));
 // The tauri persona/review loaders live in the shared base since the
 // lane-merge residual wave (the protocol map still pins those invokes to the
 // sessions domain).
-const tauriSessionsSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'sessions.js'), 'utf8');
-const sharedBaseSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
+const tauriSessionsSource = readSource(path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'sessions.js'));
+const sharedBaseSource = readSource(path.join(__dirname, '..', 'src', 'shared', 'bridge-shared-helpers.js'));
 
 // 提取两个 bridge 里真实的 normalizePinvouScene 白名单正则源码，供测试复用，
 // 保证 sidecar 记录路径走的是源码里的白名单，而不是各自 mock 的宽松实现。
@@ -394,7 +395,7 @@ function rec(name, pass, detail = '') {
       // injection block is a machine contract, re-prepended onto
       // pinvouPayloadText instead of sandwiching inside scene boilerplate).
       /const scenePrompt = sceneBody \|\| t\.uiChatScenes\.attachmentPrompt;/.test(chatViewSource) &&
-      /\}, \[activeSessionId, dataVisualizationSceneActive, documentWritingSceneActive, hasReadyAttachment, personalWorkbenchSceneActive, pptDesignSceneActive, sessionMentionEnabled, t, visualPosterSceneActive\]\);/.test(chatViewSource),
+      /\}, \[activeSessionId, composerMode, dataVisualizationSceneActive, documentWritingSceneActive, hasReadyAttachment, personalWorkbenchSceneActive, pptDesignSceneActive, sessionMentionEnabled, t, visualPosterSceneActive\]\);/.test(chatViewSource),
     'ChatView sendChatMessage contract');
 
   // The real source of both bridges is extracted and executed rather than shape-matching

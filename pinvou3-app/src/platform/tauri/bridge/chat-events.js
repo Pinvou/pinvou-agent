@@ -1226,6 +1226,7 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
         : "";
       if (doneBuffer.localTurnOwned) doneBuffer.deferredRemoteUserEvent = null;
       doneBuffer.localTurnOwned = false;
+      doneBuffer.localTurnAdmission = null;
       doneBuffer.remoteTurnActive = true;
       doneBuffer.remoteTerminalSeen = true;
       doneBuffer.busy = false;
@@ -1242,6 +1243,7 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
       // busy check then deadlocks the queued follow-up forever.
       doneBuffer.deferredRemoteUserEvent = null;
       doneBuffer.localTurnOwned = false;
+      doneBuffer.localTurnAdmission = null;
       doneBuffer.remoteTurnActive = false;
       doneBuffer.remoteTerminalSeen = false;
       doneBuffer.remoteBaselineMessageCount = null;

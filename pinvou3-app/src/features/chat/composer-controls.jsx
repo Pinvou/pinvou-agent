@@ -293,7 +293,7 @@ const ComposerKbSelector = ({
 // confirmation gate) or Plan (read-only research: ReadOnly+read-only toolset,
 // calls update_plan for a plan card). While Auto/Yolo is active, a per-session
 // "ask on guardrail hit" toggle attaches (askOnGuardrail; explicit prop + callback on the code lane, bs.modeState on the chat lane). Switching logic moved from the old ModeHeader.
-const ComposerModeChip = ({ t, bs, compact, mode: modeProp, busy: busyProp, askOnGuardrail: askOnGuardrailProp, askToggleDisabled: askToggleDisabledProp, autoRowDisabled: autoRowDisabledProp, onSwitch, onToggleAskOnGuardrail }) => {
+const ComposerModeChip = ({ t, bs, compact, mode: modeProp, busy: busyProp, askOnGuardrail: askOnGuardrailProp, askToggleDisabled: askToggleDisabledProp, autoRowDisabled: autoRowDisabledProp, onSwitch, onToggleAskOnGuardrail, reconfirmCurrentMode }) => {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef(null);
   // 显式会话态驱动（代码车道）优先；否则读 bridge 聊天 active 的 mode/busy。
@@ -304,7 +304,9 @@ const ComposerModeChip = ({ t, bs, compact, mode: modeProp, busy: busyProp, askO
   // malformed-payload fallback treats a Yolo display as the worst-direction
   // lie, and the chip must not disagree (round-18 review minor).
   const activeMode = ms.mode === 'plan' ? 'plan' : ms.mode === 'yolo' ? 'yolo' : 'auto';
+  const modeConfirmed = ['plan', 'auto', 'yolo'].includes(ms.mode);
   const isPlan = activeMode === 'plan';
+  const isYolo = modeConfirmed && activeMode === 'yolo';
   const busy = busyProp === undefined ? (bs && bs.busy) : busyProp;
   // "Ask on guardrail hit" display value: the explicit prop (code lane) wins;
   // the chat lane reads modeState.askOnGuardrail, defaulting to on (backend
@@ -313,12 +315,15 @@ const ComposerModeChip = ({ t, bs, compact, mode: modeProp, busy: busyProp, askO
     ? ((ms && ms.askOnGuardrail) !== false)
     : !!askOnGuardrailProp;
   const showAskToggle = activeMode !== 'plan';
-  const activeModeLabel = isPlan ? t.modePlan : activeMode === 'auto' ? t.modeAuto : t.modeYolo;
-  function switchTo(target) {
+  const activeModeLabel = modeConfirmed ? (isPlan ? t.modePlan : activeMode === 'auto' ? t.modeAuto : t.modeYolo) : t.modeUnconfirmed;
+  async function switchTo(target) {
     setOpen(false);
     // 点击已激活模式：无状态变更，早退避免冗余刷新（代码车道 onSwitch 路径
     // 会触发一次 refreshNativeControls 3 次 invoke；ChatView bridge 路径同样受益）。
-    if (target === activeMode) return;
+    if (modeConfirmed && target === activeMode) {
+      if (reconfirmCurrentMode && onSwitch) await onSwitch(target, { isPlan, busy, reconfirm: true });
+      return;
+    }
     // onSwitch is the only dispatch surface (review 5812242993): a direct-call
     // fallback here would bypass ChatView's one-time Yolo confirmation gate
     // (exitPlanToYolo's draft arm lands an ungated setDraftMode("yolo")) — the same #445 R9 fallback was already removed from PlanStuckCard.
@@ -334,7 +339,7 @@ const ComposerModeChip = ({ t, bs, compact, mode: modeProp, busy: busyProp, askO
   const optCls = COMPOSER_MENU_ENTRY_OPTION_CLASS;
   return (
     <div className="relative">
-      <button type="button" ref={triggerRef} onClick={() => setOpen(!open)} title={t.modeSwitchTitle + ' · ' + activeModeLabel}
+      <button type="button" ref={triggerRef} onClick={() => setOpen(!open)} title={t.modeSwitchTitle + ' · ' + activeModeLabel} aria-label={t.modeSwitchTitle + ' · ' + activeModeLabel}
         className={`${COMPOSER_ICON_BUTTON_CLASS} font-semibold ${isPlan ? 'text-[#1A73E8] dark:text-[#A8C7FA]' : ''}`}>
         {isPlan
           ? <ClipboardList size={18} className="shrink-0" />
@@ -347,7 +352,9 @@ const ComposerModeChip = ({ t, bs, compact, mode: modeProp, busy: busyProp, askO
             <button type="button" onClick={() => switchTo('yolo')} className={optCls}>
               <span className="flex flex-col items-start min-w-0">
                 <span className="font-semibold">{t.modeYolo}</span>
-                <span className="text-[11px] text-gray-400 group-hover:text-white/80">{t.modeYoloDesc}</span>
+                <span className="text-[11px] text-gray-400 group-hover:text-white/80">
+                  {isYolo && reconfirmCurrentMode ? t.confirmQueuedMode : t.modeYoloDesc}
+                </span>
               </span>
               {activeMode === 'yolo' && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}
             </button>
@@ -357,14 +364,16 @@ const ComposerModeChip = ({ t, bs, compact, mode: modeProp, busy: busyProp, askO
               className={`${optCls} ${autoRowDisabledProp ? 'opacity-50 cursor-not-allowed' : ''}`}>
               <span className="flex flex-col items-start min-w-0">
                 <span className="font-semibold">{t.modeAuto}</span>
-                <span className="text-[11px] text-gray-400 group-hover:text-white/80">{t.modeAutoDesc}</span>
+                <span className="text-[11px] text-gray-400 group-hover:text-white/80">{modeConfirmed && activeMode === 'auto' && reconfirmCurrentMode ? t.confirmQueuedMode : t.modeAutoDesc}</span>
               </span>
-              {activeMode === 'auto' && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}
+              {modeConfirmed && activeMode === 'auto' && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}
             </button>
             <button type="button" onClick={() => switchTo('plan')} className={optCls}>
               <span className="flex flex-col items-start min-w-0">
                 <span className="font-semibold">{t.modePlan}</span>
-                <span className="text-[11px] text-gray-400 group-hover:text-white/80">{t.modePlanDesc}</span>
+                <span className="text-[11px] text-gray-400 group-hover:text-white/80">
+                  {isPlan && reconfirmCurrentMode ? t.confirmQueuedMode : t.modePlanDesc}
+                </span>
               </span>
               {isPlan && <Check size={15} className="shrink-0 text-[#007AFF] group-hover:text-white" />}
             </button>
