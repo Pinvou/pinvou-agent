@@ -348,11 +348,16 @@ impl ChildRecoveryReceipts {
         let seq = Self::select_anonymous_candidate(&candidates, receipt.attempt)?;
         let entry = self.remove_pending_seq(seq)?;
         if entry.anonymous && matches!(receipt.state.as_str(), "cancelled" | "stopped") {
+            // Remember the settling TERMINAL's attempt as the reopen
+            // threshold: the reuse guard admits `receipt.attempt >
+            // last_attempt`, so storing the closed WAITING entry's attempt
+            // would let a new-episode waiting at the terminal's own attempt
+            // resurrect the closed card identity.
             self.remember_reopenable_anonymous(
                 agent_key,
                 entry.receipt.turn_id.clone(),
                 entry.key.clone(),
-                entry.receipt.attempt,
+                receipt.attempt,
             );
         }
         if let Some(synthetic) = entry.receipt.operation_id {
@@ -4252,6 +4257,45 @@ mod tests {
             assert_ne!(
                 lower_id, first_id,
                 "{state} lower-attempt waiting must mint a fresh identity, not reuse the closed card"
+            );
+            assert_eq!(observations.pending_len(), 1);
+        }
+    }
+
+    #[test]
+    fn anonymous_reopen_threshold_is_the_terminal_attempt() {
+        for state in ["cancelled", "stopped"] {
+            let mut observations = super::ChildRecoveryReceipts::new();
+            let mut first = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+            first.attempt = 2;
+            let first_id = observations
+                .insert_waiting(first)
+                .receipt
+                .and_then(|r| r.operation_id)
+                .expect("initial anonymous waiting");
+            let mut end = recovery_receipt(Some("child-a"), None, Some("turn-1"), state);
+            end.attempt = 3;
+            let settled = observations
+                .settle_operation(end)
+                .expect("anonymous reopenable terminal is publishable");
+            assert_eq!(settled.operation_id.as_deref(), Some(first_id.as_str()));
+            assert_eq!(observations.pending_len(), 0);
+
+            // The remembered threshold is the TERMINAL's attempt (3), not the
+            // closed WAITING entry's attempt (2): the reuse guard admits
+            // `receipt.attempt > last_attempt`, so a new-episode waiting AT
+            // the terminal attempt must mint a fresh identity instead of
+            // resurrecting the closed card.
+            let mut equal = recovery_receipt(Some("child-a"), None, Some("turn-1"), "waiting");
+            equal.attempt = 3;
+            let equal_id = observations
+                .insert_waiting(equal)
+                .receipt
+                .and_then(|r| r.operation_id)
+                .expect("terminal-attempt waiting still admitted");
+            assert_ne!(
+                equal_id, first_id,
+                "{state} waiting at the terminal attempt must mint a fresh identity, not reuse the closed card"
             );
             assert_eq!(observations.pending_len(), 1);
         }
