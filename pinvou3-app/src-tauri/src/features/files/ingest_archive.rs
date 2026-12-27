@@ -14,6 +14,7 @@ use super::IngestResult;
 use super::classify;
 use super::ingest;
 use super::ingest_deps::{archive_tool_command, system_tools};
+use super::is_invisible_format_char;
 use crate::features::files::platform::archive_entry::is_link_or_reparse_point;
 
 /// 条目数上限：拒绝的是「条目过多」的压缩炸弹形态；合法的多文件源码包
@@ -239,22 +240,6 @@ fn sanitize_archive_display_text(text: &str) -> String {
         }
     }
     sanitized
-}
-
-fn is_invisible_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{E0000}'..='\u{E007F}'
-    )
 }
 
 /// 7z 的 stderr / 平台错误 detail 会内嵌成员名等档案内容（CRC 错误按名报因、

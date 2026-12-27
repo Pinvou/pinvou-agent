@@ -795,10 +795,12 @@ fn translate_fixed_copy_warning(warning: &str) -> Option<String> {
             "内置压缩包解析组件",
             "the bundled archive parser is missing or unusable; repair or reinstall Pinvou",
         ),
-        // text_decode 的 GB18030/GBK 与邮件正文猜测字符串不再走通配针：两条
-        // 都是固定文案，由 translate_text_decode_warning 的精确匹配臂持有
-        // （含「猜测」语义的英文），避免通配针把新格式错译回旧的「已完整
-        // 转换」措辞。
+        // The text_decode GB18030/GBK string and the email-body charset-guess
+        // string no longer go through this wildcard-needle table: both are
+        // fixed copy held by exact-match arms of translate_text_decode_warning
+        // (whose English carries the "guessed" semantics), so the needle
+        // cannot mistranslate the new formats back into the old "fully
+        // converted" wording.
         (
             "已尽力还原",
             "the file is not UTF-8; it was recovered as best as possible and some characters may \
@@ -1129,9 +1131,12 @@ mod tests {
         );
     }
 
-    /// 组合形态（已知前缀 + 已知固定文案尾）：`压缩包内容读取失败: ` 后接三条
-    /// 列举失败文案。修复前 known-prefix 的尾串只递归自身，这三条都停在 CJK
-    /// 原文；修复后尾串在放弃前先过一次 structured-warning 表，整行译成英文。
+    /// Composed shape (known prefix + known fixed-copy tail): `压缩包内容读取失败: `
+    /// followed by one of the three listing-failure copies. Before the fix the
+    /// known-prefix tail only recursed on itself, so all three stalled in the
+    /// CJK original; after the fix the tail passes through the structured
+    /// warning table once before giving up, translating the whole line into
+    /// English.
     #[test]
     fn ingest_warning_translates_composed_listing_failures_into_english() {
         for (upstream, tail) in [
@@ -1163,16 +1168,18 @@ mod tests {
             );
         }
 
-        // 未知尾串保持逐字透传（只翻译已知前缀本身）。
+        // An unknown tail stays verbatim (only the known prefix is translated).
         assert_eq!(
             translate_ingest_warning("压缩包内容读取失败: unrecognized tool detail"),
             "failed to read the archive contents: unrecognized tool detail"
         );
     }
 
-    /// 计数失配臂的结构校验：恰好内嵌了该前缀形状的成员文件名（数字部分
-    /// 合法但句子没有在全角括号处收尾）不得被拼装成虚构的失配句子；非 ASCII
-    /// 数字的计数同样按原样透传。
+    /// Structural check for the count-mismatch arm: a member filename that
+    /// happens to embed the prefix shape (digit part valid but the sentence
+    /// never closes at a full-width parenthesis) must not be assembled into a
+    /// fabricated mismatch sentence; a count with non-ASCII digits likewise
+    /// passes through verbatim.
     #[test]
     fn ingest_warning_does_not_fabricate_counts_from_member_filenames() {
         let adversarial =
@@ -1182,18 +1189,21 @@ mod tests {
             adversarial,
             "a member filename embedding the prefix shape must pass through verbatim"
         );
-        // 另一形变：全角括号前带尾巴（.txt（备注））同样不译。
+        // Another shape: a tail between the name and the full-width
+        // parenthesis (`.txt（备注）`) is also left untranslated.
         let parenthesized_tail = "压缩包预检列出 3 个非目录成员，实际收集 1 个文件.txt（备注）";
         assert_eq!(
             translate_ingest_warning(parenthesized_tail),
             parenthesized_tail
         );
 
-        // 数字校验（对齐 siblings）：计数不是 ASCII 数字 → 原样透传。
+        // Digit validation (mirroring the siblings): a count that is not ASCII
+        // digits passes through verbatim.
         let non_digit = "压缩包预检列出 三 个非目录成员，实际收集 1 个文件（部分成员未落盘）";
         assert_eq!(translate_ingest_warning(non_digit), non_digit);
 
-        // 真实产出形状（ASCII 数字 + 全角括号原因）照常翻译。
+        // The real producer shape (ASCII digits + a full-width-parenthesis
+        // reason) is translated as usual.
         assert_eq!(
             translate_ingest_warning(
                 "压缩包预检列出 4 个非目录成员，实际收集 2 个文件（部分成员未落盘）"
@@ -1203,8 +1213,9 @@ mod tests {
         );
     }
 
-    /// text_decode 新的 GB18030「猜测」文案与 ingest_email 的正文编码猜测
-    /// 文案：单独出现、挂在成员前缀后、组合在已知前缀尾部的三种到达路径。
+    /// text_decode's new GB18030 "guessed" copy and ingest_email's body
+    /// charset-guess copy: the three reachability paths — standalone, behind
+    /// a member prefix, and composed behind a known-prefix tail.
     #[test]
     fn ingest_warning_translates_guessed_gb18030_and_email_body_charset_needles() {
         let guessed = "文件非 UTF-8 编码，已按 GB18030/GBK 猜测转换为 UTF-8；源编码未声明，若原编码并非 GB18030/GBK，内容可能有误";
@@ -1226,7 +1237,8 @@ mod tests {
             "Body has no declared charset; decoded by guessing GB18030; content may be wrong \
              if the original encoding was not GB18030"
         );
-        // 组合在 `邮件正文解析失败: ` 已知前缀尾部（ingest_email 的实际产出形态）。
+        // Composed behind the `邮件正文解析失败: ` known-prefix tail (the shape
+        // ingest_email actually produces).
         assert_eq!(
             translate_ingest_warning(format!("邮件正文解析失败: {body_charset}").as_str()),
             "email body parsing failed: Body has no declared charset; decoded by guessing \

@@ -12,6 +12,7 @@ use std::path::Path;
 use super::IngestResult;
 use super::estimate_tokens;
 use super::ingest_deps::{read_capped_text, system_tools};
+use super::is_invisible_format_char;
 
 /// 邮件（.eml / .msg）：.eml 直接用 python 标准库 email 模块解出收发件人/主题/
 /// 日期/正文/附件名；.msg 在 Windows 走 Rust 原生解析，非 Windows 保留 msgconvert 转 .eml。
@@ -897,10 +898,11 @@ fn redact_absolute_paths(text: &str) -> String {
 }
 
 /// Fold control and invisible-format characters in argv[4] warning details to
-/// spaces (mirrors the archive module's invisible-format filter; kept local —
-/// that helper belongs to a different module boundary). Newlines are folded
-/// too: details are joined into a single warning line and must not be able to
-/// open new prompt lines, so the C0 exception set is empty here.
+/// spaces (the invisible-format roster is the shared
+/// `super::is_invisible_format_char` policy, also used by the archive
+/// sanitizer). Newlines are folded too: details are joined into a single
+/// warning line and must not be able to open new prompt lines, so the C0
+/// exception set is empty here.
 fn sanitize_warning_detail(text: &str) -> String {
     text.chars()
         .map(|ch| {
@@ -911,25 +913,6 @@ fn sanitize_warning_detail(text: &str) -> String {
             }
         })
         .collect()
-}
-
-/// Bidirectional/zero-width/variation/tag characters that change text
-/// rendering without a visible glyph; `char::is_control` already covers C0,
-/// DEL, and C1.
-fn is_invisible_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{E0000}'..='\u{E007F}'
-    )
 }
 
 fn redact_path_token(token: &str) -> String {

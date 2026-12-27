@@ -15,7 +15,7 @@
 //! Token 估算：粗算 `chars / 1.6`（中英混合保守值）。不引 tiktoken-rs 减依赖。
 //!
 //! 本文件是 **facade**：只承载主入口 `ingest` 派发、共享类型 [`IngestResult`] /
-//! [`MAX_FILE_BYTES`]、路径校验工具与 placeholder。各格式摄入逻辑拆到子模块：
+//! [`MAX_FILE_BYTES`]、路径校验 / 清洗工具与 placeholder。各格式摄入逻辑拆到子模块：
 //! - `ingest_deps`：系统工具探测 + 依赖体检 + 外部命令构建
 //! - `text_decode`：纯文本摄入 + 内容嗅探 / 解码
 //! - `ingest_pdf`：PDF 摄入
@@ -479,6 +479,27 @@ fn sanitize_filename(raw: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// Bidirectional/zero-width/variation/tag characters that change text
+/// rendering without a visible glyph; `char::is_control` already covers C0,
+/// DEL, and C1. One shared roster for the ingest warning/detail sanitizers
+/// (archive display text and email warning details) so the two consumers
+/// cannot drift apart.
+fn is_invisible_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
 }
 
 /// 校验上传路径：必须绝对 + 指向普通文件 + 满足当前系统的上传位置策略 + 不在敏感目录。
