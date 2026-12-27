@@ -71,9 +71,12 @@ def _trial_file_path(root, relative):
     try:
         relative_path = Path(relative)
         if relative_path.is_absolute() or ".." in relative_path.parts:
-            # 显式拒绝绝对路径与 .. 组件：绝对 relative 会让「realpath(root)/relative」
-            # 的词法拼接自洽地指向沙箱外（如 /etc/hostname），仅靠字符串等值检查
-            # 挡不住。拒绝语义与符号链接一致：按缺失文件处理（None）。
+            # Explicitly reject absolute paths and ".." components: an absolute
+            # `relative` makes the lexical join "realpath(root)/relative"
+            # self-consistently point outside the sandbox (e.g. /etc/hostname),
+            # which string-equality checks alone cannot stop. Rejection
+            # semantics match the symlink case: treat it as a missing file
+            # (return None).
             return None
         path = Path(root) / relative_path
         if not path.is_file():

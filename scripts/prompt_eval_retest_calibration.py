@@ -8,6 +8,7 @@ predating run binding replay through --archive-run-id with a declared identity.
 
 import argparse
 import copy
+import importlib.util
 import json
 import math
 import os
@@ -35,16 +36,18 @@ def _reject_nonfinite_float(text):
 CALIBRATED_SCENARIOS = ("skill_fidelity", "relative_deadline", "skill_format")
 
 
-def validate_receipt_payload(row, location):
-    if "passed" not in row or type(row["passed"]) is not bool:
-        raise ValueError(f"{location}: receipt row passed must be a boolean")
-    checks = row.get("checks")
-    if not isinstance(checks, dict) or not all(type(v) is bool for v in checks.values()):
-        raise ValueError(f"{location}: receipt row checks must be an object of booleans")
-    dimensions = row.get("dimensions")
-    if (not isinstance(dimensions, dict) or not dimensions
-            or not all(isinstance(v, dict) for v in dimensions.values())):
-        raise ValueError(f"{location}: receipt row dimensions must be an object of dimension objects")
+# The receipt payload contract is owned by apply-prompt-adjudication.py;
+# this file previously re-implemented it and had already drifted (the copy
+# missed the essential-completed-check guard). Load the validator straight
+# from the adjudication module so the two entry points cannot diverge again.
+# Calibration receipts therefore also enforce non-empty checks including the
+# completed check, which every runner-shaped receipt already carries.
+_validator_spec = importlib.util.spec_from_file_location(
+    "calibration_shared_adjudication",
+    Path(__file__).with_name("apply-prompt-adjudication.py"))
+_adjudication = importlib.util.module_from_spec(_validator_spec)
+_validator_spec.loader.exec_module(_adjudication)
+validate_receipt_payload = _adjudication.validate_receipt_payload
 
 
 WEEKDAY = re.compile(r"(?<![上下])下(?:一)?(?:周|星期|礼拜)(?:周|星期|礼拜)?([一二三四五六日天])")
