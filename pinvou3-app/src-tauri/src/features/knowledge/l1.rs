@@ -2199,6 +2199,55 @@ mod tests {
     }
 
     #[test]
+    fn partial_warnings_same_path_across_collections_stay_distinct() {
+        let l1 = mem();
+        let alpha = l1.create_collection("alpha", None, None).unwrap();
+        let beta = l1.create_collection("beta", None, None).unwrap();
+        let jobs = ImportJobStore::new(l1.conn.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("Report.xlsx");
+        fs::write(
+            &book,
+            crate::features::files::file_ingest::partial_workbook_fixture_bytes(),
+        )
+        .unwrap();
+
+        // The same file indexed by two collections produces two document rows
+        // with identical paths; a path-only warning key would collapse them.
+        let (ja, aid, _, oa) = run_one_import(&l1, alpha, &book);
+        assert!(matches!(oa, ImportIngestOutcome::Completed));
+        ja.finish(&aid).unwrap();
+        let (jb, bid, _, ob) = run_one_import(&l1, beta, &book);
+        assert!(matches!(ob, ImportIngestOutcome::Completed));
+        jb.finish(&bid).unwrap();
+
+        let st = jobs.latest_state().unwrap().unwrap();
+        assert_eq!(st.partial_warnings.len(), 2);
+        assert_eq!(st.partial_warnings_more, 0);
+        let path_label = book.to_string_lossy().into_owned();
+        let alpha_label = format!("alpha/{}", path_label);
+        let beta_label = format!("beta/{}", path_label);
+        assert!(
+            st.partial_warnings.contains(&alpha_label) && st.partial_warnings.contains(&beta_label),
+            "{:?}",
+            st.partial_warnings
+        );
+
+        // Cleaning one collection's copy drops that collection's label; with
+        // the ambiguity gone the ladder returns to the bare file name.
+        fs::write(
+            &book,
+            crate::features::files::file_ingest::clean_workbook_fixture_bytes(),
+        )
+        .unwrap();
+        let (jr, rid, _, or) = run_one_import(&l1, alpha, &book);
+        assert!(matches!(or, ImportIngestOutcome::Completed));
+        jr.finish(&rid).unwrap();
+        let after = jr.state(&rid).unwrap();
+        assert_eq!(after.partial_warnings, vec!["Report.xlsx".to_string()]);
+    }
+
+    #[test]
     fn lossless_encoding_notes_do_not_produce_partial_warnings() {
         let l1 = mem();
         let cid = l1.create_collection("encoding-notes", None, None).unwrap();

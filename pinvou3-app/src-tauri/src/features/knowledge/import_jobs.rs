@@ -92,7 +92,9 @@ pub struct ImportJobState {
     /// `parsed` documents with non-empty `parse_warnings`, so `state(None)`,
     /// `state(Some(id))` and `latest_state()` agree. Labels are bare filenames
     /// when unique among partial documents, otherwise parent-qualified names
-    /// (falling back to full path if parent names also collide).
+    /// (falling back to full path if parent names also collide, and prefixing
+    /// the collection name when the same path is partial in several
+    /// collections).
     #[serde(default)]
     pub partial_warnings: Vec<String>,
     /// Number of further partial documents not listed in `partial_warnings`.
@@ -103,19 +105,34 @@ pub struct ImportJobState {
 
 const PARTIAL_WARNINGS_KEEP: usize = 5;
 
+/// A document row is identified by `(collection_id, path)` (see the
+/// `documents` UNIQUE constraint), so the same file can legitimately be
+/// indexed by several collections; a path-only key here would collapse
+/// distinct collections' partial warnings into one entry.
 fn load_partial_warnings(c: &Connection) -> rusqlite::Result<(Vec<String>, usize)> {
     let mut stmt = c.prepare(
-        "SELECT path,name FROM documents \
-         WHERE parse_status='parsed' AND parse_warnings<>'' AND parse_warnings<>'[]' \
-         ORDER BY path,collection_id",
+        "SELECT d.path,d.name,d.collection_id,COALESCE(cn.name,'') FROM documents d \
+         LEFT JOIN collections cn ON cn.id=d.collection_id \
+         WHERE d.parse_status='parsed' AND d.parse_warnings<>'' AND d.parse_warnings<>'[]' \
+         ORDER BY d.path,d.collection_id",
     )?;
-    let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    let mut seen_paths = std::collections::HashSet::new();
-    let mut rows: Vec<(String, String)> = Vec::new();
-    for pair in mapped {
-        let pair = pair?;
-        if seen_paths.insert(pair.0.clone()) {
-            rows.push(pair);
+    let mapped = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut seen_docs = std::collections::HashSet::new();
+    let mut rows: Vec<(String, String, i64, String)> = Vec::new();
+    for row in mapped {
+        let row = row?;
+        // `documents` enforces UNIQUE(collection_id, path); keep the explicit
+        // guard so databases created before that constraint still dedupe to
+        // one entry per document.
+        if seen_docs.insert((row.2, row.0.clone())) {
+            rows.push(row);
         }
     }
     if rows.is_empty() {
@@ -123,12 +140,12 @@ fn load_partial_warnings(c: &Connection) -> rusqlite::Result<(Vec<String>, usize
     }
 
     let mut name_counts = std::collections::HashMap::<String, usize>::new();
-    for (_, name) in &rows {
+    for (_, name, _, _) in &rows {
         *name_counts.entry(name.clone()).or_insert(0) += 1;
     }
     let mut labels: Vec<String> = rows
         .iter()
-        .map(|(path, name)| {
+        .map(|(path, name, _, _)| {
             if name_counts.get(name).copied().unwrap_or(1) == 1 {
                 name.clone()
             } else {
@@ -159,6 +176,34 @@ fn load_partial_warnings(c: &Connection) -> rusqlite::Result<(Vec<String>, usize
         .collect();
     for index in colliding {
         labels[index] = rows[index].0.clone();
+    }
+
+    // After the full-path fallback an identical label can only mean the same
+    // path indexed by different collections; prefix each with its collection
+    // name (plus the numeric id when collection names also collide) so every
+    // partial document stays visible and distinguishable.
+    let mut path_counts = std::collections::HashMap::<String, usize>::new();
+    for (path, _, _, _) in &rows {
+        *path_counts.entry(path.clone()).or_insert(0) += 1;
+    }
+    let mut coll_name_counts = std::collections::HashMap::<String, usize>::new();
+    for (path, _, _, coll) in &rows {
+        if !coll.is_empty() && path_counts.get(path).copied().unwrap_or(1) > 1 {
+            *coll_name_counts.entry(coll.clone()).or_insert(0) += 1;
+        }
+    }
+    for index in 0..labels.len() {
+        if path_counts.get(&rows[index].0).copied().unwrap_or(1) > 1 {
+            let (_, _, coll_id, coll) = &rows[index];
+            let coll_name = if coll.is_empty() {
+                format!("collection {}", coll_id)
+            } else if coll_name_counts.get(coll).copied().unwrap_or(1) > 1 {
+                format!("{}#{}", coll, coll_id)
+            } else {
+                coll.clone()
+            };
+            labels[index] = format!("{}/{}", coll_name, labels[index]);
+        }
     }
 
     let total = labels.len();
