@@ -440,8 +440,9 @@ pub async fn rewind_to_turn(
     .await
     .map_err(|error| format!("回退准入锁任务失败: {error}"))??;
 
-    // 本会话忙碌门：原子占位；预约持有到编排结束（未提交，Drop 自动归还
-    // slot；任何早期错误经 RAII 释放）。
+    // Same-session busy gate: atomic slot reservation; the reservation is
+    // held until orchestration ends (Drop auto-returns the slot on
+    // uncommitted paths; any early error is released via RAII).
     let reservation = pool
         .reserve_turn(&session_id)
         .map_err(|error| format!("预约会话 turn 失败（会话忙碌？）: {error:#}"))?;
