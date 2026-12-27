@@ -548,11 +548,15 @@ def _inject_thumbnail(pptx_path, jpeg_bytes):
     前端读不到缩略图即回退紧凑图标态。两种模式共用同一次包重写。"""
     import zipfile
     import re
-    # 重写走隐藏临时名(与会话清单/暂存目录的隐藏名约定一致):pptx_path 总是
-    # 隐藏 stage 里的 pending 文件(make_pptx 的 .pptx-* stage),缩略图临时文件
-    # 与其半途失败都只留在隐藏 stage 内,绝不落到可见产物目录;finally 兜底删除,
-    # 成功 replace 后临时名已不存在,清理是空操作。发布仍是原子 os.replace
-    # (同一目录内)。
+    # The rewrite goes through a hidden temp name (consistent with the
+    # hidden-name convention of the session inventory / stage directories):
+    # pptx_path is always the pending file inside a hidden stage (make_pptx's
+    # .pptx-* stage), so the thumbnail temp file — and any mid-rewrite
+    # failure — stays inside the hidden stage and never lands in the visible
+    # artifacts directory; the finally block removes it as a backstop, and
+    # after a successful replace the temp name no longer exists, so cleanup
+    # is a no-op. Publishing remains an atomic os.replace (within the same
+    # directory).
     tmp = os.path.join(os.path.dirname(pptx_path), "." + os.path.basename(pptx_path) + ".tmp")
     try:
         with zipfile.ZipFile(pptx_path, "r") as zin:
@@ -567,11 +571,14 @@ def _inject_thumbnail(pptx_path, jpeg_bytes):
                            'Target="docProps/thumbnail.jpeg"/>')
                     rels = rels.replace("</Relationships>", rel + "</Relationships>")
             else:
-                # 剥离模式:去掉 thumbnail 关系(属性顺序无关,单标签内匹配有界)。
+                # Strip mode: remove the thumbnail relationship (attribute
+                # order is irrelevant; the match is bounded to a single tag).
                 rels = re.sub(r'<Relationship\b[^>]*\bTarget="docProps/thumbnail\.jpeg"[^>]*/>', "", rels)
             with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
                 for n in zin.namelist():
-                    # 跳过这几个:Content_Types/.rels 改写后单独写;旧 thumbnail 用我们的替换/移除(避免重复名)
+                    # Skip these: [Content_Types].xml and _rels/.rels are
+                    # written separately after the rewrite; an old thumbnail
+                    # is replaced/removed by ours (avoids duplicate names).
                     if n in ("[Content_Types].xml", "_rels/.rels", "docProps/thumbnail.jpeg"):
                         continue
                     zout.writestr(n, zin.read(n))
@@ -619,15 +626,19 @@ def render(spec, out_path):
 # ════════════════════════════════════════════════════════════════
 import re
 
-# MCP 协议要求 UTF-8 stdio：Windows 默认 GBK，引擎透传的 C/legacy POSIX locale
-# 也会让中文 JSON 编解码失败。用 reconfigure 保留 stream 对象（直接替换
-# TextIOWrapper 会在 pytest capture 回收时抛 "I/O operation on closed file"）；
-# 捕获流不支持 reconfigure 时保持原样。stdin/stdout 显式 errors="strict"
-# （与不传 errors 时的缺省一致，语义不变）；stderr 必须显式带上
-# errors="backslashreplace"——reconfigure 只传 encoding 会把 errors 重置为
-# "strict"，而异常信息常带 GBK 解不出的代理转义路径（ lone surrogate），render()
-# 的缩略图兜底 print 就会在 graceful degradation 里抛 UnicodeEncodeError，
-# 把一条可降级的诊断翻成 -32603 internal error。诊断输出必须降级，不能炸 handler。
+# The MCP protocol requires UTF-8 stdio: Windows defaults to GBK, and the
+# C/legacy POSIX locales passed through by the engine break JSON encoding of
+# Chinese text too. reconfigure() keeps the stream object alive (replacing
+# TextIOWrapper directly raises "I/O operation on closed file" when pytest
+# capture is torn down); streams that do not support reconfigure are left as
+# they are. stdin/stdout set errors="strict" explicitly (identical to the
+# default when errors is omitted — no semantic change); stderr must carry
+# errors="backslashreplace" explicitly — passing only encoding to reconfigure
+# resets errors to "strict", and exception messages often carry lone-surrogate
+# escapes for paths GBK cannot decode, so render()'s fallback thumbnail print
+# would raise UnicodeEncodeError in the graceful-degradation path and turn a
+# degradable diagnostic into a -32603 internal error. Diagnostics must
+# degrade, never blow up the handler.
 for _stream, _errors in ((sys.stdin, "strict"), (sys.stdout, "strict"),
                          (sys.stderr, "backslashreplace")):
     try:
@@ -648,10 +659,12 @@ def _sanitize_filename(name):
 # across packages), so the session-artifacts staging/publish/sweep machinery is
 # intentionally duplicated — every guard/security fix must be applied to BOTH
 # copies (gongwen/server.py). Suffix styles intentionally differ per server's
-# pre-PR convention: pptx 名(1).ext, gongwen 标题 (2).ext.
-# 对抗性占用上限:每个候选名都被永久占据(如攻击者铺满 stem(1..N).ext)时,
-# 后缀步进只烧 CPU、终止性无保证 —— 到顶抛 OSError 交由 make_pptx 的
-# try/except 转成错误 dict,优雅失败而非无限空转。
+# pre-PR convention: pptx <name>(1).ext, gongwen <title> (2).ext.
+# Adversarial occupancy cap: when every candidate name is permanently
+# occupied (e.g. an attacker fills stem(1..N).ext), suffix stepping just
+# burns CPU with no termination guarantee — raise OSError at the cap and let
+# make_pptx's try/except turn it into an error dict: fail gracefully instead
+# of spinning forever.
 _PUBLISH_CLAIM_MAX_SUFFIX_STEPS = 10000
 
 
@@ -849,7 +862,8 @@ def _looks_like_session_artifacts_flag(token):
 
     Exact rule, applied to the option name (text before "=", lowercased,
     leading dashes stripped, "_" normalized to "-"):
-      1. a prefix of any of {"session", "sessions", "sesion"}; or
+      1. starts with (has as a prefix) any of {"session", "sessions",
+         "sesion"}; or
       2. a prefix of the canonical "session-artifacts-dir" at least 4
          characters long — shorter than 4 ("--s", "--se", "--ses") is the
          documented cutoff and is NOT treated as a near-miss; or
@@ -904,10 +918,14 @@ def _parse_session_artifacts_arg(argv):
     return value
 
 
-# 崩溃残留:进程被 SIGKILL/OOM 杀死时,隐藏的 .pptx-* stage 目录会永远留在产物目录里
-# (会话 inventory 按隐藏名约定跳过它们,增长不可见)。启动时清扫 mtime 早于 1 小时的
-# 前缀目录:活跃渲染只持续数秒到数分钟,并发进程刚建的 stage 不会被误删。清扫全程
-# 忽略失败,绝不阻塞服务启动;只删本工具前缀的目录,不跟随符号链接。
+# Crash residue: when a process is killed by SIGKILL/OOM, its hidden .pptx-*
+# stage directories stay in the artifacts directory forever (the session
+# inventory skips them by the hidden-name convention, so the growth is
+# invisible). At startup, sweep prefix directories whose mtime is older than
+# 1 hour: an active render lasts seconds to a few minutes, so a stage just
+# created by a concurrent process is never swept by mistake. The sweep
+# ignores all failures and never blocks server startup; it deletes only
+# directories with this tool's prefix and never follows symlinks.
 _STAGE_DIR_PREFIX = ".pptx-"
 _STAGE_DIR_MAX_AGE_SECONDS = 3600
 
@@ -956,15 +974,19 @@ def _sweep_stale_stage_dirs(artifacts_root, now=None):
         try:
             if not entry.is_dir(follow_symlinks=False):
                 continue
-            st = entry.stat(follow_symlinks=False)  # DirEntry 缓存 lstat
+            st = entry.stat(follow_symlinks=False)  # lstat via the DirEntry cache
             if now - st.st_mtime < _STAGE_DIR_MAX_AGE_SECONDS:
                 continue
-            # rmtree 只拒绝符号链接(os.path.islink);Windows junction 不是 symlink
-            # (3.8 起 islink 对 junction 返回 False),却是 reparse point —— junction
-            # 能通过 is_dir(follow_symlinks=False),rmtree 却会直接删穿 junction 的
-            # TARGET。发布守卫用同一 reparse-bit 判据拒绝 junction 目录,删除前必须
-            # 同口径跳过:被植入的 ".pptx-old" junction 只能跳过,绝不能跟进。
-            # Posix 上符号链接已被 is_dir(follow_symlinks=False) 排除,此检查惰性。
+            # rmtree only rejects symlinks (os.path.islink); a Windows junction
+            # is not a symlink (islink has returned False for junctions since
+            # 3.8) but is a reparse point — a junction passes
+            # is_dir(follow_symlinks=False) while rmtree would delete straight
+            # through the junction's TARGET. The publish guard rejects junction
+            # directories with the same reparse-bit test, so this must skip
+            # them on the same terms before deleting: a planted
+            # ".pptx-old" junction may only be skipped, never followed.
+            # On POSIX, symlinks are already excluded by
+            # is_dir(follow_symlinks=False), so this check is inert there.
             if getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 continue  # never rmtree through a junction/reparse point
             shutil.rmtree(entry.path, ignore_errors=True)
@@ -990,8 +1012,10 @@ def make_pptx(theme="business-blue", slides=None, filename="演示文稿"):
     # stage hidden inside art and claim a fresh visible name without overwriting.
     name = _sanitize_filename(filename) + ".pptx"
     if name.startswith("~$"):
-        # 会话清单会跳过 office 锁文件,加前缀保证产物可见。_sanitize_filename
-        # 已剥离前导点,故 "." 分支不可达（前导点文件名归一后本就可见）。
+        # Session inventories skip office lock files, so add a prefix to keep
+        # the artifact visible. _sanitize_filename already strips leading
+        # dots, so the "." branch here is unreachable (dot-leading names are
+        # visible after normalization anyway).
         name = "PPT-" + name
     spec = {"theme": theme, "slides": slides}
     try:
