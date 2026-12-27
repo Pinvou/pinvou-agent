@@ -1,16 +1,23 @@
-"""fork-guard.sh 下限与登记数组的一致性守卫。
+"""Consistency guard for the fork-guard.sh floors and its registration array.
 
-钉死:
-1. 每层下限的条件、成功消息、失败消息使用同一个数字,且指纹层条件行精确
-   等于 `if [[ "$fingerprint_total" -ge N ]]; then`(禁止 `|| 1 -eq 1` 旁路)。
-2. 指纹数组通过干净的 bash 子进程实际解析(与 fork-guard.sh 同一个 bash
-   数组语法/求值器),不靠 Python 正则逐行猜测引号形状:取消引号、漏收尾引号
-   等写法会让 bash 解析失败或产生非 4 字段条目,直接转红。
-3. 登记数组长度 == REGISTERED_FINGERPRINT_FLOOR;`line:` 前缀的整行锚点
-   在目标文件中恰好命中 1 个完整行(与守卫的 `grep -Fxc` 判定一致)。
+Pins:
+1. Every floor's condition, success message and failure message share one
+   number, and the fingerprint-layer condition line is exactly
+   `if [[ "$fingerprint_total" -ge N ]]; then` (a `|| 1 -eq 1` bypass is
+   forbidden).
+2. The fingerprints array is actually parsed by a clean bash subprocess
+   (the same bash array syntax/evaluator as fork-guard.sh) instead of
+   guessing quote shapes line-by-line with Python regexes: spellings such
+   as unopened quotes or a missing closing quote make bash parsing fail or
+   produce non-4-field entries, turning red immediately.
+3. Registration array length == REGISTERED_FINGERPRINT_FLOOR; a `line:`
+   prefixed full-line anchor hits exactly 1 full line in its target file
+   (matching the guard's `grep -Fxc` verdict).
 
-历史:round-3 B2(#484)只改消息不改条件的回归;#963 round-9/10 双下限;
-#963 Blocker 3 修复原先绕过 bash 的逐行 regex 抓取和未比较的数组长度。
+History: round-3 B2 (#484) regression that changed the message but not the
+condition; #963 round-9/10 dual floors; #963 Blocker 3 fixed the previous
+bash-bypassing line-wise regex scraping and the never-compared array
+length.
 """
 
 import os
@@ -22,11 +29,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 FORK_GUARD = ROOT / "scripts" / "fork-guard.sh"
 
-# 当前登记下限(main @ c08c8c022 起 docs/fork-modifications.md 登记为 64)。
+# Current registered floor (64, registered in docs/fork-modifications.md
+# since main @ c08c8c022).
 REGISTERED_FLOOR = 64
 
-# 指纹层总数下限:#963 评审修复波次从 364 提升到当前精确登记数 459
-# (fork-guard.sh 字面量、本常量、docs/fork-modifications.md 三处同步)。
+# Fingerprint-layer total floor: #963 review-fix waves raised it from 364 to
+# the current exact registered count 459 (kept in sync across the
+# fork-guard.sh literal, this constant and docs/fork-modifications.md).
 REGISTERED_FINGERPRINT_FLOOR = 459
 
 
@@ -40,7 +49,7 @@ def _extract_array_block(text):
 
 
 def _parse_register_rows(text):
-    """用 bash 自身解析 fingerprints 数组,返回 (bash_count, rows)。"""
+    """Parse the fingerprints array with bash itself; return (bash_count, rows)."""
     block = _extract_array_block(text)
     script = (
         "set -euo pipefail\n"
@@ -135,15 +144,15 @@ class ForkGuardFloorTest(unittest.TestCase):
         label,
     ):
         condition = re.search(condition_pattern, text)
-        self.assertIsNotNone(condition, f"fork-guard.sh 缺少{label}下限条件")
+        self.assertIsNotNone(condition, f"fork-guard.sh is missing the {label} floor condition")
         floor = int(condition.group(1))
         self.assertEqual(floor, registered_floor)
         messages = re.findall(success_pattern, text)
-        self.assertTrue(messages, f"缺少{label}下限成功消息")
+        self.assertTrue(messages, f"missing the {label} floor success message")
         for number in messages:
             self.assertEqual(int(number), floor)
         failure = re.search(failure_pattern, text)
-        self.assertIsNotNone(failure, f"缺少{label}下限失败消息")
+        self.assertIsNotNone(failure, f"missing the {label} floor failure message")
         self.assertEqual(int(failure.group(1)), floor)
 
     def test_floor_is_enforced_and_consistent(self):
@@ -154,7 +163,7 @@ class ForkGuardFloorTest(unittest.TestCase):
             r"至少保留 (\d+) 条独立 forkguard",
             r"登记下限为 (\d+)",
             REGISTERED_FLOOR,
-            "forkguard 行为名",
+            "forkguard behavior names",
         )
 
     def test_fingerprint_floor_is_enforced_and_consistent(self):
@@ -162,10 +171,10 @@ class ForkGuardFloorTest(unittest.TestCase):
         self._assert_floor_triplet(
             text,
             r'fingerprint_total" -ge (\d+)',
-            r"至少保留 (\d+) 条登记锚点",
-            r"低于登记下限 (\d+)",
+            r"keeps at least (\d+) registered anchors",
+            r"below the registered floor of (\d+)",
             REGISTERED_FINGERPRINT_FLOOR,
-            "指纹层",
+            "fingerprint layer",
         )
         _assert_fingerprint_floor_condition(text, REGISTERED_FINGERPRINT_FLOOR)
 
