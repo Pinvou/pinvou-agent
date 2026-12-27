@@ -2208,17 +2208,21 @@ mod tests {
         assert!(!error_chain_looks_like_tls(&layered_clean));
     }
 
-    /// M1 钉(round-4):tls 臂必须先于 connect 臂。hyper-util 把整个连接器
-    /// 阶段(TLS 握手在内)归入 Connect kind,reqwest 的 `is_connect()` 沿
-    /// source 链找到它——真 TLS 失败按旧顺序(connect 在前)永远落不到
-    /// tls 臂。reqwest::Error 没有公开构造器(monitor 同款结论),用真实
-    /// 拨号驱动:https 指向一个读完 ClientHello 后回送 TLS fatal
-    /// bad_certificate alert 的 TCP socket。不能依赖 FIN/EOF 恰好被
-    /// rustls 表述为 TLS：并发 CI 已出现它只被表述成普通 connect 错误。
-    /// 显式证书 alert 保证错误链含有真正 TLS 协议事实——该错误同时满足
-    /// is_connect()(hyper-util Connect kind)与 TLS 关键词,正是 M1 描述
-    /// 的「connect kind 里藏着 TLS 事实」形态;旧顺序下分类 connect,
-    /// 本测试变红。
+    /// M1 pin (round-4): the tls arm must precede the connect arm. hyper-util
+    /// classifies the whole connector phase (TLS handshake included) under the
+    /// Connect kind, and reqwest's `is_connect()` finds it via the source
+    /// chain — under the old order (connect first) a real TLS failure would
+    /// never land in the tls arm. reqwest::Error has no public constructor
+    /// (same conclusion as monitor), so drive it with a real dial: https
+    /// points at a plain TCP socket that reads a full ClientHello and then
+    /// replies with a TLS fatal bad_certificate alert. FIN/EOF cannot be
+    /// relied upon to be phrased as TLS by rustls: concurrent CI has already
+    /// seen it phrased only as a plain connect error. The explicit certificate
+    /// alert guarantees the error chain contains real TLS protocol facts — the
+    /// error satisfies both is_connect() (hyper-util Connect kind) and the TLS
+    /// keywords, exactly the M1-described shape of "TLS facts hidden inside
+    /// the connect kind"; under the old order it classifies as connect and
+    /// this test goes red.
     #[tokio::test]
     async fn tls_handshake_failure_classifies_tls_even_under_connect_kind() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind plain listener");

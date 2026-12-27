@@ -132,14 +132,20 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     }
     pendingDomEditRef.current = false;
     latestDraftRef.current = projected;
-    // 无条件同步 React draft:冷窗口里 draft 可能带着 handleInput 拨入的
-    // \u200B 脏标记而 latestDraftRef 未变,净零投影也必须拨回真实投影值。
+    // Unconditionally sync the React draft: within the cold window the draft
+    // state may carry the \u200B dirty marker dialed in by handleInput while
+    // latestDraftRef is unchanged, so even a net-zero projection must put the
+    // real projected value back.
     setDraft(projected);
-    // 投影结果==磁盘基线(还原的草稿被改回已保存内容)时净零清理(审阅 P2
-    // 跟进 @754e5c983):与普通输入的净零不变式同款,缓存里遗留的旧
-    // pendingHtml/草稿记录必须随之作废,否则重开面板会把已被放弃的编辑
-    // 再次恢复出来。投影后的编辑仍未落盘时,登记进草稿缓存(带磁盘基线):
-    // 此时卸载且兜底保存失败,重挂面板才能恢复这段只存在于 DOM 的输入。
+    // Net-zero cleanup when the projection result equals the on-disk baseline
+    // (a restored draft was edited back to saved content) (review P2 follow-up
+    // @754e5c983): same net-zero invariant as regular input — stale
+    // pendingHtml/draft records left in the cache must be invalidated with it,
+    // otherwise reopening the panel would restore edits that were already
+    // abandoned. When the post-projection edit is still unsaved, register it
+    // in the draft cache (with the disk baseline): if the panel then unmounts
+    // and the fallback save fails, a remounted panel can still recover this
+    // input that exists only in the DOM.
     if (projected === lastSavedRef.current) {
       discardMarkdownDraft(artifactPathRef.current);
       setSaveState('idle');
