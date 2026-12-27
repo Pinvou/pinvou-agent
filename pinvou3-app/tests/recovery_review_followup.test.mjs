@@ -2025,3 +2025,17 @@ test('P2-1 op-less cached/persisted dedupe fallback is symmetric and op-id scope
   assert.equal(distinctOps[1].modelRecovery.operation_id, 'op-persisted');
   assert.equal(distinctOps[0].recoveryTurnId, 'ui_op_cached', 'kept explicit-operation notice keeps its own turn id');
 });
+
+test('P2-2 persisted two-newline attachment separator matches the optimistic bubble', () => {
+  const lane = createNativeLane();
+  lane.items.push({ id: 1, type: 'user', text: 'see a.png\n📎 file.png', localEchoTs: Date.now() });
+  // chat.rs display_chat_message persists "message\n\n📎 names" while the
+  // optimistic bubble joins the marker with a single newline; the separator
+  // difference must not defeat sameUserBubbleText or the saved turn renders
+  // a duplicate user bubble beside its optimistic counterpart.
+  hydrateNativeLane(lane, { messages: [userMsg('see a.png\n\n📎 ["file.png"]')] }, [], { language: 'en', busy: true });
+  const users = lane.items.filter(item => item.type === 'user');
+  assert.equal(users.length, 1, 'persisted two-newline attachment form does not duplicate the optimistic bubble');
+  assert.equal(users[0].text, 'see a.png\n\n📎 ["file.png"]');
+  assert.ok(users[0].localEchoTs, 'matched saved user keeps the local echo marker');
+});

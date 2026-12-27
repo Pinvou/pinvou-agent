@@ -1759,7 +1759,11 @@ function nativeLaneLiveStateActive(lane) {
 
 function stripUserAttachmentDecoration(text) {
   const raw = String(text == null ? '' : text);
-  return raw.replace(/(?:^|\n)📎 [^\n]*$/u, '');
+  // \n+ spans both separators: the optimistic bubble joins the marker with a
+  // single newline while the persisted display message (chat.rs
+  // display_chat_message) joins with two, so equality matching must not let
+  // the extra newline leak into the compared text.
+  return raw.replace(/(?:^|\n+)📎 [^\n]*$/u, '');
 }
 
 function sameUserBubbleText(left, right) {
