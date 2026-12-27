@@ -1107,6 +1107,9 @@ pub(super) fn extract_json_object(value: &str) -> Option<&str> {
     (start <= end).then(|| &value[start..=end])
 }
 
+/// memory 复盘线的推理控制薄壳：dialect 判定与请求体写入统一委托
+/// `core::reasoning_dialect`（provider/preset 分发与 voice 共用
+/// `aux_reasoning_dialect`）。
 pub(super) fn apply_memory_review_reasoning_controls(
     body: &mut Value,
     preset: ModelPreset,
@@ -1116,60 +1119,6 @@ pub(super) fn apply_memory_review_reasoning_controls(
 ) {
     crate::core::reasoning_dialect::apply_reasoning_dialect_controls(
         body,
-        memory_review_reasoning_dialect(preset, provider, base_url, model),
+        crate::core::reasoning_dialect::aux_reasoning_dialect(preset, provider, base_url, model),
     );
-}
-
-fn memory_review_reasoning_dialect(
-    preset: ModelPreset,
-    provider: &str,
-    base_url: &str,
-    model: &str,
-) -> crate::core::reasoning_dialect::ReasoningDialect {
-    use crate::core::reasoning_dialect::{
-        AuxProviderIdentity as Id, ReasoningDialect, aux_provider_identity,
-        aux_provider_is_generic, kimi_supports_disabled_thinking_on_route,
-        reasoning_dialect_from_url_or_model,
-    };
-    let identity = aux_provider_identity(provider);
-    if identity == Some(Id::Local) || (identity.is_none() && preset == ModelPreset::LocalVllm) {
-        return ReasoningDialect::VllmChatTemplate;
-    }
-    if identity == Some(Id::Deepseek) || (identity.is_none() && preset == ModelPreset::Deepseek) {
-        return ReasoningDialect::ThinkingDisabled;
-    }
-    let kimi_dialect = || {
-        if kimi_supports_disabled_thinking_on_route(base_url, model) {
-            ReasoningDialect::ThinkingDisabled
-        } else {
-            ReasoningDialect::None
-        }
-    };
-    match identity {
-        // Provider identity wins over the preset (mirrors JS/prefs resolver
-        // order): a stamped openrouter record on a Kimi preset row must not
-        // receive Moonshot controls.
-        Some(Id::Moonshot) => return kimi_dialect(),
-        Some(Id::Qwen) => return ReasoningDialect::QwenEnableThinking,
-        Some(Id::Volcengine | Id::Zai | Id::XiaomiMimo) => {
-            return ReasoningDialect::ThinkingDisabled;
-        }
-        Some(Id::Minimax) => return ReasoningDialect::Minimax,
-        Some(Id::Other) => return reasoning_dialect_from_url_or_model(base_url, model),
-        Some(Id::Local | Id::Deepseek) | None => {}
-    }
-    match preset {
-        ModelPreset::Kimi if aux_provider_is_generic(provider) => kimi_dialect(),
-        // A concrete non-Moonshot identity such as `openai` wins over the
-        // preset and falls through to URL/model sniffing instead.
-        ModelPreset::Kimi => reasoning_dialect_from_url_or_model(base_url, model),
-        ModelPreset::Qwen => ReasoningDialect::QwenEnableThinking,
-        ModelPreset::Doubao | ModelPreset::Glm | ModelPreset::Mimo => {
-            ReasoningDialect::ThinkingDisabled
-        }
-        ModelPreset::Minimax => ReasoningDialect::Minimax,
-        // LocalVllm / Deepseek never reach this fallback (both presets are
-        // intercepted by the preceding provider/preset checks).
-        _ => reasoning_dialect_from_url_or_model(base_url, model),
-    }
 }

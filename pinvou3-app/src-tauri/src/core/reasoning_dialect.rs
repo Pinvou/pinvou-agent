@@ -10,14 +10,17 @@
 //! - [`reasoning_dialect_from_base_url`]: structured URL host sniffing (7 vendor
 //!   families; ignores scheme/port/userinfo/path/query, no substring matching)
 //! - [`kimi_supports_disabled_thinking`]：Kimi 模型门控
+//! - [`aux_reasoning_dialect`]：memory 复盘与 GUI/CLI voice 共享的
+//!   provider/preset → dialect 分发（provider 身份优先于 preset，回退统一走
+//!   URL/model 嗅探）；两条线各自只保留请求体构造
 //! - [`apply_reasoning_dialect_controls`]：按 dialect 写入请求体的共享 match
 //!
-//! feature wrapper（`memory_review_reasoning_dialect`，memory/voice 线）仍保留
-//! 自己的 preset 分发逻辑，URL 回退统一委托此模块。品悟审查线自 2026-11-06 起
-//! 改走 `features/review` 的 `apply_review_thinking_controls`（永不关闭口径），
-//! 不再经本模块。
+//! 品悟审查线自 2026-11-06 起改走 `features/review` 的
+//! `apply_review_thinking_controls`（永不关闭口径），不经本模块。
 
 use serde_json::{Value, json};
+
+use crate::platform::prefs::ModelPreset;
 
 /// 推理 dialect 枚举。
 ///
@@ -149,6 +152,72 @@ pub fn reasoning_dialect_from_url_or_model(base_url: &str, model: &str) -> Reaso
         }
     }
     dialect
+}
+
+/// Shared provider/preset → dialect choice for the preset-driven auxiliary
+/// lanes (memory review, GUI/CLI voice): the resolved provider identity
+/// ([`aux_provider_identity`]) wins over the preset whenever it names a
+/// distinct vendor family (mirrors the JS/prefs resolver order); generic or
+/// ambiguous slugs return `None` from identity resolution and keep the legacy
+/// preset fallback, and no deterministic arm applies falls through to
+/// [`reasoning_dialect_from_url_or_model`]. Request construction stays with
+/// each caller via [`apply_reasoning_dialect_controls`].
+pub fn aux_reasoning_dialect(
+    preset: ModelPreset,
+    provider: &str,
+    base_url: &str,
+    model: &str,
+) -> ReasoningDialect {
+    let identity = aux_provider_identity(provider);
+    if identity == Some(AuxProviderIdentity::Local)
+        || (identity.is_none() && preset == ModelPreset::LocalVllm)
+    {
+        return ReasoningDialect::VllmChatTemplate;
+    }
+    if identity == Some(AuxProviderIdentity::Deepseek)
+        || (identity.is_none() && preset == ModelPreset::Deepseek)
+    {
+        return ReasoningDialect::ThinkingDisabled;
+    }
+    let kimi_dialect = || {
+        if kimi_supports_disabled_thinking_on_route(base_url, model) {
+            ReasoningDialect::ThinkingDisabled
+        } else {
+            ReasoningDialect::None
+        }
+    };
+    match identity {
+        // Provider identity wins over the preset: an openrouter vendor stamp
+        // on a Kimi preset row must not receive Moonshot controls.
+        Some(AuxProviderIdentity::Moonshot) => return kimi_dialect(),
+        Some(AuxProviderIdentity::Qwen) => return ReasoningDialect::QwenEnableThinking,
+        Some(
+            AuxProviderIdentity::Volcengine
+            | AuxProviderIdentity::Zai
+            | AuxProviderIdentity::XiaomiMimo,
+        ) => {
+            return ReasoningDialect::ThinkingDisabled;
+        }
+        Some(AuxProviderIdentity::Minimax) => return ReasoningDialect::Minimax,
+        Some(AuxProviderIdentity::Other) => {
+            return reasoning_dialect_from_url_or_model(base_url, model);
+        }
+        Some(AuxProviderIdentity::Local | AuxProviderIdentity::Deepseek) | None => {}
+    }
+    match preset {
+        ModelPreset::Kimi if aux_provider_is_generic(provider) => kimi_dialect(),
+        // A concrete non-Moonshot identity such as `openai` wins over the
+        // preset and falls through to URL/model sniffing instead.
+        ModelPreset::Kimi => reasoning_dialect_from_url_or_model(base_url, model),
+        ModelPreset::Qwen => ReasoningDialect::QwenEnableThinking,
+        ModelPreset::Doubao | ModelPreset::Glm | ModelPreset::Mimo => {
+            ReasoningDialect::ThinkingDisabled
+        }
+        ModelPreset::Minimax => ReasoningDialect::Minimax,
+        // LocalVllm / Deepseek never reach this fallback (both presets are
+        // intercepted by the preceding provider/preset checks).
+        _ => reasoning_dialect_from_url_or_model(base_url, model),
+    }
 }
 
 /// Extracts the ASCII-lowercased host from a base URL structurally.
@@ -511,6 +580,121 @@ mod tests {
         assert_eq!(
             reasoning_dialect_from_url_or_model("https://api.deepseek.com/v1", "qwen3-32b"),
             ReasoningDialect::ThinkingDisabled
+        );
+    }
+
+    /// Pins the shared provider/preset → dialect dispatch shared by the
+    /// memory-review and GUI/CLI voice lanes (previously two near-verbatim
+    /// cascades in `features/memory/llm_review.rs` and
+    /// `app/commands/voice.rs`): identity precedence over the preset, the
+    /// LocalVllm/Deepseek preset interception, and the preset fallback arms.
+    #[test]
+    fn aux_reasoning_dialect_identity_precedence_and_preset_arms() {
+        // Preset interception for generic/ambiguous providers.
+        assert_eq!(
+            aux_reasoning_dialect(
+                ModelPreset::LocalVllm,
+                "openai",
+                "https://example.invalid",
+                ""
+            ),
+            ReasoningDialect::VllmChatTemplate
+        );
+        assert_eq!(
+            aux_reasoning_dialect(
+                ModelPreset::Deepseek,
+                "openai",
+                "https://example.invalid",
+                ""
+            ),
+            ReasoningDialect::ThinkingDisabled
+        );
+        assert_eq!(
+            aux_reasoning_dialect(ModelPreset::Qwen, "openai", "https://example.invalid", ""),
+            ReasoningDialect::QwenEnableThinking
+        );
+        for preset in [ModelPreset::Doubao, ModelPreset::Glm, ModelPreset::Mimo] {
+            assert_eq!(
+                aux_reasoning_dialect(preset, "openai", "https://example.invalid", ""),
+                ReasoningDialect::ThinkingDisabled,
+                "{preset:?} preset must disable thinking"
+            );
+        }
+        assert_eq!(
+            aux_reasoning_dialect(
+                ModelPreset::Minimax,
+                "openai",
+                "https://example.invalid",
+                ""
+            ),
+            ReasoningDialect::Minimax
+        );
+        // Provider identity wins over a conflicting preset.
+        assert_eq!(
+            aux_reasoning_dialect(ModelPreset::Kimi, "vllm", "https://example.invalid", ""),
+            ReasoningDialect::VllmChatTemplate
+        );
+        assert_eq!(
+            aux_reasoning_dialect(ModelPreset::Kimi, "deepseek", "https://example.invalid", ""),
+            ReasoningDialect::ThinkingDisabled
+        );
+        assert_eq!(
+            aux_reasoning_dialect(
+                ModelPreset::OpenaiCompatible,
+                "qwen",
+                "https://example.invalid",
+                ""
+            ),
+            ReasoningDialect::QwenEnableThinking
+        );
+        for provider in [
+            "volcengine",
+            "doubao",
+            "zai",
+            "glm",
+            "zhipu",
+            "xiaomi-mimo",
+            "mimo",
+        ] {
+            assert_eq!(
+                aux_reasoning_dialect(
+                    ModelPreset::OpenaiCompatible,
+                    provider,
+                    "https://example.invalid",
+                    ""
+                ),
+                ReasoningDialect::ThinkingDisabled,
+                "{provider} identity must disable thinking"
+            );
+        }
+        assert_eq!(
+            aux_reasoning_dialect(
+                ModelPreset::OpenaiCompatible,
+                "minimax",
+                "https://example.invalid",
+                ""
+            ),
+            ReasoningDialect::Minimax
+        );
+        // Moonshot identity routes through the route-gated Kimi gate: direct
+        // k2.6 disables on any route, the k2.7 family never does.
+        assert_eq!(
+            aux_reasoning_dialect(
+                ModelPreset::OpenaiCompatible,
+                "moonshot",
+                "https://example.invalid",
+                "kimi-k2.6"
+            ),
+            ReasoningDialect::ThinkingDisabled
+        );
+        assert_eq!(
+            aux_reasoning_dialect(
+                ModelPreset::OpenaiCompatible,
+                "moonshot",
+                "https://example.invalid",
+                "kimi-k2.7"
+            ),
+            ReasoningDialect::None
         );
     }
 

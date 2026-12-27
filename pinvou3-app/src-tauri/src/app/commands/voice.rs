@@ -639,9 +639,9 @@ fn voice_postprocess_changed(mode: &str, text: &str, draft_text: Option<&str>) -
 }
 
 /// voice 域的推理控制薄壳：dialect 判定与请求体写入统一委托
-/// `core::reasoning_dialect`（与 memory 同一实现；review 自 2026-11-06 起改走
-/// 永不关闭的 features/review::apply_review_thinking_controls，不再经本模块。
-/// 本域的 preset 分发保留 memory 同款的 model-name 回退，见下方函数注释）。
+/// `core::reasoning_dialect`（provider/preset 分发与 memory 共用
+/// `aux_reasoning_dialect`；review 自 2026-11-06 起改走永不关闭的
+/// features/review::apply_review_thinking_controls，不再经本模块）。
 fn apply_voice_reasoning_controls(
     body: &mut Value,
     preset: crate::platform::prefs::ModelPreset,
@@ -651,66 +651,8 @@ fn apply_voice_reasoning_controls(
 ) {
     crate::core::reasoning_dialect::apply_reasoning_dialect_controls(
         body,
-        voice_reasoning_dialect(preset, provider, base_url, model),
+        crate::core::reasoning_dialect::aux_reasoning_dialect(preset, provider, base_url, model),
     );
-}
-
-fn voice_reasoning_dialect(
-    preset: crate::platform::prefs::ModelPreset,
-    provider: &str,
-    base_url: &str,
-    model: &str,
-) -> crate::core::reasoning_dialect::ReasoningDialect {
-    use crate::core::reasoning_dialect::{
-        AuxProviderIdentity as Id, ReasoningDialect, aux_provider_identity,
-        aux_provider_is_generic, kimi_supports_disabled_thinking_on_route,
-        reasoning_dialect_from_url_or_model,
-    };
-    let identity = aux_provider_identity(provider);
-    if identity == Some(Id::Local)
-        || (identity.is_none() && preset == crate::platform::prefs::ModelPreset::LocalVllm)
-    {
-        return ReasoningDialect::VllmChatTemplate;
-    }
-    if identity == Some(Id::Deepseek)
-        || (identity.is_none() && preset == crate::platform::prefs::ModelPreset::Deepseek)
-    {
-        return ReasoningDialect::ThinkingDisabled;
-    }
-    let kimi_dialect = || {
-        if kimi_supports_disabled_thinking_on_route(base_url, model) {
-            ReasoningDialect::ThinkingDisabled
-        } else {
-            ReasoningDialect::None
-        }
-    };
-    match identity {
-        // Provider identity wins over the preset (mirrors JS/prefs resolver
-        // order): an openrouter vendor stamp on a Kimi preset row must not
-        // receive Moonshot controls.
-        Some(Id::Moonshot) => return kimi_dialect(),
-        Some(Id::Qwen) => return ReasoningDialect::QwenEnableThinking,
-        Some(Id::Volcengine | Id::Zai | Id::XiaomiMimo) => {
-            return ReasoningDialect::ThinkingDisabled;
-        }
-        Some(Id::Minimax) => return ReasoningDialect::Minimax,
-        Some(Id::Other) => return reasoning_dialect_from_url_or_model(base_url, model),
-        Some(Id::Local | Id::Deepseek) | None => {}
-    }
-    match preset {
-        crate::platform::prefs::ModelPreset::Kimi if aux_provider_is_generic(provider) => {
-            kimi_dialect()
-        }
-        crate::platform::prefs::ModelPreset::Kimi => {
-            reasoning_dialect_from_url_or_model(base_url, model)
-        }
-        crate::platform::prefs::ModelPreset::Qwen => ReasoningDialect::QwenEnableThinking,
-        crate::platform::prefs::ModelPreset::Doubao
-        | crate::platform::prefs::ModelPreset::Glm
-        | crate::platform::prefs::ModelPreset::Mimo => ReasoningDialect::ThinkingDisabled,
-        crate::platform::prefs::ModelPreset::Minimax => ReasoningDialect::Minimax,
-        _ => reasoning_dialect_from_url_or_model(base_url, model),
-    }
 }
 
 fn voice_chat_message_text(value: &Value) -> String {
@@ -1737,9 +1679,10 @@ mod voice_postprocess_tests {
 
     #[test]
     fn voice_reasoning_dialect_falls_back_to_model_name() {
+        use crate::core::reasoning_dialect::aux_reasoning_dialect;
         use crate::platform::prefs::ModelPreset;
         assert_eq!(
-            voice_reasoning_dialect(
+            aux_reasoning_dialect(
                 ModelPreset::OpenaiCompatible,
                 "openai",
                 "https://example.com/v1",
@@ -1748,7 +1691,7 @@ mod voice_postprocess_tests {
             crate::core::reasoning_dialect::ReasoningDialect::QwenEnableThinking
         );
         assert_eq!(
-            voice_reasoning_dialect(
+            aux_reasoning_dialect(
                 ModelPreset::OpenaiCompatible,
                 "openai",
                 "https://example.com/v1",
@@ -1758,7 +1701,7 @@ mod voice_postprocess_tests {
         );
         // Unknown URL and unknown model name: no dialect, as before.
         assert_eq!(
-            voice_reasoning_dialect(
+            aux_reasoning_dialect(
                 ModelPreset::OpenaiCompatible,
                 "openai",
                 "https://example.com/v1",
@@ -1771,7 +1714,7 @@ mod voice_postprocess_tests {
         // dialect follows the endpoint/model, not the preset (the compiler
         // only pins arm exhaustiveness — this pins the semantics).
         assert_eq!(
-            voice_reasoning_dialect(
+            aux_reasoning_dialect(
                 ModelPreset::OpenaiResponses,
                 "openai",
                 "https://example.com/v1",
@@ -1784,11 +1727,12 @@ mod voice_postprocess_tests {
     #[test]
     fn voice_reasoning_dialect_kimi_membership_aliases_and_structural_hosts() {
         use crate::core::reasoning_dialect::ReasoningDialect;
+        use crate::core::reasoning_dialect::aux_reasoning_dialect;
         use crate::platform::prefs::ModelPreset;
         // Direct k2.6 keeps its model-only disable contract; membership aliases
         // only disable on the exact Kimi Code / Moonshot platform routes.
         assert_eq!(
-            voice_reasoning_dialect(
+            aux_reasoning_dialect(
                 ModelPreset::Kimi,
                 "kimi",
                 "https://relay.example/v1",
@@ -1802,7 +1746,7 @@ mod voice_postprocess_tests {
             ("https://api.kimi.ai/coding/v1", "kimi-for-coding-highspeed"),
         ] {
             assert_eq!(
-                voice_reasoning_dialect(ModelPreset::Kimi, "kimi", base_url, model),
+                aux_reasoning_dialect(ModelPreset::Kimi, "kimi", base_url, model),
                 ReasoningDialect::ThinkingDisabled,
                 "Kimi preset {model} on the exact Kimi Code route {base_url} must disable thinking"
             );
@@ -1818,19 +1762,14 @@ mod voice_postprocess_tests {
             ("https://api.moonshot.ai", "kimi-for-coding-highspeed"),
         ] {
             assert_eq!(
-                voice_reasoning_dialect(ModelPreset::Kimi, "kimi", base_url, model),
+                aux_reasoning_dialect(ModelPreset::Kimi, "kimi", base_url, model),
                 ReasoningDialect::None,
                 "Kimi preset {model} on non-official relay {base_url} must not disable thinking"
             );
         }
         for model in ["k3", "k3.1-pro", "kimi-k2.7"] {
             assert_eq!(
-                voice_reasoning_dialect(
-                    ModelPreset::Kimi,
-                    "kimi",
-                    "https://relay.example/v1",
-                    model
-                ),
+                aux_reasoning_dialect(ModelPreset::Kimi, "kimi", "https://relay.example/v1", model),
                 ReasoningDialect::None,
                 "Kimi preset {model} must stay always-thinking"
             );
@@ -1845,7 +1784,7 @@ mod voice_postprocess_tests {
             "https://api.kimi.ai/coding/v1",
         ] {
             assert_eq!(
-                voice_reasoning_dialect(
+                aux_reasoning_dialect(
                     ModelPreset::OpenaiCompatible,
                     "openai",
                     base,
@@ -1864,7 +1803,7 @@ mod voice_postprocess_tests {
             "https://api.moonshot.ai.evil.example/v1",
         ] {
             assert_eq!(
-                voice_reasoning_dialect(
+                aux_reasoning_dialect(
                     ModelPreset::OpenaiCompatible,
                     "openai",
                     base,
@@ -1878,7 +1817,7 @@ mod voice_postprocess_tests {
         }
         // Provider identity wins over a conflicting preset.
         assert_eq!(
-            voice_reasoning_dialect(
+            aux_reasoning_dialect(
                 ModelPreset::Kimi,
                 "openrouter",
                 "https://openrouter.ai/api/v1",
@@ -1888,7 +1827,7 @@ mod voice_postprocess_tests {
             "openrouter provider on a Kimi preset must not get Moonshot controls"
         );
         assert_eq!(
-            voice_reasoning_dialect(
+            aux_reasoning_dialect(
                 ModelPreset::Kimi,
                 "openai",
                 "https://relay.example/v1",
@@ -1898,7 +1837,7 @@ mod voice_postprocess_tests {
             "concrete openai provider identity must beat the Kimi preset"
         );
         assert_eq!(
-            voice_reasoning_dialect(
+            aux_reasoning_dialect(
                 ModelPreset::OpenaiCompatible,
                 "moonshot",
                 "https://relay.example/v1",
