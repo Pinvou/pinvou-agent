@@ -618,16 +618,48 @@ assert.doesNotMatch(
   /eprintln!/,
   "voice shortcut hook callbacks must not write to stderr synchronously",
 );
-// Voice's reasoning dialect delegates to core like review/memory; no more hand-copied fourth version.
+// The twin provider→dialect cascades (voice, memory review) were consolidated
+// into core's shared aux_reasoning_dialect. Each lane's thin control shell must
+// delegate BOTH the dialect choice (aux_reasoning_dialect) and the body write
+// (apply_reasoning_dialect_controls) to core::reasoning_dialect; re-inlining
+// the cascade in either lane must fail these pins. The slices are anchored to
+// the production entry point only, so aux_reasoning_dialect calls inside the
+// lanes' cfg(test) modules cannot satisfy them.
+const rustMemoryReviewSource = fs.readFileSync(
+  path.join(__dirname, "..", "src-tauri", "src", "features", "memory", "llm_review.rs"),
+  "utf8",
+);
+const auxReasoningDelegate =
+  /crate::core::reasoning_dialect::apply_reasoning_dialect_controls\(\s*body,\s*crate::core::reasoning_dialect::aux_reasoning_dialect\(\s*preset,\s*provider,\s*base_url,\s*model,?\s*\),?\s*\)/;
+for (const [lane, entryPoint, laneSource] of [
+  ["voice", "apply_voice_reasoning_controls", rustVoiceSource],
+  ["memory review", "apply_memory_review_reasoning_controls", rustMemoryReviewSource],
+]) {
+  const fnStart = laneSource.indexOf(`fn ${entryPoint}(`);
+  assert.notStrictEqual(fnStart, -1, `${lane} must keep its ${entryPoint} entry point`);
+  const fnEnd = laneSource.indexOf("\n}", fnStart);
+  assert.notStrictEqual(fnEnd, -1, `${entryPoint} must be closed inside the ${lane} source`);
+  const fnBody = laneSource.slice(fnStart, fnEnd);
+  assert.match(
+    fnBody,
+    auxReasoningDelegate,
+    `${lane} reasoning controls must delegate the dialect choice and body write to core/reasoning_dialect.rs (aux_reasoning_dialect)`,
+  );
+  assert.doesNotMatch(
+    fnBody,
+    /reasoning_dialect_from_url_or_model|reasoning_dialect_from_base_url|aux_provider_identity|kimi_supports_disabled_thinking_on_route|ReasoningDialect::/,
+    `${lane} must not re-inline the provider→dialect cascade; the choice comes only from core::reasoning_dialect`,
+  );
+}
 assert.match(
-  rustVoiceSource,
-  /reasoning_dialect_from_url_or_model\(base_url, model\)/,
-  "voice reasoning dialect must delegate to core/reasoning_dialect.rs",
+  dialectSource,
+  /pub fn aux_reasoning_dialect\(\s*preset: ModelPreset,\s*provider: &str,\s*base_url: &str,\s*model: &str,?\s*\) -> ReasoningDialect/,
+  "the shared provider→dialect choice must be defined in core/reasoning_dialect.rs",
 );
 assert.doesNotMatch(
-  rustVoiceSource,
-  /fn voice_reasoning_dialect_from_base_url|fn voice_kimi_supports_disabled_thinking/,
-  "voice must not keep its own copy of the shared reasoning dialect sniffing",
+  rustVoiceSource + rustMemoryReviewSource,
+  /fn voice_reasoning_dialect_from_base_url|fn voice_kimi_supports_disabled_thinking|fn memory_review_reasoning_dialect/,
+  "voice and memory review must not keep their own copies of the shared reasoning dialect sniffing",
 );
 assert.match(
   rustVoiceSource,
