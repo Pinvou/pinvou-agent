@@ -1164,19 +1164,23 @@ function estimateClockOffsetMs(localToFetchedTurnId, prior, fetchedUserStarts) {
     const fetchedTs = fetchedTsById.get(String(mapped));
     if (Number.isFinite(localTs) && Number.isFinite(fetchedTs)) deltas.push(fetchedTs - localTs);
   }
-  // offset = server − client。anchored=false 表示没有任何 exact/op 锚点命中：
-  // 此时 offset 未知（而非 0），调用方不得跨时钟域比较。
+  // offset = server − client. anchored=false means no exact/op anchor matched:
+  // the offset is then unknown (not 0) and callers must not compare across
+  // clock domains.
   if (!deltas.length) return { offsetMs: 0, anchored: false };
   deltas.sort((left, right) => left - right);
   return { offsetMs: deltas[Math.floor(deltas.length / 2)], anchored: true };
 }
 
-/// done-bearing fetched 候选是否可配本地 start。锚定时走校准比较（offset =
-/// server − client）；无锚点时 offset 未知（≠0），server 侧 done 与客户端时钟
-/// 不可比 —— 仅本地已终态的 start（纯去重配对，等时钟良性场景）按原比较放行，
-/// in-flight start（无本地终态）一律拒绝：server-ahead 偏移曾把旧 turn 的 done
-/// 配走 in-flight start，使其后自己的 chat:done 找不到 open start、终态记录被
-/// 静默吞掉。
+/// Whether a done-bearing fetched candidate may pair with a local start.
+/// With anchors, compare through the calibrated offset (server − client);
+/// without anchors the offset is unknown (≠0), so a server-side done and the
+/// client clock are incomparable — only locally terminated starts (pure-dedupe
+/// pairing, a benign equal-clock scenario) pass the original comparison, and
+/// in-flight starts (no local terminal) are always rejected: a server-ahead
+/// offset once paired an old turn's done with an in-flight start, so its own
+/// later chat:done found no open start and the terminal record was silently
+/// swallowed.
 function doneCandidateAllowed(doneTs, localTs, localTerminated, clockOffsetMs, hasClockAnchors) {
   if (!hasClockAnchors && !localTerminated) return false;
   return doneTs - clockOffsetMs >= localTs - LOCAL_START_DONE_GRACE_MS;
@@ -2049,10 +2053,12 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     let hydratedCursor = 0;
     let lastMatchedPriorIndex = -1;
     const matchedPriorUser = Array.from({ length: priorItems.length }, () => false);
-    // send_error ghost turn（被拒发送会持久化 user_start，但不会有 hydrated
-    // user item）不得计入对齐门：计数差一档就会把整扇门关掉，重复 prompt 会
-    // 并回旧 turn。只比较 admitted 行 —— 与下方 ui_turn_index 重算通道对
-    // lane.timeline 的 ghost 排除保持同一口径。
+    // send_error ghost turns (a rejected send persists user_start but never
+    // yields a hydrated user item) must not count into the alignment gate: an
+    // off-by-one count slams the whole gate shut and folds repeated prompts
+    // back into the old turn. Only admitted rows are compared — the same
+    // ghost exclusion the ui_turn_index recompute channel below applies to
+    // lane.timeline.
     const fetchedSendErrorTurnIds = sendErrorTurnIds(fetchedTimeline);
     const fetchedUserStarts = fetchedTimeline.filter(event => event && event.event === 'user_start'
       && event.turn_id && !fetchedSendErrorTurnIds.has(String(event.turn_id)));
@@ -2073,10 +2079,13 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       return latest;
     });
     const fetchedUserStartsAligned = fetchedUserStarts.length === hydratedUserIndices.length;
-    // 已带本地终态的旧气泡（prior timeline 存在 timestamp 晚于该 echo 的
-    // assistant_done，客户端时钟域内可比）吸收进同文本 hydrated 行是纯去重；
-    // 只有仍在跑的 in-flight echo（无任何更晚的本地终态）才需要无锚点保守
-    // 拒绝 —— 否则 server-ahead 偏移会把已闭合的旧 turn 复制成重复行。
+    // Absorbing an old bubble that already carries a local terminal (the
+    // prior timeline holds an assistant_done whose timestamp is later than
+    // the echo, comparable within the client clock domain) into a same-text
+    // hydrated row is pure dedupe; only an in-flight echo still running (no
+    // later local terminal) needs the anchorless conservative rejection —
+    // otherwise a server-ahead offset would duplicate the already-closed old
+    // turn as a second row.
     const priorDoneTsList = priorTimeline
       .filter(event => event && event.event === 'assistant_done')
       .map(event => Number(event.timestamp) || 0);
