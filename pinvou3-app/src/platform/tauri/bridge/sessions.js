@@ -1126,9 +1126,10 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
         // freshly loaded timing log. Dedupe against cached live notices by
         // identity so the same wait never renders twice — including attempt
         // progression: a cached attempt-N card and the persisted attempt-N+1
-        // reconstruction of the same op-less wait dedupe to the newer
-        // persisted copy. Shared with the web lane via PinvouBridgeShared
-        // (keep in sync there is automatic — one body, no twin to drift).
+        // reconstruction of the same op-less wait dedupe to the newer copy
+        // (cached or persisted, whichever attempt is higher). Shared with the
+        // web lane via PinvouBridgeShared (keep in sync there is automatic —
+        // one body, no twin to drift).
         const persistedNotices = helper?.persistedForegroundRecoveryItems?.(
           turnTimeline,
           state.settings && state.settings.language,

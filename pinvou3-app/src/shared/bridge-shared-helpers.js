@@ -6926,18 +6926,24 @@
           break;
         }
         // Op-less foreground (agent_id null/undefined/'' — 0 is a real child
-        // id, matching recoveryAgentId) with the same max_attempts ceiling:
-        // an equal-or-older cached attempt is the same wait at an earlier
-        // retry. Keep the persisted copy: it is the newer-attempt
-        // reconstruction from the authoritative timeline, and its
-        // recoveryTurnId (backend namespace) must survive so later closure
-        // checks keep matching the timeline.
+        // id, matching recoveryAgentId — and no explicit operation_id on
+        // either side, matching recoveryReceiptKey: distinct operation ids
+        // are distinct receipts) with the same max_attempts ceiling: the two
+        // rows are the same wait at different retry attempts, whichever side
+        // is newer. Keep the newer-attempt copy; when it is the cached one,
+        // graft the persisted recoveryTurnId (backend namespace) onto it so
+        // later closure checks keep matching the timeline. On an attempt tie
+        // the persisted copy wins: it is the reconstruction from the
+        // authoritative timeline.
         if ((left.agent_id == null || left.agent_id === '')
             && (right.agent_id == null || right.agent_id === '')
-            && String(left.max_attempts ?? '') === String(right.max_attempts ?? '')
-            && (Number(left.attempt) || 0) <= (Number(right.attempt) || 0)) {
+            && !left.operation_id && !right.operation_id
+            && String(left.max_attempts ?? '') === String(right.max_attempts ?? '')) {
           duplicateAt = index;
-          keepPersisted = true;
+          keepPersisted = (Number(right.attempt) || 0) >= (Number(left.attempt) || 0);
+          if (!keepPersisted && item.recoveryTurnId) {
+            combined[duplicateAt] = { ...existing, recoveryTurnId: item.recoveryTurnId };
+          }
           break;
         }
       }

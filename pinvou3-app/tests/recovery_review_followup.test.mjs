@@ -1963,3 +1963,65 @@ test('V-P2 crossFormRecoveryItemMatch requires monotonic attempt and scoped line
   assert.equal(restoreChildRecoveryNotices([innerCurr], [regressiveCurr]).length, 2,
     'regressive attempt never matches a newer cross-form lineage');
 });
+
+test('P2-1 op-less cached/persisted dedupe fallback is symmetric and op-id scoped', () => {
+  const context = vm.createContext({
+    PinvouModelRecovery: modelRecovery, window: {}, console, setTimeout, clearTimeout, structuredClone,
+  });
+  vm.runInContext(readSrc('src/shared/bridge-shared-helpers.js'), context);
+  const dedupe = context.window.PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices;
+  const notice = (receipt, turnId) => ({
+    type: 'system', turnErrorNotice: true, modelRecovery: receipt, recoveryTurnId: turnId,
+  });
+  const wait = attempt => ({ state: 'waiting', attempt, max_attempts: 5, next_retry_at_ms: deadline });
+
+  // Reverse direction: cached attempt-2 live card + persisted OPEN attempt-1
+  // row. The one-directional cached-older fallback failed this pair and left
+  // the same open wait rendered twice; the symmetric rule keeps the newer
+  // cached receipt and grafts the persisted backend turn id onto it so later
+  // closure checks keep matching the backend timeline.
+  const cachedNewer = dedupe(
+    [notice(wait(2), 'ui_local_newer')],
+    [notice(wait(1), 'turn_backend_open')],
+    modelRecovery,
+  );
+  assert.equal(cachedNewer.length, 1, 'newer cached attempt absorbs the older persisted open row');
+  assert.equal(cachedNewer[0].modelRecovery.attempt, 2, 'newer cached receipt is kept');
+  assert.equal(cachedNewer[0].recoveryTurnId, 'turn_backend_open',
+    'kept cached copy carries the persisted backend turn id for closure checks');
+
+  // Shipped-direction mirror: cached attempt-1 + persisted attempt-2 keeps
+  // the newer persisted copy; an attempt tie also keeps the persisted
+  // reconstruction from the authoritative timeline.
+  const persistedNewer = dedupe(
+    [notice(wait(1), 'ui_local_old')],
+    [notice(wait(2), 'turn_backend_new')],
+    modelRecovery,
+  );
+  assert.equal(persistedNewer.length, 1, 'older cached attempt absorbs into the newer persisted row');
+  assert.equal(persistedNewer[0].modelRecovery.attempt, 2);
+  assert.equal(persistedNewer[0].recoveryTurnId, 'turn_backend_new');
+  const tiedAttempts = dedupe(
+    [notice(wait(1), 'ui_local_tie')],
+    // The persisted receipt's inner turn_id defeats the strict identity
+    // predicate (the cached receipt carries none), so the tie is decided by
+    // the op-less fallback itself: persisted wins on equal attempts.
+    [notice({ ...wait(1), turn_id: 'turn_inner_tie' }, 'turn_backend_tie')],
+    modelRecovery,
+  );
+  assert.equal(tiedAttempts.length, 1, 'attempt tie dedupes to one notice');
+  assert.equal(tiedAttempts[0].recoveryTurnId, 'turn_backend_tie', 'attempt tie keeps the persisted reconstruction');
+
+  // Op-scope: two foreground receipts with distinct explicit operation ids
+  // are distinct receipts (recoveryReceiptKey semantics) — the op-less
+  // fallback must never collapse them onto the open operation's card.
+  const distinctOps = dedupe(
+    [notice({ ...wait(1), operation_id: 'op-cached' }, 'ui_op_cached')],
+    [notice({ ...wait(1), operation_id: 'op-persisted' }, 'turn_op_open')],
+    modelRecovery,
+  );
+  assert.equal(distinctOps.length, 2, 'distinct explicit operation ids are never merged by the op-less fallback');
+  assert.equal(distinctOps[0].modelRecovery.operation_id, 'op-cached');
+  assert.equal(distinctOps[1].modelRecovery.operation_id, 'op-persisted');
+  assert.equal(distinctOps[0].recoveryTurnId, 'ui_op_cached', 'kept explicit-operation notice keeps its own turn id');
+});
