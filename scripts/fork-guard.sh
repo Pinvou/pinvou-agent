@@ -91,21 +91,26 @@ red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
 bold()  { printf '\033[1m%s\033[0m\n' "$*"; }
 
-# 自检：指纹登记数组的引号一旦写坏（截断的 pattern、漏掉的收尾引号），bash
-# 会在读入时中止——中止发生在哪一行取决于坏点位置，直接运行时最坏以 0 退出
-# （复现于 bash 5.2），CI 拿到的是零检查的全绿。先做一次纯语法解析，解析
-# 不过就大声失败，保证「守卫自身损坏」不可能再静默。
+# Self-check: if the fingerprints array quoting is ever corrupted (a
+# truncated pattern, a missing closing quote), bash aborts while reading
+# this script — where it aborts depends on where the corruption sits, and a
+# direct run can in the worst case exit 0 (reproduced on bash 5.2), handing
+# CI an all-green result with zero checks performed. Parse the syntax first
+# and fail loudly when parsing fails, so a corrupted guard can never stay
+# silent again.
 if ! bash -n "$BASH_SOURCE" 2>/dev/null; then
-  red "  ✗ fork-guard.sh 自身语法解析失败——登记数组可能损坏，本次守卫未运行"
+  red "  ✗ fork-guard.sh failed its own syntax parse — the registration array may be corrupted; the guard did not run"
   exit 1
 fi
 
 fail=0
 
-# 自检块必须保持顶层连续原样（防止用 `if false; then … fi` 包住 bash -n 自检仍留锚点行）。
+# The self-check block must stay top-level, contiguous and verbatim (this
+# blocks wrapping the bash -n self-check in `if false; then ... fi` while
+# keeping the anchor lines).
 self_check_file="$(cat "$BASH_SOURCE")"
-if [[ "$self_check_file" != *$'if ! bash -n "$BASH_SOURCE" 2>/dev/null; then\n  red "  ✗ fork-guard.sh 自身语法解析失败——登记数组可能损坏，本次守卫未运行"\n  exit 1\nfi\n\nfail=0'* ]]; then
-  red "  ✗ fork-guard.sh 自检块被改写、移动或嵌套包裹，本次守卫未运行"
+if [[ "$self_check_file" != *$'if ! bash -n "$BASH_SOURCE" 2>/dev/null; then\n  red "  ✗ fork-guard.sh failed its own syntax parse — the registration array may be corrupted; the guard did not run"\n  exit 1\nfi\n\nfail=0'* ]]; then
+  red "  ✗ fork-guard.sh self-check block was rewritten, moved or nested — the guard did not run"
   exit 1
 fi
 
@@ -716,26 +721,29 @@ for fp in "${fingerprints[@]}"; do
     exact_line=1
     pat="${pat#line:}"
   fi
-  # 空模式与全空白模式一并拒绝：`grep -qF -- ""` 匹配每一个文件，全空白
-  # 模式匹配任何含空格的行——两者都让锚点从此永久绿。
+  # Reject empty and all-whitespace patterns alike: `grep -qF -- ""` matches
+  # every file and an all-whitespace pattern matches any line containing a
+  # space — either way the anchor would stay permanently green from then on.
   if [[ -z ${pat//[[:space:]]/} ]]; then
-    # 失败时带回条目在本脚本内的行号，便于定位。整条原文含转义（脚本里存
-    # 的是 \"、\` 等），按原文搜不到时退回按描述字段搜。
+    # On failure, report the entry's line number within this script to ease
+    # locating it. The full raw entry carries escapes (the script stores
+    # \", \` and friends), so fall back to searching by the description
+    # field when the raw text is not found.
     entry_line="$(grep -nF -- "$fp" "$REPO/scripts/fork-guard.sh" | head -1 | cut -d: -f1)"
     if [[ -z $entry_line ]]; then
       entry_line="$(grep -nF -- "$desc" "$REPO/scripts/fork-guard.sh" | head -1 | cut -d: -f1)"
     fi
-    red "  ✗ ${theme} ${desc} — 指纹锚点模式为空或全空白（scripts/fork-guard.sh 第 ${entry_line:-?} 行）"
+    red "  ✗ ${theme} ${desc} — fingerprint anchor pattern is empty or all whitespace (scripts/fork-guard.sh line ${entry_line:-?})"
     fail=1
   elif [[ ! -f "$REPO/$file" ]]; then
-    red "  ✗ ${theme} ${desc} — 指纹文件缺失或已改名：$file"
+    red "  ✗ ${theme} ${desc} — fingerprint file missing or renamed: $file"
     fail=1
   elif [[ $exact_line -eq 1 ]]; then
     exact_hits="$(grep -Fxc -- "$pat" "$REPO/$file" 2>/dev/null || true)"
     if [[ "$exact_hits" == "1" ]]; then
       green "  ✓ ${theme} ${desc}"
     else
-      red "  ✗ ${theme} ${desc} — 整行指纹需恰好匹配 1 行（实际 ${exact_hits:-0}）：$file"
+      red "  ✗ ${theme} ${desc} — full-line fingerprint must match exactly 1 line (got ${exact_hits:-0}): $file"
       fail=1
     fi
   elif grep -qF -- "$pat" "$REPO/$file" 2>/dev/null; then
@@ -746,20 +754,26 @@ for fp in "${fingerprints[@]}"; do
   fi
 done
 
-# 自引用守卫：CI 运行的是仓内这份脚本，指纹数组本身就是被守护的登记面——
-# 逐条循环没有总数下限时，批量删除锚点只会让这一层空转着保持全绿（恰好
-# 是 >= 64 名字下限堵住的同一类静默收缩）。下限字面量钉在当前登记总数：删到
-# 低于字面量时本条件转红；新增锚点使实际数高于下限仍绿。一致性测试
-# scripts/tests/test_fork_guard_floor.py 另用本脚本的 bash 数组解析核对
-# len(fingerprints) == 字面量，因此新增锚点也应同步推进该字面量。
+# Self-referential guard: CI runs this in-repo script, and the fingerprints
+# array is itself the guarded registry — without a total floor on the
+# per-entry loop, bulk-deleting anchors would keep this layer green while it
+# no longer checks anything (exactly the same class of silent shrinkage the
+# >= 64 name floor blocks). The floor literal is pinned to the current
+# registered total: deleting below the literal turns this condition red,
+# while new anchors keep it green with the actual count above the floor.
+# The consistency test scripts/tests/test_fork_guard_floor.py additionally
+# cross-checks len(fingerprints) == literal through this script's own bash
+# array parsing, so new anchors must advance that literal too.
 fingerprint_total="${#fingerprints[@]}"
 if [[ "$fingerprint_total" -ge 459 ]]; then
-  green "  ✓ 指纹层至少保留 459 条登记锚点（实际 ${fingerprint_total}）"
+  green "  ✓ fingerprint layer keeps at least 459 registered anchors (actual ${fingerprint_total})"
 else
-  # 措辞刻意区别于 forkguard 名字下限的「登记下限为」：守卫一致性测试
-  # (scripts/tests/test_fork_guard_floor.py) 按短语逐条配对条件与消息，
-  # 两层下限共用同一短语会让它的搜索匹配到错误的那条。
-  red "  ✗ 指纹层锚点仅 ${fingerprint_total:-0}，低于登记下限 459"
+  # Worded deliberately differently from the forkguard name floor's pinned
+  # failure phrase: the consistency test
+  # (scripts/tests/test_fork_guard_floor.py) pairs each floor's condition
+  # and message by phrase, and sharing one phrase across both floors would
+  # make its search match the wrong entry.
+  red "  ✗ fingerprint layer has only ${fingerprint_total:-0} anchors, below the registered floor of 459"
   fail=1
 fi
 
