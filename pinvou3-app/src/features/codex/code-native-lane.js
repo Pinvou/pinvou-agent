@@ -1763,11 +1763,23 @@ function nativeLaneLiveStateActive(lane) {
 
 function stripUserAttachmentDecoration(text) {
   const raw = String(text == null ? '' : text);
-  // \n+ spans both separators: the optimistic bubble joins the marker with a
-  // single newline while the persisted display message (chat.rs
-  // display_chat_message) joins with two, so equality matching must not let
-  // the extra newline leak into the compared text.
-  return raw.replace(/(?:^|\n+)📎 [^\n]*$/u, '');
+  // The decoration is a whole line: "📎 …" opening the final line and running
+  // to end of string (the whole string when it has no newline). A marker that
+  // is not the whole final line (mid-line marker, marker on an earlier line,
+  // plain text) is left untouched. Checking the final line's head keeps the
+  // scan linear — the previous /(?:^|\n+)📎 [^\n]*$/u alternation form was
+  // super-linear and failed the Sonar gate, which also rejects a /\n+$/u
+  // cleanup regex, so the preceding newline run is stripped with a plain loop.
+  const lineStart = raw.lastIndexOf('\n') + 1;
+  if (!raw.startsWith('📎 ', lineStart)) return raw;
+  // Drop the decoration line plus ALL immediately preceding newlines: the
+  // optimistic bubble joins the marker with a single newline while the
+  // persisted display message (chat.rs display_chat_message) joins with two,
+  // so equality matching must not let the extra newline leak into the
+  // compared text.
+  let start = lineStart;
+  while (start > 0 && raw[start - 1] === '\n') start -= 1;
+  return raw.slice(0, start);
 }
 
 function sameUserBubbleText(left, right) {
