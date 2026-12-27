@@ -7,9 +7,10 @@
 //! wheel 的下载跑在 `reqwest::blocking` 上,且常在 `tokio::task::spawn_blocking`
 //! 内被调用(飞书/钉钉/企微 ensure_cli),该线程上没有可 `.await` 的异步运行时;
 //! 强行 `block_on` 嵌套运行时会与外层 tauri runtime 冲突,属于 force-fit。故异步
-//! helper 只服务 voice 一路;同步侧收敛为 [`download_verified_blocking`]
-//! 候选循环骨架(#817 B5),连接器归档与 Python wheel 两条下载车道共用同一实现,
-//! 两条路线不合并。
+//! helper 只服务 voice 一路; the sync side converges on the
+//! [`download_verified_blocking`] candidate-loop skeleton (#817 B5); the
+//! connector-archive and Python-wheel download lanes share this one
+//! implementation and are intentionally not merged.
 //!
 //! 复用 [`crate::platform::hashing::sha256_file`] 做校验,不重复实现 sha256。
 
