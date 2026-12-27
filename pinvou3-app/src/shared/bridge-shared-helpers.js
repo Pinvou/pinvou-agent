@@ -6892,6 +6892,36 @@
     return record;
   }
 
+  // Op-less foreground receipt pair: agent_id null/undefined/'' on both sides
+  // (0 is a real child id, matching recoveryAgentId), no explicit operation_id
+  // on either side (matching recoveryReceiptKey: distinct operation ids are
+  // distinct receipts), and the same max_attempts ceiling. Extracted from the
+  // dedupe fallback below so that function stays inside its complexity budget.
+  function isOpLessForegroundPair(left, right) {
+    return (left.agent_id == null || left.agent_id === '')
+      && (right.agent_id == null || right.agent_id === '')
+      && !left.operation_id && !right.operation_id
+      && String(left.max_attempts ?? '') === String(right.max_attempts ?? '');
+  }
+
+  // Strict duplicate identities for the cached/persisted dedupe below, in
+  // precedence order: helper.sameRecoveryReceiptIdentity (shared receipt),
+  // a shared recoveryTurnId (same-namespace row), or a shared non-empty
+  // explicit operation_id (recoveryReceiptKey pairs rows by operation id —
+  // distinct ids are distinct receipts). The loose op-less fallback in the
+  // caller only runs when none of these match; kept as a pure predicate so
+  // the dedupe loop stays inside its complexity budget.
+  function isStrictDuplicateRecoveryPair(existing, item, helper) {
+    const left = existing && existing.modelRecovery;
+    const right = item && item.modelRecovery;
+    if (!left || !right) return false;
+    if (helper && typeof helper.sameRecoveryReceiptIdentity === "function"
+        && helper.sameRecoveryReceiptIdentity(left, right)) return true;
+    if (existing.recoveryTurnId && item.recoveryTurnId
+        && existing.recoveryTurnId === item.recoveryTurnId) return true;
+    return Boolean(left.operation_id) && left.operation_id === right.operation_id;
+  }
+
   // Shared by web+tauriSessions: cached-live vs persisted-reconstruction
   // recovery-notice dedupe for the cold-reopen/cached-restore path. ONE body
   // in the shared base prevents the drift that let attempt progression render
@@ -6911,34 +6941,18 @@
         const existing = combined[index];
         const left = existing && existing.modelRecovery;
         if (!existing || !left || !right) continue;
-        if (helper && typeof helper.sameRecoveryReceiptIdentity === "function"
-            && helper.sameRecoveryReceiptIdentity(left, right)) {
+        if (isStrictDuplicateRecoveryPair(existing, item, helper)) {
           duplicateAt = index;
           break;
         }
-        if (existing.recoveryTurnId && item.recoveryTurnId
-            && existing.recoveryTurnId === item.recoveryTurnId) {
-          duplicateAt = index;
-          break;
-        }
-        if (left.operation_id && right.operation_id && left.operation_id === right.operation_id) {
-          duplicateAt = index;
-          break;
-        }
-        // Op-less foreground (agent_id null/undefined/'' — 0 is a real child
-        // id, matching recoveryAgentId — and no explicit operation_id on
-        // either side, matching recoveryReceiptKey: distinct operation ids
-        // are distinct receipts) with the same max_attempts ceiling: the two
+        // Op-less foreground pair (see isOpLessForegroundPair): the two
         // rows are the same wait at different retry attempts, whichever side
         // is newer. Keep the newer-attempt copy; when it is the cached one,
         // graft the persisted recoveryTurnId (backend namespace) onto it so
         // later closure checks keep matching the timeline. On an attempt tie
         // the persisted copy wins: it is the reconstruction from the
         // authoritative timeline.
-        if ((left.agent_id == null || left.agent_id === '')
-            && (right.agent_id == null || right.agent_id === '')
-            && !left.operation_id && !right.operation_id
-            && String(left.max_attempts ?? '') === String(right.max_attempts ?? '')) {
+        if (isOpLessForegroundPair(left, right)) {
           duplicateAt = index;
           keepPersisted = (Number(right.attempt) || 0) >= (Number(left.attempt) || 0);
           if (!keepPersisted && item.recoveryTurnId) {
