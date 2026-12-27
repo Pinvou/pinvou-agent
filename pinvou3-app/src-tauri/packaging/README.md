@@ -32,11 +32,13 @@ Windows NSIS 构建流水线(`npm run build:nsis`):
 本地一条龙等价命令:`npm run build:nsis:local`(`scripts/tauri/build-local-nsis.ps1`,走 `*:local` 变体,
 不启用 `--features dev-tools`,构建后校验 artifact 新鲜度)。
 
-`manifest.json` 的体积说明:schema 3 把每个暂存路径列两遍(顶层 `files` 与所属映射的 `files`),当前锁定的 2,145 个
-暂存文件对应 `manifest.json` 约 331-450 KiB。Windows PowerShell 5.1 的 `ConvertTo-Json`/`ConvertFrom-Json` 会把
-`JavaScriptSerializer.MaxJsonLength` 提高到 `Int32.MaxValue`,并不受独立实例默认 2 MB 上限约束,因此清单体积增长
-不会触发固定的 2 MB 序列化/反序列化失败;若 JSON 解析或序列化本身报错,staging 会以包含具体原因与重新暂存指引的
-命名错误非零退出(不静默截断)。
+Manifest size notes: schema 3 lists every staged path twice (top-level `files` and the owning mapping's
+`files`), so the currently pinned 2,145 staged files yield a `manifest.json` of roughly 331-450 KiB.
+Windows PowerShell 5.1's `ConvertTo-Json`/`ConvertFrom-Json` raise `JavaScriptSerializer.MaxJsonLength`
+to `Int32.MaxValue` and are not bound by the standalone-instance default 2 MB cap, so manifest size
+growth never trips a fixed 2 MB serialization/deserialization failure; if JSON parsing or serialization
+itself fails, staging exits non-zero with a named error carrying the concrete reason and re-staging
+guidance (no silent truncation).
 
 MSI 流水线:`npm run build:msi` 使用 `wix/main.wxs` 模板与 `wix/python-node-path.wxs` 片段
 (PINVOU3_PYTHON 环境组件),语言为 en-US/zh-CN/ja-JP(每种语言各生成一个 MSI)。
