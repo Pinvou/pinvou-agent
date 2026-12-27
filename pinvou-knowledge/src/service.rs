@@ -954,18 +954,24 @@ impl KnowledgeService {
             Ok(value) => value,
             Err(error) => {
                 let _ = std::fs::remove_file(&absolute);
-                // 与下方其余失败分支一致：随机命名的暂存目录也必须清掉，
-                // 否则每次解析失败的替换都会在 documents_dir 里留一个空壳。
+                // Matches the other failure branches below: the randomly named
+                // staging directory must be cleaned up too, or every replace
+                // whose parse fails leaves an empty shell in documents_dir.
                 let _ = std::fs::remove_dir(absolute.parent().unwrap_or(&self.documents_dir));
                 return Err(error);
             }
         };
-        // 替换完整性闸(fail closed):新文件只能部分解析、而旧文档携带的
-        // 是完整索引时,拒绝用部分索引覆盖完整索引——那会让搜索可见范围
-        // 静默退化。旧文档本就不存在索引(failed/pending)或同样是部分索引
-        // 时,部分新索引仍是改进,放行(告警随落库上浮)。拒绝文案带上
-        // 解析告警本身(创建时已截断,规模有界)：它是用户修复文件的直接
-        // 证据，且该错误会原样透传到客户端 UI。
+        // Replace completeness gate (fail closed): when the new file parses
+        // only partially while the old document carries a complete index,
+        // refuse to overwrite the complete index with a partial one, which
+        // would silently shrink the searchable scope. When the old document
+        // has no index to begin with (failed/pending) or is itself a partial
+        // index, the partial new index is still an improvement, so allow it
+        // (warnings surface with the persisted record). The rejection message
+        // carries the parse warnings themselves (truncated at creation, so
+        // bounded in size): they are the user's direct evidence for repairing
+        // the file, and this error is passed through verbatim to the client
+        // UI.
         if !warnings.is_empty()
             && current.document.status == "ready"
             && current.document.parse_warnings.is_empty()
@@ -1102,8 +1108,9 @@ impl KnowledgeService {
         Ok(())
     }
 
-    /// 解析并分块(不含嵌入)。告警(如被跳过的工作表)随分块一起返回,
-    /// 供 ready-with-warning 落库与替换完整性闸使用。
+    /// Parse and chunk (without embedding). Warnings (e.g. a skipped
+    /// worksheet) come back together with the chunks, for ready-with-warning
+    /// persistence and the replace completeness gate.
     fn embed_chunks(&self, chunks: &[String]) -> Result<Vec<Vec<f32>>, String> {
         let embedder = self
             .embedder
@@ -1572,15 +1579,18 @@ fn prepare_chunks(text: &str) -> Result<Vec<String>, String> {
     Ok(chunks)
 }
 
-/// 解析并分块(不含嵌入)。部分索引告警(如被跳过的工作表)随分块一起
-/// 返回,供 ready-with-warning 落库与替换完整性闸使用。
+/// Parse and chunk (without embedding). Partial-index warnings (e.g. a skipped
+/// worksheet) come back together with the chunks, for ready-with-warning
+/// persistence and the replace completeness gate.
 fn prepare_chunks_from_file(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
     let parsed = parse_document(path)?;
     let chunks = prepare_chunks(&parsed.text)?;
     if chunks.is_empty() {
-        // 正文为空 ≠ 原因也空:工作簿里每张表都被跳过时,告警正是用户
-        // 唯一能看到的证据,必须并入错误继续上浮,不能在空分块分支丢弃
-        // (否则"全部工作表被跳过"伪装成普通的不可解析失败)。
+        // Empty text does not mean an empty reason: when every sheet in a
+        // workbook was skipped, the warnings are the only evidence the user
+        // can see, so they must be folded into the error and keep surfacing,
+        // not be dropped in the empty-chunks branch (otherwise "all worksheets
+        // were skipped" masquerades as an ordinary unparseable failure).
         if parsed.warnings.is_empty() {
             return Err("the document has no indexable text".to_string());
         }
@@ -2587,9 +2597,11 @@ mod tests {
         }));
     }
 
-    // —— 替换完整性闸:部分文件不得静默覆盖完整索引 ——
-    // 旧索引用 store 直接纳库构造(无模型环境无法经全流程产生完整索引);
-    // 完整性闸的判定只依赖解析告警,嵌入发生在闸之后,不影响这里的语义。
+    // -- Replace completeness gate: a partial file must not silently overwrite
+    // a complete index. The old index is seeded directly through the store
+    // (without a model environment it cannot be produced via the full
+    // pipeline); the completeness gate only judges parse warnings, embedding
+    // happens after the gate and does not affect the semantics here.
     fn seed_ready_document(
         service: &KnowledgeService,
         collection_id: i64,
@@ -2653,7 +2665,8 @@ mod tests {
         ])
     }
 
-    // 每张表都被跳过的工作簿:正文为空,告警是用户唯一能看到的原因。
+    // A workbook where every sheet is skipped: empty body, and the warnings
+    // are the only reason the user can see.
     fn all_skipped_xlsx_bytes() -> Vec<u8> {
         use crate::parser::test_fixtures::{
             OVERFLOW_SHEET_XML, ROOT_RELS, XLSX_CONTENT_TYPES, workbook_rels_xml, workbook_xml,
@@ -2674,9 +2687,11 @@ mod tests {
         ])
     }
 
-    // 全部工作表被跳过:空分块分支必须把解析告警并入错误继续上浮,不得
-    // 伪装成普通的不可解析失败(告警是唯一的原因信号);解析失败的替换
-    // 分支与其它失败分支一致,必须连随机命名的暂存目录一起清掉。
+    // All worksheets skipped: the empty-chunks branch must fold the parse
+    // warnings into the error and keep them surfacing, not masquerade as an
+    // ordinary unparseable failure (the warnings are the only reason signal);
+    // like every other failure branch, the replace path of a parse failure
+    // must clean up the randomly named staging directory as well.
     #[test]
     fn a_fully_skipped_workbook_reports_its_warnings_and_cleans_the_staging_dir() {
         let root = tempfile::tempdir().unwrap();
@@ -2709,7 +2724,8 @@ mod tests {
             error.contains("was skipped"),
             "the skipped-sheet warnings must keep flowing on the empty-chunk path: {error}"
         );
-        // 旧索引原封不动;暂存文件与目录都不残留。
+        // The old index is untouched; neither the staged file nor its
+        // directory is left behind.
         let stored = service.store.document(document_id, false).unwrap().unwrap();
         assert_eq!(stored.document.sha256, "old-sha");
         assert_eq!(stored.document.status, "ready");
@@ -2748,20 +2764,23 @@ mod tests {
             error.contains("partially parsed") && error.contains("the existing index was kept"),
             "refusal must name the partial-over-complete regression: {error}"
         );
-        // 拒绝文案必须带上解析告警本身——它们是用户修复文件的直接证据。
+        // The refusal message must carry the parse warnings themselves: they
+        // are the user's direct evidence for repairing the file.
         assert!(
             error.contains("Worksheet broken was skipped"),
             "the refusal must carry the parse warnings: {error}"
         );
 
-        // 旧索引原封不动:记录、内容块与告警状态都没有被部分索引覆盖。
+        // The old index is untouched: the record, its chunks, and its warning
+        // state were not overwritten by the partial index.
         let stored = service.store.document(document_id, false).unwrap().unwrap();
         assert_eq!(stored.document.name, "full.xlsx");
         assert_eq!(stored.document.sha256, "old-sha");
         assert_eq!(stored.document.status, "ready");
         assert!(stored.document.parse_warnings.is_empty());
         assert_eq!(stored.document.n_chunks, 1);
-        // 暂存的新文件必须清掉,documents_dir 不留残余。
+        // The staged new file must be cleaned up; documents_dir keeps no
+        // residue.
         assert_eq!(
             std::fs::read_dir(&service.documents_dir).unwrap().count(),
             0,
@@ -2781,7 +2800,8 @@ mod tests {
                 description: None,
             })
             .unwrap();
-        // 旧文档同样是部分索引:部分新索引不是退化,闸必须放行。
+        // The old document is itself a partial index: a partial new index is
+        // not a regression, so the gate must allow it.
         let document_id = seed_ready_document(
             &service,
             collection.id,
@@ -2794,7 +2814,8 @@ mod tests {
         let error = service
             .replace_document_blocking(document_id, "partial.xlsx", partial_xlsx_bytes())
             .unwrap_err();
-        // 放行后的下一站是嵌入;无模型环境在此失败,证明拒绝没有提前触发。
+        // The next stop after the gate is embedding; without a model
+        // environment it fails here, proving the gate did not reject early.
         assert!(error.contains("embedding"), "{error}");
         assert!(!error.contains("the existing index was kept"), "{error}");
         assert_eq!(
@@ -2875,7 +2896,8 @@ mod tests {
             &[],
         );
 
-        // 完整 → 完整是既有良性路径,闸不得拦截。
+        // Complete -> complete is a pre-existing benign path; the gate must
+        // not intercept it.
         let error = service
             .replace_document_blocking(document_id, "fresh.md", b"# complete text".to_vec())
             .unwrap_err();

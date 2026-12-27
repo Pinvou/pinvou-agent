@@ -33,8 +33,10 @@ use serde::{Deserialize, Serialize};
 /// 在事务内读到的必然是已补列的 schema，走跳过 ALTER 的收敛臂——跨进程并发
 /// 迁移不产生「duplicate column name」响亮失败；剩余的响亮失败只有
 /// BEGIN IMMEDIATE 的 busy 超时（另一位写者持锁超 5s），下一次打开重试即收敛。
-/// v6: `documents.parse_warnings` 记录当前文档的部分解析告警 JSON 数组
-/// （`[]` = 完整索引），随文档行存在，删文档或完整重导即清除。
+/// v6: `documents.parse_warnings` stores a JSON array of the current
+/// document's partial parse warnings (`[]` = complete index); it lives with
+/// the document row and is cleared when the document is deleted or fully
+/// re-indexed.
 const SCHEMA_VERSION: i64 = 6;
 
 /// Whether a store at `version` may be deleted and rebuilt on open.

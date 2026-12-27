@@ -14,7 +14,8 @@ use crate::model::{
     PAGE_LIMIT_CAP, SearchHit, ShareRecord, SourceChunk, TrashedDocument,
 };
 
-// 4: documents.parse_warnings(部分索引告警,见 ensure_parse_warnings_schema)。
+// 4: documents.parse_warnings (partial-index warnings, see
+// ensure_parse_warnings_schema).
 const SCHEMA_VERSION: i64 = 4;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const VECTOR_SIGNATURE_BITS: u32 = 16;
@@ -195,8 +196,9 @@ pub(crate) struct DocumentIndexUpdate<'a> {
     pub sha256: &'a str,
     pub chunks: &'a [String],
     pub vectors: &'a [Vec<f32>],
-    /// 部分索引告警(如被跳过的工作表)。非空时文档仍落 `ready`,但携带
-    /// 告警上浮,绝不静默伪装成完整索引。
+    /// Partial-index warnings (e.g. a skipped worksheet). When non-empty the
+    /// document still lands as `ready`, but it surfaces with the warnings and
+    /// never silently masquerades as a complete index.
     pub warnings: &'a [String],
 }
 
@@ -730,8 +732,9 @@ impl Store {
                 ])?;
             }
         }
-        // 告警以 JSON 数组落列;序列化 &[&str] 不会失败,fallback 到空串
-        // (空串即"完整索引")只是防御。
+        // Warnings land in the column as a JSON array; serializing &[&str]
+        // cannot fail, and the fallback to the empty string (an empty string
+        // means "complete index") is only defensive.
         let warnings_json = serde_json::to_string(update.warnings).unwrap_or_default();
         transaction.execute(
             "UPDATE documents SET name=?2,ext=?3,storage_path=?4,size=?5,sha256=?6,status='ready',\
@@ -1695,9 +1698,11 @@ fn ensure_vector_signature_schema(connection: &Connection) -> rusqlite::Result<(
     Ok(())
 }
 
-// pinvou-knowledge <=1.0.4 的库没有 documents.parse_warnings 列;SCHEMA 的
-// CREATE TABLE IF NOT EXISTS 对既有库不生效,必须在此补列(与
-// ensure_vector_signature_schema 同一迁移形态),否则部分索引告警无处落库。
+// Databases from pinvou-knowledge <=1.0.4 lack the documents.parse_warnings
+// column; SCHEMA's CREATE TABLE IF NOT EXISTS has no effect on existing tables,
+// so the column must be added here (the same migration shape as
+// ensure_vector_signature_schema), otherwise partial-index warnings would have
+// nowhere to land.
 fn ensure_parse_warnings_schema(connection: &Connection) -> rusqlite::Result<()> {
     let has_warnings = {
         let mut statement = connection.prepare("PRAGMA table_info(documents)")?;
@@ -2956,10 +2961,13 @@ mod tests {
         assert_eq!(hits.iter().filter(|hit| hit.score > 0.0).count(), total / 2);
     }
 
-    // 部分索引告警随 ready 状态落库,并从每一条文档读路径(单查/分页/批量
-    // 状态轮询)上浮:文档不是无声的 ready,也不是 failed——status='ready'
-    // 加非空 parse_warnings 是"可检索但不完整"的唯一表达;后续完整重索引
-    // 必须清掉旧告警(replace_document_index 同时是替换路径的落库口)。
+    // Partial-index warnings land with the ready status and surface from every
+    // document read path (single lookup, pagination, batch status polling): a
+    // document is neither a silent ready nor failed; status='ready' plus
+    // non-empty parse_warnings is the only expression of "searchable but
+    // incomplete"; a later complete reindex must clear the old warnings
+    // (replace_document_index is also the persistence point of the replace
+    // path).
     #[test]
     fn partial_index_lands_ready_with_warnings_on_every_read_path() {
         let store = Store::in_memory().unwrap();
@@ -3030,8 +3038,9 @@ mod tests {
         );
     }
 
-    // 迁移:<=1.0.4 的库 documents 表没有 parse_warnings 列;Store::open 必须
-    // 补列而不是指望 SCHEMA(CREATE TABLE IF NOT EXISTS 对既有表不生效)。
+    // Migration: databases <=1.0.4 lack the parse_warnings column on the
+    // documents table; Store::open must add the column instead of relying on
+    // SCHEMA (CREATE TABLE IF NOT EXISTS has no effect on existing tables).
     #[test]
     fn legacy_database_gains_the_parse_warnings_column_on_open() {
         let root = tempfile::tempdir().unwrap();

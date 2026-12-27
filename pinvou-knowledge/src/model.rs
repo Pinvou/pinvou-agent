@@ -188,10 +188,13 @@ pub struct Document {
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
     pub error: Option<String>,
-    /// 部分索引告警(如被跳过的工作表)。空 = 完整索引;非空时文档仍是
-    /// `ready`(可检索),但必须让用户看到索引只覆盖部分内容。序列化仅在
-    /// 非空时下发,旧客户端未知键忽略;旧服务端缺键由 serde default 兜底
-    /// (见 wire_compat_tests 的 parseWarnings 方向钉)。
+    /// Partial-index warnings (e.g. a skipped worksheet). Empty = complete
+    /// index; when non-empty the document stays `ready` (searchable), but the
+    /// user must see that the index covers only part of the content.
+    /// Serialization emits the key only when non-empty, which legacy clients
+    /// ignore as an unknown key; a missing key from a legacy server falls back
+    /// to the serde default (see the parseWarnings direction pins in
+    /// wire_compat_tests).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parse_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -423,9 +426,11 @@ mod wire_compat_tests {
         }
     }
 
-    // parseWarnings 是新增的可选方向键:完整索引(告警为空)不得出现在
-    // 线上(旧客户端零感知);部分索引下发 parseWarnings,旧服务端缺键时
-    // serde default 兜底为空,绝不让新客户端把缺失键误读成有告警。
+    // parseWarnings is a new optional wire key: a complete index (empty
+    // warnings) must not appear on the wire at all (legacy clients have zero
+    // awareness of it); a partial index sends parseWarnings, and a missing key
+    // from a legacy server falls back to an empty serde default so a new
+    // client never misreads a missing key as having warnings.
     #[test]
     fn document_parse_warnings_stay_off_the_wire_until_partial() {
         let mut document = Document {
@@ -458,7 +463,8 @@ mod wire_compat_tests {
             complete.get("parseWarnings").is_none(),
             "a complete index must not add the key to the wire at all"
         );
-        // 旧服务端(1.0.4 及更早)永不下发该键:缺键反序列化为空告警。
+        // A legacy server (1.0.4 and earlier) never sends this key: a missing
+        // key deserializes to empty warnings.
         let legacy: Document = serde_json::from_value(serde_json::json!({
             "id": 1,
             "collectionId": 1,

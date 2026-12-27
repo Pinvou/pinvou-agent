@@ -12,9 +12,11 @@ use wait_timeout::ChildExt;
 const MAX_PARSE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXTRACTED_TEXT_BYTES: usize = 64 * 1024 * 1024;
 const EXTERNAL_PARSER_TIMEOUT: Duration = Duration::from_secs(120);
-/// 单文档保留的解析告警上限。告警会整体 JSON 落库并随每次 list/status 响应
-/// 下发，而客户端只展示首条；不设上限时一张几百张表的敌意工作簿就能把
-/// 每个响应撑起来。超出部分折叠成一条汇总尾条，不丢"还有更多"的事实。
+/// Cap on parse warnings kept per document. Warnings are stored in full as
+/// JSON and shipped with every list/status response, while clients show only
+/// the first one; without a cap, a hostile workbook with hundreds of sheets
+/// could bloat every response. Overflow folds into a single summary tail entry
+/// without losing the fact that "there is more".
 const MAX_PARSE_WARNINGS: usize = 5;
 /// Maximum characters per stored warning so hostile sheet names or parser
 /// error payloads cannot bloat list/status responses or carry control chars.
@@ -27,9 +29,11 @@ fn sanitize_parse_warning(raw: &str) -> String {
         .collect()
 }
 
-/// 解析产物:正文与部分索引告警。告警非空(如某张工作表被跳过)时索引仍
-/// 可用,但只覆盖文件的部分内容,必须随文档记录与上传/替换结果上浮,不得
-/// 让部分索引伪装成无告警的完整索引。
+/// Parse output: extracted text plus partial-index warnings. When warnings are
+/// non-empty (e.g. a worksheet was skipped) the index is still usable but only
+/// covers part of the file's content; it must surface with the document record
+/// and the upload/replace result, never masquerading as a warning-free
+/// complete index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedDocument {
     pub text: String,
@@ -334,9 +338,9 @@ fn read_bounded(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// xlsx 字节级测试夹具:parser 与 service 的部分索引测试共用,避免复制
-/// zip 组装代码。构建方式与 app 的 spreadsheet_structure 测试同构
-/// (stored entries, no shared strings)。
+/// Byte-level xlsx test fixtures shared by the partial-index tests in parser
+/// and service, avoiding duplicated zip assembly code. Built the same way as
+/// the app's spreadsheet_structure test (stored entries, no shared strings).
 #[cfg(test)]
 pub(crate) mod test_fixtures {
     use std::io::{Cursor, Write as _};
@@ -347,8 +351,9 @@ pub(crate) mod test_fixtures {
 
     pub(crate) const ROOT_RELS: &str = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
 
-    // 含溢出行号(4294967295)的敌意表:calamine 0.40(0.39 起加固)对整表
-    // 直接拒读,用于触发"跳过 + 告警"路径。
+    // Hostile sheet with an overflowing row number (4294967295): calamine 0.40
+    // (hardened since 0.39) refuses to read the whole sheet, triggering the
+    // "skip + warn" path.
     pub(crate) const OVERFLOW_SHEET_XML: &str = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="4294967295"><c r="XFD4294967295"><v>2</v></c></row></sheetData></worksheet>"#;
 
     pub(crate) const GOOD_SHEET_XML: &str = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>"#;
@@ -442,11 +447,13 @@ mod tests {
         assert_eq!(cell_text(&Data::Bool(true)), "true");
     }
 
-    // calamine 0.40（0.39 起 RUSTSEC-2026-0628 加固）对溢出行号的整张表
-    // 直接拒读，0.38 仍会取出格式良好的单元格。一张敌意表不得让整个文档
-    // 解析失败：解析器响亮地跳过它（与 pinvou3-app ingest_office 的
-    // overflow 语义一致），其余格式良好的工作表照常提取——且跳过必须以
-    // 告警形式随解析产物上浮，不得只写 stderr。
+    // calamine 0.40 (hardened since 0.39 by RUSTSEC-2026-0628) refuses to read
+    // a whole sheet with overflowing row numbers, while 0.38 still extracts
+    // well-formed cells. One hostile sheet must not fail the whole document:
+    // the parser skips it loudly (matching the overflow semantics of the
+    // pinvou3-app ingest_office) and the remaining well-formed worksheets are
+    // still extracted, and the skip must surface as a warning in the parse
+    // output rather than only being written to stderr.
     #[test]
     fn overflow_row_sheet_is_skipped_with_a_warning_and_well_formed_sheets_survive() {
         let dir = tempfile::tempdir().unwrap();
@@ -494,8 +501,9 @@ mod tests {
         );
     }
 
-    // 完整可读的工作簿是基线:不携带任何告警,替换完整性闸据此判定
-    // "旧索引完整"。
+    // A fully readable workbook is the baseline: it carries no warnings, and
+    // the replace completeness gate relies on that to judge "the old index is
+    // complete".
     #[test]
     fn fully_readable_workbook_completes_without_warnings() {
         let dir = tempfile::tempdir().unwrap();

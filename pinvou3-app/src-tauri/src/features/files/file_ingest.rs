@@ -170,8 +170,10 @@ pub struct IngestResult {
     pub byte_size: u64,
     /// 警告或错误消息：超大、缺工具、不支持视觉等。前端 chip 上 ⚠️ 显示。
     pub warning: Option<String>,
-    /// 正文抽取不完整的明细（如工作表被跳过、CSV 回退仅含首表、部分页 OCR
-    /// 失败或页数截断）。无损编码转换、OCR 精度提示等 `warning` 不写入此列。
+    /// Details of incomplete body extraction (e.g. a skipped worksheet, a CSV
+    /// fallback containing only the first sheet, partially failed page OCR, or
+    /// a truncated page count). Lossless encoding conversion and OCR accuracy
+    /// hints are `warning`s and are not written to this field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partial_warnings: Vec<String>,
 }
