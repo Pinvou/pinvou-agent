@@ -218,9 +218,12 @@ fn spreadsheet_all_sheets_text(path: &Path) -> Result<(String, bool, usize), Str
 }
 
 /// 抽取核心（接收字节，便于单测喂 fixture）。见 [`spreadsheet_all_sheets_text`]。
-/// 返回 `(正文, 是否至少一个工作表有内容, 值不可用注记的工作表数)`：
-/// bool = 回退资格（仅诊断注记不算「内容」；但仅含未缓存公式的工作表其公式注记
-/// 是实际抽取内容，算作可返回内容）；usize = 混合工作簿的
+/// Returns `(body, whether at least one sheet has content, count of sheets
+/// with unavailable-value annotations)`: bool = fallback eligibility
+/// (diagnostic annotations alone do not count as "content"; but for sheets
+/// containing only uncached formulas, their formula annotations are the
+/// actual extracted content and count as returnable content); usize = the
+/// mixed-workbook
 /// 「有值但不完整」信号（复审 workbook-completeness P2 要求与「有值」
 /// 分开携带，附件消费者据此不得把部分证据当完整内容）。
 fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize), String> {

@@ -600,8 +600,8 @@ fn parse_style_fills(xml: &str) -> Result<(Vec<Option<String>>, bool), String> {
             },
             Ok(Event::Empty(element)) => match element.local_name().as_ref() {
                 // `<fill/>`（空填充）是合法 OOXML：跳过入列会让后续 fillId
-                // 整体错位，静默产出错误的填充标注；超过上限后丢弃尾部，
-                // 避免 styles.xml 内存放大。
+                // shift wholesale, silently producing wrong fill annotations;
+                // past the cap the tail is dropped to avoid styles.xml memory amplification.
                 "fill" if in_fills => {
                     let fill = current_fill.take().unwrap_or_default();
                     if fills.len() < MAX_STYLE_FILLS {
