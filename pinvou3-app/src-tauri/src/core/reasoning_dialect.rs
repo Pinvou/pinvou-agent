@@ -10,13 +10,15 @@
 //! - [`reasoning_dialect_from_base_url`]: structured URL host sniffing (7 vendor
 //!   families; ignores scheme/port/userinfo/path/query, no substring matching)
 //! - [`kimi_supports_disabled_thinking`]：Kimi 模型门控
-//! - [`aux_reasoning_dialect`]：memory 复盘与 GUI/CLI voice 共享的
-//!   provider/preset → dialect 分发（provider 身份优先于 preset，回退统一走
-//!   URL/model 嗅探）；两条线各自只保留请求体构造
+//! - [`aux_reasoning_dialect`]: provider/preset → dialect dispatch shared by
+//!   the memory-review and GUI/CLI voice lanes (provider identity wins over
+//!   the preset; the fallback uniformly goes through URL/model sniffing);
+//!   each lane keeps only request-body construction
 //! - [`apply_reasoning_dialect_controls`]：按 dialect 写入请求体的共享 match
 //!
-//! 品悟审查线自 2026-11-06 起改走 `features/review` 的
-//! `apply_review_thinking_controls`（永不关闭口径），不经本模块。
+//! Since 2026-11-06 the Pinvou review lane has gone through `features/review`'s
+//! `apply_review_thinking_controls` (never-off semantics) instead of this
+//! module.
 
 use serde_json::{Value, json};
 

@@ -639,9 +639,10 @@ fn voice_postprocess_changed(mode: &str, text: &str, draft_text: Option<&str>) -
 }
 
 /// voice 域的推理控制薄壳：dialect 判定与请求体写入统一委托
-/// `core::reasoning_dialect`（provider/preset 分发与 memory 共用
-/// `aux_reasoning_dialect`；review 自 2026-11-06 起改走永不关闭的
-/// features/review::apply_review_thinking_controls，不再经本模块）。
+/// `core::reasoning_dialect` (the provider/preset dispatch shares
+/// `aux_reasoning_dialect` with memory; since 2026-11-06 review goes through
+/// the never-off features/review::apply_review_thinking_controls and no
+/// longer passes through this module).
 fn apply_voice_reasoning_controls(
     body: &mut Value,
     preset: crate::platform::prefs::ModelPreset,

@@ -1107,9 +1107,10 @@ pub(super) fn extract_json_object(value: &str) -> Option<&str> {
     (start <= end).then(|| &value[start..=end])
 }
 
-/// memory 复盘线的推理控制薄壳：dialect 判定与请求体写入统一委托
-/// `core::reasoning_dialect`（provider/preset 分发与 voice 共用
-/// `aux_reasoning_dialect`）。
+/// Thin wrapper for the memory-review lane's reasoning controls: dialect
+/// selection and request-body writing are delegated to
+/// `core::reasoning_dialect` (the provider/preset dispatch shares
+/// `aux_reasoning_dialect` with voice).
 pub(super) fn apply_memory_review_reasoning_controls(
     body: &mut Value,
     preset: ModelPreset,
