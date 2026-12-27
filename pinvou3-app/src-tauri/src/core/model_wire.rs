@@ -623,22 +623,6 @@ pub(crate) fn openai_reasoning_family_model(model_lower: &str) -> bool {
         )
 }
 
-/// Mirrors the engine's Chat Completions token-limit field swap
-/// (`apply_provider_token_limit`, CodeWhale client/chat.rs): four route classes
-/// send `max_completion_tokens` instead of `max_tokens` — XiaomiMimo, the OpenAI
-/// reasoning family, exact first-party MiniMax-M3, and the direct Moonshot
-/// supported roster (`is_exact_direct_moonshot_supported_route`: kimi-k3,
-/// kimi-k2.6, kimi-k2.7-code, kimi-k2.7-code-highspeed, kimi-k3.1-pro,
-/// kimi-k3.1-pro-highspeed). Kimi Code membership (`api.kimi.com|ai/coding/v1`)
-/// is **not** in the swap set: live wire checks on 2026-09-30 confirmed it uses
-/// `max_tokens`. `model` must already be the caller's canonical wire model
-/// (`canonical_wire_model`), matching engine
-/// `wire_model_for_provider_route`: truly custom namespaces such as
-/// `https://gateway.example/v1` keep raw model ids like `minimax-m-3`, which
-/// foundation `is_exact_minimax_m3_route` (config.rs:10818-10829) does not swap.
-/// All four official MiniMax spellings (`api.minimax.io` / `api.minimaxi.com`,
-/// bare or `/v1`) are the official family: aliases canonicalize to `MiniMax-M3`
-/// there and swap.
 /// The direct Moonshot ids the engine's token-limit field swap covers
 /// (foundation `is_exact_direct_moonshot_supported_route` chains the
 /// `pub(crate)` `MOONSHOT_DIRECT_PLATFORM_MODELS` roster with the public
@@ -655,6 +639,22 @@ const DIRECT_MOONSHOT_SUPPORTED_MODELS: [&str; 6] = [
     "kimi-k3.1-pro-highspeed",
 ];
 
+/// Mirrors the engine's Chat Completions token-limit field swap
+/// (`apply_provider_token_limit`, CodeWhale client/chat.rs): four route classes
+/// send `max_completion_tokens` instead of `max_tokens` — XiaomiMimo, the OpenAI
+/// reasoning family, exact first-party MiniMax-M3, and the direct Moonshot
+/// supported roster (`is_exact_direct_moonshot_supported_route`: kimi-k3,
+/// kimi-k2.6, kimi-k2.7-code, kimi-k2.7-code-highspeed, kimi-k3.1-pro,
+/// kimi-k3.1-pro-highspeed). Kimi Code membership (`api.kimi.com|ai/coding/v1`)
+/// is **not** in the swap set: live wire checks on 2026-09-30 confirmed it uses
+/// `max_tokens`. `model` must already be the caller's canonical wire model
+/// (`canonical_wire_model`), matching engine
+/// `wire_model_for_provider_route`: truly custom namespaces such as
+/// `https://gateway.example/v1` keep raw model ids like `minimax-m-3`, which
+/// foundation `is_exact_minimax_m3_route` (config.rs:10818-10829) does not swap.
+/// All four official MiniMax spellings (`api.minimax.io` / `api.minimaxi.com`,
+/// bare or `/v1`) are the official family: aliases canonicalize to `MiniMax-M3`
+/// there and swap.
 pub(crate) fn chat_token_limit_field(
     api: ApiProvider,
     base_url: &str,
