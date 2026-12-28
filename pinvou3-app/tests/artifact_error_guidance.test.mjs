@@ -343,24 +343,30 @@ test('the editor owns the generation slot and advances the save version at its c
     'the snapshot must expose the save version for the commit-time check');
   const saveBody = sliceBetween(editor, 'const saveNow = useCallback', '}, [artifact?.path', 'saveNow');
   // CodeQL js/redos（P1）：原正则 (?:\s*\/\/[^\n]*)*\s*\n\s* 的嵌套量词存在
-  // 多项式回溯，改为 indexOf 定位 + 逐行校验：基线写入与版本推进之间只允许
-  // 空白行和 // 注释行，且版本推进必须换行起句——与原正则语义一致。
+  // 多项式回溯，改为线性 indexOf 定位 + 逐行校验：基线写入与版本推进之间只允许
+  // 空白行和整行 // 注释，且两条语句各自在独立行以非注释代码起句（末段若允许
+  // // 前缀会让被注释掉的 `// savedVersionRef...` 也空转通过）。
   const baselineWrite = 'lastSavedRef.current = content;';
   const versionBump = 'savedVersionRef.current += 1;';
   const baselineWriteAt = saveBody.indexOf(baselineWrite);
   const versionBumpAt = saveBody.indexOf(versionBump, baselineWriteAt);
   assert.ok(baselineWriteAt >= 0 && versionBumpAt > baselineWriteAt,
     'the save commit point must advance the save version');
+  const baselineLineStart = saveBody.lastIndexOf('\n', baselineWriteAt) + 1;
+  assert.equal(saveBody.slice(baselineLineStart, baselineWriteAt).trim(), '',
+    'the baseline write itself must be live code on its line, not inside a comment');
   const betweenLines = saveBody
     .slice(baselineWriteAt + baselineWrite.length, versionBumpAt)
     .split('\n');
   assert.ok(betweenLines.length > 1,
     'the version bump must start on a new line after the baseline write');
-  for (const line of betweenLines) {
+  for (const line of betweenLines.slice(0, -1)) {
     const trimmed = line.trim();
     assert.ok(trimmed === '' || trimmed.startsWith('//'),
       'only comments may sit between the baseline write and the version bump');
   }
+  assert.equal(betweenLines.at(-1).trim(), '',
+    'the version bump must start on its own line as live code, not inside a // comment');
 });
 
 test('the save commit advances the baseline and version at write confirmation, before the metadata await', () => {
@@ -504,7 +510,7 @@ test('the editor registers the unsaved draft and clears it only on save success'
   // 被当成「未保存输入」误报，也不得以过期快照续记缓存基线或回填面板。
   assert.match(
     saveNowBody,
-    /const plan = settleMarkdownSaveOutcome\(\{\s*\n\s*draftAdvanced: latestDraftRef\.current !== lastSavedRef\.current,\s*\n\s*domPending: pendingDomEditRef\.current,\s*\n\s*reloadedSinceWrite: reloadGenerationRef\.current !== reloadGenAtWrite,\s*\n\s*\}\);/,
+    /const plan = settleMarkdownSaveOutcome\(\{[ \t]*\n[ \t]*draftAdvanced: latestDraftRef\.current !== lastSavedRef\.current,[ \t]*\n[ \t]*domPending: pendingDomEditRef\.current,[ \t]*\n[ \t]*reloadedSinceWrite: reloadGenerationRef\.current !== reloadGenAtWrite,[ \t]*\n[ \t]*\}\);/,
     'the save settlement must consult the draft advance (live baseline), unprojected input and newer-reload suppression',
   );
   assert.match(
@@ -580,7 +586,7 @@ test('the editor initializes the save baseline from the freshly read disk text',
   assert.match(body, /const saved = typeof initialSavedText === 'string' \? initialSavedText : text;/,
     'the save baseline must come from the freshly read disk text');
   assert.match(body, /lastSavedRef\.current = saved;/);
-  assert.match(body, /if \(text !== saved\) \{\s*\n\s*rememberMarkdownDraft\(artifact\?\.path, text, saved\);/,
+  assert.match(body, /if \(text !== saved\) \{[ \t]*\n[ \t]*rememberMarkdownDraft\(artifact\?\.path, text, saved\);/,
     'only unsaved drafts enter the cache; clean disk text must not');
   // 修复波按 lint（no-negated-condition）把三元改写成正条件形态，真值表
   // 不变：text !== saved ⇔ !(text === saved)，保护意图（恢复的草稿必须
@@ -635,19 +641,26 @@ test('reload and save results commit only against the live editor session and ex
   // 修复波按 react-hooks/refs 规则在两条语句之间插入 eslint-disable 说明行；
   // 钉的仍是「最新选择进 ref、供等待后核对」这一事实。
   // CodeQL js/redos：原正则 `(?:\s*\/\/[^\n]*\n)*\s*` 的嵌套量词存在多项式
-  // 回溯，改为 indexOf 定位 + 逐行校验——与本文件 saveNow 处的做法一致。
+  // 回溯，改为线性 indexOf 定位 + 逐行校验（末段要求纯空白，注释掉的
+  // `// selRef.current = sel;` 不再假绿）——与本文件 saveNow 处的做法一致。
   const selRefDecl = 'const selRef = useRef(sel);';
   const selRefSync = 'selRef.current = sel;';
   const selRefDeclAt = panel.indexOf(selRefDecl);
   assert.ok(selRefDeclAt >= 0, 'the current selection ref must be declared');
+  const selRefDeclLineStart = panel.lastIndexOf('\n', selRefDeclAt) + 1;
+  assert.equal(panel.slice(selRefDeclLineStart, selRefDeclAt).trim(), '',
+    'the selection ref declaration must be live code on its line');
   const selRefSyncAt = panel.indexOf(selRefSync, selRefDeclAt);
   assert.ok(selRefSyncAt > selRefDeclAt,
     'the current selection must be tracked in a ref for post-await verification');
-  for (const line of panel.slice(selRefDeclAt + selRefDecl.length, selRefSyncAt).split('\n')) {
+  const selRefBetweenLines = panel.slice(selRefDeclAt + selRefDecl.length, selRefSyncAt).split('\n');
+  for (const line of selRefBetweenLines.slice(0, -1)) {
     const trimmed = line.trim();
     assert.ok(trimmed === '' || trimmed.startsWith('//'),
       'only comments may sit between the selection ref declaration and its latest-ref sync');
   }
+  assert.equal(selRefBetweenLines.at(-1).trim(), '',
+    'the latest-ref sync must start on its own line as live code, not inside a // comment');
   assert.match(panel, /const mdEditorSessionRef = useRef\(1\);/,
     'the panel must own a stable editor-session counter');
   // preview() 装载预览即开新会话（编辑器随 loading 重挂）：同文件重开与

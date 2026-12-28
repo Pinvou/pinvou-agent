@@ -3,10 +3,67 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
-const read = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8');
+const read = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8').replace(/\r\n/g, '\n');
+
+// 与 pr940_bridge_review_fixes / web_bridge_pr940_review_fixes 同一套 AST 函数切片
+// 和保字面量的注释剥离（那两处为模块私有未导出）：括号边界不受字符串/注释干扰，
+// 且注释里的早退守卫不会被正则当成活着的代码。
+function functionSlice(source, name) {
+  const file = ts.createSourceFile('lane.js', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const found = [];
+  const visit = (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name && node.name.text === name) {
+      found.push(source.slice(node.getStart(file), node.getEnd()));
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  assert.equal(found.length, 1, `${name} must be declared exactly once`);
+  return found[0];
+}
+
+function stripSourceComments(source) {
+  let out = '';
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < source.length) {
+        out += source[i];
+        if (source[i] === '\\') {
+          i += 1;
+          out += source[i];
+        } else if (source[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
 
 // 两份 bridge(tauri 桌面 / web)的 TTFT/TPS 无数据回退必须统一为「—」,
 // 与 MonitorView.jsx 的 MonitorMetricCard(值为 — 时不渲染 unit)配套。
@@ -25,35 +82,43 @@ assert.match(
 // pollBackendStatus 仍是两条 lane 各自声明的手抄体(round-9 review R2:仅
 // 对齐语义,未单源)。钉住在飞守卫必须同时存在于两侧 —— get_backend_status
 // 挂起时,10 秒间隔的重入会在慢响应上叠轮次;守卫缺失曾只发生在桌面侧。
-const pollBackendStatusGuard = /backendStatusPollInFlight = true/;
-assert.match(
-  read('src', 'platform', 'tauri', 'bridge', 'monitor.js'),
-  pollBackendStatusGuard,
-  'desktop pollBackendStatus must keep the in-flight reentrancy guard',
-);
-assert.match(
-  read('src', 'platform', 'web', 'bridge.js'),
-  pollBackendStatusGuard,
-  'web pollBackendStatus must keep the in-flight reentrancy guard',
-);
 // 仅钉赋值不够：删掉早退会退回慢响应上的叠轮询（原 bug），删掉 finally 重置
-// 会在首轮之后永久闩死（live dot 冻结，比原 bug 更糟）。两份手抄体单源之前，
-// 三个片段都是契约（变异实测：早退/重置删除在仅钉赋值时均保持绿）。
-const pollBackendStatusEarlyReturn = /if \(backendStatusPollInFlight\) return;/;
-const pollBackendStatusReset = /finally \{\s*backendStatusPollInFlight = false;/;
+// 会在首轮之后永久闩死（live dot 冻结，比原 bug 更糟）。三片段都限定在
+// pollBackendStatus 函数体切片 + 去注释后的源码上匹配；早退与置位钉在函数体
+// 首句，顺带拒绝 if (false) / if (false && ...) 置死或挪动置位顺序的变异。
+function pollBackendStatusPinMatches(source) {
+  let body;
+  try {
+    body = stripSourceComments(functionSlice(source, 'pollBackendStatus'));
+  } catch {
+    return false;
+  }
+  return /^\s*async function pollBackendStatus\(\)\s*\{\s*if \(backendStatusPollInFlight\) return;\s*backendStatusPollInFlight = true;/.test(body)
+    && /finally\s*\{\s*backendStatusPollInFlight = false;/.test(body);
+}
+
 for (const lane of [
   ['src', 'platform', 'tauri', 'bridge', 'monitor.js'],
   ['src', 'platform', 'web', 'bridge.js'],
 ]) {
-  assert.match(
-    read(...lane),
-    pollBackendStatusEarlyReturn,
-    'pollBackendStatus must keep the in-flight early return (' + lane.join('/') + ')',
+  const source = read(...lane);
+  assert.ok(
+    pollBackendStatusPinMatches(source),
+    'pollBackendStatus must keep the live in-flight early return, guard assignment and finally reset (' + lane.join('/') + ')',
   );
-  assert.match(
-    read(...lane),
-    pollBackendStatusReset,
-    'pollBackendStatus must keep the in-flight reset (' + lane.join('/') + ')',
+  // 负对照自证：注释掉守卫（行/块注释）、if (false) 置死、注释掉 finally 复位都必须判红。
+  const mutants = [
+    source.replace('if (backendStatusPollInFlight) return;', '// if (backendStatusPollInFlight) return;'),
+    source.replace('if (backendStatusPollInFlight) return;', '/* if (backendStatusPollInFlight) return; */'),
+    source.replace('if (backendStatusPollInFlight) return;', 'if (false) if (backendStatusPollInFlight) return;'),
+    source.replace('if (backendStatusPollInFlight) return;', 'if (false) { if (backendStatusPollInFlight) return; }'),
+    source.replace('if (backendStatusPollInFlight) return;', 'if (false && backendStatusPollInFlight) return;'),
+    source.replace('backendStatusPollInFlight = false;\n    }', '// backendStatusPollInFlight = false;\n    }'),
+  ];
+  assert.ok(mutants.every(m => m !== source), 'every self-check mutant must actually alter the lane source');
+  assert.ok(
+    mutants.every(m => !pollBackendStatusPinMatches(m)),
+    'commented-out or if(false)-neutered guards must fail the pollBackendStatus pin',
   );
 }
 

@@ -31,6 +31,31 @@ test('standalone preview reuses the actual shared plain-script safe fallback', (
   const bridge = load({}, fallback);
   assert.equal(bridge.rendering.renderMarkdown('<iframe src=x>'), '&lt;iframe src=x&gt;');
 });
+test('standalone preview delegates to the shared fallback branch when no primary renderer exists', () => {
+  // 无 vendor 时共享兜底也返回 escapeHtml 结果，纯文本比较在删掉委托分支后照样
+  // 与内联 escapeHtml 逐字节相同（假绿）。用哨兵返回值探针替换全局引用并断言它
+  // 被真实调用、返回值被透传；finally 恢复全局，并复查非探针路径仍安全转义。
+  const window = {};
+  const bridge = load(window, fallback);
+  const originalFallback = window.PinvouMarkdownBridgeFallback;
+  const calls = [];
+  const sentinel = '__FALLBACK_CALLED__';
+  try {
+    window.PinvouMarkdownBridgeFallback = {
+      renderMarkdown(text) {
+        calls.push(text);
+        return sentinel;
+      },
+    };
+    const input = '<iframe src=x>';
+    assert.equal(bridge.rendering.renderMarkdown(input), sentinel);
+    assert.deepEqual(calls, [input]);
+  } finally {
+    window.PinvouMarkdownBridgeFallback = originalFallback;
+  }
+  assert.equal(window.PinvouMarkdownBridgeFallback, originalFallback);
+  assert.equal(bridge.rendering.renderMarkdown('<iframe src=x>'), '&lt;iframe src=x&gt;');
+});
 test('standalone preview keeps the existing authoritative renderer precedence', () => {
   const calls = [];
   const window = {

@@ -95,18 +95,16 @@ function installWebBridge(context) {
 
 test('public renderer contains a real deeply nested Markdown failure and remains usable', () => {
   const source = '> '.repeat(6000) + '<img src=x onerror="unsafe()">&';
-  // This process has no DOM purifier: renderMarkdown falls back to escaping the
-  // source for every input, so its assertion pins fail-closed behaviour and
-  // cannot by itself observe a parser failure.
+  // Public renderMarkdown catches parser failures internally (and in this
+  // DOM-less process also falls back to escaped source when no purifier is
+  // installed). Pin containment and fail-closed escaping, never a specific
+  // parser RangeError: a marked upgrade or depth guard that avoids overflowing
+  // on deep input must still satisfy this contract.
   const expected = '&gt; '.repeat(6000) + '&lt;img src=x onerror=&quot;unsafe()&quot;&gt;&amp;';
-  assert.equal(renderMarkdown(source), expected);
-  // The markup path does reach the parser, so the deeply nested input provokes
-  // the failure this case is named after: marked overflows the stack at this
-  // depth. Pinning it keeps the deep fixture from costing ~0.5s for an
-  // unobservable condition; a marked upgrade that stops overflowing here will
-  // need this line revisited.
-  assert.throws(() => renderMarkdownMarkup(source), RangeError,
-    'the deeply nested input must reach the parser and fail there');
+  let out;
+  assert.doesNotThrow(() => { out = renderMarkdown(source); });
+  assert.equal(out, expected);
+  assert.doesNotMatch(out, /<(?:img|script)\b/iu, 'deep fallback output must not contain live HTML tags');
   assert.match(renderMarkdownMarkup('**next request**'), /<strong>next request<\/strong>/u);
 });
 
