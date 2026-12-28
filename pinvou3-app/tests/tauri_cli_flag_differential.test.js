@@ -77,6 +77,9 @@ function writeTauriCargoShimFixture(root) {
     path.join(tauriDir, "Cargo.toml"),
     '[package]\nname = "pinvou-cli-diff"\nversion = "0.1.0"\nedition = "2021"\n',
   );
+  // Tauri CLI compares cargo metadata `manifest_path` against its canonicalized
+  // `tauri_dir` (`/private/var/...` vs `os.tmpdir()`'s `/var/...` on macOS).
+  const canonicalTauriDir = fs.realpathSync(tauriDir);
   const metadata = JSON.stringify({
     packages: [{
       id: "path+file:///pinvou-cli-diff#0.1.0",
@@ -91,12 +94,12 @@ function writeTauriCargoShimFixture(root) {
       }],
       dependencies: [],
       features: {},
-      manifest_path: path.join(tauriDir, "Cargo.toml"),
+      manifest_path: path.join(canonicalTauriDir, "Cargo.toml"),
     }],
     workspace_members: ["path+file:///pinvou-cli-diff#0.1.0"],
     resolve: { root: "path+file:///pinvou-cli-diff#0.1.0", nodes: [] },
-    target_directory: path.join(tauriDir, "target"),
-    workspace_root: tauriDir,
+    target_directory: path.join(canonicalTauriDir, "target"),
+    workspace_root: canonicalTauriDir,
   });
   const shimJs = path.join(binDir, "cargo-shim.js");
   fs.writeFileSync(shimJs, [
