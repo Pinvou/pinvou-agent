@@ -138,12 +138,17 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         modelId: current ? current.id : null,
       });
       const [effortSaveError, setEffortSaveError] = useState('');
-      // 保存失败提示（effortSaveError）的可见性不得跟随所选模型：桥在拒绝
-      // 前会刷新模型列表（隔离拒绝的恢复刷新），若刷新后列表不再包含该会话
-      // 模型，推理档位控件整体消失，挂在控件内的提示就一并丢失（评审 P2）。
-      // 这里单独固化「控件是否渲染」的判定，供下方两处渲染分支共享：控件在
-      // 时提示保持原位置（控件块内）；控件不在时（所选模型消失/列表为空）
-      // 提示降级渲染在弹层内独立分支上，拒绝说明与恢复指引始终可达。
+      // The effort-save-failure message (effortSaveError) must not track the
+      // selected model: the bridge refreshes the model list BEFORE the
+      // refusal lands (the quarantine refusal's recovery refresh), and if
+      // that refresh drops the session's model the reasoning controls
+      // vanish wholesale, taking the message anchored inside them with
+      // them (review P2). The "are the controls rendered" decision is
+      // pinned here so both render branches below share it: with the
+      // controls present the message keeps its original spot (inside the
+      // controls block); with them gone (selected model dropped / empty
+      // list) it degrades onto a standalone branch in the popover, keeping
+      // the refusal explanation and its recovery guidance always reachable.
       const reasoningControlsVisible = !!current
         && (reasoningEffortTiers.length > 0 || isLocalCompatible || currentNoControlThinking);
       function setReasoningEffortForCurrent(tier) {
@@ -199,10 +204,14 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             setEffortSaveError(refusalCopyFor(refusalCopy, code) || t.saveModelFailed);
           });
       }
-      // 空列表原本整体返回 null（无模型可选，选择器隐藏）；但保存拒绝到达前
-      // 桥可能刚把列表刷新为空（隔离拒绝的恢复刷新），此时返回 null 会把刚
-      // 设置的本地化拒绝提示一并抹掉——保留渲染，让提示随下方独立分支可见
-      // （评审 P2）。无错误时维持原行为：选择器照旧隐藏。
+      // An empty list used to return null outright (no model to select, the
+      // selector hidden); but before a save refusal arrives the bridge may
+      // have just refreshed the list to empty (the quarantine refusal's
+      // recovery refresh), and returning null then would wipe the localized
+      // refusal message that was just set — keep rendering so the message
+      // stays visible through the standalone branch below (review P2).
+      // With no error the original behavior holds: the selector stays
+      // hidden as before.
       if (!savedModels.length && !effortSaveError) return null;
       function pick(id) {
         setOpen(false);
