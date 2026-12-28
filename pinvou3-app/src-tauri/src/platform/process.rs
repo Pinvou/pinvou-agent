@@ -440,7 +440,7 @@ fn output_with_timeout_inner(
         .as_ref()
         .is_some_and(|file| capture_limit_exceeded(file.as_file(), limit));
     if stdout_over || capture_limit_exceeded(stderr_file.as_file(), limit) {
-        let kill_note = kill_note_suffix(managed_tree.terminate());
+        let kill_note = kill_note_suffix(managed_tree.reclaim_group_survivors());
         let stdout = stdout_capture_bytes(&stdout_capture, limit);
         let stderr = marked_capture_bytes(read_capture(&stderr_file, limit));
         let detail = subprocess_output_detail(&stdout, &stderr);
@@ -1008,6 +1008,7 @@ pub fn kill_process_tree(pid: u32) -> std::io::Result<()> {
 #[derive(Debug, Default)]
 struct ManagedTreeState {
     reaped: bool,
+    survivors_reclaimed: bool,
 }
 
 #[derive(Clone)]
@@ -1033,9 +1034,10 @@ impl ManagedProcessTree {
     }
 
     /// Serializes the group signal with leader reaping: once the leader has
-    /// been reaped by us its process group may be empty and its pgid free for
-    /// reuse, so no bare `kill(-pgid)` is allowed afterwards. Callers keep the
-    /// mutex through the signal decision and through `waitpid` reaping below.
+    /// been reaped by us or survivors were reclaimed once, the process group
+    /// may drain and its pgid be reused, so no later `terminate()` signals the
+    /// bare pgid. Callers keep the mutex through the signal decision and
+    /// through `waitpid` reaping below.
     #[cfg(not(windows))]
     fn terminate_unix_with(
         &self,
@@ -1045,10 +1047,45 @@ impl ManagedProcessTree {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.reaped {
+        if state.reaped || state.survivors_reclaimed {
             return Ok(());
         }
         kill(self.pid)
+    }
+
+    /// Reclaims surviving group members once, including right after the leader
+    /// was reaped (when general `terminate()` refuses to signal on Unix).
+    /// Remaining group members pin the pgid while the group is still populated;
+    /// the `survivors_reclaimed` flag under `state` makes the signal one-shot
+    /// across cloned handles and concurrent callers, and also blocks any later
+    /// `terminate()` from signaling once the group drains and the pgid can be
+    /// recycled. Windows uses the kernel-tracked Job Object handle instead.
+    pub(crate) fn reclaim_group_survivors(&self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            self.job.terminate()
+        }
+        #[cfg(not(windows))]
+        {
+            self.reclaim_group_survivors_unix_with(kill_process_tree)
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn reclaim_group_survivors_unix_with(
+        &self,
+        kill: impl FnOnce(u32) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.survivors_reclaimed {
+            return Ok(());
+        }
+        let result = kill(self.pid);
+        state.survivors_reclaimed = true;
+        result
     }
 
     pub(crate) fn try_wait(
@@ -1616,6 +1653,103 @@ pub(crate) mod tests {
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn managed_tree_reclaim_group_survivors_is_one_shot_and_gates_terminate() {
+        use std::cell::Cell;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // After leader reap, general terminate() stays a no-op while the
+        // one-shot reclaim signals the group exactly once even if the closure
+        // fails and even when terminate() follows.
+        let mut command = Command::new("sleep");
+        command.arg("0.05");
+        let (mut child, tree) = spawn_managed_std(command).expect("spawn short child");
+        assert!(matches!(
+            tree.reap_killed(&mut child, REAP_GRACE),
+            Reap::Reaped
+        ));
+        let calls = Cell::new(0);
+        tree.terminate_unix_with(|_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 0, "reaped leader still gates terminate()");
+        tree.reclaim_group_survivors_unix_with(|pid| {
+            calls.set(calls.get() + 1);
+            kill_process_tree(pid)
+        })
+        .expect("first survivor reclaim succeeds");
+        tree.reclaim_group_survivors_unix_with(|_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        tree.terminate_unix_with(|_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1, "post-reap group signal must be one-shot");
+        assert!(tree.state.lock().unwrap().reaped);
+
+        // Without a prior reap, reclaim leaves `reaped` truthful but still
+        // blocks a second group signal from reclaim or terminate().
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let (mut live_child, live_tree) = spawn_managed_std(command).expect("spawn live child");
+        let live_calls = Cell::new(0);
+        live_tree
+            .reclaim_group_survivors_unix_with(|_| {
+                live_calls.set(live_calls.get() + 1);
+                Err(std::io::Error::other("injected signal failure"))
+            })
+            .expect_err("injected failure must propagate");
+        assert!(!live_tree.state.lock().unwrap().reaped);
+        live_tree
+            .reclaim_group_survivors_unix_with(|_| {
+                live_calls.set(live_calls.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        live_tree
+            .terminate_unix_with(|_| {
+                live_calls.set(live_calls.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(live_calls.get(), 1, "failed attempt is still one-shot");
+        live_child.kill().unwrap();
+        live_child.wait().unwrap();
+
+        // Concurrent callers on cloned handles serialize on `state` and run
+        // the group signal closure at most once.
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let (mut shared_child, shared_tree) =
+            spawn_managed_std(command).expect("spawn shared child");
+        let shared_calls = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let tree = shared_tree.clone();
+                let calls = shared_calls.clone();
+                scope.spawn(move || {
+                    tree.reclaim_group_survivors_unix_with(|_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(10));
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(shared_calls.load(Ordering::SeqCst), 1);
+        shared_child.kill().unwrap();
+        shared_child.wait().unwrap();
+    }
+
     #[test]
     fn reap_killed_child_reaps_exited_child() {
         if Command::new("sleep").arg("0").status().is_err() {
@@ -1957,6 +2091,25 @@ pub(crate) mod tests {
                 let payload = vec![b'x'; MAX_CAPTURE_BYTES as usize + 64 * 1024];
                 std::io::stdout().write_all(&payload).unwrap();
                 std::io::stderr().write_all(&payload).unwrap();
+            }
+            #[cfg(unix)]
+            Ok("overflow_exit_orphan") => {
+                let descendant = Command::new("sleep")
+                    .arg("30")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let descendant_pid = descendant.id();
+                drop(descendant);
+                if let Some(pid) = fixture_marker("pid") {
+                    std::fs::write(pid, descendant_pid.to_string()).unwrap();
+                }
+                let payload = vec![b'x'; MAX_CAPTURE_BYTES as usize + 64 * 1024];
+                std::io::stdout().write_all(&payload).unwrap();
+                std::io::stdout().flush().unwrap();
+                std::process::exit(0);
             }
             Ok("descendant") => {
                 spawn_descendant_and_wait_for_running_marker("descendant_success");
@@ -2854,6 +3007,200 @@ pub(crate) mod tests {
     /// the unix variant for why descendant death is not assertable.
     #[cfg(not(unix))]
     fn assert_descendant_fixture_died(_marker: &std::path::Path) {}
+
+    #[cfg(unix)]
+    pub(crate) fn unix_process_dead_or_zombie(pid: i32) -> bool {
+        // SAFETY: kill(pid, 0) only probes for an existing process.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            #[cfg(target_os = "linux")]
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                return stat
+                    .rsplit_once(')')
+                    .is_some_and(|(_, tail)| tail.trim_start().starts_with('Z'));
+            }
+            false
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) struct FixturePidCleanup(pub(crate) i32);
+
+    #[cfg(not(unix))]
+    pub(crate) struct FixturePidCleanup;
+
+    #[cfg(unix)]
+    impl FixturePidCleanup {
+        pub(crate) fn new(pid: i32) -> Self {
+            Self(pid)
+        }
+    }
+
+    #[cfg(not(unix))]
+    impl FixturePidCleanup {
+        pub(crate) fn new(_pid: i32) -> Self {
+            Self
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FixturePidCleanup {
+        fn drop(&mut self) {
+            kill_fixture_pid(self.0);
+        }
+    }
+
+    #[cfg(not(unix))]
+    impl Drop for FixturePidCleanup {
+        fn drop(&mut self) {}
+    }
+
+    pub(crate) fn kill_fixture_pid(pid: i32) {
+        #[cfg(unix)]
+        {
+            // SAFETY: best-effort cleanup of the test's own fixture pid.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+        }
+    }
+
+    pub(crate) fn fixture_pid_gone(pid: i32) -> bool {
+        #[cfg(unix)]
+        {
+            unix_process_dead_or_zombie(pid)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_tree_reclaims_group_survivors_once_after_reap() {
+        use std::io::Read as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let pid_path = directory.path().join("group-survivor.pid");
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "sleep 30 & echo $! > \"$1\"; exit 3",
+                "sh",
+                pid_path.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (mut child, tree) = spawn_managed_std(command).expect("spawn group leader");
+        let mut pipe_reader = child.stdout.take().expect("piped stdout");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let grandchild_pid: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_path) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "grandchild pid file");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _cleanup = FixturePidCleanup::new(grandchild_pid);
+
+        let status = loop {
+            if let Some(status) = tree.try_wait(&mut child).expect("try_wait leader") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "leader must exit promptly");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!status.success());
+        assert!(
+            !unix_process_dead_or_zombie(grandchild_pid),
+            "surviving grandchild must outlive its exited leader before reclaim"
+        );
+
+        // Old post-reap cleanup keeps its guard and sends zero group signals.
+        tree.terminate()
+            .expect("general terminate after reap is no-op");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !unix_process_dead_or_zombie(grandchild_pid),
+            "general terminate() must keep the state.reaped guard after reap"
+        );
+
+        tree.reclaim_group_survivors()
+            .expect("reclaim group survivors");
+        let started = Instant::now();
+        while !unix_process_dead_or_zombie(grandchild_pid)
+            && started.elapsed() < Duration::from_secs(3)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            unix_process_dead_or_zombie(grandchild_pid),
+            "one-shot reclaim must kill surviving group member {grandchild_pid}"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = tx.send(pipe_reader.read_to_end(&mut buf).is_ok());
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)),
+            Ok(true),
+            "reclaimed survivor must release its pipe promptly"
+        );
+
+        tree.reclaim_group_survivors()
+            .expect("second reclaim is a no-op");
+        tree.terminate()
+            .expect("terminate after reclaim is a no-op");
+        assert!(unix_process_dead_or_zombie(grandchild_pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overflow_writer_orphan_survivors_are_reclaimed() {
+        let _fixture_lock = lock_process_fixture();
+        let temporary = tempfile::tempdir().unwrap();
+        let marker = temporary.path().join("overflow-exit-orphan");
+        let pid_path = marker.with_extension("pid");
+        let mut command = output_fixture_command("overflow_exit_orphan");
+        command.env(OUTPUT_FIXTURE_MARKER_ENV, &marker);
+        let error = output_with_timeout_and_kill_tree(command, Duration::from_secs(90))
+            .expect_err("post-exit overflow must still be an error");
+        let descendant_pid: i32 = std::fs::read_to_string(&pid_path)
+            .expect("descendant pid recorded before overflow")
+            .trim()
+            .parse()
+            .expect("descendant pid integer");
+        let _cleanup = FixturePidCleanup::new(descendant_pid);
+
+        assert!(error.contains("output exceeded"), "{error}");
+        assert!(
+            error.contains("subprocess tree termination requested"),
+            "{error}"
+        );
+        assert!(!error.contains("kill tree request failed"), "{error}");
+        let started = Instant::now();
+        while !unix_process_dead_or_zombie(descendant_pid)
+            && started.elapsed() < Duration::from_secs(3)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            unix_process_dead_or_zombie(descendant_pid),
+            "post-exit overflow left descendant {descendant_pid} alive after leader reap"
+        );
+    }
 
     /// A writer that crosses the limit and exits cleanly must still be
     /// errored, never given a silently truncated success. The in-flight

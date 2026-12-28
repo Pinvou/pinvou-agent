@@ -694,6 +694,20 @@ fn finish_managed_install_timeout(
     bail!("{timeout_message}");
 }
 
+fn settle_reaped_install_child(
+    child_guard: &mut InstallChildGuard,
+    process_tree: &crate::platform::process::ManagedProcessTree,
+    status: &std::process::ExitStatus,
+) {
+    child_guard.disarm();
+    if !status.success() {
+        // The leader is already reaped, so general terminate() is a Unix
+        // no-op; reclaim failed-install group survivors once here so they
+        // cannot keep running or hold stdout/stderr open past this window.
+        let _ = process_tree.reclaim_group_survivors();
+    }
+}
+
 /// Shared execution skeleton for managed installs. Differences are injected only via [`ManagedInstallStage`]:
 /// InstallChildGuard::register → post-spawn cancel recheck → emit_install_progress →
 /// InstallOutputReaders::spawn → 600s tokio timeout (diagnostics `<stage>:timeout`, tree kill,
@@ -703,9 +717,11 @@ fn finish_managed_install_timeout(
 /// Every *reaped* wait-exit arm disarms the child guard at the reap site,
 /// before the output tail: the tail is the only remaining await, and it can
 /// idle up to IDLE_TIMEOUT while an armed Drop would kill by a possibly
-/// recycled token. The wait-error arm exits earlier and keeps the guard
-/// armed on purpose — the child was never reaped, so a fail-closed reclaim
-/// is still what should happen.
+/// recycled token. Failed and timed-out exits then reclaim group survivors
+/// once (Unix) / TerminateJobObject (Windows) before the tail so orphaned
+/// descendants neither run on nor hold the output pipes. The wait-error arm
+/// exits earlier and keeps the guard armed on purpose — the child was never
+/// reaped, so a fail-closed reclaim is still what should happen.
 #[allow(clippy::too_many_arguments)]
 async fn run_managed_install(
     app: &AppHandle,
@@ -749,13 +765,7 @@ async fn run_managed_install(
             // a descendant still holds the pipes, which is what keeps that
             // window open — every exit arm therefore disarms here, not after
             // the tail.
-            child_guard.disarm();
-            if !status.success() {
-                // Windows reclaims the failed leader's Job descendants here;
-                // on Unix the tree already refuses bare pgid kills after
-                // leader reap so a recycled group can never be hit.
-                let _ = process_tree.terminate();
-            }
+            settle_reaped_install_child(&mut child_guard, &process_tree, &status);
             status
         }
         Err(_) => {
@@ -782,6 +792,7 @@ async fn run_managed_install(
             // on grace expiry so Drop cannot fire on a stale token later;
             // the child handle's own kill_on_drop still covers a live child.
             child_guard.disarm();
+            let _ = process_tree.reclaim_group_survivors();
             return finish_managed_install_timeout(
                 install_operations,
                 backend,
@@ -1096,86 +1107,145 @@ pub(super) fn node_major_version(version: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
 
-    /// The failure arm must reclaim the leader's tree BEFORE the output
-    /// tail: the tail idles up to IDLE_TIMEOUT exactly when a descendant
-    /// holds the pipes — the case that has survivors — so a kill deferred
-    /// behind it fires on a token the OS may have handed to an unrelated
-    /// group. Every wait-exit arm must also disarm the guard at the reap
-    /// site, so the Drop never re-kills by a stale token while every
-    /// behavioral test stays green.
-    ///
-    /// Contract change (review lane L15): the Ok arm now disarms
-    /// unconditionally at the reap point instead of only on the failure
-    /// exit and again after the tail. That restores the baseline's
-    /// settle-before-any-further-await discipline — the success path used
-    /// to keep the guard armed for the whole output tail, which idles up to
-    /// IDLE_TIMEOUT while a descendant holds the pipes, and an abort or a
-    /// panic in that window would have killpg'd a process group the OS may
-    /// already have recycled (the unix token is the reaped leader's pid).
-    /// The `disarm()` count inside the wait window therefore stays 2, but
-    /// its meaning changes: one unconditional Ok-arm disarm plus the timeout
-    /// arm's, and none left behind the tail. The positional assertions below
-    /// are what actually pin the new contract.
+    use super::*;
+
     #[test]
-    fn failed_and_timed_out_installs_terminate_before_the_output_tail() {
-        // include_str! embeds checkout bytes; Windows autocrlf must not change
-        // which production code the probe inspects (same normalization as
-        // mod.rs's production_source).
-        let src = include_str!("install.rs").replace("\r\n", "\n");
-        let production = &src[..src
-            .find("#[cfg(test)]\nmod tests {")
-            .expect("the test module marker must exist")];
-        let fn_start = production
-            .find("async fn run_managed_install")
-            .expect("run_managed_install must exist");
-        let body = &production[fn_start..];
-        let wait = body
-            .find("let status = match tokio::time::timeout")
-            .expect("the managed wait must exist");
-        let tail = body
-            .find("output_readers.finish().await")
-            .expect("the output tail must exist");
-        // Counting rather than slicing keeps the pin honest about the
-        // failure arm specifically, which a range check would otherwise
-        // satisfy via the timeout arm's own call.
-        assert_eq!(
-            body[wait..tail].matches("process_tree.terminate()").count(),
-            2,
-            "the failure arm and the timeout arm must terminate the tree \
-             before the output tail; deferring it past the tail reclaims by \
-             a possibly recycled token"
-        );
-        assert_eq!(
-            body[wait..tail].matches("child_guard.disarm()").count(),
-            2,
-            "the Ok arm (unconditionally, at the reap) and the timeout arm \
-             must disarm the guard inside the wait window; a missing disarm \
-             leaves the Drop kill armed on a stale token"
-        );
-        // The success exit must not be the one that disarms: pin the Ok arm's
-        // disarm *before* the failure branch, so only the failure exit
-        // terminates the tree and both exits are already settled.
-        let window = &body[wait..tail];
-        let before_branch = window
-            .find("if !status.success()")
-            .expect("the failure branch must exist");
-        assert_eq!(
-            window[..before_branch]
-                .matches("child_guard.disarm()")
-                .count(),
-            1,
-            "the reap site must settle the guard for the success exit too, \
-             before the output tail"
-        );
-        assert!(
-            !body[tail..].contains("child_guard.disarm()"),
-            "no disarm may be deferred behind the output tail: the tail \
-             idles up to IDLE_TIMEOUT and an armed Drop would kill by a \
-             possibly recycled token"
-        );
+    fn failed_install_reclaims_orphaned_group_survivors_before_pipe_finish() {
+        use crate::platform::process::tests::{FixturePidCleanup, fixture_pid_gone};
+        if crate::platform::capabilities::is_windows() {
+            return;
+        }
+        use tokio::io::AsyncReadExt as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let pid_path = directory.path().join("grandchild.pid");
+            let children = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+            let backend = AgentBackend::ClaudeAcp;
+            let mut command = tokio::process::Command::new("sh");
+            command
+                .args([
+                    "-c",
+                    "sleep 30 & echo $! > \"$1\"; exit 9",
+                    "sh",
+                    pid_path.to_str().unwrap(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let (mut child, process_tree) = crate::platform::process::spawn_managed_tokio(command)
+                .await
+                .unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            let mut stderr = child.stderr.take().unwrap();
+            let mut child_guard =
+                InstallChildGuard::register(&children, backend, process_tree.clone());
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let grandchild_pid: i32 = loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_path) {
+                    if let Ok(pid) = text.trim().parse::<i32>() {
+                        break pid;
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "grandchild pid file");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let _cleanup = FixturePidCleanup::new(grandchild_pid);
+            let status = process_tree.wait(&mut child).await.unwrap();
+            assert!(!status.success());
+            settle_reaped_install_child(&mut child_guard, &process_tree, &status);
+
+            assert!(
+                !child_guard.armed && children.lock().is_empty(),
+                "failure settle must disarm and unregister before the pipe tail"
+            );
+            let drained = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let (a, b) =
+                    tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+                a.and(b).map(|_| ())
+            })
+            .await;
+            let pipe_eof_ok = drained.is_ok_and(|result| result.is_ok());
+            let survivor_dead = fixture_pid_gone(grandchild_pid);
+            assert!(
+                pipe_eof_ok && survivor_dead && !child_guard.armed && children.lock().is_empty(),
+                "failed install left group survivors behind after reap+disarm: \
+                 pipe_eof_ok={pipe_eof_ok} survivor_dead={survivor_dead}"
+            );
+        });
     }
 
-    use super::*;
+    #[test]
+    fn successful_install_settle_disarms_without_killing_group_survivors() {
+        use crate::platform::process::tests::{
+            FixturePidCleanup, fixture_pid_gone, kill_fixture_pid,
+        };
+        if crate::platform::capabilities::is_windows() {
+            return;
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let pid_path = directory.path().join("success-grandchild.pid");
+            let children = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+            let backend = AgentBackend::ClaudeAcp;
+            let mut command = tokio::process::Command::new("sh");
+            command
+                .args([
+                    "-c",
+                    "sleep 30 & echo $! > \"$1\"; exit 0",
+                    "sh",
+                    pid_path.to_str().unwrap(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let (mut child, process_tree) = crate::platform::process::spawn_managed_tokio(command)
+                .await
+                .unwrap();
+            let mut child_guard =
+                InstallChildGuard::register(&children, backend, process_tree.clone());
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let grandchild_pid: i32 = loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_path) {
+                    if let Ok(pid) = text.trim().parse::<i32>() {
+                        break pid;
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "grandchild pid file");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let _cleanup = FixturePidCleanup::new(grandchild_pid);
+            let status = process_tree.wait(&mut child).await.unwrap();
+            assert!(status.success());
+            settle_reaped_install_child(&mut child_guard, &process_tree, &status);
+            drop(child_guard);
+
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(
+                !fixture_pid_gone(grandchild_pid),
+                "successful install settle must not kill surviving group members"
+            );
+            assert!(!children.lock().contains_key(&backend));
+
+            kill_fixture_pid(grandchild_pid);
+            let kill_deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !fixture_pid_gone(grandchild_pid) && std::time::Instant::now() < kill_deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(fixture_pid_gone(grandchild_pid));
+        });
+    }
 
     #[test]
     pub(super) fn managed_path_is_versioned() {
