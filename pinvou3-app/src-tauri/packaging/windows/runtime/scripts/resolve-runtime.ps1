@@ -262,6 +262,11 @@ function Get-LongPathFiles {
   # does not collapse . / .. segments behind a \\?\ device prefix. Lexical
   # folding avoids unprefixed GetFullPath throwing on a deep root past MAX_PATH.
   $plainRoot = ConvertTo-LexicalFullPath $Root
+  # Check existence/container kind via .NET on the canonical extended root,
+  # never Test-Path on raw $Root (PS 5.1 provider mangles \\?\ paths).
+  if (-not [System.IO.Directory]::Exists((Get-ExtendedPath $plainRoot))) {
+    return $files
+  }
   $pendingDirectories.Push((Get-ExtendedPath $plainRoot))
   while ($pendingDirectories.Count -gt 0) {
     $directory = $pendingDirectories.Pop()
@@ -396,10 +401,15 @@ function Remove-TreeLongPath {
 # paths -- fails the Assert-ChildPath check.
 function Expand-ZipArchiveLongPath {
   param([string]$ZipPath, [string]$Destination)
+  $plainDestination = ConvertTo-LexicalFullPath $Destination
+  $destSep = if ($plainDestination.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
+  $destPrefix = $plainDestination.TrimEnd('\', '/') + $destSep
   $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
   try {
     foreach ($entry in $archive.Entries) {
-      $entryTargetPath = Join-Path $Destination ($entry.FullName.Replace('/', '\'))
+      # Join lexically off the canonical plain destination rather than
+      # Join-Path on a possibly \\?\\-prefixed Destination (provider paths).
+      $entryTargetPath = $destPrefix + $entry.FullName.Replace('/', $destSep)
       Assert-ChildPath -Root $Destination -Path $entryTargetPath
       if ([string]::IsNullOrEmpty($entry.Name)) {
         # Directory entries carry an empty Name; file entries create their
@@ -783,9 +793,12 @@ function Get-CachedVerifiedManifest {
 function Get-StagedRelativePaths {
   param([string]$Root)
 
-  if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
-    return @()
-  }
+  # Normalize $Root once to canonical plain form (no \\?\, dot-folded) and pass
+  # that same plain root to enumeration and relativization: enumerated plain
+  # children and root then always share one namespace. Existence/container
+  # check lives inside Get-LongPathFiles via .NET on the extended root, never
+  # Test-Path on raw $Root (PS 5.1 provider mangles \\?\ roots to UNC server '?').
+  $plainRoot = ConvertTo-LexicalFullPath $Root
   $metadataPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
   [void]$metadataPaths.Add(".verified-lock")
   [void]$metadataPaths.Add(".stage-manifest.json")
@@ -797,9 +810,9 @@ function Get-StagedRelativePaths {
   # length: for an already-extended root or a './' root that length mismatches
   # the walked plain paths.
   return @(
-    Get-LongPathFiles -Root $Root |
+    Get-LongPathFiles -Root $plainRoot |
       ForEach-Object {
-        $relativePath = Get-RelativeStagePath -Root $Root -Path $_
+        $relativePath = Get-RelativeStagePath -Root $plainRoot -Path $_
         if (-not $metadataPaths.Contains($relativePath)) {
           $relativePath
         }
@@ -811,10 +824,13 @@ function Get-StagedRelativePaths {
 function Get-StagedRelativeFiles {
   param([string]$Root)
 
+  $plainRoot = ConvertTo-LexicalFullPath $Root
+  $rootSep = if ($plainRoot.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
+  $rootPrefix = $plainRoot.TrimEnd('\', '/') + $rootSep
   return @(
-    Get-StagedRelativePaths -Root $Root | ForEach-Object {
+    Get-StagedRelativePaths -Root $plainRoot | ForEach-Object {
       $relativePath = [string]$_
-      $fullPath = Join-Path $Root $relativePath.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
+      $fullPath = $rootPrefix + $relativePath.Replace('/', $rootSep)
       # FileInfo through the \\?\ namespace: Get-Item normalizes and throws
       # past MAX_PATH (deep node tree on self-hosted runners).
       $item = [System.IO.FileInfo]::new((Get-ExtendedPath $fullPath))
@@ -838,6 +854,9 @@ function Test-StagedFilesAgainstTrustedManifest {
     if ($entries.Count -eq 0) {
       return $false
     }
+    $plainRoot = ConvertTo-LexicalFullPath $Root
+    $rootSep = if ($plainRoot.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
+    $plainRootPrefix = $plainRoot.TrimEnd('\', '/') + $rootSep
 
     $expectedByPath = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
     # Entries verified below are handed back so the caller can build the
@@ -862,7 +881,7 @@ function Test-StagedFilesAgainstTrustedManifest {
         return $false
       }
 
-      $fullPath = Join-Path $Root $relativePath.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
+      $fullPath = $plainRootPrefix + $relativePath.Replace('/', $rootSep)
       Assert-ChildPath -Root $Root -Path $fullPath
       # Existence/size checks through the \\?\ namespace: Test-Path and
       # Get-Item normalize their input and throw past MAX_PATH (deep staged
