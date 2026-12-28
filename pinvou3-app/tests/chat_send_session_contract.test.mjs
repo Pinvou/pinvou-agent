@@ -9,11 +9,14 @@
 //      排查直达）靠它放行；
 //   3) 真删除必须清 buffer（purgeSessionBuffer）：否则第 2 把尺子会给已删除
 //      会话放行（后端仍会拒，但前端失去快失败语义）。
-// 源码形状钉（classic 脚本无模块边界可导入，与 pet_reply_contract 同风格）。
+// sendMessageToSession 双尺子与 aux 排除走共享函数行为级执行；文件末尾保留
+// purgeSessionBuffer / applyDeletedSession 的回收顺序源码形状钉。
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const chatBridge = readFileSync(
@@ -25,34 +28,83 @@ const sessionsBridge = readFileSync(
   'utf8',
 );
 
-// 只检查 sendMessageToSession 函数体（起点到下一个同级函数声明），避免文件里
-// 其他 sessions.some 用法稀释断言。函数正文已收敛在
-// shared/bridge-shared-helpers.js（web+tauriChat 共享），lane 侧只剩薄包装；
-// sessionStates 在共享正文里是 cell 依赖（.value）。
-const start = chatBridge.indexOf('async function sendMessageToSession');
-assert.ok(start >= 0, 'sendMessageToSession not found in shared/bridge-shared-helpers.js');
-const next = chatBridge.indexOf('\n  async function ', start + 10);
-assert.ok(
-  next > start,
-  'the sibling-function anchor after sendMessageToSession must resolve (a whole-file fallback would let an unrelated occurrence satisfy the ruler pins below)',
-);
-const sendBody = chatBridge.slice(start, next);
+// 函数正文收敛在 shared/bridge-shared-helpers.js（web+tauriChat 共享）。
+// 直接经真实 PinvouBridgeShared.create 执行共享 sendMessageToSession 与真实
+// auxChatIsAuxSession，行为级覆盖两把尺子与 aux 排除——`false &&` / `true ||`
+// 短路突变会改变实际受理/拒绝结果，无法靠保留原文本蒙混过关。
+function makeSendHarness({ sessions = [], sessionStates = {} } = {}) {
+  const sandbox = { console };
+  sandbox.window = sandbox;
+  vm.runInNewContext(chatBridge, sandbox, { filename: 'bridge-shared-helpers.js' });
+  const state = { sessions, chatItems: [], queued: [] };
+  const sent = [];
+  const ensured = [];
+  const shared = sandbox.PinvouBridgeShared.create('tauriChat', {
+    state,
+    sessionStates,
+    bt: key => key,
+    notify() {},
+    async ensureSessionBufferLoaded(sid) {
+      ensured.push(sid);
+      if (!Object.prototype.hasOwnProperty.call(sessionStates, sid)) {
+        sessionStates[sid] = { queued: [], busy: false, remoteTurnActive: false };
+      }
+    },
+    getBuffer: sid => sessionStates[sid],
+    isBusyFor: () => false,
+    runSyncOnSession(_sid, fn) { fn(); },
+    async doSendFor(sid, content) { sent.push({ sid, content }); },
+    flushQueued() {},
+    itemIdSeq: { value: 0 },
+  });
+  return { send: shared.sendMessageToSession, sent, ensured };
+}
 
-assert.match(sendBody, /state\.sessions\.some\(/, 'ruler 1: backend list hit');
-assert.match(
-  sendBody,
-  /Object\.prototype\.hasOwnProperty\.call\(sessionStates\.value, sid\)/,
-  'ruler 2: local buffer (own-property check, prototype-safe)',
-);
-// 第二把尺子必须排除 aux id：aux 会话就住 sessionStates（后端把它们过滤在
-// list_sessions 之外），无条件放行会把 aux-chat 的隔离不变量（sendMessageToSession
-// 要求 sid ∈ state.sessions，auxChatSend 才带 restrictTools）打穿。把
-// `!auxChatIsAuxSession(sid) &&` 守卫删掉时本断言必须变红。
-assert.match(
-  sendBody,
-  /!auxChatIsAuxSession\(sid\)\s*\n?[\s\S]{0,40}&&\s*Object\.prototype\.hasOwnProperty\.call\(sessionStates\.value, sid\)/,
-  'ruler 2 must exclude aux ids (aux isolation invariant)',
-);
+test('sendMessageToSession: backend-listed session without a local buffer is accepted (ruler 1)', async () => {
+  const h = makeSendHarness({ sessions: [{ id: 's-listed' }], sessionStates: {} });
+  const result = await h.send('s-listed', 'hello');
+  assert.deepEqual(
+    { accepted: result.accepted, queued: result.queued },
+    { accepted: true, queued: false },
+  );
+  assert.equal((await result.completion).ok, true);
+  assert.deepEqual(h.sent, [{ sid: 's-listed', content: 'hello' }]);
+  assert.deepEqual(h.ensured, ['s-listed']);
+});
+
+test('sendMessageToSession: local buffer for an aux session is excluded from the normal channel', async () => {
+  const h = makeSendHarness({
+    sessions: [{ id: 's-normal' }],
+    sessionStates: { 'aux-7': { queued: [], busy: false } },
+  });
+  await assert.rejects(h.send('aux-7', 'bypass restrictTools'), /targetSessionMissing/);
+  assert.deepEqual(h.sent, [], 'aux session must never reach doSendFor via the normal channel');
+  assert.deepEqual(h.ensured, [], 'aux session must be rejected before buffer load');
+});
+
+test('sendMessageToSession: locally materialized non-aux buffer missing from the list is accepted (ruler 2)', async () => {
+  const h = makeSendHarness({
+    sessions: [],
+    sessionStates: { 's-local': { queued: [], busy: false, remoteTurnActive: false } },
+  });
+  const result = await h.send('s-local', 'direct diagnosis send');
+  assert.equal(result.accepted, true);
+  assert.equal((await result.completion).ok, true);
+  assert.deepEqual(h.sent, [{ sid: 's-local', content: 'direct diagnosis send' }]);
+});
+
+test('sendMessageToSession: sessions in neither ruler are rejected without side effects', async () => {
+  const h = makeSendHarness({
+    sessions: [{ id: 's-other' }],
+    sessionStates: { 's-other': { queued: [] } },
+  });
+  await assert.rejects(h.send('s-missing', 'nobody'), /targetSessionMissing/);
+  // Inherited Object.prototype properties are not local buffers (own-property check).
+  await assert.rejects(h.send('toString', 'proto'), /targetSessionMissing/);
+  await assert.rejects(h.send('', 'empty sid'), /targetSessionMissing/);
+  assert.deepEqual(h.sent, []);
+  assert.deepEqual(h.ensured, []);
+});
 
 const purgeStart = sessionsBridge.indexOf('function purgeSessionBuffer');
 assert.ok(purgeStart >= 0, 'purgeSessionBuffer not found in sessions.js');

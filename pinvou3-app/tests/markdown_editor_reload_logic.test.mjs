@@ -23,6 +23,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 import { mapMarkdownReloadResult } from '../src/features/artifacts/markdown-reload-result.mjs';
@@ -30,10 +31,19 @@ import {
   discardMarkdownDraft,
   peekRestorableMarkdownDraft,
   rememberMarkdownDraft,
+  rememberPendingHtmlDraft,
 } from '../src/features/artifacts/markdown-draft-cache.mjs';
 import { createMarkdownReload } from '../src/features/artifacts/markdown-reload-controller.mjs';
+import { waitTurndownReady } from '../src/features/artifacts/markdown-turndown-wait.mjs';
+import {
+  isMarkdownFlushSettled,
+  mayDiscardMarkdownDraft,
+  settleMarkdownSaveOutcome,
+} from '../src/features/artifacts/markdown-save-confirmation.mjs';
 import { isOwnedByCurrentEditor } from '../src/features/artifacts/markdown-callback-ownership.mjs';
 import { deferred } from './helpers/deferred.mjs';
+
+const ts = createRequire(import.meta.url)('typescript');
 
 // ── 重读结果 → 横幅映射 ──
 
@@ -688,34 +698,256 @@ test('an in-flight write at the commit keeps the retry banner even while the dra
   assert.equal(h.state.adopted, null);
 });
 
-test('the editor arms the write-in-flight flag around the save write and injects it into the reload snapshot', () => {
-  // 编辑器接线钉：快照注入 writeInFlight；标记在写入发出前置位、写入确认时
-  // 立即解除（不得拖到 artifactInfo 或保存结算之后，否则慢元信息窗口里新
-  // 发起的干净重读会被误判为写入在飞而丢弃），并在失败时同样解除。
-  const editor = readFileSync(
+// 挂载真实 EditableMarkdownPreview.jsx（TS 转译 + 最小 React hooks 运行时，与
+// markdown_draft_cache.test.mjs 同范式），经公开 ref.flush / ref.reloadFromDisk
+// 行为级驱动写入在飞、写入确认、写入失败三条路径。`if (false)` 关掉置位/解除
+// 不再满足位置钉语义，而会直接改变这里观察到的重读结果。
+const PREVIEW_COMPILED_JS = ts.transpileModule(
+  readFileSync(
     fileURLToPath(new URL('../src/features/artifacts/EditableMarkdownPreview.jsx', import.meta.url)),
     'utf8',
-  ).replace(/\r\n/g, '\n');
-  const injectAt = editor.indexOf('writeInFlight: !!writeInFlightRef.current');
-  assert.ok(injectAt > 0, 'the reload snapshot must expose the write-in-flight flag');
-  const saveBlockStart = editor.indexOf('const promise = (async () => {');
-  const catchAt = editor.indexOf('})().catch((e) => {', saveBlockStart);
-  assert.ok(saveBlockStart > 0 && catchAt > saveBlockStart, 'save IIFE slice must be bounded');
-  const saveBlock = editor.slice(saveBlockStart, catchAt);
-  const writeAt = saveBlock.indexOf('await bridge.artifacts.writeArtifactText(artifact.path, content)');
-  assert.ok(writeAt > 0, 'sanity: the save write call must exist');
-  const armAt = editor.indexOf('writeInFlightRef.current = true');
-  assert.ok(armAt > 0 && armAt < saveBlockStart, 'the flag must arm before the write is issued');
-  const confirmClearAt = saveBlock.indexOf('writeInFlightRef.current = false');
-  const infoAwaitAt = saveBlock.indexOf('await bridge.artifacts.artifactInfo(artifact.path)');
-  const settleAt = saveBlock.indexOf('const plan = settleMarkdownSaveOutcome(');
-  assert.ok(confirmClearAt > writeAt, 'the flag must clear at write confirmation');
-  assert.ok(infoAwaitAt > confirmClearAt,
-    'the flag must clear before awaiting artifactInfo so post-confirmation reloads are not discarded as stale');
-  assert.ok(settleAt > infoAwaitAt && confirmClearAt < settleAt,
-    'the flag must clear before settleMarkdownSaveOutcome runs');
-  const failureClearAt = editor.indexOf('writeInFlightRef.current = false', catchAt);
-  assert.ok(failureClearAt > catchAt, 'the flag must also clear when the write fails');
+  ).replace(/\r\n/g, '\n'),
+  {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+      target: ts.ScriptTarget.ES2022,
+    },
+  },
+).outputText;
+
+const PREVIEW_T = { apMdDirty: 'DIRTY', apMdSaving: 'SAVING', apMdSaveFailed: 'ERROR', artifactPreview: {} };
+
+function mountSavePreview(artifactsBridge, onReloaded) {
+  const rafQueue = [];
+  const savedGlobals = {
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    document: globalThis.document,
+  };
+  globalThis.requestAnimationFrame = cb => { rafQueue.push(cb); return rafQueue.length; };
+  globalThis.document = {
+    addEventListener() {}, removeEventListener() {}, querySelector: () => null, activeElement: null,
+  };
+
+  let currentInst = null;
+  const depsEq = (a, b) => !!a && !!b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+  const makeFakeEl = () => ({
+    innerHTML: '', textContent: '', style: {},
+    setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {},
+    focus() {}, querySelector: () => null,
+  });
+  const hooksApi = {
+    forwardRef: fn => (props, ref) => fn(props, ref),
+    useRef(init) {
+      const i = currentInst.cursor++;
+      if (!(i in currentInst.hooks)) currentInst.hooks[i] = { current: init };
+      return currentInst.hooks[i];
+    },
+    useState(init) {
+      const i = currentInst.cursor++;
+      if (!(i in currentInst.hooks)) {
+        currentInst.hooks[i] = { v: typeof init === 'function' ? init() : init };
+      }
+      const slot = currentInst.hooks[i];
+      return [slot.v, next => { slot.v = typeof next === 'function' ? next(slot.v) : next; }];
+    },
+    useCallback(fn, deps) {
+      const i = currentInst.cursor++;
+      const prev = currentInst.hooks[i];
+      if (!prev || !depsEq(prev.deps, deps)) currentInst.hooks[i] = { fn, deps };
+      return currentInst.hooks[i].fn;
+    },
+    useEffect(fn, deps) {
+      const i = currentInst.cursor++;
+      const prev = currentInst.hooks[i];
+      if (!prev || !depsEq(prev.deps, deps)) {
+        currentInst.hooks[i] = { deps, cleanup: prev ? prev.cleanup : undefined };
+        currentInst.pendingEffects.push({ slot: currentInst.hooks[i], fn });
+      }
+    },
+    useImperativeHandle(ref, create) {
+      if (ref) ref.current = create();
+      currentInst.cursor++;
+    },
+    useSyncExternalStore(_sub, get) {
+      currentInst.cursor++;
+      return get();
+    },
+  };
+  const jsxFn = (type, props) => {
+    if (props && props.ref && typeof props.ref === 'object') {
+      if (!props.ref.__fakeEl) props.ref.__fakeEl = makeFakeEl();
+      props.ref.current = props.ref.__fakeEl;
+      currentInst.attachedRefs.add(props.ref);
+    }
+    return { type, props };
+  };
+
+  const bridgeMock = {
+    artifacts: artifactsBridge,
+    rendering: { renderMarkdown: md => `<p>${md}</p>` },
+    chat: {},
+  };
+  const customRequire = (spec) => {
+    if (spec === 'react') return hooksApi;
+    if (spec === 'react/jsx-runtime') return { jsx: jsxFn, jsxs: jsxFn, Fragment: 'div' };
+    if (spec.includes('icons.jsx')) return { Check: 'Check', Sparkles: 'Sparkles', X: 'X' };
+    if (spec.includes('useBridge.js')) return { bridge: bridgeMock };
+    if (spec.includes('ime-guard.mjs')) return { isImeComposing: () => false };
+    if (spec.includes('turndown-factory.js')) {
+      return { createTurndownService: () => Promise.resolve({ turndown: html => html }) };
+    }
+    if (spec.includes('syntax-highlighter.js')) {
+      return { getSyntaxHighlightVersion: () => 0, subscribeSyntaxHighlight: () => () => {} };
+    }
+    if (spec.includes('artifact-utils.js')) {
+      return { artifactErrorCode: () => null, artifactErrorText: e => String((e && e.message) || e) };
+    }
+    if (spec.endsWith('markdown-draft-cache.mjs')) {
+      return { discardMarkdownDraft, rememberMarkdownDraft, rememberPendingHtmlDraft };
+    }
+    if (spec.endsWith('markdown-save-confirmation.mjs')) {
+      return { isMarkdownFlushSettled, mayDiscardMarkdownDraft, settleMarkdownSaveOutcome };
+    }
+    if (spec.endsWith('markdown-reload-controller.mjs')) return { createMarkdownReload };
+    if (spec.endsWith('markdown-turndown-wait.mjs')) return { waitTurndownReady };
+    throw new Error(`unexpected require: ${spec}`);
+  };
+  const m = { exports: {} };
+  new Function('require', 'module', 'exports', PREVIEW_COMPILED_JS)(customRequire, m, m.exports);
+  const Comp = m.exports.EditableMarkdownPreview;
+  const ref = { current: null };
+  const inst = {
+    cursor: 0, hooks: [], pendingEffects: [], attachedRefs: new Set(),
+    props: {
+      artifact: { path: '/tmp/pinvou-test/inflight.md' },
+      initialText: 'draft v2',
+      initialSavedText: 'disk v1',
+      t: PREVIEW_T,
+      onReloaded,
+    },
+    ref,
+  };
+  inst.render = () => {
+    currentInst = inst;
+    inst.cursor = 0;
+    inst.pendingEffects = [];
+    Comp(inst.props, inst.ref);
+    currentInst = null;
+    const effects = [...inst.pendingEffects];
+    inst.pendingEffects = [];
+    for (const e of effects) {
+      if (typeof e.slot.cleanup === 'function') e.slot.cleanup();
+      const cleanup = e.fn();
+      e.slot.cleanup = typeof cleanup === 'function' ? cleanup : undefined;
+    }
+  };
+  inst.render();
+  return {
+    ref,
+    cleanup() {
+      for (const r of inst.attachedRefs) r.current = null;
+      for (const slot of inst.hooks) {
+        if (slot && typeof slot.cleanup === 'function') {
+          const cleanupFn = slot.cleanup;
+          slot.cleanup = null;
+          cleanupFn();
+        }
+      }
+      if (savedGlobals.requestAnimationFrame === undefined) delete globalThis.requestAnimationFrame;
+      else globalThis.requestAnimationFrame = savedGlobals.requestAnimationFrame;
+      if (savedGlobals.document === undefined) delete globalThis.document;
+      else globalThis.document = savedGlobals.document;
+    },
+  };
+}
+
+test('mounted editor arms writeInFlight during an unconfirmed save write so a forced reload drops as stale', { timeout: 5000 }, async () => {
+  const writeGate = deferred();
+  const writeIssued = deferred();
+  const adopted = [];
+  const mounted = mountSavePreview({
+    writeArtifactText: () => { writeIssued.resolve(); return writeGate.promise; },
+    readArtifactText: async () => 'draft v2',
+    artifactInfo: async () => ({ size: 7, modified: 1 }),
+  }, (text, info) => { adopted.push({ text, info }); });
+  let savePromise;
+  try {
+    savePromise = mounted.ref.current.flush();
+    await writeIssued.promise;
+    const result = await mounted.ref.current.reloadFromDisk({ force: true });
+    assert.equal(result, 'stale', 'unconfirmed save write must void the in-window reload as stale');
+    assert.deepEqual(adopted, [], 'in-flight write content must not be adopted before confirmation');
+  } finally {
+    writeGate.resolve();
+    if (savePromise) await savePromise.catch(() => {});
+    mounted.cleanup();
+  }
+});
+
+test('mounted editor clears writeInFlight at write confirmation before artifactInfo settles', { timeout: 5000 }, async () => {
+  const writeGate = deferred();
+  const saveInfoGate = deferred();
+  const saveInfoRequested = deferred();
+  let holdSaveInfo = true;
+  const adopted = [];
+  const mounted = mountSavePreview({
+    writeArtifactText: () => writeGate.promise,
+    readArtifactText: async () => 'draft v2',
+    artifactInfo: async () => {
+      if (holdSaveInfo) {
+        saveInfoRequested.resolve();
+        return saveInfoGate.promise;
+      }
+      return { size: 7, modified: 2 };
+    },
+  }, (text, info) => { adopted.push({ text, info }); });
+  let savePromise;
+  try {
+    savePromise = mounted.ref.current.flush();
+    writeGate.resolve();
+    await saveInfoRequested.promise;
+    holdSaveInfo = false;
+    // 写入已确认、保存侧 artifactInfo 仍在途：此处新发起的重读不得被写入在飞标记误杀。
+    const result = await mounted.ref.current.reloadFromDisk({ force: true });
+    assert.equal(result, true, 'write confirmation must release writeInFlight before artifactInfo');
+    assert.equal(adopted.length, 1);
+    assert.equal(adopted[0].text, 'draft v2');
+  } finally {
+    holdSaveInfo = false;
+    saveInfoGate.resolve({ size: 7, modified: 2 });
+    if (savePromise) await savePromise.catch(() => {});
+    mounted.cleanup();
+  }
+});
+
+test('mounted editor clears writeInFlight when the save write fails so reloads are not wedged in stale', { timeout: 5000 }, async () => {
+  const writeGate = deferred();
+  const writeIssued = deferred();
+  const adopted = [];
+  const mounted = mountSavePreview({
+    writeArtifactText: () => { writeIssued.resolve(); return writeGate.promise; },
+    readArtifactText: async () => 'disk v1',
+    artifactInfo: async () => ({ size: 4, modified: 3 }),
+  }, (text, info) => { adopted.push({ text, info }); });
+  let savePromise;
+  try {
+    savePromise = mounted.ref.current.flush();
+    await writeIssued.promise;
+    writeGate.reject(new Error('write refused'));
+    assert.equal(await savePromise, false);
+    // 写入失败后磁盘仍是旧基线、savedVersion 未推进，而草稿仍脏（dirty check 紧随
+    // writeInFlight 核对之后，干净实现走到 dirty 分支返回 false 冲突）：若失败分支
+    // 未清在飞标记，此后每次重读都会在 writeInFlight 核对处永久按 'stale' 丢弃。
+    const result = await mounted.ref.current.reloadFromDisk({ force: true });
+    assert.equal(result, false, 'failed save must release writeInFlight so reload reaches the draft-conflict verdict instead of stale');
+    assert.equal(mapMarkdownReloadResult(result), 'modified');
+    assert.equal(adopted.length, 0);
+  } finally {
+    writeGate.resolve();
+    if (savePromise) await savePromise.catch(() => {});
+    mounted.cleanup();
+  }
 });
 
 // ── 较晚的外部更新使旧读取失效（文件通知序号核对）──

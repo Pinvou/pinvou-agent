@@ -58,10 +58,6 @@ const sessionsSource = fs.readFileSync(
   path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'sessions.js'),
   'utf8',
 );
-const webBridgeSource = fs.readFileSync(
-  path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'),
-  'utf8',
-);
 
 function extractEnsureBlock(source) {
   const match = source.match(
@@ -349,25 +345,160 @@ test('background hydrate raising the ledger seq cannot strand an in-flight summo
 
 // JensenChen28 审 P2 次要面（排序半边）：切换路径的抬底必须落在 saved.metadata
 // 校验之后——被拒/畸形装载不得抬账目底（web 桥曾把 raise 放在校验之前，回归
-// 过的真实形态）。行为级无法驱动两个 lane 的巨型 switchToSessionInternal（依
-// 赖面太大），按 bridge_lane_deps 的结构钉风格锁源码序：抬底调用点必须晚于
-// metadata 校验、早于提交点。
-test('switch-path highwater raise sits after the saved.metadata validation in both lanes', () => {
-  for (const [label, laneSource] of [['tauri sessions.js', sessionsSource], ['web bridge.js', webBridgeSource]]) {
-    const fnStart = laneSource.indexOf('async function switchToSessionInternal(');
-    assert.ok(fnStart >= 0, `${label}: switchToSessionInternal 未找到`);
-    const commitMark = laneSource.indexOf('才一次性提交 active/context', fnStart);
-    assert.ok(commitMark > fnStart, `${label}: 提交点注释未找到`);
-    const span = laneSource.slice(fnStart, commitMark);
-    const validateMark = span.indexOf('!saved.metadata || !saved.metadata.id');
-    const raiseMark = span.indexOf('raisePinvouSummonHighwater(pinvouReviews)');
-    assert.ok(validateMark >= 0, `${label}: saved.metadata 校验未找到`);
-    assert.ok(raiseMark >= 0, `${label}: 切换路径抬底未找到`);
-    assert.ok(
-      raiseMark > validateMark,
-      `${label}: 切换路径抬底必须落在 saved.metadata 校验之后（被拒装载不得抬账目底，JensenChen28 审 P2）`,
-    );
-  }
+// 过的真实形态）。行为级驱动两条 lane 真实的 switchToSession 路径（其内部调用
+// 本 lane 的 switchToSessionInternal），`if (false)` 短路抬底或把抬底挪进
+// 畸形 metadata 分支都会改变下面的 seq 观测值而变红。
+const WEB_BRIDGE_DIR = path.join(__dirname, '..', 'src', 'platform', 'web');
+
+function loadTauriSwitchHarness(reviews) {
+  const root = {};
+  const sandbox = { window: root, globalThis: root, setTimeout, clearTimeout, console };
+  vm.runInNewContext(
+    `${sharedBaseSource}\n${sessionsSource}`,
+    sandbox,
+    { filename: 'tauri-switch-highwater.js' },
+  );
+  const loadById = {};
+  const state = {
+    activeSessionId: 's-other',
+    messages: [], chatItems: [], artifacts: [], queued: [],
+    sessions: [], scheduledTaskRecentRuns: [], scheduledTaskRuns: [],
+    modeState: { mode: 'yolo' }, modeDefaults: {}, modeLane: 'work', draftEpoch: 0,
+    composerDraft: '', scheduledRunContext: null, mountedCollections: [], mountedCollectionsRevision: 0,
+    busy: false, tokens: { input: 0, max: 0 }, turnTimeline: [], personaEvents: [],
+    pinvouReviews: [], pinvouSceneEvents: [], pinvouSummonSeq: 0,
+  };
+  const sessionStates = {};
+  const api = root.__PINVOU_TAURI_BRIDGE_FEATURES__.sessions({
+    state, sessionStates, notify() {}, listen: null, bt: k => k,
+    addSystemItem() {}, addChatItem() {}, timeStr: () => '',
+    invoke(name, args) {
+      if (name === 'load_session') return Promise.resolve(loadById[args.id]);
+      if (name === 'get_session_pinvou_reviews') return Promise.resolve(reviews);
+      if (name === 'get_session_timeline') return Promise.resolve([]);
+      return Promise.resolve(null);
+    },
+    runSyncOnSession: (s, fn) => fn(), resetPendingAssistant() {}, rerenderFromMessages() {},
+    syncModeState: async () => {}, syncActivePersona: async () => {}, syncMountedCollection: async () => {},
+    reconcileArtifacts() {}, loadSessionModel: async () => {}, invalidateScheduledRecentRunsForSession() {},
+    filterSessionArtifacts: l => l, scheduleShellPoll() {}, setScheduledTaskError() {},
+    userMessageDisplayText: t => t, loadMemoryOverview: async () => {}, isScheduledRunSession: () => false,
+    invalidateScheduledTaskReads() {}, applyScheduledRunViewed() {}, loadScheduledTaskRecentRuns: async () => {},
+    scheduledRunSessionOwners: {}, personaPlaceholderTitles: {}, currentDraftModeState: () => ({}),
+  });
+  return {
+    state,
+    setLoadResult: (id, saved) => { loadById[id] = saved; },
+    // switchToSession 委托链末端即本 lane 的 switchToSessionInternal；同时直接
+    // 覆盖 switchToSessionInternal 入口。
+    switchDirect: (id) => api.switchToSessionInternal(id, false, 'chat'),
+    switchPublic: (id) => api.switchToSession(id),
+  };
+}
+
+function loadWebSwitchHarness(reviews) {
+  const readWeb = rel => fs.readFileSync(path.join(WEB_BRIDGE_DIR, rel), 'utf8');
+  const storage = new Map();
+  const localStorage = {
+    getItem: k => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: k => storage.delete(k),
+  };
+  const handlers = {
+    get_session_pinvou_reviews: () => reviews,
+    get_session_persona_events: () => [],
+    get_session_timeline: () => [],
+    get_session_pinvou_scene_events: () => [],
+  };
+  const invoke = async (name, args) => (handlers[name] ? handlers[name](args) : null);
+  const windowObject = {
+    PinvouWebClientStrings: {},
+    PinvouPlatform: {
+      kind: 'web', isWeb: true, capabilities: {},
+      can: () => false, canInvoke: () => false, areInvokeCapabilitiesReady: () => true,
+    },
+    __TAURI__: {
+      core: { invoke, invokeWithRequestId: invoke },
+      event: { listen: async () => () => {} },
+      dialog: { open: async () => null },
+    },
+    location: { search: '', href: 'https://example.test/pinvou3/remote/' },
+    localStorage,
+    crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000000' },
+    performance: { now: () => 0 },
+    atob: v => Buffer.from(String(v), 'base64').toString('binary'),
+    btoa: v => Buffer.from(String(v), 'binary').toString('base64'),
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
+    setTimeout, clearTimeout,
+  };
+  const context = vm.createContext({
+    window: windowObject,
+    document: {
+      readyState: 'loading',
+      addEventListener() {},
+      createElement: () => ({ click() {}, remove() {}, style: {}, setAttribute() {} }),
+      body: { appendChild() {} },
+    },
+    navigator: { mediaDevices: null },
+    localStorage,
+    console: { warn() {}, error() {}, log() {} },
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    structuredClone, URL, URLSearchParams, Blob, Uint8Array, ArrayBuffer, TextEncoder, TextDecoder,
+  });
+  const sharedMessages = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'shared', 'bridge-messages.js'),
+    'utf8',
+  );
+  vm.runInContext(sharedBaseSource, context, { filename: 'shared/bridge-shared-helpers.js' });
+  vm.runInContext(sharedMessages, context, { filename: 'shared/bridge-messages.js' });
+  vm.runInContext(readWeb('bridge.js'), context, { filename: 'platform/web/bridge.js' });
+  const flat = windowObject.TauriBridge;
+  vm.runInContext(readWeb('bridge/domain-adapter.js'), context, { filename: 'platform/web/bridge/domain-adapter.js' });
+  const api = windowObject.TauriBridge;
+  const loadMap = {};
+  handlers.web_access_load_session_chunk = (req) => {
+    const payload = loadMap[req && req.id];
+    const bytes = Buffer.from(JSON.stringify(payload), 'utf8');
+    return {
+      offset: 0, total: bytes.length, download_id: 'dl-switch-test',
+      data_base64: bytes.toString('base64'), eof: true,
+    };
+  };
+  return {
+    flat,
+    setLoadMap(map) { Object.assign(loadMap, map); },
+    switchPublic: id => api.sessions.switchToSession(id),
+  };
+}
+
+test('switch-path highwater raises pinvouSummonSeq to sidecar seq 99 only on accepted switch in both lanes', async () => {
+  const reviews = [{ pos: 1, seq: 99, review: {} }];
+
+  // tauri lane：直接驱动 switchToSessionInternal，另用公开 switchToSession 复核。
+  const tauri = loadTauriSwitchHarness(reviews);
+  tauri.setLoadResult('tauri-invalid', { metadata: null, messages: [] });
+  assert.strictEqual(await tauri.switchDirect('tauri-invalid'), false,
+    'tauri: malformed saved.metadata switch must be rejected');
+  assert.strictEqual(tauri.state.pinvouSummonSeq, 0,
+    'tauri: rejected malformed load must not raise highwater even though sidecar holds seq 99');
+  tauri.setLoadResult('tauri-valid', { metadata: { id: 'tauri-valid' }, messages: [], artifacts: [] });
+  assert.strictEqual(await tauri.switchPublic('tauri-valid'), true);
+  assert.strictEqual(tauri.state.pinvouSummonSeq, 99,
+    'tauri: accepted switch must raise highwater to sidecar seq 99');
+
+  // web lane：整桥 vm 装载后驱动公开 switchToSession（走 lane switchToSessionInternal）。
+  const web = loadWebSwitchHarness(reviews);
+  web.setLoadMap({
+    'web-invalid': { metadata: null, messages: [] },
+    'web-valid': { metadata: { id: 'web-valid' }, messages: [], artifacts: [] },
+  });
+  assert.strictEqual(await web.switchPublic('web-invalid'), false,
+    'web: malformed saved.metadata switch must be rejected');
+  assert.strictEqual(web.flat.getState().pinvouSummonSeq || 0, 0,
+    'web: rejected malformed load must not raise highwater even though sidecar holds seq 99');
+  assert.strictEqual(await web.switchPublic('web-valid'), true);
+  assert.strictEqual(web.flat.getState().pinvouSummonSeq, 99,
+    'web: accepted switch must raise highwater to sidecar seq 99');
 });
 
 test('review save chain serializes: later records queue behind pending saves (r5 m6)', async () => {

@@ -192,4 +192,114 @@ for (const dictionary of [dictZh, dictEn, dictJa]) {
   );
 }
 
+// 行为级覆盖 cleanup 回调的取消/提交后校验失败分支：把 cleanup 的
+// cancel_draft_file_upload 用 `false &&` 关掉时，仅靠上面的源码正则照样绿，
+// 但下面的真实上传清理调用会缺失。
+async function makeCleanupHarness(ingestImpl) {
+  const localState = { activeSessionId: null, attachments: [] };
+  const localInvokes = [];
+  const localApi = feature({
+    state: localState,
+    notify() {},
+    async invoke(command, args) {
+      localInvokes.push({ command, args });
+      if (command === 'ingest_draft_file_chunk') return ingestImpl(args);
+      return {};
+    },
+    bt: value => value,
+    addSystemItem() {},
+    dialogOpen: null,
+    basename: value => String(value).split(/[\\/]/).pop(),
+    isDeliverable: () => false,
+    isAbsPath: () => true,
+    sessionStates: {},
+    discardManagedAttachment() {},
+  });
+  return { localState, localInvokes, localApi };
+}
+
+const validIngestResult = args => ({
+  basename: args.filename,
+  kind: 'pdf',
+  path: `C:\\draft-attachments\\${args.uploadId}\\${args.filename}`,
+  markdown: 'test',
+  token_estimate: 1,
+  byte_size: args.total,
+  warning: null,
+});
+
+// 1) 用户在首块上传途中移除附件（取消）：首块非末块（commitAcknowledged=false），
+// 清理只能依赖 att.cancelled 分支发起 cancel_draft_file_upload。
+{
+  let releaseFirstChunk;
+  const firstChunkGate = new Promise(resolve => { releaseFirstChunk = resolve; });
+  let markFirstChunkStarted;
+  const firstChunkStarted = new Promise(resolve => { markFirstChunkStarted = resolve; });
+  let chunkCalls = 0;
+  const h = await makeCleanupHarness(async (args) => {
+    chunkCalls += 1;
+    if (chunkCalls === 1) {
+      markFirstChunkStarted();
+      await firstChunkGate;
+    }
+    return validIngestResult(args);
+  });
+  const bigFile = {
+    name: 'big.pdf',
+    size: 300 * 1024,
+    slice: (start, end) => ({
+      async arrayBuffer() { return new Uint8Array(end - start).buffer; },
+    }),
+  };
+  const uploadDone = h.localApi.uploadDeviceFiles([bigFile]);
+  await firstChunkStarted;
+  const uploadId = h.localState.attachments[0].uploadId;
+  h.localApi.removeAttachment(h.localState.attachments[0].id);
+  releaseFirstChunk();
+  await uploadDone;
+  assert.deepEqual(
+    h.localInvokes.filter(c => c.command === 'cancel_draft_file_upload'),
+    [{ command: 'cancel_draft_file_upload', args: { uploadId } }],
+    'user cancellation during upload cleanup must invoke cancel_draft_file_upload',
+  );
+}
+
+// 2) 末块已确认（commitAcknowledged=true）但前端校验结果无效：后端 staging 已提交，
+// 必须由 cleanup 删除已完成目录。
+{
+  const h = await makeCleanupHarness(async () => ({ basename: null }));
+  await h.localApi.uploadDeviceFiles([fakeFile('bad.pdf')]);
+  const uploadId = h.localState.attachments[0].uploadId;
+  assert.equal(h.localState.attachments[0].status, 'error');
+  assert.deepEqual(
+    h.localInvokes.filter(c => c.command === 'cancel_draft_file_upload'),
+    [{ command: 'cancel_draft_file_upload', args: { uploadId } }],
+    'post-commit validation failure must cancel the acknowledged draft upload',
+  );
+}
+
+// 3) 干净成功不触发清理取消；后端命令自身失败（commitAcknowledged=false 且未取消）
+// 时后端已清理 staging，前端也不得误删其它已完成目录。
+{
+  const clean = await makeCleanupHarness(async args => validIngestResult(args));
+  await clean.localApi.uploadDeviceFiles([fakeFile()]);
+  assert.equal(clean.localState.attachments[0].status, 'ready');
+  assert.equal(
+    clean.localInvokes.filter(c => c.command === 'cancel_draft_file_upload').length,
+    0,
+    'clean success must not invoke cancel_draft_file_upload',
+  );
+
+  const backendFail = await makeCleanupHarness(async () => {
+    throw new Error('backend ingest failed');
+  });
+  await backendFail.localApi.uploadDeviceFiles([fakeFile()]);
+  assert.equal(backendFail.localState.attachments[0].status, 'error');
+  assert.equal(
+    backendFail.localInvokes.filter(c => c.command === 'cancel_draft_file_upload').length,
+    0,
+    'backend-rejected chunk without commit ack must not trigger frontend cancel',
+  );
+}
+
 console.log('attachment drop bridge tests passed');
