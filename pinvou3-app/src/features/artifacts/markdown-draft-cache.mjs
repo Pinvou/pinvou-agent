@@ -66,11 +66,13 @@ const rememberPendingHtmlDraft = (path, html, baseline) => {
   }
 };
 
-// 保存确认结算的基线 CAS（PR #940 评审 P1 item 3）：在飞保存落盘推进磁盘后，
-// 若窗口内还有未投影 DOM 输入，缓存里仍是带旧 baseline 的 pendingHtml 记录。
-// 只在当前 baseline 仍等于 expectedBaseline 时原子推进 baseline，原样保留
-// text 与 pendingHtml；记录已被更新实例改写/删除时不动，避免迟到旧结算覆盖
-// 并发新稿。
+// Baseline CAS for save-confirmation settlement: after an in-flight save lands
+// and advances disk content, a pendingHtml record in the cache may still carry
+// the old baseline if unprojected DOM input arrived during the write window.
+// Advance the baseline atomically only when the current baseline still equals
+// expectedBaseline, keeping text and pendingHtml unchanged; do nothing if a
+// newer instance has already rewritten or deleted the record, so a late stale
+// settlement cannot overwrite a concurrent newer draft.
 const rebaseMarkdownDraftBaseline = (path, expectedBaseline, newBaseline) => {
   if (!path || typeof expectedBaseline !== 'string' || typeof newBaseline !== 'string') return false;
   const record = markdownDraftCache.get(path);

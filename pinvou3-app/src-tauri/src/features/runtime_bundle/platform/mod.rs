@@ -2865,8 +2865,9 @@ mod tests {
                 "other": {"command": "other", "env": {"PINVOU3_SESSION_ARTIFACTS": "unchanged"}}
             }});
             std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
-            // pptx 与 gongwen 同走安装版本核验——fixture 必须先释放核验过的脚本；
-            // 会话产物目录只写入 profile env，不再追加 argv 旗标。
+            // pptx and gongwen both go through installed-version verification,
+            // so the fixture must release the verified script first; the session
+            // artifacts dir is written only to the profile env, with no argv flag.
             mcp_catalog::ensure_package_released("pptx").unwrap();
 
             let mut configs = Vec::new();
@@ -2929,9 +2930,11 @@ mod tests {
         });
     }
 
-    /// 中断升级/手改留下的旧 `--session-artifacts-dir=` 必须被剥掉：带着它
-    /// 进 profile 会把别的目录当本会话产物目录。剥掉后 6 参形状恢复可识别，
-    /// profile 里不再保留任何 `--session-artifacts-dir` 旗标，只注入本会话 env。
+    /// Stale `--session-artifacts-dir=` left behind by an interrupted upgrade or
+    /// manual edit must be stripped: carrying it into the profile would treat
+    /// another directory as this session's artifacts dir. Stripping it restores
+    /// the recognizable 6-arg shape, and no `--session-artifacts-dir` flag remains
+    /// in the profile afterwards; only this session's env is injected.
     #[test]
     fn work_mcp_profile_strips_stale_session_artifacts_arg() {
         crate::platform::test_support::with_temp_home("pinvou3-work-pptx-stale-arg", || {
@@ -3084,9 +3087,10 @@ mod tests {
         });
     }
 
-    /// pptx 与 gongwen 同走安装版本核验：盘上脚本与目录清单不符（陈旧
-    /// 部署）→ Err → base + 披露。核验失败绝不能注入会话 env 并放行未核验
-    /// 脚本（fail-closed 保持原样）。
+    /// pptx and gongwen both go through installed-version verification: if the
+    /// script on disk does not match the catalog manifest (stale deployment) ->
+    /// `Err` -> base config + disclosure. A failed verification must never inject
+    /// the session env and let an unverified script run (fail-closed unchanged).
     #[test]
     fn work_mcp_profile_rejects_stale_pptx_script_revision() {
         crate::platform::test_support::with_temp_home("pinvou3-work-pptx-stale-script", || {

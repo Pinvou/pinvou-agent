@@ -1,27 +1,32 @@
-// 保存确认计划（2026-11-28 评审 P2-③）。
+// Save-confirmation plan.
 //
-// writeArtifactText 落盘的是「发起保存那一刻」的内容快照；写入等待窗口内
-// 用户可能已经敲入新内容：要么草稿已推进（latestDraft ≠ 刚落盘文本），要么
-// 只留下尚未投影成 Markdown 的编辑区输入（pendingDomEdit）。确认保存结果
-// 时必须按两者分开处置：
-// - 草稿已落定（本次写入覆盖了当前草稿且无未投影输入）→ 清草稿缓存、
-//   呈现「已保存」、按保存内容重绘编辑区（顺带完成懒语言重放）；
-// - 草稿推进 → 保留新编辑内容与未保存状态：不清缓存（改按刚落盘内容作
-//   基线续记）、不呈现「已保存」、绝不重绘编辑区——旧保存完成用旧文本
-//   重绘会把正在输入的新内容从 DOM 里抹掉，继续输入的下一次投影随之覆盖
-//   缓存里的新草稿；
-// - 仅未投影输入 → 同样保持未保存态、不重绘，但需把缓存基线推进到刚落盘
-//   内容（由调用方走 baseline-only CAS，保留 pendingHtml，投影由 turndown
-//   就绪回调收尾）。
+// writeArtifactText persists the content snapshot taken when the save started;
+// during the write wait the user may have typed more: either the draft advanced
+// (latestDraft != persisted text) or only unprojected editor input remains
+// (pendingDomEdit). Save confirmation must handle the two separately:
+// - Draft settled (this write covered the current draft and no unprojected input):
+//   clear the draft cache, show "saved", and redraw the editor with the saved
+//   content (which also replays lazy languages);
+// - Draft advanced: keep the newer edits and dirty state — do not clear the cache
+//   (re-record it against the just-persisted content as baseline instead), do not
+//   show "saved", and never redraw the editor — redrawing stale text when an old
+//   save completes would erase what the user is typing from the DOM, and the next
+//   projection of continued typing would then overwrite the newer draft in cache;
+// - Unprojected DOM input only: likewise keep the dirty state and skip redraw,
+//   but advance the cache baseline to the content just persisted (the caller runs
+//   a baseline-only CAS preserving pendingHtml, and the turndown-ready callback
+//   finishes projection).
 //
-// 纯函数、与 React 解耦：输入是保存确认时点的两个状态位，输出是四项处置。
+// Pure and decoupled from React: takes the two state flags at save confirmation
+// and returns the four-way action plan.
 export const planMarkdownSaveConfirmation = ({ draftAdvanced, domPending }) => {
   const advanced = !!draftAdvanced;
   const pending = !!domPending;
   return {
     // 草稿与磁盘一致：本次保存确实覆盖了「当前」草稿 → 缓存可清。
     draftSettled: !advanced && !pending,
-    // 草稿推进或未投影 DOM 输入都需把缓存基线重置到刚落盘内容。
+    // Either an advanced draft or unprojected DOM input requires rebasing the
+    // cache baseline to the content just persisted.
     rebaseDraft: advanced || pending,
     // 旧文本重绘只允许发生在草稿已落定时。
     redraw: !advanced && !pending,

@@ -950,9 +950,11 @@ pub(super) fn sanitize_llm_memory_item(
         _ => io::TIMED_TEXT_MAX_CHARS,
     };
     let mut content = super::util::clean_candidate_sentence(&raw.content, content_cap);
-    // 提示词要求每个候选带 reason（闭源口径一致）：字段用 IgnoredAny 接收并
-    // 忽略任意 JSON 类型（null、数字、对象、缺失等），避免单个 reason 导致整批
-    // items 反序列化失败；开源树的落库面没有任何 reason 消费者。
+    // The prompt requires a `reason` per candidate (same schema as closed source):
+    // receive the field with `IgnoredAny` to accept and ignore any JSON value type
+    // (`null`, number, object, missing, etc.), preventing one bad `reason` from
+    // failing deserialization of the entire `items` batch; nothing in the
+    // open-source persistence path consumes `reason`.
     if content.is_empty() || looks_sensitive(&content) {
         return None;
     }

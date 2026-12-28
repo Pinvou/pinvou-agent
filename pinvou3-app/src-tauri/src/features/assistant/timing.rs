@@ -1309,12 +1309,13 @@ fn preferred_live_turn_in(
     }
 }
 
-/// 在**同一次** `ACTIVE_TURNS` 锁内快照 `in_flight` 与三态 `preferred`
-/// (2026-12 PR review 指控 13)。分两次加锁时,T1 收口 / T2 登记夹在两次
-/// 快照之间会让 `preferred` 与 `in_flight` 来自不同状态,导致 live 标记与
-/// 在飞快照不一致。调用方在紧邻本函数前解析预约 epoch(且在
-/// `spawn_blocking` 内部解析),单次锁保证:`Resolved(id)` 中的 `id` 必
-/// 出现在返回的 `in_flight` 快照里。
+/// Snapshot `in_flight` and the tri-state `preferred` under the **same**
+/// `ACTIVE_TURNS` lock. With two separate lock acquisitions, T1 closing or T2
+/// registering between them could make `preferred` and `in_flight` come from
+/// different states, leaving the live marker inconsistent with the in-flight
+/// snapshot. Callers resolve the reservation epoch immediately before calling
+/// this function (and inside `spawn_blocking`); a single lock guarantees that
+/// the `id` in `Resolved(id)` appears in the returned `in_flight` snapshot.
 pub fn live_turn_snapshot(
     session_id: &str,
     preferred_epoch: Option<u64>,

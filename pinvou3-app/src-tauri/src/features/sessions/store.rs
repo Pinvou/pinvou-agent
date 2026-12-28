@@ -961,10 +961,12 @@ impl SessionStore {
         }
         let path = self.manager.sessions_dir().join(format!("{id}.json"));
         match std::fs::symlink_metadata(&path) {
-            // 只有"干净不存在"才算 missing;目录/符号链接(含悬链)占据记录路径时按
-            // 本函数 doc 的承诺如实报错(与 session_kind 的非文件口径
-            // 一致)——下游 delete_session 依赖这个响亮失败,静默判缺失
-            // 会让清理类调用绕过守护。
+            // Only a clean "not found" counts as missing; when a directory or symlink
+            // (including a dangling symlink) occupies the record path, return an
+            // error as promised by this function's doc (consistent with the
+            // non-file handling in `session_kind`) — downstream `delete_session`
+            // relies on this loud failure, and silently treating it as missing
+            // would let cleanup callers bypass the guard.
             Ok(metadata) if metadata.is_file() => Ok(false),
             Ok(_) => Err(anyhow::Error::msg(format!(
                 "session record path is not a regular file: {id}"
