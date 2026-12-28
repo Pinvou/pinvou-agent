@@ -58,14 +58,17 @@ require.cache[WINDOWS_RUNTIME_MODULE] = windowsRuntimeStub;
 
 const {
   architectureConfigWithoutAsr,
+  assertNoPostDoubleDashCargoTarget,
   configWithoutResources,
   crossBuildViolations,
   main,
   platformConfigWithoutKnowledgeHost,
   prepareKnowledgeHost,
   prepareLinuxAsrRuntime,
+  prepareTauriArgs,
   runTauri,
   targetArchitecture,
+  targetTriple,
 } = require("../scripts/tauri/build.js");
 const { linuxAsrRuntimeOutput } = require("../scripts/tauri/linux-asr-runtime.js");
 
@@ -154,8 +157,13 @@ test("targetArchitecture 认得 CLI 应用到的全部写法", () => {
   // `-bt`：b 是取值短位且在首位，整个 token 归 b（bundles 拿到 "t"），
   // t 的成员被压制——不能把 "t" 当三元组提取出来。
   assert.equal(targetArchitecture(["build", "-bt"]), null);
-  // `--` 之后的 token 是位置参数（round-7）：CLI 不会把 `-t` 应用成目标，
-  // 提取层也绝不能看到它——看到了就会按目标架构选 overlay。
+  // `--` 之后的 `--target` 不读进包装器目标状态：Tauri 自己的 `--target` 没有
+  // 设置，仍去 `target/release/` 找二进制；把它读进这里反而会让 overlay/sidecar
+  // 目标与 Tauri 的查找目录错位。cargo 实际会收到 post-`--` `--target`（P2-2），
+  // 所以这条路径由 `prepareTauriArgs`/`main()` 直接拒绝（见文件末尾的行为用例）。
+  assert.equal(targetArchitecture(["build", "--", "--target", "aarch64-unknown-linux-gnu"]), null);
+  assert.equal(targetTriple(["build", "--", "--target", "aarch64-unknown-linux-gnu"]), null);
+  // `-t` 不是 cargo 的短 target 旗标（`cargo build --help` 只有 `--target`）。
   assert.equal(targetArchitecture(["build", "--", "-t", "aarch64-unknown-linux-gnu"]), null);
   // round-8（探测修正）：`--target` 不是多值选项——pinned CLI 在 arg-parse 处
   // 直接拒绝第二次出现（"the argument '--target <TARGET>' cannot be used
@@ -1065,4 +1073,140 @@ test("runTauri resolves 1 for a non-integer null exit code without signal", asyn
   });
   child.emit("exit", null, null);
   assert.equal(await promise, 1, "null exit code without signal must fail closed to 1");
+});
+
+// ---- post-`--` cargo --target refusal (P2-2) ----
+//
+// Locked CLI 2.13.0 forwards `tauri build --no-bundle -- --target <triple>` to
+// cargo as `cargo build --target <triple> ...`, but Tauri's own `opts.target`
+// is None so it still looks in `target/release/`, and targetTriple /
+// targetArchitecture return null (host overlays/sidecars). Refuse before any
+// preparation or CLI spawn; never parse the post-`--` triple into wrapper state.
+
+const { spawnSync } = require("node:child_process");
+
+const POST_DASH_TARGET_CASES = [
+  ["build", "--no-bundle", "--", "--target", "aarch64-unknown-linux-gnu"],
+  ["build", "--no-bundle", "--", "--target=aarch64-unknown-linux-gnu"],
+  ["build", "--", "--target", "foo"],
+  ["build", "--", "--target=foo"],
+  ["build", "--", "runner-arg", "--target", "x86_64-unknown-linux-gnu"],
+  ["--bundles", "none", "build", "--", "--target", "aarch64-unknown-linux-gnu"],
+];
+
+const REFUSAL_PATTERN = /Refusing cargo target option .* after "--" on build/u;
+
+function assertRefusalMessage(error, token) {
+  assert.ok(error instanceof Error, "refusal must be an Error");
+  assert.match(error.message, REFUSAL_PATTERN);
+  assert.ok(error.message.includes(token), `message names the offending token: ${error.message}`);
+  assert.match(error.message, /BEFORE -- to Tauri/u, `message tells user to put --target BEFORE --: ${error.message}`);
+  assert.match(error.message, /target\/release\//u, `message explains Tauri's target/release lookup: ${error.message}`);
+  return true;
+}
+
+test("post-`--` --target on build is refused by helpers and main() before prep or runTauri", async () => {
+  for (const argv of POST_DASH_TARGET_CASES) {
+    const dashIndex = argv.indexOf("--");
+    const token = argv.slice(dashIndex + 1).find(
+      (entry) => entry === "--target" || entry.startsWith("--target="),
+    );
+    assert.throws(
+      () => assertNoPostDoubleDashCargoTarget(argv),
+      (error) => assertRefusalMessage(error, token),
+    );
+    assert.throws(
+      () => prepareTauriArgs(argv, { platform: "linux", architecture: "x64", stageRuntime: () => null }),
+      (error) => assertRefusalMessage(error, token),
+    );
+    const recording = recordingMainSteps();
+    await assert.rejects(
+      () => runMainWithOverrides(argv, {
+        platform: "linux",
+        arch: "x64",
+        env: {
+          PINVOU3_SKIP_LINUX_ASR: undefined,
+          PINVOU3_SKIP_KNOWLEDGE_HOST: undefined,
+        },
+        overrides: recording.steps,
+      }),
+      (error) => assertRefusalMessage(error, token),
+    );
+    assert.deepEqual(recording.calls.linuxAsr, [], "ASR prep must not run before refusal");
+    assert.deepEqual(recording.calls.knowledgeHost, [], "knowledge host prep must not run before refusal");
+    assert.deepEqual(recording.calls.codexBridge, [], "bridge prep must not run before refusal");
+    assert.deepEqual(recording.calls.runTauri, [], "Tauri CLI must never be invoked for refused argv");
+  }
+});
+
+test("real build.js CLI entry refuses post-`--` --target before invoking Tauri", () => {
+  const script = path.join(__dirname, "..", "scripts", "tauri", "build.js");
+  for (const argv of POST_DASH_TARGET_CASES) {
+    const result = spawnSync(process.execPath, [script, ...argv], {
+      encoding: "utf8",
+      timeout: 20_000,
+    });
+    assert.equal(result.status, 1, `refusal must exit 1 (stdout=${result.stdout}, stderr=${result.stderr})`);
+    assert.match(result.stderr, /\[build\] Refusing cargo target option/u);
+    assert.match(result.stderr, /BEFORE -- to Tauri/u);
+    assert.doesNotMatch(result.stdout, /Tauri CLI started/u, "Tauri child must not be spawned");
+  }
+});
+
+test("post-`--` --target-dir and non-target trailing args are NOT refused or misread as target", () => {
+  const trailingCases = [
+    ["build", "--", "--target-dir", "/tmp/elsewhere"],
+    ["build", "--", "--target-directory", "foo"],
+    ["build", "--", "-t", "aarch64-unknown-linux-gnu"],
+    ["build", "--target", "x86_64-unknown-linux-gnu", "--", "--target-dir", "out"],
+    ["build", "--", "--config", "runner.json", "-bnsis"],
+  ];
+  for (const argv of trailingCases) {
+    assert.doesNotThrow(() => assertNoPostDoubleDashCargoTarget(argv));
+    const prepared = prepareTauriArgs(argv, { platform: "linux", architecture: "x64", stageRuntime: () => null });
+    assert.ok(prepared.slice(prepared.indexOf("--") + 1).join(" ") === argv.slice(argv.indexOf("--") + 1).join(" "));
+  }
+  assert.equal(targetTriple(trailingCases[0]), null);
+  assert.equal(targetTriple(trailingCases[1]), null);
+  assert.equal(targetTriple(trailingCases[3]), "x86_64-unknown-linux-gnu");
+  assert.equal(targetArchitecture(trailingCases[3]), "x64");
+
+  // Pre-`--` --target continues to work normally through prepareTauriArgs.
+  const preDash = prepareTauriArgs(
+    ["build", "--target", "aarch64-unknown-linux-gnu", "--", "--features", "foo"],
+    { platform: "linux", architecture: "x64", stageRuntime: () => null, skipKnowledgeHost: true, skipLinuxAsr: true },
+  );
+  assert.ok(preDash.indexOf("--target") < preDash.indexOf("--"), "Tauri's --target stays before --");
+  assert.deepEqual(preDash.slice(preDash.indexOf("--")), ["--", "--features", "foo"]);
+});
+
+test("non-build commands and allowed trailing args pass main() refusal seam to runTauri", async () => {
+  for (const argv of [
+    ["dev", "--", "--target", "foo"],
+    ["bundle", "--", "--target", "foo"],
+    ["build", "--", "--target-dir", "/tmp/elsewhere"],
+    ["build", "--", "--help"],
+  ]) {
+    assert.doesNotThrow(() => assertNoPostDoubleDashCargoTarget(argv));
+    assert.doesNotThrow(() => prepareTauriArgs(argv, { platform: "linux", architecture: "x64", stageRuntime: () => null }));
+  }
+
+  const recording = recordingMainSteps({
+    prepareTauriArgs: (args) => prepareTauriArgs(args, {
+      platform: "linux", architecture: "x64", stageRuntime: () => null, skipLinuxAsr: true, skipKnowledgeHost: true,
+    }),
+  });
+  const argv = ["build", "--", "--target-dir", "/tmp/elsewhere"];
+  const exitCode = await runMainWithOverrides(argv, {
+    platform: "linux",
+    arch: "x64",
+    env: {
+      PINVOU3_SKIP_LINUX_ASR: "1",
+      PINVOU3_SKIP_KNOWLEDGE_HOST: "1",
+    },
+    overrides: recording.steps,
+  });
+  assert.equal(exitCode, 0);
+  assert.equal(recording.calls.runTauri.length, 1, "allowed trailing args reach runTauri");
+  assert.ok(recording.calls.runTauri[0].slice(-3).join(" ") === "-- --target-dir /tmp/elsewhere");
 });

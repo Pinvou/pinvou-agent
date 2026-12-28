@@ -457,8 +457,15 @@ function tauriDevArgsStart(args) {
       // runner positional and scanned `--config` tokens that belong to the
       // runner (`dev -ef a -v runnerpos --config S`, probed on CLI 2.13.0:
       // upstream passes `--config S` to the runner and never loads S).
+      // A lone `-` does NOT end the run: clap consumes it (and subsequent
+      // non-dash words) as a feature/bundle value (`dev -f - --config S`
+      // loads S on CLI 2.13.0; `dev -f - runnerpos --config S` streams only
+      // from `--config` — `-` and `runnerpos` are both feature values).
       let cursor = index + 1;
-      while (cursor < args.length && !args[cursor].startsWith("-")) cursor += 1;
+      while (
+        cursor < args.length
+        && (args[cursor] === "-" || !args[cursor].startsWith("-"))
+      ) cursor += 1;
       index = cursor;
       continue;
     }
@@ -1405,11 +1412,12 @@ function usesValidatedNsisStaging(args, options = {}) {
  * Remove every `--bundles none` request from `args` and report whether at
  * least one was present.
  *
- * `none` is a value owned by this wrapper, not by the Tauri CLI: the pinned
- * @tauri-apps/cli 2.12.6 rejects it at arg-parse time ("error: invalid value
- * 'none'" — its `--bundles` possible values on Linux are deb/rpm/appimage),
- * and tauri-bundler could not bundle it anyway (`binary_arch()` has no
- * LoongArch variant and panics on the loongarch64 triple). It means "run the
+ * `none` is a value owned by this wrapper, not by the Tauri CLI: the
+ * lockfile-pinned @tauri-apps/cli rejects it at arg-parse time ("error:
+ * invalid value 'none'" — its `--bundles` possible values on Linux are
+ * deb/rpm/appimage), and tauri-bundler could not bundle it anyway
+ * (`binary_arch()` has no LoongArch variant and panics on the loongarch64
+ * triple). It means "run the
  * full pipeline (frontend, sidecar preparation, tauri build) but skip
  * bundling", for pipelines that assemble the installer themselves — the
  * loong64 release build hands the compiled binary to
@@ -1635,7 +1643,7 @@ function bundlesNoneConflictError() {
 }
 
 /**
- * Bundle-type words the pinned @tauri-apps/cli 2.12.6 accepts for `--bundles`:
+ * Bundle-type words the lockfile-pinned @tauri-apps/cli accepts for `--bundles`:
  * the `PackageType::short_name()` values of tauri-bundler 2.10.6, exposed as
  * the CLI's BundleFormat value enum (verified against the CLI source; the
  * --help listing filters them by host platform and hides `updater`). The
@@ -1732,8 +1740,13 @@ function bundlesNonePlan(args) {
       || bareBuildTokenIndex(rest) !== -1;
     if (buildSubcommand) {
       // Every remaining `--bundles`/`-b` spelling carries a real bundle
-      // type: the `none` values were absorbed above.
-      const conflicting = rest.some((argument) =>
+      // type: the `none` values were absorbed above. Stop at `--` (and at
+      // dev's runner boundary via `tauriScanLimit`): post-`--` tokens go to
+      // cargo/runner, never to Tauri's `--bundles` option (`build --bundles
+      // none -- -bnsis` is a legal no-bundle build with `-bnsis` streamed).
+      const restDoubleDash = rest.indexOf("--");
+      const restScanLimit = restDoubleDash === -1 ? rest.length : restDoubleDash;
+      const conflicting = rest.slice(0, restScanLimit).some((argument) =>
         argument === "--bundles"
         || argument === "-b"
         || argument.startsWith("--bundles=")
@@ -1764,7 +1777,9 @@ function bundlesNonePlan(args) {
       // space form and the `=` form of the absorbed spelling are scanned,
       // and the raw args cover both flag orders.
       const rawSubcommandIndex = tauriSubcommandIndex(args);
-      for (let index = 0; index < args.length; index += 1) {
+      const scanLimit = tauriScanLimit(args);
+      for (let index = 0; index < scanLimit; index += 1) {
+        if (args[index] === "--") break;
         if (
           (args[index] === "--bundles" || args[index] === "-b")
           && args[index + 1] === "none"
@@ -1837,6 +1852,53 @@ const TARGET_MACHINE_ARCHITECTURES = {
 const HOST_FALLBACK_TARGET_TRIPLES = new Set(["universal-apple-darwin"]);
 
 /**
+ * Refuse cargo `--target` options placed after `--` on `build`.
+ *
+ * Tauri CLI forwards post-`--` tokens verbatim to cargo: `tauri build
+ * --no-bundle -- --target aarch64-unknown-linux-gnu` runs `cargo build
+ * --target aarch64-unknown-linux-gnu ...` (probed on the lockfile-pinned CLI
+ * 2.13.0). Tauri itself computes the binary directory from its OWN `--target`
+ * option (unset here, so it looks in `target/release/`), while `targetTriple`
+ * / `targetArchitecture` stop at `--` and select host overlays/sidecars. On a
+ * non-clean tree Tauri can rename/package a stale host binary (exit 0) while
+ * cargo compiled the target triple elsewhere. Parsing post-`--` `--target`
+ * into wrapper state would not fix Tauri's lookup, so refuse and tell the
+ * caller to pass `--target` before `--`.
+ *
+ * Matches exact `--target` and `--target=<triple>` only: `--target-dir` is a
+ * different option, and cargo's `--target` has no `-t` short (`cargo build
+ * --help`). Non-`build` subcommands do not get the refusal.
+ *
+ * @param {string[]} args Full argument list passed to tauri.
+ * @returns {string|null} The offending post-`--` token, or null when allowed.
+ */
+function postDoubleDashCargoTarget(args) {
+  const commandIndex = tauriCommandIndex(args);
+  if (commandIndex < 0 || args[commandIndex] !== "build") return null;
+  const doubleDashIndex = args.indexOf("--");
+  if (doubleDashIndex === -1) return null;
+  for (let index = doubleDashIndex + 1; index < args.length; index += 1) {
+    const argument = args[index];
+    if (argument === "--target" || argument.startsWith("--target=")) {
+      return argument;
+    }
+  }
+  return null;
+}
+
+function assertNoPostDoubleDashCargoTarget(args) {
+  const offending = postDoubleDashCargoTarget(args);
+  if (offending === null) return;
+  throw new Error(
+    `Refusing cargo target option "${offending}" after "--" on build: Tauri forwards`
+      + " post-\"--\" arguments to cargo (cargo would place the binary in"
+      + " target/<triple>/release/), while Tauri itself still looks in target/release/"
+      + " and the wrapper selects host-architecture overlays/sidecars. Pass --target"
+      + " BEFORE -- to Tauri (for example: build --target <triple> -- <runner args>).",
+  );
+}
+
+/**
  * Extract the `--target <triple>` value (`--target X`, `--target=X`, `-t X`,
  * `-t=X`, the attached `-tX`, or the combined-short group members `-dt X`,
  * `-dtX`, `-dt=X`); a repeated `--target` is refused — the pinned CLI is
@@ -1869,9 +1931,12 @@ function targetTriple(args) {
   const scanLimit = tauriScanLimit(args);
   for (let i = 0; i < scanLimit; i += 1) {
     const argument = args[i];
-    // Post-`--` tokens are runner positionals: a target spelled there is
-    // never applied by the CLI, so the scan must not classify it. The same
-    // holds past dev's first runner positional (round 9 — `tauriScanLimit`).
+    // Post-`--` tokens are positionals to Tauri's own clap parser, so Tauri's
+    // `--target` is not one of them and must not steer wrapper target state.
+    // On `build`, cargo DOES apply a post-`--` `--target` (Tauri forwards it);
+    // that bypass is refused up front by assertNoPostDoubleDashCargoTarget
+    // rather than misread here into state that cannot fix Tauri's lookup.
+    // Past dev's first runner positional the same holds (`tauriScanLimit`).
     if (argument === "--") break;
     if (argument === "--target" || argument === "-t") {
       // A missing value, or a next token that starts with `-` (another flag
@@ -2187,6 +2252,10 @@ function prepareTauriArgs(
   // (bundle+none, none next to a real bundle type); `main()` already ran it
   // for fail-fast, and re-running it here keeps the translation site honest
   // for direct callers that bypass `main()`.
+  // Refuse post-`--` cargo `--target` before overlay/sidecar decisions so a
+  // direct caller bypassing `main()` cannot build one triple and package
+  // another (`main()` also calls this ahead of every preparation step).
+  assertNoPostDoubleDashCargoTarget(args);
   const { args: withoutBundlesNone, noBundle } = bundlesNonePlan(args);
   const prepared = [...withoutBundlesNone];
   const commandIndex = tauriCommandIndex(prepared);
@@ -2270,7 +2339,7 @@ function prepareTauriArgs(
   // --no-bundle there) and for a contradictory second spelling, and `dev`
   // falls through on purpose (it never bundles, so stripping IS the
   // requested semantics). Translate the absorbed `--bundles none` request
-  // into the flag the pinned @tauri-apps/cli 2.12.6 actually accepts
+  // into the flag the lockfile-pinned @tauri-apps/cli actually accepts
   // (verified against `tauri build --help`: `--no-bundle`, "Skip the
   // bundling step even if `bundle > active` is `true`"). The compiled
   // binary stays at the cargo target dir (`target/<triple>/release/`) for
@@ -2522,6 +2591,7 @@ async function main(overrides = {}) {
   // below takes minutes. `prepareTauriArgs` re-runs the same plan next to
   // the translation for callers that bypass `main()`.
   bundlesNonePlan(args);
+  assertNoPostDoubleDashCargoTarget(args);
   // The two skip switches are read exactly once, here: the gate, the
   // preparation steps and the overlay removal (`prepareTauriArgs`) all
   // receive this one result, however many awaits lie in between. See the
@@ -2669,6 +2739,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  assertNoPostDoubleDashCargoTarget,
+  postDoubleDashCargoTarget,
   // Exported for tests: the tables that must change together when adding an
   // architecture are checked by assertions derived from this one.
   TARGET_MACHINE_ARCHITECTURES,

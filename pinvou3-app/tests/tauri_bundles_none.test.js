@@ -3,8 +3,8 @@
 // Background: tauri-bundler cannot bundle loongarch64 — its arch mapping
 // (`binary_arch()`) has no LoongArch variant and panics on the
 // loongarch64-unknown-linux-gnu triple (verified in the tauri-bundler source
-// for tauri-bundler 2.10.6, the version inside the pinned
-// @tauri-apps/cli 2.12.6). The loong64 release pipeline
+// for tauri-bundler 2.10.6, the version inside the lockfile-pinned
+// @tauri-apps/cli). The loong64 release pipeline
 // (scripts/ci-build-linux-loongarch64.sh) therefore runs the full build.js
 // pipeline with `--bundles none` and assembles the deb itself via
 // scripts/package-deb-loongarch64.sh.
@@ -51,8 +51,8 @@ test("bundles none on the loongarch64 target compiles without the bundler", () =
   // The CLI's own skip flag is present: the compiled binary is left at the
   // cargo target dir (target/<triple>/release/) instead of a bundle.
   assert.ok(prepared.includes("--no-bundle"), `missing --no-bundle: ${prepared}`);
-  // The wrapper-owned spelling never reaches the CLI: the pinned
-  // @tauri-apps/cli 2.12.6 rejects the value "none" at arg-parse time.
+  // The wrapper-owned spelling never reaches the CLI: the lockfile-pinned
+  // @tauri-apps/cli rejects the value "none" at arg-parse time.
   assert.ok(!prepared.includes("--bundles"), `--bundles leaked: ${prepared}`);
   assert.ok(!prepared.includes("none"), `the "none" value leaked: ${prepared}`);
   // The full pipeline is unaffected: the same overlays a bundling build gets
@@ -549,4 +549,48 @@ test("combined dev groups like -ef do not scan past dev's runner positional boun
     configSpecs(["dev", "-ef", "a", "runnerpos", "--config", "swallowed.json"]),
     ["swallowed.json"],
   );
+});
+
+// Post-`--` tokens are streamed to cargo/runner, never applied by Tauri's own
+// `--bundles` option. The conflict scan used to extend past `--` and falsely
+// refuse `build --bundles none -- -bnsis` (which reaches cargo as `-bnsis`).
+test("bundlesNonePlan stops its conflict scan at -- and tauriScanLimit", () => {
+  const allowed = [
+    ["build", "--bundles", "none", "--", "-bnsis"],
+    ["build", "-b", "none", "--", "--bundles=nsis"],
+    ["build", "--bundles=none", "--", "-b", "deb"],
+    ["build", "-bnone", "--", "deb"],
+    ["build", "--bundles", "none", "--", "nsis"],
+  ];
+  for (const argv of allowed) {
+    const plan = bundlesNonePlan(argv);
+    assert.equal(plan.noBundle, true, `none still absorbed: ${argv.join(" ")}`);
+    assert.deepEqual(plan.args[plan.args.indexOf("--")], "--");
+    assert.deepEqual(
+      plan.args.slice(plan.args.indexOf("--")),
+      argv.slice(argv.indexOf("--")),
+      `post--- tokens pass through verbatim: ${argv.join(" ")}`,
+    );
+    const prepared = prepareTauriArgs(argv, LINUX_X64);
+    assert.ok(prepared.includes("--no-bundle"), `translated to --no-bundle: ${prepared}`);
+    const dashDash = prepared.indexOf("--");
+    assert.ok(dashDash !== -1, `post--- region preserved: ${prepared}`);
+    assert.deepEqual(prepared.slice(dashDash), argv.slice(argv.indexOf("--")));
+  }
+
+  const preDashConflicts = [
+    ["build", "--bundles", "none", "--bundles", "deb"],
+    ["build", "--bundles", "none", "-bnsis"],
+    ["build", "--bundles", "none", "nsis"],
+    ["build", "--bundles=none", "deb"],
+    ["build", "-bnone", "-bmsi"],
+    ["build", "--bundles", "none", "--bundles=msi", "--", "-bnsis"],
+  ];
+  for (const argv of preDashConflicts) {
+    assert.throws(
+      () => bundlesNonePlan(argv),
+      /conflicting --bundles requests/u,
+      `pre--- bundle conflict must still refuse: ${argv.join(" ")}`,
+    );
+  }
 });
