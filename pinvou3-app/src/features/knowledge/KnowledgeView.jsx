@@ -1019,7 +1019,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         setAllDocsLoadError(false);
         try {
           const d = await invokeTauri('kb_documents', { collectionId: 0, limit: KB_DOCS_PAGE_SIZE, offset: 0 }) || [];
-          if (generation !== allDocsGenerationRef.current) return;
+          if (generation !== allDocsGenerationRef.current) return collsListed;
           setAllDocs(d);
           setAllDocsPaging({ gen: generation, offset: d.length, hasMore: d.length >= KB_DOCS_PAGE_SIZE, loading: false });
           kbCache.allDocs = capCachedAllDocs(d);
@@ -1291,6 +1291,10 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         setAddToKb(paths);
         void refreshAddToKbColls();
       };
+      const closeAddToKb = () => {
+        setAddToKb(null);
+        setCollsLoadError('');
+      };
       const removeDocument = async (document) => {
         setConfirmDoc(null);
         setRemoveDocError('');
@@ -1331,7 +1335,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         if (!paths || !paths.length) return;
         if (singleCollectionShortcut) {
           if (colls.length === 1) { try { replaceIndexState(await inv('kb_collection_add_sources', { collectionId: colls[0].id, paths })); } catch { /* silently degrade */ } }
-          else { setAddToKb(paths); } // 0 或多个知识集：走「加入知识集」弹层选择目标（round-4 m-3：此前直接 return，选中的路径被静默丢弃）
+          else { openAddToKbPicker(paths); } // 0 或多个知识集：走「加入知识集」弹层选择目标（round-4 m-3：此前直接 return，选中的路径被静默丢弃）
           return;
         }
         try { replaceIndexState(await inv('kb_collection_add_sources', { collectionId, paths })); } catch { /* silently degrade */ }
@@ -2190,7 +2194,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
 
           {/* 加入知识库 浮层 */}
           {addToKb && (
-            <KbDialog onClose={() => setAddToKb(null)} width="w-[380px]">
+            <KbDialog onClose={closeAddToKb} width="w-[380px]">
               <div className={`text-[16px] font-bold mb-1 ${ink}`}>{t.kbAddToKb}</div>
               <div className={`text-[12px] mb-4 truncate ${muted}`}>{Array.isArray(addToKb) ? `${addToKb.length} ${t.kbDocs}` : addToKb}</div>
               {collsLoading ? (

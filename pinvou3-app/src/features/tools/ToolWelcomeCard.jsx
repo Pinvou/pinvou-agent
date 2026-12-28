@@ -18,6 +18,11 @@ const firstSentence = (text) => {
   return source;
 };
 
+const welcomeSummaryText = (desc, prompt) => {
+  const lead = firstSentence(desc);
+  return `${lead}${/[\u3000-\u9FFF\uFF00-\uFFEF]$/.test(lead) ? '' : ' '}${prompt}`;
+};
+
 const ToolWelcomeCard = ({ toolId, t, onSend }) => {
       const [hovered, setHovered] = useState(null);
       // 组合包化的本地能力(pptx)已无商店连接器卡,欢迎卡数据回退 tsToolWelcomeData
@@ -51,7 +56,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
             </div>
             <div className="p-5">
               <p className={`leading-relaxed text-[15px] ${'text-slate-600 dark:text-slate-300'}`}>
-                {firstSentence(tool.desc)}{t.uiChat.naturalQuestion}
+                {welcomeSummaryText(tool.desc, t.uiChat.naturalQuestion)}
               </p>
               <div className="flex items-center my-5">
                 <div className={`flex-grow h-px ${'bg-gradient-to-r from-transparent via-slate-200 to-transparent dark:bg-gradient-to-r dark:from-transparent dark:via-[#3A3A3C] dark:to-transparent'}`}></div>

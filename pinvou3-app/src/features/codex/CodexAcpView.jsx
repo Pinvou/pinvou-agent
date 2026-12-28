@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { isImeComposing } from '../../shared/ime-guard.mjs';
+import { localizeRuntimeErrorMessage } from '../../shared/runtime-error-messages.mjs';
 import {
   Brain, Check, ChevronDown, FileText, FolderOpen, GitBranch, MessageSquare, Monitor, Paperclip,
   RefreshCw, Send, Sparkles, StopCircle, Upload, User,
@@ -127,7 +128,6 @@ import { useComposerVoiceInput } from '../voice-composer/useComposerVoiceInput.j
 import { selectableModels } from '../../shared/model-options.js';
 import { formatCompactCount } from '../../shared/format-number.js';
 import { pathBasename } from '../../shared/path-utils.js';
-import { selectorMainLabel } from '../settings/model-catalog.js';
 import {
   captureConversationScrollPosition,
   isFetchTool,
@@ -724,6 +724,14 @@ function alignErrorCopy(message, uiKeychain) {
   if (message.startsWith('ALIGN_BUSY')) return uiKeychain.alignBusy;
   if (message.startsWith('ALIGN_NO_WORKSPACE')) return uiKeychain.alignNoWorkspace;
   return uiKeychain.alignFailed;
+}
+
+function localizeRewindError(error, lang) {
+  const raw = String(error && error.message ? error.message : error);
+  return localizeRuntimeErrorMessage(
+    raw.includes('检查点正在更新，请稍后再回退') ? 'CHECKPOINT_BUSY' : error,
+    lang,
+  );
 }
 // eslint-disable-next-line sonarjs/cognitive-complexity -- ACP code main view: session/event/draft/attachment/scroll lifecycles share one set of ref+state; refactoring is high-risk
 export function CodexAcpView({
@@ -1345,8 +1353,11 @@ export function CodexAcpView({
   const nativeAskOnGuardrail = activeId && nativeControlsSessionRef.current === activeId
     ? nativeControls.askOnGuardrail !== false
     : true;
-  const nativeModelChoices = selectableModels((bs && bs.savedModels) || [], bs && bs.llmApiStatus)
-    .map(model => ({ value: model.id, name: selectorMainLabel(model, t) || model.id }));
+  const nativeLlmApiStatus = bs && bs.llmApiStatus;
+  const nativeSelectableModels = useMemo(
+    () => selectableModels(nativeSavedModels || [], nativeLlmApiStatus),
+    [nativeSavedModels, nativeLlmApiStatus],
+  );
   const nativeSessionModelId = resolveNativeModelId({
     activeId,
     controlsSessionId: nativeControlsSessionRef.current,
@@ -2390,7 +2401,7 @@ export function CodexAcpView({
       // 入口可用性随新时间线重算（refreshKey 的 turns/busy 变化通常已触发，此处兜底）。
       rewindCheckpoints.refresh();
     } catch (err) {
-      setRewindError(String(err && err.message ? err.message : err));
+      setRewindError(localizeRewindError(err, nativeModelServiceLanguage || 'zh-Hans'));
     } finally {
       // 仅当 in-flight 记账仍指向本次调用才清除：切会话后旧 promise 的
       // finally 不得抹掉新会话（或新调用）的守卫标志（评审 M2）。
@@ -2445,7 +2456,7 @@ export function CodexAcpView({
       // refresh 连带重查 rewind_undo_state：撤销后不可再反悔，入口随之消失。
       rewindCheckpoints.refresh();
     } catch (err) {
-      setRewindUndoError(String(err && err.message ? err.message : err));
+      setRewindUndoError(localizeRewindError(err, nativeModelServiceLanguage || 'zh-Hans'));
     } finally {
       // 与 confirmRewind 同款：in-flight 记账仍指向本次调用才清除。
       if (rewindUndoInFlightRef.current === sessionId) {
@@ -4729,7 +4740,7 @@ export function CodexAcpView({
                         onToggleAskOnGuardrail={toggleNativeAskOnGuardrail}
                         autoRowDisabled={!!isWeb}
                       />
-                      {nativeModelChoices.length > 0 && (
+                      {nativeSelectableModels.length > 0 && (
                         <ComposerModelSelector
                           t={t}
                           bs={bs}
