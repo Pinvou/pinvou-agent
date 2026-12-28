@@ -37,6 +37,10 @@ fn map_restore_busy_error(error: anyhow::Error, context: &str) -> String {
     }
 }
 
+fn map_diff_busy_error(error: anyhow::Error) -> String {
+    map_restore_busy_error(error, "读取检查点差异失败")
+}
+
 /// Turn 快照捕获结果映射（非 cfg 纯函数，供单测直接钉 busy 不被静默吞成 `Ok(None)`）：
 /// - `Ok(Some(meta))` → 返回快照 id；
 /// - `Ok(None)` → 主动跳过（超体积预算等），返回 `Ok(None)`；
@@ -234,7 +238,7 @@ pub async fn checkpoint_diff(
         // preview open for bytes nothing reads. The patch surface is the
         // CLI's, whose caller passes `true`.
         checkpoints::diff_checkpoint(&ledger, &execution, &checkpoint_id, false)
-            .map_err(|error| format!("读取检查点差异失败: {error:#}"))
+            .map_err(map_diff_busy_error)
     })
     .await
     .map_err(|error| format!("读取检查点差异任务失败: {error}"))?
@@ -914,6 +918,19 @@ mod tests {
         assert!(
             !source.contains(concat!("检查点正在更新", "，请稍后再回退")),
             "Chinese-only busy copy must not be returned to the frontend"
+        );
+    }
+
+    #[test]
+    fn checkpoint_diff_busy_maps_to_marker_and_keeps_context() {
+        let busy: anyhow::Error = checkpoints::CheckpointWorkspaceBusy.into();
+        assert_eq!(map_diff_busy_error(busy), "CHECKPOINT_BUSY");
+        let wrapped: anyhow::Error =
+            anyhow::Error::new(checkpoints::CheckpointWorkspaceBusy).context("lock shadow repo");
+        assert_eq!(map_diff_busy_error(wrapped), "CHECKPOINT_BUSY");
+        assert_eq!(
+            map_diff_busy_error(anyhow::anyhow!("boom")),
+            "读取检查点差异失败: boom"
         );
     }
 
