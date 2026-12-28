@@ -960,71 +960,41 @@ jobs:
 
       # The fixture scope only files resource receipts, and browser-diagnostics
       # only writes evidence, when both variables point at plain absolute
-      # directories that already exist; the real-browser diagnostic probe
-      # additionally needs a discoverable browser executable, which hosted
-      # ubuntu-22.04 runners provide. Create the two directories here so the
-      # node --test run below and the later browser smokes write into the
-      # ledger that is checked after npm test and uploaded at the end of the job.
+      # directories that already exist. Prep exports both via GITHUB_ENV and
+      # check steps verify them against runner.temp via EXPECTED_* step env;
+      # upload uses the exact same ${{ runner.temp }} paths (runner context is
+      # not available in job-level env). Only wrapped browser fixtures
+      # (launchBrowser / observeBrowser / puppeteer-fixture) emit receipts and
+      # browser diagnostics; raw puppeteer.launch smokes (ui_smoke.js,
+      # settings_ui_smoke.js, tool_store_smoke.js) write neither. Fail on stale
+      # ledger contents so dormant producers on persistent runners cannot
+      # pass on old files.
       - name: 准备 fixture 回执台账与 fixture 根目录
         run: |
           ledger="${{ runner.temp }}/pinvou-ci-ledger"
           fixture_root="${{ runner.temp }}/pinvou-ci-fixtures"
           mkdir -p "$ledger" "$fixture_root"
+          stale="$(find "$ledger" -mindepth 1 -print -quit)"
+          if [ -n "$stale" ]; then
+            echo "::error::fixture receipt ledger is not empty before tests run: $stale"
+            exit 1
+          fi
           echo "PINVOU_CI_RESOURCE_LEDGER=$ledger" >> "$GITHUB_ENV"
           echo "PINVOU_CI_FIXTURE_ROOT=$fixture_root" >> "$GITHUB_ENV"
 
       - name: 前端逻辑测试 (pet 全套 + diff parser + markdown)
         run: npm test
 
-      # Deleting or renaming the variables above would silently return the
-      # receipt and browser-diagnostic producers to dormancy with the suite
-      # still green, so assert production instead of trusting the wiring.
-      # Runs on failure too: evidence value survives a red suite.
+      # Fail on non-released receipts or leftover fixture dirs, not only on a
+      # missing ledger. Also validates any browser-* diagnostic dirs that
+      # npm test itself produced; smoke-produced diagnostics are verified by
+      # the post-smoke step below. Runs on failure too to pinpoint leaks.
       - name: 校验 fixture 回执台账非空
         if: ${{ !cancelled() }}
-        run: |
-          node --input-type=module <<'NODE'
-          import fs from 'node:fs';
-          import path from 'node:path';
-
-          const ledger = process.env.PINVOU_CI_RESOURCE_LEDGER || (process.env.RUNNER_TEMP ? path.join(process.env.RUNNER_TEMP, 'pinvou-ci-ledger') : '');
-          const fail = (message) => {
-            console.error(`::error::${message}`);
-            process.exit(1);
-          };
-          if (!ledger || !fs.existsSync(ledger) || !fs.statSync(ledger).isDirectory()) {
-            fail(`fixture receipt ledger directory is missing: ${ledger} (was the prep step removed or renamed?)`);
-          }
-          const names = fs.readdirSync(ledger).filter((name) => name.endsWith('.json') && fs.statSync(path.join(ledger, name)).isFile());
-          if (names.length === 0) {
-            fail(`fixture receipt ledger at ${ledger} holds no receipts; the receipt producer did not run`);
-          }
-          const states = {};
-          for (const name of names) {
-            let receipt;
-            try {
-              receipt = JSON.parse(fs.readFileSync(path.join(ledger, name), 'utf8'));
-            } catch (error) {
-              fail(`fixture receipt ${name} is not valid JSON: ${error.message}`);
-            }
-            const state = receipt && typeof receipt.state === 'string' ? receipt.state : '<missing>';
-            states[state] = (states[state] || 0) + 1;
-          }
-          console.log(`fixture receipts filed: ${names.length}; states: ${JSON.stringify(states)}`);
-
-          const diagnosticsRoot = path.join(ledger, 'browser-diagnostics');
-          const browserDirs = fs.existsSync(diagnosticsRoot) && fs.statSync(diagnosticsRoot).isDirectory()
-            ? fs.readdirSync(diagnosticsRoot).filter((name) => name.startsWith('browser-') && fs.statSync(path.join(diagnosticsRoot, name)).isDirectory())
-            : [];
-          const evidenceDirs = browserDirs.filter((name) => ['summary.txt', 'events.ndjson'].some((file) => {
-            const filePath = path.join(diagnosticsRoot, name, file);
-            return fs.existsSync(filePath) && fs.statSync(filePath).isFile() && fs.statSync(filePath).size > 0;
-          }));
-          console.log(`browser diagnostic directories with summary/events: ${evidenceDirs.length} (${evidenceDirs.join(', ')})`);
-          if (evidenceDirs.length === 0) {
-            fail(`fixture ledger at ${ledger} holds no browser-diagnostics/browser-* directory with a non-empty summary.txt or events.ndjson; browser diagnostics were not produced`);
-          }
-          NODE
+        env:
+          EXPECTED_PINVOU_CI_RESOURCE_LEDGER: ${{ runner.temp }}/pinvou-ci-ledger
+          EXPECTED_PINVOU_CI_FIXTURE_ROOT: ${{ runner.temp }}/pinvou-ci-fixtures
+        run: node ../scripts/ci/check_fixture_ledger.mjs after-test
 
       - name: 准备浏览器
         if: ${{ github.event_name == 'merge_group' || github.event.pull_request.draft == false }}
@@ -1063,8 +1033,33 @@ jobs:
             | node ../scripts/select-frontend-smokes.mjs \
             | node ../scripts/run-frontend-smokes.mjs --selected
 
+      # Require real smoke browser-diagnostics evidence (not copied probe
+      # output) plus still-released receipts and an empty fixture root. Uses
+      # the same Draft-skip condition as both smoke steps above and runs even
+      # when a smoke step failed (!cancelled() without success()).
+      - name: 校验浏览器 smoke 证据与 fixture 清理
+        if: ${{ !cancelled() && (github.event_name == 'merge_group' || github.event.pull_request.draft == false) }}
+        env:
+          EXPECTED_PINVOU_CI_RESOURCE_LEDGER: ${{ runner.temp }}/pinvou-ci-ledger
+          EXPECTED_PINVOU_CI_FIXTURE_ROOT: ${{ runner.temp }}/pinvou-ci-fixtures
+        run: node ../scripts/ci/check_fixture_ledger.mjs after-smoke
+
+      # upload-artifact dereferences symlinks; unlink them first so evidence
+      # upload can never archive files outside the two evidence directories.
+      - name: 清理 fixture 证据目录中的符号链接
+        if: ${{ always() }}
+        env:
+          PINVOU_CI_RESOURCE_LEDGER: ${{ runner.temp }}/pinvou-ci-ledger
+          PINVOU_CI_FIXTURE_ROOT: ${{ runner.temp }}/pinvou-ci-fixtures
+        run: |
+          mkdir -p "$PINVOU_CI_RESOURCE_LEDGER" "$PINVOU_CI_FIXTURE_ROOT"
+          find "$PINVOU_CI_RESOURCE_LEDGER" "$PINVOU_CI_FIXTURE_ROOT" -xdev -type l -print -delete
+
       # Upload last so both npm test and browser-smoke evidence are captured
-      # even on failure; npm test and the ledger check gate the job independently.
+      # even on failure. Paths match the exact runner.temp paths prep exports
+      # via GITHUB_ENV and check steps pin via EXPECTED_*. Raw puppeteer.launch
+      # smokes contribute no browser diagnostics by design (only wrapped
+      # fixtures do).
       - name: 上传 fixture 证据 (回执台账与浏览器诊断)
         if: ${{ always() }}
         uses: actions/upload-artifact@v7

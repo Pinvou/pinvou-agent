@@ -318,10 +318,11 @@ const inFlightTeardownSource = ({ gate, viteModule, scopeModule }) => `
   `;
 
 test('a failed setup must retire the owned directory and confirm the receipt', async () => {
-  // 反例（round-6 评审）：createViteServer 抛错时旧 verify 以 setupFailed 中毒，
-  // closeOnly 永远不确认 → destroy 跳过 → 从未启动的服务器泄漏一个
-  // pinvou-vite-* 缓存目录，并给资源台账留下误导性的 unconfirmed 回执。
-  // 修复后：从未启动 = 无需确认 = 关闭确认通过、目录随 remove 退役。
+  // Counter-example (round-6 review): when createViteServer threw, the old verify
+  // stayed poisoned by setupFailed, closeOnly never confirmed, destroy skipped,
+  // and a never-started server leaked its pinvou-vite-* cache directory plus a
+  // misleading unconfirmed receipt. A never-started server needs no shutdown
+  // confirmation: close verification passes and remove() retires the directory.
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-setup-fail-'));
   const ledger = path.join(directory, 'ledger');
   const fixtureRoot = path.join(directory, 'fixtures');
@@ -421,6 +422,44 @@ test('teardown overlapping an unsettled setup confirms nothing and still closes 
   } finally { fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL); }
 });
 
+function privateTimeoutProbeEnv(tmpParent, extra = {}) {
+  const ledger = path.join(tmpParent, 'ledger');
+  const fixtureRoot = path.join(tmpParent, 'fixtures');
+  fs.mkdirSync(ledger);
+  fs.mkdirSync(fixtureRoot);
+  return {
+    env: {
+      ...process.env,
+      TMPDIR: tmpParent,
+      TMP: tmpParent,
+      TEMP: tmpParent,
+      PINVOU_CI_RESOURCE_LEDGER: ledger,
+      PINVOU_CI_FIXTURE_ROOT: fixtureRoot,
+      ...extra,
+    },
+    ledger,
+    fixtureRoot,
+  };
+}
+
+const OBSERVE_FIXTURE_ROOT = "const seen = fs.readdirSync(process.env.PINVOU_CI_FIXTURE_ROOT).filter(name => name.startsWith('pinvou-vite-')); console.log('OBSERVED_VITE_FIXTURES:' + JSON.stringify(seen));";
+
+function assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result) {
+  const match = /OBSERVED_VITE_FIXTURES:(\[[^\n]*\])/u.exec(result.stdout);
+  assert.ok(match, `probe must observe its fixture dir under PINVOU_CI_FIXTURE_ROOT; stdout=${result.stdout} stderr=${result.stderr}`);
+  assert.ok(JSON.parse(match[1]).length > 0,
+    `probe must create a pinvou-vite-* dir inside private PINVOU_CI_FIXTURE_ROOT before timing out, saw ${match[1]}`);
+  assert.deepEqual(fs.readdirSync(fixtureRoot), [],
+    'timed-out probe must leave its private PINVOU_CI_FIXTURE_ROOT empty');
+  assert.deepEqual(fs.readdirSync(tmpParent).filter(name => name.startsWith('pinvou-vite-')), [],
+    'timed-out probe must leave no pinvou-vite-* directories in its private TMPDIR');
+  const receipts = fs.readdirSync(ledger).filter(name => name.endsWith('.json'))
+    .map(name => JSON.parse(fs.readFileSync(path.join(ledger, name), 'utf8')));
+  assert.ok(receipts.length > 0, 'timeout probe must file receipts into its private ledger');
+  assert.ok(receipts.every(receipt => receipt.schema === 1 && receipt.state === 'released'),
+    `timeout probe receipts in private ledger must all be released: ${JSON.stringify(receipts)}`);
+}
+
 test('Vite setup timeout option and env override are validated and bounded', async t => {
   assert.equal(DEFAULT_VITE_SETUP_TIMEOUT_MS, 30_000);
   for (const setupTimeoutMs of [0, -1, 1.5, 600_001, '500']) {
@@ -430,18 +469,18 @@ test('Vite setup timeout option and env override are validated and bounded', asy
   t.after(() => fs.rmSync(envDir, OWNED_DIRECTORY_REMOVAL));
   const fixtureModule = new URL('./helpers/vite-fixture.mjs', import.meta.url).href;
   const source = [
+    "import fs from 'node:fs';",
     `const { createServer } = await import(${JSON.stringify(fixtureModule)});`,
     `await createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'silent', optimizeDeps: { noDiscovery: true },`,
-    "  plugins: [{ name: 'env-hung-setup', configureServer() { return new Promise(() => {}); } }] });",
+    `  plugins: [{ name: 'env-hung-setup', configureServer() { ${OBSERVE_FIXTURE_ROOT} return new Promise(() => {}); } }] });`,
   ].join('\n');
+  const { env, ledger, fixtureRoot } = privateTimeoutProbeEnv(envDir, { PINVOU_VITE_SETUP_TIMEOUT_MS: '400' });
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
-    env: { ...process.env, TMPDIR: envDir, PINVOU_VITE_SETUP_TIMEOUT_MS: '400' },
-    encoding: 'utf8', timeout: 20_000,
+    env, encoding: 'utf8', timeout: 20_000,
   });
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stderr, /Vite fixture setup timeout exceeded after 400ms/u);
-  assert.deepEqual(fs.readdirSync(envDir).filter(name => name.startsWith('pinvou-vite-')), [],
-    'timed-out setup must retire its owned cacheDir');
+  assertTimeoutProbeCleanup({ tmpParent: envDir, ledger, fixtureRoot }, result);
 });
 
 test('hung Vite setup in a plain Node child rejects with a timeout marker, exits non-zero and removes its cache dir', () => {
@@ -449,16 +488,17 @@ test('hung Vite setup in a plain Node child rejects with a timeout marker, exits
   try {
     const viteModule = new URL('./helpers/vite-fixture.mjs', import.meta.url).href;
     const source = [
+      "import fs from 'node:fs';",
       `import { createServer } from ${JSON.stringify(viteModule)};`,
       `await createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'silent',`,
       "  optimizeDeps: { noDiscovery: true }, setupTimeoutMs: 500,",
-      "  plugins: [{ name: 'never-settling-configure-server', configureServer() { return new Promise(() => {}); } }] });",
+      `  plugins: [{ name: 'never-settling-configure-server', configureServer() { ${OBSERVE_FIXTURE_ROOT} return new Promise(() => {}); } }] });`,
       "console.log('UNEXPECTED_SETUP_SUCCESS');",
     ].join('\n');
+    const { env, ledger, fixtureRoot } = privateTimeoutProbeEnv(tmpParent);
     const started = Date.now();
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
-      env: { ...process.env, TMPDIR: tmpParent },
-      encoding: 'utf8', timeout: 20_000,
+      env, encoding: 'utf8', timeout: 20_000,
     });
     assert.equal(result.error, undefined, result.stderr);
     assert.ok(Date.now() - started < 10_000, 'hung setup must fail via its setup timeout, not a 30s+ exit deadline');
@@ -466,8 +506,7 @@ test('hung Vite setup in a plain Node child rejects with a timeout marker, exits
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /Vite fixture setup timeout exceeded after 500ms/u);
     assert.doesNotMatch(result.stdout, /UNEXPECTED_SETUP_SUCCESS/u);
-    assert.deepEqual(fs.readdirSync(tmpParent).filter(name => name.startsWith('pinvou-vite-')), [],
-      'no leftover pinvou-vite-* cache directories after timeout');
+    assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result);
   } finally { fs.rmSync(tmpParent, OWNED_DIRECTORY_REMOVAL); }
 });
 
@@ -476,17 +515,18 @@ test('hung Vite setup before test registration under node --test fails the file 
   try {
     const viteModule = new URL('./helpers/vite-fixture.mjs', import.meta.url).href;
     const testFile = path.join(tmpParent, 'hung-vite.test.mjs');
+    const { env, ledger, fixtureRoot } = privateTimeoutProbeEnv(tmpParent);
     fs.writeFileSync(testFile, [
       "import test from 'node:test';",
       "import assert from 'node:assert/strict';",
+      "import fs from 'node:fs';",
       `import { createServer } from ${JSON.stringify(viteModule)};`,
       `await createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'silent',`,
       "  optimizeDeps: { noDiscovery: true }, setupTimeoutMs: 500,",
-      "  plugins: [{ name: 'never-settling-configure-server', configureServer() { return new Promise(() => {}); } }] });",
+      `  plugins: [{ name: 'never-settling-configure-server', configureServer() { ${OBSERVE_FIXTURE_ROOT} return new Promise(() => {}); } }] });`,
       "test('never reached', () => { assert.ok(true); });",
       '',
     ].join('\n'));
-    const env = { ...process.env, TMPDIR: tmpParent };
     delete env.NODE_TEST_CONTEXT;
     const result = spawnSync(process.execPath, ['--test', testFile], {
       env, encoding: 'utf8', timeout: 20_000,
@@ -496,8 +536,7 @@ test('hung Vite setup before test registration under node --test fails the file 
     assert.match(result.stdout + result.stderr, /Vite fixture setup timeout exceeded after 500ms/u);
     assert.match(result.stdout, /pass 0\b/u, result.stdout);
     assert.doesNotMatch(result.stdout, /pass 1\b/u, result.stdout);
-    assert.deepEqual(fs.readdirSync(tmpParent).filter(name => name.startsWith('pinvou-vite-')), [],
-      'no leftover pinvou-vite-* cache directories after runner failure');
+    assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result);
   } finally { fs.rmSync(tmpParent, OWNED_DIRECTORY_REMOVAL); }
 });
 
@@ -509,11 +548,13 @@ test('a createViteServer that settles after the timeout is closed and leaves no 
     // only reach exit code 0 on its own if the late-resolving server was closed
     // by the timeout path and beforeExit cleanup drains cleanly.
     const source = [
+      "import fs from 'node:fs';",
       `import { createServer } from ${JSON.stringify(viteModule)};`,
       'try {',
       `  await createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'silent',`,
       "    optimizeDeps: { noDiscovery: true }, setupTimeoutMs: 200, server: { middlewareMode: true },",
       "    plugins: [{ name: 'slow-settling-configure-server', async configureServer(server) {",
+      `      ${OBSERVE_FIXTURE_ROOT}`,
       "      await new Promise(resolve => setTimeout(resolve, 900));",
       "    } }] });",
       "  console.log('UNEXPECTED_SETUP_SUCCESS');",
@@ -521,14 +562,14 @@ test('a createViteServer that settles after the timeout is closed and leaves no 
       "  console.log('CAUGHT_TIMEOUT:' + error.message);",
       '}',
     ].join('\n');
+    const { env, ledger, fixtureRoot } = privateTimeoutProbeEnv(tmpParent);
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
-      env: { ...process.env, TMPDIR: tmpParent },
-      encoding: 'utf8', timeout: 15_000,
+      env, encoding: 'utf8', timeout: 15_000,
     });
     assert.equal(result.error, undefined, `child must exit on its own without leaked late-server handles: ${result.stderr}`);
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stdout, /CAUGHT_TIMEOUT:Vite fixture setup timeout exceeded after 200ms/u);
     assert.doesNotMatch(result.stdout, /UNEXPECTED_SETUP_SUCCESS/u);
-    assert.deepEqual(fs.readdirSync(tmpParent).filter(name => name.startsWith('pinvou-vite-')), []);
+    assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result);
   } finally { fs.rmSync(tmpParent, OWNED_DIRECTORY_REMOVAL); }
 });

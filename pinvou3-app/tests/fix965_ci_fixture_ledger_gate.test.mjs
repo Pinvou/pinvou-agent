@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const gateScript = fileURLToPath(new URL('../../scripts/ci/check_fixture_ledger.mjs', import.meta.url));
+
+function makeSandbox(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-ledger-gate-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const ledger = path.join(root, 'ledger');
+  const fixtureRoot = path.join(root, 'fixtures');
+  fs.mkdirSync(ledger);
+  fs.mkdirSync(fixtureRoot);
+  return { root, ledger, fixtureRoot };
+}
+
+function runGate(sandbox, mode, overrides = {}) {
+  const env = {
+    PATH: process.env.PATH || '',
+    PINVOU_CI_RESOURCE_LEDGER: sandbox.ledger,
+    PINVOU_CI_FIXTURE_ROOT: sandbox.fixtureRoot,
+    EXPECTED_PINVOU_CI_RESOURCE_LEDGER: sandbox.ledger,
+    EXPECTED_PINVOU_CI_FIXTURE_ROOT: sandbox.fixtureRoot,
+    ...overrides,
+  };
+  for (const key of Object.keys(env)) {
+    if (env[key] === undefined) delete env[key];
+  }
+  return spawnSync(process.execPath, [gateScript, mode], { env, encoding: 'utf8', timeout: 15_000 });
+}
+
+function writeReceipt(sandbox, id, body = { schema: 1, state: 'released' }) {
+  const content = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
+  fs.writeFileSync(path.join(sandbox.ledger, `${id}.json`), content);
+}
+
+function writeBrowserEvidence(sandbox, slot = 1, { events = 5, summaryRaw, ndjson, dom } = {}) {
+  const directory = path.join(sandbox.ledger, 'browser-diagnostics', `browser-${slot}`);
+  fs.mkdirSync(directory, { recursive: true });
+  const summary = summaryRaw ?? JSON.stringify({ schema: 1, events });
+  fs.writeFileSync(path.join(directory, 'summary.txt'), summary);
+  if (ndjson !== undefined) {
+    fs.writeFileSync(path.join(directory, 'events.ndjson'), ndjson);
+  } else {
+    fs.writeFileSync(path.join(directory, 'events.ndjson'), '{"type":"console"}\n{"type":"request"}\n');
+  }
+  if (dom !== undefined) {
+    fs.writeFileSync(path.join(directory, 'page-2.dom.txt'), dom);
+  }
+}
+
+test('after-test accepts released schema 1 receipts, an empty fixture root and ignores .claims/non-json', (t) => {
+  const sandbox = makeSandbox(t);
+  writeReceipt(sandbox, 'a');
+  writeReceipt(sandbox, 'b', { schema: 1, state: 'released', owner: 'token-1' });
+  fs.mkdirSync(path.join(sandbox.ledger, '.claims'));
+  writeReceipt({ ledger: path.join(sandbox.ledger, '.claims') }, 'claim', { schema: 1, state: 'registered' });
+  fs.writeFileSync(path.join(sandbox.ledger, 'notes.ndjson'), '{"not":"a receipt"}\n');
+  fs.writeFileSync(path.join(sandbox.ledger, 'summary.txt'), 'not json');
+
+  const result = runGate(sandbox, 'after-test');
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('after-test tolerates zero browser-diagnostics dirs but rejects any present invalid browser-* dir', (t) => {
+  const sandbox = makeSandbox(t);
+  writeReceipt(sandbox, 'a');
+  assert.equal(runGate(sandbox, 'after-test').status, 0);
+
+  const browserDir = path.join(sandbox.ledger, 'browser-diagnostics', 'browser-1');
+  fs.mkdirSync(browserDir, { recursive: true });
+  fs.writeFileSync(path.join(browserDir, 'summary.txt'), 'x');
+  assert.equal(runGate(sandbox, 'after-test').status, 1);
+
+  fs.writeFileSync(path.join(browserDir, 'summary.txt'), JSON.stringify({ schema: 1, events: 0 }));
+  assert.equal(runGate(sandbox, 'after-test').status, 1);
+});
+
+test('after-test rejects non-released, non-object, corrupt, or wrong-schema receipts', (t) => {
+  for (const state of ['registered', 'unconfirmed', 'retained', 'closed', 'weird', '<missing>']) {
+    const sandbox = makeSandbox(t);
+    writeReceipt(sandbox, 'ok');
+    const body = state === '<missing>' ? { schema: 1 } : { schema: 1, state };
+    writeReceipt(sandbox, 'bad', body);
+    const result = runGate(sandbox, 'after-test');
+    assert.equal(result.status, 1, `state ${state} must fail`);
+    assert.ok(result.stderr.includes('bad.json'), result.stderr);
+  }
+
+  for (const badBody of ['[1]', 'null', '', '0-byte', '{"broken":', 'not json']) {
+    const sandbox = makeSandbox(t);
+    writeReceipt(sandbox, 'ok');
+    writeReceipt(sandbox, 'corrupt', badBody === '0-byte' ? '' : badBody);
+    assert.equal(runGate(sandbox, 'after-test').status, 1, `receipt body ${JSON.stringify(badBody)} must fail`);
+  }
+
+  const missingSchema = makeSandbox(t);
+  writeReceipt(missingSchema, 'a', { state: 'released' });
+  assert.equal(runGate(missingSchema, 'after-test').status, 1);
+});
+
+test('after-test fails on empty ledger, symlink receipt entries and leftover fixture files', (t) => {
+  const emptyLedger = makeSandbox(t);
+  assert.equal(runGate(emptyLedger, 'after-test').status, 1);
+
+  const symlinkLedger = makeSandbox(t);
+  writeReceipt(symlinkLedger, 'a');
+  const outside = path.join(symlinkLedger.root, 'outside.json');
+  fs.writeFileSync(outside, JSON.stringify({ schema: 1, state: 'released' }));
+  fs.symlinkSync(outside, path.join(symlinkLedger.ledger, 'link.json'));
+  assert.equal(runGate(symlinkLedger, 'after-test').status, 1);
+
+  const leftover = makeSandbox(t);
+  writeReceipt(leftover, 'a');
+  fs.writeFileSync(path.join(leftover.fixtureRoot, 'leftover.txt'), 'x');
+  assert.equal(runGate(leftover, 'after-test').status, 1);
+
+  const leftoverDir = makeSandbox(t);
+  writeReceipt(leftoverDir, 'a');
+  fs.mkdirSync(path.join(leftoverDir.fixtureRoot, 'pinvou-vite-leak'));
+  assert.equal(runGate(leftoverDir, 'after-test').status, 1);
+});
+
+test('gate fails on missing, relative or non-matching expected env paths', (t) => {
+  for (const key of ['PINVOU_CI_RESOURCE_LEDGER', 'PINVOU_CI_FIXTURE_ROOT']) {
+    const missing = makeSandbox(t);
+    writeReceipt(missing, 'a');
+    assert.equal(runGate(missing, 'after-test', { [key]: undefined }).status, 1);
+    assert.equal(runGate(missing, 'after-test', { [key]: 'relative/path' }).status, 1);
+    assert.equal(runGate(missing, 'after-test', { [key]: path.join(missing.root, 'wrong-dir') }).status, 1);
+  }
+  const missingExpected = makeSandbox(t);
+  writeReceipt(missingExpected, 'a');
+  assert.equal(runGate(missingExpected, 'after-test', { EXPECTED_PINVOU_CI_RESOURCE_LEDGER: undefined }).status, 1);
+  assert.equal(runGate(missingExpected, 'after-test', { EXPECTED_PINVOU_CI_FIXTURE_ROOT: undefined }).status, 1);
+});
+
+test('browser evidence requires JSON summary events > 0 and real NDJSON or DOM snapshot content', (t) => {
+  for (const mode of ['after-test', 'after-smoke']) {
+    const garbage = makeSandbox(t);
+    writeReceipt(garbage, 'a');
+    writeBrowserEvidence(garbage, 1, { summaryRaw: 'x' });
+    assert.equal(runGate(garbage, mode).status, 1, `${mode} must reject 1-byte summary`);
+
+    const zeroEvents = makeSandbox(t);
+    writeReceipt(zeroEvents, 'a');
+    writeBrowserEvidence(zeroEvents, 1, { events: 0, ndjson: '' });
+    assert.equal(runGate(zeroEvents, mode).status, 1, `${mode} must reject events: 0`);
+
+    const onlySummary = makeSandbox(t);
+    writeReceipt(onlySummary, 'a');
+    const dir = path.join(onlySummary.ledger, 'browser-diagnostics', 'browser-1');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'summary.txt'), JSON.stringify({ schema: 1, events: 3 }));
+    assert.equal(runGate(onlySummary, mode).status, 1, `${mode} must reject summary-only evidence`);
+
+    const badNdjson = makeSandbox(t);
+    writeReceipt(badNdjson, 'a');
+    writeBrowserEvidence(badNdjson, 1, { ndjson: '{bad line}\n' });
+    assert.equal(runGate(badNdjson, mode).status, 1, `${mode} must reject unparseable events.ndjson`);
+  }
+});
+
+test('after-smoke requires at least one browser-* dir with full evidence and clean receipts/root', (t) => {
+  const noBrowsers = makeSandbox(t);
+  writeReceipt(noBrowsers, 'a');
+  const emptyResult = runGate(noBrowsers, 'after-smoke');
+  assert.equal(emptyResult.status, 1);
+  assert.match(emptyResult.stderr, /browser-\*/u);
+
+  const happy = makeSandbox(t);
+  writeReceipt(happy, 'a');
+  writeReceipt(happy, 'b');
+  writeBrowserEvidence(happy, 1, { events: 5, ndjson: '{"type":"console"}\n{"type":"pageerror"}\n', dom: '<h1>page</h1>' });
+  const happyResult = runGate(happy, 'after-smoke');
+  assert.equal(happyResult.status, 0, happyResult.stderr);
+
+  const domOnlyEvidence = makeSandbox(t);
+  writeReceipt(domOnlyEvidence, 'a');
+  writeBrowserEvidence(domOnlyEvidence, 1, { events: 2, ndjson: '', dom: '<main>ok</main>' });
+  assert.equal(runGate(domOnlyEvidence, 'after-smoke').status, 0);
+
+  const leakedAfterSmoke = makeSandbox(t);
+  writeReceipt(leakedAfterSmoke, 'a', { schema: 1, state: 'unconfirmed' });
+  writeBrowserEvidence(leakedAfterSmoke, 1);
+  assert.equal(runGate(leakedAfterSmoke, 'after-smoke').status, 1);
+
+  const leftoverAfterSmoke = makeSandbox(t);
+  writeReceipt(leftoverAfterSmoke, 'a');
+  fs.writeFileSync(path.join(leftoverAfterSmoke.fixtureRoot, 'smoke-leak'), 'x');
+  writeBrowserEvidence(leftoverAfterSmoke, 1);
+  assert.equal(runGate(leftoverAfterSmoke, 'after-smoke').status, 1);
+});

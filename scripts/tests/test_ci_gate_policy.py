@@ -7404,5 +7404,154 @@ class TestedSourceRouteCoverageTests(unittest.TestCase):
         )
 
 
+class FrontendFixtureLedgerGatePolicyTests(unittest.TestCase):
+    """Pin the frontend-test fixture ledger / smoke evidence gate wiring (PR #965)."""
+
+    PREP = "准备 fixture 回执台账与 fixture 根目录"
+    NPM_TEST = "前端逻辑测试 (pet 全套 + diff parser + markdown)"
+    AFTER_TEST = "校验 fixture 回执台账非空"
+    BROWSER_PREP = "准备浏览器"
+    READY_SMOKE = "Ready PR 定向浏览器 smoke"
+    MQ_SMOKE = "Merge Queue diff-selected browser smoke"
+    AFTER_SMOKE = "校验浏览器 smoke 证据与 fixture 清理"
+    SYMLINK = "清理 fixture 证据目录中的符号链接"
+    UPLOAD = "上传 fixture 证据 (回执台账与浏览器诊断)"
+
+    POST_SMOKE_IF = (
+        "if: ${{ !cancelled() && (github.event_name == 'merge_group' || github.event.pull_request.draft == false) }}"
+    )
+
+    def setUp(self):
+        self.text = PR_WORKFLOW.read_text(encoding="utf-8")
+        self.job_block = _extract_job_block(self.text, "frontend-test")
+        self.steps = _steps_of(self.job_block)
+        self.names = [name for name, _ in self.steps]
+
+    def index(self, name):
+        self.assertEqual(
+            self.names.count(name), 1, f"expected exactly one step named {name!r}"
+        )
+        return self.names.index(name)
+
+    def body(self, name):
+        return self.steps[self.index(name)][1]
+
+    def clean_body(self, name):
+        body = self.body(name)
+        self.assertNotIn("continue-on-error", body, f"{name} must not use continue-on-error")
+        self.assertNotIn("|| true", body, f"{name} must not swallow failure with || true")
+        return body
+
+    def assert_lines(self, body, lines):
+        stripped = [line.strip() for line in body.splitlines()]
+        for line in lines:
+            self.assertIn(line, stripped, f"missing pinned line {line!r} in:\n{body}")
+
+    def test_prep_exports_exact_runner_temp_paths_and_fails_on_stale_ledger(self):
+        body = self.clean_body(self.PREP)
+        self.assert_lines(body, [
+            'ledger="${{ runner.temp }}/pinvou-ci-ledger"',
+            'fixture_root="${{ runner.temp }}/pinvou-ci-fixtures"',
+            'mkdir -p "$ledger" "$fixture_root"',
+            'stale="$(find "$ledger" -mindepth 1 -print -quit)"',
+            'if [ -n "$stale" ]; then',
+            "exit 1",
+            'echo "PINVOU_CI_RESOURCE_LEDGER=$ledger" >> "$GITHUB_ENV"',
+            'echo "PINVOU_CI_FIXTURE_ROOT=$fixture_root" >> "$GITHUB_ENV"',
+        ])
+        self.assertNotIn(
+            "\n        if:", body, "prep step must not be skippable via an if: condition"
+        )
+        self.assertEqual(body.count(">> \"$GITHUB_ENV\""), 2)
+
+    def test_after_test_check_pins_if_env_and_command(self):
+        body = self.clean_body(self.AFTER_TEST)
+        self.assert_lines(body, [
+            "if: ${{ !cancelled() }}",
+            "EXPECTED_PINVOU_CI_RESOURCE_LEDGER: ${{ runner.temp }}/pinvou-ci-ledger",
+            "EXPECTED_PINVOU_CI_FIXTURE_ROOT: ${{ runner.temp }}/pinvou-ci-fixtures",
+            "run: node ../scripts/ci/check_fixture_ledger.mjs after-test",
+        ])
+        self.assertEqual(_step_if_tokens(body), "${{ !cancelled() }}")
+        self.assertEqual(body.count("run:"), 1)
+
+    def test_smoke_conditions_and_after_smoke_step_match_draft_skip(self):
+        ready_if = _step_if_tokens(self.clean_body(self.READY_SMOKE))
+        mq_if = _step_if_tokens(self.clean_body(self.MQ_SMOKE))
+        browser_if = _step_if_tokens(self.clean_body(self.BROWSER_PREP))
+        self.assertEqual(
+            ready_if, "${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false }}"
+        )
+        self.assertEqual(mq_if, "${{ github.event_name == 'merge_group' }}")
+        smoke_union = "github.event_name == 'merge_group' || github.event.pull_request.draft == false"
+        self.assertEqual(browser_if, "${{ " + smoke_union + " }}")
+
+        body = self.clean_body(self.AFTER_SMOKE)
+        self.assert_lines(body, [
+            "if: ${{ !cancelled() && (" + smoke_union + ") }}",
+            "EXPECTED_PINVOU_CI_RESOURCE_LEDGER: ${{ runner.temp }}/pinvou-ci-ledger",
+            "EXPECTED_PINVOU_CI_FIXTURE_ROOT: ${{ runner.temp }}/pinvou-ci-fixtures",
+            "run: node ../scripts/ci/check_fixture_ledger.mjs after-smoke",
+        ])
+        self.assertEqual(_step_if_tokens(body), "${{ !cancelled() && (" + smoke_union + ") }}")
+        self.assertIn("!cancelled()", self.POST_SMOKE_IF)
+        self.assertNotIn("false", _step_if_tokens(body).replace("draft == false", ""))
+
+    def test_symlink_cleanup_immediately_precedes_upload(self):
+        body = self.clean_body(self.SYMLINK)
+        self.assert_lines(body, [
+            "if: ${{ always() }}",
+            "PINVOU_CI_RESOURCE_LEDGER: ${{ runner.temp }}/pinvou-ci-ledger",
+            "PINVOU_CI_FIXTURE_ROOT: ${{ runner.temp }}/pinvou-ci-fixtures",
+            'find "$PINVOU_CI_RESOURCE_LEDGER" "$PINVOU_CI_FIXTURE_ROOT" -xdev -type l -print -delete',
+        ])
+        self.assertEqual(_step_if_tokens(body), "${{ always() }}")
+        self.assertEqual(self.index(self.UPLOAD) - self.index(self.SYMLINK), 1)
+
+    def test_upload_step_pins_if_action_and_runner_temp_paths(self):
+        body = self.clean_body(self.UPLOAD)
+        self.assert_lines(body, [
+            "if: ${{ always() }}",
+            "uses: actions/upload-artifact@v7",
+            "${{ runner.temp }}/pinvou-ci-ledger",
+            "${{ runner.temp }}/pinvou-ci-fixtures",
+        ])
+        self.assertEqual(_step_if_tokens(body), "${{ always() }}")
+        match = re.search(
+            r"^          path: \|\n((?:            .*\n)+)", body, flags=re.MULTILINE
+        )
+        self.assertIsNotNone(match, "upload with.path block must be pinned")
+        path_lines = [line.strip() for line in match.group(1).splitlines() if line.strip()]
+        self.assertEqual(path_lines, [
+            "${{ runner.temp }}/pinvou-ci-ledger",
+            "${{ runner.temp }}/pinvou-ci-fixtures",
+        ])
+
+    def test_strict_step_ordering_and_gate_script_location(self):
+        ordered = [
+            self.NPM_TEST,
+            self.AFTER_TEST,
+            self.BROWSER_PREP,
+            self.READY_SMOKE,
+            self.MQ_SMOKE,
+            self.AFTER_SMOKE,
+            self.SYMLINK,
+            self.UPLOAD,
+        ]
+        indices = [self.index(name) for name in ordered]
+        self.assertEqual(
+            indices, sorted(indices), f"steps out of required order: {indices}"
+        )
+        self.assertGreater(self.index(self.AFTER_TEST), self.index(self.NPM_TEST))
+        self.assertGreater(self.index(self.AFTER_SMOKE), self.index(self.MQ_SMOKE))
+        self.assertGreater(self.index(self.AFTER_SMOKE), self.index(self.READY_SMOKE))
+
+        script = ROOT / "scripts/ci/check_fixture_ledger.mjs"
+        self.assertTrue(script.is_file(), f"missing gate script {script}")
+        script_text = script.read_text(encoding="utf-8")
+        self.assertNotIn("RUNNER_TEMP", script_text)
+        self.assertNotIn("os.tmpdir", script_text)
+
+
 if __name__ == "__main__":
     unittest.main()
