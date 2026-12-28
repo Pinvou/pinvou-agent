@@ -1184,6 +1184,64 @@ Write-Output 'ALL_IMPORT_ONLY_OK'
     }
   }
 
+  Invoke-Case 'Extended device-prefix root pipeline yields plain relative keys without provider path calls' {
+    $winPlainRoot = 'C:\mock-stage-parent\deep-staged-verify'
+    $extRoot = '\\?\' + $winPlainRoot
+    $dotExtRoot = '\\?\C:\mock-stage-parent\.\deep-staged-verify\'
+    $uncPlainRoot = '\\srv\share\mock-stage\deep-staged-verify'
+    $uncExtRoot = '\\?\UNC\srv\share\mock-stage\deep-staged-verify'
+    $relExpected = @('expanded/node/pkg/a.js', 'expanded/node/pkg/sub/b.js')
+
+    $script:mockLongPathRoots = [System.Collections.Generic.List[string]]::new()
+    $script:mockReturnExtendedChildren = $true
+    $script:mockWalkRoot = $winPlainRoot
+    $originalGetLongPathFiles = (Get-Command Get-LongPathFiles -CommandType Function).ScriptBlock
+    $mockLongPathFiles = {
+      param([string]$Root)
+      $script:mockLongPathRoots.Add($Root)
+      $base = $Root.TrimEnd('\', '/')
+      $children = @(($base + '\expanded\node\pkg\a.js'), ($base + '\expanded\node\pkg\sub\b.js'))
+      if ($script:mockReturnExtendedChildren) {
+        $children = @($children | ForEach-Object {
+          if ($_.StartsWith('\\', [StringComparison]::Ordinal)) { '\\?\UNC\' + $_.Substring(2) } else { '\\?\' + $_ }
+        })
+      }
+      return $children
+    }
+    Set-Item -Path 'Function:\script:Get-LongPathFiles' -Value $mockLongPathFiles
+    try {
+      # Extended and plain child results must relativize identically against
+      # every root spelling; Get-StagedRelativePaths must never call Test-Path
+      # or Join-Path on a \\?\\ root (PS 5.1 provider mangles \\?\\ prefixes).
+      foreach ($case in @(
+        @{ Root = $extRoot; ExpectedBase = $winPlainRoot },
+        @{ Root = $winPlainRoot; ExpectedBase = $winPlainRoot },
+        @{ Root = $dotExtRoot; ExpectedBase = $winPlainRoot },
+        @{ Root = $winPlainRoot + '\.\'; ExpectedBase = $winPlainRoot },
+        @{ Root = $uncPlainRoot + '\.'; ExpectedBase = $uncPlainRoot },
+        @{ Root = $uncExtRoot + '\'; ExpectedBase = $uncPlainRoot }
+      )) {
+        foreach ($returnExt in @($true, $false)) {
+          $script:mockReturnExtendedChildren = $returnExt
+          $script:mockLongPathRoots.Clear()
+          $got = @(Get-StagedRelativePaths -Root $case.Root)
+          Assert-True ($got.Count -eq 2 -and $got[0] -ceq $relExpected[0] -and $got[1] -ceq $relExpected[1]) "Get-StagedRelativePaths keys mismatch for root '$($case.Root)' (returnExt=$returnExt): got $($got -join ',')"
+          Assert-True ($script:mockLongPathRoots.Count -eq 1 -and $script:mockLongPathRoots[0] -ceq $case.ExpectedBase) "Get-LongPathFiles must receive canonical plain dot-free root '$($case.ExpectedBase)', got '$($script:mockLongPathRoots -join ';')'"
+
+          # Simulate Test-StagedFilesAgainstTrustedManifest's key-set compare:
+          # manifest relative keys and enumerated relative keys must be identical.
+          $expectedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($relKey in $relExpected) { [void]$expectedSet.Add($relKey) }
+          foreach ($actualKey in $got) {
+            Assert-True ($expectedSet.Contains($actualKey)) "enumerated relative key '$actualKey' is not in manifest key set for root '$($case.Root)'"
+          }
+        }
+      }
+    } finally {
+      Set-Item -Path 'Function:\script:Get-LongPathFiles' -Value $originalGetLongPathFiles
+    }
+  }
+
   Invoke-Case 'Deep >MAX_PATH staged files verify, relativize and extract via long-path helpers (P1 #1)' {
     $deepRoot = Join-Path $fixtureRoot 'deep-staged-verify'
     $deepRelDir = 'expanded/node/' + (('node_modules/pkg-' + ('x' * 30)) + '/') * 4 + 'leaf-dir'
