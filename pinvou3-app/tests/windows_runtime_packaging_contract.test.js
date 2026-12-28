@@ -1051,6 +1051,65 @@ assert.match(
   /build_required: \$\{\{ steps\.release\.outputs\.build_required \}\}/,
 );
 
+runAddedPins("deep-path lexical normalization and cache-root reparse guards", () => {
+  const assertFnStart = runtimeScript.indexOf("function Assert-ChildPath");
+  const relFnStart = runtimeScript.indexOf("function Get-RelativeStagePath", assertFnStart);
+  const shaFnStart = runtimeScript.indexOf("function Get-Sha256", relFnStart);
+  assert.ok(assertFnStart >= 0 && relFnStart > assertFnStart && shaFnStart > relFnStart);
+  const assertFn = runtimeScript.slice(assertFnStart, relFnStart);
+  const relFn = runtimeScript.slice(relFnStart, shaFnStart);
+  const codeOnly = (text) => text.split(/\r?\n/u).filter((line) => !line.trimStart().startsWith("#")).join("\n");
+  for (const [label, body, msg] of [
+    ["Assert-ChildPath", assertFn, "Refusing to use a path outside the expected root"],
+    ["Get-RelativeStagePath", relFn, "Path is outside the Windows runtime staging root"],
+  ]) {
+    assert.doesNotMatch(
+      codeOnly(body),
+      /GetFullPath/u,
+      `${label} must not call unprefixed Path.GetFullPath (throws PathTooLongException past MAX_PATH on PS 5.1)`,
+    );
+    assert.match(body, /ConvertTo-LexicalFullPath \$Root/u, `${label} must lexically normalize its root`);
+    assert.match(body, /\$pathFull = ConvertTo-LexicalFullPath/u, `${label} must lexically normalize the child path`);
+    assert.ok(
+      body.includes('if (-not $pathFull.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {\n    throw "' + msg + ': $Path"'),
+      `${label} must keep its OrdinalIgnoreCase containment check that throws outside-root paths`,
+    );
+  }
+
+  const releaseChildStart = releaseAssetsScript.indexOf("function Get-RuntimeReleaseChildPath");
+  const releaseFileStart = releaseAssetsScript.indexOf("function Test-RuntimeReleaseFile", releaseChildStart);
+  assert.ok(releaseChildStart >= 0 && releaseFileStart > releaseChildStart);
+  const releaseChildFn = releaseAssetsScript.slice(releaseChildStart, releaseFileStart);
+  assert.doesNotMatch(
+    codeOnly(releaseChildFn),
+    /GetFullPath|\[IO\.Path\]::GetDirectoryName|Get-Content -LiteralPath/u,
+    "Get-RuntimeReleaseChildPath must normalize lexically and walk ancestors without unprefixed path normalization",
+  );
+  assert.match(releaseChildFn, /\$base = \(ConvertTo-ReleaseLexicalPath \$Root\)/u);
+  assert.match(releaseChildFn, /ReparsePoint/u);
+
+  const syncStart = releaseAssetsScript.indexOf("function Sync-RuntimeReleaseAssets");
+  const manifestPathIndex = releaseAssetsScript.indexOf("$manifestPath = Get-RuntimeReleaseChildPath", syncStart);
+  assert.ok(syncStart >= 0 && manifestPathIndex > syncStart);
+  const sweepSlice = releaseAssetsScript.slice(syncStart, manifestPathIndex);
+  const rootReparseIndex = sweepSlice.indexOf("DirectoryInfo]::new($cacheRootExt).Attributes -band [IO.FileAttributes]::ReparsePoint");
+  const enumIndex = sweepSlice.indexOf("EnumerateFiles($cacheRootExt, '.download-*'");
+  assert.ok(
+    rootReparseIndex >= 0 && enumIndex > rootReparseIndex,
+    "orphan sweep must check $CacheRoot itself for ReparsePoint BEFORE enumerating children",
+  );
+  assert.match(
+    sweepSlice,
+    /^[^\r\n#]*\$leaf = \[IO\.Path\]::GetFileName\(\$orphan\)\s*\r?\n\s*if \(\$leaf -cnotmatch '\^\\\.download-\[0-9a-f\]\{32\}\$'\) \{ continue \}/mu,
+    "orphan sweep must only match generated lowercase .download-<32hex> file names",
+  );
+  assert.match(
+    releaseAssetsScript,
+    /^[^\r\n#]*\$manifestJson = \[IO\.File\]::ReadAllText\(\(Get-ReleaseExtendedPath \$manifestPath\), \[System\.Text\.Encoding\]::UTF8\)/mu,
+    "sync must read the runtime manifest through its extended path (statement-anchored)",
+  );
+});
+
 if (addedPinFailures.length > 0) {
   throw new Error("Added Windows runtime pins failed:\n" + addedPinFailures.join("\n"));
 }

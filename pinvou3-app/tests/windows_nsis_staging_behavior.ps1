@@ -221,16 +221,21 @@ try {
   $sandboxStage = Join-Path $sandboxRelease "nsis-stage"
   $sandboxResources = Join-Path $sandboxStage "resources"
   $sandboxVcRedistDir = Join-Path $sandboxTauri "target\windows-runtime\nsis\vc_redist"
-  New-Item -ItemType Directory -Path $sandboxResources -Force | Out-Null
-  New-Item -ItemType Directory -Path $sandboxVcRedistDir -Force | Out-Null
-  [System.IO.File]::WriteAllText((Join-Path $sandboxRelease "pinvou3-tauri.exe"), "stub")
-  [System.IO.File]::WriteAllText((Join-Path $sandboxVcRedistDir "VC_redist.x64.exe"), "stub")
+  [void][System.IO.Directory]::CreateDirectory((Get-StageExtendedPath $sandboxResources))
+  [void][System.IO.Directory]::CreateDirectory((Get-StageExtendedPath $sandboxVcRedistDir))
+  [System.IO.File]::WriteAllText((Get-StageExtendedPath (Join-Path $sandboxRelease "pinvou3-tauri.exe")), "stub")
+  [System.IO.File]::WriteAllText((Get-StageExtendedPath (Join-Path $sandboxVcRedistDir "VC_redist.x64.exe")), "stub")
 
   $mappingSource = "target/windows-runtime/stage/expanded/node/"
   $sandboxRelFiles = [System.Collections.Generic.List[string]]::new()
   for ($d = 0; $d -lt 28; $d++) {
     $dirName = "d" + $d.ToString("00") + "-" + ("s" * 170)
-    New-Item -ItemType Directory -Path (Join-Path (Join-Path $sandboxResources "res") $dirName) -Force | Out-Null
+    # The 174-char leaf directory sits past MAX_PATH once rooted under the
+    # Windows CI temp sandbox: plain New-Item throws PathTooLongException on
+    # Windows PowerShell 5.1 before -ValidateOnly can run, so create through
+    # the extended namespace like the deep cleanup fixture above.
+    $sandboxDirFull = Join-Path (Join-Path $sandboxResources "res") $dirName
+    [void][System.IO.Directory]::CreateDirectory((Get-StageExtendedPath $sandboxDirFull))
     for ($f = 0; $f -lt 100; $f++) {
       $index = $d * 100 + $f
       $rel = "res/$dirName/file-$index-" + ("n" * 225) + ".txt"
@@ -271,6 +276,66 @@ try {
   $validateOutput = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $sandboxScript -ValidateOnly
   Assert-True ($LASTEXITCODE -eq 0) "stage-resources.ps1 -ValidateOnly must succeed on a >2 MB manifest.json ($sandboxManifestBytes bytes) under this PowerShell edition (exit $LASTEXITCODE): $validateOutput"
   Assert-True ("$validateOutput" -match "Validated NSIS staging: 2800 resource files") "sandbox validation must report all 2800 staged files, got: $validateOutput"
+
+  # File-symlink source inventory alignment with robocopy /XJ: file reparse
+  # points must be excluded from both Get-SourceTreeEntries and the mapped
+  # relative manifest inventory, just like directory links already are.
+  $symlinkSource = Join-Path $fixtureRoot "source-with-file-symlink"
+  $symlinkTargetOutside = Join-Path $fixtureRoot "symlink-outside-dir"
+  [void][System.IO.Directory]::CreateDirectory((Join-Path $symlinkSource "sub"))
+  [void][System.IO.Directory]::CreateDirectory($symlinkTargetOutside)
+  [System.IO.File]::WriteAllText((Join-Path $symlinkSource "real.txt"), "real")
+  [System.IO.File]::WriteAllText((Join-Path $symlinkSource "sub/also.txt"), "also")
+  [System.IO.File]::WriteAllText((Join-Path $symlinkTargetOutside "outside.txt"), "outside-canary")
+  $fileSymlinkPath = Join-Path $symlinkSource "linked-file.txt"
+  $danglingFileSymlink = Join-Path $symlinkSource "dangling-file.txt"
+  $dirSymlinkInSource = Join-Path $symlinkSource "linked-dir"
+  try {
+    New-Item -ItemType SymbolicLink -Path $fileSymlinkPath -Target (Join-Path $symlinkTargetOutside "outside.txt") -ErrorAction Stop | Out-Null
+  } catch {
+    if ($onWindowsHost) {
+      Write-Warning "file symlink creation privilege unavailable; skipping file-symlink inventory leg"
+    } else {
+      throw
+    }
+  }
+  if (Test-Path -LiteralPath $fileSymlinkPath) {
+    try {
+      if ($onWindowsHost) {
+        New-Item -ItemType Junction -Path $dirSymlinkInSource -Target $symlinkTargetOutside -ErrorAction Stop | Out-Null
+      } else {
+        New-Item -ItemType SymbolicLink -Path $dirSymlinkInSource -Target $symlinkTargetOutside -ErrorAction Stop | Out-Null
+      }
+    } catch { }
+    if (-not $onWindowsHost) {
+      try {
+        New-Item -ItemType SymbolicLink -Path $danglingFileSymlink -Target (Join-Path $fixtureRoot "no-such-target.txt") -ErrorAction Stop | Out-Null
+      } catch { }
+    }
+
+    $sourceEntries = @(Get-SourceTreeEntries -Root $symlinkSource)
+    Assert-True ($sourceEntries.Count -eq 2) "Get-SourceTreeEntries must list only the 2 regular files, skipping file symlinks and dir links, got: $($sourceEntries -join ',')"
+    Assert-True (-not ($sourceEntries -contains $fileSymlinkPath)) "Get-SourceTreeEntries must not include the file symlink"
+    $mappedSymlinkFiles = @(Get-NsisMappedSourceFiles -SourcePath $symlinkSource -DestinationSpec "runtime/test/")
+    Assert-True ($mappedSymlinkFiles.Count -eq 2 -and $mappedSymlinkFiles -contains "runtime/test/real.txt" -and $mappedSymlinkFiles -contains "runtime/test/sub/also.txt") "mapped source inventory must match robocopy /XJ copy set, got: $($mappedSymlinkFiles -join ',')"
+    Assert-True (Test-Path -LiteralPath (Join-Path $symlinkTargetOutside "outside.txt")) "outside symlink target canary must stay intact"
+
+    # Clean up links without descending before fixture teardown.
+    [System.IO.File]::Delete($fileSymlinkPath)
+    try { [System.IO.Directory]::Delete($dirSymlinkInSource, $false) } catch { }
+    if (-not $onWindowsHost) {
+      try { [System.IO.File]::Delete($danglingFileSymlink) } catch { }
+    }
+  }
+
+  # Pre-existing regular file at a staging root (P3 non-container root).
+  $clearFileRoot = Join-Path $fixtureRoot "staging-root-file"
+  [System.IO.File]::WriteAllText($clearFileRoot, "stale file at root")
+  $clearFileItem = [System.IO.FileInfo]::new($clearFileRoot)
+  $clearFileItem.IsReadOnly = $true
+  Clear-StagingTree -Path $clearFileRoot
+  Assert-True (-not [System.IO.File]::Exists((Get-StageExtendedPath $clearFileRoot))) "Clear-StagingTree must remove a read-only regular file pre-existing at the staging root"
+  Clear-StagingTree -Path $clearFileRoot
 
   Write-Host "Windows NSIS staging behavior: ok"
 } finally {

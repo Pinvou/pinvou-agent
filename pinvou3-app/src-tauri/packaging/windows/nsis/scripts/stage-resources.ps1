@@ -137,6 +137,16 @@ function Get-SourceTreeEntries {
   while ($pendingDirectories.Count -gt 0) {
     $directory = $pendingDirectories.Pop()
     foreach ($entry in [System.IO.Directory]::EnumerateFiles($directory, '*')) {
+      # robocopy /XJ skips file symlinks as well as directory links: exclude
+      # file reparse points here (without following targets) so the mapped
+      # source inventory exactly matches robocopy's copy set. Read attributes
+      # through the extended entry path so >MAX_PATH entries do not throw.
+      try {
+        $fileAttrs = ([System.IO.FileInfo]::new($entry)).Attributes
+      } catch { continue }
+      if (($fileAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        continue
+      }
       $found.Add((Get-PlainStagePath $entry))
     }
     foreach ($entry in [System.IO.Directory]::EnumerateDirectories($directory, '*')) {
@@ -349,6 +359,20 @@ function Clear-StagingTree {
   # must be unlinked as a link, never enumerated into its target.
   if (Test-StageReparsePoint -Path $root) {
     Remove-StageReparseLink -Entry $root
+    return
+  }
+  # A pre-existing regular FILE at the staging root is not a container:
+  # Directory.EnumerateFiles on it would throw and the old Remove-Item
+  # -Recurse -Force removed such a file, so delete it via the extended path.
+  if (-not [System.IO.Directory]::Exists($root) -and [System.IO.File]::Exists($root)) {
+    try {
+      $rootFile = [System.IO.FileInfo]::new($root)
+      if ($rootFile.IsReadOnly) { $rootFile.IsReadOnly = $false }
+      [System.IO.File]::Delete($root)
+    } catch { }
+    if ([System.IO.File]::Exists($root)) {
+      throw "Failed to clear the staging file root: $Path"
+    }
     return
   }
   if (-not (Test-Path -LiteralPath $Path)) {
