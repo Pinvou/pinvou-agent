@@ -69,11 +69,32 @@ function progress(phase) {
   Atomics.add(workerProgress, 2, 1);
 }
 
-async function atomicWriteJson(path, value) {
+export const WINDOWS_RENAME_RETRY_DELAYS_MS = [7, 13, 23, 37];
+const transientRenameCodes = new Set(['EACCES', 'EBUSY', 'EPERM']);
+let atomicWriteSequence = 0;
+
+export async function atomicWriteJson(path, value, {
+  renameImpl = rename,
+  platform = process.platform,
+  sleepImpl = delayMs => new Promise(resolve => { setTimeout(resolve, delayMs); }),
+} = {}) {
   progress('write');
-  const temporary = `${path}.${process.pid}.tmp`;
+  const temporary = `${path}.${process.pid}.${++atomicWriteSequence}.tmp`;
   await writeFile(temporary, JSON.stringify(value));
-  await rename(temporary, path);
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await renameImpl(temporary, path);
+      return;
+    } catch (error) {
+      const retryDelay = WINDOWS_RENAME_RETRY_DELAYS_MS[attempt];
+      const transientWindowsLock = platform === 'win32' && transientRenameCodes.has(error?.code);
+      if (!transientWindowsLock || retryDelay == null) {
+        try { await unlink(temporary); } catch { /* best-effort temp cleanup */ }
+        throw error;
+      }
+      await sleepImpl(retryDelay);
+    }
+  }
 }
 
 const LEASE_HEX_PATTERN = /^[0-9a-f]{32}$/;
@@ -120,7 +141,8 @@ function sameLease(a, b) {
     && a.lease === b.lease;
 }
 
-function createFakeHostModel(fixture, { sessionId: SESSION_ID, sessionToken: SESSION_TOKEN }, watchRequests, requestReadBarrier, phaseDiagnostics) {
+export function createFakeHostModel(fixture, { sessionId: SESSION_ID, sessionToken: SESSION_TOKEN }, watchRequests, requestReadBarrier, phaseDiagnostics, writeOptions = {}) {
+  const writeJson = (target, value) => atomicWriteJson(target, value, writeOptions);
   const requestDirectory = join(fixture.root, 'host-requests');
   mkdirSync(requestDirectory, { recursive: true });
   const handled = new Set();
@@ -190,7 +212,7 @@ function createFakeHostModel(fixture, { sessionId: SESSION_ID, sessionToken: SES
       active_tab: SESSION_TOKEN,
       tabs: [{ token: SESSION_TOKEN, target_id: `target-a-${state.generation}` }],
     };
-    await atomicWriteJson(fixture.workspacePath, workspace);
+    await writeJson(fixture.workspacePath, workspace);
     controlState = { revision, owner: 'agent', lease: nextLeaseToken(), activeOperation: null };
     syncCurrentLease(workspace);
   };
@@ -205,7 +227,7 @@ function createFakeHostModel(fixture, { sessionId: SESSION_ID, sessionToken: SES
   };
 
   const respond = async (request, response) => {
-    await atomicWriteJson(
+    await writeJson(
       join(requestDirectory, `${SESSION_TOKEN}-${request.request_id}.response`),
       {
         protocol_version: request.protocol_version,
@@ -322,7 +344,7 @@ function createFakeHostModel(fixture, { sessionId: SESSION_ID, sessionToken: SES
         }
         const finish = async (response) => {
           if (state.malformedOperationResponses.has(request.operation)) {
-            await atomicWriteJson(
+            await writeJson(
               join(requestDirectory, `${SESSION_TOKEN}-${request.request_id}.response`),
               { malformed: true },
             );
@@ -362,7 +384,7 @@ function createFakeHostModel(fixture, { sessionId: SESSION_ID, sessionToken: SES
           const nextRevision = Math.max(Number(workspace.revision) || 0, controlState.revision) + 1;
           const lease = nextLeaseToken();
           const updatedWorkspace = { ...workspace, active_tab: tab.token, revision: nextRevision };
-          await atomicWriteJson(fixture.workspacePath, updatedWorkspace);
+          await writeJson(fixture.workspacePath, updatedWorkspace);
           controlState = { revision: nextRevision, owner: 'agent', lease, activeOperation: null };
           syncCurrentLease(updatedWorkspace);
           await finish({
@@ -417,7 +439,7 @@ function createFakeHostModel(fixture, { sessionId: SESSION_ID, sessionToken: SES
             activeTab = tabs[fallback].token;
           }
           const nextRevision = Math.max(Number(workspace.revision) || 0, controlState.revision) + 1;
-          await atomicWriteJson(fixture.workspacePath, {
+          await writeJson(fixture.workspacePath, {
             ...workspace,
             revision: nextRevision,
             active_tab: activeTab,

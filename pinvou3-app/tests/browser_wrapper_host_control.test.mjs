@@ -16,7 +16,9 @@ import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { FixtureScope, OWNED_DIRECTORY_REMOVAL } from './helpers/fixture-scope.mjs';
 import {
+  atomicWriteJson,
   createBrowserWrapperHost,
+  createFakeHostModel,
   HOST_POLL_INTERVAL_MS,
   HOST_REFRESH_DEADLINE_MS,
 } from './helpers/browser-wrapper-host-fixture.mjs';
@@ -158,7 +160,8 @@ test('missing filesystem notifications still service host requests through the f
 });
 
 test('a transient EACCES read of a request file does not kill the fake host', {
-  skip: process.getuid?.() === 0 ? 'root reads a mode-000 file without EACCES' : false,
+  skip: (process.platform === 'win32' || process.getuid?.() === 0)
+    ? 'win32 read-only attribute and root do not produce mode-000 EACCES' : false,
 }, async () => {
   const f = await fixture({});
   let primary;
@@ -177,6 +180,133 @@ test('a transient EACCES read of a request file does not kill the fake host', {
     } finally { await fs.chmod(denied, 0o600); }
   } catch (error) { primary = error; }
   surfaceTeardown(primary, await f.close());
+});
+
+test('atomicWriteJson retries transient win32 rename locks asynchronously and writes exact JSON', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'host-write-retry-'));
+  try {
+    for (const code of ['EBUSY', 'EACCES', 'EPERM']) {
+      const target = path.join(root, `${code}.json`);
+      const value = { code, nested: { ok: true, list: [1, 2, 3] } };
+      const lockError = Object.assign(new Error(`transient ${code}`), { code });
+      let attempts = 0;
+      const delays = [];
+      let eventLoopTurned = false;
+      setTimeout(() => { eventLoopTurned = true; }, 1);
+      const started = performance.now();
+      await atomicWriteJson(target, value, {
+        platform: 'win32',
+        renameImpl: async (from, to) => {
+          attempts += 1;
+          if (attempts <= 2) throw lockError;
+          assert.equal(eventLoopTurned, true, 'backoff must yield the event loop between rename attempts');
+          return fs.rename(from, to);
+        },
+        sleepImpl: async delayMs => {
+          delays.push(delayMs);
+          return sleep(delayMs);
+        },
+      });
+      const elapsed = performance.now() - started;
+      assert.equal(attempts, 3);
+      assert.deepEqual(delays, [7, 13]);
+      assert.ok(elapsed >= 15, `two backoff sleeps of 7ms and 13ms must take ~20ms, took ${elapsed}ms`);
+      assert.deepEqual(JSON.parse(await fs.readFile(target, 'utf8')), value);
+    }
+    assert.deepEqual((await fs.readdir(root)).sort((left, right) => left.localeCompare(right)),
+      ['EACCES.json', 'EBUSY.json', 'EPERM.json']);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test('atomicWriteJson bounds win32 lock retries and never retries non-transient or non-win32 errors', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'host-write-no-retry-'));
+  try {
+    const target = path.join(root, 'target.json');
+    const cases = [
+      { label: 'win32 ENOENT', platform: 'win32', code: 'ENOENT', expectedAttempts: 1, expectedDelays: [] },
+      { label: 'darwin EACCES', platform: 'darwin', code: 'EACCES', expectedAttempts: 1, expectedDelays: [] },
+      { label: 'linux EBUSY', platform: 'linux', code: 'EBUSY', expectedAttempts: 1, expectedDelays: [] },
+      { label: 'win32 persistent EBUSY', platform: 'win32', code: 'EBUSY', expectedAttempts: 5, expectedDelays: [7, 13, 23, 37] },
+    ];
+    for (const entry of cases) {
+      const failure = Object.assign(new Error(entry.label), { code: entry.code });
+      let attempts = 0;
+      const delays = [];
+      await assert.rejects(atomicWriteJson(target, { label: entry.label }, {
+        platform: entry.platform,
+        renameImpl: async () => { attempts += 1; throw failure; },
+        sleepImpl: async delayMs => { delays.push(delayMs); },
+      }), error => error === failure);
+      assert.equal(attempts, entry.expectedAttempts, entry.label);
+      assert.deepEqual(delays, entry.expectedDelays, entry.label);
+      assert.deepEqual(await fs.readdir(root), [], `${entry.label} must clean up its temp file`);
+    }
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test('concurrent atomicWriteJson calls to the same path do not collide on temp names', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'host-write-concurrent-'));
+  try {
+    const target = path.join(root, 'shared.json');
+    await Promise.all(Array.from({ length: 8 }, (_, index) => atomicWriteJson(target, { index })));
+    const written = JSON.parse(await fs.readFile(target, 'utf8'));
+    assert.ok(Number.isInteger(written.index) && written.index >= 0 && written.index < 8);
+    assert.deepEqual(await fs.readdir(root), ['shared.json']);
+  } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test('poll() recovers from transient win32 rename locks without latching state.failure or replaying side effects', async () => {
+  const runModel = async renameImpl => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'host-poll-retry-'));
+    const fixture = {
+      root,
+      workspacePath: path.join(root, 'workspace.json'),
+      auditPath: path.join(root, 'audit.jsonl'),
+    };
+    await fs.writeFile(fixture.auditPath, '');
+    const model = createFakeHostModel(fixture, { sessionId: SESSION_ID, sessionToken: SESSION_TOKEN },
+      false, undefined, false, { platform: 'win32', renameImpl });
+    await fs.writeFile(path.join(root, 'host-requests', 'retry-prepare.json'),
+      JSON.stringify(hostRequest('retry-prepare', 'prepare')));
+    const responsePath = path.join(root, 'host-requests', `${SESSION_TOKEN}-retry-prepare.response`);
+    return { root, model, fixture, responsePath };
+  };
+
+  let failBudget = 2;
+  let renameAttempts = 0;
+  const recovered = await runModel(async (from, to) => {
+    renameAttempts += 1;
+    if (failBudget > 0) {
+      failBudget -= 1;
+      throw Object.assign(new Error('transient workspace lock'), { code: 'EBUSY' });
+    }
+    return fs.rename(from, to);
+  });
+  try {
+    await waitFor(() => exists(recovered.responsePath), 'model did not answer after transient rename locks');
+    await sleep(50);
+    assert.equal(recovered.model.state.failure, null);
+    assert.ok(renameAttempts >= 3, 'rename was retried past the two injected EBUSY failures');
+    assert.equal(recovered.model.state.prepareCalls, 1, 'retry must not replay handled request side effects');
+    assert.equal(recovered.model.state.operationCalls.get('prepare'), 1);
+    assert.equal(JSON.parse(await fs.readFile(recovered.responsePath, 'utf8')).ok, true);
+    await recovered.model.close();
+  } finally {
+    await recovered.model.close().catch(() => {});
+    await fs.rm(recovered.root, { recursive: true, force: true });
+  }
+
+  const latched = await runModel(async () => {
+    throw Object.assign(new Error('permanent lock'), { code: 'EBUSY' });
+  });
+  try {
+    await waitFor(() => latched.model.state.failure !== null, 'persistent rename lock never latched state.failure');
+    assert.equal(latched.model.state.failure.code, 'EBUSY');
+    await assert.rejects(latched.model.close(), /permanent lock/u);
+  } finally {
+    await latched.model.close().catch(() => {});
+    await fs.rm(latched.root, { recursive: true, force: true });
+  }
 });
 
 test('the fallback poll leaves many attempts inside one product host-refresh deadline', () => {
@@ -330,23 +460,28 @@ test('tombstones win over pre-existing and later request JSON, are consumed, and
         request_id: requestId,
         reason: 'client-cancelled',
       };
-      if (stem === 'cancel-tombstone-first') {
-        await fs.writeFile(path.join(directory, `${stem}.cancelled`), JSON.stringify(tombstone));
-        await fs.writeFile(path.join(directory, `${stem}.json`), JSON.stringify(payload));
-      } else {
-        await fs.writeFile(path.join(directory, `${stem}.json`), JSON.stringify(payload));
-        await fs.writeFile(path.join(directory, `${stem}.cancelled`), JSON.stringify(tombstone));
+      const artifactStem = `${HEX_TOKEN}-${stem}`;
+      const cancelledName = `${artifactStem}.cancelled`;
+      const requestName = `${artifactStem}.json`;
+      const responseName = `${artifactStem}.response`;
+      const writeOrder = stem === 'cancel-tombstone-first'
+        ? [[cancelledName, tombstone], [requestName, payload], [responseName, { ok: true, stale: true }]]
+        : [[requestName, payload], [cancelledName, tombstone], [responseName, { ok: true, stale: true }]];
+      for (const [fileName, body] of writeOrder) {
+        await fs.writeFile(path.join(directory, fileName), JSON.stringify(body));
       }
     }
     Atomics.store(barrier, 0, 0);
     Atomics.notify(barrier, 0);
     await waitFor(async () => {
       for (const stem of stems) {
-        if (await exists(path.join(directory, `${stem}.cancelled`))) return false;
-        if (await exists(path.join(directory, `${stem}.json`))) return false;
+        const artifactStem = `${HEX_TOKEN}-${stem}`;
+        for (const suffix of ['.cancelled', '.json', '.response']) {
+          if (await exists(path.join(directory, `${artifactStem}${suffix}`))) return false;
+        }
       }
       return true;
-    }, 'host never consumed tombstones and their request files');
+    }, 'host never consumed tombstones and their request/response files');
     assert.equal((await f.host.snapshot()).operationCalls.get('close_tab') || 0, 0,
       'a tombstoned close_tab must never be dispatched');
     assert.equal(JSON.parse(await fs.readFile(f.files.workspacePath, 'utf8')).tabs.length, workspaceBefore.tabs.length);
@@ -354,13 +489,15 @@ test('tombstones win over pre-existing and later request JSON, are consumed, and
     // stays gone and no late response reappears for the sweep to loop on.
     await sleep(600);
     for (const stem of stems) {
-      assert.equal(await exists(path.join(directory, `${stem}.cancelled`)), false);
-      assert.equal(await exists(path.join(directory, `${stem}.response`)), false);
+      const artifactStem = `${HEX_TOKEN}-${stem}`;
+      assert.equal(await exists(path.join(directory, `${artifactStem}.cancelled`)), false);
+      assert.equal(await exists(path.join(directory, `${artifactStem}.json`)), false);
+      assert.equal(await exists(path.join(directory, `${artifactStem}.response`)), false);
     }
     const state = await f.host.snapshot();
     assert.equal(state.failure, null);
     assert.equal(state.operationCalls.get('close_tab') || 0, 0);
-    for (const stem of stems) assert.ok(state.consumedTombstones.includes(`${stem}.cancelled`), `consumed tombstone recorded for ${stem}`);
+    for (const stem of stems) assert.ok(state.consumedTombstones.includes(`${HEX_TOKEN}-${stem}.cancelled`), `consumed tombstone recorded for ${stem}`);
   } catch (error) { primary = error; }
   Atomics.store(barrier, 0, 0);
   Atomics.notify(barrier, 0);
