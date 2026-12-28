@@ -107,6 +107,34 @@
     },
   ];
 
+  // Stable backend runtime markers (kept in sync with runtime-error-messages.mjs
+  // for ESM callers; classic bridges reach this through bt()).
+  const runtimeErrorMessages = {
+    "zh": {
+      pptxSessionProfileUnavailable: "演示文稿写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
+      gongwenSessionProfileUnavailable: "公文写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
+      checkpointBusy: "检查点正在更新，请稍后再回退",
+    },
+    "en": {
+      pptxSessionProfileUnavailable: "The presentation writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
+      gongwenSessionProfileUnavailable: "The official-document writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
+      checkpointBusy: "Checkpoints are being updated. Try again shortly.",
+    },
+    "ja": {
+      pptxSessionProfileUnavailable: "プレゼンテーションツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
+      gongwenSessionProfileUnavailable: "公文書ツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
+      checkpointBusy: "チェックポイントを更新中です。しばらくしてから再度お試しください。",
+    },
+  };
+
+  function runtimeErrorMessage(key, language) {
+    const tag = String(language || "zh-Hans").toLowerCase();
+    const table = tag.indexOf("en") === 0 ? runtimeErrorMessages.en
+      : tag.indexOf("ja") === 0 ? runtimeErrorMessages.ja
+        : runtimeErrorMessages.zh;
+    return table[key];
+  }
+
   function computerUseKnownErrorText(message, language) {
     const known = computerUseKnownErrors[String(message || "")];
     if (known) {
@@ -365,6 +393,8 @@
     COMPACTION_SUMMARY_MARKERS,
     COMPACTION_CHECKPOINT_PROVENANCE,
     computerUseKnownErrorText,
+    runtimeErrorMessage,
+    runtimeErrorMessages,
     // Error texts the gate missed (gateway/proxy custom bodies, raw
     // provider messages) do not become model-service notices but still get
     // displayed as bare strings / red text. Redact unconditionally in

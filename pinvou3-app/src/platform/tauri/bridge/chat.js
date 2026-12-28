@@ -21,7 +21,17 @@ function pinvouSharedtauriChat() {
     const safeConsoleInfo = context.safeConsoleInfo;
     const recordAuthoritySyncDiagnostic = context.recordAuthoritySyncDiagnostic || function () {};
     const authoritySyncBufferSnapshot = context.authoritySyncBufferSnapshot || function () { return {}; };
-    const bt = context.bt;
+    const btBase = context.bt;
+    // Runtime marker keys live in bridge-messages.js (and web BT_TABLE); desktop
+    // BT_TABLE in bridge.js is a closed table, so fall back on undefined.
+    function bt(key) {
+      const translated = btBase(key);
+      if (translated !== undefined && translated !== null) return translated;
+      if (window.PinvouBridgeMessages && typeof window.PinvouBridgeMessages.runtimeErrorMessage === "function") {
+        return window.PinvouBridgeMessages.runtimeErrorMessage(key, state.settings && state.settings.language);
+      }
+      return translated;
+    }
     const runSyncOnSession = context.runSyncOnSession;
     const flushPendingStreamRender = context.flushPendingStreamRender || function () {};
     const startThinking = context.startThinking;
@@ -463,40 +473,18 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
           // Prefer Error.message: toString() adds "Error: " and prevents
           // stable-code matching before the model-service redaction fallback.
           let errorText = String(err && err.message ? err.message : err || "");
-          if (errorText.includes("pptx_session_profile_unavailable") || errorText.includes("gongwen_session_profile_unavailable")) {
-            // Self-contained inside displaySection (sliced standalone by
-            // turn_error_display_contract.test.mjs): cache the ESM localizer
-            // on window and use the identical writer-token fallback until it loads.
-            if (typeof window.__pinvouRuntimeErrorLocalizer !== "function") {
-              try {
-                import("../../../shared/runtime-error-messages.mjs").then(function (mod) {
-                  if (mod && typeof mod.localizeRuntimeErrorMessage === "function") {
-                    window.__pinvouRuntimeErrorLocalizer = mod.localizeRuntimeErrorMessage;
-                  }
-                }, function () {});
-              } catch { /* VM context without dynamic import callback */ }
-            }
-            const writerLanguage = (state.settings && state.settings.language) || "zh-Hans";
-            if (typeof window.__pinvouRuntimeErrorLocalizer === "function") {
-              errorText = window.__pinvouRuntimeErrorLocalizer(errorText, writerLanguage);
-            } else {
-              const writerTag = String(writerLanguage).toLowerCase();
-              const writerTable = writerTag.indexOf("en") === 0
-                ? {
-                    pptx: "The presentation writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
-                    gongwen: "The official-document writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
-                  }
-                : writerTag.indexOf("ja") === 0
-                  ? {
-                      pptx: "プレゼンテーションツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
-                      gongwen: "公文書ツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
-                    }
-                  : {
-                      pptx: "演示文稿写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
-                      gongwen: "公文写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
-                    };
-              errorText = errorText.includes("pptx_session_profile_unavailable") ? writerTable.pptx : writerTable.gongwen;
-            }
+          if (errorText.includes("pptx_session_profile_unavailable")) {
+            errorText = bt("pptxSessionProfileUnavailable")
+              || (window.PinvouBridgeMessages && window.PinvouBridgeMessages.runtimeErrorMessage("pptxSessionProfileUnavailable", state.settings && state.settings.language))
+              || errorText;
+          } else if (errorText.includes("gongwen_session_profile_unavailable")) {
+            errorText = bt("gongwenSessionProfileUnavailable")
+              || (window.PinvouBridgeMessages && window.PinvouBridgeMessages.runtimeErrorMessage("gongwenSessionProfileUnavailable", state.settings && state.settings.language))
+              || errorText;
+          } else if (errorText.includes("CHECKPOINT_BUSY")) {
+            errorText = bt("checkpointBusy")
+              || (window.PinvouBridgeMessages && window.PinvouBridgeMessages.runtimeErrorMessage("checkpointBusy", state.settings && state.settings.language))
+              || errorText;
           }
           if (errorText.indexOf("image_input_unsupported") === 0) {
             errorText = errorText.includes("能力未知")
@@ -907,10 +895,9 @@ function pinvouSharedtauriChatN31666() {
     }
     const sid = state.activeSessionId;
     if (meta && meta.voiceOperationId) voice().beginVoiceSubmission(meta.voiceOperationId, sid);
-    // Snapshot chip results BEFORE adoptManagedAttachments replaces chip.result
-    // (round-7 review B-6, PR #940 review F10): restoring after adoption requires
-    // the draft records captured here. Backend adopt is idempotent per uploadId,
-    // so a same-session retry re-adopts cleanly.
+    // Pre-adoption records are only used to reset detached chip objects AFTER
+    // abandonPreparedAttachments discards them: adopt_upload deletes the draft
+    // source on success, so pre.path is stale while a chip stays on screen.
     const preSendAttachmentResults = readyAttachments.map(function (a) { return a.result; });
     const restoreDraftAttachmentResults = function () {
       let restored = false;
@@ -953,7 +940,9 @@ function pinvouSharedtauriChatN31666() {
       if (state.activeSessionId !== sid) {
         return abandonToOwnSession();
       }
-      restoreDraftAttachmentResults();
+      // Keep already-adopted chips on their valid session-A results (adopt_upload
+      // already removed their draft source); unadopted chips still hold intact
+      // draft results because failed adoption cleans target_dir, not source_dir.
       addSystemItem(bt("deviceUploadFailed") + String(error && error.message ? error.message : error));
       return false;
     }
@@ -1175,8 +1164,9 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
       );
     } catch (err) {
       if (state.activeSessionId === sid) {
+        // Keep adopted session-A chip results: they point at existing session
+        // files and carry __pinvouManagedAttachmentSessionId for clean discard.
         restoreUiTurnState(preparation.snapshot);
-        restoreDraftAttachmentResults();
         notify();
       } else {
         abandonPreparedAttachments();
