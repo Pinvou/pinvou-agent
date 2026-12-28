@@ -24,11 +24,13 @@ fn resolve_code_session_roots(
     Ok((roots.ledger, roots.execution))
 }
 
-/// `restore_checkpoint` 命中锁等待超时时映射为与预检一致的「请稍后再回退」
-/// 可重试提示（其余错误保留 `context` 与错误链细节）。
+/// `restore_checkpoint` 命中锁等待超时时返回稳定 `CHECKPOINT_BUSY` 标记，由前端
+/// 本地化「请稍后再回退」提示（其余错误保留 `context` 与错误链细节）。
+const CHECKPOINT_BUSY_MARKER: &str = "CHECKPOINT_BUSY";
+
 fn map_restore_busy_error(error: anyhow::Error, context: &str) -> String {
     if error.is::<checkpoints::CheckpointWorkspaceBusy>() {
-        "检查点正在更新，请稍后再回退".to_string()
+        CHECKPOINT_BUSY_MARKER.to_string()
     } else {
         format!("{context}: {error:#}")
     }
@@ -470,7 +472,7 @@ pub async fn rewind_to_turn(
                         cutoff,
                     ) {
                         if error.is::<checkpoints::CheckpointWorkspaceBusy>() {
-                            return Err("检查点正在更新，请稍后再回退".to_string());
+                            return Err(CHECKPOINT_BUSY_MARKER.to_string());
                         }
                         eprintln!("[checkpoints] 陈旧 checkpoint 和解失败（仅清理未做）: {error:#}");
                     }
@@ -886,14 +888,31 @@ mod tests {
             Some("c1-123".to_string())
         );
 
+        assert_eq!(CHECKPOINT_BUSY_MARKER, "CHECKPOINT_BUSY");
         let restore_busy: anyhow::Error = checkpoints::CheckpointWorkspaceBusy.into();
         assert_eq!(
             map_restore_busy_error(restore_busy, "回滚检查点失败"),
-            "检查点正在更新，请稍后再回退"
+            CHECKPOINT_BUSY_MARKER
         );
         assert_eq!(
             map_restore_busy_error(anyhow::anyhow!("disk full"), "回滚检查点失败"),
             "回滚检查点失败: disk full"
+        );
+        let source = include_str!("checkpoints.rs");
+        assert_eq!(
+            source
+                .matches(concat!(
+                    "return Err(",
+                    "CHECKPOINT_BUSY_MARKER",
+                    ".to_string());"
+                ))
+                .count(),
+            1,
+            "precheck busy path must return the same stable CHECKPOINT_BUSY marker"
+        );
+        assert!(
+            !source.contains(concat!("检查点正在更新", "，请稍后再回退")),
+            "Chinese-only busy copy must not be returned to the frontend"
         );
     }
 

@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 
 use super::{checkpoints_dir, git_ok};
 
-/// A Windows checkpoint operation still holds the workspace or metadata lock.
+/// A checkpoint operation still holds the workspace or metadata lock.
 #[derive(Debug)]
 pub struct CheckpointWorkspaceBusy;
 
@@ -44,9 +44,6 @@ pub(super) fn lock_metadata(ledger_root: &Path, wait: Duration) -> Result<Option
 }
 
 fn lock_repository(ledger_root: &Path, name: &str, wait: Duration) -> Result<Option<File>> {
-    if !cfg!(windows) {
-        return Ok(None);
-    }
     let dir = checkpoints_dir(ledger_root);
     fs::create_dir_all(&dir)?;
     let lock = crate::platform::filesystem::open_private_lock_file(&dir.join(name))?;
@@ -272,6 +269,50 @@ mod lock_wait_tests {
             "lock must be acquirable once the holder releases it"
         );
         drop(second);
+    }
+
+    #[test]
+    fn workspace_lock_is_enforced_on_this_platform() {
+        let ledger = tempfile::tempdir().unwrap();
+        let lock_path = checkpoints_dir(ledger.path()).join("workspace.lock");
+        let first = lock_workspace_with_timeout(ledger.path(), Duration::from_millis(50))
+            .unwrap()
+            .expect("first workspace lock must be held");
+        assert!(
+            lock_path.is_file(),
+            "workspace.lock must live in checkpoints dir"
+        );
+
+        let started = Instant::now();
+        let busy = lock_workspace_with_timeout(ledger.path(), Duration::from_millis(80))
+            .expect_err("second workspace lock must contend with the first");
+        assert!(
+            busy.is::<CheckpointWorkspaceBusy>(),
+            "expected busy error, got {busy:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "lock contention must return within its bounded budget"
+        );
+
+        let metadata_lock = lock_metadata(ledger.path(), Duration::from_millis(50))
+            .unwrap()
+            .expect("metadata.lock must be independent of workspace.lock");
+        drop(first);
+        assert!(
+            lock_workspace_with_timeout(ledger.path(), Duration::from_millis(200))
+                .unwrap()
+                .is_some(),
+            "workspace lock must be acquirable after release"
+        );
+        drop(metadata_lock);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&lock_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "lock file must stay private");
+        }
     }
 }
 
