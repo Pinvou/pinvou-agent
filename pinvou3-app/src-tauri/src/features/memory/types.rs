@@ -277,7 +277,7 @@ pub(super) struct LlmMemoryItem {
     #[serde(default)]
     pub(super) ttl_days: Option<i64>,
     #[serde(default)]
-    pub(super) reason: String,
+    pub(super) reason: serde::de::IgnoredAny,
 }
 
 #[derive(Debug, Clone)]
