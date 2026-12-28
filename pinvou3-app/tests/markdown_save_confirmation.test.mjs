@@ -41,13 +41,18 @@ test('a save completing after the draft advanced keeps the new input unsaved', (
 });
 
 test('unprojected editor-only input also blocks the redraw and the saved state', () => {
-  // 零宽拨动不是真实草稿内容：不触发缓存续记（投影由 turndown 就绪回调
-  // 收尾），但编辑区确实有未保存输入——不得重绘、不得呈现「已保存」。
+  // Unprojected input stays dirty and undrawn, but the cache baseline must still
+  // advance via CAS (text/pendingHtml preserved) so reopen at the new disk
+  // baseline keeps pendingHtml instead of deleting a stale-baseline record.
   const plan = planMarkdownSaveConfirmation({ draftAdvanced: false, domPending: true });
   assert.equal(plan.draftSettled, false);
-  assert.equal(plan.rebaseDraft, false, 'the zero-width nudge is not real draft content');
+  assert.equal(plan.rebaseDraft, true, 'unprojected input needs baseline-only rebase to avoid stale-baseline loss');
   assert.equal(plan.redraw, false);
   assert.equal(plan.saveState, 'dirty');
+  const outcome = settleMarkdownSaveOutcome({ draftAdvanced: false, domPending: true, reloadedSinceWrite: false });
+  assert.equal(outcome.rebaseDraft, true);
+  assert.equal(outcome.draftSettled, false);
+  assert.equal(outcome.redraw, false);
 });
 
 test('draft advance and unprojected input together still keep the draft and the dirty state', () => {
