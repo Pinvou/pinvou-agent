@@ -950,18 +950,18 @@ impl SessionStore {
 
     /// Distinguish "no record on disk" from a real classification failure.
     /// A missing record makes delete idempotent (see `delete`'s
-    /// NotFound-tolerant contract above); a directory at the record path or
-    /// an inaccessible parent must still fail loudly, so only a clean
-    /// NotFound counts as missing. Scheduled runs carry their own on-disk
-    /// store and are never "missing" here.
+    /// NotFound-tolerant contract above); a directory or symlink at the
+    /// record path or an inaccessible parent must still fail loudly, so only
+    /// a clean NotFound counts as missing. Scheduled runs carry their own
+    /// on-disk store and are never "missing" here.
     pub fn session_record_missing(&self, id: &str) -> Result<bool> {
         validate_session_id(id)?;
         if self.is_scheduled_session(id)? {
             return Ok(false);
         }
         let path = self.manager.sessions_dir().join(format!("{id}.json"));
-        match std::fs::metadata(&path) {
-            // 只有"干净不存在"才算 missing;目录/悬链占据记录路径时按
+        match std::fs::symlink_metadata(&path) {
+            // 只有"干净不存在"才算 missing;目录/符号链接(含悬链)占据记录路径时按
             // 本函数 doc 的承诺如实报错(与 session_kind 的非文件口径
             // 一致)——下游 delete_session 依赖这个响亮失败,静默判缺失
             // 会让清理类调用绕过守护。
@@ -982,7 +982,7 @@ impl SessionStore {
             Ok(SessionKind::ScheduledRun)
         } else {
             let path = self.manager.sessions_dir().join(format!("{id}.json"));
-            if !std::fs::metadata(&path)
+            if !std::fs::symlink_metadata(&path)
                 .with_context(|| format!("classify local Session {id}"))?
                 .is_file()
             {

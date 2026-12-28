@@ -427,7 +427,10 @@ fn write_session_models_file(
 /// quarantining the whole file, and only real corruption is refused.
 fn mutate_session_models_file_at<F>(file: &std::path::Path, mutate: F) -> Result<()>
 where
-    F: FnOnce(&mut HashMap<String, StoredModelBinding>) -> bool,
+    F: FnOnce(
+        &mut HashMap<String, StoredModelBinding>,
+        &mut serde_json::Map<String, serde_json::Value>,
+    ) -> bool,
 {
     let mut parsed = if file.exists() {
         let content =
@@ -448,9 +451,12 @@ where
     };
     // Snapshot before the mutation: a binding this mutation changes must
     // lose its verbatim shape (and a removed one must leave the file), while
-    // everything else keeps the shape another build wrote.
+    // everything else keeps the shape another build wrote. Callers removing
+    // specific ids also strip shapeless `preserved` entries for those ids
+    // explicitly, since a shapeless entry never appears in `decoded` and the
+    // `None == None` retain check below would otherwise keep it forever.
     let before = parsed.decoded.clone();
-    if !mutate(&mut parsed.decoded) {
+    if !mutate(&mut parsed.decoded, &mut parsed.preserved) {
         return Ok(());
     }
     parsed
@@ -461,7 +467,10 @@ where
 
 fn mutate_session_models_file<F>(mutate: F) -> Result<()>
 where
-    F: FnOnce(&mut HashMap<String, StoredModelBinding>) -> bool,
+    F: FnOnce(
+        &mut HashMap<String, StoredModelBinding>,
+        &mut serde_json::Map<String, serde_json::Value>,
+    ) -> bool,
 {
     let file = crate::platform::paths::sessions_root().join(SESSION_MODELS_FILE);
     mutate_session_models_file_at(&file, mutate)
@@ -471,21 +480,28 @@ pub(crate) fn apply_session_model_ref_mutation(
     id: &str,
     model_ref: Option<&ModelSelectionRef>,
 ) -> Result<()> {
-    mutate_session_models_file(|entries| match model_ref {
+    mutate_session_models_file(|entries, preserved| match model_ref {
         Some(selection) => {
             entries.insert(id.to_string(), selection.clone()).as_ref() != Some(selection)
         }
-        None => entries.remove(id).is_some(),
+        None => {
+            let removed_decoded = entries.remove(id).is_some();
+            let removed_preserved = preserved.remove(id).is_some();
+            removed_decoded || removed_preserved
+        }
     })
     .context("persist per-session model bindings")
 }
 
-/// Retention removes only the requested bindings, preserving other provenance.
+/// Retention removes only the requested bindings (decoded or shapeless
+/// preserved), preserving other provenance and unrequested entries.
 pub(crate) fn remove_session_models_locked(ids: &[&str]) -> Result<()> {
-    mutate_session_models_file(|entries| {
+    mutate_session_models_file(|entries, preserved| {
         let mut changed = false;
         for id in ids {
-            changed |= entries.remove(*id).is_some();
+            let removed_decoded = entries.remove(*id).is_some();
+            let removed_preserved = preserved.remove(*id).is_some();
+            changed |= removed_decoded || removed_preserved;
         }
         changed
     })
@@ -1096,7 +1112,7 @@ mod tests {
         )
         .unwrap();
 
-        mutate_session_models_file_at(&file, |entries| {
+        mutate_session_models_file_at(&file, |entries, _preserved| {
             entries
                 .insert("fresh".to_string(), ModelSelectionRef::local("model-d"))
                 .is_none()
@@ -1129,6 +1145,6 @@ mod tests {
         let file = dir.path().join(SESSION_MODELS_FILE);
         std::fs::write(&file, "not json").unwrap();
 
-        assert!(mutate_session_models_file_at(&file, |_| true).is_err());
+        assert!(mutate_session_models_file_at(&file, |_, _| true).is_err());
     }
 }
