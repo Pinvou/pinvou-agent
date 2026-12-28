@@ -10,8 +10,9 @@
 //   基线续记）、不呈现「已保存」、绝不重绘编辑区——旧保存完成用旧文本
 //   重绘会把正在输入的新内容从 DOM 里抹掉，继续输入的下一次投影随之覆盖
 //   缓存里的新草稿；
-// - 仅未投影输入 → 同样保持未保存态、不重绘（投影由 turndown 就绪回调
-//   收尾；零宽拨动不是真实内容，不触发缓存续记）。
+// - 仅未投影输入 → 同样保持未保存态、不重绘，但需把缓存基线推进到刚落盘
+//   内容（由调用方走 baseline-only CAS，保留 pendingHtml，投影由 turndown
+//   就绪回调收尾）。
 //
 // 纯函数、与 React 解耦：输入是保存确认时点的两个状态位，输出是四项处置。
 export const planMarkdownSaveConfirmation = ({ draftAdvanced, domPending }) => {
@@ -20,8 +21,8 @@ export const planMarkdownSaveConfirmation = ({ draftAdvanced, domPending }) => {
   return {
     // 草稿与磁盘一致：本次保存确实覆盖了「当前」草稿 → 缓存可清。
     draftSettled: !advanced && !pending,
-    // 只有真实草稿推进才需要把缓存基线重置到刚落盘内容。
-    rebaseDraft: advanced,
+    // 草稿推进或未投影 DOM 输入都需把缓存基线重置到刚落盘内容。
+    rebaseDraft: advanced || pending,
     // 旧文本重绘只允许发生在草稿已落定时。
     redraw: !advanced && !pending,
     // 有新输入（含未投影）时保持未保存态，绝不呈现「已保存」。
