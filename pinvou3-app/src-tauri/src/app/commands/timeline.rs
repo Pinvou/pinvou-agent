@@ -31,26 +31,32 @@ pub async fn get_session_timeline(
     crate::features::sessions::validate_session_id(&session_id).map_err(|e| format!("{e:#}"))?;
     // 会话当前预约 epoch(有效预约):迟登记的作废条目(普通取消后再次发送,
     // 旧请求可能迟于新轮登记)不得按「最后一条开行」遮住仍在飞的有效轮
-    // (2026-11-27 review 指控 6)。epoch 在进入阻塞读之前解析一次;池查询
-    // 失败按无偏好处理,回落既有「最后一条开行」规则。
+    // (2026-11-27 review 指控 6)。池查询失败按无偏好处理,回落既有「最后一条
+    // 开行」规则。epoch 必须在 `spawn_blocking` 内、紧邻单次注册表快照之前
+    // 解析(PR #940 评审 13):在 spawn 之前解析会让 T1 收口 / T2 登记以 G2
+    // 注册时仍按旧 epoch G1 解析 preferred,得到 Unresolved 而不标 T2。
     //
     // 语义变化(round-4 m-22/F2 的接线修复):epoch 的解析结果以三态
     // (`PreferredLiveTurn`)传入可测主体,不再用 `and_then` 把「预约存在但
     // 注册表里没有对应登记」塌缩成 None —— 那会让读取面回落「最后一条
     // 开行」,正是指控 6 要击败的遮蔽规则。
-    let preferred_epoch = pool.current_turn_generation(&session_id);
+    let pool = pool.inner().clone();
     // 注册表快照在读完文件之后再取：start_turn 先登记再写行,若快照早于读文件,
     // 夹在两者之间登记的轮次会读到一条没有 live 标记的在飞行,直到下次刷新
     // 才自愈。先读文件后快照不会漏掉这一种;读文件期间刚收口的轮次只是这一次
-    // 不带 live,终态到达后前端本来就会重读。快照是一次 map 查找,不阻塞。
-    tokio::task::spawn_blocking(move || session_timeline_events(&session_id, preferred_epoch))
-        .await
-        .map_err(|error| format!("读取 session timeline 任务失败: {error}"))?
-        .map_err(|error| format!("读取 session timeline 失败: {error}"))
+    // 不带 live,终态到达后前端本来就会重读。`in_flight` 与 `preferred` 由
+    // `live_turn_snapshot` 在一次锁内成对取出,快照本身不阻塞。
+    tokio::task::spawn_blocking(move || {
+        let preferred_epoch = pool.current_turn_generation(&session_id);
+        session_timeline_events(&session_id, preferred_epoch)
+    })
+    .await
+    .map_err(|error| format!("读取 session timeline 任务失败: {error}"))?
+    .map_err(|error| format!("读取 session timeline 失败: {error}"))
 }
 
-/// `get_session_timeline` 的可测主体:命令包装它(解析有效预约 epoch 并在
-/// `spawn_blocking` 中调用,与 `delete_chat_session_cascade` 的注入形状一致
+/// `get_session_timeline` 的可测主体:命令包装它(在 `spawn_blocking` 内解析
+/// 有效预约 epoch 并调用,与 `delete_chat_session_cascade` 的注入形状一致
 /// —— Tauri `State` 无法在单测中构造;测试传 None 走既有「最后一条开行」
 /// 规则)。
 fn session_timeline_events(
@@ -58,9 +64,8 @@ fn session_timeline_events(
     preferred_epoch: Option<u64>,
 ) -> std::io::Result<Vec<crate::features::assistant::timing::TimelineEvent>> {
     crate::features::assistant::timing::read_timeline(session_id).map(|mut events| {
-        let in_flight = crate::features::assistant::timing::in_flight_turns(session_id);
-        let preferred =
-            crate::features::assistant::timing::preferred_live_turn(session_id, preferred_epoch);
+        let (in_flight, preferred) =
+            crate::features::assistant::timing::live_turn_snapshot(session_id, preferred_epoch);
         crate::features::assistant::timing::mark_live_open_turn(
             &mut events,
             &in_flight,
@@ -387,6 +392,55 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(tmp);
     }
+
+    #[test]
+    fn session_timeline_events_reads_live_views_via_single_snapshot_helper() {
+        let source = include_str!("timeline.rs");
+        let start = source
+            .find("fn session_timeline_events(")
+            .expect("session_timeline_events must exist");
+        let body = &source[start..];
+        let end = body
+            .find("\n}\n")
+            .expect("session_timeline_events must have a closing brace")
+            + 3;
+        let body = crate::platform::test_support::comment_filtered(&body[..end]);
+        assert!(
+            body.contains("live_turn_snapshot(session_id, preferred_epoch)"),
+            "session_timeline_events must consume the single-lock snapshot helper"
+        );
+        assert!(
+            !body.contains("in_flight_turns(") && !body.contains("preferred_live_turn("),
+            "session_timeline_events must not take two separate registry snapshots"
+        );
+    }
+
+    #[test]
+    fn session_timeline_events_marks_new_epoch_turn_after_old_turn_closed() {
+        let (_env_guard, _env_restore, tmp) = timing_home("new-epoch-after-close");
+        let sid = "session-new-epoch-after-close";
+
+        let t1 = crate::features::assistant::timing::start_turn_registered(sid, Some(1), false);
+        crate::features::assistant::timing::finish_turn_by_epoch(sid, 1, "Interrupted", None);
+        let t2 = crate::features::assistant::timing::start_turn_registered(sid, Some(2), false);
+
+        let events = super::session_timeline_events(sid, Some(2)).expect("timeline read");
+        let flagged: Vec<&str> = events
+            .iter()
+            .filter(|event| event.live)
+            .map(|event| event.turn_id.as_str())
+            .collect();
+        assert_eq!(flagged, vec![t2.as_str()]);
+        assert!(
+            events
+                .iter()
+                .filter(|event| event.turn_id == t1)
+                .all(|event| !event.live)
+        );
+
+        clear_session(sid);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
 }
 
 #[cfg(test)]
@@ -413,9 +467,16 @@ mod timeline_epoch_wiring_tests {
         .min()
         .map_or(body.len(), |offset| offset);
         let counted = crate::platform::test_support::comment_filtered(&body[..end]);
+        let spawn_at = counted
+            .find("tokio::task::spawn_blocking")
+            .expect("command must spawn a blocking task");
         let query_at = counted
             .find("pool.current_turn_generation(&session_id)")
             .expect("the command must query the pool's current generation");
+        assert!(
+            query_at > spawn_at,
+            "the preferred epoch must be queried inside the blocking task, not before spawn_blocking"
+        );
         let wire_at = counted[query_at..]
             .find("session_timeline_events(&session_id, preferred_epoch)")
             .expect("the resolved epoch must be passed into the measurable body");
