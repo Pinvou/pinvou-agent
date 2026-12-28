@@ -788,23 +788,40 @@ async fn call_voice_postprocess_model(
         &base_url,
         &wire_model,
     );
-    let mut request = crate::core::model_endpoint::with_opencode_session_header(
-        client.post(crate::core::model_endpoint::chat_completions_url(&base_url)),
-        &base_url,
-        bridge.opencode_conversation_key("voice-postprocess"),
-    );
-    // A keyless-declared endpoint receives no Authorization header at all —
-    // an empty `Bearer ` would contradict the toggle's "no credentials are
-    // sent" contract (keyed records keep the bearer; undeclared empty-key
-    // records keep the historical empty-bearer shape).
-    if !bridge.effective_model_declares_no_auth() {
-        request = request.bearer_auth(bridge.api_key());
-    }
-    let resp = request
-        .json(&body)
+    // Route preservation (P2 review): the primary route mirrors the engine's
+    // versioned join, and the pre-mirror unversioned `{base}/chat/completions`
+    // route stays reachable via one 404 retry — existing custom endpoints
+    // that only ever served the unversioned route keep working (same
+    // convention as the model-list probes' `models_probe_fallback_url`).
+    let primary_url = crate::core::model_endpoint::chat_completions_url(&base_url);
+    let fallback_url = crate::core::model_endpoint::chat_completions_fallback_url(&base_url);
+    let build_request = |url: &str| {
+        let mut request = crate::core::model_endpoint::with_opencode_session_header(
+            client.post(url),
+            &base_url,
+            bridge.opencode_conversation_key("voice-postprocess"),
+        );
+        // A keyless-declared endpoint receives no Authorization header at all —
+        // an empty `Bearer ` would contradict the toggle's "no credentials are
+        // sent" contract (keyed records keep the bearer; undeclared empty-key
+        // records keep the historical empty-bearer shape).
+        if !bridge.effective_model_declares_no_auth() {
+            request = request.bearer_auth(bridge.api_key());
+        }
+        request.json(&body)
+    };
+    let mut resp = build_request(&primary_url)
         .send()
         .await
         .context("post voice postprocess chat/completions")?;
+    if resp.status().as_u16() == 404 {
+        if let Some(fallback) = fallback_url.as_deref() {
+            resp = build_request(fallback)
+                .send()
+                .await
+                .context("post voice postprocess chat/completions")?;
+        }
+    }
     let mut resp = crate::core::model_endpoint::error_for_status_with_body(
         resp,
         "voice postprocess chat/completions status",
@@ -1992,5 +2009,59 @@ mod voice_postprocess_tests {
             err.to_string().contains("response stream interrupted"),
             "unexpected error: {err:#}"
         );
+    }
+
+    /// P2 review regression: an existing custom endpoint that serves ONLY the
+    /// unversioned `{base}/chat/completions` keeps serving voice postprocess —
+    /// the rewritten `/v1/chat/completions` 404s and the pre-mirror route is
+    /// retried once with the identical body/headers.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn call_voice_postprocess_model_falls_back_to_unversioned_route() {
+        use crate::core::model_endpoint::models_mock;
+
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ]);
+        for name in [
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ] {
+            // SAFETY: ENV_LOCK held by locked_env above; env writes are
+            // serialized against the other env-writing tests.
+            unsafe { std::env::remove_var(name) };
+        }
+
+        let ok = models_mock::spawn(&[
+            ("/v1/chat/completions", 404, "{}".into()),
+            (
+                "/chat/completions",
+                200,
+                r#"{"choices":[{"message":{"content":"legacy ok"}}]}"#.into(),
+            ),
+        ]);
+        let bridge = voice_test_bridge(&ok.base_url);
+        let (text, truncated) = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("unversioned-only endpoints keep serving voice postprocess");
+        assert_eq!(text, "legacy ok");
+        assert!(!truncated);
+        assert_eq!(ok.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(ok.hits_for("/chat/completions"), 1, "fallback leg once");
     }
 }

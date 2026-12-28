@@ -129,10 +129,19 @@ pub async fn probe_openai_models(base_url: &str) -> Option<OpenAiModelsProbe> {
     // Same consistency hardening as fetch_v1_models: gateway probes carry the
     // session-affinity header (feature-label key); no-op off-gateway. All
     // current callers are loopback-only, so this is latent-gap hardening.
-    let mut resp = with_opencode_session_header(client.get(url), base_url, "models-probe")
+    let mut resp = with_opencode_session_header(client.get(&url), base_url, "models-probe")
         .send()
         .await
         .ok()?;
+    // Route preservation: the unversioned original route keeps pre-mirror
+    // endpoints listing (see `models_probe_fallback_url`).
+    if resp.status().as_u16() == 404 {
+        let fallback = models_probe_fallback_url(base_url)?;
+        resp = with_opencode_session_header(client.get(fallback), base_url, "models-probe")
+            .send()
+            .await
+            .ok()?;
+    }
     if !resp.status().is_success() {
         return None;
     }
@@ -950,8 +959,50 @@ pub fn model_probe_transport_code(err: &reqwest::Error) -> (&'static str, String
 /// - explicit ports, trailing root dots, userinfo, query/fragment, and
 ///   uppercase paths all normalize for URL assembly here; exact-route semantic
 ///   classification still fails closed in the foundation predicates.
+///
+/// Route preservation (P2 review): the rewrite is the PRIMARY candidate only.
+/// When it moves the route (version-less bases), the original configured
+/// route stays reachable through [`models_probe_fallback_url`] — callers
+/// retry it once on 404 so existing custom endpoints that only serve an
+/// unversioned `/models` keep listing (the pre-mirror behavior), while
+/// versioned endpoints and bare official authorities (which answer the
+/// rewritten route) never pay a second request.
 pub fn models_probe_url(upstream: &str) -> String {
     versioned_api_url(upstream, "models")
+}
+
+/// The original configured route for `endpoint` on `base_url` — the naive
+/// join (`{base}/{endpoint}`, never inventing a version segment) that the
+/// probes and aux chat lanes used before the route-mirror rewrite. `Some`
+/// only when the engine-mirrored rewrite actually moved the route; equality
+/// cases (versioned bases, the Gemini `/v1beta/openai` surface) return `None`
+/// so callers never re-request the same URL twice.
+fn unversioned_route_fallback(base_url: &str, endpoint: &str) -> Option<String> {
+    let primary = versioned_api_url(base_url, endpoint);
+    let original = format!("{}/{endpoint}", base_url.trim().trim_end_matches('/'));
+    (primary != original).then_some(original)
+}
+
+/// Model-list fallback route for [`models_probe_url`]. Retry convention:
+/// once, on 404 only — a 404 is the one signal that the path itself is
+/// absent and another configured route may exist; a 405 says the path exists
+/// (wrong method), so the primary status is already informative and a second
+/// route could only launder it (pinned by the ladders' 405 rows). Auth
+/// failures are not helped by switching paths, and transport errors mean the
+/// host is unreachable.
+pub fn models_probe_fallback_url(base_url: &str) -> Option<String> {
+    unversioned_route_fallback(base_url, "models")
+}
+
+/// Chat fallback route for [`chat_completions_url`], same convention as
+/// [`models_probe_fallback_url`]: restores the unversioned
+/// `{base}/chat/completions` route the aux one-shot lanes (voice postprocess,
+/// model review, memory review, image capability probe) dialed before the
+/// route-mirror rewrite. A 404 on an existing route (e.g. OpenAI-style
+/// `model_not_found`) costs one extra request whose failure is surfaced
+/// instead — the configured route semantics win over request-count optimism.
+pub fn chat_completions_fallback_url(base_url: &str) -> Option<String> {
+    unversioned_route_fallback(base_url, "chat/completions")
 }
 
 /// Builds `{versioned base}/{endpoint}` mirroring the engine's
@@ -1724,8 +1775,11 @@ pub(crate) fn apply_anthropic_auth_headers(
 /// query/fragment bases, `api.kimi.com/coding`, and version-less local or
 /// OpenAI-compatible bases — get `/v1/chat/completions`; bases already ending
 /// in a version segment keep it; the Google `/v1beta/openai` base keeps its
-/// documented unversioned chat path. Exact-route semantic predicates remain
-/// fail-closed elsewhere; this helper only normalizes URL assembly.
+/// documented unversioned chat path. Route preservation: this is the PRIMARY
+/// route only — when the rewrite moves it, [`chat_completions_fallback_url`]
+/// exposes the original configured route for a one-shot 404 retry.
+/// Exact-route semantic predicates remain fail-closed elsewhere; this helper
+/// only normalizes URL assembly.
 pub fn chat_completions_url(base_url: &str) -> String {
     versioned_api_url(base_url, "chat/completions")
 }
@@ -3107,6 +3161,56 @@ pub(crate) mod tests {
         assert_eq!(
             models_probe_url("https://api.deepseek.com/beta"),
             "https://api.deepseek.com/v1/models"
+        );
+    }
+
+    /// Route preservation (P2 review): the fallback mirrors the naive
+    /// `{base}/{endpoint}` join exactly where the rewrite moved the route,
+    /// and is `None` wherever the primary already IS the original route, so
+    /// callers never re-request the same URL twice.
+    #[test]
+    fn route_fallback_urls_keep_the_original_configured_route() {
+        // Version-less bases: rewritten primary + original fallback.
+        assert_eq!(
+            models_probe_fallback_url("http://127.0.0.1:8000"),
+            Some("http://127.0.0.1:8000/models".to_string())
+        );
+        assert_eq!(
+            models_probe_fallback_url("https://gateway.example/custom"),
+            Some("https://gateway.example/custom/models".to_string())
+        );
+        // Whitespace and trailing slashes fold like the primary builder.
+        assert_eq!(
+            models_probe_fallback_url("  https://gateway.example/custom/  "),
+            Some("https://gateway.example/custom/models".to_string())
+        );
+        // Versioned bases keep their route: no second request.
+        assert_eq!(models_probe_fallback_url("http://127.0.0.1:8000/v1"), None);
+        assert_eq!(
+            models_probe_fallback_url("https://open.bigmodel.cn/api/paas/v4"),
+            None
+        );
+        assert_eq!(
+            models_probe_fallback_url("https://ark.cn-beijing.volces.com/api/v3/"),
+            None
+        );
+        // Gemini compat surface: the primary already is the original route.
+        assert_eq!(
+            models_probe_fallback_url("https://generativelanguage.googleapis.com/v1beta/openai/"),
+            None
+        );
+        // Chat endpoint variant mirrors the same rule.
+        assert_eq!(
+            chat_completions_fallback_url("http://127.0.0.1:9000/api"),
+            Some("http://127.0.0.1:9000/api/chat/completions".to_string())
+        );
+        assert_eq!(
+            chat_completions_fallback_url("https://api.moonshot.ai"),
+            Some("https://api.moonshot.ai/chat/completions".to_string())
+        );
+        assert_eq!(
+            chat_completions_fallback_url("https://api.moonshot.ai/v1"),
+            None
         );
     }
 
@@ -4512,6 +4616,47 @@ pub(crate) mod tests {
             mock.hits_for("/models"),
             0,
             "a /v1-shaped configured root has a single candidate, no fallback path"
+        );
+    }
+
+    /// P2 review regression: an endpoint that serves ONLY the unversioned
+    /// `{base}/models` keeps listing — the rewritten `/v1/models` 404s and
+    /// the original configured route (the pre-mirror request shape) is
+    /// retried once.
+    #[tokio::test]
+    async fn probe_openai_models_falls_back_to_unversioned_route() {
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 404, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"legacy"}]}"#.into()),
+        ]);
+        let probe = probe_openai_models(&mock.base_url)
+            .await
+            .expect("unversioned-only endpoints must still list");
+        assert_eq!(probe.models.len(), 1);
+        assert_eq!(probe.models[0].id, "legacy");
+        assert_eq!(
+            mock.hits_for("/v1/models"),
+            1,
+            "rewritten route tried first"
+        );
+        assert_eq!(mock.hits_for("/models"), 1, "original route retried once");
+    }
+
+    /// The versioned twin stays exact: a `/v1`-shaped base never grows a
+    /// second request when the rewritten route is the only candidate.
+    #[tokio::test]
+    async fn probe_openai_models_versioned_base_has_no_fallback_leg() {
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 404, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"shadow"}]}"#.into()),
+        ]);
+        let base = format!("{}/v1", mock.base_url);
+        assert!(probe_openai_models(&base).await.is_none());
+        assert_eq!(mock.hits_for("/v1/models"), 1);
+        assert_eq!(
+            mock.hits_for("/models"),
+            0,
+            "versioned bases must not take a fallback request"
         );
     }
 

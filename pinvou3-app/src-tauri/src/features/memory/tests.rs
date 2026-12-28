@@ -2078,6 +2078,40 @@ async fn send_memory_llm_request_posts_to_expected_chat_completions_paths() {
     }
 }
 
+/// P2 review regression: an existing custom endpoint that serves ONLY the
+/// unversioned `{base}/chat/completions` keeps serving the memory lane — the
+/// rewritten `/v1/chat/completions` 404s and the pre-mirror route is retried
+/// once with the identical body/headers.
+#[tokio::test]
+async fn send_memory_llm_request_falls_back_to_unversioned_route() {
+    use crate::core::model_endpoint::models_mock;
+
+    let mock = models_mock::spawn(&[
+        ("/v1/chat/completions", 404, "{}".into()),
+        (
+            "/chat/completions",
+            200,
+            r#"{"choices":[{"message":{"content":"{}"}}]}"#.into(),
+        ),
+    ]);
+    let bridge = FakeMemoryReviewModel {
+        base_url: mock.base_url.clone(),
+    };
+    let content = send_memory_llm_request(
+        &bridge,
+        "review",
+        "prompt",
+        "user",
+        100,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .expect("unversioned-only endpoints keep serving memory review");
+    assert_eq!(content, "{}");
+    assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+    assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
+}
+
 /// Wire-body parity for the memory lane: the shared helpers canonicalize the
 /// model, swap the token field on the engine's routes, and apply the exact
 /// paired K3/K3.1 low-tier shape.

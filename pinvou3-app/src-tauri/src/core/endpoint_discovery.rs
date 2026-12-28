@@ -38,9 +38,9 @@ use crate::core::model_context::{resolved_context_window, resolved_output_limit}
 use crate::core::model_endpoint::{
     LocalServerKind, apply_anthropic_auth_headers, apply_bearer, base_url_uses_local_or_private,
     cached_ollama_show_context, error_chain_looks_like_tls, is_anthropic_endpoint,
-    models_probe_url, parse_entry_output_limit, parse_ollama_tag_names, parse_positive_u32,
-    probe_lmstudio_models, probe_local_server_kind, probe_ollama_models, strip_v1_suffix,
-    with_opencode_session_header,
+    models_probe_fallback_url, models_probe_url, parse_entry_output_limit, parse_ollama_tag_names,
+    parse_positive_u32, probe_lmstudio_models, probe_local_server_kind, probe_ollama_models,
+    strip_v1_suffix, with_opencode_session_header,
 };
 use crate::platform::prefs::ModelPreset;
 
@@ -657,10 +657,23 @@ fn discovery_client() -> Option<reqwest::Client> {
 /// the engine's `versioned_base_url` rule (version-less bases gain `/v1`;
 /// versioned paths such as glm `/paas/v4` and Volcengine `/api/v3` keep their
 /// segment; the Gemini `/v1beta/openai` base is the documented unversioned
-/// exception). Local and remote share this function and use the same
-/// error-classification rules.
+/// exception). Route preservation (P2 review): when the rewrite moved the
+/// route, the original configured route is retried once on 404 (the one
+/// signal that the path itself is absent) so existing custom endpoints that
+/// only serve an unversioned `/models` keep listing (the pre-mirror
+/// behavior) — versioned endpoints and bare official authorities never take
+/// the extra leg, and a 405 (path exists, wrong method) keeps its own status
+/// instead of being laundered by a second route. Local and remote share this
+/// function and use the same error-classification rules.
 async fn ladder_openai(base_url: &str, api_key: Option<&str>, timeout: Duration) -> Terminal {
-    ladder_openai_url(&models_probe_url(base_url), base_url, api_key, timeout).await
+    let primary = models_probe_url(base_url);
+    let terminal = ladder_openai_url(&primary, base_url, api_key, timeout).await;
+    if let Terminal::Unsupported(Some(404)) = terminal {
+        if let Some(fallback) = models_probe_fallback_url(base_url) {
+            return ladder_openai_url(&fallback, base_url, api_key, timeout).await;
+        }
+    }
+    terminal
 }
 
 /// 指定完整列表地址的 OpenAI 兼容阶梯(base_url 仅用于网关亲和头判定)。
@@ -694,9 +707,9 @@ async fn ladder_openai_url(
 /// OpenAI-compatible ladder that short-circuits locally: `models_probe_url`
 /// already appends `/v1` to a version-less base per the engine's
 /// `versioned_base_url` rule (a bare local address such as
-/// `http://127.0.0.1:8000` dials `/v1/models` directly), so the old fallback
-/// leg — retrying `{base}/models` after a 404 and then `/v1/models` — is no
-/// longer needed.
+/// `http://127.0.0.1:8000` dials `/v1/models` directly), and the
+/// unversioned-route preservation leg lives in [`ladder_openai`] (shared with
+/// the remote lane), so this wrapper carries no extra retry of its own.
 async fn ladder_openai_local(base_url: &str, api_key: Option<&str>, timeout: Duration) -> Terminal {
     ladder_openai(base_url, api_key, timeout).await
 }
@@ -1173,6 +1186,32 @@ mod tests {
         assert_eq!(listing.status, ListingStatus::Listed);
         assert!(listing.models.is_empty());
         assert!(!listing.truncated);
+    }
+
+    /// P2 review regression: an existing custom endpoint that serves ONLY the
+    /// unversioned `{base}/models` keeps listing — the rewritten `/v1/models`
+    /// 404s and the original configured route (the ladder's pre-mirror first
+    /// request) is retried once. The loopback mock walks the local
+    /// short-circuit, so the kind probe's `fetch_v1_models` also walks both
+    /// candidates; both routes must have been requested, and the listing
+    /// itself comes from the fallback body.
+    #[tokio::test]
+    async fn unversioned_only_endpoint_keeps_listing_through_route_fallback() {
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 404, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"legacy"}]}"#.into()),
+        ]);
+        let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
+        assert_eq!(listing.status, ListingStatus::Listed);
+        assert_eq!(model_of(&listing, "legacy").id, "legacy");
+        assert!(
+            mock.hits_for("/v1/models") >= 1,
+            "the rewritten route is tried first"
+        );
+        assert!(
+            mock.hits_for("/models") >= 1,
+            "the original configured route stays reachable"
+        );
     }
 
     /// 自审补钉(round-1 fix wave):`max_context_length` 是 LM Studio 能力

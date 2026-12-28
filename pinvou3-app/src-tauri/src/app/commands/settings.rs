@@ -1221,8 +1221,9 @@ pub(crate) async fn probe_endpoint_models(
     .await)
 }
 
-/// 连接探测核心:GET models probe URL 验证服务可达与凭据可用。
-/// 复用方:设置页「测试连接」按钮。
+/// 连接探测核心:GET models probe URL 验证服务可达与凭据可用(版本化改写
+/// 落空 404 时按 `models_probe_fallback_url` 补一发原始路由,恢复仅服务
+/// 未版本化路由的存量端点)。复用方:设置页「测试连接」按钮。
 pub async fn probe_model_connection(
     base_url: &str,
     api_key: &str,
@@ -1242,6 +1243,11 @@ pub async fn probe_model_connection(
             );
         }
     };
+    // Route preservation (P2 review): the versioned rewrite must not orphan
+    // existing custom endpoints that only serve the unversioned `{base}/models`
+    // (their pre-mirror route); retry it once on 404.
+    let fallback_url = crate::core::model_endpoint::models_probe_fallback_url(base_url)
+        .and_then(|raw| reqwest::Url::parse(&raw).ok());
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
         // 禁用重定向(round-3 审 minor:与发现阶梯同一泄漏面):reqwest 跨源
@@ -1262,12 +1268,6 @@ pub async fn probe_model_connection(
             );
         }
     };
-    // Anthropic 官方端点用 x-api-key + anthropic-version,不接受 Bearer。
-    let is_anthropic = crate::core::model_endpoint::is_anthropic_api_url(&parsed_url);
-    // 成功 body 的列表形态用同一份已解析 URL 判定(anthropic 官方主机 /
-    // gemini 原生路径),不再二次解析。
-    let listing_shape = models_listing_shape(&parsed_url);
-    let mut req = client.get(parsed_url);
     let key = match resolve_probe_key(api_key, model_id, no_auth) {
         Ok(Some(key)) => key,
         Ok(None) => String::new(),
@@ -1281,49 +1281,66 @@ pub async fn probe_model_connection(
             );
         }
     };
-    if !key.trim().is_empty() {
-        if is_anthropic {
-            req = crate::core::model_endpoint::apply_anthropic_auth_headers(req, &key);
-        } else {
-            req = req.bearer_auth(key.trim());
-        }
-    }
-    let req =
-        crate::core::model_endpoint::with_opencode_session_header(req, base_url, "connection-test");
-    match req.send().await {
-        Ok(mut resp) => {
-            // 既有行为(状态阶梯、错误分类)原样保留;成功时额外做一次限长
-            // body 读取,把命中条目的自报长度接进结果(§2.4)。
-            let result = model_connection_http_result(resp.status());
-            if !result.ok {
-                return result;
-            }
-            // model_id 未解析出配置名(None / 未知 id / 空白):没有匹配
-            // 目标,连限长 body 读取都不必发生——富化读取只服务命中条目,
-            // 借用激活模型名字的回退被 configured_model_name 刻意拒绝。
-            // 与发现列表共用 core 的限长读取器(minor-11:同一 chunk 循环、
-            // 各自上限;全部 Err 一律折叠为「无事实」,探测结果不受影响)。
-            // fact_model 是解析出的配置名本身(round-3 审 M2):即使条目
-            // 未命中也回带,前端据此对齐表单模型与事实模型。
-            let configured = configured_model_name(model_id);
-            let facts = match configured.as_deref() {
-                Some(name) => {
-                    match crate::core::endpoint_discovery::read_json_body_bounded(
-                        &mut resp,
-                        CONNECTION_MODELS_BODY_CAP_BYTES,
-                    )
-                    .await
-                    {
-                        Ok(value) => connection_model_facts(&value, listing_shape, Some(name)),
-                        Err(_) => None,
-                    }
-                }
-                None => None,
+    // Anthropic 官方端点用 x-api-key + anthropic-version,不接受 Bearer。
+    // 鉴权与亲和头只随 base_url / key 走,主候选与回退路由共用同一装配。
+    let build_request = |request_url: reqwest::Url| {
+        let is_anthropic = crate::core::model_endpoint::is_anthropic_api_url(&request_url);
+        let mut req = client.get(request_url);
+        if !key.trim().is_empty() {
+            req = if is_anthropic {
+                crate::core::model_endpoint::apply_anthropic_auth_headers(req, &key)
+            } else {
+                req.bearer_auth(key.trim())
             };
-            attach_connection_model_facts(result, facts, configured)
         }
-        Err(e) => model_connection_error_result(&e),
+        crate::core::model_endpoint::with_opencode_session_header(req, base_url, "connection-test")
+    };
+    let mut request_url = parsed_url;
+    let mut resp = match build_request(request_url.clone()).send().await {
+        Ok(resp) => resp,
+        Err(e) => return model_connection_error_result(&e),
+    };
+    if resp.status().as_u16() == 404 {
+        if let Some(fallback) = fallback_url {
+            request_url = fallback;
+            resp = match build_request(request_url.clone()).send().await {
+                Ok(resp) => resp,
+                Err(e) => return model_connection_error_result(&e),
+            };
+        }
     }
+    // 成功 body 的列表形态用实际请求的 URL 判定(anthropic 官方主机 /
+    // gemini 原生路径),回退命中时即回退路由本身,不再二次解析。
+    let listing_shape = models_listing_shape(&request_url);
+    // 既有行为(状态阶梯、错误分类)原样保留;成功时额外做一次限长
+    // body 读取,把命中条目的自报长度接进结果(§2.4)。
+    let result = model_connection_http_result(resp.status());
+    if !result.ok {
+        return result;
+    }
+    // model_id 未解析出配置名(None / 未知 id / 空白):没有匹配
+    // 目标,连限长 body 读取都不必发生——富化读取只服务命中条目,
+    // 借用激活模型名字的回退被 configured_model_name 刻意拒绝。
+    // 与发现列表共用 core 的限长读取器(minor-11:同一 chunk 循环、
+    // 各自上限;全部 Err 一律折叠为「无事实」,探测结果不受影响)。
+    // fact_model 是解析出的配置名本身(round-3 审 M2):即使条目
+    // 未命中也回带,前端据此对齐表单模型与事实模型。
+    let configured = configured_model_name(model_id);
+    let facts = match configured.as_deref() {
+        Some(name) => {
+            match crate::core::endpoint_discovery::read_json_body_bounded(
+                &mut resp,
+                CONNECTION_MODELS_BODY_CAP_BYTES,
+            )
+            .await
+            {
+                Ok(value) => connection_model_facts(&value, listing_shape, Some(name)),
+                Err(_) => None,
+            }
+        }
+        None => None,
+    };
+    attach_connection_model_facts(result, facts, configured)
 }
 
 /// 配置模型的 wire 名(事实匹配目标):只按显式 `model_id` 解析已保存模型
@@ -1925,11 +1942,31 @@ fn image_probe_request_builder(
     key: &str,
     is_anthropic: bool,
 ) -> reqwest::RequestBuilder {
-    let url = image_probe_request_url(base_url_stripped, is_anthropic);
+    image_probe_request_builder_at(
+        client,
+        &image_probe_request_url(base_url_stripped, is_anthropic),
+        model,
+        base_url_stripped,
+        key,
+        is_anthropic,
+    )
+}
+
+/// URL-parameterized variant of [`image_probe_request_builder`]: the
+/// route-preservation retry re-enters with the original configured route
+/// while the payload/auth/affinity assembly stays identical.
+fn image_probe_request_builder_at(
+    client: &reqwest::Client,
+    url: &str,
+    model: &str,
+    base_url_stripped: &str,
+    key: &str,
+    is_anthropic: bool,
+) -> reqwest::RequestBuilder {
     if is_anthropic {
         return crate::core::model_endpoint::apply_anthropic_auth_headers(
             client
-                .post(&url)
+                .post(url)
                 .json(&image_capability_test_payload_anthropic(model)),
             key,
         );
@@ -1992,22 +2029,47 @@ async fn run_image_capability_probe_with_client(
             Err(e) => image_capability_transport_error(&e),
         };
     }
-    match req.send().await {
-        Ok(mut resp) => {
-            let status = resp.status();
-            let body = match crate::core::endpoint_discovery::read_text_body_bounded(
-                &mut resp,
-                IMAGE_CAPABILITY_BODY_CAP_BYTES,
+    // Route preservation (P2 review): the versioned rewrite must not orphan
+    // existing custom endpoints that only serve the unversioned
+    // `{base}/chat/completions` (their pre-mirror route); retry it once on
+    // 404. Anthropic keeps its always-`/v1/messages` contract (unchanged
+    // pre/post mirror), so no fallback leg exists there.
+    let fallback_url = (!is_anthropic)
+        .then(|| crate::core::model_endpoint::chat_completions_fallback_url(base_url_stripped))
+        .flatten();
+    let mut resp = match req.send().await {
+        Ok(resp) => resp,
+        Err(e) => return image_capability_transport_error(&e),
+    };
+    if resp.status().as_u16() == 404 {
+        if let Some(fallback) = fallback_url.as_deref() {
+            resp = match image_probe_request_builder_at(
+                client,
+                fallback,
+                model,
+                base_url_stripped,
+                key,
+                is_anthropic,
             )
+            .send()
             .await
             {
-                Ok(body) => body,
-                Err(fail) => return image_capability_body_read_error(status, fail),
+                Ok(resp) => resp,
+                Err(e) => return image_capability_transport_error(&e),
             };
-            classify_image_capability_http(status, &body)
         }
-        Err(e) => image_capability_transport_error(&e),
     }
+    let status = resp.status();
+    let body = match crate::core::endpoint_discovery::read_text_body_bounded(
+        &mut resp,
+        IMAGE_CAPABILITY_BODY_CAP_BYTES,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(fail) => return image_capability_body_read_error(status, fail),
+    };
+    classify_image_capability_http(status, &body)
 }
 
 /// Bound for the one-shot image-capability probe response body shared by the
@@ -2677,6 +2739,31 @@ mod tests {
             run_image_probe_arm(&anthropic_base, true, std::time::Duration::from_secs(2)).await;
         assert_eq!(result.status, "supported");
         assert!(result.verified);
+    }
+
+    /// P2 review regression: the image-capability probe must still reach an
+    /// existing custom endpoint that serves ONLY the unversioned
+    /// `{base}/chat/completions` — the rewritten `/v1/chat/completions` 404s
+    /// and the pre-mirror route is retried once (Anthropic keeps its
+    /// always-`/v1/messages` contract, so only the OpenAI arm has this leg).
+    #[tokio::test]
+    async fn image_probe_openai_arm_falls_back_to_unversioned_route() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn(&[
+            ("/v1/chat/completions", 404, "{}".into()),
+            (
+                "/chat/completions",
+                200,
+                r#"{"choices":[{"message":{"content":"red"}}]}"#.into(),
+            ),
+        ]);
+        let result =
+            run_image_probe_arm(&mock.base_url, false, std::time::Duration::from_secs(2)).await;
+        assert_eq!(result.status, "supported");
+        assert!(result.verified);
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
     }
 
     #[tokio::test]
@@ -4160,6 +4247,43 @@ mod tests {
             0,
             "Location 第二跳绝不发生"
         );
+    }
+
+    /// P2 review regression: the connection test must still reach an existing
+    /// custom endpoint that serves ONLY the unversioned `{base}/models` — the
+    /// rewritten `/v1/models` 404s and the original configured route (the
+    /// pre-mirror request shape) is retried once, keeping the 200 success.
+    #[tokio::test]
+    async fn connection_test_falls_back_to_unversioned_route() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 404, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"legacy-model"}]}"#.into()),
+        ]);
+        let result = probe_model_connection(&mock.base_url, "", None, false).await;
+        assert!(
+            result.ok,
+            "unversioned-only endpoints keep passing the connection test: {result:?}"
+        );
+        assert_eq!(mock.hits_for("/v1/models"), 1, "改写路由先试一次");
+        assert_eq!(mock.hits_for("/models"), 1, "原始路由只补一发");
+    }
+
+    /// 版本化 base 的镜像钉:改写路由即唯一候选,404 时绝不再长出第二请求。
+    #[tokio::test]
+    async fn connection_test_versioned_base_has_no_fallback_leg() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 404, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"shadow"}]}"#.into()),
+        ]);
+        let base = format!("{}/v1", mock.base_url);
+        let result = probe_model_connection(&base, "", None, false).await;
+        assert!(!result.ok);
+        assert_eq!(mock.hits_for("/v1/models"), 1);
+        assert_eq!(mock.hits_for("/models"), 0, "版本化 base 不补第二发请求");
     }
 
     // ---- §2.3: probe_endpoint_models 命令薄壳 ----

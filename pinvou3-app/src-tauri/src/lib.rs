@@ -48,7 +48,7 @@ pub mod model_probe {
     pub use crate::core::model_endpoint::{
         chat_completions_url, error_chain_looks_like_tls, is_anthropic_api_url,
         is_opencode_gateway_base_url, model_probe_http_code, model_probe_transport_code,
-        models_probe_url, opencode_session_id_for, strip_v1_suffix,
+        models_probe_fallback_url, models_probe_url, opencode_session_id_for, strip_v1_suffix,
     };
 }
 

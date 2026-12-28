@@ -2390,12 +2390,13 @@ fn connection_error_result(error: &reqwest::Error) -> ConnectionProbe {
 
 /// `models test <id>`: GET `models_probe_url(base_url)` with the saved credential
 /// (8s timeout; Anthropic official endpoints authenticate with x-api-key +
-/// anthropic-version). Request shape and auth split match the GUI "test
-/// connection" button exactly; the GUI-only part NOT reproduced is the
-/// success-path FACT ENRICHMENT (the GUI attaches the matched entry's
-/// context/output facts + fact_model to the result so its form can
-/// prefill — round-5 review m1: previously disclosed nowhere while the
-/// wording claimed "exactly").
+/// anthropic-version; the rewritten route's 404 retries the original
+/// configured route once, mirroring the GUI probe). Request shape and auth
+/// split match the GUI "test connection" button exactly; the GUI-only part
+/// NOT reproduced is the success-path FACT ENRICHMENT (the GUI attaches the
+/// matched entry's context/output facts + fact_model to the result so its
+/// form can prefill — round-5 review m1: previously disclosed nowhere while
+/// the wording claimed "exactly").
 fn test_connection<S: CredentialStore>(
     store: &S,
     id: &str,
@@ -2475,6 +2476,12 @@ fn run_connection_probe(base_url: &str, key: &str) -> ConnectionProbe {
                 };
             }
         };
+    // Route preservation (P2 review), mirroring the GUI `probe_model_connection`:
+    // the versioned rewrite must not orphan endpoints that only serve the
+    // unversioned `{base}/models` (their pre-mirror route); retry it once on
+    // 404.
+    let fallback_url = pinvou3_lib::model_probe::models_probe_fallback_url(base_url)
+        .and_then(|raw| reqwest::Url::parse(&raw).ok());
     let Some(client) = connection_client() else {
         return ConnectionProbe {
             ok: false,
@@ -2484,7 +2491,21 @@ fn run_connection_probe(base_url: &str, key: &str) -> ConnectionProbe {
         };
     };
     match connection_probe_request(client, &parsed_url, base_url, key).send() {
-        Ok(response) => connection_http_result(response.status()),
+        Ok(response) => {
+            let status = response.status();
+            if status.as_u16() == 404 {
+                return match fallback_url {
+                    Some(fallback) => {
+                        match connection_probe_request(client, &fallback, base_url, key).send() {
+                            Ok(response) => connection_http_result(response.status()),
+                            Err(error) => connection_error_result(&error),
+                        }
+                    }
+                    None => connection_http_result(status),
+                };
+            }
+            connection_http_result(status)
+        }
         Err(error) => connection_error_result(&error),
     }
 }
@@ -3974,16 +3995,32 @@ fn with_discovery_affinity(
     request
 }
 
-/// The OpenAI-compatible ladder: a single `GET` at `models_probe_url(base)`
+/// The OpenAI-compatible ladder: `GET` at `models_probe_url(base)`
 /// (version-less bases gain `/v1`; glm `/paas/v4`, Ark `/api/v3`, and the
 /// Gemini `/v1beta/openai` surface keep their paths), `{data}` or bare array
-/// accepted, entry cap 2000.
+/// accepted, entry cap 2000. Route preservation (P2 review): when the rewrite
+/// moved the route, the original configured route is retried once on 404 (the
+/// one signal that the path itself is absent) so existing custom endpoints
+/// that only serve an unversioned `/models` keep listing (the pre-mirror
+/// behavior, previously the FIRST request here); versioned endpoints and bare
+/// official authorities never take the extra leg, and a 405 (path exists,
+/// wrong method) keeps its own status instead of being laundered by a second
+/// route.
 fn discovery_openai_listing(base_url: &str, key: Option<&str>) -> EndpointModelsListing {
-    discovery_openai_listing_at(
+    let primary = discovery_openai_listing_at(
         &pinvou3_lib::model_probe::models_probe_url(base_url.trim()),
         base_url,
         key,
-    )
+    );
+    match (&primary.status, primary.http_status) {
+        (ListingStatus::Unsupported, Some(404)) => {
+            match pinvou3_lib::model_probe::models_probe_fallback_url(base_url.trim()) {
+                Some(fallback) => discovery_openai_listing_at(&fallback, base_url, key),
+                None => primary,
+            }
+        }
+        _ => primary,
+    }
 }
 
 /// URL-qualified variant: the gateway-affinity decision still keys on the
@@ -4017,8 +4054,10 @@ fn discovery_openai_listing_at(
 
 /// The local short-circuit's OpenAI-compatible ladder: `models_probe_url`
 /// already applies the engine's `versioned_base_url` rule, so bare local
-/// addresses dial `/v1/models` directly and the old `/models` 404 retry leg
-/// is gone (mirrors the GUI `ladder_openai_local`).
+/// addresses dial `/v1/models` directly, and the unversioned-route
+/// preservation leg lives in [`discovery_openai_listing`] (shared with the
+/// remote lanes), so this wrapper carries no extra retry of its own (mirrors
+/// the GUI `ladder_openai_local`).
 fn discovery_openai_listing_local(base_url: &str, key: Option<&str>) -> EndpointModelsListing {
     discovery_openai_listing(base_url, key)
 }
@@ -7622,6 +7661,26 @@ mod tests {
         );
     }
 
+    /// P2 review regression: `models test` must still reach an existing
+    /// custom endpoint that serves ONLY the unversioned `{base}/models` — the
+    /// rewritten `/v1/models` 404s and the original configured route (the
+    /// pre-mirror first request) is retried once, mirroring the GUI probe.
+    #[test]
+    fn run_connection_probe_falls_back_to_unversioned_route() {
+        let mock = spawn_probe_mock(&[
+            ("/v1/models", 404, "{}"),
+            ("/models", 200, r#"{"data":[{"id":"legacy-model"}]}"#),
+        ]);
+        let probe = run_connection_probe(&mock.base_url, "");
+        assert!(
+            probe.ok,
+            "unversioned-only endpoints keep passing the connection test"
+        );
+        assert_eq!(probe.http_status, Some(200));
+        assert_eq!(mock.hits_for("/v1/models"), 1, "rewritten route once");
+        assert_eq!(mock.hits_for("/models"), 1, "original route retried once");
+    }
+
     #[test]
     fn secret_for_storage_strips_the_whitespace_ci_secrets_carry() {
         assert_eq!(secret_for_storage("sk-abc123\n"), "sk-abc123");
@@ -9607,6 +9666,34 @@ mod tests {
         assert_eq!(listing.status, ListingStatus::Listed);
         assert_eq!(listing.models.len(), 1);
         assert_eq!(listing.models[0].context_window_tokens, Some(32768));
+    }
+
+    /// P2 review regression: an existing custom endpoint that serves ONLY the
+    /// unversioned `{base}/models` keeps listing — the rewritten `/v1/models`
+    /// 404s and the original configured route (the ladder's pre-mirror first
+    /// request) is retried once. The loopback mock walks the local
+    /// short-circuit, so the kind probe's `fetch_v1_models` also walks both
+    /// candidates; both routes must have been requested, and the listing
+    /// itself comes from the fallback body.
+    #[test]
+    fn discover_openai_falls_back_to_unversioned_route() {
+        let body = r#"{"data":[{"id":"legacy-model"}]}"#;
+        let (base, log) = spawn_discover_mock(&discover_routes(&[(
+            "/models",
+            vec![(200u16, body), (200, body)],
+        )]));
+        let listing = run_endpoint_discovery(&base, None, DiscoveryProtocol::OpenAiCompatible);
+        assert_eq!(listing.status, ListingStatus::Listed);
+        assert_eq!(listing.models.len(), 1);
+        assert_eq!(listing.models[0].id, "legacy-model");
+        assert!(
+            log.hits_for("/v1/models") >= 1,
+            "the rewritten route is tried first"
+        );
+        assert!(
+            log.hits_for("/models") >= 1,
+            "the original configured route stays reachable"
+        );
     }
 
     /// The error ladder, end to end through the mock: 401 → auth_required

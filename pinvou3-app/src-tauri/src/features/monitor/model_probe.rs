@@ -10,7 +10,8 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::core::model_endpoint::{
-    BOUNDED_JSON_BODY_CAP_BYTES, is_anthropic_endpoint, models_probe_url, strip_v1_suffix,
+    BOUNDED_JSON_BODY_CAP_BYTES, is_anthropic_endpoint, models_probe_fallback_url,
+    models_probe_url, strip_v1_suffix,
 };
 use crate::platform::credential_store::{CredentialStore, SystemCredentialStore};
 use crate::platform::prefs::{ModelPreset, SavedModel, UserPrefs};
@@ -323,23 +324,34 @@ async fn snapshot_for_model_config(
 
     // 1) /models 健康
     let models_url = models_probe_url(upstream);
-    let mut request = client.get(models_url).timeout(Duration::from_secs(3));
-    if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
-        if is_anthropic_endpoint(upstream) {
-            request = crate::core::model_endpoint::apply_anthropic_auth_headers(request, key);
-        } else {
-            request = request.bearer_auth(key);
+    // Route preservation (P2 review): the versioned rewrite must not mark a
+    // healthy unversioned-only endpoint offline; the original configured
+    // route is retried once on 404 (path absent; see `models_probe_fallback_url`).
+    let models_fallback_url = models_probe_fallback_url(upstream);
+    let build_models_request = |models_url: String| {
+        let mut request = client.get(models_url).timeout(Duration::from_secs(3));
+        if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+            if is_anthropic_endpoint(upstream) {
+                request = crate::core::model_endpoint::apply_anthropic_auth_headers(request, key);
+            } else {
+                request = request.bearer_auth(key);
+            }
         }
-    }
-    let request =
-        crate::core::model_endpoint::with_opencode_session_header(request, upstream, "model-probe");
+        crate::core::model_endpoint::with_opencode_session_header(request, upstream, "model-probe")
+    };
     // 免鉴权声明允许无凭据探测:声明即端点契约("无需鉴权"),远程端点同样
     // 可以裸探 /models 拿到真实健康态,而不是跳过后误报缺 key。
     let should_probe_models = target_kind == "local"
         || api_key.map(str::trim).is_some_and(|key| !key.is_empty())
         || declares_no_auth;
     let models_resp = if should_probe_models {
-        Some(request.send().await)
+        Some(match build_models_request(models_url).send().await {
+            Ok(r) if r.status().as_u16() == 404 => match models_fallback_url {
+                Some(fallback) => build_models_request(fallback).send().await,
+                None => Ok(r),
+            },
+            other => other,
+        })
     } else {
         None
     };

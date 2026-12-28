@@ -1036,23 +1036,40 @@ async fn model_review_with_client(
         max_tokens_field,
     );
     apply_review_thinking_controls(&mut body, api, preset, &base_url, &model_name);
-    // A keyless-declared endpoint receives no Authorization header at all —
-    // an empty `Bearer ` would contradict the toggle's "no credentials are
-    // sent" contract (keyed records keep the bearer; undeclared empty-key
-    // records keep the historical empty-bearer shape).
-    let mut request = client.post(url);
-    if !bridge.effective_model_declares_no_auth() {
-        request = request.bearer_auth(bridge.api_key());
+    // Route preservation (P2 review): the primary route mirrors the engine's
+    // versioned join, and the pre-mirror unversioned `{base}/chat/completions`
+    // route stays reachable via one 404 retry — existing custom endpoints
+    // that only ever served the unversioned route keep working (same
+    // convention as the model-list probes' `models_probe_fallback_url`).
+    let fallback_url = crate::core::model_endpoint::chat_completions_fallback_url(&base_url);
+    let build_request = |url: &str| {
+        // A keyless-declared endpoint receives no Authorization header at all —
+        // an empty `Bearer ` would contradict the toggle's "no credentials are
+        // sent" contract (keyed records keep the bearer; undeclared empty-key
+        // records keep the historical empty-bearer shape).
+        let mut request = client.post(url);
+        if !bridge.effective_model_declares_no_auth() {
+            request = request.bearer_auth(bridge.api_key());
+        }
+        crate::core::model_endpoint::with_opencode_session_header(
+            request,
+            &base_url,
+            bridge.opencode_conversation_key("model-review"),
+        )
+        .json(&body)
+    };
+    let mut resp = build_request(&url)
+        .send()
+        .await
+        .context("post chat/completions")?;
+    if resp.status().as_u16() == 404 {
+        if let Some(fallback) = fallback_url.as_deref() {
+            resp = build_request(fallback)
+                .send()
+                .await
+                .context("post chat/completions")?;
+        }
     }
-    let resp = crate::core::model_endpoint::with_opencode_session_header(
-        request,
-        &base_url,
-        bridge.opencode_conversation_key("model-review"),
-    )
-    .json(&body)
-    .send()
-    .await
-    .context("post chat/completions")?;
     let mut resp =
         crate::core::model_endpoint::error_for_status_with_body(resp, "chat/completions status")
             .await?;
@@ -6131,6 +6148,42 @@ mod tests {
             .await
             .expect("bounded review response parses");
         assert_eq!(review.trace, "ok");
+    }
+
+    /// P2 review regression: an existing custom endpoint that serves ONLY the
+    /// unversioned `{base}/chat/completions` keeps serving model review — the
+    /// rewritten `/v1/chat/completions` 404s and the pre-mirror route is
+    /// retried once with the identical body/headers.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn model_review_falls_back_to_unversioned_route() {
+        use crate::core::model_endpoint::models_mock;
+
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+            "CODEWHALE_MAX_OUTPUT_TOKENS",
+            "DEEPSEEK_MAX_OUTPUT_TOKENS",
+            "PINVOU3_MAX_OUTPUT_TOKENS",
+        ]);
+        clear_review_env();
+        let response = json!({
+            "choices": [{"message": {"content": r#"{"personas":[],"trace":"legacy"}"#}}]
+        })
+        .to_string();
+        let mock = models_mock::spawn(&[
+            ("/v1/chat/completions", 404, "{}".into()),
+            ("/chat/completions", 200, response),
+        ]);
+        let bridge = review_test_bridge(&mock.base_url);
+        let review = model_review(&bridge, "prompt", "user")
+            .await
+            .expect("unversioned-only endpoints keep serving model review");
+        assert_eq!(review.trace, "legacy");
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
     }
 
     #[tokio::test]

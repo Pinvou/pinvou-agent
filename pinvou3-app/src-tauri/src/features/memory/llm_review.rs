@@ -638,23 +638,40 @@ pub(super) async fn send_memory_llm_request(
         &base_url,
         &wire_model,
     );
-    // A keyless-declared endpoint receives no Authorization header at all —
-    // an empty `Bearer ` would contradict the toggle's "no credentials are
-    // sent" contract (keyed records keep the bearer; undeclared empty-key
-    // records keep the historical empty-bearer shape).
-    let mut request = client.post(url);
-    if !bridge.memory_declares_no_auth() {
-        request = request.bearer_auth(bridge.memory_api_key());
+    // Route preservation (P2 review): the primary route mirrors the engine's
+    // versioned join, and the pre-mirror unversioned `{base}/chat/completions`
+    // route stays reachable via one 404 retry — existing custom endpoints
+    // that only ever served the unversioned route keep working (same
+    // convention as the model-list probes' `models_probe_fallback_url`).
+    let fallback_url = crate::core::model_endpoint::chat_completions_fallback_url(&base_url);
+    let build_request = |url: &str| {
+        // A keyless-declared endpoint receives no Authorization header at all —
+        // an empty `Bearer ` would contradict the toggle's "no credentials are
+        // sent" contract (keyed records keep the bearer; undeclared empty-key
+        // records keep the historical empty-bearer shape).
+        let mut request = client.post(url);
+        if !bridge.memory_declares_no_auth() {
+            request = request.bearer_auth(bridge.memory_api_key());
+        }
+        crate::core::model_endpoint::with_opencode_session_header(
+            request,
+            &base_url,
+            &bridge.aux_conversation_key("memory-review"),
+        )
+        .json(&body)
+    };
+    let mut resp = build_request(&url)
+        .send()
+        .await
+        .with_context(|| format!("post memory {label} chat/completions"))?;
+    if resp.status().as_u16() == 404 {
+        if let Some(fallback) = fallback_url.as_deref() {
+            resp = build_request(fallback)
+                .send()
+                .await
+                .with_context(|| format!("post memory {label} chat/completions"))?;
+        }
     }
-    let resp = crate::core::model_endpoint::with_opencode_session_header(
-        request,
-        &base_url,
-        &bridge.aux_conversation_key("memory-review"),
-    )
-    .json(&body)
-    .send()
-    .await
-    .with_context(|| format!("post memory {label} chat/completions"))?;
     let mut resp = crate::core::model_endpoint::error_for_status_with_body(
         resp,
         &format!("memory {label} chat/completions status"),
