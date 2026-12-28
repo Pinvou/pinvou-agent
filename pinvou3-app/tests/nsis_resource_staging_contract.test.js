@@ -227,6 +227,19 @@ assert.doesNotMatch(
 assert.match(stageScript, /File \/a \/r/u);
 assert.match(stageScript, /!macro PINVOU_UNINSTALL_STAGED_RESOURCES/u);
 assert.match(stageScript, /function Get-StagedRelativeDirectories/u);
+const ordinalSortHelpers = stageScript.slice(
+  stageScript.indexOf("function Sort-NsisOrdinalStrings"),
+  stageScript.indexOf("function New-NsisResourceNullOverrides"),
+) + stageScript.slice(
+  stageScript.indexOf("function Get-NsisStagedRelativeFiles"),
+  stageScript.indexOf("function Get-StagedResourceBytes"),
+);
+assert.match(ordinalSortHelpers, /StringComparer\]::Ordinal/u);
+assert.doesNotMatch(
+  ordinalSortHelpers,
+  /Sort-Object/u,
+  "hook/manifest relative file and directory sorts must use StringComparer.Ordinal, not culture Sort-Object",
+);
 assert.match(stageScript, /Delete \/REBOOTOK/u);
 assert.match(stageScript, /RMDir \/REBOOTOK/u);
 assert.doesNotMatch(stageScript, /RMDir \/r/u);

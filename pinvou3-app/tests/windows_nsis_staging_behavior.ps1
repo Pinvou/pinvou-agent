@@ -337,6 +337,123 @@ try {
   Assert-True (-not [System.IO.File]::Exists((Get-StageExtendedPath $clearFileRoot))) "Clear-StagingTree must remove a read-only regular file pre-existing at the staging root"
   Clear-StagingTree -Path $clearFileRoot
 
+  # Ordinal hooks/manifest sort leg: culture Sort-Object (NLS and ICU alike)
+  # weighs '-' differently from ordinal UTF-16 code units, and word sort ties on
+  # case/punctuation. Hook Delete lines, depth-then-name RMDir lines, mapping
+  # inventories, and -ValidateOnly must all follow StringComparer.Ordinal.
+  $emptySorted = @(Sort-NsisOrdinalStrings -Values @())
+  $singleSorted = @(Sort-NsisOrdinalStrings -Values @("only"))
+  Assert-True ($emptySorted.Count -eq 0 -and $singleSorted.Count -eq 1 -and $singleSorted[0] -eq "only") "ordinal string sort must handle empty and single-element inputs"
+  $caseAndPunctSorted = @(Sort-NsisOrdinalStrings -Values @("a1", "A1", "_a", "-a", "coop", "co-op"))
+  Assert-True (($caseAndPunctSorted -join "`n") -ceq (@("-a", "A1", "_a", "a1", "co-op", "coop") -join "`n")) "ordinal string sort must break case/punctuation ties by code unit without culture folding, got: $($caseAndPunctSorted -join ', ')"
+
+  $ordTauri = Join-Path $fixtureRoot "ordinal\sandbox\src-tauri"
+  $ordScriptDir = Join-Path $ordTauri "packaging\windows\nsis\scripts"
+  New-Item -ItemType Directory -Path $ordScriptDir -Force | Out-Null
+  $ordScript = Join-Path $ordScriptDir "stage-resources.ps1"
+  Copy-Item -LiteralPath $stagingScriptPath -Destination $ordScript -Force
+  Copy-Item -LiteralPath (Join-Path $appRoot "src-tauri\packaging\windows\nsis\installer-hooks.nsh") -Destination (Join-Path $ordTauri "packaging\windows\nsis\installer-hooks.nsh") -Force
+
+  $ordRelease = Join-Path $ordTauri "target\release"
+  $ordStage = Join-Path $ordRelease "nsis-stage"
+  $ordResources = Join-Path $ordStage "resources"
+  $ordVcRedistDir = Join-Path $ordTauri "target\windows-runtime\nsis\vc_redist"
+  $ordMappingSource = "target/windows-runtime/stage/expanded/node/"
+  $ordSourceDir = Join-Path $ordTauri "target\windows-runtime\stage\expanded\node"
+  [void][System.IO.Directory]::CreateDirectory((Join-Path $ordResources "runtime"))
+  [void][System.IO.Directory]::CreateDirectory($ordVcRedistDir)
+  [void][System.IO.Directory]::CreateDirectory($ordSourceDir)
+  [System.IO.File]::WriteAllText((Join-Path $ordRelease "pinvou3-tauri.exe"), "stub")
+  [System.IO.File]::WriteAllText((Join-Path $ordVcRedistDir "VC_redist.x64.exe"), "stub")
+
+  $ordRelativePaths = @(
+    "runtime/A1/x.js",
+    "runtime/co-op/deep/a-b.txt",
+    "runtime/coop/deep/ab.txt",
+    "runtime/node/co-op",
+    "runtime/node/coop",
+    "runtime/node/index-browser.js",
+    "runtime/node/index.js",
+    "runtime/node/npm-cli.js",
+    "runtime/node/npm.cmd",
+    "runtime/node/npm.ps1"
+  )
+  foreach ($rel in $ordRelativePaths) {
+    $stagedLeaf = Join-Path $ordResources ($rel.Replace('/', '\'))
+    [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $stagedLeaf))
+    [System.IO.File]::WriteAllText($stagedLeaf, "x")
+  }
+  foreach ($leaf in @("co-op", "coop", "index-browser.js", "index.js", "npm-cli.js", "npm.cmd", "npm.ps1")) {
+    [System.IO.File]::WriteAllText((Join-Path $ordSourceDir $leaf), "x")
+  }
+  [void][System.IO.Directory]::CreateDirectory((Join-Path $ordResources "runtime\empty-dir"))
+
+  $stagingResourcesRoot = $ordResources
+  $baseInstallerHooksPath = Join-Path $ordTauri "packaging\windows\nsis\installer-hooks.nsh"
+  $ordMappingFiles = @(Get-NsisMappedSourceFiles -SourcePath $ordSourceDir -DestinationSpec "runtime/node")
+  $expectedMappedFiles = @(
+    "runtime/node/co-op",
+    "runtime/node/coop",
+    "runtime/node/index-browser.js",
+    "runtime/node/index.js",
+    "runtime/node/npm-cli.js",
+    "runtime/node/npm.cmd",
+    "runtime/node/npm.ps1"
+  )
+  Assert-True (($ordMappingFiles -join "`n") -ceq ($expectedMappedFiles -join "`n")) "Get-NsisMappedSourceFiles must sort mapped paths ordinally, got: $($ordMappingFiles -join ', ')"
+
+  $ordStagedFiles = @(Get-NsisStagedRelativeFiles)
+  Assert-True (($ordStagedFiles -join "`n") -ceq ($ordRelativePaths -join "`n")) "Get-NsisStagedRelativeFiles must sort staged paths ordinally (npm-cli.js before npm.cmd, co-op before coop), got: $($ordStagedFiles -join ', ')"
+
+  $expectedOrdDirs = @(
+    "runtime/co-op/deep",
+    "runtime/coop/deep",
+    "runtime/A1",
+    "runtime/co-op",
+    "runtime/coop",
+    "runtime/empty-dir",
+    "runtime/node",
+    "runtime"
+  )
+  $ordDirs = @(Get-StagedRelativeDirectories)
+  Assert-True (($ordDirs -join "`n") -ceq ($expectedOrdDirs -join "`n")) "Get-StagedRelativeDirectories must sort depth-descending then ordinal, got: $($ordDirs -join ', ')"
+
+  $ordManifest = [ordered]@{
+    schemaVersion = 3
+    generatedAtUtc = [DateTime]::UtcNow.ToString("o")
+    appVersion = "0.0.0-test"
+    mainBinary = "target/release/pinvou3-tauri.exe"
+    installerHooks = "target/release/nsis-stage/installer-hooks.nsh"
+    resourceFileCount = $ordStagedFiles.Count
+    resourceBytes = [long](Get-StagedResourceBytes)
+    mappings = @()
+    files = $ordStagedFiles
+  }
+  $ordRestFiles = @($ordStagedFiles | Where-Object { $expectedMappedFiles -cnotcontains $_ })
+  $ordManifest.mappings = @(
+    [ordered]@{ source = $ordMappingSource; files = $ordMappingFiles },
+    [ordered]@{ source = "assets/extra/"; files = $ordRestFiles }
+  )
+  Write-Utf8WithoutBom -Path (Join-Path $ordStage "manifest.json") -Content ($ordManifest | ConvertTo-Json -Depth 8)
+  $ordConfig = [ordered]@{
+    bundle = [ordered]@{
+      resources = [ordered]@{ $ordMappingSource = $null; "assets/extra/" = $null }
+      windows = [ordered]@{ nsis = [ordered]@{ installerHooks = "target/release/nsis-stage/installer-hooks.nsh" } }
+    }
+  }
+  Write-Utf8WithoutBom -Path (Join-Path $ordStage "tauri.nsis-stage.conf.json") -Content ($ordConfig | ConvertTo-Json -Depth 8)
+
+  $ordHooksPath = Join-Path $ordStage "installer-hooks.nsh"
+  Write-Utf8WithoutBom -Path $ordHooksPath -Content (New-StagingInstallerHooksContent -StagedResourceBytes (Get-StagedResourceBytes))
+  $ordHooksText = [System.IO.File]::ReadAllText($ordHooksPath, [System.Text.Encoding]::UTF8)
+  $ordDeleteLines = @($ordHooksText -split "`r?`n" | Where-Object { $_.StartsWith('  Delete /REBOOTOK ') } | ForEach-Object { $_.Substring('  Delete /REBOOTOK "$INSTDIR\'.Length).TrimEnd('"').Replace('\', '/') })
+  $ordRmdirLines = @($ordHooksText -split "`r?`n" | Where-Object { $_.StartsWith('  RMDir /REBOOTOK ') } | ForEach-Object { $_.Substring('  RMDir /REBOOTOK "$INSTDIR\'.Length).TrimEnd('"').Replace('\', '/') })
+  Assert-True (($ordDeleteLines -join "`n") -ceq ($ordRelativePaths -join "`n")) "hook Delete lines must follow ordinal order, got: $($ordDeleteLines -join ', ')"
+  Assert-True (($ordRmdirLines -join "`n") -ceq ($expectedOrdDirs -join "`n")) "hook RMDir lines must follow depth then ordinal order, got: $($ordRmdirLines -join ', ')"
+
+  $ordValidateOutput = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $ordScript -ValidateOnly
+  Assert-True ($LASTEXITCODE -eq 0) "stage-resources.ps1 -ValidateOnly must accept its own ordinal-sorted staging ($LASTEXITCODE): $ordValidateOutput"
+
   Write-Host "Windows NSIS staging behavior: ok"
 } finally {
   Clear-StagingTree -Path $fixtureRoot
