@@ -172,7 +172,7 @@ try {
     applyNativeChatEvent(lane, 'chat:delta', { session_id: SESSION_ID, text: 'Completed live answer' });
     applyNativeChatEvent(lane, 'chat:done', { session_id: SESSION_ID, status: 'Completed' });
     assert.equal(lane.timelineReadEpoch, 2);
-    const liveItemsBefore = lane.items.slice();
+    const liveItemsBefore = [...lane.items];
     const liveTimelineBefore = lane.timeline;
 
     // Every reread resolves with a stale pre-turn snapshot after another turn event bumped the epoch again.
@@ -229,7 +229,7 @@ try {
     applyNativeChatEvent(churnLane, 'chat:turn_started', { session_id: SESSION_ID, turn_id: 'turn-live' });
     applyNativeChatEvent(churnLane, 'chat:delta', { session_id: SESSION_ID, text: 'Completed live answer' });
     applyNativeChatEvent(churnLane, 'chat:done', { session_id: SESSION_ID, status: 'Completed' });
-    const warmItemsBefore = churnLane.items.slice();
+    const warmItemsBefore = [...churnLane.items];
     churnLane.timelineReadEpoch += 1;
     const epochAtStart = churnLane.timelineReadEpoch - 1;
     let churnCalls = 0;
