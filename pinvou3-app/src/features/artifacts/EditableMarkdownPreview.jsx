@@ -212,8 +212,9 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     pendingDomEditRef.current = false;
     setDraft(text);
     // 只登记未保存内容:纯磁盘文本(initialText===saved)不进缓存,面板
-    // 关闭期间的外部更新才不会被旧记录盖掉。
-    if (text !== saved) {
+    // 关闭期间的外部更新才不会被旧记录盖掉。还原 pendingHtml 时不登记普通
+    // 草稿,避免覆盖已有 pendingHtml 半边、把未投影 DOM 变成 stale text。
+    if (text !== saved && typeof initialPendingHtml !== 'string') {
       rememberMarkdownDraft(artifact?.path, text, saved);
     }
     setSaveState(text === saved ? 'idle' : 'dirty');
