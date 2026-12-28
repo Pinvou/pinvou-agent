@@ -138,6 +138,14 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         modelId: current ? current.id : null,
       });
       const [effortSaveError, setEffortSaveError] = useState('');
+      // 保存失败提示（effortSaveError）的可见性不得跟随所选模型：桥在拒绝
+      // 前会刷新模型列表（隔离拒绝的恢复刷新），若刷新后列表不再包含该会话
+      // 模型，推理档位控件整体消失，挂在控件内的提示就一并丢失（评审 P2）。
+      // 这里单独固化「控件是否渲染」的判定，供下方两处渲染分支共享：控件在
+      // 时提示保持原位置（控件块内）；控件不在时（所选模型消失/列表为空）
+      // 提示降级渲染在弹层内独立分支上，拒绝说明与恢复指引始终可达。
+      const reasoningControlsVisible = !!current
+        && (reasoningEffortTiers.length > 0 || isLocalCompatible || currentNoControlThinking);
       function setReasoningEffortForCurrent(tier) {
         if (!current) return;
         if (tier === reasoningEffortValue) return;
@@ -191,7 +199,11 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
             setEffortSaveError(refusalCopyFor(refusalCopy, code) || t.saveModelFailed);
           });
       }
-      if (!savedModels.length) return null;
+      // 空列表原本整体返回 null（无模型可选，选择器隐藏）；但保存拒绝到达前
+      // 桥可能刚把列表刷新为空（隔离拒绝的恢复刷新），此时返回 null 会把刚
+      // 设置的本地化拒绝提示一并抹掉——保留渲染，让提示随下方独立分支可见
+      // （评审 P2）。无错误时维持原行为：选择器照旧隐藏。
+      if (!savedModels.length && !effortSaveError) return null;
       function pick(id) {
         setOpen(false);
         setEffortSaveError('');
@@ -250,7 +262,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
                     </>
                   );
                 })()}
-                {current && (reasoningEffortTiers.length > 0 || isLocalCompatible || currentNoControlThinking) && (
+                {reasoningControlsVisible && (
                   <>
                     <div className="h-px bg-black/5 dark:bg-white/10 my-1.5 mx-2" />
                     <div className="px-3 pt-1 pb-1">
@@ -265,10 +277,15 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
                         noControlThinking={currentNoControlThinking}
                       />
                       {effortSaveError && (
-                        <div className="mt-1.5 text-[11px] leading-4 text-[#FF3B30] dark:text-[#FF6B6B]">{effortSaveError}</div>
+                        <div className="mt-1.5 text-[11px] leading-4 text-[#FF3B30] dark:text-[#FF6B6B]" data-testid="composer-effort-save-error">{effortSaveError}</div>
                       )}
                     </div>
                   </>
+                )}
+                {!reasoningControlsVisible && effortSaveError && (
+                  <div className="px-3 pt-1 pb-1">
+                    <div className="mt-1.5 text-[11px] leading-4 text-[#FF3B30] dark:text-[#FF6B6B]" data-testid="composer-effort-save-error">{effortSaveError}</div>
+                  </div>
                 )}
                 {canMultiAgent && (
                   <>
