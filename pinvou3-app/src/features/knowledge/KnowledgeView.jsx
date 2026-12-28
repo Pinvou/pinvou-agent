@@ -1775,6 +1775,27 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                     )}
                   </div>
                 )}
+                {/* Skipped-with-reason notice: a refused partial-over-complete
+                    reimport keeps the previous index and finishes with zero
+                    failures and empty partialWarnings, so without this block
+                    the refusal (and any other recorded skip reason) was
+                    invisible on a finished job. Standalone from the job panel
+                    below: that panel hides once running/resumable/failed are
+                    all cleared, which is exactly the finished-refusal shape. */}
+                {idx && Array.isArray(idx.skippedFiles) && idx.skippedFiles.length > 0 && (
+                  <div data-testid="kb-import-skipped-files" role="status" className="mb-3 rounded-xl border border-[#96600F]/30 bg-[#96600F]/10 px-4 py-3 text-[12px] text-[#96600F] dark:text-[#eab66f]">
+                    <div className="font-semibold">{t.kbSkippedFiles}</div>
+                    {idx.skippedFiles.map((file) => (
+                      <div key={file.itemId} className="mt-0.5">
+                        <span className="truncate font-medium" title={file.path}>{file.name}</span>
+                        <span className="ml-1" title={file.error}>{file.error}</span>
+                      </div>
+                    ))}
+                    {typeof idx.skippedFilesMore === 'number' && idx.skippedFilesMore > 0 && (
+                      <div className="mt-0.5">{t.kbImportPartialMore.replace('{count}', () => String(idx.skippedFilesMore))}</div>
+                    )}
+                  </div>
+                )}
                 {idx && (idx.running || idx.resumable || idx.failed > 0 || idx.skippedByExcluder > 0) && (
                   <div className={`mb-5 rounded-2xl border p-4 border-[#dfe3ee] bg-[#f8f9fd] dark:border-white/10 dark:bg-white/[0.04]`}>
                     <div className="flex flex-wrap items-start justify-between gap-3">

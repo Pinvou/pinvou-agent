@@ -34,10 +34,20 @@ use serde::{Deserialize, Serialize};
 /// 迁移不产生「duplicate column name」响亮失败；剩余的响亮失败只有
 /// BEGIN IMMEDIATE 的 busy 超时（另一位写者持锁超 5s），下一次打开重试即收敛。
 /// v6: `documents.parse_warnings` stores a JSON array of the current
-/// document's partial parse warnings (`[]` = complete index); it lives with
-/// the document row and is cleared when the document is deleted or fully
-/// re-indexed.
-const SCHEMA_VERSION: i64 = 6;
+/// document's partial parse warnings; it lives with the document row and is
+/// cleared when the document is deleted or fully re-indexed.
+///
+/// v7: `documents.parse_complete` is a three-state completeness marker
+/// (NULL = unknown, 1 = known complete, 0 = known partial). Empty
+/// `parse_warnings` must never be read as evidence of a complete index:
+/// the v6 migration stamped the column's `'[]'` default onto every
+/// pre-existing row, and older versions could persist partially indexed
+/// documents as `parsed` without any warning, so a migrated partial index
+/// used to masquerade as complete and its partial refresh was refused as a
+/// downgrade. The migration leaves the marker NULL (unknown) on every
+/// existing row — unknown is never treated as complete — and every parse
+/// write sets it definitively from then on.
+const SCHEMA_VERSION: i64 = 7;
 
 /// Whether a store at `version` may be deleted and rebuilt on open.
 ///
@@ -186,6 +196,10 @@ CREATE TABLE IF NOT EXISTS documents (
     n_chunks      INTEGER NOT NULL DEFAULT 0,
     parsed_at     INTEGER NOT NULL DEFAULT 0,
     parse_warnings TEXT NOT NULL DEFAULT '[]',
+    -- v7 三态完整性标记：NULL=未知（迁移来的旧行/尚未解析），1=已知完整，
+    -- 0=已知部分索引。空 parse_warnings 不能当完整证据（见 SCHEMA_VERSION v7 注），
+    -- 部分-覆盖-完整的降级守卫只认 parse_complete=1。
+    parse_complete INTEGER,
     UNIQUE(collection_id, path)
 );
 CREATE INDEX IF NOT EXISTS idx_docs_coll ON documents(collection_id);
@@ -643,6 +657,35 @@ impl Store {
                     w.execute_batch(
                         "ALTER TABLE documents \
                          ADD COLUMN parse_warnings TEXT NOT NULL DEFAULT '[]';",
+                    )?;
+                }
+                // v6 → v7: the completeness marker. No DEFAULT: every row the
+                // ALTER touches (pre-v7 stores, including rows the v6
+                // migration had just stamped with the `'[]'` default) reads
+                // back NULL = unknown. Backfilling from `parse_warnings` is
+                // deliberately not attempted: pre-v6 rows carry that default
+                // without ever being parsed under v6 semantics, so `'[]'` is
+                // not evidence of completeness and NULL is the only honest
+                // value. Every parse write from now on sets the marker
+                // definitively, and the partial-refresh guard
+                // (`ingest_import_item`) refuses only on marker=1.
+                let complete_column_present = {
+                    let mut stmt = w.prepare("PRAGMA table_info(documents)")?;
+                    let mut rows = stmt.query([])?;
+                    let mut found = false;
+                    while let Some(row) = rows.next()? {
+                        let name: String = row.get(1)?;
+                        if name.eq_ignore_ascii_case("parse_complete") {
+                            found = true;
+                            break;
+                        }
+                    }
+                    found
+                };
+                if !complete_column_present {
+                    w.execute_batch(
+                        "ALTER TABLE documents \
+                         ADD COLUMN parse_complete INTEGER;",
                     )?;
                 }
                 w.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
@@ -2905,7 +2948,7 @@ mod tests {
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(version, SCHEMA_VERSION);
-            assert_eq!(SCHEMA_VERSION, 6);
+            assert_eq!(SCHEMA_VERSION, 7);
             let default_json: String = store
                 .conn
                 .lock()
@@ -2938,7 +2981,62 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert_eq!(kept, "[\"skipped sheet\"]");
+    }
+
+    /// v7 migration (review P2, both reviewers): a pre-v7 store's parsed rows
+    /// must carry `parse_complete = NULL` (unknown) after migration. Older
+    /// versions could persist partially indexed documents as `parsed` without
+    /// warnings, and the v6 migration stamped the `'[]'` default onto every
+    /// existing row, so no value here is evidence of completeness — unknown
+    /// must stay unknown until a new parse write sets the marker.
+    #[test]
+    fn migration_leaves_legacy_parse_completeness_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("knowledge-v6.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE documents (
+                    id INTEGER PRIMARY KEY,
+                    collection_id INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    ext TEXT,
+                    mtime INTEGER NOT NULL DEFAULT 0,
+                    size INTEGER NOT NULL DEFAULT 0,
+                    parse_status TEXT NOT NULL DEFAULT 'pending',
+                    n_chunks INTEGER NOT NULL DEFAULT 0,
+                    parsed_at INTEGER NOT NULL DEFAULT 0,
+                    parse_warnings TEXT NOT NULL DEFAULT '[]',
+                    UNIQUE(collection_id, path)
+                 );
+                 INSERT INTO documents(id,collection_id,path,name,ext,parse_status,n_chunks,parsed_at)
+                 VALUES(11,7,'/tmp/legacy.md','legacy.md','md','parsed',2,42);
+                 PRAGMA user_version=6;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).expect("v6 store must migrate in place to v7");
+        let conn = store.conn.lock();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 7);
+        let (complete, warnings): (Option<i64>, String) = conn
+            .query_row(
+                "SELECT parse_complete,parse_warnings FROM documents WHERE id=11",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            complete, None,
+            "a migrated legacy row must read as completeness-unknown, never complete"
+        );
+        // The `'[]'` default that rode in with the v6 migration is exactly
+        // what must NOT be mistaken for evidence; pin both columns together.
+        assert_eq!(warnings, "[]");
     }
 }

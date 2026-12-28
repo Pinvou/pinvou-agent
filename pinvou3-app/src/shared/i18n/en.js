@@ -1077,6 +1077,7 @@ Object.assign(dictEn, {
   remoteKbUploadPartial:'Partial index', remoteKbReplacedPartial:'Document updated, but some content could not be read; the index is partial',
   remoteKbUploadPartialSummary:'Partial: {count}', remoteKbUploadSuccess:'Uploaded: {count}', remoteKbUploadExistingSummary:'Already exists: {count}', remoteKbUploadProcessingSummary:'Processing: {count}', remoteKbUploadFailedSummary:'Failed: {count}',
   kbImportPartialTitle: 'Some files were only partially indexed', kbImportPartialMore: '…and {count} more',
+  kbSkippedFiles: 'Skipped files (previous index kept where the replacement was refused)',
   remoteKbFolderSummary:'{count} documents found', remoteKbFolderSkipped:'{count} skipped', remoteKbFolderEmpty:'No supported documents were found in this folder', remoteKbFolderLimitExceeded:'A folder import can contain at most 10,000 documents',
 });
 

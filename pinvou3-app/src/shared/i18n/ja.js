@@ -1079,6 +1079,7 @@ Object.assign(dictJa, {
   remoteKbUploadPartial:'部分索引', remoteKbReplacedPartial:'文書を更新しましたが、一部の内容を読み取れず、索引が不完全です',
   remoteKbUploadPartialSummary:'部分索引: {count}', remoteKbUploadSuccess:'アップロード: {count}', remoteKbUploadExistingSummary:'登録済み: {count}', remoteKbUploadProcessingSummary:'処理中: {count}', remoteKbUploadFailedSummary:'失敗: {count}',
   kbImportPartialTitle: '一部のファイルのみ部分索引されました', kbImportPartialMore: '…ほか {count} 件',
+  kbSkippedFiles: 'スキップされたファイル（拒否された置き換えでは既存の索引を保持）',
   remoteKbFolderSummary:'{count} 件の文書を検出', remoteKbFolderSkipped:'{count} 件をスキップ', remoteKbFolderEmpty:'インポート可能な文書がありません', remoteKbFolderLimitExceeded:'1 回のフォルダインポートは 10,000 件までです',
 });
 

@@ -2378,6 +2378,20 @@ fn render_index_state(state: &IndexState) -> String {
             state.skipped_by_excluder
         ));
     }
+    // Round-1061 review P2: a refused partial-over-complete reimport keeps
+    // the previous index and finishes with zero failures, so without these
+    // lines the refusal was invisible on the human surface. JSON always
+    // carries `skippedFiles`/`skippedFilesMore`.
+    for file in &state.skipped_files {
+        lines.push(format!(
+            "skipped: {} — {}",
+            crate::support::collapse_control_characters(&file.name),
+            crate::support::collapse_control_characters(&file.error),
+        ));
+    }
+    if state.skipped_files_more > 0 {
+        lines.push(format!("skipped: …and {} more", state.skipped_files_more));
+    }
     if let Some(path) = &state.current_path {
         // The path originates from DB import rows (a Unix filename may
         // legally carry tab/newline/ESC): collapse it like every other

@@ -562,7 +562,9 @@ impl L1Store {
         tx.commit()
     }
 
-    /// 仅测试夹具使用；生产状态迁移在导入事务内完成。
+    /// 仅测试夹具使用；生产状态迁移在导入事务内完成。夹具不写 parse_complete：
+    /// 该行保持 NULL（未知），部分-覆盖-完整的降级守卫对未知不拒绝——需要
+    /// 「已知完整」夹具的测试请走 run_one_import 的真实写入路径。
     #[cfg(test)]
     fn set_doc_status(&self, doc_id: i64, status: &str, n_chunks: usize) {
         let _ = self.conn.lock().execute(
@@ -635,7 +637,7 @@ impl L1Store {
                 // 重导同一路径但新内容为空/不可解析时，旧正式块必须与 skipped 状态原子清除，
                 // 否则检索仍会命中已经不存在的旧内容。
                 tx.execute("DELETE FROM chunks WHERE document_id=?1", params![doc_id])?;
-                tx.execute("UPDATE documents SET parse_status='skipped',n_chunks=0,parsed_at=?2,parse_warnings='[]' WHERE id=?1", params![doc_id, now()])?;
+                tx.execute("UPDATE documents SET parse_status='skipped',n_chunks=0,parsed_at=?2,parse_warnings='[]',parse_complete=1 WHERE id=?1", params![doc_id, now()])?;
                 tx.execute(
                     "UPDATE knowledge_import_items SET state='skipped',error=?3,total_chunks=0,completed_chunks=0,updated_at=?4 WHERE id=?1 AND job_id=?2 AND state='running'",
                     params![item_id, job_id, warning, now()],
@@ -808,17 +810,25 @@ impl L1Store {
             if staged != chunks.len() as i64 {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let prior: Option<(String, String)> = tx
+            let prior: Option<(String, Option<i64>)> = tx
                 .query_row(
-                    "SELECT parse_status,COALESCE(parse_warnings,'') FROM documents \
+                    "SELECT parse_status,parse_complete FROM documents \
                      WHERE collection_id=?1 AND path=?2",
                     params![collection_id, path_str],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let downgrades_complete = prior.as_ref().is_some_and(|(status, warnings)| {
-                status == "parsed" && (warnings.trim().is_empty() || warnings.trim() == "[]")
-            });
+            // Completeness is the explicit v7 marker, never inferred from
+            // empty `parse_warnings`: the v6 migration stamped `'[]'` onto
+            // every pre-existing row and older versions could persist
+            // partially indexed documents as `parsed` without warnings, so
+            // empty warnings are not evidence. NULL (migrated legacy row, or
+            // a row not yet written by a v7 parse) means UNKNOWN — the guard
+            // must not fire on it, letting the refresh proceed and re-
+            // establish the row's true completeness.
+            let downgrades_complete = prior
+                .as_ref()
+                .is_some_and(|(status, complete)| status == "parsed" && *complete == Some(1));
             if !partial_warnings.is_empty() && downgrades_complete {
                 // Keep the complete prior index and its chunks intact; record
                 // the refusal on the import item as skipped (not failed).
@@ -859,8 +869,14 @@ impl L1Store {
                 params![job_id, item_id, doc_id, collection_id],
             )?;
             tx.execute(
-                "UPDATE documents SET parse_status='parsed',n_chunks=?2,parsed_at=?3,parse_warnings=?4 WHERE id=?1",
-                params![doc_id, chunks.len() as i64, now(), parse_warnings_json],
+                "UPDATE documents SET parse_status='parsed',n_chunks=?2,parsed_at=?3,parse_warnings=?4,parse_complete=?5 WHERE id=?1",
+                params![
+                    doc_id,
+                    chunks.len() as i64,
+                    now(),
+                    parse_warnings_json,
+                    if partial_warnings.is_empty() { 1 } else { 0 },
+                ],
             )?;
             tx.execute(
                 "UPDATE knowledge_import_items SET state='completed',completed_chunks=total_chunks,error=NULL,updated_at=?2 WHERE id=?1",
@@ -2298,15 +2314,19 @@ mod tests {
         assert!(matches!(out1, ImportIngestOutcome::Completed));
         j1.finish(&j1_id).unwrap();
 
-        let (doc_id, prior_n_chunks): (i64, i64) = l1
+        let (doc_id, prior_n_chunks, prior_complete): (i64, i64, i64) = l1
             .conn
             .lock()
             .query_row(
-                "SELECT id,n_chunks FROM documents WHERE path=?1",
+                "SELECT id,n_chunks,parse_complete FROM documents WHERE path=?1",
                 params![file.to_string_lossy().as_ref()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
+        assert_eq!(
+            prior_complete, 1,
+            "a completed import with empty warnings must stamp parse_complete=1"
+        );
         let prior_chunks: Vec<(i64, String)> = {
             let conn = l1.conn.lock();
             let mut stmt = conn
@@ -2368,6 +2388,23 @@ mod tests {
         assert_eq!(refused_state.failed, 0);
         assert!(refused_state.failed_files.is_empty());
         assert!(refused_state.partial_warnings.is_empty());
+        // Round-1061 review P2: the finished state itself must carry the
+        // refusal — before `skipped_files` existed, this job read as a clean
+        // `done` (zero failures, empty warnings) while search kept serving
+        // the preserved previous index.
+        assert_eq!(refused_state.skipped_files.len(), 1, "{refused_state:?}");
+        assert_eq!(refused_state.skipped_files[0].item_id, item2);
+        assert!(
+            refused_state.skipped_files[0]
+                .error
+                .contains("complete index")
+        );
+        assert_eq!(refused_state.skipped_files_more, 0);
+        // The wire keeps the camelCase field names the GUI reads.
+        let wire = serde_json::to_value(&refused_state).unwrap();
+        assert!(wire.get("skippedFiles").is_some());
+        assert!(wire.get("skippedFilesMore").is_some());
+        assert!(wire.get("skipped_files").is_none());
 
         // Partial over missing: allowed and recorded on documents.
         let other = dir.path().join("other-partial.xlsx");
@@ -2381,11 +2418,145 @@ mod tests {
         j3.finish(&j3_id).unwrap();
         assert_ne!(doc_parse_warnings(&l1, &other), "[]");
         assert_eq!(jobs.state(&j3_id).unwrap().partial_warnings.len(), 1);
+        let partial_complete: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT parse_complete FROM documents WHERE path=?1",
+                params![other.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            partial_complete, 0,
+            "a partial parse must stamp parse_complete=0, not leave it unknown"
+        );
 
         // Partial over prior partial: allowed to update.
         let (j4, j4_id, _, out4) = run_one_import(&l1, cid, &other);
         assert!(matches!(out4, ImportIngestOutcome::Completed));
         j4.finish(&j4_id).unwrap();
         assert_eq!(j4.state(&j4_id).unwrap().partial_warnings.len(), 1);
+    }
+
+    /// Round-1061 review P2 (both reviewers): a migrated legacy row whose
+    /// completeness is UNKNOWN must not trigger the partial-refresh refusal.
+    /// Older versions could persist partially indexed documents as `parsed`
+    /// without retaining warnings, and the v6 migration stamped the `'[]'`
+    /// default onto every pre-existing row — so "parsed with empty warnings"
+    /// used to masquerade as a complete index and the refresh that would fix
+    /// it was refused as a downgrade. With the v7 marker the guard only
+    /// refuses on `parse_complete = 1`; NULL lets the refresh proceed and
+    /// re-establish the row's true (partial) state.
+    #[test]
+    fn partial_refresh_proceeds_on_a_legacy_row_of_unknown_completeness() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("knowledge-legacy.db");
+        {
+            // Pre-v6 store shape: documents WITHOUT parse_warnings and
+            // parse_complete; `Store::open` migrates in place and creates the
+            // remaining tables (same fixture shape as the store.rs v5 test).
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE documents (
+                    id INTEGER PRIMARY KEY,
+                    collection_id INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    ext TEXT,
+                    mtime INTEGER NOT NULL DEFAULT 0,
+                    size INTEGER NOT NULL DEFAULT 0,
+                    parse_status TEXT NOT NULL DEFAULT 'pending',
+                    n_chunks INTEGER NOT NULL DEFAULT 0,
+                    parsed_at INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(collection_id, path)
+                 );
+                 PRAGMA user_version=5;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        let l1 = L1Store::new(store.conn_arc());
+        let cid = l1.create_collection("legacy-partial", None, None).unwrap();
+        let file = dir.path().join("legacy.xlsx");
+        fs::write(
+            &file,
+            crate::features::files::file_ingest::partial_workbook_fixture_bytes(),
+        )
+        .unwrap();
+        // The legacy hazard, spelled out the way an old version could have
+        // persisted it: `parsed` + chunks, no warnings retained, and (after
+        // the migration) a NULL completeness marker.
+        l1.conn.lock().execute(
+            "INSERT INTO documents(collection_id,path,name,ext,size,mtime,parse_status,n_chunks,parsed_at) \
+             VALUES(?1,?2,'legacy.xlsx','xlsx',10,0,'parsed',2,123)",
+            params![cid, file.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let doc_id: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT id FROM documents WHERE collection_id=?1 AND path=?2",
+                params![cid, file.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        {
+            let conn = l1.conn.lock();
+            conn.execute(
+                "INSERT INTO chunks(document_id,collection_id,ord,text,n_tokens) \
+                 VALUES(?1,?2,0,'旧的完整内容',5)",
+                params![doc_id, cid],
+            )
+            .unwrap();
+        }
+        let complete_before: Option<i64> = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT parse_complete FROM documents WHERE id=?1",
+                params![doc_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            complete_before, None,
+            "the migrated legacy row must read completeness-unknown"
+        );
+
+        let (jobs, job_id, _, outcome) = run_one_import(&l1, cid, &file);
+        assert!(
+            matches!(outcome, ImportIngestOutcome::Completed),
+            "a partial refresh must proceed on an unknown-completeness row, not be refused"
+        );
+        jobs.finish(&job_id).unwrap();
+        assert_ne!(doc_parse_warnings(&l1, &file), "[]");
+        let complete_after: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT parse_complete FROM documents WHERE id=?1",
+                params![doc_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            complete_after, 0,
+            "the refresh must re-establish the marker as partial"
+        );
+        let old_text_gone: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE document_id=?1 AND text='旧的完整内容'",
+                params![doc_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            old_text_gone, 0,
+            "the refresh must actually replace the legacy index"
+        );
     }
 }
