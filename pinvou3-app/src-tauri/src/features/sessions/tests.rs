@@ -6186,6 +6186,114 @@ fn session_record_missing_distinguishes_absent_from_present() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn session_symlink_records_fail_loudly_for_missing_and_kind() {
+    let (store, _g) = isolated_store();
+    let target_session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create target chat");
+    let target_path = store
+        .manager
+        .sessions_dir()
+        .join(format!("{}.json", target_session.metadata.id));
+
+    let dangling_id = "dangling-symlink-record";
+    let dangling_path = store
+        .manager
+        .sessions_dir()
+        .join(format!("{dangling_id}.json"));
+    std::os::unix::fs::symlink(
+        store.manager.sessions_dir().join("absent-target.json"),
+        &dangling_path,
+    )
+    .expect("create dangling symlink");
+    assert!(
+        store.session_record_missing(dangling_id).is_err(),
+        "a dangling symlink at the record path must fail loudly, not read as missing"
+    );
+    assert!(
+        store.session_kind(dangling_id).is_err(),
+        "a dangling symlink is not a local chat record"
+    );
+
+    let link_id = "linked-symlink-record";
+    let link_path = store.manager.sessions_dir().join(format!("{link_id}.json"));
+    std::os::unix::fs::symlink(&target_path, &link_path).expect("create symlink to valid record");
+    assert!(
+        store.session_record_missing(link_id).is_err(),
+        "a symlink to a regular record must fail loudly, not count as a regular file"
+    );
+    assert!(
+        store.session_kind(link_id).is_err(),
+        "session_kind must not follow a symlink to a chat record"
+    );
+    assert!(
+        matches!(
+            store.session_kind(&target_session.metadata.id),
+            Ok(SessionKind::Chat)
+        ),
+        "the real regular record itself remains a normal chat"
+    );
+}
+
+#[test]
+fn model_sidecar_clear_and_purge_prune_requested_preserved_entries() {
+    let (store, _g) = isolated_store();
+    let file = paths::sessions_root().join("_session_models.json");
+    std::fs::write(
+        &file,
+        r#"{
+            "clear-shapeless": {"note":"no-id"},
+            "purge-shapeless": {"source":"ACCOUNT_PLATFORM"},
+            "target-normal": {"source":"LOCAL_CONFIG","saved_model_id":"m-target"},
+            "keep-shapeless": {"source":"ACCOUNT_PLATFORM"},
+            "keep-unknown": {"source":"ACCOUNT_PLATFORM","saved_model_id":"m-keep"},
+            "keep-normal": {"source":"LOCAL_CONFIG","saved_model_id":"m-keep-normal"}
+        }"#,
+    )
+    .expect("seed model sidecar with preserved entries");
+
+    store
+        .set_session_model_id("clear-shapeless", None)
+        .expect("clear shapeless binding");
+    store.purge_session_side_maps(&["purge-shapeless".to_string(), "target-normal".to_string()]);
+
+    let after_first: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&file).expect("read model sidecar after clear/purge"),
+    )
+    .expect("valid sidecar JSON");
+    for removed in ["clear-shapeless", "purge-shapeless", "target-normal"] {
+        assert!(
+            after_first.get(removed).is_none(),
+            "requested id {removed} must leave the model sidecar: {after_first}"
+        );
+    }
+    assert_eq!(
+        after_first["keep-shapeless"]["source"], "ACCOUNT_PLATFORM",
+        "unrequested shapeless preserved entry must stay verbatim"
+    );
+    assert_eq!(
+        after_first["keep-unknown"]["saved_model_id"], "m-keep",
+        "unrequested unknown-source preserved entry must stay verbatim"
+    );
+    assert_eq!(
+        after_first["keep-normal"]["saved_model_id"], "m-keep-normal",
+        "unrequested normal entry must survive"
+    );
+
+    let first_bytes = std::fs::read(&file).expect("read sidecar bytes");
+    store
+        .set_session_model_id("clear-shapeless", None)
+        .expect("repeat clear is idempotent");
+    store.purge_session_side_maps(&["purge-shapeless".to_string(), "target-normal".to_string()]);
+    assert_eq!(
+        std::fs::read(&file).expect("re-read sidecar bytes"),
+        first_bytes,
+        "repeated clear/purge of already-removed ids must not rewrite the file"
+    );
+}
+
 /// round-7 review T-1: a parse failure on a READABLE model sidecar must fall
 /// to the boot-time cache — the reader's docstring promises "a stale answer
 /// still beats inventing an absence", and the only alternative reading
