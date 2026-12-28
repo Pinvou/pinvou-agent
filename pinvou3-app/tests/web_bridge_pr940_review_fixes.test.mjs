@@ -87,6 +87,10 @@ function scenePublisher() {
     value: sceneApi.stripScheduledTaskGuidePrefix,
     enumerable: false,
   });
+  Object.defineProperty(publisher, 'sceneDisplayBody', {
+    value: sceneApi.sceneDisplayBody,
+    enumerable: false,
+  });
   return publisher;
 }
 
@@ -98,6 +102,7 @@ const {
   createPptDesignMessageMeta,
 } = await import('../src/features/chat/work-scene-routes.js');
 const { createVisualPosterMessageMeta } = await import('../src/features/chat/visual-poster-scene.js');
+const { createPersonalWorkbenchMessageMeta } = await import('../src/features/chat/personal-workbench-scene.js');
 const { SCENE_ATTACHMENT_PROMPT_COPY, markSceneComposerBody } = await import('../src/shared/scene-attachment-prompt-copy.js');
 
 test('functionSlice bounds functions exactly and tolerates strings/comments/CRLF', () => {
@@ -179,7 +184,7 @@ test('mergeHydratedChatItems drops start=-1 interrupted sentinel behaviorally (w
   }
 });
 
-function createSceneAttachmentReplay(sharedSource, { sceneMeta, attachments, composerBody, mentionBlock = '', withSidecar = true, shiftNumericAnchor = false }) {
+function createSceneAttachmentReplay(sharedSource, { sceneMeta, attachments, composerBody, mentionBlock = '', withSidecar = true, shiftNumericAnchor = false, unmarkedLegacyPrompt = false }) {
   const state = {
     activeSessionId: 's1',
     chatItems: [],
@@ -225,10 +230,14 @@ function createSceneAttachmentReplay(sharedSource, { sceneMeta, attachments, com
 
   // 1. Live send: bubble shows formatAttachmentDisplayText(visibleOutgoing, atts) while the
   // backend persists display_chat_message(scenePayload, atts) with 📎 after the scene suffix.
-  const visibleOutgoing = mentionBlock + composerBody;
+  // ChatView: outgoing = String(text || '').trim(); visibleOutgoing = outgoing.
+  const visibleOutgoing = (mentionBlock + composerBody).trim();
   const liveDisplayText = sharedWeb.formatAttachmentDisplayText(visibleOutgoing, attachments);
   const attachmentLine = '\n\n📎 ' + JSON.stringify(attachments.map(a => a.basename));
-  const persistedPayload = mentionBlock + sceneMeta.pinvouPayloadText + attachmentLine;
+  const modelBody = unmarkedLegacyPrompt
+    ? String(sceneMeta.pinvouPayloadText).replace(/^⟦pinvu:auto-attachment-prompt⟧/, '')
+    : sceneMeta.pinvouPayloadText;
+  const persistedPayload = mentionBlock + modelBody + attachmentLine;
   state.messages = [{ role: 'user', content: [{ type: 'text', text: persistedPayload }] }];
   state.chatItems = [
     { id: 1, type: 'user', text: liveDisplayText, messageIndex: 0 },
@@ -325,6 +334,102 @@ test('scene + attachment interrupted partial answer survives replay anchor equal
         `merge drops genuinely mismatched sentinel item: ${label}`);
     }
   }
+});
+
+test('empty-composer scene attachment interrupted tail survives replay and web merge across all 5 scenes', () => {
+  const attachments = [
+    { basename: '季度"]\n明细.xlsx' },
+    { basename: '汇报 "终版" [v2].pdf' },
+  ];
+  const mentionBlock = mentionApi.buildSessionMentionBlock([{ sessionId: 'sess-empty', title: '参考会话' }]);
+  const promptCopy = SCENE_ATTACHMENT_PROMPT_COPY.zh;
+  const sceneMetaBuilders = [
+    (body) => createDocumentWritingMessageMeta(markSceneComposerBody(body, promptCopy)),
+    (body) => createDataVisualizationMessageMeta(markSceneComposerBody(body, promptCopy)),
+    (body) => createPptDesignMessageMeta(markSceneComposerBody(body, promptCopy)),
+    (body) => createVisualPosterMessageMeta(markSceneComposerBody(body, promptCopy)),
+    (body) => createPersonalWorkbenchMessageMeta(markSceneComposerBody(body, promptCopy)),
+  ];
+
+  for (const buildMeta of sceneMetaBuilders) {
+    const sceneMeta = buildMeta('');
+    for (const variant of [
+      { mentionBlock: '', withSidecar: true, shiftNumericAnchor: false },
+      { mentionBlock, withSidecar: true, shiftNumericAnchor: false },
+      { mentionBlock: '', withSidecar: false, shiftNumericAnchor: false },
+      { mentionBlock, withSidecar: false, shiftNumericAnchor: true },
+    ]) {
+      const h = createSceneAttachmentReplay(sharedHelpersSource, {
+        sceneMeta, attachments, composerBody: '', ...variant,
+      });
+      const label = `${sceneMeta.pinvouScene} mention=${!!variant.mentionBlock} sidecar=${variant.withSidecar} shift=${variant.shiftNumericAnchor}`;
+      const userBubble = h.state.chatItems.find(item => item.type === 'user');
+      assert.ok(userBubble, `empty-composer replay still emits the user bubble: ${label}`);
+      assert.equal(userBubble.text, h.liveDisplayText, `replay bubble is exactly 📎 line (+ block): ${label}`);
+      assert.equal(h.preservedTail.afterUserText, h.liveDisplayText);
+      const range = h.rangeCluster.interruptedDisplayRange(h.preservedTail);
+      assert.notEqual(range && range.start, -1, `range.start !== -1 for empty-composer scene: ${label}`);
+      h.merge([h.preservedTail], 999);
+      const kept = h.state.chatItems.find(item => item && item.text === 'partial interrupted answer');
+      assert.ok(kept, `mergeHydratedChatItems preserves partial answer for empty-composer scene: ${label}`);
+      assert.ok(h.state.chatItems.indexOf(kept) > h.state.chatItems.indexOf(userBubble), `tail anchored after bubble: ${label}`);
+
+      // Negative control: different attachment list must still return the -1 sentinel and drop.
+      const wrongAttsTail = Object.assign({}, h.preservedTail, {
+        id: 778,
+        text: 'wrong attachments tail',
+        afterUserText: variant.mentionBlock
+          ? `${variant.mentionBlock.trim()}\n\n📎 ["别的文件.txt"]`
+          : '📎 ["别的文件.txt"]',
+      });
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(h.rangeCluster.interruptedDisplayRange(wrongAttsTail))),
+        { start: -1, end: -1 },
+        `different attachment list still yields -1 sentinel: ${label}`,
+      );
+      h.merge([wrongAttsTail], 778);
+      assert.ok(!h.state.chatItems.some(item => item && item.text === 'wrong attachments tail'),
+        `merge drops different-attachment sentinel item: ${label}`);
+    }
+
+    // Legacy unmarked transcript: body is the bare localized prompt sentence (no provenance mark).
+    const legacy = createSceneAttachmentReplay(sharedHelpersSource, {
+      sceneMeta, attachments, composerBody: '', unmarkedLegacyPrompt: true,
+    });
+    const legacyBubble = legacy.state.chatItems.find(item => item.type === 'user');
+    assert.ok(legacyBubble, `legacy unmarked ${sceneMeta.pinvouScene}: bubble emitted`);
+    assert.equal(legacyBubble.text, legacy.liveDisplayText, `legacy unmarked ${sceneMeta.pinvouScene}: prompt sentence mapped to empty body`);
+    assert.notEqual(legacy.rangeCluster.interruptedDisplayRange(legacy.preservedTail).start, -1);
+    legacy.merge([legacy.preservedTail], 999);
+    assert.ok(legacy.state.chatItems.some(item => item && item.text === 'partial interrupted answer'),
+      `legacy unmarked ${sceneMeta.pinvouScene}: merge preserves tail`);
+  }
+
+  // Negative control: genuinely different composer body against an empty-composer bubble still drops.
+  const docEmpty = createDocumentWritingMessageMeta(markSceneComposerBody('', promptCopy));
+  const hNeg = createSceneAttachmentReplay(sharedHelpersSource, {
+    sceneMeta: docEmpty, attachments, composerBody: '',
+  });
+  const differentBodyTail = Object.assign({}, hNeg.preservedTail, {
+    id: 779, text: 'other body tail', afterUserText: '帮我写总结\n\n📎 ' + JSON.stringify(attachments.map(a => a.basename)),
+  });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(hNeg.rangeCluster.interruptedDisplayRange(differentBodyTail))),
+    { start: -1, end: -1 },
+  );
+  hNeg.merge([differentBodyTail], 779);
+  assert.ok(!hNeg.state.chatItems.some(item => item && item.text === 'other body tail'));
+
+  // Composer-marked hand-typed body equal to the prompt sentence is user text, never blanked.
+  const typedPromptBody = SCENE_ATTACHMENT_PROMPT_COPY.zh;
+  const typedMeta = createDocumentWritingMessageMeta(markSceneComposerBody(typedPromptBody, promptCopy));
+  const hTyped = createSceneAttachmentReplay(sharedHelpersSource, {
+    sceneMeta: typedMeta, attachments, composerBody: typedPromptBody,
+  });
+  const typedBubble = hTyped.state.chatItems.find(item => item.type === 'user');
+  assert.equal(typedBubble.text, hTyped.liveDisplayText);
+  assert.equal(typedBubble.text, typedPromptBody + '\n\n📎 ' + JSON.stringify(attachments.map(a => a.basename)));
+  assert.notEqual(hTyped.rangeCluster.interruptedDisplayRange(hTyped.preservedTail).start, -1);
 });
 
 test('ensureSessionBufferLoaded rejects stale batch commits and foreground-switch commits behaviorally', async () => {

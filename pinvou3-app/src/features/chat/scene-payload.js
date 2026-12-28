@@ -290,6 +290,24 @@ export function stripSceneProvenanceMark(text) {
 }
 
 /**
+ * 场景解包片段（调用方已剥离规范提及块）还原出的用户气泡正文。
+ * 与 sceneTitleSource 的正文判定共用同一规则：auto-attachment-prompt 标记
+ * 或无标记整句提示文案指纹映射为空串（composer 无手输正文），composer 标记
+ * 或普通正文保留剥标记后的原文。
+ * @param {string} text splitScenePayload 解包并剥离提及块后的片段
+ * @returns {string} 用户原文（空 composer 场景附件发送返回 ''）
+ */
+export function sceneDisplayBody(text) {
+  const body = (text || '').trim();
+  const promptAt = body.indexOf(SCENE_ATTACHMENT_PROMPT_MARK);
+  const composerAt = body.indexOf(SCENE_COMPOSER_MARK);
+  if (promptAt >= 0 && (composerAt < 0 || promptAt < composerAt)) return '';
+  if (composerAt >= 0) return stripSceneProvenanceMark(body).trim();
+  if (isSceneAttachmentPromptText(body)) return '';
+  return body;
+}
+
+/**
  * 把落盘 user 消息解析成重放命名的题名源。
  * @param {string} payload 落盘 user 消息的全文（含附件行）
  * @returns {{ text: string, attachmentNames: string[] } | null}
@@ -307,31 +325,11 @@ export function sceneTitleSource(payload) {
     // 规范提及块拼在场景包装之外的载荷最外层头部（ChatView 发送路径），解包
     // 结果因此可能带块前缀。块不是用户正文、永不进题名（与桥侧消费链和
     // chat.rs first_send_title_source 同链），题名源先剥块再判来源。
+    // 新转写凭来源标记区分空 composer 提示句与用户手输正文（手输恰好等于提示句
+    // 仍保留），旧无标记转写按整句等值指纹判空（sceneDisplayBody 统一规则，指纹
+    // 已在上方剥提及块之后计算；手打普通消息不走此识别）。
     const text = splitSessionMentionBlock(split.text.trim()).text.trim();
-    // 新转写：来源标记是权威信号（markSceneComposerBody 单一生产点），
-    // 文案漂移免疫——auto-attachment-prompt = composer 无正文（正文
-    // 是界面补入的本地化提示）；composer = 用户手输正文（即使逐字等于提示句，
-    // 2026-11-28 评审 P3 后半：判空会用首附件名顶掉真实输入）。判定与剥离
-    // 按首次出现而非头部 startsWith：剥离定时任务引导前缀后标记紧跟块尾，
-    // 首次出现剥离同时兼容提及块内/正文里的手打相似串不误伤——题名不得残留机器标记。
-    const promptAt = text.indexOf(SCENE_ATTACHMENT_PROMPT_MARK);
-    const composerAt = text.indexOf(SCENE_COMPOSER_MARK);
-    if (promptAt >= 0 && (composerAt < 0 || promptAt < composerAt)) {
-      return { text: '', attachmentNames: names };
-    }
-    if (composerAt >= 0) {
-      return { text: stripSceneProvenanceMark(text).trim(), attachmentNames: names };
-    }
-    // 旧转写（无标记）：空 composer 的场景附件发送凭整句等值指纹识别——载荷
-    // 里的「正文」是界面补入的本地化提示而非用户原文，按空原文处理，首附件
-    // 名由调用方兜底成题名（与 chat.rs 直发的 explicit-blank 腿同语义，
-    // 2026-11-28 评审 P3）。指纹须在剥提及块之后做：引用前缀曾让整句等值
-    // 失配，提示句被当成用户原文存成标题（2026-11-28 评审 P3 前半）。无附件
-    // 名可兜底时返回空文本让扫描顺延到下一条消息，提示句不得存成标题。
-    // 手打的普通消息（非场景载荷）不走此识别，原文恰为一整句提示时按正文
-    // 题名。
-    if (isSceneAttachmentPromptText(text)) return { text: '', attachmentNames: names };
-    return { text, attachmentNames: names };
+    return { text: sceneDisplayBody(text), attachmentNames: names };
   }
   if (looksLikeUnresolvedSceneWrapper(body)) return null;
   // 非场景兜底与 Rust first_send_title_source 对齐：非空正文逐字保留（含手打的
@@ -378,6 +376,10 @@ if (typeof window !== 'undefined') {
   // 非场景消息没有场景包装可拆，桥仍需精确剥掉头部的定时任务内部引导文案。
   Object.defineProperty(publisher, 'stripScheduledTaskGuidePrefix', {
     value: stripScheduledTaskGuidePrefix,
+    enumerable: false,
+  });
+  Object.defineProperty(publisher, 'sceneDisplayBody', {
+    value: sceneDisplayBody,
     enumerable: false,
   });
   window.__PINVOU_SCENE_PAYLOAD__ = publisher;

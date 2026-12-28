@@ -6526,15 +6526,31 @@
           // itself stays so the bubble's mention chips keep rendering,
           // exactly like plain mention messages.
           const stripMentionBlock = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock || null;
+          const sceneDisplayBody = window.__PINVOU_SCENE_PAYLOAD__ && window.__PINVOU_SCENE_PAYLOAD__.sceneDisplayBody;
           const trimmedSceneText = String(sceneText).trim();
           const mentionSplit = trimmedSceneText && stripMentionBlock ? stripMentionBlock(trimmedSceneText) : null;
+          // Empty-composer scene attachment sends carry an auto-attachment-prompt
+          // body in the model payload that never appeared in the live bubble
+          // (displayText is only the 📎 line, or mention block + 📎 line). Map
+          // those prompt bodies to '' via sceneDisplayBody (same rules as
+          // sceneTitleSource) and attach the 📎 line directly so replay text
+          // equals the live bubble text byte-for-byte.
           if (mentionSplit && mentionSplit.matched) {
             const rest = mentionSplit.text.trim();
-            const strippedRest = stripSceneProvenanceMark ? stripSceneProvenanceMark(rest) : rest;
+            const strippedRest = typeof sceneDisplayBody === "function"
+              ? sceneDisplayBody(rest)
+              : (stripSceneProvenanceMark ? stripSceneProvenanceMark(rest) : rest);
             const blockPrefix = trimmedSceneText.slice(0, trimmedSceneText.length - mentionSplit.text.length);
-            userText = blockPrefix + strippedRest + attachmentTail;
+            userText = (strippedRest || !attachmentTail)
+              ? blockPrefix + strippedRest + attachmentTail
+              : blockPrefix.trimEnd() + attachmentTail;
           } else {
-            userText = (stripSceneProvenanceMark ? stripSceneProvenanceMark(trimmedSceneText) : trimmedSceneText) + attachmentTail;
+            const strippedBody = typeof sceneDisplayBody === "function"
+              ? sceneDisplayBody(trimmedSceneText)
+              : (stripSceneProvenanceMark ? stripSceneProvenanceMark(trimmedSceneText) : trimmedSceneText);
+            userText = (strippedBody || !attachmentTail)
+              ? strippedBody + attachmentTail
+              : attachmentTail.slice(2);
           }
         } else {
           userText = stripScheduledGuide ? stripScheduledGuide(utext) : utext;
