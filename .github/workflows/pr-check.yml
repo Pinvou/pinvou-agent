@@ -697,6 +697,16 @@ jobs:
               - 'pinvou3-app/tests/codex_acp_*'
               - 'pinvou3-app/tests/browser_wrapper_windows_lifecycle.test.mjs'
               - 'pinvou3-app/tests/browser_wrapper_lazy.test.mjs'
+              # Helpers imported or preloaded by the suites run natively in
+              # windows-codex-runtime-test; a helper-only PR must still run it.
+              - 'pinvou3-app/tests/helpers/browser-wrapper-host-fixture.mjs'
+              - 'pinvou3-app/tests/helpers/browser-wrapper-fixture-cleanup.mjs'
+              - 'pinvou3-app/tests/helpers/browser-wrapper-held-result.mjs'
+              - 'pinvou3-app/tests/helpers/fixture-scope.mjs'
+              - 'pinvou3-app/tests/helpers/http-fixture.mjs'
+              - 'pinvou3-app/tests/helpers/owned-server.mjs'
+              - 'pinvou3-app/tests/helpers/ndjson-child-driver.mjs'
+              - 'pinvou3-app/tests/helpers/claude-acp-startup-probe.cjs'
               - 'pinvou3-app/tests/windows_runtime_packaging_contract.test.js'
               - 'pinvou3-app/tests/windows_python_dependency_contract.ps1'
               - 'pinvou3-app/tests/windows_runtime_cache_behavior.ps1'
