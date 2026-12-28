@@ -30,11 +30,9 @@ function atomicWriteJson(path, value) {
   renameSync(temporary, path);
 }
 
-// Same contract as browser_wrapper_windows_lifecycle.test.mjs: call sites wait
-// for cross-process observables (tombstones, request files, host counters)
-// whose only requirement is to eventually appear, so the default budget
-// absorbs loaded CI runners instead of pinning scheduler speed.
-async function waitUntil(predicate, message, timeoutMs = 10_000) {
+// Keep the default 2s budget for post-tombstone/cancellation and local host
+// observations; slow startup/heartbeat observations pass explicit budgets.
+async function waitUntil(predicate, message, timeoutMs = 2_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
@@ -457,7 +455,7 @@ test('Host Core stdin shutdown tombstones an in-flight native tool before exit',
     if (wrapper.child.exitCode == null && wrapper.child.signalCode == null) {
       await Promise.race([
         new Promise((resolve) => wrapper.child.once('exit', resolve)),
-        sleep(10_000, undefined, { ref: false }).then(() => { throw new Error('Host Core wrapper did not exit promptly'); }),
+        sleep(2_000, undefined, { ref: false }).then(() => { throw new Error('Host Core wrapper did not exit promptly'); }),
       ]);
     }
     assert.equal(JSON.parse(readFileSync(tombstonePath, 'utf8')).reason, 'client-cancelled');

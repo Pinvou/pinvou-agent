@@ -444,7 +444,7 @@ async function queryWindowsProcessStarts(pids, runExecFile = execFileAsync) {
     'ConvertTo-Json -Compress';
   const { stdout } = await runExecFile('powershell.exe', [
     '-NoProfile', '-NonInteractive', '-Command', script,
-  ], { windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+  ], { windowsHide: true, timeout: 4_000, maxBuffer: 4 * 1024 * 1024 });
   return parseProcessStartTable(stdout);
 }
 
@@ -523,12 +523,15 @@ test('win32 process-start identity and bounded cleanup helpers are PID-reuse saf
   );
 
   let capturedArgs = null;
-  const queried = await queryWindowsProcessStarts([4242, 4242], async (file, args) => {
+  let capturedOptions = null;
+  const queried = await queryWindowsProcessStarts([4242, 4242], async (file, args, options) => {
     capturedArgs = { file, args };
+    capturedOptions = options;
     return { stdout: '[{"pid":4242,"startMs":99000}]' };
   });
   assert.equal(capturedArgs.file, 'powershell.exe');
   assert.ok(capturedArgs.args.at(-1).includes('ProcessId = 4242'));
+  assert.equal(capturedOptions.timeout, 4_000);
   assert.deepEqual(queried, [{ pid: 4242, startMs: 99_000 }]);
 
   let remainingFailures = 2;
@@ -561,6 +564,57 @@ test('win32 process-start identity and bounded cleanup helpers are PID-reuse saf
   assert.equal(persistentCalls, 4, 'persistent deletion failure surfaces an error instead of being swallowed');
 });
 
+test('bounded cleanup times out stalled predicates without re-querying in the timeout message', async () => {
+  const childTimeoutStarted = performance.now();
+  await assert.rejects(
+    execFileAsync(process.execPath, ['-e', 'setTimeout(() => {}, 30_000)'], { timeout: 200 }),
+  );
+  assert.ok(performance.now() - childTimeoutStarted < 2_000, 'execFile timeout must kill a wedged child');
+
+  const stalledPredicateStarted = performance.now();
+  await assert.rejects(
+    waitUntil(
+      () => sleep(30_000, undefined, { ref: false }).then(() => true),
+      'stalled predicate timed out',
+      500,
+    ),
+    /stalled predicate timed out/,
+  );
+  assert.ok(performance.now() - stalledPredicateStarted < 1_500, 'waitUntil must race a stalled predicate');
+
+  const root = mkdtempSync(join(tmpdir(), 'pinvou-windows-query-timeout-test-'));
+  try {
+    const auditPath = join(root, 'audit.ndjson');
+    writeFileSync(auditPath, `${JSON.stringify({ kind: 'start', pid: 4242, at: 100_000 })}\n`);
+    let queryCalls = 0;
+    const query = () => {
+      queryCalls += 1;
+      if (queryCalls === 1) {
+        return Promise.resolve([{ pid: 4242, startMs: 100_000 }]);
+      }
+      return sleep(30_000, undefined, { ref: false }).then(() => []);
+    };
+    const started = performance.now();
+    let timeoutError = null;
+    try {
+      await waitForOwnedWindowsProcessesExit(auditPath, { query, timeoutMs: 5_000 });
+    } catch (error) {
+      timeoutError = error;
+    }
+    const elapsedMs = performance.now() - started;
+    assert.ok(timeoutError, 'a stalled process query must fail at the cleanup budget');
+    assert.match(timeoutError.message, /did not exit.*"pid":4242/);
+    assert.ok(elapsedMs >= 4_800 && elapsedMs <= 6_000, `cleanup timeout took ${elapsedMs}ms`);
+    assert.equal(queryCalls, 2, 'only the completed poll and the stalled poll should run');
+    await sleep(50);
+    assert.equal(queryCalls, 2, 'timeout message formatting must not issue another process query');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const POLL_TIMEOUT = Symbol('waitUntil predicate timeout');
+
 // Cross-process observables (host-request files, audit entries, counters
 // published by the wrapper subprocess) only need to eventually appear. Keep
 // the default 3s budget for post-tombstone/cancellation promptness checks
@@ -569,10 +623,43 @@ test('win32 process-start identity and bounded cleanup helpers are PID-reuse saf
 async function waitUntil(predicate, message, timeoutMs = 3_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await sleep(10);
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    let timer;
+    try {
+      const outcome = await Promise.race([
+        Promise.resolve().then(() => predicate()),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(POLL_TIMEOUT), remainingMs);
+        }),
+      ]);
+      if (outcome === POLL_TIMEOUT) break;
+      if (outcome) return;
+    } finally {
+      clearTimeout(timer);
+    }
+    await sleep(Math.min(10, Math.max(1, deadline - Date.now())));
   }
   assert.fail(typeof message === 'function' ? await message() : message);
+}
+
+async function waitForOwnedWindowsProcessesExit(auditPath, {
+  query = queryWindowsProcessStarts,
+  timeoutMs = 5_000,
+} = {}) {
+  let lastQueryResult = null;
+  await waitUntil(
+    async () => {
+      const starts = readAudit(auditPath).filter(entry => entry.kind === 'start');
+      const rows = await query(starts.map(entry => entry.pid));
+      const survivors = findSurvivingAuditProcesses(starts, rows);
+      lastQueryResult = { survivors };
+      return survivors.length === 0;
+    },
+    () => 'owned fake MCP children with matching start times did not exit; preserving fixture files: ' +
+      JSON.stringify(lastQueryResult?.survivors ?? null),
+    timeoutMs,
+  );
 }
 
 async function makeFixture() {
@@ -728,20 +815,7 @@ async function cleanupFixture(fixture, host, ...wrappers) {
         // process.kill(pid, 0) alone cannot distinguish a surviving child from
         // a recycled PID on Windows; match CreationDate against each child's
         // recorded start audit so liveness IS verified without PID-reuse flakes.
-        ? () => waitUntil(
-            async () => {
-              const starts = readAudit(fixture.auditPath).filter(entry => entry.kind === 'start');
-              const rows = await queryWindowsProcessStarts(starts.map(entry => entry.pid));
-              return findSurvivingAuditProcesses(starts, rows).length === 0;
-            },
-            async () => {
-              const starts = readAudit(fixture.auditPath).filter(entry => entry.kind === 'start');
-              const rows = await queryWindowsProcessStarts(starts.map(entry => entry.pid));
-              return 'owned fake MCP children with matching start times did not exit; preserving fixture files: ' +
-                JSON.stringify(findSurvivingAuditProcesses(starts, rows));
-            },
-            5_000,
-          )
+        ? () => waitForOwnedWindowsProcessesExit(fixture.auditPath)
         : () => waitUntil(
             async () => readAudit(fixture.auditPath).filter(entry => entry.kind === 'start')
               .every(entry => confirmedProcessExited(entry.pid)),
@@ -2337,7 +2411,7 @@ test('Windows proxy: upstream crash settles the claimed dispatch before wrapper 
     if (wrapper.child.exitCode == null && wrapper.child.signalCode == null) {
       await Promise.race([
         new Promise((resolve) => wrapper.child.once('exit', resolve)),
-        sleep(10_000, undefined, { ref: false }).then(() => { throw new Error('wrapper did not exit after upstream crash'); }),
+        sleep(5_000, undefined, { ref: false }).then(() => { throw new Error('wrapper did not exit after upstream crash'); }),
       ]);
     }
   } catch (error) {
@@ -2414,14 +2488,14 @@ test('Windows proxy: cancelled uncooperative dispatch shuts down on the first de
     if (wrapper.child.exitCode == null && wrapper.child.signalCode == null) {
       await Promise.race([
         new Promise((resolve) => wrapper.child.once('exit', resolve)),
-        sleep(10_000, undefined, { ref: false }).then(() => { throw new Error('wrapper did not exit after rejecting queued work'); }),
+        sleep(1_000, undefined, { ref: false }).then(() => { throw new Error('wrapper did not exit after rejecting queued work'); }),
       ]);
     }
     const shutdownElapsedMs = rejectedAt - cancelledAt;
     // Reject delivery that takes a full additional 5s grace window even if
     // the response arrives within the driver's 15s observation budget.
     assert.ok(
-      shutdownElapsedMs >= 4_500 && shutdownElapsedMs < 9_500,
+      shutdownElapsedMs >= 4_500 && shutdownElapsedMs < 7_000,
       `cooperative cancel shutdown did not reject queued work on its single first deadline: ${shutdownElapsedMs}ms`,
     );
     assert.equal(
