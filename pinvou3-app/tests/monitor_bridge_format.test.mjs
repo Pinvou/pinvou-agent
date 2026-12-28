@@ -9,9 +9,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
 const read = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8').replace(/\r\n/g, '\n');
 
-// 与 pr940_bridge_review_fixes / web_bridge_pr940_review_fixes 同一套 AST 函数切片
-// 和保字面量的注释剥离（那两处为模块私有未导出）：括号边界不受字符串/注释干扰，
-// 且注释里的早退守卫不会被正则当成活着的代码。
+// Same AST function slicing and literal-preserving comment stripping as pr940_bridge_review_fixes /
+// web_bridge_pr940_review_fixes (module-private and unexported there): brace boundaries are unaffected by
+// strings or comments, and early-return guards inside comments are not matched as live code.
 function functionSlice(source, name) {
   const file = ts.createSourceFile('lane.js', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const found = [];
@@ -83,9 +83,9 @@ assert.match(
 // 对齐语义,未单源)。钉住在飞守卫必须同时存在于两侧 —— get_backend_status
 // 挂起时,10 秒间隔的重入会在慢响应上叠轮次;守卫缺失曾只发生在桌面侧。
 // 仅钉赋值不够：删掉早退会退回慢响应上的叠轮询（原 bug），删掉 finally 重置
-// 会在首轮之后永久闩死（live dot 冻结，比原 bug 更糟）。三片段都限定在
-// pollBackendStatus 函数体切片 + 去注释后的源码上匹配；早退与置位钉在函数体
-// 首句，顺带拒绝 if (false) / if (false && ...) 置死或挪动置位顺序的变异。
+// permanently latches after the first round (live dot freezes, worse than the original bug). Match all three
+// fragments only against the pollBackendStatus function-body slice with comments stripped; pin early return
+// and guard assignment as the first statements, rejecting if (false) / if (false && ...) or reordered mutations.
 function pollBackendStatusPinMatches(source) {
   let body;
   try {
@@ -106,7 +106,7 @@ for (const lane of [
     pollBackendStatusPinMatches(source),
     'pollBackendStatus must keep the live in-flight early return, guard assignment and finally reset (' + lane.join('/') + ')',
   );
-  // 负对照自证：注释掉守卫（行/块注释）、if (false) 置死、注释掉 finally 复位都必须判红。
+  // Negative-control self-check: commenting out the guard (line/block), if (false), or finally reset must fail.
   const mutants = [
     source.replace('if (backendStatusPollInFlight) return;', '// if (backendStatusPollInFlight) return;'),
     source.replace('if (backendStatusPollInFlight) return;', '/* if (backendStatusPollInFlight) return; */'),

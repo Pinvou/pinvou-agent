@@ -78,7 +78,7 @@ try {
     activeId: 's2', controlsSessionId: null, controlsMode: 'plan', draftMode: null,
     handoffMode: 'yolo', prefs: null,
   }), 'yolo');
-  // 已物化会话无归属控件且无 handoff：残留 draftMode 不得泄漏到已有会话，必须用全局默认。
+  // Materialized session without owner controls or handoff: stale draftMode must not leak; use the global default.
   assert.equal(resolveNativeModeValue({
     activeId: 's2', controlsSessionId: null, controlsMode: null,
     draftMode: 'yolo', handoffMode: null, prefs: null,
@@ -87,7 +87,7 @@ try {
     activeId: 's2', controlsSessionId: 's1', controlsMode: 'yolo',
     draftMode: 'yolo', handoffMode: null, prefs: { last_mode: 'auto', yolo_confirmed: true },
   }), 'auto', 'existing session without handoff follows global last_mode, not draft');
-  // 同一 draftMode 在草稿态（activeId: null）仍按暂存契约优先展示。
+  // The same draftMode still takes precedence in draft state (activeId: null) per the staged-draft contract.
   assert.equal(resolveNativeModeValue({
     activeId: null, controlsSessionId: null, controlsMode: null,
     draftMode: 'yolo', handoffMode: null, prefs: null,

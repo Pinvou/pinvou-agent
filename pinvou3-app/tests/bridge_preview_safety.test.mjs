@@ -32,9 +32,9 @@ test('standalone preview reuses the actual shared plain-script safe fallback', (
   assert.equal(bridge.rendering.renderMarkdown('<iframe src=x>'), '&lt;iframe src=x&gt;');
 });
 test('standalone preview delegates to the shared fallback branch when no primary renderer exists', () => {
-  // 无 vendor 时共享兜底也返回 escapeHtml 结果，纯文本比较在删掉委托分支后照样
-  // 与内联 escapeHtml 逐字节相同（假绿）。用哨兵返回值探针替换全局引用并断言它
-  // 被真实调用、返回值被透传；finally 恢复全局，并复查非探针路径仍安全转义。
+  // Without a vendor, the shared fallback also returns escapeHtml output, making plain-text equality
+  // with inline escapeHtml byte-identical even without delegation (false green). Swap the global for
+  // a sentinel probe to assert call and return passthrough; restore in finally and recheck normal escaping.
   const window = {};
   const bridge = load(window, fallback);
   const originalFallback = window.PinvouMarkdownBridgeFallback;

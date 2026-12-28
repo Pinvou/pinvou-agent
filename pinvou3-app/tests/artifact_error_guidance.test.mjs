@@ -343,9 +343,9 @@ test('the editor owns the generation slot and advances the save version at its c
     'the snapshot must expose the save version for the commit-time check');
   const saveBody = sliceBetween(editor, 'const saveNow = useCallback', '}, [artifact?.path', 'saveNow');
   // CodeQL js/redos（P1）：原正则 (?:\s*\/\/[^\n]*)*\s*\n\s* 的嵌套量词存在
-  // 多项式回溯，改为线性 indexOf 定位 + 逐行校验：基线写入与版本推进之间只允许
-  // 空白行和整行 // 注释，且两条语句各自在独立行以非注释代码起句（末段若允许
-  // // 前缀会让被注释掉的 `// savedVersionRef...` 也空转通过）。
+  // polynomial backtracking; use linear indexOf lookup plus line-by-line checks: only blank
+  // lines and full-line // comments are allowed between the two statements, and each must
+  // start on its own line as live code (otherwise a commented-out `// savedVersionRef...` passes).
   const baselineWrite = 'lastSavedRef.current = content;';
   const versionBump = 'savedVersionRef.current += 1;';
   const baselineWriteAt = saveBody.indexOf(baselineWrite);
@@ -641,8 +641,8 @@ test('reload and save results commit only against the live editor session and ex
   // 修复波按 react-hooks/refs 规则在两条语句之间插入 eslint-disable 说明行；
   // 钉的仍是「最新选择进 ref、供等待后核对」这一事实。
   // CodeQL js/redos：原正则 `(?:\s*\/\/[^\n]*\n)*\s*` 的嵌套量词存在多项式
-  // 回溯，改为线性 indexOf 定位 + 逐行校验（末段要求纯空白，注释掉的
-  // `// selRef.current = sel;` 不再假绿）——与本文件 saveNow 处的做法一致。
+  // backtracking; use linear indexOf lookup plus line-by-line checks (requiring pure whitespace
+  // at the tail so a commented-out `// selRef.current = sel;` cannot false-pass), as in saveNow.
   const selRefDecl = 'const selRef = useRef(sel);';
   const selRefSync = 'selRef.current = sel;';
   const selRefDeclAt = panel.indexOf(selRefDecl);

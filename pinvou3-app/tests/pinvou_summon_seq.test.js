@@ -345,9 +345,9 @@ test('background hydrate raising the ledger seq cannot strand an in-flight summo
 
 // JensenChen28 审 P2 次要面（排序半边）：切换路径的抬底必须落在 saved.metadata
 // 校验之后——被拒/畸形装载不得抬账目底（web 桥曾把 raise 放在校验之前，回归
-// 过的真实形态）。行为级驱动两条 lane 真实的 switchToSession 路径（其内部调用
-// 本 lane 的 switchToSessionInternal），`if (false)` 短路抬底或把抬底挪进
-// 畸形 metadata 分支都会改变下面的 seq 观测值而变红。
+// Verify behaviorally by driving each lane's real switchToSession path (each internally calls
+// its lane's switchToSessionInternal): short-circuiting the raise with `if (false)` or moving it
+// into the malformed metadata branch changes the observed seq values below and turns this red.
 const WEB_BRIDGE_DIR = path.join(__dirname, '..', 'src', 'platform', 'web');
 
 function loadTauriSwitchHarness(reviews) {
@@ -389,8 +389,8 @@ function loadTauriSwitchHarness(reviews) {
   return {
     state,
     setLoadResult: (id, saved) => { loadById[id] = saved; },
-    // switchToSession 委托链末端即本 lane 的 switchToSessionInternal；同时直接
-    // 覆盖 switchToSessionInternal 入口。
+    // End of the switchToSession delegation chain is this lane's switchToSessionInternal; cover
+    // the switchToSessionInternal entry directly as well.
     switchDirect: (id) => api.switchToSessionInternal(id, false, 'chat'),
     switchPublic: (id) => api.switchToSession(id),
   };
@@ -474,7 +474,7 @@ function loadWebSwitchHarness(reviews) {
 test('switch-path highwater raises pinvouSummonSeq to sidecar seq 99 only on accepted switch in both lanes', async () => {
   const reviews = [{ pos: 1, seq: 99, review: {} }];
 
-  // tauri lane：直接驱动 switchToSessionInternal，另用公开 switchToSession 复核。
+  // tauri lane: drive switchToSessionInternal directly, and cross-check via public switchToSession.
   const tauri = loadTauriSwitchHarness(reviews);
   tauri.setLoadResult('tauri-invalid', { metadata: null, messages: [] });
   assert.strictEqual(await tauri.switchDirect('tauri-invalid'), false,
@@ -486,7 +486,7 @@ test('switch-path highwater raises pinvouSummonSeq to sidecar seq 99 only on acc
   assert.strictEqual(tauri.state.pinvouSummonSeq, 99,
     'tauri: accepted switch must raise highwater to sidecar seq 99');
 
-  // web lane：整桥 vm 装载后驱动公开 switchToSession（走 lane switchToSessionInternal）。
+  // web lane: load full bridge in vm and drive public switchToSession (via lane switchToSessionInternal).
   const web = loadWebSwitchHarness(reviews);
   web.setLoadMap({
     'web-invalid': { metadata: null, messages: [] },

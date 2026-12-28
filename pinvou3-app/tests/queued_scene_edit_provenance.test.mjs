@@ -149,7 +149,7 @@ const suffixScenes = [
   },
 ];
 
-// 场景发送的队列项由生产 makeQueuedMessage 构造：payloadText = meta.pinvouPayloadText.trim()。
+// Scene-send queue items are built by production makeQueuedMessage: payloadText = meta.pinvouPayloadText.trim().
 function queueSceneSend(build, composerText, attachmentPrompt) {
   const scenePrompt = markSceneComposerBody(composerText, attachmentPrompt);
   const meta = build(scenePrompt);

@@ -192,9 +192,9 @@ for (const dictionary of [dictZh, dictEn, dictJa]) {
   );
 }
 
-// 行为级覆盖 cleanup 回调的取消/提交后校验失败分支：把 cleanup 的
-// cancel_draft_file_upload 用 `false &&` 关掉时，仅靠上面的源码正则照样绿，
-// 但下面的真实上传清理调用会缺失。
+// Behaviorally cover cleanup's cancellation and post-commit validation-failure branches: disabling
+// cleanup's cancel_draft_file_upload with `false &&` still passes the source regex above,
+// but the real upload cleanup call below is missing.
 async function makeCleanupHarness(ingestImpl) {
   const localState = { activeSessionId: null, attachments: [] };
   const localInvokes = [];
@@ -228,8 +228,8 @@ const validIngestResult = args => ({
   warning: null,
 });
 
-// 1) 用户在首块上传途中移除附件（取消）：首块非末块（commitAcknowledged=false），
-// 清理只能依赖 att.cancelled 分支发起 cancel_draft_file_upload。
+// 1) User removes the attachment during the first chunk (cancel): the first chunk is not the last
+// (commitAcknowledged=false), so only the att.cancelled branch can trigger cancel_draft_file_upload.
 {
   let releaseFirstChunk;
   const firstChunkGate = new Promise(resolve => { releaseFirstChunk = resolve; });
@@ -264,8 +264,8 @@ const validIngestResult = args => ({
   );
 }
 
-// 2) 末块已确认（commitAcknowledged=true）但前端校验结果无效：后端 staging 已提交，
-// 必须由 cleanup 删除已完成目录。
+// 2) Last chunk acknowledged (commitAcknowledged=true) but frontend validation fails: backend staging
+// is already committed, so cleanup must remove the completed directory.
 {
   const h = await makeCleanupHarness(async () => ({ basename: null }));
   await h.localApi.uploadDeviceFiles([fakeFile('bad.pdf')]);
@@ -278,8 +278,8 @@ const validIngestResult = args => ({
   );
 }
 
-// 3) 干净成功不触发清理取消；后端命令自身失败（commitAcknowledged=false 且未取消）
-// 时后端已清理 staging，前端也不得误删其它已完成目录。
+// 3) Clean success triggers no cleanup cancellation; on backend command failure
+// (commitAcknowledged=false, not cancelled), backend cleaned staging and frontend must not delete other completed dirs.
 {
   const clean = await makeCleanupHarness(async args => validIngestResult(args));
   await clean.localApi.uploadDeviceFiles([fakeFile()]);

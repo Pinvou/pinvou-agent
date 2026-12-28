@@ -9,8 +9,8 @@
 //      排查直达）靠它放行；
 //   3) 真删除必须清 buffer（purgeSessionBuffer）：否则第 2 把尺子会给已删除
 //      会话放行（后端仍会拒，但前端失去快失败语义）。
-// sendMessageToSession 双尺子与 aux 排除走共享函数行为级执行；文件末尾保留
-// purgeSessionBuffer / applyDeletedSession 的回收顺序源码形状钉。
+// Exercise sendMessageToSession's two checks and aux exclusion behaviorally via the shared function;
+// keep source-shape pins for purgeSessionBuffer / applyDeletedSession cleanup order at the end of the file.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -28,10 +28,10 @@ const sessionsBridge = readFileSync(
   'utf8',
 );
 
-// 函数正文收敛在 shared/bridge-shared-helpers.js（web+tauriChat 共享）。
-// 直接经真实 PinvouBridgeShared.create 执行共享 sendMessageToSession 与真实
-// auxChatIsAuxSession，行为级覆盖两把尺子与 aux 排除——`false &&` / `true ||`
-// 短路突变会改变实际受理/拒绝结果，无法靠保留原文本蒙混过关。
+// The function body lives in shared/bridge-shared-helpers.js (shared by web and tauriChat).
+// Run shared sendMessageToSession and real auxChatIsAuxSession via PinvouBridgeShared.create
+// to behaviorally cover both checks and aux exclusion: `false &&` / `true ||` short-circuit mutations
+// change actual accept/reject outcomes and cannot pass by merely preserving source text.
 function makeSendHarness({ sessions = [], sessionStates = {} } = {}) {
   const sandbox = { console };
   sandbox.window = sandbox;

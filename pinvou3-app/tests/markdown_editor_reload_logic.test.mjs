@@ -698,10 +698,10 @@ test('an in-flight write at the commit keeps the retry banner even while the dra
   assert.equal(h.state.adopted, null);
 });
 
-// 挂载真实 EditableMarkdownPreview.jsx（TS 转译 + 最小 React hooks 运行时，与
-// markdown_draft_cache.test.mjs 同范式），经公开 ref.flush / ref.reloadFromDisk
-// 行为级驱动写入在飞、写入确认、写入失败三条路径。`if (false)` 关掉置位/解除
-// 不再满足位置钉语义，而会直接改变这里观察到的重读结果。
+// Mount the real EditableMarkdownPreview.jsx (TS transpile + minimal React hooks runtime, same pattern
+// as markdown_draft_cache.test.mjs) and behaviorally drive write-in-flight, write-confirmed, and write-failed
+// paths through public ref.flush / ref.reloadFromDisk. Disabling flag set/clear with `if (false)`
+// no longer satisfies a position pin—it directly changes the reload results observed here.
 const PREVIEW_COMPILED_JS = ts.transpileModule(
   readFileSync(
     fileURLToPath(new URL('../src/features/artifacts/EditableMarkdownPreview.jsx', import.meta.url)),
@@ -908,7 +908,7 @@ test('mounted editor clears writeInFlight at write confirmation before artifactI
     writeGate.resolve();
     await saveInfoRequested.promise;
     holdSaveInfo = false;
-    // 写入已确认、保存侧 artifactInfo 仍在途：此处新发起的重读不得被写入在飞标记误杀。
+    // Write confirmed while artifactInfo is still in flight: a new reload here must not be killed by writeInFlight.
     const result = await mounted.ref.current.reloadFromDisk({ force: true });
     assert.equal(result, true, 'write confirmation must release writeInFlight before artifactInfo');
     assert.equal(adopted.length, 1);
@@ -936,9 +936,9 @@ test('mounted editor clears writeInFlight when the save write fails so reloads a
     await writeIssued.promise;
     writeGate.reject(new Error('write refused'));
     assert.equal(await savePromise, false);
-    // 写入失败后磁盘仍是旧基线、savedVersion 未推进，而草稿仍脏（dirty check 紧随
-    // writeInFlight 核对之后，干净实现走到 dirty 分支返回 false 冲突）：若失败分支
-    // 未清在飞标记，此后每次重读都会在 writeInFlight 核对处永久按 'stale' 丢弃。
+    // After write failure, disk keeps the old baseline and savedVersion is unchanged while the draft
+    // stays dirty (dirty check follows writeInFlight check; clean code takes dirty branch and returns false conflict):
+    // if failure leaves writeInFlight set, every later reload is discarded at that check forever as 'stale'.
     const result = await mounted.ref.current.reloadFromDisk({ force: true });
     assert.equal(result, false, 'failed save must release writeInFlight so reload reaches the draft-conflict verdict instead of stale');
     assert.equal(mapMarkdownReloadResult(result), 'modified');
