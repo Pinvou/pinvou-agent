@@ -1,12 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const SECRET = String.raw`(?:(?:authorization|proxy-authorization)\s*[:=]\s*["']?(?:bearer|basic|digest)\s+[^\r\n"'<>]+|(?:cookie|set-cookie)\s*[:=]\s*["']?[^\r\n"']+|Bearer\s+[^\s"'<>]+|(?:password|passwd|token|secret|authorization|cookie|api[_-]?key)\s*[:=]\s*["']?[^\s"'<>]+|(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)`;
+const SECRET = String.raw`(?:(?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+[^\r\n"'<>]+|digest\s+[^\r\n]+)|(?:cookie|set-cookie)["']?\s*[:=]\s*["']?[^\r\n"']+|Bearer\s+[^\s"'<>]+|(?:password|passwd|token|secret|authorization|proxy-authorization|cookie|api[_-]?key)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'<>]+)|(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)`;
 // The JWT alternative is matched separately below: inside a global scan its
 // greedy segments made every "eyJ" start re-scan the whole remaining tail,
 // which is quadratic on a large console payload and cannot be bounded by the
 // capture deadline (a timer cannot interrupt synchronous regex work).
-const SECRET_KEYWORD = String.raw`(?:(?:authorization|proxy-authorization)\s*[:=]\s*["']?(?:bearer|basic|digest)\s+[^\r\n"'<>]+|(?:cookie|set-cookie)\s*[:=]\s*["']?[^\r\n"']+|Bearer\s+[^\s"'<>]+|(?:password|passwd|token|secret|authorization|cookie|api[_-]?key)\s*[:=]\s*["']?[^\s"'<>]+|(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{12,})`;
+const SECRET_KEYWORD = String.raw`(?:(?:authorization|proxy-authorization)["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+[^\r\n"'<>]+|digest\s+[^\r\n]+)|(?:cookie|set-cookie)["']?\s*[:=]\s*["']?[^\r\n"']+|Bearer\s+[^\s"'<>]+|(?:password|passwd|token|secret|authorization|proxy-authorization|cookie|api[_-]?key)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'<>]+)|(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{12,})`;
 const SECRET_KEYWORD_RE = new RegExp(SECRET_KEYWORD, 'gi');
 // One maximal token run per start position: with /g the scan resumes after the
 // consumed run, so the total work stays linear.
@@ -252,7 +252,7 @@ export function observeBrowser(browser, { ledger = process.env.PINVOU_CI_RESOURC
       plainDirectory(ledger);
       fs.mkdirSync(root, { recursive: true, mode: 0o700 });
       plainDirectory(root);
-      fs.writeFileSync(path.join(root, `omitted-${process.pid}.txt`), JSON.stringify({ schema: 1, omitted: 'all browser diagnostics', reason }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+      fs.writeFileSync(path.join(root, `omitted-${process.pid}.txt`), JSON.stringify({ schema: 1, omitted: 'all browser diagnostics', reason }) + '\n', { flag: 'a', mode: 0o600 });
     } catch { /* the stderr line above is the fallback signal */ }
     return { async close() {} };
   }
@@ -466,22 +466,31 @@ export function observeBrowser(browser, { ledger = process.env.PINVOU_CI_RESOURC
   };
   browser.on('targetcreated', onTargetCreated);
   disposers.push(() => off(browser, 'targetcreated', onTargetCreated));
+  const close = (skipCapture = false) => closing ||= (async () => {
+    // A disconnected/crashed browser has no live documents to snapshot: close
+    // synchronously so the writer slot is freed before another browser launches.
+    if (skipCapture) closed = true;
+    else {
+      try { await bounded(() => Promise.all([...pages].map(([page, state]) => capture(page, state))), limits.captureMs); }
+      catch { record({ kind: 'capture-timeout' }); }
+      closed = true;
+    }
+    for (const dispose of disposers.splice(0)) { try { dispose(); } catch { /* best-effort detach */ } }
+    for (const state of pages.values()) {
+      state.closed = true;
+      state.pending.clear();
+      for (const dispose of state.disposers.splice(0)) { try { dispose(); } catch { /* best-effort detach */ } }
+    }
+    pages.clear();
+    writer.finish({ pages: capturedCount, pagesSeen: pageNumber, pageLimit: maxPages, omittedRequests });
+  })();
+  const onDisconnected = () => { void close(true).catch(() => {}); };
+  browser.on('disconnected', onDisconnected);
+  disposers.push(() => off(browser, 'disconnected', onDisconnected));
   Promise.resolve().then(() => browser.pages?.()).then(list => { if (!closed) list?.forEach(attach); }).catch(() => {});
   return {
     close() {
-      return closing ||= (async () => {
-        try { await bounded(() => Promise.all([...pages].map(([page, state]) => capture(page, state))), limits.captureMs); }
-        catch { record({ kind: 'capture-timeout' }); }
-        closed = true;
-        for (const dispose of disposers.splice(0)) { try { dispose(); } catch { /* best-effort detach */ } }
-        for (const state of pages.values()) {
-          state.closed = true;
-          state.pending.clear();
-          for (const dispose of state.disposers.splice(0)) { try { dispose(); } catch { /* best-effort detach */ } }
-        }
-        pages.clear();
-        writer.finish({ pages: capturedCount, pagesSeen: pageNumber, pageLimit: maxPages, omittedRequests });
-      })();
+      return close(false);
     },
   };
 }

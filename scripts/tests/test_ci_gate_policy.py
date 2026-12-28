@@ -7427,6 +7427,17 @@ class FrontendFixtureLedgerGatePolicyTests(unittest.TestCase):
         self.steps = _steps_of(self.job_block)
         self.names = [name for name, _ in self.steps]
 
+    def test_frontend_checkout_keeps_full_history_for_gate_diff(self):
+        self.assertEqual(self.job_block.count("uses: actions/checkout"), 1)
+        start = self.job_block.index("uses: actions/checkout")
+        step_start = self.job_block.rfind("\n      - ", 0, start)
+        next_step = self.job_block.find("\n      - ", start)
+        self.assertGreater(step_start, -1)
+        end = next_step if next_step != -1 else len(self.job_block)
+        lines = [line.strip() for line in self.job_block[step_start:end].splitlines()]
+        self.assertIn("with:", lines)
+        self.assertIn("fetch-depth: 0", lines)
+
     def index(self, name):
         self.assertEqual(
             self.names.count(name), 1, f"expected exactly one step named {name!r}"

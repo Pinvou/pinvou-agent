@@ -59,11 +59,11 @@ function acquireClaim(ledger, id, idKey, owner) {
     }
     try {
       fs.writeFileSync(descriptor, JSON.stringify({ owner, pid: process.pid }));
+      fs.closeSync(descriptor);
     } catch (error) {
+      try { fs.closeSync(descriptor); } catch { /* already closed */ }
       try { fs.rmSync(claim, { force: true }); } catch { /* keep original write failure */ }
       throw error;
-    } finally {
-      fs.closeSync(descriptor);
     }
     return { directory, path: claim };
   }

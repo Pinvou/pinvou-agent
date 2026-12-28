@@ -251,20 +251,16 @@ function checkBrowserDiagnostics(ledger, currentMode, requireSmokeEvidence) {
   }));
   const validDirs = results.filter((result) => result.errors.length === 0);
 
-  if (currentMode === 'after-test' || !requireSmokeEvidence) {
-    for (const result of results) {
-      for (const error of result.errors) {
-        fail(`browser diagnostic directory ${result.name}: ${error}`);
-      }
-    }
-  } else if (browserDirs.length === 0) {
+  if (currentMode === 'after-smoke' && requireSmokeEvidence && browserDirs.length === 0) {
     fail(`browser-diagnostics at ${diagnosticsRoot} contains no browser-* directory after wrapped browser smokes`);
-  } else if (validDirs.length === 0) {
-    for (const result of results) {
-      for (const error of result.errors) {
-        fail(`post-smoke browser diagnostic directory ${result.name}: ${error}`);
-      }
+  }
+  for (const result of results) {
+    for (const error of result.errors) {
+      fail(`browser diagnostic directory ${result.name}: ${error}`);
     }
+  }
+  if (currentMode === 'after-smoke' && requireSmokeEvidence && validDirs.length === 0) {
+    fail(`post-smoke browser diagnostics at ${diagnosticsRoot} contain no valid browser-* evidence`);
   }
   return { browserDirs: browserDirs.length, validDirs: validDirs.length };
 }

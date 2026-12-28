@@ -218,6 +218,21 @@ test('after-smoke requires at least one browser-* dir with full evidence and cle
   assert.equal(runGate(leftoverAfterSmoke, 'after-smoke').status, 1);
 });
 
+test('after-smoke rejects any broken sibling browser-* dir even when another dir is valid', (t) => {
+  const sandbox = makeSandbox(t);
+  writeReceipt(sandbox, 'a');
+  writeBrowserEvidence(sandbox, 1, { events: 5 });
+  writeBrowserEvidence(sandbox, 2, { summaryRaw: 'x' });
+  const mixed = runGate(sandbox, 'after-smoke');
+  assert.equal(mixed.status, 1, 'broken browser-2 must fail post-smoke gate even with valid browser-1');
+
+  fs.rmSync(path.join(sandbox.ledger, 'browser-diagnostics', 'browser-2'), { recursive: true, force: true });
+  fs.mkdirSync(path.join(sandbox.ledger, 'browser-diagnostics', 'browser-3'));
+  fs.writeFileSync(path.join(sandbox.ledger, 'browser-diagnostics', 'browser-3', 'summary.txt'), JSON.stringify({ events: 0 }));
+  const emptySummaryOnly = runGate(sandbox, 'after-smoke');
+  assert.equal(emptySummaryOnly.status, 1, 'summary-only browser-3 without evidence must fail even alongside valid browser-1');
+});
+
 test('after-smoke allows zero browser-* dirs only when selected smokes are raw-only, never on missing BASE/HEAD', (t) => {
   const rawOnly = makeSandbox(t);
   writeReceipt(rawOnly, 'a');

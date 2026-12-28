@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { createDiagnosticWriter, copyBrowserDiagnosticsToLedger, diagnosticText, observeBrowser } from './helpers/browser-diagnostics.mjs';
+import { createDiagnosticWriter, copyBrowserDiagnosticsToLedger, diagnosticText, observeBrowser, snapshotDocument } from './helpers/browser-diagnostics.mjs';
 
 const baseLimits = { browsers: 32, bytes: 256 * 1024, events: 128, pages: 3, dom: 64 * 1024, image: 256 * 1024, captureMs: 200 };
 
@@ -141,4 +141,121 @@ test('copyBrowserDiagnosticsToLedger leaves no partial destination when a later 
   }
   assert.deepEqual(fs.readdirSync(path.join(target, 'browser-diagnostics')), ['browser-1']);
   assert.equal(fs.readFileSync(path.join(target, 'browser-diagnostics', 'browser-1', 'summary.txt'), 'utf8'), 'sentinel');
+});
+
+test('JSON double- and single-quoted secret keys and multi-header lines are fully redacted', () => {
+  const basicToken = Buffer.from('probe-user:probe-redaction-pass').toString('base64');
+  const cases = [
+    ['{"Cookie":"session=1; theme=2"}', ['session=1', 'theme=2']],
+    ["{'Cookie': 'session=abcsecret123; theme=light'}", ['abcsecret123', 'theme=light']],
+    [`{"authorization":"Basic ${basicToken}"}`, [basicToken]],
+    [`{"proxy-authorization":"Basic ${basicToken}"}`, [basicToken]],
+    [`{'authorization': 'Basic ${basicToken}'}`, [basicToken]],
+    [`{'proxy-authorization': 'Bearer abcdefghijklmnopqrstuvwxyz123456'}`, ['abcdefghijklmnopqrstuvwxyz123456']],
+    ['{"password":"hunter2secretvalue"}', ['hunter2secretvalue']],
+    ["{'password': 'hunter2secretvalue'}", ['hunter2secretvalue']],
+    ['{"token":"tokensecretvalue123456"}', ['tokensecretvalue123456']],
+    ["{'token': 'tokensecretvalue123456'}", ['tokensecretvalue123456']],
+    ['{"api_key":"apikeysecretvalue123"}', ['apikeysecretvalue123']],
+    ['{"secret":"secretvalue999888"}', ['secretvalue999888']],
+    [
+      `headers = {"Cookie": "session=supersecretvalue123; theme=light; uid=42", "Authorization": "Basic ${basicToken}", "password": "hunter2secretvalue", 'token': 'tokensecretvalue123456'}`,
+      ['supersecretvalue123', 'theme=light', 'uid=42', basicToken, 'hunter2secretvalue', 'tokensecretvalue123456'],
+    ],
+  ];
+  for (const [input, secrets] of cases) {
+    const output = diagnosticText(input);
+    assert.ok(output.includes('[redacted]'), `${input} -> ${output}`);
+    for (const secret of secrets) assert.ok(!output.includes(secret), `JSON leak: ${input} leaked ${secret} in ${output}`);
+  }
+  const multi = diagnosticText(cases.at(-1)[0]);
+  assert.equal((multi.match(/\[redacted\]/g) || []).length, 4, `each header redacted independently without swallowing neighbours: ${multi}`);
+});
+
+test('Digest authorization headers and JSON Digest values redact all quoted parameters', () => {
+  const inputs = [
+    'Proxy-Authorization: Digest username="u", nonce="n"',
+    'Authorization: Digest username="admin", realm="corp", nonce="s3cr3t-nonce", uri="/", response="deadbeefcafe"',
+    JSON.stringify({ authorization: 'Digest username="adminuser", nonce="s3cr3t-nonce", response="deadbeefcafe"' }),
+    JSON.stringify({ 'proxy-authorization': 'Digest username="adminuser", realm="corp", nonce="s3cr3t-nonce", response="deadbeefcafe"' }),
+    "{'authorization': 'Digest username=\"adminuser\", nonce=\"s3cr3t-nonce\", response=\"deadbeefcafe\"'}",
+  ];
+  for (const input of inputs) {
+    const output = diagnosticText(input);
+    assert.ok(output.includes('[redacted]'), `${input} -> ${output}`);
+    for (const secret of ['nonce', 'username', 's3cr3t-nonce', 'deadbeefcafe', 'adminuser']) {
+      if (input.includes(secret)) assert.ok(!output.includes(secret), `Digest leaked ${secret}: ${input} -> ${output}`);
+    }
+    assert.ok(!output.includes('response='), `Digest response hash leaked: ${output}`);
+  }
+});
+
+test('real snapshotDocument masks JSON and Digest headers in DOM text nodes via SECRET', async t => {
+  const ledger = tempRoot(t, 'fix965-dom-json-secret-');
+  let secretPattern = '';
+  class ProbePage extends EventEmitter {
+    url() { return 'http://127.0.0.1:1234/dom'; }
+    async evaluate(fn, options) {
+      if (options && options.secretPattern) secretPattern = options.secretPattern;
+      return null;
+    }
+    async screenshot() { return Buffer.from('img'); }
+  }
+  const probePage = new ProbePage();
+  const browser = Object.assign(new EventEmitter(), { async pages() { return [probePage]; }, browserContexts: () => [] });
+  const diagnostics = observeBrowser(browser, { ledger, limits: baseLimits, emit() {} });
+  await new Promise(resolve => { setImmediate(resolve); });
+  await diagnostics.close();
+  assert.ok(secretPattern);
+
+  const text = '{"Cookie":"session=supersecretvalue123; theme=light", "password":"hunter2secretvalue"} {"authorization":"Digest username=\\"adminuser\\", nonce=\\"s3cr3t-nonce\\", response=\\"deadbeefcafe\\""}';
+  const textNode = { data: text };
+  const clone = { attributes: [], querySelectorAll: () => [], matches: () => false, get outerHTML() { return `<body>${textNode.data}</body>`; } };
+  const previous = ['document', 'location', 'NodeFilter'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+    documentElement: { cloneNode: () => clone, setAttribute() {} },
+    head: { appendChild() {} },
+    body: { querySelectorAll: () => ({ length: 1 }) },
+    createElement: () => ({ textContent: '' }),
+    createTreeWalker: () => { let done = false; return { nextNode: () => { if (done) return null; done = true; return textNode; } }; },
+    scripts: [],
+    title: 'fixture',
+  } });
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { hostname: '127.0.0.1', protocol: 'http:', href: 'http://127.0.0.1/' } });
+  Object.defineProperty(globalThis, 'NodeFilter', { configurable: true, value: { SHOW_TEXT: 4 } });
+  try {
+    const snapshot = snapshotDocument({ maxCharacters: 8192, secretPattern, maskForScreenshot: true });
+    assert.ok(snapshot);
+    for (const secret of ['supersecretvalue123', 'theme=light', 'hunter2secretvalue', 'adminuser', 's3cr3t-nonce', 'deadbeefcafe']) {
+      assert.ok(!textNode.data.includes(secret), `DOM text leaked ${secret}: ${textNode.data}`);
+      assert.ok(!snapshot.html.includes(secret), `DOM html leaked ${secret}: ${snapshot.html}`);
+    }
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});
+
+test('new redaction patterns stay well under 50ms on 50k-200k adversarial strings', () => {
+  const inputs = [
+    'authorization' + ' '.repeat(200_000),
+    'proxy-authorization' + '"' + ' '.repeat(200_000),
+    'cookie' + ' '.repeat(200_000),
+    'password' + ' '.repeat(200_000),
+    'Authorization: Digest ' + 'a'.repeat(199_980),
+    '{"Cookie":"' + 'a'.repeat(199_990),
+    '{"password":"' + 'a'.repeat(199_988),
+    ('password:"' + 'a'.repeat(100) + ' ').repeat(1750),
+  ];
+  const timings = [];
+  for (const input of inputs) {
+    const started = performance.now();
+    diagnosticText(input, 1600);
+    const elapsed = performance.now() - started;
+    timings.push(elapsed);
+    assert.ok(elapsed < 50, `redaction took ${elapsed.toFixed(2)}ms on adversarial input of length ${input.length}`);
+  }
+  console.log(`[fix965-redos] ${timings.map(ms => ms.toFixed(2)).join(', ')} ms (max ${Math.max(...timings).toFixed(2)} ms)`);
 });
