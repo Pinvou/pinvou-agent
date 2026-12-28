@@ -2409,24 +2409,24 @@
     if (requestedIndex < 0) return null;
     const anchors = [];
     const bare = stripMark(requested);
-    if (bare === requested) {
-      // <block><mark><body> shape: the send path re-prepends the canonical
-      // mention block onto pinvouPayloadText ahead of the marked body, so
-      // the mark cannot be stripped off the whole requested text — read it
-      // from the remainder after the block instead (same skip the
-      // block-aware fallback below applies to the payload). The anchor body
-      // is the post-block trimmed text, not the whole queued text. The
-      // envelope stays block-aware — the rebuild swaps the block and the
-      // body separately, so a plain before/after pair would re-embed the
-      // stale block ahead of the new one — and carries the payload segment
-      // ahead of the block (scheduled-task guide prefix) as `head` so the
-      // rebuild keeps it in place.
-      const splitMention = sessionMentionSplitter();
-      const split = typeof splitMention === "function" ? splitMention(raw) : null;
-      const blockText = split && split.refs.length && split.text
-        ? raw.slice(0, raw.length - split.text.length)
-        : "";
-      if (blockText && requested.startsWith(blockText)) {
+    const splitMention = sessionMentionSplitter();
+    const split = typeof splitMention === "function" ? splitMention(raw) : null;
+    const blockText = split && split.refs.length && split.text
+      ? raw.slice(0, raw.length - split.text.length)
+      : "";
+    const hasBlockPrefix = blockText && requested.startsWith(blockText);
+    if (bare === requested || hasBlockPrefix) {
+      // <block><mark><body> shape: detect the mention block independently of
+      // the strip result because a mid-payload mark is removed too. Read the
+      // anchor from the remainder after the block (same skip the block-aware
+      // fallback below applies to the payload). The anchor body is the
+      // post-block trimmed text, not the whole queued text. The envelope
+      // stays block-aware — the rebuild swaps the block and the body
+      // separately, so a plain before/after pair would re-embed the stale
+      // block ahead of the new one — and carries the payload segment ahead
+      // of the block (scheduled-task guide prefix) as `head` so the rebuild
+      // keeps it in place.
+      if (hasBlockPrefix) {
         const rest = requested.slice(blockText.length);
         const strippedRest = stripMark(rest);
         const innerBody = split.text.trim();
@@ -2810,9 +2810,13 @@
       }
     } catch {
       if (!isCurrent()) return;
-      // Backend unreachable = nothing to judge; fall back to following the
-      // system for the color scheme (color_scheme: system).
-      publishSettings(state, { theme: "genesis", color_scheme: "system", language: "zh-Hans" });
+      // Backend unreachable on cold start = nothing to judge yet; fall back to
+      // following the system for the color scheme (color_scheme: system). A
+      // failed non-initial read (e.g. models:changed background refresh) keeps
+      // the live user settings rather than resetting slices to defaults.
+      if (!state.settings || typeof state.settings !== "object" || Object.keys(state.settings).length === 0) {
+        publishSettings(state, { theme: "genesis", color_scheme: "system", language: "zh-Hans" });
+      }
     }
     notify();
   }
@@ -6499,7 +6503,16 @@
         // 路由包装后的全文，重放须还原成原文，否则重开会话后气泡里带着
         // 整段场景提示词（载荷互逆解析见 scenePayloadSplitter）。
         const sidecarScene = pinvouSceneForMessagePos(mi);
-        const sceneSplit = utext && splitScenePayload ? splitScenePayload(utext, sidecarScene) : null;
+        // Persisted scene sends append the attachment display line after the
+        // scene suffix (display_chat_message / formatAttachmentDisplayText).
+        // Peel that single trailing line for splitScenePayload so the suffix
+        // byte-exact inverse matches, then re-append it to the unwrapped bubble
+        // text so replay matches the live bubble text (anchor-text equality).
+        // Non-scene messages (sceneSplit null) keep utext unchanged.
+        const attachmentTailMatch = utext ? /\n\n📎 [^\n]+$/.exec(utext) : null;
+        const attachmentTail = attachmentTailMatch ? attachmentTailMatch[0] : "";
+        const sceneInput = attachmentTail ? utext.slice(0, utext.length - attachmentTail.length) : utext;
+        const sceneSplit = sceneInput && splitScenePayload ? splitScenePayload(sceneInput, sidecarScene) : null;
         const sceneText = sceneSplit ? sceneSplit.text : utext;
         let userText;
         if (sceneSplit) {
@@ -6519,9 +6532,9 @@
             const rest = mentionSplit.text.trim();
             const strippedRest = stripSceneProvenanceMark ? stripSceneProvenanceMark(rest) : rest;
             const blockPrefix = trimmedSceneText.slice(0, trimmedSceneText.length - mentionSplit.text.length);
-            userText = blockPrefix + strippedRest;
+            userText = blockPrefix + strippedRest + attachmentTail;
           } else {
-            userText = stripSceneProvenanceMark ? stripSceneProvenanceMark(trimmedSceneText) : trimmedSceneText;
+            userText = (stripSceneProvenanceMark ? stripSceneProvenanceMark(trimmedSceneText) : trimmedSceneText) + attachmentTail;
           }
         } else {
           userText = stripScheduledGuide ? stripScheduledGuide(utext) : utext;

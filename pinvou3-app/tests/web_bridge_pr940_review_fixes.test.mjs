@@ -92,6 +92,13 @@ function scenePublisher() {
 
 const sceneApi = await import('../src/features/chat/scene-payload.js');
 const mentionApi = await import('../src/features/chat/session-mention.js');
+const {
+  createDataVisualizationMessageMeta,
+  createDocumentWritingMessageMeta,
+  createPptDesignMessageMeta,
+} = await import('../src/features/chat/work-scene-routes.js');
+const { createVisualPosterMessageMeta } = await import('../src/features/chat/visual-poster-scene.js');
+const { SCENE_ATTACHMENT_PROMPT_COPY, markSceneComposerBody } = await import('../src/shared/scene-attachment-prompt-copy.js');
 
 test('functionSlice bounds functions exactly and tolerates strings/comments/CRLF', () => {
   const fixture = [
@@ -169,6 +176,154 @@ test('mergeHydratedChatItems drops start=-1 interrupted sentinel behaviorally (w
       ['q1', 'still here'],
       'start=-1 sentinel item is dropped rather than appended; normal live item survives',
     );
+  }
+});
+
+function createSceneAttachmentReplay(sharedSource, { sceneMeta, attachments, composerBody, mentionBlock = '', withSidecar = true, shiftNumericAnchor = false }) {
+  const state = {
+    activeSessionId: 's1',
+    chatItems: [],
+    messages: [],
+    busy: false,
+    workingSetFromDisk: true,
+    pinvouSceneEvents: [],
+    personaEvents: [],
+  };
+  const pendingAssistantText = { value: '' };
+  const pendingAssistantBlocks = { value: [] };
+  const context = vm.createContext({
+    window: null,
+    state,
+    console,
+    setTimeout,
+    clearTimeout,
+    TextEncoder,
+    itemIdSeq: 10,
+  });
+  context.window = context;
+  vm.runInContext(readSource('src', 'shared', 'bridge-messages.js'), context, { filename: 'shared/bridge-messages.js' });
+  vm.runInContext(sharedSource, context, { filename: 'shared/bridge-shared-helpers.js' });
+  context.window.__PINVOU_SCENE_PAYLOAD__ = scenePublisher();
+  context.window.__PINVOU_SESSION_MENTION__ = {
+    splitSessionMentionBlock: mentionApi.splitSessionMentionBlock,
+    buildSessionMentionBlock: mentionApi.buildSessionMentionBlock,
+  };
+  let nextId = 100;
+  const deps = {
+    state,
+    pendingAssistantText,
+    pendingAssistantBlocks,
+    toolMeta: { value: {} },
+    itemIdSeq: { value: 500 },
+    addChatItem(item) { item.id = ++nextId; state.chatItems.push(item); },
+    bt: key => key,
+    BT_TABLE: { zh: {}, en: {}, ja: {} },
+    DELIVERABLE_EXTS: ['.md'],
+  };
+  const sharedWeb = context.PinvouBridgeShared.create('web', deps);
+  const rangeCluster = context.PinvouBridgeShared.create('web:158313', { state });
+
+  // 1. Live send: bubble shows formatAttachmentDisplayText(visibleOutgoing, atts) while the
+  // backend persists display_chat_message(scenePayload, atts) with 📎 after the scene suffix.
+  const visibleOutgoing = mentionBlock + composerBody;
+  const liveDisplayText = sharedWeb.formatAttachmentDisplayText(visibleOutgoing, attachments);
+  const attachmentLine = '\n\n📎 ' + JSON.stringify(attachments.map(a => a.basename));
+  const persistedPayload = mentionBlock + sceneMeta.pinvouPayloadText + attachmentLine;
+  state.messages = [{ role: 'user', content: [{ type: 'text', text: persistedPayload }] }];
+  state.chatItems = [
+    { id: 1, type: 'user', text: liveDisplayText, messageIndex: 0 },
+    { id: 2, type: 'assistant', text: 'partial interrupted answer', html: '<p>partial interrupted answer</p>', streaming: true },
+  ];
+  sharedWeb.preserveInterruptedAssistantPresentation();
+  const preservedTail = state.chatItems.find(item => item && item.interruptedDisplayOnly);
+  assert.ok(preservedTail, 'live interrupted assistant item was marked for preservation');
+  assert.equal(preservedTail.afterUserText, liveDisplayText);
+
+  // 2. Authoritative reload from disk (interrupted tail was never persisted).
+  const sceneEvents = withSidecar ? [{ pos: 0, scene: sceneMeta.pinvouScene }] : [];
+  state.pinvouSceneEvents = sceneEvents;
+  state.chatItems = [];
+  state.messages = shiftNumericAnchor
+    ? [{ role: 'assistant', content: [{ type: 'text', text: 'interleaved runtime note' }] },
+       { role: 'user', content: [{ type: 'text', text: persistedPayload }] }]
+    : [{ role: 'user', content: [{ type: 'text', text: persistedPayload }] }];
+  sharedWeb.rerenderFromMessagesCore({
+    itemIdSeq: deps.itemIdSeq,
+    toolMeta: deps.toolMeta,
+    emitPersonaAt: () => {},
+    userMessageDisplayText: sharedWeb.userMessageDisplayText,
+    updateToolItem: () => {},
+    PLAN_TOOLS: new Set(),
+    renderMarkdown: text => `<p>${text}</p>`,
+    markSteered: () => {},
+    carefulBlockedItem: () => ({}),
+    afterToolResultBackfill: () => {},
+    rebuildToolMeta: () => {},
+    sweepUnsettledTools: () => {},
+  }, {});
+
+  const contextMerge = vm.createContext({
+    window: null,
+    state,
+    console,
+    setTimeout,
+    clearTimeout,
+    hydratedChatItemKey: sharedWeb.hydratedChatItemKey,
+    itemIdSeq: 500,
+  });
+  contextMerge.window = contextMerge;
+  contextMerge.PinvouBridgeShared = context.PinvouBridgeShared;
+  const merge = vm.runInContext(
+    `(${functionSlice(webSource, 'mergeHydratedChatItems')})`,
+    contextMerge,
+  );
+  return { state, rangeCluster, merge, preservedTail, liveDisplayText };
+}
+
+test('scene + attachment interrupted partial answer survives replay anchor equality and merge (web)', () => {
+  const attachments = [{ basename: '季度数据.xlsx' }, { basename: '补充说明.txt' }];
+  const body = '帮我写季度总结';
+  const sceneMetas = [
+    createDocumentWritingMessageMeta(markSceneComposerBody(body, SCENE_ATTACHMENT_PROMPT_COPY.zh)),
+    createDataVisualizationMessageMeta(markSceneComposerBody(body, SCENE_ATTACHMENT_PROMPT_COPY.zh)),
+    createPptDesignMessageMeta(markSceneComposerBody(body, SCENE_ATTACHMENT_PROMPT_COPY.zh)),
+    createVisualPosterMessageMeta(markSceneComposerBody(body, SCENE_ATTACHMENT_PROMPT_COPY.zh)),
+  ];
+  const mentionBlock = mentionApi.buildSessionMentionBlock([{ sessionId: 'sess-1', title: '上次纪要' }]);
+
+  for (const sceneMeta of sceneMetas) {
+    for (const variant of [
+      { withSidecar: true, shiftNumericAnchor: false, mentionBlock: '' },
+      { withSidecar: true, shiftNumericAnchor: true, mentionBlock: '' },
+      { withSidecar: false, shiftNumericAnchor: false, mentionBlock: '' },
+      { withSidecar: true, shiftNumericAnchor: false, mentionBlock },
+    ]) {
+      const h = createSceneAttachmentReplay(sharedHelpersSource, { sceneMeta, attachments, composerBody: body, ...variant });
+      const label = `${sceneMeta.pinvouScene} sidecar=${variant.withSidecar} shift=${variant.shiftNumericAnchor} mention=${!!variant.mentionBlock}`;
+      const userBubble = h.state.chatItems.find(item => item.type === 'user');
+      assert.equal(userBubble.text, h.liveDisplayText, `replay bubble keeps 📎 display line byte-exact: ${label}`);
+      const range = h.rangeCluster.interruptedDisplayRange(h.preservedTail);
+      assert.notEqual(range && range.start, -1, `interrupted range is not the -1 sentinel: ${label}`);
+      h.merge([h.preservedTail], 999);
+      const kept = h.state.chatItems.find(item => item && item.text === 'partial interrupted answer');
+      assert.ok(kept, `web mergeHydratedChatItems preserves interrupted tail: ${label}`);
+      assert.ok(h.state.chatItems.indexOf(kept) > h.state.chatItems.indexOf(userBubble), `tail sits after its anchor bubble: ${label}`);
+
+      // Same scene body but a different attachment display line must STILL be a genuine mismatch.
+      const mismatchTail = Object.assign({}, h.preservedTail, {
+        id: 777,
+        text: 'different tail',
+        afterUserText: '帮我写季度总结\n\n📎 ["别的附件.xlsx"]',
+      });
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(h.rangeCluster.interruptedDisplayRange(mismatchTail))),
+        { start: -1, end: -1 },
+        `genuinely different anchor text still yields -1 sentinel: ${label}`,
+      );
+      h.merge([mismatchTail], 777);
+      assert.ok(!h.state.chatItems.some(item => item && item.text === 'different tail'),
+        `merge drops genuinely mismatched sentinel item: ${label}`);
+    }
   }
 });
 

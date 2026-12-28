@@ -166,3 +166,77 @@ test('stale loadModels failure keeps both the newer list and the newer snapshot'
   assert.equal(rt.state.lastConfirmedModels[0].id, 'new', '快照仍指向较新的成功读取');
   assert.notEqual(rt.state.modelsListLoadFailed, true, '陈旧失败不得置失败标记');
 });
+
+// ── loadSettings fallback semantics (cold start only) ───────────────────────
+
+function loadSettingsHarness(initialSettings = null) {
+  const state = { settings: initialSettings, computerUse: { enabled: false } };
+  const pendingReads = [];
+  const rt = loadFeature('settings.js', state, {
+    listen() {},
+    invoke(name) {
+      if (name !== 'get_settings') return Promise.resolve({});
+      const d = {};
+      d.promise = new Promise((resolve, reject) => { d.resolve = resolve; d.reject = reject; });
+      pendingReads.push(d);
+      return d.promise;
+    },
+  });
+  return { ...rt, pendingReads };
+}
+
+const COLD_START_FALLBACK = { theme: 'genesis', color_scheme: 'system', language: 'zh-Hans' };
+
+test('loadSettings publishes the cold-start fallback when initial get_settings fails', async () => {
+  const rt = loadSettingsHarness(null);
+  const p = rt.api.loadSettings();
+  rt.pendingReads[0].reject(new Error('backend unreachable at cold start'));
+  // Contract unchanged: the catch arm swallows the read error and resolves.
+  await p;
+  assert.deepEqual(JSON.parse(JSON.stringify(rt.state.settings)), COLD_START_FALLBACK);
+  assert.ok(rt.calls.notify >= 1, 'current load still notifies subscribers');
+});
+
+test('loadSettings keeps initialized user settings when a non-initial get_settings fails', async () => {
+  const userSettings = {
+    language: 'en',
+    theme: 'light',
+    sidebar: { date_grouping: true, width: 312 },
+    pet: { enabled: false, selected_pet: 'kept' },
+  };
+  const rt = loadSettingsHarness(JSON.parse(JSON.stringify(userSettings)));
+  const p = rt.api.loadSettings();
+  rt.pendingReads[0].reject(new Error('transient models:changed refresh failure'));
+  await p;
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(rt.state.settings)),
+    userSettings,
+    'failed background refresh preserves language, sidebar, pet and every other slice',
+  );
+  assert.equal(rt.state.settings.language, 'en', 'language is not reset to zh-Hans');
+});
+
+test('loadSettings discards superseded older read failures including on cold start', async () => {
+  // Cold-start race: older read rejects after a newer read started — must not publish fallback.
+  const cold = loadSettingsHarness(null);
+  const p1 = cold.api.loadSettings();
+  const p2 = cold.api.loadSettings();
+  cold.pendingReads[0].reject(new Error('older cold-start read failed late'));
+  await p1;
+  assert.equal(cold.state.settings, null, 'superseded failure never publishes the cold-start fallback');
+  const loaded = { language: 'en', sidebar: { date_grouping: false }, pet: { enabled: true } };
+  cold.pendingReads[1].resolve(loaded);
+  await p2;
+  assert.deepEqual(JSON.parse(JSON.stringify(cold.state.settings)), loaded);
+
+  // Initialized race: older failure cannot overwrite live settings, and a newer successful read lands.
+  const live = loadSettingsHarness(loaded);
+  const r1 = live.api.loadSettings();
+  const r2 = live.api.loadSettings();
+  live.pendingReads[1].resolve({ ...loaded, theme: 'dark' });
+  await r2;
+  live.pendingReads[0].reject(new Error('stale read failed after newer read landed'));
+  await r1;
+  assert.equal(live.state.settings.theme, 'dark', 'stale failure never overwrites newer settings');
+  assert.equal(live.state.settings.language, 'en');
+});
