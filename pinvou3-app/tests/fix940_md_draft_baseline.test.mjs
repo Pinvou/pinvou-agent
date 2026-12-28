@@ -264,7 +264,7 @@ test('rebaseMarkdownDraftBaseline CAS-updates only baseline and preserves text/p
 
 // ===================== P1 item 3 interleavings =====================
 
-async function assertReopenSurvivesAtD1({ runtime, inst, ref, p, html, expectedTextHalf }) {
+async function assertReopenSurvivesAtD1({ runtime, inst, p, html, expectedTextHalf }) {
   // Best-effort close/fullscreen unmount: React detaches refs before passive
   // cleanup, so :515's editableRef guard cannot re-register HTML.
   inst.unmount();
