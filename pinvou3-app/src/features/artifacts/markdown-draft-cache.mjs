@@ -70,14 +70,18 @@ const rememberPendingHtmlDraft = (path, html, baseline) => {
 // and advances disk content, a pendingHtml record in the cache may still carry
 // the old baseline if unprojected DOM input arrived during the write window.
 // Advance the baseline atomically only when the current baseline still equals
-// expectedBaseline, keeping text and pendingHtml unchanged; do nothing if a
-// newer instance has already rewritten or deleted the record, so a late stale
-// settlement cannot overwrite a concurrent newer draft.
+// expectedBaseline. A pendingHtml record keeps its text === baseline invariant
+// (text advances to newBaseline too, with pendingHtml preserved verbatim); a
+// plain markdown record keeps its text unchanged and updates only baseline.
+// Do nothing if a newer instance has already rewritten or deleted the record,
+// so a late stale settlement cannot overwrite a concurrent newer draft.
 const rebaseMarkdownDraftBaseline = (path, expectedBaseline, newBaseline) => {
   if (!path || typeof expectedBaseline !== 'string' || typeof newBaseline !== 'string') return false;
   const record = markdownDraftCache.get(path);
   if (!record || record.baseline !== expectedBaseline) return false;
-  markdownDraftCache.set(path, { ...record, baseline: newBaseline });
+  markdownDraftCache.set(path, record.pendingHtml === undefined
+    ? { ...record, baseline: newBaseline }
+    : { ...record, text: newBaseline, baseline: newBaseline });
   return true;
 };
 

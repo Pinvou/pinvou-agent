@@ -235,7 +235,7 @@ const T = { apMdDirty: 'DIRTY_BADGE', apMdSaving: 'SAVING_BADGE', apMdSaveFailed
 
 // ===================== rebaseMarkdownDraftBaseline unit contract =====================
 
-test('rebaseMarkdownDraftBaseline CAS-updates only baseline and preserves text/pendingHtml', () => {
+test('rebaseMarkdownDraftBaseline keeps pendingHtml text===baseline invariant and plain text unchanged', () => {
   const { rebaseMarkdownDraftBaseline } = draftCacheMod;
   assert.equal(typeof rebaseMarkdownDraftBaseline, 'function');
 
@@ -246,7 +246,15 @@ test('rebaseMarkdownDraftBaseline CAS-updates only baseline and preserves text/p
 
   assert.equal(rebaseMarkdownDraftBaseline(p, 'B0', 'D1'), true);
   assert.equal(draftCacheMod.peekRestorableMarkdownDraftHtml(p, 'D1'), '<p>unprojected keystrokes</p>');
-  assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'), 'B0');
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'), 'D1', 'pendingHtml record keeps text === newBaseline');
+
+  // Plain markdown record (no pendingHtml): text unchanged, only baseline moves.
+  const plain = '/fix940/unit-cas-plain.md';
+  draftCacheMod.rememberMarkdownDraft(plain, 'projected draft', 'B0');
+  assert.equal(rebaseMarkdownDraftBaseline(plain, 'B0', 'D1'), true);
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft(plain, 'D1'), 'projected draft');
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraftHtml(plain, 'D1'), undefined);
+  draftCacheMod.discardMarkdownDraft(plain);
 
   // Concurrent newer write already rebased/registered under D1: a late stale
   // rebase expecting B0 must not roll its baseline or text back.
@@ -272,7 +280,7 @@ async function assertReopenSurvivesAtD1({ runtime, inst, p, html, expectedTextHa
   const reopenHtml = draftCacheMod.peekRestorableMarkdownDraftHtml(p, disk);
   const reopenText = draftCacheMod.peekRestorableMarkdownDraft(p, disk);
   assert.equal(reopenHtml, html, 'pendingHtml must survive reopen at disk D1');
-  assert.equal(reopenText, expectedTextHalf, 'text half must be preserved verbatim, not clobbered');
+  assert.equal(reopenText, expectedTextHalf, 'pendingHtml record text half must equal the rebased baseline');
 
   const refN = { current: null };
   const instN = runtime.mountEditor({
@@ -350,8 +358,11 @@ test('P1 item 3 (turndown throw during save): baseline-only rebase saves new key
     assert.equal(disk, 'D1');
     const rememberCountAfterSettle = runtime.cacheCalls.remember.length;
 
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'), 'D1');
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraftHtml(p, 'D1'), html);
+
     throwOnConvert = false;
-    const { instN, refN } = await assertReopenSurvivesAtD1({ runtime, inst, ref, p, html, expectedTextHalf: 'B0' });
+    const { instN, refN } = await assertReopenSurvivesAtD1({ runtime, inst, ref, p, html, expectedTextHalf: 'D1' });
     assert.equal(
       rememberCountAfterSettle,
       rememberCountBeforeSettle,
@@ -422,7 +433,7 @@ test('P1 item 3 (cold turndown window during save): baseline-only rebase saves c
     assert.equal(await savePromise, false, 'cold DOM input is still unprojected at save confirmation');
     assert.equal(disk, 'D1');
 
-    const { instN, refN } = await assertReopenSurvivesAtD1({ runtime, inst, ref, p, html, expectedTextHalf: 'B0' });
+    const { instN, refN } = await assertReopenSurvivesAtD1({ runtime, inst, ref, p, html, expectedTextHalf: 'D1' });
     assert.ok(
       runtime.cacheCalls.rebase.some((args) => args[0] === p && args[1] === 'B0' && args[2] === 'D1'),
       'cold-window domPending arm rebases baseline B0 -> D1 via guarded helper',
@@ -438,6 +449,155 @@ test('P1 item 3 (cold turndown window during save): baseline-only rebase saves c
     instN.unmount();
     draftCacheMod.discardMarkdownDraft(p);
   } finally {
+    restoreGlobals();
+  }
+});
+
+test('P1 follow-on: reopen while turndown still throws keeps pendingHtml and never writes stale B0 over D1', async () => {
+  const p = '/fix940/throw-reopen-twice.md';
+  let disk = 'B0';
+  let throwOnConvert = false;
+  let blockNextWrite = true;
+  const writeGate = deferredPromise();
+  const writeStarted = deferredPromise();
+  const writes = [];
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async (path, content) => {
+        writes.push(content);
+        if (blockNextWrite) {
+          blockNextWrite = false;
+          writeStarted.resolve();
+          await writeGate.promise;
+        }
+        disk = content;
+      },
+      artifactInfo: async () => ({}),
+      readArtifactText: async () => disk,
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const turndown = {
+    turndown: (html) => {
+      if (throwOnConvert) throw new Error('turndown still throwing on reopen');
+      return simpleHtmlToMarkdown(html);
+    },
+  };
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const autosaveTimers = new Map();
+  let nextTimerId = 1;
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    if (ms === 1000) {
+      const id = nextTimerId++;
+      autosaveTimers.set(id, () => fn(...rest));
+      return id;
+    }
+    return realSetTimeout(fn, ms, ...rest);
+  };
+  globalThis.clearTimeout = (id) => {
+    if (autosaveTimers.delete(id)) return;
+    return realClearTimeout(id);
+  };
+  const fireAutosaves = async () => {
+    const callbacks = [...autosaveTimers.values()];
+    autosaveTimers.clear();
+    for (const cb of callbacks) cb();
+    await tickMicrotasks(20);
+  };
+  const runtime = createEditorRuntime({
+    bridgeMock,
+    turndownFactory: () => Promise.resolve(turndown),
+  });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    const ref = { current: null };
+    const inst = runtime.mountEditor({ artifact: { path: p }, initialText: 'B0', initialSavedText: 'B0', t: T }, ref);
+    await tickMicrotasks(20);
+    inst.flushRafs();
+
+    inst.ceEl().innerHTML = '<p>D1</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    const savePromise = ref.current.flush();
+    await writeStarted.promise;
+    await tickMicrotasks(5);
+
+    throwOnConvert = true;
+    const html = '<p>D1 plus NEWKEY</p>';
+    inst.ceEl().innerHTML = html;
+    inst.ce().onInput();
+    inst.renderStable();
+
+    writeGate.resolve();
+    assert.equal(await savePromise, false);
+    assert.equal(disk, 'D1');
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraftHtml(p, 'D1'), html, 'settle keeps pendingHtml and rebases baseline to D1');
+
+    // Un-flushed external unmount: refs detached before passive cleanups.
+    inst.unmount();
+    const reopenHtml1 = draftCacheMod.peekRestorableMarkdownDraftHtml(p, 'D1');
+    const reopenText1 = draftCacheMod.peekRestorableMarkdownDraft(p, 'D1');
+    assert.equal(reopenHtml1, html);
+
+    // Reopen 1 while turndown STILL throws on newHtml; keep throwOnConvert=true.
+    const ref1 = { current: null };
+    const inst1 = runtime.mountEditor({
+      artifact: { path: p },
+      initialText: reopenText1 ?? 'D1',
+      initialSavedText: 'D1',
+      initialPendingHtml: reopenHtml1,
+      t: T,
+    }, ref1);
+    await tickMicrotasks(20);
+    inst1.flushRafs();
+    inst1.renderStable();
+    assert.equal(inst1.ceEl().innerHTML, html);
+
+    inst1.unmount();
+    await fireAutosaves();
+    assert.equal(disk, 'D1');
+    assert.ok(!writes.includes('B0'), `reopen 1 must never write stale B0 (writes=${JSON.stringify(writes)})`);
+
+    // Reopen 2 must still receive non-empty initialPendingHtml and disk baseline text.
+    const reopenHtml2 = draftCacheMod.peekRestorableMarkdownDraftHtml(p, 'D1');
+    const reopenText2 = draftCacheMod.peekRestorableMarkdownDraft(p, 'D1');
+    assert.equal(reopenHtml2, html, 'cache still retains pendingHtml into reopen 2 (not wiped by mount)');
+    assert.equal(reopenText2, 'D1', 'reopen 2 text half matches disk D1 rather than stale B0');
+
+    const ref2 = { current: null };
+    const inst2 = runtime.mountEditor({
+      artifact: { path: p },
+      initialText: reopenText2 ?? 'D1',
+      initialSavedText: 'D1',
+      initialPendingHtml: reopenHtml2,
+      t: T,
+    }, ref2);
+    await tickMicrotasks(20);
+    inst2.flushRafs();
+    inst2.renderStable();
+    assert.equal(inst2.ceEl().innerHTML, html);
+    assert.equal(ref2.current.hasDirty(), true);
+
+    await fireAutosaves();
+    assert.equal(disk, 'D1', 'autosave while turndown throws must never overwrite disk D1 with B0');
+    assert.ok(!writes.includes('B0'), `writeArtifactText never wrote stale B0 (writes=${JSON.stringify(writes)})`);
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraftHtml(p, 'D1'), html);
+
+    // Turndown recovers: subsequent projection + flush writes the real input.
+    throwOnConvert = false;
+    inst2.ceEl().innerHTML = '<p>D1 plus NEWKEY recovered</p>';
+    inst2.ce().onInput();
+    inst2.renderStable();
+    assert.equal(await ref2.current.flush(), true);
+    assert.ok(String(disk).includes('NEWKEY recovered'), `disk carries recovered keystrokes (disk=${disk})`);
+    inst2.unmount();
+    draftCacheMod.discardMarkdownDraft(p);
+  } finally {
+    autosaveTimers.clear();
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
     restoreGlobals();
   }
 });
