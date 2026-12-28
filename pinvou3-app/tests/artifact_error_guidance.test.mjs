@@ -586,8 +586,8 @@ test('the editor initializes the save baseline from the freshly read disk text',
   assert.match(body, /const saved = typeof initialSavedText === 'string' \? initialSavedText : text;/,
     'the save baseline must come from the freshly read disk text');
   assert.match(body, /lastSavedRef\.current = saved;/);
-  assert.match(body, /if \(text !== saved\) \{[ \t]*\n[ \t]*rememberMarkdownDraft\(artifact\?\.path, text, saved\);/,
-    'only unsaved drafts enter the cache; clean disk text must not');
+  assert.match(body, /if \(text !== saved && typeof initialPendingHtml !== 'string'\) \{[ \t]*\n[ \t]*rememberMarkdownDraft\(artifact\?\.path, text, saved\);/,
+    'only unsaved text drafts (outside pendingHtml restore) enter the cache; clean disk text must not');
   // 修复波按 lint（no-negated-condition）把三元改写成正条件形态，真值表
   // 不变：text !== saved ⇔ !(text === saved)，保护意图（恢复的草稿必须
   // 呈现未保存，关闭兜底保存才真的落盘）不变。
