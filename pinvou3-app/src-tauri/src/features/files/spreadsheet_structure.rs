@@ -631,6 +631,132 @@ mod spreadsheet_span_security_tests {
             FormulaSpanLimits::NotApplicable
         ));
     }
+
+    fn worksheet_xml(body: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{body}</worksheet>"#
+        )
+    }
+
+    fn limits_and_bytes(sheet_xml: &str) -> (Vec<u8>, FormulaSpanLimits) {
+        let bytes = raw_stored_zip(&xlsx_entries(sheet_xml));
+        let limits = xlsx_formula_span_limits(&bytes);
+        (bytes, limits)
+    }
+
+    #[test]
+    fn stray_sheet_data_end_before_real_sheet_data_blocks_both_spans() {
+        for preamble in [
+            r#"<dimension ref="A1:CQ1048576"/><row r="1"><c r="A1"><f>SUM(0)</f><v>1</v></c></row></sheetData>"#,
+            r#"</sheetData><row r="1"><c r="A1"><f>SUM(0)</f><v>1</v></c></row>"#,
+            r#"<extLst></sheetData>"#,
+        ] {
+            let xml = worksheet_xml(&format!(
+                "{preamble}<sheetData><row r=\"1\"><c r=\"A1\"><f>SUM(1)</f><v>1</v></c></row><row r=\"1048576\"><c r=\"CQ1048576\"><f>SUM(2)</f><v>7</v></c></row></sheetData>"
+            ));
+            let (bytes, limits) = limits_and_bytes(&xml);
+            assert_neither_allowed(&limits, "Map", "stray </sheetData> in preamble");
+
+            let formula_extent = calamine_formula_extent(&bytes, "Map");
+            let value_extent = calamine_values_extent(&bytes, "Map");
+            assert_eq!(formula_extent, (1_048_576, 95));
+            assert_eq!(value_extent, (1_048_576, 95));
+            let cells = formula_extent.0 * formula_extent.1;
+            assert!(cells > MAX_FORMULA_SPAN_CELLS && cells < 100_000_000);
+        }
+    }
+
+    #[test]
+    fn stray_sheet_data_end_with_small_valid_sheet_still_allowed() {
+        let xml = worksheet_xml(
+            r#"<dimension ref="A1:B2"/><row r="1048576"><c r="XFD1048576"><f>SUM(9)</f><v>9</v></c></row></sheetData><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="2"><c r="B2"><f>SUM(2)</f><v>2</v></c></row></sheetData>"#,
+        );
+        let (bytes, limits) = limits_and_bytes(&xml);
+        assert!(
+            values_extraction_allowed(&limits, "Map") && formula_extraction_allowed(&limits, "Map"),
+            "stray End and preamble decoy row must not block a small real sheet: {limits:?}"
+        );
+        assert_eq!(
+            calamine_formula_extent(&bytes, "Map"),
+            (2, 2),
+            "calamine skips preamble decoy row and walks real sheetData"
+        );
+        assert_eq!(calamine_values_extent(&bytes, "Map"), (2, 2));
+
+        let (body, has_values, unavailable) =
+            super::super::ingest_office::spreadsheet_text_from_bytes(&bytes, false)
+                .expect("small valid sheet must ingest");
+        assert!(has_values && unavailable == 0, "{body}");
+        assert!(body.contains("=SUM(1)"), "{body}");
+    }
+
+    #[test]
+    fn preamble_noise_dimension_and_self_closing_match_calamine() {
+        let xml = worksheet_xml(
+            r#"<!-- </sheetData><row r="1048576"> --><?pi </sheetData>?><dimension ref="A1:XFD1048576"/><dimension ref="B2:A1"/></dimension><extLst><ext uri="x"><sheetDataExtra/></ext></extLst><row r="not-a-row"/><c r="not-a-cell"/><sheetData><row r="1"><c r="A1"><f>SUM(1)</f><v>1</v></c></row><row r="2"><c r="B2"><f>SUM(2)</f><v>2</v></c></row></sheetData>"#,
+        );
+        let (bytes, limits) = limits_and_bytes(&xml);
+        assert!(
+            values_extraction_allowed(&limits, "Map") && formula_extraction_allowed(&limits, "Map"),
+            "preamble noise must be skipped like calamine XlsxCellReader::new: {limits:?}"
+        );
+        assert_eq!(calamine_formula_extent(&bytes, "Map"), (2, 2));
+        assert_eq!(calamine_values_extent(&bytes, "Map"), (2, 2));
+    }
+
+    #[test]
+    fn invalid_dimension_in_preamble_fails_closed_like_calamine() {
+        for preamble in [
+            r#"<dimension/>"#,
+            r#"<dimension ref="A0"/>"#,
+            r#"<dimension ref="A1:B2:C3"/>"#,
+            r#"<dimension ref="XFE1"/>"#,
+            r#"<dimension ref="A1:A1048577"/>"#,
+            r#"<dimension ref="A1&amp;"/>"#,
+            r#"<dimension bad/>"#,
+            r#"<dimension ref=A1/>"#,
+        ] {
+            let xml = worksheet_xml(&format!(
+                "{preamble}<sheetData><row r=\"1\"><c r=\"A1\"><f>SUM(1)</f><v>1</v></c></row></sheetData>"
+            ));
+            let (bytes, limits) = limits_and_bytes(&xml);
+            assert_neither_allowed(&limits, "Map", "invalid preamble dimension");
+
+            let mut wb = calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).unwrap();
+            let calamine::Sheets::Xlsx(xlsx) = &mut wb else {
+                panic!("expected Xlsx");
+            };
+            assert!(
+                xlsx.worksheet_cells_reader("Map").is_err(),
+                "calamine XlsxCellReader::new must also reject dimension: {preamble}"
+            );
+        }
+    }
+
+    #[test]
+    fn eof_before_sheet_data_fails_closed_without_panic() {
+        for xml in [
+            worksheet_xml(""),
+            worksheet_xml(r#"<dimension ref="A1:A1"/>"#),
+            worksheet_xml(r#"<row r="1"><c r="A1"><v>1</v></c></row>"#),
+            worksheet_xml(r#"<dimension ref="A1:A1"/><sheetData>"#),
+            worksheet_xml(r#"<worksheet><broken"#),
+        ] {
+            let (bytes, limits) = limits_and_bytes(&xml);
+            assert_neither_allowed(&limits, "Map", "Eof before sheetData");
+
+            let mut wb = calamine::open_workbook_auto_from_rs(Cursor::new(bytes)).unwrap();
+            let calamine::Sheets::Xlsx(xlsx) = &mut wb else {
+                panic!("expected Xlsx");
+            };
+            if let Ok(mut reader) = xlsx.worksheet_cells_reader("Map") {
+                assert!(
+                    reader.next_cell().is_err(),
+                    "calamine cell walk must fail after premature Eof: {xml}"
+                );
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -904,8 +1030,10 @@ fn compute_xlsx_sheet_limits<R: Read + Seek>(
     // 首个条目 >32 MiB 或量不出跨度，也不让后续同名小表顶替绑定。
     let mut seen_sheet_names: HashSet<String> = HashSet::new();
     // 同一 zip 条目索引只解压一次（calamine 的 cache 可能把多个路径键映射到
-    // 同一索引）；按索引备忘录同时封顶重复 rel 目标解压成本。
-    let mut sheet_text_cache: HashMap<usize, std::rc::Rc<Option<String>>> = HashMap::new();
+    // 同一索引）；按索引备忘录缓存量程结果而非 XML 全文，既封顶重复 rel 目标
+    // 的解压成本，又避免常驻所有工作表 XML 字符串（单条声明帽 128 MiB）。
+    let mut sheet_span_cache: HashMap<usize, (Option<(u64, u64)>, Option<(u64, u64)>)> =
+        HashMap::new();
     for (sheet_name, relationship_id) in sheets {
         if !seen_sheet_names.insert(sheet_name.clone()) {
             continue;
@@ -923,28 +1051,24 @@ fn compute_xlsx_sheet_limits<R: Read + Seek>(
             // Err（不物化）；该名字已在 seen 中占位，map 缺席即两路封锁。
             continue;
         };
-        let xml = match sheet_text_cache.entry(index) {
-            std::collections::hash_map::Entry::Occupied(occupied) => {
-                std::rc::Rc::clone(occupied.get())
-            }
-            std::collections::hash_map::Entry::Vacant(vacant) => {
-                let text = match read_cached_entry_text_by_index(archive, index) {
-                    Ok(text) => Some(text),
-                    Err(_) => None,
-                };
-                std::rc::Rc::clone(vacant.insert(std::rc::Rc::new(text)))
-            }
-        };
-        let Some(xml) = xml.as_ref() else {
-            continue;
-        };
         // 公式 reader（next_formula/read_formula）与值 reader（next_cell/read_value）
         // 对 `<f>`/`<v>`/`<is>` 子树消费规则不同，分别独立走查；任一侧失败只
         // 缺席对应 map（两路门对缺席键都返回 false）。
-        if let Some(span) = formula_span_formulas(&xml) {
+        let (formula_span, value_span) = match sheet_span_cache.get(&index) {
+            Some(&spans) => spans,
+            None => {
+                let spans = match read_cached_entry_text_by_index(archive, index) {
+                    Ok(text) => (formula_span_formulas(&text), values_span_cells(&text)),
+                    Err(_) => (None, None),
+                };
+                sheet_span_cache.insert(index, spans);
+                spans
+            }
+        };
+        if let Some(span) = formula_span {
             formulas.insert(sheet_name.clone(), span);
         }
-        if let Some(span) = values_span_cells(&xml) {
+        if let Some(span) = value_span {
             values.insert(sheet_name, span);
         }
     }
@@ -1100,7 +1224,8 @@ fn workbook_location<R: Read + Seek>(
 
 /// 单张工作表预扫量程（round-12 M-B / round-13 F-15）：`formulas` 为
 /// `worksheet_formula` 推送集包围盒上界，`values` 为 `worksheet_range` 走查格
-/// 包围盒上界。两次独立遍历分别逐事件镜像 calamine `next_formula`
+/// 包围盒上界。两次独立遍历先镜像 `XlsxCellReader::new` preamble 走到首个
+/// `Start` `sheetData`，再分别逐事件镜像 calamine `next_formula`
 /// （`read_formula`/`read_formula_record`）与 `next_cell`（`read_value`）：
 /// 闭标签一律按完整 `e.name()` QName 匹配（不用 `local_name()`），外层 `row`/
 /// `c`/`sheetData` 状态转移用 `local_name` 与 reader 外层循环一致；XML reader
@@ -1134,6 +1259,29 @@ fn calamine_xml_reader(xml: &str) -> Reader<&[u8]> {
     config.check_comments = false;
     config.expand_empty_elements = true;
     reader
+}
+
+/// 镜像 calamine `XlsxCellReader::new`（`cells_reader.rs:201-248`）的 preamble：
+/// 在首个 `Event::Start` local_name 为 `sheetData` 之前忽略一切事件（含游离的
+/// `</sheetData>` 等 End 标签与未知 Start/属性）；`<dimension>` 必须带精确 `ref`
+/// 属性且 `ref` 满足 `get_dimension` 网格范围，否则 reader 在物化前返回 `Err`。
+/// `Eof`（`NotAWorksheet`/`XmlEof`，calamine 空表或整表报错，不物化格）或 XML
+/// 解析错同样返回 `false`（不进 sheetData 走查，两路门对缺席键 fail closed）。
+fn consume_to_sheet_data(reader: &mut Reader<&[u8]>) -> bool {
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => match element.local_name().as_ref() {
+                "dimension" => match attr_raw_first(&element, "ref") {
+                    Ok(Some(range)) if parse_dimension_range(&range).is_some() => {}
+                    _ => return false,
+                },
+                "sheetData" => return true,
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
 }
 
 /// quick-xml `read_to_end_into`（`read_to_end!` 宏）：以完整 QName `open_name`
@@ -1270,6 +1418,9 @@ fn array_formula_at_mirror(
 /// 实际推送公式格位置的原点锚定包围盒上界。
 fn formula_span_formulas(xml: &str) -> Option<(u64, u64)> {
     let mut reader = calamine_xml_reader(xml);
+    if !consume_to_sheet_data(&mut reader) {
+        return None;
+    }
     let mut max_row = 0u64;
     let mut max_col = 0u64;
     let mut running_row = 0u64;
@@ -1374,6 +1525,9 @@ fn read_inline_string_mirror(reader: &mut Reader<&[u8]>, closing_name: &[u8]) ->
 /// 集合是推送集合的超集，其 `(max+1, max+1)` 上界不小于实际稠密物化尺寸）。
 fn values_span_cells(xml: &str) -> Option<(u64, u64)> {
     let mut reader = calamine_xml_reader(xml);
+    if !consume_to_sheet_data(&mut reader) {
+        return None;
+    }
     let mut max_row = 0u64;
     let mut max_col = 0u64;
     let mut running_row = 0u64;
