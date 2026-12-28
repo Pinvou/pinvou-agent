@@ -5802,8 +5802,11 @@ def _invocation_lines(path):
 #     either as `-` + `-a` or `-` + `--a` / `a`, giving two equivalent
 #     splits per flag token (2^N backtracking on `"npm " + "--a "*n` with
 #     no `ci` tail, measured >3s at n=24). With dash ownership unique there
-#     is exactly one partition per token, so plain `*` stays linear.
-_NPM_CI_LANE_RX = r"\bnpm(?: --?[^\s=-][^\s=]*(?:=\S+|\s+(?!-)(?!ci\b)\S+)?)* ci\b"
+#     is exactly one partition per token, so plain `*` stays linear. A bare
+#     ` --` end-of-options separator (e.g. `npm -- ci`) gets its own branch;
+#     it requires a space right after `--`, disjoint from flag bodies, so
+#     `npm -- ci` is still bounded without adding backtracking ambiguity.
+_NPM_CI_LANE_RX = r"\bnpm(?: --| --?[^\s=-][^\s=]*(?:=\S+|\s+(?!-)(?!ci\b)\S+)?)* ci\b"
 # The per-leg bound that must END the head before a matched lane:
 # an inline GNU timeout with --kill-after, or the journey helper.
 _LANE_HEAD_BOUND_RX = r"(?:timeout --kill-after=\d+ \d+|run_with_timeout \d+)\s*$"
@@ -6221,6 +6224,9 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             "npm -g --prefix=/opt/npm ci",
             "npm --registry https://example.test --no-audit ci",
             "npm --registry ci",
+            "npm -- ci",
+            "npm --no-audit -- ci",
+            "npm -- ci --dry-run",
         ]
         false_lanes = [
             "npm run ci",
@@ -6230,6 +6236,7 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             "npm --registry https://example.test install",
             "npm --no-audit cicd",
             "npm ci2",
+            "npm -- ci2",
             "npm --registry=ci install",
             "npm --flag -a",
         ]
@@ -6264,15 +6271,16 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             "import json, re, sys, time\n"
             "rx = re.compile(sys.argv[1])\n"
             "times = {}\n"
-            "for n in (10, 20, 28):\n"
-            "    line = 'npm ' + '--a ' * n\n"
-            "    start = time.perf_counter()\n"
-            "    found = rx.search(line)\n"
-            "    times[str(n)] = (time.perf_counter() - start) * 1000\n"
-            "    if found is not None:\n"
-            "        raise SystemExit('unexpected lane match without ci tail')\n"
-            "if rx.search('npm ' + '--a ' * 28 + 'ci') is None:\n"
-            "    raise SystemExit('expected lane match with ci tail')\n"
+            "for label, seq in (('flag', '--a '), ('bare', '-- ')):\n"
+            "    for n in (10, 20, 28, 40):\n"
+            "        line = 'npm ' + seq * n\n"
+            "        start = time.perf_counter()\n"
+            "        found = rx.search(line)\n"
+            "        times[label + ':' + str(n)] = (time.perf_counter() - start) * 1000\n"
+            "        if found is not None:\n"
+            "            raise SystemExit('unexpected lane match without ci tail: ' + label)\n"
+            "    if rx.search('npm ' + seq * 40 + 'ci') is None:\n"
+            "        raise SystemExit('expected lane match with ci tail: ' + label)\n"
             "print(json.dumps(times))\n"
         )
         interpreters = []

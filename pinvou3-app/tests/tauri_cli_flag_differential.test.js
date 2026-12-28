@@ -440,7 +440,7 @@ test(
           const at = call.indexOf("--target");
           return at !== -1 && call[at + 1] === "aarch64-unknown-linux-gnu";
         }),
-        `cargo must receive post-\"--\" --target: ${JSON.stringify(buildCalls)}`,
+        `cargo must receive post-"--" --target: ${JSON.stringify(buildCalls)}`,
       );
       assert.match(
         postTarget.stderr,
