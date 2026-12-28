@@ -154,7 +154,7 @@ fi
 
 bold "── 第 1 层：登记主题与父仓适配指纹 ──"
 # 格式：主题|说明|文件（相对父仓根）|grep -F 固定串
-# 固定串以 `line:` 开头时按整行精确匹配（去掉行尾 \r 后 grep -Fxc），要求恰好命中 1 行且全文件唯一。
+# A fingerprint starting with `line:` matches a whole line exactly (strip trailing \r with `sed 's/\r$//'`, then `grep -Fxc`); it must match exactly 1 line and be unique in the file.
 fingerprints=(
   "T2|宽松 schema 投影独立工具选择       |CodeWhale/crates/tui/src/core/engine/tool_catalog.rs|ToolSchemaPolicy::Relaxed =>"
   "T2|宽松 schema 不改工具选择回归       |CodeWhale/crates/tui/src/core/engine/tests.rs|tool_schema_policy_controls_strict_projection_without_changing_tool_choice"

@@ -157,13 +157,13 @@ test("targetArchitecture 认得 CLI 应用到的全部写法", () => {
   // `-bt`：b 是取值短位且在首位，整个 token 归 b（bundles 拿到 "t"），
   // t 的成员被压制——不能把 "t" 当三元组提取出来。
   assert.equal(targetArchitecture(["build", "-bt"]), null);
-  // `--` 之后的 `--target` 不读进包装器目标状态：Tauri 自己的 `--target` 没有
-  // 设置，仍去 `target/release/` 找二进制；把它读进这里反而会让 overlay/sidecar
-  // 目标与 Tauri 的查找目录错位。cargo 实际会收到 post-`--` `--target`（P2-2），
-  // 所以这条路径由 `prepareTauriArgs`/`main()` 直接拒绝（见文件末尾的行为用例）。
+  // Post-`--` `--target` is not stored in wrapper target state: Tauri's own target stays
+  // unset and still looks in `target/release/`, while storing it here would misalign
+  // overlay/sidecar targets with Tauri's lookup dir. Cargo still receives post-`--`
+  // `--target` (P2-2), so `prepareTauriArgs`/`main()` reject it directly (see tests below).
   assert.equal(targetArchitecture(["build", "--", "--target", "aarch64-unknown-linux-gnu"]), null);
   assert.equal(targetTriple(["build", "--", "--target", "aarch64-unknown-linux-gnu"]), null);
-  // `-t` 不是 cargo 的短 target 旗标（`cargo build --help` 只有 `--target`）。
+  // `-t` is not cargo's short target flag (`cargo build --help` lists only `--target`).
   assert.equal(targetArchitecture(["build", "--", "-t", "aarch64-unknown-linux-gnu"]), null);
   // round-8（探测修正）：`--target` 不是多值选项——pinned CLI 在 arg-parse 处
   // 直接拒绝第二次出现（"the argument '--target <TARGET>' cannot be used
