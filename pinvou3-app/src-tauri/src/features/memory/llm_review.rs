@@ -950,10 +950,9 @@ pub(super) fn sanitize_llm_memory_item(
         _ => io::TIMED_TEXT_MAX_CHARS,
     };
     let mut content = super::util::clean_candidate_sentence(&raw.content, content_cap);
-    // 提示词要求每个候选带 reason（闭源口径一致）：serde 确实会把
-    // LlmMemoryItem.reason 绑定进来，但开源树的落库面没有任何消费者，
-    // 字段在此后即被丢弃——保留绑定是为了反序列化口径与闭源一致，不是
-    // 消费（round-10 审：原文「解析后不绑定」与 serde 实际行为不符）。
+    // 提示词要求每个候选带 reason（闭源口径一致）：字段用 IgnoredAny 接收并
+    // 忽略任意 JSON 类型（null、数字、对象、缺失等），避免单个 reason 导致整批
+    // items 反序列化失败；开源树的落库面没有任何 reason 消费者。
     if content.is_empty() || looks_sensitive(&content) {
         return None;
     }
