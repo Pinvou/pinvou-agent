@@ -172,18 +172,29 @@ function ConvertTo-NsisRelativeSpec {
   return ($segments -join '/')
 }
 
+# Ordinal code-unit sorting is culture-independent and deterministic (zero ties),
+# matching build.js's byByteOrder (< / > on UTF-16 code units) on every PowerShell
+# edition and host culture (Sort-Object uses CurrentCulture word sort where '-'
+# and apostrophe carry no primary weight and differs between NLS and ICU).
+function Sort-NsisOrdinalStrings {
+  param([string[]]$Values)
+  $sorted = [string[]]@($Values)
+  [Array]::Sort($sorted, [System.Collections.IComparer][System.StringComparer]::Ordinal)
+  return $sorted
+}
+
 function Get-NsisMappedSourceFiles {
   param([string]$SourcePath, [string]$DestinationSpec)
   $sourcePrefix = $SourcePath.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
   $destinationRelative = ConvertTo-NsisRelativeSpec -Spec $DestinationSpec
-  return @(
+  $mapped = @(
     Get-SourceTreeEntries -Root $SourcePath |
       ForEach-Object {
         $relativeSource = $_.Substring($sourcePrefix.Length).Replace('\', '/')
         [string]::Join('/', (@($destinationRelative, $relativeSource) | Where-Object { $_ }))
-      } |
-      Sort-Object
+      }
   )
+  return @(Sort-NsisOrdinalStrings -Values $mapped)
 }
 
 # Every mapped source key maps to $null so Tauri removes the original resource
@@ -203,13 +214,13 @@ function Get-NsisStagedRelativeFiles {
   }
 
   $prefix = [System.IO.Path]::GetFullPath($stagingResourcesRoot).TrimEnd('\') + '\'
-  return @(
+  $staged = @(
     Get-StagedTreeEntries -Root $stagingResourcesRoot |
       ForEach-Object {
         $_.Substring($prefix.Length).Replace('\', '/')
-      } |
-      Sort-Object
+      }
   )
+  return @(Sort-NsisOrdinalStrings -Values $staged)
 }
 
 function Get-StagedRelativeDirectories {
@@ -218,15 +229,19 @@ function Get-StagedRelativeDirectories {
   }
 
   $prefix = [System.IO.Path]::GetFullPath($stagingResourcesRoot).TrimEnd('\') + '\'
-  return @(
+  $directories = [string[]]@(
     Get-StagedTreeEntries -Root $stagingResourcesRoot -Directories |
       ForEach-Object {
         $_.Substring($prefix.Length).Replace('\', '/')
-      } |
-      Sort-Object `
-        @{ Expression = { $_.Split('/').Count }; Descending = $true }, `
-        @{ Expression = { $_ }; Descending = $false }
+      }
   )
+  [Array]::Sort($directories, [System.Comparison[string]]{
+    param([string]$left, [string]$right)
+    $depthDifference = $right.Split('/').Count - $left.Split('/').Count
+    if ($depthDifference -ne 0) { return $depthDifference }
+    return [System.StringComparer]::Ordinal.Compare($left, $right)
+  })
+  return $directories
 }
 
 function Get-StagedResourceBytes {
