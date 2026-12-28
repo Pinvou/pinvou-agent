@@ -130,14 +130,14 @@ test('all resource closes precede directory retirement and repeated cleanup is i
   assert.throws(() => scope.register({ kind: 'probe', close() {} }), /closing/);
 });
 
-test('one failed close does not prevent other closes, preserves all files and the original error', async () => {
+test('one failed close does not prevent other closes or healthy sibling retirement, and preserves the original error', async () => {
   const scope = new FixtureScope();
   const primary = new Error('controlled close failure');
   const calls = [];
   scope.register({ kind: 'probe', close: () => calls.push('other-close'), remove: () => calls.push('remove') });
-  scope.register({ kind: 'probe', close: () => { throw primary; }, remove: () => calls.push('remove') });
+  scope.register({ kind: 'probe', close: () => { throw primary; }, remove: () => calls.push('remove-failed-close') });
   await assert.rejects(scope.close(), error => error instanceof AggregateError && error.errors.includes(primary));
-  assert.deepEqual(calls, ['other-close']);
+  assert.deepEqual(calls, ['other-close', 'remove']);
 });
 
 test('a close return without its acknowledgement does not authorize deletion', async () => {
@@ -568,7 +568,7 @@ test('durable receipts contain the lifecycle state without callbacks or environm
     await release();
     const receipt = JSON.parse(fs.readFileSync(path.join(directory, 'owned.json')));
     assert.equal(receipt.state, 'released');
-    assert.deepEqual(Object.keys(receipt).sort(((a, b) => (a < b ? -1 : a > b ? 1 : 0))), ['id', 'kind', 'pid', 'schema', 'state']);
+    assert.deepEqual(Object.keys(receipt).sort(((a, b) => (a < b ? -1 : a > b ? 1 : 0))), ['id', 'kind', 'owner', 'pid', 'schema', 'state']);
   } finally { fs.rmSync(directory, { recursive: true }); }
 });
 
@@ -591,6 +591,10 @@ test('a retained owned directory is filed as retained, not released', async () =
     const receipt = JSON.parse(fs.readFileSync(path.join(directory, 'kept.json')));
     assert.equal(receipt.state, 'retained');
     assert.equal(fs.existsSync(payload), true, 'the unverified directory must stay in place');
+    // A retained resource is still on disk: its ID and claim must stay reserved.
+    assert.throws(() => scope.register({ kind: 'probe', id: 'kept', close() {} }), /duplicate active fixture id/u);
+    const secondScope = new FixtureScope({ ledger: directory });
+    assert.throws(() => secondScope.register({ kind: 'probe', id: 'kept', close() {} }), /duplicate active fixture id/u);
   } finally {
     if (payload) fs.rmSync(payload, { recursive: true, force: true });
     fs.rmSync(directory, { recursive: true, force: true });
@@ -663,12 +667,13 @@ test('a vanishing ledger after safe removal reports only the receipt failure wit
   const realRenameSync = fs.renameSync;
   let failure;
   try {
+    const canonicalReceipt = path.join(fs.realpathSync(directory), 'vanish.json');
     fs.writeFileSync = (target, data, options) => {
-      if (String(target).startsWith(`${path.join(directory, 'vanish.json')}.`)) recordedStates.push(JSON.parse(data).state);
+      if (String(target).startsWith(`${canonicalReceipt}.`)) recordedStates.push(JSON.parse(data).state);
       return realWriteFileSync(target, data, options);
     };
     fs.renameSync = (from, to) => {
-      if (String(to) === path.join(directory, 'vanish.json')) {
+      if (String(to) === canonicalReceipt) {
         const error = new Error('simulated receipt rename failure'); error.code = 'ENOSPC'; throw error;
       }
       return realRenameSync(from, to);
@@ -759,6 +764,9 @@ test('failed initial registration and unreleased scopes do not wedge or falsely 
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const ledger = path.join(root, 'ledger');
   const brokenScope = new FixtureScope({ ledger });
+  // The constructor canonicalizes (creating missing directories), so remove the
+  // ledger after construction to exercise initial receipt persistence failure.
+  fs.rmSync(ledger, { recursive: true, force: true });
   assert.throws(() => brokenScope.register({ kind: 'probe', id: 'retry-id', close() {} }), /ENOENT/u);
   fs.mkdirSync(ledger);
   const release = brokenScope.register({ kind: 'probe', id: 'retry-id', close() {} });
@@ -805,5 +813,64 @@ test('ownedDirectory mkdtemp failures name PINVOU_CI_FIXTURE_ROOT only when it i
     if (previousRoot === undefined) delete process.env.PINVOU_CI_FIXTURE_ROOT;
     else process.env.PINVOU_CI_FIXTURE_ROOT = previousRoot;
     fs.rmSync(configuredRoot, { recursive: true, force: true });
+  }
+});
+
+test('a failed remove persists an unconfirmed terminal receipt while the ledger is intact', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-ledger-persist-unconfirmed-'));
+  try {
+    const scope = new FixtureScope({ ledger: directory });
+    const removeError = new Error('controlled persisted remove failure');
+    const release = scope.register({
+      kind: 'probe', id: 'persist-unconfirmed', close() {},
+      remove() { throw removeError; },
+    });
+    await assert.rejects(release(), error => error === removeError);
+    const receipt = JSON.parse(fs.readFileSync(path.join(directory, 'persist-unconfirmed.json'), 'utf8'));
+    assert.equal(receipt.schema, 1);
+    assert.equal(receipt.state, 'unconfirmed');
+    assert.throws(() => scope.register({ kind: 'probe', id: 'persist-unconfirmed', close() {} }), /duplicate active fixture id/u);
+    await scope.close().catch(() => {});
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a failed close plus failed receipt write raises AggregateError with both error identities', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-ledger-close-dual-fail-'));
+  try {
+    const scope = new FixtureScope({ ledger: directory });
+    const closeError = new Error('controlled close failure for dual fault');
+    const receiptError = new Error('simulated receipt write failure');
+    receiptError.code = 'ENOSPC';
+    let failReceipt = false;
+    const release = scope.register({
+      kind: 'probe', id: 'close-dual-fail',
+      close() { failReceipt = true; throw closeError; },
+    });
+    const target = path.join(fs.realpathSync(directory), 'close-dual-fail.json');
+    const realRenameSync = fs.renameSync;
+    try {
+      fs.renameSync = (from, to) => {
+        if (failReceipt && String(to) === target) throw receiptError;
+        return realRenameSync(from, to);
+      };
+      await assert.rejects(release(), error => {
+        assert.ok(error instanceof AggregateError);
+        assert.equal(error.message, 'fixture close and receipt recording failed');
+        assert.deepEqual(error.errors, [closeError, receiptError]);
+        assert.equal(error.errors[0], closeError);
+        assert.equal(error.errors[1], receiptError);
+        assert.equal(error.cause, receiptError);
+        return true;
+      });
+    } finally {
+      fs.renameSync = realRenameSync;
+    }
+    // The unconfirmed receipt could not be persisted, and the failed ID stays reserved.
+    assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'close-dual-fail.json'), 'utf8')).state, 'registered');
+    assert.throws(() => scope.register({ kind: 'probe', id: 'close-dual-fail', close() {} }), /duplicate active fixture id/u);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
