@@ -515,17 +515,24 @@ pub fn in_flight_turns(session_id: &str) -> Vec<InFlightTurn> {
     active_turns()
         .lock()
         .ok()
-        .and_then(|map| {
-            map.get(session_id).map(|queue| {
-                queue
-                    .iter()
-                    .map(|turn| InFlightTurn {
-                        turn_id: turn.turn_id.clone(),
-                        message_index: turn.message_index,
-                        anchor_pending_replacement: turn.anchor_pending_replacement,
-                    })
-                    .collect()
-            })
+        .map(|map| in_flight_turns_in(&map, session_id))
+        .unwrap_or_default()
+}
+
+fn in_flight_turns_in(
+    map: &HashMap<String, VecDeque<ActiveTurnTiming>>,
+    session_id: &str,
+) -> Vec<InFlightTurn> {
+    map.get(session_id)
+        .map(|queue| {
+            queue
+                .iter()
+                .map(|turn| InFlightTurn {
+                    turn_id: turn.turn_id.clone(),
+                    message_index: turn.message_index,
+                    anchor_pending_replacement: turn.anchor_pending_replacement,
+                })
+                .collect()
         })
         .unwrap_or_default()
 }
@@ -1257,13 +1264,24 @@ pub enum PreferredLiveTurn {
 
 /// 把会话当前预约 epoch 解析成读取面的三态 preferred(见 `PreferredLiveTurn`)。
 pub fn preferred_live_turn(session_id: &str, epoch: Option<u64>) -> PreferredLiveTurn {
-    let Some(epoch) = epoch else {
+    if epoch.is_none() {
         return PreferredLiveTurn::Unrequested;
-    };
+    }
     // 锁中毒 / 会话无注册条目都属于「预约存在但解析不到条目」:宁可本次不标
     // live,也不回落遮蔽规则。
     let Ok(map) = active_turns().lock() else {
         return PreferredLiveTurn::Unresolved;
+    };
+    preferred_live_turn_in(&map, session_id, epoch)
+}
+
+fn preferred_live_turn_in(
+    map: &HashMap<String, VecDeque<ActiveTurnTiming>>,
+    session_id: &str,
+    epoch: Option<u64>,
+) -> PreferredLiveTurn {
+    let Some(epoch) = epoch else {
+        return PreferredLiveTurn::Unrequested;
     };
     let Some(queue) = map.get(session_id) else {
         return PreferredLiveTurn::Unresolved;
@@ -1289,6 +1307,30 @@ pub fn preferred_live_turn(session_id: &str, epoch: Option<u64>) -> PreferredLiv
             }
         }
     }
+}
+
+/// 在**同一次** `ACTIVE_TURNS` 锁内快照 `in_flight` 与三态 `preferred`
+/// (2026-12 PR review 指控 13)。分两次加锁时,T1 收口 / T2 登记夹在两次
+/// 快照之间会让 `preferred` 与 `in_flight` 来自不同状态,导致 live 标记与
+/// 在飞快照不一致。调用方在紧邻本函数前解析预约 epoch(且在
+/// `spawn_blocking` 内部解析),单次锁保证:`Resolved(id)` 中的 `id` 必
+/// 出现在返回的 `in_flight` 快照里。
+pub fn live_turn_snapshot(
+    session_id: &str,
+    preferred_epoch: Option<u64>,
+) -> (Vec<InFlightTurn>, PreferredLiveTurn) {
+    let Ok(map) = active_turns().lock() else {
+        let preferred = if preferred_epoch.is_some() {
+            PreferredLiveTurn::Unresolved
+        } else {
+            PreferredLiveTurn::Unrequested
+        };
+        return (Vec::new(), preferred);
+    };
+    (
+        in_flight_turns_in(&map, session_id),
+        preferred_live_turn_in(&map, session_id, preferred_epoch),
+    )
 }
 
 /// 给「仍在飞」的未闭合轮次打 live 标记:找到没有 assistant_done 配对的
@@ -4569,5 +4611,110 @@ mod tests {
         assert_eq!(done_b.message_index, Some(4));
 
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn live_turn_snapshot_keeps_in_flight_and_preferred_consistent() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _timing_env = TimingEnvCleanup::capture();
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-timing-live-snapshot-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // SAFETY: ENV_LOCK serializes process environment changes in tests.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+
+        let sid = "session-live-turn-snapshot";
+        let t1 = start_turn_registered(sid, Some(1), false);
+        assert!(bind_turn_message_index(sid, &t1, 4));
+        let t2 = start_turn_registered(sid, Some(2), false);
+        assert!(bind_turn_message_index(sid, &t2, 6));
+
+        let assert_pair_consistent = |in_flight: &[InFlightTurn], preferred: &PreferredLiveTurn| {
+            if let PreferredLiveTurn::Resolved(id) = preferred {
+                assert!(
+                    in_flight.iter().any(|turn| &turn.turn_id == id),
+                    "Resolved({id}) must be present in the same in_flight snapshot"
+                );
+            }
+        };
+
+        let (in_flight, preferred) = live_turn_snapshot(sid, Some(2));
+        assert_eq!(preferred, PreferredLiveTurn::Resolved(t2.clone()));
+        assert_eq!(
+            in_flight
+                .iter()
+                .map(|t| t.turn_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![t1.as_str(), t2.as_str()]
+        );
+        assert_pair_consistent(&in_flight, &preferred);
+
+        finish_turn_by_epoch(sid, 1, "Interrupted", None);
+        let (in_flight, preferred) = live_turn_snapshot(sid, Some(2));
+        assert_eq!(preferred, PreferredLiveTurn::Resolved(t2.clone()));
+        assert_eq!(in_flight.len(), 1);
+        assert_eq!(in_flight[0].turn_id, t2);
+        assert_eq!(in_flight[0].message_index, Some(6));
+        assert_pair_consistent(&in_flight, &preferred);
+
+        let mut events = read_timeline(sid).unwrap();
+        mark_live_open_turn(&mut events, &in_flight, &preferred);
+        let live_ids: Vec<&str> = events
+            .iter()
+            .filter(|event| event.live)
+            .map(|event| event.turn_id.as_str())
+            .collect();
+        assert_eq!(live_ids, vec![t2.as_str()]);
+
+        let (in_flight, stale_preferred) = live_turn_snapshot(sid, Some(1));
+        assert_eq!(stale_preferred, PreferredLiveTurn::Unresolved);
+        assert_eq!(in_flight.len(), 1);
+        assert_eq!(in_flight[0].turn_id, t2);
+        assert_pair_consistent(&in_flight, &stale_preferred);
+
+        finish_turn_by_epoch(sid, 2, "Completed", None);
+        let (closed_in_flight, closed_preferred) = live_turn_snapshot(sid, Some(2));
+        assert!(closed_in_flight.is_empty());
+        assert_eq!(closed_preferred, PreferredLiveTurn::Unresolved);
+        assert_pair_consistent(&closed_in_flight, &closed_preferred);
+
+        let (idle_in_flight, unrequested) = live_turn_snapshot(sid, None);
+        assert!(idle_in_flight.is_empty());
+        assert_eq!(unrequested, PreferredLiveTurn::Unrequested);
+
+        clear_session(sid);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn live_turn_snapshot_reads_both_views_under_one_lock() {
+        let source = include_str!("timing.rs");
+        let start = source
+            .find("pub fn live_turn_snapshot(")
+            .expect("live_turn_snapshot must exist");
+        let body = &source[start..];
+        let end = body
+            .find("\n}\n")
+            .expect("live_turn_snapshot must have a closing brace")
+            + 3;
+        let body = crate::platform::test_support::comment_filtered(&body[..end]);
+        assert_eq!(
+            body.matches(".lock()").count(),
+            1,
+            "live_turn_snapshot must acquire ACTIVE_TURNS lock exactly once"
+        );
+        assert!(
+            body.contains("in_flight_turns_in(&map, session_id)")
+                && body.contains("preferred_live_turn_in(&map, session_id, preferred_epoch)"),
+            "both views must be derived from the same locked map"
+        );
+        assert!(
+            !body.contains("in_flight_turns(") && !body.contains("preferred_live_turn("),
+            "live_turn_snapshot must not call the separately locking helpers"
+        );
     }
 }
