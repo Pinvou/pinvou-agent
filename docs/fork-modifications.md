@@ -635,7 +635,7 @@
   - 锚点变化（直接按本树 `scripts/fork-guard.sh` 的 `fingerprints` 数组核对）：总数 400 → 459，其中 APP 87 → 146（净 +59；新增 62 行、替换 3 行既有 APP 锚点），非 APP 保持 313 不变（其中 5 条既有非 APP 行换钉现行 needle）。`fork-guard.sh` 的指纹总数下限同步为 459（`fingerprint_total -ge 459`）；CodeWhale `forkguard_*` 独立行为名登记下限保持 64 不变。
   - 指纹形态：本波新增 60 条 `line:` 精确行锚点（基线为 0），连同子串锚点一起作为锚点/下限钉定使用；`line:` 行钉住的是指定行文本本身，具体强制语义仍由各行为测试套件兜底。
   - CLI 2.13.0 参数翻译门禁（`pinvou3-app/scripts/tauri/build.js` 等）：覆盖 `--bundles none` 跳过 bundle、NSIS 已验证 staging 跳过重 staging 的 fail-closed 门、`--config` 位置/重复/合并语义与 `--` 边界、交叉编译 target 解析与 `tauri dev` feature 区间解析，由 `tauri_cli_flag_differential.test.js`、`tauri_bundles_none`、`tauri_effective_config.test.js`、`tauri_cross_build_gate.test.js` 等套件做行为验证。
-  - 桌宠资源校验（`pinvou3-app/scripts/validate-pet-assets.mjs`）：WebP RIFF/VP8X 结构校验、release 下符号链接拒绝与 `pet.json`/封面尺寸契约，行为回归在 `pet_asset_validation_gate.test.js`。
+  - 桌宠资源校验（`pinvou3-app/scripts/validate-pet-assets.mjs`）：WebP RIFF/VP8X 结构校验、release 下符号链接拒绝与 `pet.json`/封面尺寸契约，行为回归在 `pet_asset_validation_gate.test.mjs`。
   - 冷启动观测与兼容审计脚本（`engine-startup-report.mjs`、`audit-compat.mjs`）：报告侧非负有限数校验、`inverted_count` 与 `rebuilt` 分类口径；审计侧 CSS 上下文/转义判定与单次构建的行号索引 `indexedLineNumber`。另补 fork-guard 自检结构与 codex/knowledge 宿主脚本等 APP 锚点。
   - 上述区域在 HEAD 代码复核后的开放后续项：none identified in this pass。相关机制在 HEAD 已就位：审计行号统一由单次构建的 `indexedLineNumber` 提供（`audit-compat.mjs`），报告经 `optionalNumber` 仅接受 `value >= 0` 的有限数（`engine-startup-report.mjs`），`turn_started` 由 `record_engine_turn_started_at` 与 forwarder 按 `submission_id` 绑定（`timing.rs`、`forwarder.rs`，仅未绑定 `None` 回落到未绑定队尾）。CLI 参数镜像的非阻断长期演进方向与探针级残余（基于 `composeEffectiveConfig` 的拼写无关判定、Windows 盘符/`\\?\` 前缀的专用 win32 探针）记录在下方 runbook 一节。
 
