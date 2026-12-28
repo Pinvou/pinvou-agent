@@ -77,8 +77,7 @@ test('loadModels 后发者胜（旧列表不得覆盖新列表）', async () => 
   assert.equal(rt.state.activeModelId, 'new', '新 activeModelId 正常写入');
 });
 
-// 改名说明：按机制重命名（失败不是权威空目录；失败不得写状态），断言体未变。
-test('loadModels 失败不写状态（失败不是权威空目录）', async () => {
+test('loadModels 陈旧失败不覆盖（后发者胜同样适用于 catch 分支）', async () => {
   const rt = loadSettingsFeature();
   const d1 = rt.defer('list_models');
   const p1 = rt.api.loadModels();                    // 加载 1（序号 1）
