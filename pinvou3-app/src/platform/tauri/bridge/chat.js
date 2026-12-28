@@ -463,6 +463,41 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
           // Prefer Error.message: toString() adds "Error: " and prevents
           // stable-code matching before the model-service redaction fallback.
           let errorText = String(err && err.message ? err.message : err || "");
+          if (errorText.includes("pptx_session_profile_unavailable") || errorText.includes("gongwen_session_profile_unavailable")) {
+            // Self-contained inside displaySection (sliced standalone by
+            // turn_error_display_contract.test.mjs): cache the ESM localizer
+            // on window and use the identical writer-token fallback until it loads.
+            if (typeof window.__pinvouRuntimeErrorLocalizer !== "function") {
+              try {
+                import("../../../shared/runtime-error-messages.mjs").then(function (mod) {
+                  if (mod && typeof mod.localizeRuntimeErrorMessage === "function") {
+                    window.__pinvouRuntimeErrorLocalizer = mod.localizeRuntimeErrorMessage;
+                  }
+                }, function () {});
+              } catch { /* VM context without dynamic import callback */ }
+            }
+            const writerLanguage = (state.settings && state.settings.language) || "zh-Hans";
+            if (typeof window.__pinvouRuntimeErrorLocalizer === "function") {
+              errorText = window.__pinvouRuntimeErrorLocalizer(errorText, writerLanguage);
+            } else {
+              const writerTag = String(writerLanguage).toLowerCase();
+              const writerTable = writerTag.indexOf("en") === 0
+                ? {
+                    pptx: "The presentation writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
+                    gongwen: "The official-document writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
+                  }
+                : writerTag.indexOf("ja") === 0
+                  ? {
+                      pptx: "プレゼンテーションツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
+                      gongwen: "公文書ツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
+                    }
+                  : {
+                      pptx: "演示文稿写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
+                      gongwen: "公文写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
+                    };
+              errorText = errorText.includes("pptx_session_profile_unavailable") ? writerTable.pptx : writerTable.gongwen;
+            }
+          }
           if (errorText.indexOf("image_input_unsupported") === 0) {
             errorText = errorText.includes("能力未知")
               ? bt("imageUnknown")
@@ -872,6 +907,24 @@ function pinvouSharedtauriChatN31666() {
     }
     const sid = state.activeSessionId;
     if (meta && meta.voiceOperationId) voice().beginVoiceSubmission(meta.voiceOperationId, sid);
+    // Snapshot chip results BEFORE adoptManagedAttachments replaces chip.result
+    // (round-7 review B-6, PR #940 review F10): restoring after adoption requires
+    // the draft records captured here. Backend adopt is idempotent per uploadId,
+    // so a same-session retry re-adopts cleanly.
+    const preSendAttachmentResults = readyAttachments.map(function (a) { return a.result; });
+    const restoreDraftAttachmentResults = function () {
+      let restored = false;
+      readyAttachments.forEach(function (chip, index) {
+        const pre = preSendAttachmentResults[index];
+        if (pre && chip.result && chip.result !== pre
+          && Object.prototype.hasOwnProperty.call(chip.result, "__pinvouManagedAttachmentSessionId")) {
+          chip.result = pre;
+          restored = true;
+        }
+      });
+      if (restored) notify();
+      return restored;
+    };
     function abandonPreparedAttachments() {
       state.attachments = state.attachments.filter(function (attachment) {
         return !readyAttachments.includes(attachment);
@@ -879,6 +932,9 @@ function pinvouSharedtauriChatN31666() {
       readyAttachments.forEach(function (attachment) {
         if (attachment && attachment.result) discardManagedAttachment(attachment.result);
       });
+      // Reset only AFTER discard: discardManagedAttachment must see the adopted
+      // session copies (sessionId + path), never the draft upload records.
+      restoreDraftAttachmentResults();
       notify();
     }
     // Navigation interrupted the send: the prepared attachments are released
@@ -897,6 +953,7 @@ function pinvouSharedtauriChatN31666() {
       if (state.activeSessionId !== sid) {
         return abandonToOwnSession();
       }
+      restoreDraftAttachmentResults();
       addSystemItem(bt("deviceUploadFailed") + String(error && error.message ? error.message : error));
       return false;
     }
@@ -1099,25 +1156,6 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
     }
 
     const preparation = consumeUiTurnState();
-    // round-7 审 B-6:采纳后的附件 chip 若在发送失败后留在全局草稿条上，
-    // 会渲染进用户随后切到的任意会话，且下次发送跳过再采纳、携带离场会
-    // 话的记录。发送前抓取采纳前的 result 快照，失败路径把已采纳的 chip
-    // 还原成草稿记录（后端 adopt_upload 对同一 uploadId 幂等，原会话可
-    // 无损重发）。
-    const preSendAttachmentResults = readyAttachments.map(function (a) { return a.result; });
-    const restoreDraftAttachmentResults = function () {
-      let restored = false;
-      readyAttachments.forEach(function (chip, index) {
-        const pre = preSendAttachmentResults[index];
-        if (pre && chip.result && chip.result !== pre
-          && Object.prototype.hasOwnProperty.call(chip.result, "__pinvouManagedAttachmentSessionId")) {
-          chip.result = pre;
-          restored = true;
-        }
-      });
-      if (restored) notify();
-      return restored;
-    };
     // surfaceFailure=true: a main-path failure (reserve conflict / command
     // rejection) must reject up to ChatView — it has already cleared the
     // composer and owns restoring the text; swallowing the error in the
@@ -1138,9 +1176,11 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
     } catch (err) {
       if (state.activeSessionId === sid) {
         restoreUiTurnState(preparation.snapshot);
+        restoreDraftAttachmentResults();
+        notify();
+      } else {
+        abandonPreparedAttachments();
       }
-      restoreDraftAttachmentResults();
-      notify();
       throw err;
     }
     state.attachments = state.attachments.filter(function (attachment) {
