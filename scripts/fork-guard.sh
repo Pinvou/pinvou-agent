@@ -91,6 +91,15 @@ red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
 bold()  { printf '\033[1m%s\033[0m\n' "$*"; }
 
+# Pin the verbatim self-check span below with fixed anchors on both sides;
+# this check stays above the span so wrapping the span cannot skip it.
+self_check_file="$(cat "$BASH_SOURCE")"
+self_check_needle=$'# Self-check: if the fingerprints array quoting is ever corrupted (a\n# truncated pattern, a missing closing quote), bash aborts while reading\n# this script — where it aborts depends on where the corruption sits, and a\n# direct run can in the worst case exit 0 (reproduced on bash 5.2), handing\n# CI an all-green result with zero checks performed. Parse the syntax first\n# and fail loudly when parsing fails, so a corrupted guard can never stay\n# silent again.\nif ! bash -n "$BASH_SOURCE" 2>/dev/null; then\n  red "  ✗ fork-guard.sh failed its own syntax parse — the registration array may be corrupted; the guard did not run"\n  exit 1\nfi\n\nfail=0\n\nbold "── Layer 0: v0.9.12 registered maintenance topology ──"\nactual_head="$(git -C "$CODEWHALE" rev-parse HEAD 2>/dev/null || true)"'
+if [[ "$self_check_file" != *"$self_check_needle"* ]]; then
+  red "  ✗ fork-guard.sh self-check block was rewritten, moved or nested — the guard did not run"
+  exit 1
+fi
+
 # Self-check: if the fingerprints array quoting is ever corrupted (a
 # truncated pattern, a missing closing quote), bash aborts while reading
 # this script — where it aborts depends on where the corruption sits, and a
@@ -104,15 +113,6 @@ if ! bash -n "$BASH_SOURCE" 2>/dev/null; then
 fi
 
 fail=0
-
-# The self-check block must stay top-level, contiguous and verbatim (this
-# blocks wrapping the bash -n self-check in `if false; then ... fi` while
-# keeping the anchor lines).
-self_check_file="$(cat "$BASH_SOURCE")"
-if [[ "$self_check_file" != *$'if ! bash -n "$BASH_SOURCE" 2>/dev/null; then\n  red "  ✗ fork-guard.sh failed its own syntax parse — the registration array may be corrupted; the guard did not run"\n  exit 1\nfi\n\nfail=0'* ]]; then
-  red "  ✗ fork-guard.sh self-check block was rewritten, moved or nested — the guard did not run"
-  exit 1
-fi
 
 bold "── Layer 0: v0.9.12 registered maintenance topology ──"
 actual_head="$(git -C "$CODEWHALE" rev-parse HEAD 2>/dev/null || true)"
@@ -154,7 +154,7 @@ fi
 
 bold "── 第 1 层：登记主题与父仓适配指纹 ──"
 # 格式：主题|说明|文件（相对父仓根）|grep -F 固定串
-# 固定串以 `line:` 开头时按整行精确匹配（grep -Fxc），要求恰好命中 1 行且全文件唯一。
+# 固定串以 `line:` 开头时按整行精确匹配（去掉行尾 \r 后 grep -Fxc），要求恰好命中 1 行且全文件唯一。
 fingerprints=(
   "T2|宽松 schema 投影独立工具选择       |CodeWhale/crates/tui/src/core/engine/tool_catalog.rs|ToolSchemaPolicy::Relaxed =>"
   "T2|宽松 schema 不改工具选择回归       |CodeWhale/crates/tui/src/core/engine/tests.rs|tool_schema_policy_controls_strict_projection_without_changing_tool_choice"
@@ -636,7 +636,7 @@ fingerprints=(
   "APP|NSIS staging gate refuses foreign doors             |pinvou3-app/scripts/tauri/build.js|line:  if (subcommand !== \"bundle\") {"
   "APP|NSIS staging on-disk verify fails closed            |pinvou3-app/scripts/tauri/build.js|line:  if (expectedFiles.length === 0) {"
   "APP|NSIS staging config key set is closed               |pinvou3-app/scripts/tauri/build.js|!sameStringList(Object.keys(node).sort(byByteOrder), expectedKeys)"
-  "APP|Tauri value flags cannot shadow the subcommand      |pinvou3-app/scripts/tauri/build.js|line:const TAURI_VALUE_FLAGS = new Set(["
+  "APP|Tauri value flags cannot shadow the subcommand      |pinvou3-app/scripts/tauri/build.js|line:  \"--additional-watch-folders\","
   "APP|Bundles empty value run refuses                     |pinvou3-app/scripts/tauri/build.js|line:  if (parsed.length === 0) {"
   "APP|Attached-short real bundle conflicts with none      |pinvou3-app/scripts/tauri/build.js|line:          .some((value) => CLI_BUNDLE_TYPES.has(value))"
   "APP|Startup report clamps inverted turn pairs           |pinvou3-app/scripts/engine-startup-report.mjs|line:          ? Math.max(0, turn.engineTurnStarted - turn.engineReady)"
@@ -650,7 +650,7 @@ fingerprints=(
   # 2026-12-09 round-5 批次：别名拼写 realpath 匹配、combined-short 组展开、
   # pet 门载荷/常规文件/分隔符腿、严格时间戳读取、stripped 副本 inset 扫描。
   "APP|Staging alias spellings match by realpath          |pinvou3-app/scripts/tauri/build.js|line:  const canonicalRealPath = realpathOf(canonical);"
-  "APP|Combined-short groups feed the argv scanners       |pinvou3-app/scripts/tauri/build.js|line:function shortGroupValue(args, index, flagChar) {"
+  "APP|Combined-short groups feed the argv scanners       |pinvou3-app/scripts/tauri/build.js|line:  return { value: rest, consumesNext: false, prefix };"
   "APP|Space-form group bundles conflict with none        |pinvou3-app/scripts/tauri/build.js|isSpaceFormGroupBundles(argument));"
   "APP|Pet gate refuses non-regular registered slots      |pinvou3-app/scripts/validate-pet-assets.mjs|line:        if (!fileStat.isFile()) {"
   "APP|Pet gate requires a WebP image payload chunk       |pinvou3-app/scripts/validate-pet-assets.mjs|line:    throw new Error('WebP declares extended dimensions but carries no VP8/VP8L image payload');"
@@ -660,7 +660,7 @@ fingerprints=(
   # Round-6 (2026-12-10): 3 anchors pin the new behavior lines.
   "APP|Target short spellings feed the architecture gate |pinvou3-app/scripts/tauri/build.js|line:    } else if (argument.startsWith(\"-t\") && argument.length > 2) {"
   "APP|Attached-empty group values refuse without next    |pinvou3-app/scripts/tauri/build.js|line:    return { value: rest.slice(1), consumesNext: false, prefix };"
-  "APP|Pet symlink refusals share one normalized message   |pinvou3-app/scripts/validate-pet-assets.mjs|line:function reportSymlink(symlinkPath) {"
+  "APP|Pet symlink refusals share one normalized message   |pinvou3-app/scripts/validate-pet-assets.mjs|line:  errors.push(symlinkPath === assetRoot"
   # Round-7 (2026-12-11): fresh review wave on the parent round-10 tip. The
   # argv scanners gained the bare `--` stop, the target group arm, the
   # zero-value `-b` verdict, and a value-aware dev scan; the pet gate gained
@@ -673,7 +673,7 @@ fingerprints=(
   "APP|Attached-short none absorption reads the token tail |pinvou3-app/scripts/tauri/build.js|(argument.startsWith(\"-b\") && argument.length > 2 && argument.slice(2) === \"none\")"
   "APP|Config attached-short spellings reach the scanners  |pinvou3-app/scripts/tauri/build.js|line:    } else if (args[index].startsWith(\"-c\") && args[index].length > 2) {"
   "APP|Target group spellings feed the architecture gate   |pinvou3-app/scripts/tauri/build.js|line:      const group = shortGroupValue(args, i, \"t\");"
-  "APP|Dev detection reads the value-aware subcommand      |pinvou3-app/scripts/tauri/build.js|line:function tauriSubcommand(args) {"
+  "APP|Dev detection reads the value-aware subcommand      |pinvou3-app/scripts/tauri/build.js|line:    if (!argument.startsWith(\"-\")) return argument;"
   "APP|WebP chunk walk stays inside the declared container |pinvou3-app/scripts/validate-pet-assets.mjs|line:  const riffEnd = 8 + buffer.readUInt32LE(4);"
   "APP|Pet scan flags non-regular entries like symlinks    |pinvou3-app/scripts/validate-pet-assets.mjs|line:      errors.push(\`non-regular entry is not allowed in the pet asset tree: \${path.relative(assetRoot, entryPath).replaceAll('\\\\', '/')}\`);"
   "APP|Pet manifest read refuses a symlinked manifest      |pinvou3-app/scripts/validate-pet-assets.mjs|line:      const manifestStat = await lstat(manifestPath);"
@@ -686,11 +686,11 @@ fingerprints=(
   # derived from it, and the bundles/features inline-value family the
   # boundary consumes; the pet gate's registry injection switched to a
   # function replacer, so $-sequences in the inlined manifest JSON are
-  # inert. Five anchors pin the helper declarations and the replacer line.
-  "APP|Subcommand slot index shared by all scanners        |pinvou3-app/scripts/tauri/build.js|line:function tauriSubcommandIndex(args) {"
-  "APP|Dev runner args start located at one source         |pinvou3-app/scripts/tauri/build.js|line:function tauriDevArgsStart(args) {"
-  "APP|Value scanners honor the exclusive scan limit       |pinvou3-app/scripts/tauri/build.js|line:function tauriScanLimit(args) {"
-  "APP|Bundles/features inline values classified once      |pinvou3-app/scripts/tauri/build.js|line:function bundlesFeaturesInlineValues(args, index) {"
+  # inert. Five anchors pin the helper body lines and the replacer line.
+  "APP|Subcommand slot index shared by all scanners        |pinvou3-app/scripts/tauri/build.js|line:    if (argument.startsWith(\"-\")) continue;"
+  "APP|Dev runner args start located at one source         |pinvou3-app/scripts/tauri/build.js|line:    if (argument === \"--\") return index;"
+  "APP|Value scanners honor the exclusive scan limit       |pinvou3-app/scripts/tauri/build.js|line:  return devArgsStart < 0 ? args.length : devArgsStart;"
+  "APP|Bundles/features inline values classified once      |pinvou3-app/scripts/tauri/build.js|line:  if (shortGroupConsumesNext(args, index) && \"bf\".includes(argument[argument.length - 1])) {"
   "APP|Pet registry injection replaces through a function  |pinvou3-app/scripts/validate-pet-assets.mjs|line:    () => \`const manifest = \${JSON.stringify(manifest)};\`,"
   # Round-10 (2026-12-12): the dev boundary learned that inline-value
   # spellings (`=`, attached shorts) END their value where the space-run
@@ -701,7 +701,7 @@ fingerprints=(
   # corrupted registration array via a syntax self-check.
   "APP|Dev boundary ends inline value spellings there    |pinvou3-app/scripts/tauri/build.js|line:    if (spelling === 1) {"
   "APP|Space-run value flags registered once             |pinvou3-app/scripts/tauri/build.js|line:const TAURI_SPACE_RUN_FLAGS = new Set([\"--bundles\", \"--features\", \"-b\", \"-f\"]);"
-  "APP|Config refusal wording shared across spellings    |pinvou3-app/scripts/tauri/build.js|line:function configValueMissingError() {"
+  "APP|Config refusal wording shared across spellings    |pinvou3-app/scripts/tauri/build.js|line:  return new Error(\"--config 缺少配置值\");"
   "APP|Staging presence checks follow no symlinks        |pinvou3-app/scripts/tauri/build.js|line:    const stat = fs.lstatSync(requiredPath, { throwIfNoEntry: false });"
   "APP|Staging presence requires real file/directory stat   |pinvou3-app/scripts/tauri/build.js|line:    const present = kind === \"directory\" ? stat?.isDirectory() : stat?.isFile();"
   "APP|Manifest pet ids stay plain directory names       |pinvou3-app/scripts/validate-pet-assets.mjs|line:      typeof pet.id === 'string' && !/[/\\\\]/.test(pet.id) && pet.id !== '.' && pet.id !== '..',"
@@ -711,7 +711,7 @@ fingerprints=(
   "APP|Oversized sidecars read a bounded tail window|pinvou3-app/scripts/engine-startup-report.mjs|line:  const position = info.size - length;"
   "APP|Symlinked session dirs announce their skip        |pinvou3-app/scripts/engine-startup-report.mjs|line:      console.error(\`engine startup report: skipping symlinked session directory \${entry.name}\`);"
   "APP|Guard syntax self-check keeps corruption loud     |scripts/fork-guard.sh|line:if ! bash -n \"\$BASH_SOURCE\" 2>/dev/null; then"
-  "APP|Guard self-check top-level block verified   |scripts/fork-guard.sh|self_check_file\" != *\$'if ! bash -n"
+  "APP|Guard self-check top-level block verified   |scripts/fork-guard.sh|self_check_needle=\$'# Self-check:"
 )
 
 for fp in "${fingerprints[@]}"; do
@@ -739,7 +739,7 @@ for fp in "${fingerprints[@]}"; do
     red "  ✗ ${theme} ${desc} — fingerprint file missing or renamed: $file"
     fail=1
   elif [[ $exact_line -eq 1 ]]; then
-    exact_hits="$(grep -Fxc -- "$pat" "$REPO/$file" 2>/dev/null || true)"
+    exact_hits="$(sed 's/\r$//' "$REPO/$file" 2>/dev/null | grep -Fxc -- "$pat" 2>/dev/null || true)"
     if [[ "$exact_hits" == "1" ]]; then
       green "  ✓ ${theme} ${desc}"
     else
