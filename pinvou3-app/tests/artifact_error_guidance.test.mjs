@@ -510,7 +510,7 @@ test('the editor registers the unsaved draft and clears it only on save success'
   // 被当成「未保存输入」误报，也不得以过期快照续记缓存基线或回填面板。
   assert.match(
     saveNowBody,
-    /const plan = settleMarkdownSaveOutcome\(\{[ \t]*\n[ \t]*draftAdvanced: latestDraftRef\.current !== lastSavedRef\.current,[ \t]*\n[ \t]*domPending: pendingDomEditRef\.current,[ \t]*\n[ \t]*reloadedSinceWrite: reloadGenerationRef\.current !== reloadGenAtWrite,[ \t]*\n[ \t]*\}\);/,
+    /const plan = settleMarkdownSaveOutcome\(\{[ \t]*\n[ \t]*draftAdvanced: latestDraftRef\.current !== lastSavedRef\.current,[ \t]*\n[ \t]*domPending,[ \t]*\n[ \t]*reloadedSinceWrite: reloadGenerationRef\.current !== reloadGenAtWrite,[ \t]*\n[ \t]*\}\);/,
     'the save settlement must consult the draft advance (live baseline), unprojected input and newer-reload suppression',
   );
   assert.match(

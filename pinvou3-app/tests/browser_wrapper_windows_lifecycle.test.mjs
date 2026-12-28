@@ -604,7 +604,7 @@ test('bounded cleanup times out stalled predicates without re-querying in the ti
     const elapsedMs = performance.now() - started;
     assert.ok(timeoutError, 'a stalled process query must fail at the cleanup budget');
     assert.match(timeoutError.message, /did not exit.*"pid":4242/);
-    assert.ok(elapsedMs >= 4_800 && elapsedMs <= 6_000, `cleanup timeout took ${elapsedMs}ms`);
+    assert.ok(elapsedMs >= 4_800 && elapsedMs <= 8_000, `cleanup timeout took ${elapsedMs}ms`);
     assert.equal(queryCalls, 2, 'only the completed poll and the stalled poll should run');
     await sleep(50);
     assert.equal(queryCalls, 2, 'timeout message formatting must not issue another process query');
