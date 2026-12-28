@@ -78,6 +78,20 @@ try {
     activeId: 's2', controlsSessionId: null, controlsMode: 'plan', draftMode: null,
     handoffMode: 'yolo', prefs: null,
   }), 'yolo');
+  // 已物化会话无归属控件且无 handoff：残留 draftMode 不得泄漏到已有会话，必须用全局默认。
+  assert.equal(resolveNativeModeValue({
+    activeId: 's2', controlsSessionId: null, controlsMode: null,
+    draftMode: 'yolo', handoffMode: null, prefs: null,
+  }), 'plan', 'existing session must use global default, never draft yolo');
+  assert.equal(resolveNativeModeValue({
+    activeId: 's2', controlsSessionId: 's1', controlsMode: 'yolo',
+    draftMode: 'yolo', handoffMode: null, prefs: { last_mode: 'auto', yolo_confirmed: true },
+  }), 'auto', 'existing session without handoff follows global last_mode, not draft');
+  // 同一 draftMode 在草稿态（activeId: null）仍按暂存契约优先展示。
+  assert.equal(resolveNativeModeValue({
+    activeId: null, controlsSessionId: null, controlsMode: null,
+    draftMode: 'yolo', handoffMode: null, prefs: null,
+  }), 'yolo', 'draft session still uses staged draftMode');
   // 草稿态：无暂存 → 全局默认（首次 Plan / 跟随 last_mode）；有暂存 → 暂存优先。
   assert.equal(resolveNativeModeValue({
     activeId: null, controlsSessionId: null, controlsMode: 'plan', draftMode: null, prefs: null,

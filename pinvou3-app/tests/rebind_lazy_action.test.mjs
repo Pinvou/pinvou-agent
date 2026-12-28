@@ -132,6 +132,22 @@ test('the real deferred action preserves ordered three-attempt carryover and str
   await assertThreeAttemptCarryover(runRebindWorkspace);
 });
 
+test('the real deferred action skips rebind while projectOpsBusy is true', async () => {
+  const { runRebindWorkspace } = await import('../src/features/projects/rebind-workspace-action.js');
+  const harness = await actionHarness(runRebindWorkspace, [
+    { rebound_session_ids: ['s1'], failed_session_ids: [], post_busy_session_ids: [] },
+  ]);
+  harness.state.busy = true;
+  const busyResult = await harness.execute(false);
+  assert.equal(busyResult, undefined, 'busy guard returns without running the action');
+  assert.equal(harness.state.calls.length, 0, 'projectOpsBusy must block rebindWorkspaceRoot IPC');
+  assert.deepEqual(harness.state.trace, [], 'busy skip must not touch busy flag, draft or backend');
+
+  harness.state.busy = false;
+  await harness.execute(false);
+  assert.equal(harness.state.calls.length, 1, 'non-busy control reaches rebindWorkspaceRoot exactly once');
+});
+
 test('the real deferred action keeps the pre/post-fence strong-confirm distinctions', async () => {
   const { runRebindWorkspace } = await import('../src/features/projects/rebind-workspace-action.js');
   const harness = await actionHarness(runRebindWorkspace, [

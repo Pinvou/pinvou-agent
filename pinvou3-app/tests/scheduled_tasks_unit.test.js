@@ -7981,6 +7981,40 @@ async function scheduledRunRecordSessionActionsBehavior() {
   assert.strictEqual(harness.calls.some(function (call) { return call.cmd === "delete_scheduled_task"; }), false);
 }
 
+async function restoreArchivedSessionRejectionRollsBackSidebar() {
+  const harness = createBridgeHarness();
+  const bridge = harness.bridge;
+  harness.handlers.list_sessions = function () {
+    return [
+      { id: "sA", title: "Session A" },
+      { id: "sC", title: "Session C" },
+    ];
+  };
+  harness.handlers.list_archived_sessions = function () {
+    return [{ id: "sB", title: "Session B", archived_at: "2026-07-15T11:00:00Z" }];
+  };
+  await bridge.lifecycle.init();
+  harness.handlers.set_session_archived = function (args) {
+    assert.strictEqual(args.id, "sB");
+    assert.strictEqual(args.archived, false);
+    throw new Error("restore rejected");
+  };
+
+  const restored = await bridge.sessions.restoreArchivedSession("sB");
+  assert.strictEqual(restored, false, "rejected restore IPC must report failure");
+  const state = bridge.state.get("sessions");
+  assert.deepStrictEqual(
+    Array.from(state.sessions, function (s) { return s.id; }),
+    ["sA", "sC"],
+    "rollback must remove optimistic sB and preserve pre-existing sA and sC"
+  );
+  assert.deepStrictEqual(
+    Array.from(state.archivedSessions, function (s) { return s.id; }),
+    ["sB"],
+    "rollback must return sB to archived sessions"
+  );
+}
+
 async function scheduledSessionPersistenceBehavior() {
   const harness = createBridgeHarness();
   const sessionId = "owned-run-session-1";
@@ -9656,6 +9690,7 @@ Promise.resolve()
   .then(scheduledDeletePreservesHistoryAndSessionBuffers)
   .then(scheduledRecentRunsIgnoreStaleAggregate)
   .then(scheduledRunRecordSessionActionsBehavior)
+  .then(restoreArchivedSessionRejectionRollsBackSidebar)
   .then(scheduledSessionPersistenceBehavior)
   .then(scheduledDraftModelBehavior)
   .then(scheduledDeliveredTargetCompositionBehavior)

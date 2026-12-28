@@ -212,6 +212,27 @@ test('auxSnapshotsEqual catches streaming in-place mutation and busy/queued chan
   })), false);
 });
 
+test('auxSnapshotsEqual catches equal-length queued text edits and ignores identical queued copies', () => {
+  const prev = normalizeAuxSnapshot({
+    chatItems: [],
+    busy: true,
+    queued: [{ id: 'q1', text: 'first version' }, { id: 'q2', text: 'second' }],
+  });
+  const edited = normalizeAuxSnapshot({
+    chatItems: [],
+    busy: true,
+    queued: [{ id: 'q1', text: 'edited version' }, { id: 'q2', text: 'second' }],
+  });
+  assert.equal(auxSnapshotsEqual(prev, edited), false);
+  assert.equal(auxSnapshotsEqual(edited, prev), false);
+  const unchanged = normalizeAuxSnapshot({
+    chatItems: [],
+    busy: true,
+    queued: [{ id: 'q1', text: 'first version' }, { id: 'q2', text: 'second' }],
+  });
+  assert.equal(auxSnapshotsEqual(prev, unchanged), true);
+});
+
 test('auxSnapshotsEqual catches snapshots differing only in key set (incrementally written html)', () => {
   // The streaming bridge writes `text` and `html` incrementally (round-26
   // minor M10): two pulls can differ ONLY in key set. auxItemsEqual's
