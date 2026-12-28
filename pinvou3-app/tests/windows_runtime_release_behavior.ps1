@@ -1137,6 +1137,53 @@ Write-Output 'ALL_IMPORT_ONLY_OK'
     Assert-True $relBadThrew 'release child resolver must reject traversal segments'
   }
 
+  Invoke-Case 'Extended path helper and relative mapping fold dot segments before extended prefix' {
+    # Get-ExtendedPath is string-only for Windows drive/UNC inputs, so these
+    # assertions exercise the exact Win32 extended strings cross-platform.
+    $plainWithDot = 'C:\stage\.\root\sub\..\leaf'
+    $expectedPlain = 'C:\stage\root\leaf'
+    Assert-True ((Get-ExtendedPath $plainWithDot) -ceq ('\\?\' + $expectedPlain)) "Get-ExtendedPath must fold dot segments before prefixing, got: $(Get-ExtendedPath $plainWithDot)"
+    $alreadyExtWithDot = '\\?\C:\stage\.\root\sub\..\leaf'
+    Assert-True ((Get-ExtendedPath $alreadyExtWithDot) -ceq ('\\?\' + $expectedPlain)) "already-extended path with dot segment must not be double-prefixed or keep dot segment, got: $(Get-ExtendedPath $alreadyExtWithDot)"
+    $extOnce = Get-ExtendedPath $plainWithDot
+    Assert-True ((Get-ExtendedPath $extOnce) -ceq $extOnce) 'Get-ExtendedPath must be idempotent for extended inputs'
+    $uncExt = Get-ExtendedPath '\\srv\share\.\stage\a\..\b\file.js'
+    Assert-True ($uncExt -ceq '\\?\UNC\srv\share\stage\b\file.js') "UNC extended path must fold dot segments after share root, got: $uncExt"
+    Assert-True ((Get-ExtendedPath '\\?\UNC\srv\share\.\stage\a\..\b\file.js') -ceq $uncExt) 'already-extended UNC input must normalize to identical extended UNC string'
+    $uncShareRoot = Get-ExtendedPath '\\?\UNC\srv\share'
+    Assert-True ($uncShareRoot -ceq '\\?\UNC\srv\share') "UNC share root without tail must not gain trailing backslash artifacts, got: $uncShareRoot"
+
+    # Pure string root/child mapping across namespace, '.' segments, trailing
+    # separators and drive casing (OrdinalIgnoreCase containment).
+    $rel = Get-RelativeStagePath -Root 'C:\root\.\sub\' -Path '\\?\C:\root\sub\deep\file.js'
+    Assert-True ($rel -ceq 'deep/file.js') "dot-containing plain root vs extended child relativization failed: '$rel'"
+    $rel2 = Get-RelativeStagePath -Root '\\?\C:\ROOT\sub' -Path 'c:\root\.\sub\deep\.\file.js'
+    Assert-True ($rel2 -ceq 'deep/file.js') "extended root with casing difference vs dot-containing plain child failed: '$rel2'"
+    $rel3 = Get-RelativeStagePath -Root '\\?\UNC\srv\share\stage\.\node\' -Path '\\srv\share\stage\node\pkg\index.js'
+    Assert-True ($rel3 -ceq 'pkg/index.js') "UNC extended root with dot vs plain UNC child failed: '$rel3'"
+    $rel4 = Get-RelativeStagePath -Root 'C:\stage\parent\.\deep-staged-verify' -Path 'C:\stage\parent\deep-staged-verify\expanded\node\a.js'
+    Assert-True ($rel4 -ceq 'expanded/node/a.js') "parent with dot child root must relativize against normalized enumerated path: '$rel4'"
+    $relDeepSynthetic = ('expanded/' + ('d' * 180) + '/file.js')
+    $relLong = Get-RelativeStagePath -Root ('\\?\' + $expectedPlain + '\.') -Path ($expectedPlain + '\' + $relDeepSynthetic.Replace('/', '\'))
+    Assert-True ($relLong -ceq $relDeepSynthetic) "long relative path across '\\?\\...\\.' root mismatched: $relLong"
+
+    Assert-ChildPath -Root 'C:\root\.\sub\' -Path '\\?\C:\root\sub\deep\file.js'
+    Assert-ChildPath -Root '\\?\C:\root\sub' -Path 'c:\root\.\sub\deep\file.js'
+    Assert-ChildPath -Root '\\?\UNC\srv\share\stage\.\node' -Path '\\srv\share\stage\node\pkg\index.js'
+    foreach ($outsidePair in @(
+      @('C:\root\.\sub', 'C:\root\sub2\escape.js'),
+      @('\\?\C:\root\sub', '\\?\C:\root\sub\..\escape.js'),
+      @('\\?\UNC\srv\share\stage', '\\srv\share\other\escape.js')
+    )) {
+      $outsideThrew = $false
+      try { Assert-ChildPath -Root $outsidePair[0] -Path $outsidePair[1] } catch { $outsideThrew = $true }
+      Assert-True $outsideThrew "containment must reject outside pair: $($outsidePair -join ' | ')"
+      $relThrew = $false
+      try { Get-RelativeStagePath -Root $outsidePair[0] -Path $outsidePair[1] | Out-Null } catch { $relThrew = $true }
+      Assert-True $relThrew "Get-RelativeStagePath must reject outside pair: $($outsidePair -join ' | ')"
+    }
+  }
+
   Invoke-Case 'Deep >MAX_PATH staged files verify, relativize and extract via long-path helpers (P1 #1)' {
     $deepRoot = Join-Path $fixtureRoot 'deep-staged-verify'
     $deepRelDir = 'expanded/node/' + (('node_modules/pkg-' + ('x' * 30)) + '/') * 4 + 'leaf-dir'
@@ -1159,8 +1206,17 @@ Write-Output 'ALL_IMPORT_ONLY_OK'
     Assert-True ($stagedFiles.Count -eq 2) 'deep staged file inventory must hash 2 files'
     $verified = Test-StagedFilesAgainstTrustedManifest -Root $deepRoot -TrustedEntries $stagedFiles
     Assert-True ($null -ne $verified -and @($verified).Count -eq 2) 'Test-StagedFilesAgainstTrustedManifest must verify deep staged files via extended paths'
-    $rootVariants = @($deepRoot, ($deepRoot + [IO.Path]::DirectorySeparatorChar), (Join-Path (Split-Path -Parent $deepRoot) ('.' + [IO.Path]::DirectorySeparatorChar + 'deep-staged-verify')))
-    if ($onWindows) { $rootVariants += ('\\?\' + $deepRoot) }
+    $rootVariants = @(
+      $deepRoot,
+      ($deepRoot + [IO.Path]::DirectorySeparatorChar),
+      (Join-Path (Split-Path -Parent $deepRoot) ('.' + [IO.Path]::DirectorySeparatorChar + 'deep-staged-verify')),
+      (Join-Path (Split-Path -Parent $deepRoot) ('.' + [IO.Path]::DirectorySeparatorChar + 'deep-staged-verify' + [IO.Path]::DirectorySeparatorChar))
+    )
+    if ($onWindows) {
+      $rootVariants += ('\\?\' + $deepRoot)
+      $rootVariants += ('\\?\' + (Join-Path (Split-Path -Parent $deepRoot) ('.\deep-staged-verify')))
+      $rootVariants += ('\\?\' + $deepRoot + '\.')
+    }
     foreach ($rv in $rootVariants) {
       $v = Test-StagedFilesAgainstTrustedManifest -Root $rv -TrustedEntries $stagedFiles
       Assert-True ($null -ne $v -and @($v).Count -eq 2) "deep staged verification failed for root variant '$rv'"

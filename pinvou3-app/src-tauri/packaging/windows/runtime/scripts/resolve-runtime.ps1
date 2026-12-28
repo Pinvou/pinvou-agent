@@ -123,14 +123,19 @@ function Get-ExtendedPath {
   if ([System.IO.Path]::DirectorySeparatorChar -eq '/' -and $Path.StartsWith('/', [System.StringComparison]::Ordinal)) {
     return $Path
   }
-  if ($Path.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase)) {
-    return $Path.Replace('/', '\')
+  # Fold '.'/'..' segments and duplicate separators in plain Win32 namespace
+  # BEFORE adding \\?\. Extended device paths bypass Win32 normalization: a
+  # path like '\\?\C:\\root\\.\\stage\\file' looks for a literal '.' child and
+  # misses the real file (breaking File.Exists and hashing on root variants
+  # containing '.\'). ConvertTo-LexicalFullPath strips any existing '\\?\'
+  # prefix by shape and normalizes lexically without Path.GetFullPath, which
+  # also keeps this helper idempotent and UNC-safe (\\?\UNC\server\share).
+  $plainPath = ConvertTo-LexicalFullPath -Path $Path -WindowsStyle $true
+  if ($plainPath.StartsWith('\\', [System.StringComparison]::Ordinal)) {
+    return '\\?\UNC\' + $plainPath.Substring(2)
   }
-  if ($Path.StartsWith('\\', [System.StringComparison]::Ordinal)) {
-    return '\\?\UNC\' + $Path.Substring(2).Replace('/', '\')
-  }
-  if ($Path -match '^[A-Za-z]:[\\/]') {
-    return '\\?\' + $Path.Replace('/', '\')
+  if ($plainPath -match '^[A-Za-z]:') {
+    return '\\?\' + $plainPath
   }
   throw "Get-ExtendedPath requires an absolute drive or UNC path: $Path"
 }
@@ -165,7 +170,7 @@ function Get-PlainPath {
 function ConvertTo-LexicalFullPath {
   param(
     [string]$Path,
-    [bool]$WindowsStyle = ([System.IO.Path]::DirectorySeparatorChar -eq '\' -or $Path.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase) -or $Path -match '^[A-Za-z]:[\\/]')
+    [bool]$WindowsStyle = ([System.IO.Path]::DirectorySeparatorChar -eq '\' -or $Path.StartsWith('\', [System.StringComparison]::Ordinal) -or $Path -match '^[A-Za-z]:[\\/]')
   )
   if ([string]::IsNullOrWhiteSpace($Path)) {
     throw "Cannot normalize an empty path"
@@ -434,8 +439,9 @@ function Assert-ChildPath {
   if (($Path -split '[\\/]') -contains '..') {
     throw "Refusing to use a path with traversal segments: $Path"
   }
-  $sep = [string][System.IO.Path]::DirectorySeparatorChar
-  $rootFull = (ConvertTo-LexicalFullPath $Root).TrimEnd('\', '/') + $sep
+  $rootNorm = ConvertTo-LexicalFullPath $Root
+  $sep = if ($rootNorm.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
+  $rootFull = $rootNorm.TrimEnd('\', '/') + $sep
   $pathFull = ConvertTo-LexicalFullPath $Path
   if (-not $pathFull.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Refusing to use a path outside the expected root: $Path"
@@ -448,8 +454,9 @@ function Get-RelativeStagePath {
   # strips \\?\ by shape and folds '.' segments without unprefixed GetFullPath
   # (which throws past MAX_PATH on Windows PowerShell 5.1), so extended roots,
   # deep children and './' roots all relativize against one canonical form.
-  $sep = [string][System.IO.Path]::DirectorySeparatorChar
-  $rootFull = (ConvertTo-LexicalFullPath $Root).TrimEnd('\', '/') + $sep
+  $rootNorm = ConvertTo-LexicalFullPath $Root
+  $sep = if ($rootNorm.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
+  $rootFull = $rootNorm.TrimEnd('\', '/') + $sep
   $pathFull = ConvertTo-LexicalFullPath $Path
   if (-not $pathFull.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Path is outside the Windows runtime staging root: $Path"
