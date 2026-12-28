@@ -423,6 +423,9 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       attachStillParsing: "⚠️ Attachment still parsing, try again shortly",
       imageUnsupported: "The current model does not support images. Switch to an image-capable model, or configure a vision model in model settings.",
       imageUnknown: "Image input capability of the current model is unknown. If it supports images, set image input to “Supports images” in model settings; you can also configure a vision model.",
+      pptxSessionProfileUnavailable: "The presentation writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
+      gongwenSessionProfileUnavailable: "The official-document writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
+      checkpointBusy: "Checkpoints are being updated. Try again shortly.",
       sessionModelStale: id => `The model selected for this conversation is no longer available (missing saved model: ${id}). Please pick a model again in this conversation.`,
       attachStillUploading: "⚠️ Attachment still uploading, try again shortly",
       deviceUploadTooLarge: name => `⚠️ ${name} exceeds the 50 MB attachment limit`,
@@ -561,6 +564,9 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       attachStillParsing: "⚠️ 添付ファイルを解析中です。少し待ってから送信してください",
       imageUnsupported: "現在のモデルは画像に対応していません。画像対応モデルに切り替えるか、モデル設定でビジョンモデルを構成してください。",
       imageUnknown: "現在のモデルの画像入力能力は不明です。画像に対応している場合は、モデル設定で画像入力能力を「画像対応」に設定してください。ビジョンモデルを構成することもできます。",
+      pptxSessionProfileUnavailable: "プレゼンテーションツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
+      gongwenSessionProfileUnavailable: "公文書ツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
+      checkpointBusy: "チェックポイントを更新中です。しばらくしてから再度お試しください。",
       sessionModelStale: id => `この会話で選択したモデルの設定は無効になりました（見つからない設定: ${id}）。会話でモデルを選び直してください。`,
       attachStillUploading: "⚠️ 添付ファイルをアップロード中です。少し待ってから送信してください",
       deviceUploadTooLarge: name => `⚠️ ${name} は添付の上限 50 MB を超えています`,
@@ -699,6 +705,9 @@ function renderMarkdown(text) { return pinvouSharedweb().renderMarkdown(text); }
       attachStillParsing: "⚠️ 附件还在解析,请稍后再发",
       imageUnsupported: "当前模型不支持图片。请切换到支持图片的模型，或在模型设置中配置视觉模型。",
       imageUnknown: "当前模型的图片输入能力未知。如果它支持图片，请在模型设置中将图片输入能力设为“支持图片”后重试；也可以配置视觉模型。",
+      pptxSessionProfileUnavailable: "演示文稿写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
+      gongwenSessionProfileUnavailable: "公文写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
+      checkpointBusy: "检查点正在更新，请稍后再回退",
       sessionModelStale: id => `当前会话选择的模型配置已失效（缺失配置：${id}），请在对话中重新选择模型。`,
       attachStillUploading: "⚠️ 附件还在上传,请稍后再发",
       deviceUploadTooLarge: name => `⚠️ ${name} 超过附件 50 MB 上限`,
@@ -3006,61 +3015,15 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
     web_session_unavailable: "webSessionUnavailable",
     invalid_web_session_id: "webSessionUnavailable",
   };
-  let runtimeErrorLocalizer = null;
-  let runtimeErrorLocalizerLoad = null;
-  const fallbackLocalizeRuntimeError = function (err, language) {
-    const raw = String(err && err.message ? err.message : err || "");
-    const tag = String(language || "zh-Hans").toLowerCase();
-    const copy = tag.indexOf("en") === 0
-      ? {
-          pptx_session_profile_unavailable: "The presentation writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
-          gongwen_session_profile_unavailable: "The official-document writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
-        }
-      : tag.indexOf("ja") === 0
-        ? {
-            pptx_session_profile_unavailable: "プレゼンテーションツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
-            gongwen_session_profile_unavailable: "公文書ツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
-          }
-        : {
-            pptx_session_profile_unavailable: "演示文稿写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
-            gongwen_session_profile_unavailable: "公文写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
-          };
-    if (raw.includes("pptx_session_profile_unavailable")) return copy.pptx_session_profile_unavailable;
-    if (raw.includes("gongwen_session_profile_unavailable")) return copy.gongwen_session_profile_unavailable;
-    return raw;
-  };
-  function loadRuntimeErrorLocalizer() {
-    if (runtimeErrorLocalizer) return;
-    if (!runtimeErrorLocalizerLoad) {
-      try {
-        runtimeErrorLocalizerLoad = import("../../shared/runtime-error-messages.mjs")
-          .then(function (mod) {
-            if (mod && typeof mod.localizeRuntimeErrorMessage === "function") {
-              runtimeErrorLocalizer = mod.localizeRuntimeErrorMessage;
-            }
-          }, function () {});
-      } catch {
-        runtimeErrorLocalizerLoad = null;
-      }
-    }
-  }
-  function localizeBridgeRuntimeError(err) {
-    const raw = String(err && err.message ? err.message : err || "");
-    if (!raw.includes("pptx_session_profile_unavailable") && !raw.includes("gongwen_session_profile_unavailable")) {
-      return raw;
-    }
-    const language = state.settings && state.settings.language;
-    if (!runtimeErrorLocalizer) loadRuntimeErrorLocalizer();
-    return (runtimeErrorLocalizer || fallbackLocalizeRuntimeError)(err, language);
-  }
   function displayTurnError(err) {
     // RPC rejections arrive as Error objects (bootstrap.js wraps message.error
     // in new Error), Tauri invoke rejections as plain strings; prefer
     // Error.message over toString() so stable codes match without the
     // "Error: " prefix that toString() prepends.
     const text = String(err && err.message ? err.message : err || "");
-    const runtimeLocalized = localizeBridgeRuntimeError(err);
-    if (runtimeLocalized !== text) return runtimeLocalized;
+    if (text.includes("pptx_session_profile_unavailable")) return bt("pptxSessionProfileUnavailable");
+    if (text.includes("gongwen_session_profile_unavailable")) return bt("gongwenSessionProfileUnavailable");
+    if (text.includes("CHECKPOINT_BUSY")) return bt("checkpointBusy");
     if (text.indexOf("image_input_unsupported") === 0) {
       return text.includes("能力未知") ? bt("imageUnknown") : bt("imageUnsupported");
     }
