@@ -1092,9 +1092,13 @@ const POST_DASH_TARGET_CASES = [
   ["build", "--", "--target=foo"],
   ["build", "--", "runner-arg", "--target", "x86_64-unknown-linux-gnu"],
   ["--bundles", "none", "build", "--", "--target", "aarch64-unknown-linux-gnu"],
+  ["dev", "--", "--target", "foo"],
+  ["dev", "--", "--target=foo"],
+  ["dev", "--", "runner-arg", "--target", "aarch64-unknown-linux-gnu"],
+  ["--config", "dev.json", "dev", "--", "--target=foo"],
 ];
 
-const REFUSAL_PATTERN = /Refusing cargo target option .* after "--" on build/u;
+const REFUSAL_PATTERN = /Refusing cargo target option .* after "--" on (?:build|dev)/u;
 
 function assertRefusalMessage(error, token) {
   assert.ok(error instanceof Error, "refusal must be an Error");
@@ -1105,7 +1109,7 @@ function assertRefusalMessage(error, token) {
   return true;
 }
 
-test("post-`--` --target on build is refused by helpers and main() before prep or runTauri", async () => {
+test("post-`--` --target on build or dev is refused by helpers and main() before prep or runTauri", async () => {
   for (const argv of POST_DASH_TARGET_CASES) {
     const dashIndex = argv.indexOf("--");
     const token = argv.slice(dashIndex + 1).find(
@@ -1160,6 +1164,9 @@ test("post-`--` --target-dir and non-target trailing args are NOT refused or mis
     ["build", "--", "-t", "aarch64-unknown-linux-gnu"],
     ["build", "--target", "x86_64-unknown-linux-gnu", "--", "--target-dir", "out"],
     ["build", "--", "--config", "runner.json", "-bnsis"],
+    ["dev", "--", "--target-dir", "/tmp/elsewhere"],
+    ["dev", "--", "--target-directory", "foo"],
+    ["dev", "--", "-t", "aarch64-unknown-linux-gnu"],
   ];
   for (const argv of trailingCases) {
     assert.doesNotThrow(() => assertNoPostDoubleDashCargoTarget(argv));
@@ -1178,14 +1185,50 @@ test("post-`--` --target-dir and non-target trailing args are NOT refused or mis
   );
   assert.ok(preDash.indexOf("--target") < preDash.indexOf("--"), "Tauri's --target stays before --");
   assert.deepEqual(preDash.slice(preDash.indexOf("--")), ["--", "--features", "foo"]);
+
+  const devPreDash = prepareTauriArgs(
+    ["dev", "--target", "foo", "--", "--runner-arg"],
+    { platform: "linux", architecture: "x64", stageRuntime: () => null, skipKnowledgeHost: true, skipLinuxAsr: true },
+  );
+  assert.doesNotThrow(() => assertNoPostDoubleDashCargoTarget(["dev", "--target", "foo", "--", "--runner-arg"]));
+  assert.ok(devPreDash.indexOf("--target") < devPreDash.indexOf("--"), "dev's pre-`--` --target stays before --");
+  assert.deepEqual(devPreDash.slice(devPreDash.indexOf("--")), ["--", "--runner-arg"]);
 });
 
-test("non-build commands and allowed trailing args pass main() refusal seam to runTauri", async () => {
+test("dev post-`--` --target refusal reaches neither prep nor runTauri, bundle stays allowed", async () => {
   for (const argv of [
     ["dev", "--", "--target", "foo"],
+    ["dev", "--", "--target=foo"],
+  ]) {
+    const token = argv.find((entry) => entry.startsWith("--target"));
+    assert.throws(() => assertNoPostDoubleDashCargoTarget(argv), /Refusing cargo target option .* after "--" on dev/u);
+    assert.throws(
+      () => prepareTauriArgs(argv, { platform: "linux", architecture: "x64", stageRuntime: () => null }),
+      (error) => assertRefusalMessage(error, token),
+    );
+    const recording = recordingMainSteps();
+    await assert.rejects(
+      () => runMainWithOverrides(argv, {
+        platform: "linux",
+        arch: "x64",
+        env: {
+          PINVOU3_SKIP_LINUX_ASR: "1",
+          PINVOU3_SKIP_KNOWLEDGE_HOST: "1",
+        },
+        overrides: recording.steps,
+      }),
+      (error) => assertRefusalMessage(error, token),
+    );
+    assert.deepEqual(recording.calls.runTauri, [], "Tauri dev CLI must never be invoked for refused argv");
+  }
+});
+
+test("non-build/dev commands and allowed trailing args pass main() refusal seam to runTauri", async () => {
+  for (const argv of [
     ["bundle", "--", "--target", "foo"],
     ["build", "--", "--target-dir", "/tmp/elsewhere"],
     ["build", "--", "--help"],
+    ["dev", "--", "--target-dir", "/tmp/elsewhere"],
   ]) {
     assert.doesNotThrow(() => assertNoPostDoubleDashCargoTarget(argv));
     assert.doesNotThrow(() => prepareTauriArgs(argv, { platform: "linux", architecture: "x64", stageRuntime: () => null }));
