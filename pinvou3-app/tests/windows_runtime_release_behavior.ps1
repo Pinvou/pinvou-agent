@@ -13,6 +13,7 @@ $nsisScripts = Join-Path $appRoot 'src-tauri\packaging\windows\nsis\scripts'
 . (Join-Path $nsisScripts 'stage-resources.ps1') -ImportFunctionsOnly
 . (Join-Path $runtimeScripts 'release-assets.ps1') -ImportFunctionsOnly
 . (Join-Path $runtimeScripts 'resolve-runtime.ps1') -ImportFunctionsOnly
+Add-Type -AssemblyName System.IO.Compression
 
 function Assert-True {
   param([bool]$Condition, [string]$Message)
@@ -1295,7 +1296,9 @@ Write-Output 'ALL_IMPORT_ONLY_OK'
     $zipPath = Join-Path $fixtureRoot 'deep-entry.zip'
     # Write the zip entry from a payload string directly so fixture creation
     # itself never hands an unprefixed >MAX_PATH path to ZipFile/WriteAllText.
-    $zipArchive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    # Resolve ZipArchiveMode at runtime (avoid PS 5.1 parse-time enum literal resolution).
+    $zipCreateMode = [Enum]::Parse([Type]::GetType('System.IO.Compression.ZipArchiveMode, System.IO.Compression'), 'Create')
+    $zipArchive = [System.IO.Compression.ZipFile]::Open($zipPath, $zipCreateMode)
     try {
       $zipEntry = $zipArchive.CreateEntry($zipRelFile)
       $zipStream = $zipEntry.Open()
