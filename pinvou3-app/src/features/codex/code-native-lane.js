@@ -1401,45 +1401,59 @@ function sameTimelineRows(current, next) {
   return true;
 }
 
-/// loadSession 的正文提交(adopt)验收(2026-11-28 review P2:暖切回擦掉完整
-/// 回答)。正文读取在途期间轮次生命周期事件先到(chat:user_message /
-/// turn_started / 本地发送 / 终态,终态 bump 见 recordTurnCompleted,与批7
-/// 项2 同源)时,时间线通道已按 epoch 走 discard,但首读快照不含刚收到的
-/// 回答,直接重建条目仍会把它擦掉——正文提交也要服从较新的轮次状态:
-///   - 读取发起后 epoch 未变:直播状态没有推进,直接采用核对过的首读快照
-///     (不补读,不加 IPC);
-///   - epoch 已变:补读一次正文再验收。补读成功且期间无新推进 → 采用补读
-///     快照(至少与首读一样新,含已落盘的回答);
-///   - 补读期间又有推进(再次 bump):暖车道(已 hydrate,直播条目含完整
-///     历史)放弃重建——任何在途时点的快照都不得覆盖严格更新的直播条目;
-///     冷车道仍采用最新可得快照(展示层需要历史,sessionReady 依赖
-///     hydrated,后续权威刷新自愈);
-///   - 补读失败:如实上报(onRereadFailure),暖车道放弃重建(保留直播条目),
-///     冷车道退回首读快照(P3 登记:该次切换以错误提示收场,内容为最近
-///     一次成功读取)。
-/// 返回 { saved, skip, aborted }:aborted=true 时调用方整单作废;skip=true
-/// 时跳过 hydrateNativeLane(时间线通道本就是 discard,直播状态原样保留)。
+const MAX_HYDRATION_REREAD_ATTEMPTS = 3;
+
+/// Body adoption guard for loadSession. Live turn lifecycle events
+/// (chat:user_message / turn_started / local send / terminal chat:done via
+/// recordTurnCompleted) advance timelineReadEpoch, so a body snapshot taken
+/// before those events must never rebuild lane.items over newer live items:
+///   - Epoch unchanged since loadSession started its first read: adopt the
+///     verified first-read snapshot (consistentSaved) directly, no reread IPC.
+///   - Epoch advanced before adoption: reread the body. Each reread captures
+///     a fresh timelineReadEpoch immediately before THAT io.reread() call and
+///     accepts the reread snapshot only when io.isCurrent() still holds and
+///     timelineReadEpoch is unchanged when that reread settles. Accepted
+///     snapshots are applied by the caller via hydrateNativeLane, which sets
+///     lane.hydrated = true for the epoch-consistent adoption.
+///   - Epoch advanced again during a reread: the snapshot may predate the new
+///     live progress, so retry with a freshly captured epoch, up to
+///     MAX_HYDRATION_REREAD_ATTEMPTS reread attempts in total (cold and warm
+///     lanes alike).
+///   - Retries exhausted (persistent epoch churn): return skip=true so the
+///     caller never calls hydrateNativeLane. Live lane.items and lane.timeline
+///     stay intact on both cold and warm lanes, and lane.hydrated is NOT set
+///     here because no snapshot was accepted for the current epoch. Skipping
+///     hydrateNativeLane is not a "self-heal" for lane.items — it is the guard
+///     that prevents data loss; lane.hydrated only becomes true on a later
+///     epoch-consistent hydration. refreshNativeTurnTimeline does not check
+///     lane.hydrated and continues to refresh lane.timeline normally.
+///   - Reread IPC failure: report through io.onRereadFailure (no retry on
+///     transport errors), warm lanes skip rebuild to keep live items, cold
+///     lanes keep their prior fallback to the first read.
+/// Returns { saved, skip, aborted }: aborted=true discards the whole load;
+/// skip=true skips hydrateNativeLane (live lane.items / lane.hydrated untouched).
 export async function resolveNativeHydrationSnapshot(lane, laneEpochAtReadStart, consistentSaved, io) {
-  const epochAtAdopt = lane.timelineReadEpoch || 0;
-  if (epochAtAdopt === laneEpochAtReadStart) {
+  if ((lane.timelineReadEpoch || 0) === laneEpochAtReadStart) {
     return { saved: consistentSaved, skip: false, aborted: false };
   }
-  let rereadSaved = null;
-  let rereadError = null;
-  try {
-    rereadSaved = await io.reread();
-  } catch (err) {
-    rereadError = err;
+  for (let attempt = 0; attempt < MAX_HYDRATION_REREAD_ATTEMPTS; attempt += 1) {
+    const epochBeforeReread = lane.timelineReadEpoch || 0;
+    let rereadSaved = null;
+    let rereadError = null;
+    try {
+      rereadSaved = await io.reread();
+    } catch (err) {
+      rereadError = err;
+    }
+    if (!io.isCurrent()) return { saved: null, skip: true, aborted: true };
+    if (rereadError) {
+      if (typeof io.onRereadFailure === 'function') io.onRereadFailure(rereadError);
+      if (lane.hydrated === true) return { saved: null, skip: true, aborted: false };
+      return { saved: consistentSaved, skip: false, aborted: false };
+    }
+    if ((lane.timelineReadEpoch || 0) === epochBeforeReread) {
+      return { saved: rereadSaved || consistentSaved, skip: false, aborted: false };
+    }
   }
-  if (!io.isCurrent()) return { saved: null, skip: true, aborted: true };
-  if (rereadError) {
-    if (typeof io.onRereadFailure === 'function') io.onRereadFailure(rereadError);
-    if (lane.hydrated === true) return { saved: null, skip: true, aborted: false };
-    return { saved: consistentSaved, skip: false, aborted: false };
-  }
-  if ((lane.timelineReadEpoch || 0) !== epochAtAdopt) {
-    if (lane.hydrated === true) return { saved: null, skip: true, aborted: false };
-    return { saved: rereadSaved || consistentSaved, skip: false, aborted: false };
-  }
-  return { saved: rereadSaved || consistentSaved, skip: false, aborted: false };
+  return { saved: null, skip: true, aborted: false };
 }
