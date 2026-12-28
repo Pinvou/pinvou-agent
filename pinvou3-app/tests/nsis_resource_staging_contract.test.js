@@ -202,6 +202,23 @@ assert.match(
   /^[^\r\n#]*\[System\.IO\.Directory\]::EnumerateDirectories\(\$directory, '\*'\)/mu,
   "Get-SourceTreeEntries itself must recurse directories through the extended-path form (function-scoped)",
 );
+// File reparse points must be excluded inside the file-enumeration block (not
+// only in the directory block below) to match robocopy /XJ's file-link skip.
+const sourceFileLoopStart = sourceWalkFn.indexOf("[System.IO.Directory]::EnumerateFiles($directory, '*')");
+const sourceDirLoopStart = sourceWalkFn.indexOf("[System.IO.Directory]::EnumerateDirectories($directory, '*')", sourceFileLoopStart);
+assert.ok(sourceFileLoopStart >= 0 && sourceDirLoopStart > sourceFileLoopStart);
+const sourceFileLoop = sourceWalkFn.slice(sourceFileLoopStart, sourceDirLoopStart);
+const sourceFileReparseIndex = sourceFileLoop.indexOf("ReparsePoint");
+const sourceFileAddIndex = sourceFileLoop.indexOf("$found.Add(");
+assert.ok(
+  sourceFileReparseIndex >= 0 && sourceFileAddIndex > sourceFileReparseIndex,
+  "Get-SourceTreeEntries must check file entries for ReparsePoint BEFORE adding them to the source inventory (robocopy /XJ parity)",
+);
+assert.match(
+  sourceFileLoop,
+  /-ne 0\) \{\s*continue\s*\}/u,
+  "Get-SourceTreeEntries must skip reparse-point file entries rather than listing them",
+);
 assert.doesNotMatch(
   stageScript,
   /Get-ChildItem -LiteralPath \$sourcePath -Recurse/u,

@@ -393,15 +393,21 @@ try {
   Invoke-Case 'Sync-RuntimeReleaseAssets happy path, short temp names, and 24h orphan sweep' {
     $fx = New-SyncFixture -Name 'sync-happy'
     [void][System.IO.Directory]::CreateDirectory($fx.CacheDir)
-    $orphanFile = Join-Path $fx.CacheDir '.download-stale-orphan'
-    $freshFile = Join-Path $fx.CacheDir '.download-fresh-temp'
+    $orphanFile = Join-Path $fx.CacheDir ('.download-' + ('a' * 32))
+    $freshFile = Join-Path $fx.CacheDir ('.download-' + ('b' * 32))
     $decoyDir = Join-Path $fx.CacheDir '.download-directory'
+    $nonHexDecoy = Join-Path $fx.CacheDir '.download-stale-orphan'
+    $upperHexDecoy = Join-Path $fx.CacheDir ('.download-' + ('C' * 32))
     [System.IO.File]::WriteAllText($orphanFile, 'stale')
     [System.IO.File]::WriteAllText($freshFile, 'fresh')
     [void][System.IO.Directory]::CreateDirectory($decoyDir)
+    [System.IO.File]::WriteAllText($nonHexDecoy, 'keep')
+    [System.IO.File]::WriteAllText($upperHexDecoy, 'keep')
     $decoyInner = Join-Path $decoyDir 'keep.bin'
     [System.IO.File]::WriteAllText($decoyInner, 'keep')
     [System.IO.File]::SetLastWriteTimeUtc($orphanFile, [DateTime]::UtcNow.AddDays(-2))
+    [System.IO.File]::SetLastWriteTimeUtc($nonHexDecoy, [DateTime]::UtcNow.AddDays(-2))
+    [System.IO.File]::SetLastWriteTimeUtc($upperHexDecoy, [DateTime]::UtcNow.AddDays(-2))
 
     $payloadBytes = [System.Text.Encoding]::ASCII.GetBytes('release-asset-payload')
     $entry = [pscustomobject]@{
@@ -428,6 +434,8 @@ try {
     Assert-True (-not [System.IO.File]::Exists((Get-ReleaseExtendedPath $orphanFile))) 'stale .download-* orphan must be swept'
     Assert-True ([System.IO.File]::Exists((Get-ReleaseExtendedPath $freshFile))) 'fresh .download-* temp must survive sweep'
     Assert-True ([System.IO.File]::Exists((Get-ReleaseExtendedPath $decoyInner))) 'orphan sweep must never recurse into directories'
+    Assert-True ([System.IO.File]::Exists((Get-ReleaseExtendedPath $nonHexDecoy))) 'non-hex .download-* name must survive tightened orphan sweep'
+    Assert-True ([System.IO.File]::Exists((Get-ReleaseExtendedPath $upperHexDecoy))) 'uppercase-hex .download-* name must survive lowercase-N orphan sweep'
 
     Sync-RuntimeReleaseAssets -RuntimeRoot $fx.RuntimeDir -CacheRoot $fx.CacheDir -Lock $fx.Lock -Commit $fx.Commit -Download $mock
     Assert-True ($script:happyDownloads -eq 1) 'verified target must be reused without another download'
@@ -1078,6 +1086,235 @@ Write-Output 'ALL_IMPORT_ONLY_OK'
     # Clean up the surviving root-level link without following it.
     if ([IO.Directory]::Exists((Get-ReleaseExtendedPath $seeded.LinkDir))) {
       [IO.Directory]::Delete((Get-ReleaseExtendedPath $seeded.LinkDir), $false)
+    }
+  }
+
+  Invoke-Case 'Lexical path normalization folds long synthetic strings and device prefixes without GetFullPath' {
+    $longSeg = ('s' * 220) + '-leaf.txt'
+    $winPath = 'C:\checkout\stage\.\node\' + ('..' + '\' + 'node\') + 'pkg\' + $longSeg
+    $winGot = ConvertTo-LexicalFullPath -Path $winPath -WindowsStyle $true
+    Assert-True ($winGot -ceq ('C:\checkout\stage\node\pkg\' + $longSeg)) "Windows lexical fold mismatch: $winGot"
+    $winLen = ('C:\deep\' + ('d' * 120) + '\' + ('e' * 120) + '\' + ('f' * 120) + '\' + $longSeg)
+    Assert-True ($winLen.Length -gt 400) 'synthetic Windows path fixture must exceed 400 chars'
+    Assert-True ((ConvertTo-LexicalFullPath -Path $winLen -WindowsStyle $true) -ceq $winLen) 'long Windows path must round-trip lexically unchanged'
+    $extGot = ConvertTo-LexicalFullPath -Path ('\\?\' + $winPath) -WindowsStyle $true
+    Assert-True ($extGot -ceq $winGot -and -not $extGot.StartsWith('\\?\', [StringComparison]::Ordinal)) "\\\\?\\ drive prefix must strip by shape, got: $extGot"
+    $uncGot = ConvertTo-LexicalFullPath -Path ('\\?\UNC\server\share\stage\.\a\..\b\' + $longSeg) -WindowsStyle $true
+    Assert-True ($uncGot -ceq ('\\server\share\stage\b\' + $longSeg)) "\\\\?\\UNC prefix must map to plain UNC and fold segments, got: $uncGot"
+    $uncRootClamp = ConvertTo-LexicalFullPath -Path '\\?\UNC\server\share\..\..\up.txt' -WindowsStyle $true
+    Assert-True ($uncRootClamp -ceq '\\server\share\up.txt') "UNC share root must clamp '..' segments, got: $uncRootClamp"
+    $posixGot = ConvertTo-LexicalFullPath -Path ('/stage/./a/../b/' + $longSeg) -WindowsStyle $false
+    Assert-True ($posixGot -ceq ('/stage/b/' + $longSeg)) "POSIX lexical fold mismatch: $posixGot"
+    $rootClamp = ConvertTo-LexicalFullPath -Path '/../../etc/hosts' -WindowsStyle $false
+    Assert-True ($rootClamp -ceq '/etc/hosts') "POSIX root must clamp '..' above root, got: $rootClamp"
+
+    # Containment and relativization on deep paths and extended prefixes.
+    $deepRoot = Join-Path $fixtureRoot 'lexical-stage-root'
+    $deepChild = Join-Path $deepRoot (($longSeg.Replace('\', [string][IO.Path]::DirectorySeparatorChar)) + [IO.Path]::DirectorySeparatorChar + 'child.bin')
+    Assert-ChildPath -Root $deepRoot -Path $deepChild
+    $relDeep = Get-RelativeStagePath -Root ($deepRoot + [IO.Path]::DirectorySeparatorChar) -Path $deepChild
+    Assert-True ($relDeep -ceq ($longSeg + '/child.bin')) "relative deep path mismatch: $relDeep"
+    $siblingThrew = $false
+    try { Assert-ChildPath -Root $deepRoot -Path ($deepRoot + '2' + [IO.Path]::DirectorySeparatorChar + 'escape.bin') } catch { $siblingThrew = $true }
+    Assert-True $siblingThrew 'Assert-ChildPath must reject prefix-sibling escape on deep paths'
+    $relSiblingThrew = $false
+    try { Get-RelativeStagePath -Root $deepRoot -Path (Join-Path $fixtureRoot 'outside.bin') | Out-Null } catch { $relSiblingThrew = ($_.Exception.Message -match 'outside the Windows runtime staging root') }
+    Assert-True $relSiblingThrew 'Get-RelativeStagePath must reject outside paths'
+    if ($onWindows) {
+      $extRel = Get-RelativeStagePath -Root ('\\?\' + $deepRoot) -Path $deepChild
+      Assert-True ($extRel -ceq $relDeep) "extended root relativization mismatch: $extRel"
+      Assert-ChildPath -Root ('\\?\' + $deepRoot) -Path ('\\?\' + $deepChild)
+    }
+
+    # Release lexical helper + deep child path resolution (no unprefixed GetFullPath).
+    $relChildGot = ConvertTo-ReleaseLexicalPath -Path ('\\?\' + $winPath) -WindowsStyle $true
+    Assert-True ($relChildGot -ceq $winGot) "release lexical UNC/device normalization mismatch: $relChildGot"
+    $synDeepRoot = if ($onWindows) { 'C:\' + ('r' * 150) + '\cache-root' } else { '/tmp/' + ('r' * 150) + '/cache-root' }
+    $synTarget = Get-RuntimeReleaseChildPath -Root $synDeepRoot -Relative 'payload/sub/tool.zip'
+    Assert-True ($synTarget -ceq ((ConvertTo-ReleaseLexicalPath $synDeepRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar + 'payload' + [IO.Path]::DirectorySeparatorChar + 'sub' + [IO.Path]::DirectorySeparatorChar + 'tool.zip')) "deep synthetic release child mismatch: $synTarget"
+    $relBadThrew = $false
+    try { Get-RuntimeReleaseChildPath -Root $synDeepRoot -Relative 'payload/../escape.zip' | Out-Null } catch { $relBadThrew = $true }
+    Assert-True $relBadThrew 'release child resolver must reject traversal segments'
+  }
+
+  Invoke-Case 'Deep >MAX_PATH staged files verify, relativize and extract via long-path helpers (P1 #1)' {
+    $deepRoot = Join-Path $fixtureRoot 'deep-staged-verify'
+    $deepRelDir = 'expanded/node/' + (('node_modules/pkg-' + ('x' * 30)) + '/') * 4 + 'leaf-dir'
+    $relPaths = @(
+      ($deepRelDir + '/module-a.js'),
+      ($deepRelDir + '/sub/module-b.js')
+    )
+    foreach ($rp in $relPaths) {
+      $full = Join-Path $deepRoot ($rp.Replace('/', [IO.Path]::DirectorySeparatorChar))
+      Assert-True ($full.Length -gt 300) "staged fixture must exceed 300 chars (len=$($full.Length)) for PS 5.1 long-path regression"
+      [void][IO.Directory]::CreateDirectory((Get-ExtendedPath (Get-ReleasePlainParentPath $full)))
+      [IO.File]::WriteAllText((Get-ExtendedPath $full), ('payload:' + $rp), [Text.Encoding]::UTF8)
+    }
+    $expectedRel = @($relPaths | Sort-Object)
+    $gotRel = @(Get-StagedRelativePaths -Root $deepRoot)
+    Assert-True (($gotRel -join '|') -ceq ($expectedRel -join '|')) "Get-StagedRelativePaths deep mismatch: $($gotRel -join ',')"
+
+    # Get-StagedRelativeFiles + Test-StagedFilesAgainstTrustedManifest over deep files.
+    $stagedFiles = @(Get-StagedRelativeFiles -Root $deepRoot)
+    Assert-True ($stagedFiles.Count -eq 2) 'deep staged file inventory must hash 2 files'
+    $verified = Test-StagedFilesAgainstTrustedManifest -Root $deepRoot -TrustedEntries $stagedFiles
+    Assert-True ($null -ne $verified -and @($verified).Count -eq 2) 'Test-StagedFilesAgainstTrustedManifest must verify deep staged files via extended paths'
+    $rootVariants = @($deepRoot, ($deepRoot + [IO.Path]::DirectorySeparatorChar), (Join-Path (Split-Path -Parent $deepRoot) ('.' + [IO.Path]::DirectorySeparatorChar + 'deep-staged-verify')))
+    if ($onWindows) { $rootVariants += ('\\?\' + $deepRoot) }
+    foreach ($rv in $rootVariants) {
+      $v = Test-StagedFilesAgainstTrustedManifest -Root $rv -TrustedEntries $stagedFiles
+      Assert-True ($null -ne $v -and @($v).Count -eq 2) "deep staged verification failed for root variant '$rv'"
+      Assert-True (@(Get-StagedRelativePaths -Root $rv).Count -eq 2) "Get-StagedRelativePaths failed for root variant '$rv'"
+    }
+
+    # Tamper leg: manifest mismatch detection still fails closed on deep trees.
+    $firstFull = Join-Path $deepRoot ($relPaths[0].Replace('/', [IO.Path]::DirectorySeparatorChar))
+    [IO.File]::AppendAllText((Get-ExtendedPath $firstFull), 'tamper')
+    $tamperResult = Test-StagedFilesAgainstTrustedManifest -Root $deepRoot -TrustedEntries $stagedFiles
+    Assert-True ($null -eq $tamperResult -or ($tamperResult -is [bool] -and -not $tamperResult)) 'tampered deep staged file must fail manifest verification'
+    [IO.File]::WriteAllText((Get-ExtendedPath $firstFull), ('payload:' + $relPaths[0]), [Text.Encoding]::UTF8)
+    $reVerified = Test-StagedFilesAgainstTrustedManifest -Root $deepRoot -TrustedEntries $stagedFiles
+    Assert-True ($null -ne $reVerified -and @($reVerified).Count -eq 2) 'restoring deep staged content must restore verification'
+
+    # Expand-ZipArchiveLongPath materializes deep archive entries through Assert-ChildPath.
+    $zipRelFile = 'expanded/node/' + ('z' * 150) + '/deep-entry.js'
+    $zipPath = Join-Path $fixtureRoot 'deep-entry.zip'
+    # Write the zip entry from a payload string directly so fixture creation
+    # itself never hands an unprefixed >MAX_PATH path to ZipFile/WriteAllText.
+    $zipArchive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+      $zipEntry = $zipArchive.CreateEntry($zipRelFile)
+      $zipStream = $zipEntry.Open()
+      try {
+        $zipBytes = [Text.Encoding]::UTF8.GetBytes('zipped-deep-content')
+        $zipStream.Write($zipBytes, 0, $zipBytes.Length)
+      } finally { $zipStream.Dispose() }
+    } finally { $zipArchive.Dispose() }
+    $zipDest = Join-Path $fixtureRoot ('extract-' + ('q' * 140))
+    Expand-ZipArchiveLongPath -ZipPath $zipPath -Destination $zipDest
+    $extractedFull = Join-Path $zipDest ($zipRelFile.Replace('/', [IO.Path]::DirectorySeparatorChar))
+    Assert-True ($extractedFull.Length -gt 260 -and [IO.File]::Exists((Get-ExtendedPath $extractedFull))) 'Expand-ZipArchiveLongPath must materialize deep entry past MAX_PATH'
+    Assert-True (([IO.File]::ReadAllText((Get-ExtendedPath $extractedFull))) -ceq 'zipped-deep-content') 'extracted deep entry content mismatch'
+
+    # Cleanup of the deep tree via Remove-TreeLongPath also exercises non-GetFullPath paths.
+    Remove-TreeLongPath -Path $deepRoot
+    Assert-True (-not [IO.Directory]::Exists((Get-ExtendedPath $deepRoot))) 'deep staged verification root must clean up'
+  }
+
+  Invoke-Case 'Remove-TreeLongPath removes pre-existing regular file at root (P3)' {
+    $fileRoot = Join-Path $fixtureRoot 'remove-tree-file-root.bin'
+    [IO.File]::WriteAllText($fileRoot, 'stale staging root file', [Text.Encoding]::ASCII)
+    $roFile = [IO.FileInfo]::new((Get-ExtendedPath $fileRoot))
+    $roFile.IsReadOnly = $true
+    Remove-TreeLongPath -Path $fileRoot
+    Assert-True (-not [IO.File]::Exists((Get-ExtendedPath $fileRoot))) 'Remove-TreeLongPath must remove a read-only regular file at the staging root'
+    Remove-TreeLongPath -Path $fileRoot -MissingOk
+  }
+
+  Invoke-Case 'Cold Sync-RuntimeReleaseAssets materializes from a >=140-char deep root (P2 #3)' {
+    $deepBase = Join-Path $fixtureRoot ('cold-deep-root-' + ('c' * 40))
+    $deepRuntimeRoot = Join-Path $deepBase (('runtime-root-segment-' + ('r' * 20)) + '/' + ('sub-' + ('s' * 20)))
+    if ($onWindows) { $deepRuntimeRoot = $deepRuntimeRoot.Replace('/', '\') }
+    [void][IO.Directory]::CreateDirectory((Get-ReleaseExtendedPath $deepRuntimeRoot))
+    $baseLen = (ConvertTo-ReleaseLexicalPath $deepRuntimeRoot).Length
+    Assert-True ($baseLen -ge 140) "cold fixture RuntimeRoot must be >=140 chars, got $baseLen"
+    $deepCacheRoot = Join-Path $deepBase (('cache-root-segment-' + ('k' * 20)) + '/' + ('sub-' + ('t' * 20)))
+    if ($onWindows) { $deepCacheRoot = $deepCacheRoot.Replace('/', '\') }
+    [void][IO.Directory]::CreateDirectory((Get-ReleaseExtendedPath $deepCacheRoot))
+
+    $payloadBytes = [Text.Encoding]::ASCII.GetBytes('deep-cold-materialize-payload')
+    $relAsset = 'payload/' + ('segment-' + ('m' * 22) + '/') * 3 + 'tool.zip'
+    Assert-True ($relAsset.Length -gt 100) 'relative asset path fixture must push target past MAX_PATH'
+    $targetFullLen = $baseLen + 1 + $relAsset.Length
+    Assert-True ($targetFullLen -gt 260) "materialized target path must exceed MAX_PATH (got $targetFullLen)"
+    $entry = [pscustomobject]@{
+      path = $relAsset
+      bytes = $payloadBytes.Length
+      sha256 = (Get-IndependentSha256 $payloadBytes)
+      component = 'core'
+    }
+    $fx = New-SyncFixture -Name 'cold-deep-holder'
+    $fx.RuntimeDir = $deepRuntimeRoot
+    $fx.CacheDir = $deepCacheRoot
+    # Write the manifest through the extended path just like deep payload files.
+    $doc = [ordered]@{ schemaVersion = 2; target = 'windows-x86_64'; files = @($entry) }
+    $manifestPath = Join-Path $deepRuntimeRoot 'windows-runtime.manifest.json'
+    $manifestJson = ($doc | ConvertTo-Json -Depth 6)
+    [IO.File]::WriteAllText((Get-ReleaseExtendedPath $manifestPath), $manifestJson, [Text.UTF8Encoding]::new($false))
+    $fx.Lock.manifest.sha256 = Get-IndependentSha256 ([IO.File]::ReadAllBytes((Get-ReleaseExtendedPath $manifestPath)))
+
+    $directChild = Get-RuntimeReleaseChildPath -Root $deepRuntimeRoot -Relative $relAsset
+    Assert-True ($directChild.Length -eq $targetFullLen -and -not $directChild.StartsWith('\\?\', [StringComparison]::Ordinal)) 'Get-RuntimeReleaseChildPath must return canonical plain deep target'
+    if ($onWindows) {
+      $extChild = Get-RuntimeReleaseChildPath -Root ('\\?\' + $deepRuntimeRoot) -Relative $relAsset
+      Assert-True ($extChild -ceq $directChild) 'extended \\?\\ RuntimeRoot must resolve to the same plain child target'
+    }
+
+    $script:coldDeepDownloads = 0
+    $coldMock = {
+      param($Uri, $Destination, $ExpectedBytes)
+      $script:coldDeepDownloads++
+      [IO.File]::WriteAllBytes((Get-ReleaseExtendedPath $Destination), $payloadBytes)
+    }
+    Sync-RuntimeReleaseAssets -RuntimeRoot $deepRuntimeRoot -CacheRoot $deepCacheRoot -Lock $fx.Lock -Commit $fx.Commit -Download $coldMock
+    Assert-True ($script:coldDeepDownloads -eq 1) 'cold deep-root sync must download once'
+    $targetFull = Join-Path $deepRuntimeRoot $relAsset.Replace('/', [IO.Path]::DirectorySeparatorChar)
+    Assert-True (Test-RuntimeReleaseFile -Path $targetFull -Entry $entry) 'cold deep-root materialized target must verify size+sha256'
+
+    # Warm run reuses without download and re-reads the manifest via extended path.
+    Sync-RuntimeReleaseAssets -RuntimeRoot $deepRuntimeRoot -CacheRoot $deepCacheRoot -Lock $fx.Lock -Commit $fx.Commit -Download $coldMock
+    Assert-True ($script:coldDeepDownloads -eq 1) 'warm deep-root sync must reuse without downloading'
+  }
+
+  Invoke-Case 'Symlinked CacheRoot never feeds orphan sweep or touches outside victims (P2 #4)' {
+    $outsideDir = Join-Path $fixtureRoot 'symlink-cache-outside-victims'
+    [void][IO.Directory]::CreateDirectory($outsideDir)
+    $victimHex = Join-Path $outsideDir ('.download-' + ('d' * 32))
+    $victimNamed = Join-Path $outsideDir '.download-victim'
+    foreach ($vf in @($victimHex, $victimNamed)) {
+      [IO.File]::WriteAllText($vf, 'outside-untouched-content', [Text.Encoding]::ASCII)
+      [IO.File]::SetLastWriteTimeUtc($vf, [DateTime]::UtcNow.AddDays(-2))
+    }
+
+    $linkParent = Join-Path $fixtureRoot 'symlink-cache-links'
+    [void][IO.Directory]::CreateDirectory($linkParent)
+    $symlinkCache = Join-Path $linkParent 'cache-root-link'
+    try {
+      New-Item -ItemType SymbolicLink -Path $symlinkCache -Target $outsideDir -ErrorAction Stop | Out-Null
+    } catch {
+      if ($onWindows) {
+        # Windows runners without Developer Mode allow junctions without symlink privilege.
+        New-Item -ItemType Junction -Path $symlinkCache -Target $outsideDir -ErrorAction Stop | Out-Null
+      } else {
+        throw
+      }
+    }
+    try {
+      $fx = New-SyncFixture -Name 'symlink-cache-holder'
+      $payloadBytes = [Text.Encoding]::ASCII.GetBytes('symlink-cache-payload')
+      $entry = [pscustomobject]@{
+        path = 'payload/symlink-tool.zip'
+        bytes = $payloadBytes.Length
+        sha256 = (Get-IndependentSha256 $payloadBytes)
+        component = 'core'
+      }
+      Set-SyncManifest -Fixture $fx -Files @($entry)
+      $msg = ''
+      try {
+        Sync-RuntimeReleaseAssets -RuntimeRoot $fx.RuntimeDir -CacheRoot $symlinkCache -Lock $fx.Lock -Commit $fx.Commit -Download {
+          param($u, $d, $b) throw 'downloader must never run for a reparse-point cache root'
+        }
+      } catch { $msg = Get-BaseErrorText $_ }
+      Assert-True ($msg -match 'reparse points') "symlinked CacheRoot must be rejected with reparse-point error, got: '$msg'"
+      foreach ($vf in @($victimHex, $victimNamed)) {
+        Assert-True ([IO.File]::Exists((Get-ReleaseExtendedPath $vf))) "outside victim file must survive symlinked CacheRoot sweep: $vf"
+        Assert-True (([IO.File]::ReadAllText((Get-ReleaseExtendedPath $vf))) -ceq 'outside-untouched-content') "outside victim content must be unchanged: $vf"
+      }
+      Assert-True (-not [IO.File]::Exists((Get-ReleaseExtendedPath (Join-Path $fx.RuntimeDir $entry.path)))) 'target payload must not materialize into rejected cache root'
+    } finally {
+      if ([IO.Directory]::Exists((Get-ReleaseExtendedPath $symlinkCache))) {
+        [IO.Directory]::Delete((Get-ReleaseExtendedPath $symlinkCache), $false)
+      }
     }
   }
 

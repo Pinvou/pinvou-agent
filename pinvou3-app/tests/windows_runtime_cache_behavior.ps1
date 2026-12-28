@@ -97,6 +97,39 @@ try {
   Assert-True -Condition (Test-PythonDependencyTargets -PythonRoot $testRoot -AbiProbe { param($PythonExe, $Target) $Target.python -ceq "3.13" -and $Target.platform -ceq "windows-x64" }) -Message "manifest ABI/canonical gate should accept matching injected runtime ABI"
   Assert-True -Condition (-not (Test-PythonDependencyTargets -PythonRoot $testRoot -AbiProbe { param($PythonExe, $Target) $false })) -Message "manifest ABI gate should reject a mismatched injected runtime ABI"
 
+  # Long-path containment and relativization (Windows PowerShell 5.1): plain
+  # unprefixed GetFullPath throws past MAX_PATH on deep staged children. Build
+  # >300-char staged paths through extended paths and verify inventory,
+  # relativization and trusted-manifest verification all traverse them.
+  $deepStageRoot = Join-Path $testRoot 'deep-staged-cache'
+  $deepRelDir = 'expanded/node/' + (('node_modules/pkg-' + ('x' * 30)) + '/') * 4 + 'leaf'
+  $deepRelFile = $deepRelDir + '/deep-module.js'
+  $deepFullFile = Join-Path $deepStageRoot ($deepRelFile.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
+  Assert-True -Condition ($deepFullFile.Length -gt 300) -Message "deep staged cache fixture must exceed 300 chars, got $($deepFullFile.Length)"
+  [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName((Get-ExtendedPath $deepFullFile)))
+  [System.IO.File]::WriteAllText((Get-ExtendedPath $deepFullFile), 'deep-cache-bytes', [System.Text.Encoding]::UTF8)
+  $deepRelGot = @(Get-StagedRelativePaths -Root $deepStageRoot)
+  Assert-True -Condition ($deepRelGot.Count -eq 1 -and $deepRelGot[0] -ceq $deepRelFile) -Message "deep staged relative path mismatch: $($deepRelGot -join ',')"
+  Assert-ChildPath -Root $deepStageRoot -Path $deepFullFile
+  $deepEscapeThrew = $false
+  try { Assert-ChildPath -Root $deepStageRoot -Path ($deepStageRoot + '-sibling/' + 'x.bin') } catch { $deepEscapeThrew = $true }
+  Assert-True -Condition $deepEscapeThrew -Message "deep Assert-ChildPath must still reject outside-root paths"
+  $deepTrusted = @(Get-StagedRelativeFiles -Root $deepStageRoot)
+  $deepVerified = Test-StagedFilesAgainstTrustedManifest -Root $deepStageRoot -TrustedEntries $deepTrusted
+  Assert-True -Condition ($null -ne $deepVerified -and @($deepVerified).Count -eq 1) -Message "deep staged files must verify against the trusted manifest"
+  if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
+    $deepExtRoot = '\\?\' + $deepStageRoot
+    Assert-True -Condition (@(Get-StagedRelativePaths -Root $deepExtRoot)[0] -ceq $deepRelFile) -Message "extended \\?\\ root must relativize deep staged files cleanly"
+  }
+  Remove-TreeLongPath -Path $deepStageRoot
+  Assert-True -Condition (-not [System.IO.Directory]::Exists((Get-ExtendedPath $deepStageRoot))) -Message "deep staged cache fixture must clean up via Remove-TreeLongPath"
+
+  # Pre-existing regular FILE at the cleanup root (non-container P3 case).
+  $fileRootCleanup = Join-Path $testRoot 'cleanup-root-as-file'
+  [System.IO.File]::WriteAllText($fileRootCleanup, 'regular file at root')
+  Remove-TreeLongPath -Path $fileRootCleanup
+  Assert-True -Condition (-not [System.IO.File]::Exists((Get-ExtendedPath $fileRootCleanup))) -Message "Remove-TreeLongPath must remove a regular file pre-existing at the target root"
+
   $successfulGitCommand = Join-Path $testRoot "git-success.cmd"
   $failingGitCommand = Join-Path $testRoot "git-failure.cmd"
   [System.IO.File]::WriteAllText(
