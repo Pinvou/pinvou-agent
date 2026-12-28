@@ -1294,6 +1294,7 @@ export function CodexAcpView({
     sessionId: activeId,
     enabled: isNativeAgent && Boolean(activeId),
     refreshKey: checkpointRefreshKey({ turnCount: visibleTurns.length, busy }),
+    language: nativeModelServiceLanguage || 'zh-Hans',
   });
   const rewindEntries = useMemo(
     () => (isNativeAgent ? rewindEntriesByTurnId(visibleTurns, rewindCheckpoints.checkpoints) : new Map()),

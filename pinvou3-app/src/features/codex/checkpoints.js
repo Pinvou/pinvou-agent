@@ -16,6 +16,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invokeTauri as invoke } from '../../platform/tauri/client.js';
 import { canInvoke } from '../../shared/platform.js';
+import { localizeRuntimeErrorMessage } from '../../shared/runtime-error-messages.mjs';
 import { turnHasUserText } from '../conversation/deepseek-conversation.js';
 
 /**
@@ -160,6 +161,14 @@ export async function reloadSessionAfterRewind({ reload, bumpTick }) {
 }
 
 /**
+ * diff 预览错误文案：CHECKPOINT_BUSY 标记按 UI 语言本地化，其余错误保留
+ * 原有 `String(error)` 字符串不变。
+ */
+export function localizeCheckpointPreviewError(error, language) {
+  return localizeRuntimeErrorMessage(String(error), language);
+}
+
+/**
  * 会话级 checkpoint 状态：列表加载/刷新 + diff 预览缓存 + 可反悔状态。
  * `enabled` 由调用方门控（仅原生代码会话且已有 sessionId）；`refreshKey` 变化
  * 时重新拉取（调用方应使用 checkpointRefreshKey：turns 数 + busy 边沿），让新
@@ -167,7 +176,7 @@ export async function reloadSessionAfterRewind({ reload, bumpTick }) {
  * 后/发新轮后可见性随之收敛）。回退编排（rewind_to_turn / undo_last_rewind）
  * 由视图层直接调用，成功后走既有 loadSession 重载，再调本 hook 的 refresh。
  */
-export function useSessionCheckpoints({ sessionId, enabled, refreshKey }) {
+export function useSessionCheckpoints({ sessionId, enabled, refreshKey, language }) {
   const [checkpoints, setCheckpoints] = useState([]);
   const [previews, setPreviews] = useState({});
   const [undoState, setUndoState] = useState(null);
@@ -240,10 +249,10 @@ export function useSessionCheckpoints({ sessionId, enabled, refreshKey }) {
       }
     } catch (error) {
       if (sessionRef.current === id) {
-        setPreviews(current => ({ ...current, [checkpointId]: { loading: false, error: String(error) } }));
+        setPreviews(current => ({ ...current, [checkpointId]: { loading: false, error: localizeCheckpointPreviewError(error, language) } }));
       }
     }
-  }, []);
+  }, [language]);
 
   return useMemo(
     () => ({ checkpoints, previews, preview, refresh, undoState }),
