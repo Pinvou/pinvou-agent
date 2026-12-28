@@ -7491,6 +7491,8 @@ class FrontendFixtureLedgerGatePolicyTests(unittest.TestCase):
             "if: ${{ !cancelled() && (" + smoke_union + ") }}",
             "EXPECTED_PINVOU_CI_RESOURCE_LEDGER: ${{ runner.temp }}/pinvou-ci-ledger",
             "EXPECTED_PINVOU_CI_FIXTURE_ROOT: ${{ runner.temp }}/pinvou-ci-fixtures",
+            "BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}",
+            "HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}",
             "run: node ../scripts/ci/check_fixture_ledger.mjs after-smoke",
         ])
         self.assertEqual(_step_if_tokens(body), "${{ !cancelled() && (" + smoke_union + ") }}")
@@ -7551,6 +7553,10 @@ class FrontendFixtureLedgerGatePolicyTests(unittest.TestCase):
         script_text = script.read_text(encoding="utf-8")
         self.assertNotIn("RUNNER_TEMP", script_text)
         self.assertNotIn("os.tmpdir", script_text)
+        self.assertIn("selectFrontendSmokes", script_text)
+        self.assertIn("process.env.BASE_SHA", script_text)
+        self.assertIn("process.env.HEAD_SHA", script_text)
+        self.assertIn("requireSmokeEvidence = coverage.wrappedCount > 0", script_text)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { FixtureScope, ownedDirectory } from './helpers/fixture-scope.mjs';
 
 const scopeModule = new URL('./helpers/fixture-scope.mjs', import.meta.url).href;
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const sleep = ms => new Promise(resolve => { setTimeout(resolve, ms); });
 
 function makeRoot(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-965-ids-'));
@@ -119,7 +119,7 @@ test('two real processes sharing a ledger cannot double-register a live explicit
   const reused = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
   assert.equal(reused.state, 'released');
   assert.notEqual(reused.owner, released.owner, 'reused ID receipt carries the new owner token');
-  assert.deepEqual(fs.readdirSync(ledger).sort(), [`${id}.json`], 'only the receipt JSON remains in the ledger root');
+  assert.deepEqual(fs.readdirSync(ledger).sort((a, b) => a.localeCompare(b)), [`${id}.json`], 'only the receipt JSON remains in the ledger root');
 });
 
 test('a symlink alias to the ledger and case-only id variants cannot bypass cross-process claims', async t => {

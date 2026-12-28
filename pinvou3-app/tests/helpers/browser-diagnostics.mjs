@@ -351,7 +351,7 @@ export function observeBrowser(browser, { ledger = process.env.PINVOU_CI_RESOURC
         return metadata;
       } catch {
         record({ kind: 'snapshot-unavailable', page: state.number });
-        return undefined;
+        return;
       } finally {
         if (reserved && !completed) captureReservations--;
       }

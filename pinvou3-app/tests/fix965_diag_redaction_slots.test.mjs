@@ -46,7 +46,7 @@ test('new SECRET pattern used for DOM text redaction also redacts auth and cooki
   const page = new Page();
   const browser = Object.assign(new EventEmitter(), { async pages() { return [page]; }, browserContexts: () => [] });
   const diagnostics = observeBrowser(browser, { ledger, limits: baseLimits, emit() {} });
-  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => { setImmediate(resolve); });
   await diagnostics.close();
   const root = path.join(ledger, 'browser-diagnostics');
   const dir = fs.readdirSync(root).find(name => name.startsWith('browser-'));

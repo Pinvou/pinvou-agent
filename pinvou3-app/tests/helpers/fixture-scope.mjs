@@ -53,7 +53,7 @@ function acquireClaim(ledger, id, idKey, owner) {
     try {
       descriptor = fs.openSync(claim, 'wx', 0o600);
     } catch (error) {
-      if (error?.code === 'EEXIST') throw new Error(`duplicate active fixture id: ${id}`);
+      if (error?.code === 'EEXIST') throw new Error(`duplicate active fixture id: ${id}`, { cause: error });
       if (error?.code === 'ENOENT' && attempt < 3) continue;
       throw error;
     }

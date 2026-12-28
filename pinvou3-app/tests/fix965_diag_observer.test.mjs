@@ -33,7 +33,7 @@ function fakeBrowser({ initialPages = [] } = {}) {
       this.evaluateCalls++;
       if (options && options.secretPattern !== undefined) {
         this.snapshotEvaluates++;
-        if (this.evaluateDelay) await new Promise(resolve => setTimeout(resolve, this.evaluateDelay));
+        if (this.evaluateDelay) await new Promise(resolve => { setTimeout(resolve, this.evaluateDelay); });
         return { captureId: 'cap-' + this.evaluateCalls, url: this.pageUrl, title: 'title', readyState: 'complete', elements: 4, html: '<body>loopback DOM</body>' };
       }
       return 'cap-1';
@@ -92,7 +92,7 @@ test('initial about:blank does not consume loopback snapshot budget and summary 
   const blank = new (fakeBrowser().Page)('about:blank');
   const h = fakeBrowser({ initialPages: [blank] });
   const diagnostics = observeBrowser(h.browser, { ledger, limits: baseLimits, emit() {} });
-  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => { setImmediate(resolve); });
   const opened = [];
   for (let i = 0; i < 3; i++) {
     const page = await h.browser.newPage();
@@ -174,7 +174,7 @@ test('observer close detaches listeners, restores wrappers, ignores late events 
   const before = fs.existsSync(eventsPath) ? fs.readFileSync(eventsPath, 'utf8') : '';
   page.emit('console', { type: () => 'error', text: () => 'late event after close' });
   h.browser.emit('targetcreated', { page: async () => new h.Page() });
-  await new Promise(resolve => setTimeout(resolve, 30));
+  await new Promise(resolve => { setTimeout(resolve, 30); });
   const after = fs.existsSync(eventsPath) ? fs.readFileSync(eventsPath, 'utf8') : '';
   assert.equal(after, before, 'no events may be appended after summary.txt is finalized');
 });
@@ -250,7 +250,7 @@ test('launchBrowser observes real launches unconditionally (not gated on DIAGNOS
 
   const ledger = tempRoot(t, 'fix965-launch-observe-');
   const scope = new FixtureScope({ ledger: path.join(ledger, 'receipts') });
-  fs.mkdirSync(path.join(ledger, 'receipts'));
+  fs.mkdirSync(path.join(ledger, 'receipts'), { recursive: true });
   const previousLedger = process.env.PINVOU_CI_RESOURCE_LEDGER;
   const previousProbe = process.env.DIAGNOSTIC_PROBE_FAIL;
   delete process.env.DIAGNOSTIC_PROBE_FAIL;

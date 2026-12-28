@@ -13,22 +13,29 @@ function makeSandbox(t) {
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const ledger = path.join(root, 'ledger');
   const fixtureRoot = path.join(root, 'fixtures');
+  const binDir = path.join(root, 'bin');
   fs.mkdirSync(ledger);
   fs.mkdirSync(fixtureRoot);
-  return { root, ledger, fixtureRoot };
+  fs.mkdirSync(binDir);
+  const diffFile = path.join(root, 'diff-paths.txt');
+  fs.writeFileSync(diffFile, 'pinvou3-app/src/features/knowledge/panel.js\n');
+  fs.writeFileSync(path.join(binDir, 'git'), `#!/bin/sh\ncat "${diffFile}"\n`, { mode: 0o755 });
+  return { root, ledger, fixtureRoot, binDir, diffFile };
 }
 
 function runGate(sandbox, mode, overrides = {}) {
   const env = {
-    PATH: process.env.PATH || '',
+    PATH: `${sandbox.binDir}${path.delimiter}${process.env.PATH || ''}`,
     PINVOU_CI_RESOURCE_LEDGER: sandbox.ledger,
     PINVOU_CI_FIXTURE_ROOT: sandbox.fixtureRoot,
     EXPECTED_PINVOU_CI_RESOURCE_LEDGER: sandbox.ledger,
     EXPECTED_PINVOU_CI_FIXTURE_ROOT: sandbox.fixtureRoot,
+    BASE_SHA: 'base-sha',
+    HEAD_SHA: 'head-sha',
     ...overrides,
   };
   for (const key of Object.keys(env)) {
-    if (env[key] === undefined) delete env[key];
+    if (env[key] === undefined || env[key] === null) delete env[key];
   }
   return spawnSync(process.execPath, [gateScript, mode], { env, encoding: 'utf8', timeout: 15_000 });
 }
@@ -139,7 +146,7 @@ test('gate fails on missing, relative or non-matching expected env paths', (t) =
   assert.equal(runGate(missingExpected, 'after-test', { EXPECTED_PINVOU_CI_FIXTURE_ROOT: undefined }).status, 1);
 });
 
-test('browser evidence requires JSON summary events > 0 and real NDJSON or DOM snapshot content', (t) => {
+test('browser evidence requires a JSON summary with numeric events >= 0 and real NDJSON or DOM snapshot content', (t) => {
   for (const mode of ['after-test', 'after-smoke']) {
     const garbage = makeSandbox(t);
     writeReceipt(garbage, 'a');
@@ -158,10 +165,25 @@ test('browser evidence requires JSON summary events > 0 and real NDJSON or DOM s
     fs.writeFileSync(path.join(dir, 'summary.txt'), JSON.stringify({ schema: 1, events: 3 }));
     assert.equal(runGate(onlySummary, mode).status, 1, `${mode} must reject summary-only evidence`);
 
-    const badNdjson = makeSandbox(t);
+      const badNdjson = makeSandbox(t);
     writeReceipt(badNdjson, 'a');
     writeBrowserEvidence(badNdjson, 1, { ndjson: '{bad line}\n' });
     assert.equal(runGate(badNdjson, mode).status, 1, `${mode} must reject unparseable events.ndjson`);
+
+    const zeroEventsWithEvidence = makeSandbox(t);
+    writeReceipt(zeroEventsWithEvidence, 'a');
+    writeBrowserEvidence(zeroEventsWithEvidence, 1, { events: 0, ndjson: '{"type":"page"}\n' });
+    assert.equal(runGate(zeroEventsWithEvidence, mode).status, 0, `${mode} must accept events: 0 summary with valid NDJSON evidence`);
+
+    const zeroEventsWithDom = makeSandbox(t);
+    writeReceipt(zeroEventsWithDom, 'a');
+    writeBrowserEvidence(zeroEventsWithDom, 1, { events: 0, ndjson: '', dom: '<main>snapshot</main>' });
+    assert.equal(runGate(zeroEventsWithDom, mode).status, 0, `${mode} must accept events: 0 summary with a DOM snapshot`);
+
+    const garbageSummaryWithNdjson = makeSandbox(t);
+    writeReceipt(garbageSummaryWithNdjson, 'a');
+    writeBrowserEvidence(garbageSummaryWithNdjson, 1, { summaryRaw: 'x' });
+    assert.equal(runGate(garbageSummaryWithNdjson, mode).status, 1, `${mode} must reject non-JSON summary even with NDJSON present`);
   }
 });
 
@@ -194,4 +216,30 @@ test('after-smoke requires at least one browser-* dir with full evidence and cle
   fs.writeFileSync(path.join(leftoverAfterSmoke.fixtureRoot, 'smoke-leak'), 'x');
   writeBrowserEvidence(leftoverAfterSmoke, 1);
   assert.equal(runGate(leftoverAfterSmoke, 'after-smoke').status, 1);
+});
+
+test('after-smoke allows zero browser-* dirs only when selected smokes are raw-only, never on missing BASE/HEAD', (t) => {
+  const rawOnly = makeSandbox(t);
+  writeReceipt(rawOnly, 'a');
+  fs.writeFileSync(rawOnly.diffFile, 'remote-control-relay/server.js\n');
+  const rawResult = runGate(rawOnly, 'after-smoke');
+  assert.equal(rawResult.status, 0, rawResult.stderr);
+  assert.match(rawResult.stdout, /evidence required: false/u);
+
+  const rawOnlyLeak = makeSandbox(t);
+  writeReceipt(rawOnlyLeak, 'a', { schema: 1, state: 'retained' });
+  fs.writeFileSync(rawOnlyLeak.diffFile, 'remote-control-relay/server.js\n');
+  assert.equal(runGate(rawOnlyLeak, 'after-smoke').status, 1);
+
+  const wrappedSelection = makeSandbox(t);
+  writeReceipt(wrappedSelection, 'a');
+  fs.writeFileSync(wrappedSelection.diffFile, 'remote-control-relay/server.js\npinvou3-app/src/features/knowledge/panel.js\n');
+  const wrappedResult = runGate(wrappedSelection, 'after-smoke');
+  assert.equal(wrappedResult.status, 1, 'mixed raw+wrapped selection with zero browser dirs must fail');
+  assert.match(wrappedResult.stderr, /browser-\*/u);
+
+  const missingBase = runGate(rawOnly, 'after-smoke', { BASE_SHA: '' });
+  assert.equal(missingBase.status, 1, 'missing BASE_SHA must fail closed');
+  const missingHead = runGate(rawOnly, 'after-smoke', { HEAD_SHA: undefined });
+  assert.equal(missingHead.status, 1, 'missing HEAD_SHA must fail closed');
 });

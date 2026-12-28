@@ -1034,14 +1034,18 @@ jobs:
             | node ../scripts/run-frontend-smokes.mjs --selected
 
       # Require real smoke browser-diagnostics evidence (not copied probe
-      # output) plus still-released receipts and an empty fixture root. Uses
-      # the same Draft-skip condition as both smoke steps above and runs even
-      # when a smoke step failed (!cancelled() without success()).
+      # output) whenever the diff-selected smoke set includes wrapped smokes,
+      # plus still-released receipts and an empty fixture root. Raw-only sets
+      # (relay-only diffs) produce no browser-* dirs by design. Uses the same
+      # Draft-skip condition as both smoke steps above and runs even when a
+      # smoke step failed (!cancelled() without success()).
       - name: 校验浏览器 smoke 证据与 fixture 清理
         if: ${{ !cancelled() && (github.event_name == 'merge_group' || github.event.pull_request.draft == false) }}
         env:
           EXPECTED_PINVOU_CI_RESOURCE_LEDGER: ${{ runner.temp }}/pinvou-ci-ledger
           EXPECTED_PINVOU_CI_FIXTURE_ROOT: ${{ runner.temp }}/pinvou-ci-fixtures
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: node ../scripts/ci/check_fixture_ledger.mjs after-smoke
 
       # upload-artifact dereferences symlinks; unlink them first so evidence

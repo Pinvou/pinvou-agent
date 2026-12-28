@@ -875,6 +875,8 @@ async function visibilityBox(page, cardText, modeLabel, click) {
   fs.rmSync(PROFILE,{recursive:true,force:true});
   const failed=results.filter(r=>!r.pass).length;
   console.log(failed?`\n❌ ${failed}/${results.length} FAILED`:`\n✅ ALL ${results.length} PASS`);
+  const { fixtureScope } = await import('./helpers/fixture-scope.mjs');
+  await fixtureScope.close();
   process.exit(failed?1:0);
 // eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
 })().catch(e=>{console.error('FATAL',e.stack||e);process.exit(1);});

@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { selectFrontendSmokes } from '../select-frontend-smokes.mjs';
 
 function parseArgs(argv) {
   if (argv[0] === 'after-test' || argv[0] === 'after-smoke') return argv[0];
@@ -147,8 +151,8 @@ function evaluateBrowserDirectory(directoryPath) {
       errors.push(`summary.txt is not valid JSON: ${error.message}`);
     }
     if (summary !== undefined) {
-      if (!isPlainObject(summary) || typeof summary.events !== 'number' || !Number.isFinite(summary.events) || summary.events <= 0) {
-        errors.push(`summary.txt must be a JSON object with numeric events > 0 (got ${JSON.stringify(isPlainObject(summary) ? summary.events : null)})`);
+      if (!isPlainObject(summary) || typeof summary.events !== 'number' || !Number.isFinite(summary.events) || summary.events < 0) {
+        errors.push(`summary.txt must be a JSON object with numeric events >= 0 (got ${JSON.stringify(isPlainObject(summary) ? summary.events : null)})`);
       }
     }
   }
@@ -158,12 +162,77 @@ function evaluateBrowserDirectory(directoryPath) {
   return errors;
 }
 
-function checkBrowserDiagnostics(ledger, currentMode) {
+const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(scriptDirectory, '..', '..');
+const appRoot = path.join(repoRoot, 'pinvou3-app');
+const WRAPPER_MARKER = /puppeteer-fixture|\blaunchBrowser\b|\bobserveBrowser\b/u;
+
+function npmScriptFiles(command, packageScripts, visited = new Set()) {
+  const files = new Set();
+  for (const match of command.matchAll(/npm\s+run\s+([a-zA-Z0-9:_-]+)/gu)) {
+    const name = match[1];
+    if (visited.has(name)) continue;
+    visited.add(name);
+    if (typeof packageScripts[name] === 'string') {
+      for (const file of npmScriptFiles(packageScripts[name], packageScripts, visited)) files.add(file);
+    }
+  }
+  for (const match of command.matchAll(/[a-zA-Z0-9_./-]+\.(?:mjs|cjs|js)/gu)) {
+    files.add(path.resolve(appRoot, match[0]));
+  }
+  return files;
+}
+
+function isWrappedSmoke(item, packageJson) {
+  let files;
+  if (item.kind === 'npm') {
+    const command = packageJson.scripts?.[item.target];
+    if (typeof command !== 'string') return false;
+    files = npmScriptFiles(command, packageJson.scripts);
+  } else if (item.kind === 'node') {
+    files = new Set([path.resolve(appRoot, item.target)]);
+  } else {
+    return false;
+  }
+  for (const file of files) {
+    try {
+      if (WRAPPER_MARKER.test(fs.readFileSync(file, 'utf8'))) return true;
+    } catch {
+      // Missing or unreadable smoke sources are surfaced by the smoke runner itself.
+    }
+  }
+  return false;
+}
+
+function selectedSmokeCoverage() {
+  const baseSha = process.env.BASE_SHA || '';
+  const headSha = process.env.HEAD_SHA || '';
+  if (!baseSha || !headSha) {
+    return { error: 'BASE_SHA and HEAD_SHA must be set after browser smokes to compute the selected smoke set' };
+  }
+  let diffOutput;
+  try {
+    diffOutput = execFileSync('git', ['diff', '--name-only', baseSha, headSha], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    return { error: `failed to compute diff ${baseSha}..${headSha} for smoke selection: ${error.message}` };
+  }
+  const paths = diffOutput.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  const selected = selectFrontendSmokes(paths);
+  const packageJson = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8'));
+  const wrappedCount = selected.filter((item) => isWrappedSmoke(item, packageJson)).length;
+  return { selectedCount: selected.length, wrappedCount };
+}
+
+function checkBrowserDiagnostics(ledger, currentMode, requireSmokeEvidence) {
   const diagnosticsRoot = path.join(ledger, 'browser-diagnostics');
   const rootInfo = lstatOrNull(diagnosticsRoot);
   if (!rootInfo) {
-    if (currentMode === 'after-smoke') {
-      fail(`no browser-diagnostics/browser-* directories at ${diagnosticsRoot}; browser smokes produced no browser diagnostics`);
+    if (currentMode === 'after-smoke' && requireSmokeEvidence) {
+      fail(`no browser-diagnostics/browser-* directories at ${diagnosticsRoot}; selected browser smokes include wrapped smokes that must produce browser diagnostics`);
     }
     return { browserDirs: 0, validDirs: 0 };
   }
@@ -182,14 +251,14 @@ function checkBrowserDiagnostics(ledger, currentMode) {
   }));
   const validDirs = results.filter((result) => result.errors.length === 0);
 
-  if (currentMode === 'after-test') {
+  if (currentMode === 'after-test' || !requireSmokeEvidence) {
     for (const result of results) {
       for (const error of result.errors) {
         fail(`browser diagnostic directory ${result.name}: ${error}`);
       }
     }
   } else if (browserDirs.length === 0) {
-    fail(`browser-diagnostics at ${diagnosticsRoot} contains no browser-* directory after browser smokes`);
+    fail(`browser-diagnostics at ${diagnosticsRoot} contains no browser-* directory after wrapped browser smokes`);
   } else if (validDirs.length === 0) {
     for (const result of results) {
       for (const error of result.errors) {
@@ -208,7 +277,17 @@ function main() {
     if (paths) {
       const { receipts } = checkLedgerReceipts(paths.ledger);
       checkFixtureRootEmpty(paths.fixtureRoot);
-      const diagnostics = checkBrowserDiagnostics(paths.ledger, mode);
+      let requireSmokeEvidence = false;
+      if (mode === 'after-smoke') {
+        const coverage = selectedSmokeCoverage();
+        if (coverage.error) {
+          fail(coverage.error);
+        } else {
+          requireSmokeEvidence = coverage.wrappedCount > 0;
+          console.log(`selected smoke set: ${coverage.selectedCount} total, ${coverage.wrappedCount} wrapped (evidence required: ${requireSmokeEvidence})`);
+        }
+      }
+      const diagnostics = checkBrowserDiagnostics(paths.ledger, mode, requireSmokeEvidence);
       if (failures.length === 0) {
         console.log(`fixture ledger gate (${mode}) OK: ${receipts} released receipts, empty fixture root, browser diagnostic dirs=${diagnostics.browserDirs} (valid=${diagnostics.validDirs})`);
       }

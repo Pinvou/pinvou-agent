@@ -2836,6 +2836,8 @@ async function expand(page) {
 
   const failed = results.filter(r => !r.pass).length;
   console.log(failed ? `\n❌ ${failed}/${results.length} FAILED` : `\n✅ ALL ${results.length} PASS`);
+  const { fixtureScope } = await import('./helpers/fixture-scope.mjs');
+  await fixtureScope.close();
   process.exit(failed ? 1 : 0);
 // eslint-disable-next-line unicorn/prefer-top-level-await -- existing async main() structure of the smoke script
 })().catch(e => { console.error('FATAL', e.message); process.exit(1); });
