@@ -2026,6 +2026,59 @@ test('P2-1 op-less cached/persisted dedupe fallback is symmetric and op-id scope
   assert.equal(distinctOps[0].recoveryTurnId, 'ui_op_cached', 'kept explicit-operation notice keeps its own turn id');
 });
 
+test('P2-3 strict cached/persisted dedupe match also keeps the newer receipt', () => {
+  const context = vm.createContext({
+    PinvouModelRecovery: modelRecovery, window: {}, console, setTimeout, clearTimeout, structuredClone,
+  });
+  vm.runInContext(readSrc('src/shared/bridge-shared-helpers.js'), context);
+  const dedupe = context.window.PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices;
+  const notice = (receipt, turnId, text) => ({
+    type: 'system', turnErrorNotice: true, modelRecovery: receipt, recoveryTurnId: turnId, text,
+  });
+  const wait = (attempt, retryAt) => ({
+    state: 'waiting', attempt, max_attempts: 5, next_retry_at_ms: retryAt,
+  });
+
+  // Classic restore with the SAME explicit operation on both sides: a strict
+  // identity pair. The cached live card froze at attempt 1 (stale text +
+  // deadline) while the authoritative timeline reconstructed the advanced
+  // attempt-2 receipt. The strict match must apply the same freshness policy
+  // as the op-less fallback: keep the newer receipt, not the cached one.
+  const keptNewerPersisted = dedupe(
+    [notice({ ...wait(1, deadline), operation_id: 'op-strict' }, 'ui_op_stale', 'Retrying 1/5 (old deadline)')],
+    [notice({ ...wait(2, deadline + 60_000), operation_id: 'op-strict' }, 'turn_op_strict', 'Retrying 2/5 (new deadline)')],
+    modelRecovery,
+  );
+  assert.equal(keptNewerPersisted.length, 1, 'strict identity match still dedupes to one notice');
+  assert.equal(keptNewerPersisted[0].modelRecovery.attempt, 2, 'newer persisted receipt is retained on a strict match');
+  assert.equal(keptNewerPersisted[0].text, 'Retrying 2/5 (new deadline)', 'retained notice shows the persisted text');
+  assert.equal(keptNewerPersisted[0].modelRecovery.next_retry_at_ms, deadline + 60_000,
+    'retained notice carries the newer persisted deadline');
+  assert.equal(keptNewerPersisted[0].recoveryTurnId, 'turn_op_strict',
+    'retained notice keeps the persisted backend turn id');
+
+  // Mirror policy on strict pairs (matches the op-less fallback below it):
+  // the newer cached receipt wins and is grafted with the persisted backend
+  // turn id for closure checks; an attempt tie keeps the persisted
+  // reconstruction from the authoritative timeline.
+  const keptNewerCached = dedupe(
+    [notice({ ...wait(3, deadline), operation_id: 'op-mirror' }, 'ui_op_newer', 'cached 3/5')],
+    [notice({ ...wait(2, deadline - 60_000), operation_id: 'op-mirror' }, 'turn_op_mirror', 'persisted 2/5')],
+    modelRecovery,
+  );
+  assert.equal(keptNewerCached.length, 1, 'newer cached attempt absorbs the older persisted strict pair');
+  assert.equal(keptNewerCached[0].modelRecovery.attempt, 3, 'newer cached receipt wins a strict pair too');
+  assert.equal(keptNewerCached[0].recoveryTurnId, 'turn_op_mirror',
+    'kept cached copy grafts the persisted backend turn id');
+  const tiedStrict = dedupe(
+    [notice({ ...wait(2, deadline), operation_id: 'op-tie' }, 'ui_op_tie', 'cached tie')],
+    [notice({ ...wait(2, deadline), operation_id: 'op-tie' }, 'turn_op_tie', 'persisted tie')],
+    modelRecovery,
+  );
+  assert.equal(tiedStrict.length, 1, 'attempt tie on a strict pair dedupes to one notice');
+  assert.equal(tiedStrict[0].recoveryTurnId, 'turn_op_tie', 'attempt tie keeps the persisted reconstruction');
+});
+
 test('P2-2 persisted two-newline attachment separator matches the optimistic bubble', () => {
   const lane = createNativeLane();
   lane.items.push({ id: 1, type: 'user', text: 'see a.png\n📎 file.png', localEchoTs: Date.now() });

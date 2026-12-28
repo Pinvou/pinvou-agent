@@ -6922,6 +6922,20 @@
     return Boolean(left.operation_id) && left.operation_id === right.operation_id;
   }
 
+  // Freshness policy for a same-wait pair (strict identity or the op-less
+  // fallback below): the two rows are the same wait at different retry
+  // attempts, whichever side is newer. Keep the newer-attempt copy; when it
+  // is the cached one, graft the persisted recoveryTurnId (backend
+  // namespace) onto it so later closure checks keep matching the timeline.
+  // On an attempt tie the persisted copy wins: it is the reconstruction from
+  // the authoritative timeline. Strict pairs share this policy too — an
+  // explicit-operation retry advances the attempt and deadline on the SAME
+  // receipt identity, so the current persisted notice must not be discarded
+  // just because a stale cached copy matched first.
+  function isNewerPersistedRecoveryReceipt(left, right) {
+    return (Number(right.attempt) || 0) >= (Number(left.attempt) || 0);
+  }
+
   // Shared by web+tauriSessions: cached-live vs persisted-reconstruction
   // recovery-notice dedupe for the cold-reopen/cached-restore path. ONE body
   // in the shared base prevents the drift that let attempt progression render
@@ -6941,20 +6955,13 @@
         const existing = combined[index];
         const left = existing && existing.modelRecovery;
         if (!existing || !left || !right) continue;
-        if (isStrictDuplicateRecoveryPair(existing, item, helper)) {
+        // Same-wait pair (strict identity, or the op-less foreground fallback
+        // when no identity matches — see isOpLessForegroundPair): select by
+        // freshness with the shared policy above.
+        if (isStrictDuplicateRecoveryPair(existing, item, helper)
+            || isOpLessForegroundPair(left, right)) {
           duplicateAt = index;
-          break;
-        }
-        // Op-less foreground pair (see isOpLessForegroundPair): the two
-        // rows are the same wait at different retry attempts, whichever side
-        // is newer. Keep the newer-attempt copy; when it is the cached one,
-        // graft the persisted recoveryTurnId (backend namespace) onto it so
-        // later closure checks keep matching the timeline. On an attempt tie
-        // the persisted copy wins: it is the reconstruction from the
-        // authoritative timeline.
-        if (isOpLessForegroundPair(left, right)) {
-          duplicateAt = index;
-          keepPersisted = (Number(right.attempt) || 0) >= (Number(left.attempt) || 0);
+          keepPersisted = isNewerPersistedRecoveryReceipt(left, right);
           if (!keepPersisted && item.recoveryTurnId) {
             combined[duplicateAt] = { ...existing, recoveryTurnId: item.recoveryTurnId };
           }
