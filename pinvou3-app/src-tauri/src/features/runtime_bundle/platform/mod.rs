@@ -2861,40 +2861,41 @@ mod tests {
                 .join("a".repeat(64))
                 .join("site-packages");
             let base = serde_json::json!({"servers": {
-                "pptx": {"command": paths::python_command(), "url": null, "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script], "env": {"OTHER": "preserved"}},
+                "pptx": {"command": paths::python_command(), "url": null, "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script], "env": {"OTHER": "preserved", "PINVOU3_SESSION_ARTIFACTS": "/stale/preexisting"}},
                 "other": {"command": "other", "env": {"PINVOU3_SESSION_ARTIFACTS": "unchanged"}}
             }});
             std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
-            // pptx 现在与 gongwen 同走安装版本核验（pre-flag 脚本会静默忽略
-            // 会话参数）——fixture 必须先释放核验过的脚本。
+            // pptx 与 gongwen 同走安装版本核验——fixture 必须先释放核验过的脚本；
+            // 会话产物目录只写入 profile env，不再追加 argv 旗标。
             mcp_catalog::ensure_package_released("pptx").unwrap();
 
             let mut configs = Vec::new();
+            let mut destinations = Vec::new();
             for id in ["controlled-chat-a", "controlled-chat-b"] {
                 let profile = bundle.work_mode_mcp_config_path_for_session(id);
                 assert_ne!(profile, bundle.mcp_json);
                 let config: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
-                let args = config["servers"]["pptx"]["args"].as_array().unwrap();
                 assert_eq!(
-                    &args[..6],
-                    base["servers"]["pptx"]["args"].as_array().unwrap()
+                    config["servers"]["pptx"]["args"],
+                    base["servers"]["pptx"]["args"]
                 );
+                let env = config["servers"]["pptx"]["env"].as_object().unwrap();
+                assert_eq!(env["OTHER"], "preserved");
                 assert_eq!(
-                    args[6],
-                    format!(
-                        "--session-artifacts-dir={}",
-                        paths::session_artifacts_dir(id).display()
-                    )
+                    env["PINVOU3_SESSION_ARTIFACTS"],
+                    serde_json::json!(paths::session_artifacts_dir(id).to_str().unwrap())
                 );
-                assert_eq!(
-                    config["servers"]["pptx"]["env"],
-                    base["servers"]["pptx"]["env"]
+                assert_ne!(
+                    env["PINVOU3_SESSION_ARTIFACTS"],
+                    serde_json::json!(paths::default_session_artifacts_dir().to_str().unwrap())
                 );
+                destinations.push(env["PINVOU3_SESSION_ARTIFACTS"].clone());
                 assert_eq!(config["servers"]["other"], base["servers"]["other"]);
                 configs.push(profile);
             }
             assert_ne!(configs[0], configs[1]);
+            assert_ne!(destinations[0], destinations[1]);
             assert_eq!(
                 std::fs::read_to_string(&bundle.mcp_json).unwrap(),
                 base.to_string()
@@ -2907,10 +2908,15 @@ mod tests {
             let config: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(profile).unwrap()).unwrap();
             assert_eq!(
-                config["servers"]["pptx"]["args"][1],
-                format!(
-                    "--session-artifacts-dir={}",
-                    paths::session_artifacts_dir("controlled-chat-a").display()
+                config["servers"]["pptx"]["args"],
+                serde_json::json!([script])
+            );
+            assert_eq!(
+                config["servers"]["pptx"]["env"]["PINVOU3_SESSION_ARTIFACTS"],
+                serde_json::json!(
+                    paths::session_artifacts_dir("controlled-chat-a")
+                        .to_str()
+                        .unwrap()
                 )
             );
 
@@ -2925,7 +2931,7 @@ mod tests {
 
     /// 中断升级/手改留下的旧 `--session-artifacts-dir=` 必须被剥掉：带着它
     /// 进 profile 会把别的目录当本会话产物目录。剥掉后 6 参形状恢复可识别，
-    /// profile 里恰好只剩本会话的正确旗标（round-9 审 fail-open）。
+    /// profile 里不再保留任何 `--session-artifacts-dir` 旗标，只注入本会话 env。
     #[test]
     fn work_mcp_profile_strips_stale_session_artifacts_arg() {
         crate::platform::test_support::with_temp_home("pinvou3-work-pptx-stale-arg", || {
@@ -2941,6 +2947,7 @@ mod tests {
             let mut base = serde_json::json!({"servers": {
                 "pptx": {"command": paths::python_command(), "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script]}
             }});
+            let clean_args = base["servers"]["pptx"]["args"].clone();
             base["servers"]["pptx"]["args"] = serde_json::json!([
                 "-I",
                 "-S",
@@ -2956,19 +2963,17 @@ mod tests {
             assert_ne!(profile, bundle.mcp_json);
             let config: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
-            let args = config["servers"]["pptx"]["args"].as_array().unwrap();
-            assert_eq!(args.len(), 7, "stale arg stripped, correct one appended");
             assert_eq!(
-                args[6],
-                format!(
-                    "--session-artifacts-dir={}",
-                    paths::session_artifacts_dir("stale-arg-a").display()
-                )
+                config["servers"]["pptx"]["args"], clean_args,
+                "stale arg stripped and no session argv flag appended"
             );
-            assert!(
-                args.iter()
-                    .all(|arg| arg.as_str() != Some("/stale/other-session")),
-                "the stale directory must not survive into the profile"
+            assert_eq!(
+                config["servers"]["pptx"]["env"]["PINVOU3_SESSION_ARTIFACTS"],
+                serde_json::json!(
+                    paths::session_artifacts_dir("stale-arg-a")
+                        .to_str()
+                        .unwrap()
+                )
             );
         });
     }
@@ -3079,9 +3084,9 @@ mod tests {
         });
     }
 
-    /// pptx 现在与 gongwen 同走安装版本核验：盘上脚本与目录清单不符（陈旧
-    /// 部署）→ Err → base + 披露。pre-flag 脚本会静默忽略会话参数，所以
-    /// 「核验失败还追加旗标」等于无声的隔离丢失（round-9 审）。
+    /// pptx 与 gongwen 同走安装版本核验：盘上脚本与目录清单不符（陈旧
+    /// 部署）→ Err → base + 披露。核验失败绝不能注入会话 env 并放行未核验
+    /// 脚本（fail-closed 保持原样）。
     #[test]
     fn work_mcp_profile_rejects_stale_pptx_script_revision() {
         crate::platform::test_support::with_temp_home("pinvou3-work-pptx-stale-script", || {
@@ -3133,24 +3138,28 @@ mod tests {
             }}});
             std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
 
+            let mut destinations = Vec::new();
             for id in ["gongwen-remote-a", "gongwen-remote-b"] {
                 let profile = bundle.work_mode_mcp_config_path_for_session(id);
                 assert_ne!(profile, bundle.mcp_json);
                 let config: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(profile).unwrap()).unwrap();
-                let args = config["servers"]["gongwen"]["args"].as_array().unwrap();
                 assert_eq!(
-                    &args[..6],
-                    base["servers"]["gongwen"]["args"].as_array().unwrap()
+                    config["servers"]["gongwen"]["args"],
+                    base["servers"]["gongwen"]["args"]
                 );
+                let dest = &config["servers"]["gongwen"]["env"]["PINVOU3_SESSION_ARTIFACTS"];
                 assert_eq!(
-                    args[6],
-                    format!(
-                        "--session-artifacts-dir={}",
-                        paths::session_artifacts_dir(id).display()
-                    )
+                    dest,
+                    &serde_json::json!(paths::session_artifacts_dir(id).to_str().unwrap())
                 );
+                assert_ne!(
+                    dest,
+                    &serde_json::json!(paths::default_session_artifacts_dir().to_str().unwrap())
+                );
+                destinations.push(dest.clone());
             }
+            assert_ne!(destinations[0], destinations[1]);
             assert_eq!(
                 std::fs::read_to_string(&bundle.mcp_json).unwrap(),
                 base.to_string()
