@@ -96,67 +96,70 @@ assert.deepEqual(
 );
 {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pinvou-cdmcp-adapter-"));
-  const sourceDir = path.join(root, "build", "src");
-  const responsePath = path.join(sourceDir, "McpResponse.js");
-  fs.mkdirSync(sourceDir, { recursive: true });
-  const originalSource = [
-    "function createStructuredPage(mcpPage) {",
-    "    const entry = {",
-    "        id: mcpPage.id,",
-    "        url: mcpPage.url(),",
-    "    };",
-    "}",
-  ].join("\n");
-  const adaptedSource = originalSource.replace(
-    "        id: mcpPage.id,\n        url: mcpPage.url(),",
-    "        id: mcpPage.id,\n        target_id: mcpPage.targetId,\n        url: mcpPage.url(),",
-  );
-  const fixtureSha256 = crypto.createHash("sha256").update(adaptedSource).digest("hex");
-  fs.writeFileSync(responsePath, originalSource);
-  applyTargetIdAdapter(root, { expectedSha256: fixtureSha256 });
-  applyTargetIdAdapter(root, { expectedSha256: fixtureSha256 }); // idempotent rebuild
-  const adapted = fs.readFileSync(responsePath, "utf8");
-  assert.equal(adapted, adaptedSource);
-  assert.equal(
-    adapted.split("target_id: mcpPage.targetId").length - 1,
-    1,
-  );
-  assert.equal(
-    assertTargetIdAdapterIntegrity(root, { expectedSha256: fixtureSha256 }),
-    fixtureSha256,
-  );
+  try {
+    const sourceDir = path.join(root, "build", "src");
+    const responsePath = path.join(sourceDir, "McpResponse.js");
+    fs.mkdirSync(sourceDir, { recursive: true });
+    const originalSource = [
+      "function createStructuredPage(mcpPage) {",
+      "    const entry = {",
+      "        id: mcpPage.id,",
+      "        url: mcpPage.url(),",
+      "    };",
+      "}",
+    ].join("\n");
+    const adaptedSource = originalSource.replace(
+      "        id: mcpPage.id,\n        url: mcpPage.url(),",
+      "        id: mcpPage.id,\n        target_id: mcpPage.targetId,\n        url: mcpPage.url(),",
+    );
+    const fixtureSha256 = crypto.createHash("sha256").update(adaptedSource).digest("hex");
+    fs.writeFileSync(responsePath, originalSource);
+    applyTargetIdAdapter(root, { expectedSha256: fixtureSha256 });
+    applyTargetIdAdapter(root, { expectedSha256: fixtureSha256 }); // idempotent rebuild
+    const adapted = fs.readFileSync(responsePath, "utf8");
+    assert.equal(adapted, adaptedSource);
+    assert.equal(
+      adapted.split("target_id: mcpPage.targetId").length - 1,
+      1,
+    );
+    assert.equal(
+      assertTargetIdAdapterIntegrity(root, { expectedSha256: fixtureSha256 }),
+      fixtureSha256,
+    );
 
-  const entry = path.join(sourceDir, "bin", "chrome-devtools-mcp.js");
-  fs.mkdirSync(path.dirname(entry), { recursive: true });
-  fs.writeFileSync(entry, "// fixture");
-  fs.writeFileSync(path.join(root, "catalog-shim.json"), "{}");
-  const fixtureMarker = expectedMarker(fixtureSha256);
-  fs.writeFileSync(
-    path.join(root, ".vendor-version.json"),
-    JSON.stringify(fixtureMarker, null, 2),
-  );
-  assert.equal(isPreparedRoot(root, fixtureMarker), true);
+    const entry = path.join(sourceDir, "bin", "chrome-devtools-mcp.js");
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.writeFileSync(entry, "// fixture");
+    fs.writeFileSync(path.join(root, "catalog-shim.json"), "{}");
+    const fixtureMarker = expectedMarker(fixtureSha256);
+    fs.writeFileSync(
+      path.join(root, ".vendor-version.json"),
+      JSON.stringify(fixtureMarker, null, 2),
+    );
+    assert.equal(isPreparedRoot(root, fixtureMarker), true);
 
-  fs.appendFileSync(responsePath, "\n// unexpected mutation");
-  assert.throws(
-    () => assertTargetIdAdapterIntegrity(root, { expectedSha256: fixtureSha256 }),
-    /SHA-256 mismatch/,
-  );
-  assert.equal(isPreparedRoot(root, fixtureMarker), false);
+    fs.appendFileSync(responsePath, "\n// unexpected mutation");
+    assert.throws(
+      () => assertTargetIdAdapterIntegrity(root, { expectedSha256: fixtureSha256 }),
+      /SHA-256 mismatch/,
+    );
+    assert.equal(isPreparedRoot(root, fixtureMarker), false);
 
-  fs.writeFileSync(responsePath, adaptedSource);
-  fs.writeFileSync(
-    path.join(root, ".vendor-version.json"),
-    JSON.stringify({ ...fixtureMarker, responseSha256: "0".repeat(64) }, null, 2),
-  );
-  assert.equal(isPreparedRoot(root, fixtureMarker), false);
+    fs.writeFileSync(responsePath, adaptedSource);
+    fs.writeFileSync(
+      path.join(root, ".vendor-version.json"),
+      JSON.stringify({ ...fixtureMarker, responseSha256: "0".repeat(64) }, null, 2),
+    );
+    assert.equal(isPreparedRoot(root, fixtureMarker), false);
 
-  fs.writeFileSync(responsePath, "// upstream drift");
-  assert.throws(
-    () => applyTargetIdAdapter(root, { expectedSha256: fixtureSha256 }),
-    /adapter anchor state/,
-  );
-  fs.rmSync(root, { recursive: true, force: true });
+    fs.writeFileSync(responsePath, "// upstream drift");
+    assert.throws(
+      () => applyTargetIdAdapter(root, { expectedSha256: fixtureSha256 }),
+      /adapter anchor state/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 }
 
 // Hermeticity stub for the linux/default-architecture fixtures: without it
@@ -599,6 +602,18 @@ assert.deepEqual(
   [devStagingSpec],
   "bare tokens after a multi-value flag are its VALUES — the config behind the run still loads upstream",
 );
+for (const loneDashArgv of [
+  ["dev", "-f", "-", "--config", "lone-dash.conf.json"],
+  ["dev", "-f", "-", "extra-feature", "--config=lone-dash.conf.json"],
+  ["dev", "--features", "-", "-c", "lone-dash.conf.json"],
+  ["dev", "-f", "-", "runner-word", "--config", "lone-dash.conf.json"],
+]) {
+  assert.deepEqual(
+    configSpecs(loneDashArgv),
+    ["lone-dash.conf.json"],
+    `clap consumes a lone "-" (and following non-dash words) as -f values, so --config still loads: ${loneDashArgv}`,
+  );
+}
 assert.equal(
   usesValidatedNsisStaging(["dev", "--no-watch", "build", "-c", devStagingSpec]),
   false,
@@ -1447,124 +1462,115 @@ assert.deepEqual(
   { PINVOU_TEST_ENV: "kept" },
   "packaged Windows builds must resolve chrome-devtools-mcp only from the app resource directory",
 );
-let tauriInvocation = null;
-const tauriLogs = [];
-const fakeTauriChild = new EventEmitter();
-fakeTauriChild.pid = 4242;
-let currentTime = 0;
-let heartbeatCallback = null;
-let heartbeatCleared = false;
-let heartbeatUnrefed = false;
-const tauriResult = runTauri(["build"], {
-  environment: { PINVOU_TEST_ENV: "kept" },
-  spawnChild: (command, args, options) => {
-    tauriInvocation = { command, args, options };
-    return fakeTauriChild;
-  },
-  heartbeatIntervalMs: 60_000,
-  now: () => currentTime,
-  log: (message) => tauriLogs.push(message),
-  setIntervalFn: (callback, interval) => {
-    assert.equal(interval, 60_000);
-    heartbeatCallback = callback;
-    return {
-      unref() {
-        heartbeatUnrefed = true;
-      },
-    };
-  },
-  clearIntervalFn: () => {
-    heartbeatCleared = true;
-  },
-});
-assert.equal(tauriInvocation.command, process.execPath);
-assert.match(tauriInvocation.args[0], /@tauri-apps[\\/]cli[\\/]tauri\.js$/);
-assert.equal(tauriInvocation.args[1], "build");
-assert.equal(tauriInvocation.options.env[WRAPPER_ENV], "1");
-assert.equal(tauriInvocation.options.env.PINVOU_TEST_ENV, "kept");
-const ortEnvironment = tauriRuntimeEnvironment(
-  { onnxRuntimeDylib: "C:\\runtime\\onnxruntime.dll" },
-  { PINVOU_TEST_ENV: "kept" },
-);
-assert.equal(ortEnvironment.PINVOU_TEST_ENV, "kept");
-assert.equal(ortEnvironment.ORT_DYLIB_PATH, "C:\\runtime\\onnxruntime.dll");
-assert.match(tauriLogs[0], /pid=4242, phase=build/);
-currentTime = 61_000;
-heartbeatCallback();
-assert.match(tauriLogs[1], /phase=build, elapsed=1m 1s/);
-fakeTauriChild.emit("exit", 0, null);
-assert.equal(
-  heartbeatCleared,
-  true,
-  "the heartbeat must stop once the Tauri CLI exits",
-);
-assert.equal(
-  heartbeatUnrefed,
-  true,
-  "the heartbeat timer must be unrefed so it cannot keep the build process alive",
-);
-assert.match(tauriLogs[2], /phase=build, elapsed=1m 1s, exit=0/);
-// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；then/catch 承担退出码与错误兜底语义
-tauriResult.then(
-  (exitCode) => assert.equal(exitCode, 0),
-  (error) => {
-    console.error(error);
-    process.exitCode = 1;
-  },
-);
+const { test: runTauriTest } = require("node:test");
 
-// dev 运行必须报告自己的阶段,而不是落进泛化的 "command" 标签。
-const devLogs = [];
-const devChild = new EventEmitter();
-devChild.pid = 4243;
-const devResult = runTauri(["dev"], {
-  environment: {},
-  spawnChild: () => devChild,
-  heartbeatIntervalMs: 0,
-  log: (message) => devLogs.push(message),
+runTauriTest("runTauri resolves 0 and stops its heartbeat on child exit 0", async () => {
+  let tauriInvocation = null;
+  const tauriLogs = [];
+  const fakeTauriChild = new EventEmitter();
+  fakeTauriChild.pid = 4242;
+  let currentTime = 0;
+  let heartbeatCallback = null;
+  let heartbeatCleared = false;
+  let heartbeatUnrefed = false;
+  const tauriResult = runTauri(["build"], {
+    environment: { PINVOU_TEST_ENV: "kept" },
+    spawnChild: (command, args, options) => {
+      tauriInvocation = { command, args, options };
+      return fakeTauriChild;
+    },
+    heartbeatIntervalMs: 60_000,
+    now: () => currentTime,
+    log: (message) => tauriLogs.push(message),
+    setIntervalFn: (callback, interval) => {
+      assert.equal(interval, 60_000);
+      heartbeatCallback = callback;
+      return {
+        unref() {
+          heartbeatUnrefed = true;
+        },
+      };
+    },
+    clearIntervalFn: () => {
+      heartbeatCleared = true;
+    },
+  });
+  assert.equal(tauriInvocation.command, process.execPath);
+  assert.match(tauriInvocation.args[0], /@tauri-apps[\\/]cli[\\/]tauri\.js$/);
+  assert.equal(tauriInvocation.args[1], "build");
+  assert.equal(tauriInvocation.options.env[WRAPPER_ENV], "1");
+  assert.equal(tauriInvocation.options.env.PINVOU_TEST_ENV, "kept");
+  const ortEnvironment = tauriRuntimeEnvironment(
+    { onnxRuntimeDylib: "C:\\runtime\\onnxruntime.dll" },
+    { PINVOU_TEST_ENV: "kept" },
+  );
+  assert.equal(ortEnvironment.PINVOU_TEST_ENV, "kept");
+  assert.equal(ortEnvironment.ORT_DYLIB_PATH, "C:\\runtime\\onnxruntime.dll");
+  assert.match(tauriLogs[0], /pid=4242, phase=build/);
+  currentTime = 61_000;
+  heartbeatCallback();
+  assert.match(tauriLogs[1], /phase=build, elapsed=1m 1s/);
+  fakeTauriChild.emit("exit", 0, null);
+  assert.equal(
+    heartbeatCleared,
+    true,
+    "the heartbeat must stop once the Tauri CLI exits",
+  );
+  assert.equal(
+    heartbeatUnrefed,
+    true,
+    "the heartbeat timer must be unrefed so it cannot keep the build process alive",
+  );
+  assert.match(tauriLogs[2], /phase=build, elapsed=1m 1s, exit=0/);
+  assert.equal(await tauriResult, 0);
 });
-assert.match(devLogs[0], /pid=4243, phase=dev/);
-devChild.emit("exit", 0, null);
-assert.match(devLogs[1], /phase=dev, elapsed=0s, exit=0/);
-// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；then/catch 承担退出码与错误兜底语义
-devResult.then(
-  (exitCode) => assert.equal(exitCode, 0),
-  (error) => {
-    console.error(error);
-    process.exitCode = 1;
-  },
-);
+
+runTauriTest("runTauri reports the dev phase and resolves 0 on dev exit 0", async () => {
+  const devLogs = [];
+  const devChild = new EventEmitter();
+  devChild.pid = 4243;
+  const devResult = runTauri(["dev"], {
+    environment: {},
+    spawnChild: () => devChild,
+    heartbeatIntervalMs: 0,
+    log: (message) => devLogs.push(message),
+  });
+  assert.match(devLogs[0], /pid=4243, phase=dev/);
+  devChild.emit("exit", 0, null);
+  assert.match(devLogs[1], /phase=dev, elapsed=0s, exit=0/);
+  assert.equal(await devResult, 0);
+});
 
 // 非零退出码必须原样穿透 runTauri 的 Promise（round-7 补钉）：此前两个
 // fake child 都只发 exit(0, null)，把解析恒定成 0 的变异整个套件照绿——
 // 而 main() 恰好用这个解析值写 process.exitCode，丢掉子进程退出码会把
 // 失败的构建当成绿色 CI 交付。main() 的接线已在
 // windows_rust_toolchain_contract 里钉过语句；这里钉的是值本身。
-const failingLogs = [];
-const failingChild = new EventEmitter();
-failingChild.pid = 4244;
-const failingResult = runTauri(["build"], {
-  environment: {},
-  spawnChild: () => failingChild,
-  heartbeatIntervalMs: 0,
-  log: (message) => failingLogs.push(message),
+// Awaited inside node:test (like the signal/error cases below) so a mutant
+// fails an attributed assertion with exit 1, never a post-test rejection.
+runTauriTest("runTauri passes a non-zero child exit code 3 through unchanged", async () => {
+  const failingLogs = [];
+  const failingChild = new EventEmitter();
+  failingChild.pid = 4244;
+  const failingResult = runTauri(["build"], {
+    environment: {},
+    spawnChild: () => failingChild,
+    heartbeatIntervalMs: 0,
+    log: (message) => failingLogs.push(message),
+  });
+  failingChild.emit("exit", 3, null);
+  assert.match(failingLogs[1], /phase=build, elapsed=0s, exit=3/);
+  assert.equal(
+    await failingResult,
+    3,
+    "a non-zero child exit must resolve through runTauri unchanged",
+  );
 });
-failingChild.emit("exit", 3, null);
-assert.match(failingLogs[1], /phase=build, elapsed=0s, exit=3/);
-// eslint-disable-next-line unicorn/prefer-top-level-await -- CommonJS 脚本直跑（package.json 无 type:module），无法使用顶层 await；then/catch 承担退出码与错误兜底语义
-failingResult.then(
-  (exitCode) => assert.equal(exitCode, 3, "a non-zero child exit must resolve through runTauri unchanged"),
-  (error) => {
-    console.error(error);
-    process.exitCode = 1;
-  },
-);
 
 // Signal and spawn-error exit paths: main() writes runTauri's resolved value to
 // process.exitCode, so `signal` resolving 0 or `error` resolving 0 turns a
 // SIGKILL'd / unspawnable CLI into a green build. Pinned with async node:test
 // cases (awaited by the runner under both `node --test` and direct `node`).
-const { test: runTauriTest } = require("node:test");
 runTauriTest("runTauri resolves 1 (never 0) when the child exits via signal", async () => {
   for (const signal of ["SIGTERM", "SIGKILL"]) {
     const child = new EventEmitter();
@@ -1952,702 +1958,744 @@ if (fs.existsSync(generatedRuntimeConfig)) {
 // refuses instead of falling back to the legacy double-staging path.
 
 const NSIS_STAGING_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "pinvou-nsis-stage-"));
-const NSIS_TAURI_ROOT = path.join(NSIS_STAGING_ROOT, "src-tauri");
-const NSIS_STAGING_SPEC =
-  "src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json";
-const NSIS_HOOKS_REFERENCE = "target/release/nsis-stage/installer-hooks.nsh";
-
-/**
- * Materialize a complete NSIS staging tree under `NSIS_TAURI_ROOT`.
- * @param {object} [overrides] Fields to change from the valid baseline.
- * @returns {void}
- */
-function writeNsisStaging(overrides = {}) {
-  const stagingRoot = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage");
-  const resourcesRoot = path.join(stagingRoot, "resources");
-  fs.rmSync(path.join(NSIS_TAURI_ROOT, "target"), { recursive: true, force: true });
-  const files = overrides.files ?? ["runtime/node/node.exe", "runtime/node/npm-cli.js"];
-  fs.mkdirSync(path.join(resourcesRoot, "runtime", "node"), { recursive: true });
-  for (const file of files) {
-    const target = path.join(resourcesRoot, ...file.split("/"));
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, "staged");
-  }
-  fs.mkdirSync(path.join(NSIS_TAURI_ROOT, "target", "release"), { recursive: true });
-  fs.writeFileSync(path.join(NSIS_TAURI_ROOT, "target", "release", "pinvou3-tauri.exe"), "exe");
-  fs.writeFileSync(path.join(stagingRoot, "installer-hooks.nsh"), "; hooks");
-  const vcRedist = path.join(
-    NSIS_TAURI_ROOT,
-    "target",
-    "windows-runtime",
-    "nsis",
-    "vc_redist",
-    "VC_redist.x64.exe",
-  );
-  fs.mkdirSync(path.dirname(vcRedist), { recursive: true });
-  fs.writeFileSync(vcRedist, "vc");
-  const source = overrides.source ?? "target/windows-runtime/node/";
-  fs.writeFileSync(
-    path.join(stagingRoot, "manifest.json"),
-    JSON.stringify({
-      schemaVersion: overrides.schemaVersion ?? 3,
-      installerHooks: overrides.manifestHooks ?? NSIS_HOOKS_REFERENCE,
-      files,
-      mappings: [{ source, destination: "runtime/node", files: overrides.mappingFiles ?? files }],
-    }),
-  );
-  fs.writeFileSync(
-    path.join(stagingRoot, "tauri.nsis-stage.conf.json"),
-    JSON.stringify({
-      bundle: {
-        resources: overrides.resources ?? { [source]: null },
-        windows: { nsis: { installerHooks: overrides.configHooks ?? NSIS_HOOKS_REFERENCE } },
-      },
-    }),
-  );
-}
-
-const stagingArgv = ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC];
-
-writeNsisStaging();
-assert.equal(
-  usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
-  true,
-  "a complete, consistent staging must take the validated-staging skip path",
-);
-assert.doesNotThrow(() => assertValidatedNsisStaging({ tauriRoot: NSIS_TAURI_ROOT }));
-
-const stagingMutations = [
-  ["the staging manifest is missing", () => fs.rmSync(
-    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "manifest.json"),
-  )],
-  // Round 10: the required-path checklist has one row per file — deleting
-  // the release executable or the installer hooks file used to escape the
-  // mutation matrix (nothing else stats those two), so a refactor that
-  // dropped a required-path entry shipped the skip path with the file gone.
-  ["the release executable is missing", () => fs.rmSync(
-    path.join(NSIS_TAURI_ROOT, "target", "release", "pinvou3-tauri.exe"),
-  )],
-  ["the installer hooks file is missing", () => fs.rmSync(
-    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "installer-hooks.nsh"),
-  )],
-  // Round 10: the parse-refusal branches were never executed (the deletion
-  // rows above hit the presence check first) — a refactor of the JSON catch
-  // legs to a silent fallback would have stayed green.
-  ["the staging manifest is corrupt JSON", () => fs.writeFileSync(
-    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "manifest.json"),
-    "{not json",
-  )],
-  ["the staging config is corrupt JSON", () => fs.writeFileSync(
-    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json"),
-    "{not json",
-  )],
-  // Round 10: the config's resource-key set must exactly match the manifest's
-  // mapping sources — the overrides knob existed but no row ever varied it,
-  // so the declaredSources≠mappedSources refusal leg never executed.
-  ["the staging config nulls a source the manifest never mapped", () => writeNsisStaging({
-    resources: { "other/": null },
-  })],
-  ["the staged file set no longer matches the manifest", () => fs.writeFileSync(
-    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "extra.dll"),
-    "staged",
-  )],
-  ["the VC++ redistributable is missing", () => fs.rmSync(
-    path.join(NSIS_TAURI_ROOT, "target", "windows-runtime", "nsis", "vc_redist", "VC_redist.x64.exe"),
-  )],
-  ["the staging config re-adds a resource mapping", () => writeNsisStaging({
-    resources: { "target/windows-runtime/node/": "runtime/node" },
-  })],
-  ["the staging manifest schema is outdated", () => writeNsisStaging({ schemaVersion: 2 })],
-  ["the installer hooks reference drifted", () => writeNsisStaging({ configHooks: "target/release/other.nsh" })],
-  // Round 9: the manifest-side hooks reference is a separate leg from the
-  // config-side one above — removing only the manifest check (a `false`
-  // mutant at the `manifest.installerHooks` comparison) used to pass the
-  // whole suite silently.
-  ["the staging manifest's installer hooks reference drifted", () => writeNsisStaging({
-    manifestHooks: "target/release/other.nsh",
-  })],
-  // Round 9: the manifest's mapping inventory must exactly cover its file
-  // list — removing only that internal-consistency comparison (a mutant at
-  // the sameStringList(expectedFiles, mappedFiles) call) used to pass, and
-  // no other leg reads the mappings.
-  ["the staging manifest's mappings do not cover the staged file set", () => writeNsisStaging({
-    mappingFiles: ["runtime/node/node.exe"],
-  })],
-  ["the staging config carries keys outside the ps1 shape", () => {
-    const configPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json");
-    const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
-    config.bundle.targets = ["nsis", "msi"];
-    fs.writeFileSync(configPath, JSON.stringify(config));
-  }],
-  // The symlink mutation needs filesystem privilege; a host without it
-  // cannot stage the fixture, so the leg skips loudly below (the probe runs
-  // before the loop) instead of running its refusal assertion against the
-  // (valid) unmutated tree and false-failing — the same posture as the
-  // alias fixtures further down.
-  ["the staged tree carries a symlink", () => fs.symlinkSync(
-    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "node.exe"),
-    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "link.dll"),
-  ), { needsSymlinkPrivilege: true }],
-  // Round 10: the six required-path presence checks must follow no symlinks
-  // — a symlinked hooks file passed the presence probe (stat follows) while
-  // the reads below it went outside the staging tree. lstat fails both the
-  // isFile/isDirectory probes for a link, so the refusal fires.
-  ["a required staging path is a symlink", () => {
-    const hooksPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "installer-hooks.nsh");
-    fs.rmSync(hooksPath);
-    fs.symlinkSync(path.join(NSIS_TAURI_ROOT, "outside-hooks.nsh"), hooksPath, "file");
-    fs.writeFileSync(path.join(NSIS_TAURI_ROOT, "outside-hooks.nsh"), "; outside");
-  }, { needsSymlinkPrivilege: true }],
-];
-// Privilege probe for the symlink mutation leg.
-let symlinkPrivilege = true;
 try {
-  const probePath = path.join(NSIS_STAGING_ROOT, "symlink-privilege-probe");
-  fs.symlinkSync("probe-target", probePath, "file");
-  fs.rmSync(probePath);
-} catch {
-  symlinkPrivilege = false;
-  console.log("    # skipped: symlink privilege unavailable; the staged-symlink mutation leg cannot run");
-}
-for (const [label, mutate, { needsSymlinkPrivilege = false } = {}] of stagingMutations) {
-  if (needsSymlinkPrivilege && !symlinkPrivilege) continue;
+  const NSIS_TAURI_ROOT = path.join(NSIS_STAGING_ROOT, "src-tauri");
+  const NSIS_STAGING_SPEC =
+    "src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json";
+  const NSIS_HOOKS_REFERENCE = "target/release/nsis-stage/installer-hooks.nsh";
+
+  /**
+   * Materialize a complete NSIS staging tree under `NSIS_TAURI_ROOT`.
+   * @param {object} [overrides] Fields to change from the valid baseline.
+   * @returns {void}
+   */
+  function writeNsisStaging(overrides = {}) {
+    const stagingRoot = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage");
+    const resourcesRoot = path.join(stagingRoot, "resources");
+    fs.rmSync(path.join(NSIS_TAURI_ROOT, "target"), { recursive: true, force: true });
+    const files = overrides.files ?? ["runtime/node/node.exe", "runtime/node/npm-cli.js"];
+    fs.mkdirSync(path.join(resourcesRoot, "runtime", "node"), { recursive: true });
+    for (const file of files) {
+      const target = path.join(resourcesRoot, ...file.split("/"));
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, "staged");
+    }
+    fs.mkdirSync(path.join(NSIS_TAURI_ROOT, "target", "release"), { recursive: true });
+    fs.writeFileSync(path.join(NSIS_TAURI_ROOT, "target", "release", "pinvou3-tauri.exe"), "exe");
+    fs.writeFileSync(path.join(stagingRoot, "installer-hooks.nsh"), "; hooks");
+    const vcRedist = path.join(
+      NSIS_TAURI_ROOT,
+      "target",
+      "windows-runtime",
+      "nsis",
+      "vc_redist",
+      "VC_redist.x64.exe",
+    );
+    fs.mkdirSync(path.dirname(vcRedist), { recursive: true });
+    fs.writeFileSync(vcRedist, "vc");
+    const source = overrides.source ?? "target/windows-runtime/node/";
+    fs.writeFileSync(
+      path.join(stagingRoot, "manifest.json"),
+      JSON.stringify({
+        schemaVersion: overrides.schemaVersion ?? 3,
+        installerHooks: overrides.manifestHooks ?? NSIS_HOOKS_REFERENCE,
+        files,
+        mappings: [{ source, destination: "runtime/node", files: overrides.mappingFiles ?? files }],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(stagingRoot, "tauri.nsis-stage.conf.json"),
+      JSON.stringify({
+        bundle: {
+          resources: overrides.resources ?? { [source]: null },
+          windows: { nsis: { installerHooks: overrides.configHooks ?? NSIS_HOOKS_REFERENCE } },
+        },
+      }),
+    );
+  }
+
+  const stagingArgv = ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC];
+
   writeNsisStaging();
-  mutate();
-  assert.throws(
-    () => usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
-    /Refusing to skip Windows runtime staging/u,
-    `the gate must refuse when ${label}`,
+  assert.equal(
+    usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
+    true,
+    "a complete, consistent staging must take the validated-staging skip path",
   );
-}
+  assert.doesNotThrow(() => assertValidatedNsisStaging({ tauriRoot: NSIS_TAURI_ROOT }));
 
-// Round 9: the suffix match is case-insensitive by contract (the JSDoc
-// states it; win32 filenames are case-preserving), so an UPPER-case decoy
-// spelling must still ENGAGE the gate — and then be refused by the identity
-// loop, because the CLI would open that different file. Dropping the
-// toLowerCase used to pass the whole suite silently, letting an upper-case
-// decoy ride the legacy path.
-// A case-variant sibling coexists on case-sensitive volumes and clobbers the
-// first file on case-insensitive ones (APFS default). When the decoy IS the
-// staged file there is no separate identity to compare, so the gate refuses
-// on the (empty) bundle content instead — the pin still proves the
-// case-insensitive suffix spelling ENGAGES the gate on every filesystem.
-const caseProbeDir = fs.mkdtempSync(path.join(os.tmpdir(), "nsis-stage-case-probe-"));
-fs.writeFileSync(path.join(caseProbeDir, "probe"), "lower");
-fs.writeFileSync(path.join(caseProbeDir, "PROBE"), "upper");
-const caseInsensitive = fs.readFileSync(path.join(caseProbeDir, "probe"), "utf8") === "upper";
-fs.rmSync(caseProbeDir, { recursive: true, force: true });
-
-writeNsisStaging();
-const upperDecoyPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "TAURI.NSIS-STAGE.CONF.JSON");
-fs.writeFileSync(upperDecoyPath, JSON.stringify({ bundle: {} }));
-assert.throws(
-  () => usesValidatedNsisStaging(
-    ["bundle", "--bundles", "nsis", "--config", upperDecoyPath],
-    { tauriRoot: NSIS_TAURI_ROOT },
-  ),
-  caseInsensitive ? /Refusing to skip Windows runtime staging/u : /is not the\s+NSIS staging config/u,
-  "an upper-case suffix decoy must engage the gate and be refused",
-);
-// On case-insensitive volumes the decoy overwrote the staged config's
-// content, so restage before the canonical leg (a no-op rewrite elsewhere).
-writeNsisStaging();
-assert.equal(
-  usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
-  true,
-  "the canonical staging must still pass after the decoy probes",
-);
-
-// The walk's own refusal messages are part of the pipeline's contract: the
-// symlink refusal is the only symlink refusal in the staging pipeline, and
-// round 8 added the non-regular refusal (a name-consistent FIFO used to
-// pass the any-non-directory-is-a-file push; makensis ships the tree with
-// `File /a /r` and would block forever reading a writer-less FIFO). Pin
-// both by message, not just by the generic refusal prefix. The FIFO leg
-// needs an EFFECTIVE mkfifo — Git-for-Windows ships one whose FIFO is not
-// Node-visible, so the probe requires `lstat().isFIFO()` (the pet suite's
-// effectivity precedent) and skips loudly without one.
-let fifoEffective;
-{
-  const { spawnSync } = require("node:child_process");
-  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pinvou-fifo-probe-"));
-  const probePath = path.join(probeDir, "probe");
-  const probe = spawnSync("mkfifo", [probePath], { timeout: 10_000 });
+  const stagingMutations = [
+    ["the staging manifest is missing", () => fs.rmSync(
+      path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "manifest.json"),
+    )],
+    // Round 10: the required-path checklist has one row per file — deleting
+    // the release executable or the installer hooks file used to escape the
+    // mutation matrix (nothing else stats those two), so a refactor that
+    // dropped a required-path entry shipped the skip path with the file gone.
+    ["the release executable is missing", () => fs.rmSync(
+      path.join(NSIS_TAURI_ROOT, "target", "release", "pinvou3-tauri.exe"),
+    )],
+    ["the installer hooks file is missing", () => fs.rmSync(
+      path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "installer-hooks.nsh"),
+    )],
+    // Round 10: the parse-refusal branches were never executed (the deletion
+    // rows above hit the presence check first) — a refactor of the JSON catch
+    // legs to a silent fallback would have stayed green.
+    ["the staging manifest is corrupt JSON", () => fs.writeFileSync(
+      path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "manifest.json"),
+      "{not json",
+    )],
+    ["the staging config is corrupt JSON", () => fs.writeFileSync(
+      path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json"),
+      "{not json",
+    )],
+    // Round 10: the config's resource-key set must exactly match the manifest's
+    // mapping sources — the overrides knob existed but no row ever varied it,
+    // so the declaredSources≠mappedSources refusal leg never executed.
+    ["the staging config nulls a source the manifest never mapped", () => writeNsisStaging({
+      resources: { "other/": null },
+    })],
+    ["the staged file set no longer matches the manifest", () => fs.writeFileSync(
+      path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "extra.dll"),
+      "staged",
+    )],
+    ["the VC++ redistributable is missing", () => fs.rmSync(
+      path.join(NSIS_TAURI_ROOT, "target", "windows-runtime", "nsis", "vc_redist", "VC_redist.x64.exe"),
+    )],
+    ["the staging config re-adds a resource mapping", () => writeNsisStaging({
+      resources: { "target/windows-runtime/node/": "runtime/node" },
+    })],
+    ["the staging manifest schema is outdated", () => writeNsisStaging({ schemaVersion: 2 })],
+    ["the installer hooks reference drifted", () => writeNsisStaging({ configHooks: "target/release/other.nsh" })],
+    // Round 9: the manifest-side hooks reference is a separate leg from the
+    // config-side one above — removing only the manifest check (a `false`
+    // mutant at the `manifest.installerHooks` comparison) used to pass the
+    // whole suite silently.
+    ["the staging manifest's installer hooks reference drifted", () => writeNsisStaging({
+      manifestHooks: "target/release/other.nsh",
+    })],
+    // Round 9: the manifest's mapping inventory must exactly cover its file
+    // list — removing only that internal-consistency comparison (a mutant at
+    // the sameStringList(expectedFiles, mappedFiles) call) used to pass, and
+    // no other leg reads the mappings.
+    ["the staging manifest's mappings do not cover the staged file set", () => writeNsisStaging({
+      mappingFiles: ["runtime/node/node.exe"],
+    })],
+    ["the staging config carries keys outside the ps1 shape", () => {
+      const configPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json");
+      const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      config.bundle.targets = ["nsis", "msi"];
+      fs.writeFileSync(configPath, JSON.stringify(config));
+    }],
+    // The symlink mutation needs filesystem privilege; a host without it
+    // cannot stage the fixture, so the leg skips loudly below (the probe runs
+    // before the loop) instead of running its refusal assertion against the
+    // (valid) unmutated tree and false-failing — the same posture as the
+    // alias fixtures further down.
+    ["the staged tree carries a symlink", () => fs.symlinkSync(
+      path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "node.exe"),
+      path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "link.dll"),
+    ), { needsSymlinkPrivilege: true }],
+    // Round 10: the six required-path presence checks must follow no symlinks
+    // — a symlinked hooks file passed the presence probe (stat follows) while
+    // the reads below it went outside the staging tree. lstat fails both the
+    // isFile/isDirectory probes for a link, so the refusal fires.
+    ["a required staging path is a symlink", () => {
+      const hooksPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "installer-hooks.nsh");
+      fs.rmSync(hooksPath);
+      fs.symlinkSync(path.join(NSIS_TAURI_ROOT, "outside-hooks.nsh"), hooksPath, "file");
+      fs.writeFileSync(path.join(NSIS_TAURI_ROOT, "outside-hooks.nsh"), "; outside");
+    }, { needsSymlinkPrivilege: true }],
+  ];
+  // Privilege probe for the symlink mutation leg.
+  let symlinkPrivilege = true;
   try {
-    fifoEffective = probe.status === 0 && fs.lstatSync(probePath).isFIFO();
+    const probePath = path.join(NSIS_STAGING_ROOT, "symlink-privilege-probe");
+    fs.symlinkSync("probe-target", probePath, "file");
+    fs.rmSync(probePath);
   } catch {
-    fifoEffective = false;
+    symlinkPrivilege = false;
+    console.log("    # skipped: symlink privilege unavailable; the staged-symlink mutation leg cannot run");
   }
-  fs.rmSync(probeDir, { recursive: true, force: true });
-  if (!fifoEffective) {
-    console.log("    # skipped: no effective mkfifo; the staged-FIFO message leg cannot run");
-  }
-}
-if (symlinkPrivilege) {
-  writeNsisStaging();
-  fs.symlinkSync(
-    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "node.exe"),
-    path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "link.dll"),
-  );
-  assert.throws(
-    () => usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
-    /unexpected symlink in the staged tree/u,
-    "the walk's symlink refusal must carry its own message",
-  );
-}
-if (fifoEffective) {
-  writeNsisStaging();
-  const { spawnSync } = require("node:child_process");
-  const fifoPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "pipe.fifo");
-  const made = spawnSync("mkfifo", [fifoPath], { timeout: 10_000 });
-  if (made.status === 0 && fs.lstatSync(fifoPath).isFIFO()) {
+  for (const [label, mutate, { needsSymlinkPrivilege = false } = {}] of stagingMutations) {
+    if (needsSymlinkPrivilege && !symlinkPrivilege) continue;
+    writeNsisStaging();
+    mutate();
     assert.throws(
       () => usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
-      /unexpected non-regular staged entry/u,
-      "the walk must refuse a name-consistent FIFO with its own message",
+      /Refusing to skip Windows runtime staging/u,
+      `the gate must refuse when ${label}`,
     );
-  } else {
-    console.log("    # skipped: mkfifo ineffective in the staging tree; the FIFO message leg cannot run");
   }
-}
 
-// An empty staged inventory can never be a real runtime staging, and the
-// set-equality checks alone would accept one: the manifest floor must fire
-// before the skip path is granted.
-writeNsisStaging({ files: [], mappingFiles: [] });
-assert.throws(
-  () => usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
-  /lists no staged files/u,
-  "the gate must refuse an empty staging manifest inventory",
-);
+  // Round 9: the suffix match is case-insensitive by contract (the JSDoc
+  // states it; win32 filenames are case-preserving), so an UPPER-case decoy
+  // spelling must still ENGAGE the gate — and then be refused by the identity
+  // loop, because the CLI would open that different file. Dropping the
+  // toLowerCase used to pass the whole suite silently, letting an upper-case
+  // decoy ride the legacy path.
+  // A case-variant sibling coexists on case-sensitive volumes and clobbers the
+  // first file on case-insensitive ones (APFS default). When the decoy IS the
+  // staged file there is no separate identity to compare, so the gate refuses
+  // on the (empty) bundle content instead — the pin still proves the
+  // case-insensitive suffix spelling ENGAGES the gate on every filesystem.
+  const caseProbeDir = fs.mkdtempSync(path.join(os.tmpdir(), "nsis-stage-case-probe-"));
+  fs.writeFileSync(path.join(caseProbeDir, "probe"), "lower");
+  fs.writeFileSync(path.join(caseProbeDir, "PROBE"), "upper");
+  const caseInsensitive = fs.readFileSync(path.join(caseProbeDir, "probe"), "utf8") === "upper";
+  fs.rmSync(caseProbeDir, { recursive: true, force: true });
 
-// A staging config that is not the canonical one must never reach the skip
-// path, even though its name ends with the same suffix.
-writeNsisStaging();
-const decoyRoot = path.join(NSIS_STAGING_ROOT, "decoy", "src-tauri");
-fs.mkdirSync(path.join(decoyRoot, "target", "release", "nsis-stage"), { recursive: true });
-fs.writeFileSync(
-  path.join(decoyRoot, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json"),
-  "{}",
-);
-assert.throws(
-  () => usesValidatedNsisStaging(
-    ["bundle", "--config", `${path.relative(path.dirname(NSIS_TAURI_ROOT), decoyRoot)}/target/release/nsis-stage/tauri.nsis-stage.conf.json`],
-    { tauriRoot: NSIS_TAURI_ROOT },
-  ),
-  /is not the NSIS staging config/u,
-  "only the canonical staging config may take the skip path",
-);
-
-// Round-8 P2 (probed end to end): the gate identity-checks only the
-// staging-matching specs, but the CLI merges EVERY --config in argv order
-// (last wins). A second, non-matching config next to the staging config —
-// e.g. an inline JSON nulling installerHooks, which is schema-valid after
-// the merge — used to engage the skip path while the merge deleted the
-// hooks key: makensis ran hookless and the staged resources were never
-// embedded, at exit 0. All three rows are RED against the pre-round-8
-// gate, which returned true for the first shape. Duplicate spellings OF
-// the staging config itself are idempotent under the null-deletes merge
-// and stay allowed (the fourth row pins that boundary).
-writeNsisStaging();
-assert.throws(
-  () => usesValidatedNsisStaging(
-    ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC,
-     "--config", '{"bundle":{"windows":{"nsis":{"installerHooks":null}}}}'],
-    { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
-  ),
-  /merge AFTER the NSIS staging config/u,
-  "a second inline config next to the staging config must refuse (merge neutralization)",
-);
-assert.throws(
-  () => usesValidatedNsisStaging(
-    ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC, "--config", "other.conf.json"],
-    { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
-  ),
-  /merge AFTER the NSIS staging config/u,
-  "a second file config next to the staging config must refuse too",
-);
-// Position boundary: a non-matching spec merging BEFORE the staging config
-// cannot neutralize it (every key the staging config sets wins the
-// last-wins merge), and the wrapper's own platform config legitimately
-// merges before it on the real `bundle:nsis` flow — the refusal is
-// position-aware by design and this row pins that boundary.
-assert.equal(
-  usesValidatedNsisStaging(
-    ["bundle", "--bundles", "nsis", "--config", "other.conf.json", "--config", NSIS_STAGING_SPEC],
-    { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
-  ),
-  true,
-  "a foreign config merging BEFORE the staging config cannot neutralize it and stays allowed",
-);
-assert.equal(
-  usesValidatedNsisStaging(
-    ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC, "--config", NSIS_STAGING_SPEC],
-    { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
-  ),
-  true,
-  "duplicate spellings of the staging config itself stay allowed (idempotent merge)",
-);
-
-// Round-8: a hard link to the canonical config is path-invisible to
-// realpath (the alias resolves to itself, not to the canonical path), so it
-// used to ride the legacy path while the CLI opened the SAME inode — the
-// legacy verdict re-injects the runtime overlay ahead of the staging
-// nulls, the silent runtime-less direction. The inode comparison
-// (nonzero inodes, equal device ids) closes it; rows are RED against the
-// realpath-only identity. Hard links need no privilege on the CI
-// filesystems; a host without link support skips the block loudly.
-{
   writeNsisStaging();
-  let hardLinked = true;
-  try {
-    fs.linkSync(
-      path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json"),
-      path.join(NSIS_STAGING_ROOT, "hardlink-conf.json"),
-    );
-  } catch {
-    hardLinked = false;
-    console.log("    # skipped: hard links unavailable for the hardlink fixture");
-  }
-  if (hardLinked) {
-    assert.equal(
-      usesValidatedNsisStaging(
-        ["bundle", "--bundles", "nsis", "-c", "hardlink-conf.json"],
-        { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
-      ),
-      true,
-      "a hard link to the canonical staging config must engage the gate (inode identity)",
-    );
-    assert.throws(
-      () => usesValidatedNsisStaging(["build", "-c", "hardlink-conf.json"], { tauriRoot: NSIS_TAURI_ROOT }),
-      /serves only the `tauri bundle` flow/u,
-      "the hard-link alias must refuse on the build door like every identity match",
-    );
-  }
-}
+  const upperDecoyPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "TAURI.NSIS-STAGE.CONF.JSON");
+  fs.writeFileSync(upperDecoyPath, JSON.stringify({ bundle: {} }));
+  assert.throws(
+    () => usesValidatedNsisStaging(
+      ["bundle", "--bundles", "nsis", "--config", upperDecoyPath],
+      { tauriRoot: NSIS_TAURI_ROOT },
+    ),
+    caseInsensitive ? /Refusing to skip Windows runtime staging/u : /is not the\s+NSIS staging config/u,
+    "an upper-case suffix decoy must engage the gate and be refused",
+  );
+  // On case-insensitive volumes the decoy overwrote the staged config's
+  // content, so restage before the canonical leg (a no-op rewrite elsewhere).
+  writeNsisStaging();
+  assert.equal(
+    usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
+    true,
+    "the canonical staging must still pass after the decoy probes",
+  );
 
-// Alias spellings the lexical resolver cannot normalize: `path.resolve` is
-// purely lexical, so a symlinked parent segment (`alias → src-tauri`,
-// spelled `-c alias/target/release/nsis-stage/…`) leaves the text
-// non-end-anchored while the CLI's file reads still open the REAL staging
-// config — probed end-to-end round-5, where the gate silently returned
-// false and the legacy path degraded the staging. The matcher must compare
-// realpaths for EVERY existing spec — identity, not name: round-6 found
-// the realpath pass pre-gated on exact basename resemblance, which let a
-// differently-named symlink (and a Win32 8.3 filename alias) silently ride
-// the legacy path. A copy at another path keeps riding the legacy path by
-// design (the gate's contract is the staged file's identity — recorded
-// follow-up), and the realpath seam needs no symlink privilege beyond this
-// fixture, so hosts without it skip the block loudly.
-{
-  const aliasSpec = "alias/target/release/nsis-stage/tauri.nsis-stage.conf.json";
-  let linked = true;
-  try {
-    fs.symlinkSync(NSIS_TAURI_ROOT, path.join(NSIS_STAGING_ROOT, "alias"), "dir");
-  } catch {
-    linked = false;
-    console.log("    # skipped: symlink privilege unavailable for the alias fixture");
+  // The walk's own refusal messages are part of the pipeline's contract: the
+  // symlink refusal is the only symlink refusal in the staging pipeline, and
+  // round 8 added the non-regular refusal (a name-consistent FIFO used to
+  // pass the any-non-directory-is-a-file push; makensis ships the tree with
+  // `File /a /r` and would block forever reading a writer-less FIFO). Pin
+  // both by message, not just by the generic refusal prefix. The FIFO leg
+  // needs an EFFECTIVE mkfifo — Git-for-Windows ships one whose FIFO is not
+  // Node-visible, so the probe requires `lstat().isFIFO()` (the pet suite's
+  // effectivity precedent) and skips loudly without one.
+  let fifoEffective;
+  {
+    const { spawnSync } = require("node:child_process");
+    const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pinvou-fifo-probe-"));
+    const probePath = path.join(probeDir, "probe");
+    const probe = spawnSync("mkfifo", [probePath], { timeout: 10_000 });
+    try {
+      fifoEffective = probe.status === 0 && fs.lstatSync(probePath).isFIFO();
+    } catch {
+      fifoEffective = false;
+    }
+    fs.rmSync(probeDir, { recursive: true, force: true });
+    if (!fifoEffective) {
+      console.log("    # skipped: no effective mkfifo; the staged-FIFO message leg cannot run");
+    }
   }
-  if (linked) {
+  if (symlinkPrivilege) {
     writeNsisStaging();
-    assert.equal(
-      usesValidatedNsisStaging(
-        ["bundle", "--bundles", "nsis", "-c", aliasSpec],
-        { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
-      ),
-      true,
-      "a staging config reached through a symlinked parent segment must engage the gate",
+    fs.symlinkSync(
+      path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "node.exe"),
+      path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "link.dll"),
     );
     assert.throws(
-      () => usesValidatedNsisStaging(["build", "-c", aliasSpec], { tauriRoot: NSIS_TAURI_ROOT }),
-      /serves only the `tauri bundle` flow/u,
-      "an alias spelling must refuse on the build door like the canonical spelling",
+      () => usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
+      /unexpected symlink in the staged tree/u,
+      "the walk's symlink refusal must carry its own message",
     );
-    assert.equal(
-      usesValidatedNsisStaging(
-        ["bundle", "--bundles", "nsis", "-dc", aliasSpec],
-        { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
-      ),
-      true,
-      "the alias spelling must also engage through a combined-short -dc group",
-    );
-    // Round-6 MAJOR pin: the identity pass must not be pre-gated on the
-    // basename. A DIFFERENTLY-NAMED symlink to the canonical config used to
-    // return false before the realpath comparison ran — the CLI opened the
-    // real staging config while the legacy path re-staged and shipped the
-    // MSI (default targets [msi, nsis]) without the runtime. This row is
-    // RED against the pre-gate matcher and green here; the Win32 8.3
-    // filename-alias class (`TAURIN~1.JSON`) is the same shape and stays
-    // Linux-unobservable.
-    const aliasFilePath = path.join(NSIS_STAGING_ROOT, "stage.json");
-    let fileLinked = true;
+  }
+  if (fifoEffective) {
+    writeNsisStaging();
+    const { spawnSync } = require("node:child_process");
+    const fifoPath = path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "resources", "runtime", "node", "pipe.fifo");
+    const made = spawnSync("mkfifo", [fifoPath], { timeout: 10_000 });
+    if (made.status === 0 && fs.lstatSync(fifoPath).isFIFO()) {
+      assert.throws(
+        () => usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
+        /unexpected non-regular staged entry/u,
+        "the walk must refuse a name-consistent FIFO with its own message",
+      );
+    } else {
+      console.log("    # skipped: mkfifo ineffective in the staging tree; the FIFO message leg cannot run");
+    }
+  }
+
+  // An empty staged inventory can never be a real runtime staging, and the
+  // set-equality checks alone would accept one: the manifest floor must fire
+  // before the skip path is granted.
+  writeNsisStaging({ files: [], mappingFiles: [] });
+  assert.throws(
+    () => usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
+    /lists no staged files/u,
+    "the gate must refuse an empty staging manifest inventory",
+  );
+
+  // A staging config that is not the canonical one must never reach the skip
+  // path, even though its name ends with the same suffix.
+  writeNsisStaging();
+  const decoyRoot = path.join(NSIS_STAGING_ROOT, "decoy", "src-tauri");
+  fs.mkdirSync(path.join(decoyRoot, "target", "release", "nsis-stage"), { recursive: true });
+  fs.writeFileSync(
+    path.join(decoyRoot, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json"),
+    "{}",
+  );
+  assert.throws(
+    () => usesValidatedNsisStaging(
+      ["bundle", "--config", `${path.relative(path.dirname(NSIS_TAURI_ROOT), decoyRoot)}/target/release/nsis-stage/tauri.nsis-stage.conf.json`],
+      { tauriRoot: NSIS_TAURI_ROOT },
+    ),
+    /is not the NSIS staging config/u,
+    "only the canonical staging config may take the skip path",
+  );
+
+  // Round-8 P2 (probed end to end): the gate identity-checks only the
+  // staging-matching specs, but the CLI merges EVERY --config in argv order
+  // (last wins). A second, non-matching config next to the staging config —
+  // e.g. an inline JSON nulling installerHooks, which is schema-valid after
+  // the merge — used to engage the skip path while the merge deleted the
+  // hooks key: makensis ran hookless and the staged resources were never
+  // embedded, at exit 0. All three rows are RED against the pre-round-8
+  // gate, which returned true for the first shape. Duplicate spellings OF
+  // the staging config itself are idempotent under the null-deletes merge
+  // and stay allowed (the fourth row pins that boundary).
+  writeNsisStaging();
+  assert.throws(
+    () => usesValidatedNsisStaging(
+      ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC,
+       "--config", '{"bundle":{"windows":{"nsis":{"installerHooks":null}}}}'],
+      { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+    ),
+    /merge AFTER the NSIS staging config/u,
+    "a second inline config next to the staging config must refuse (merge neutralization)",
+  );
+  assert.throws(
+    () => usesValidatedNsisStaging(
+      ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC, "--config", "other.conf.json"],
+      { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+    ),
+    /merge AFTER the NSIS staging config/u,
+    "a second file config next to the staging config must refuse too",
+  );
+  // Position boundary: a non-matching spec merging BEFORE the staging config
+  // cannot neutralize it (every key the staging config sets wins the
+  // last-wins merge), and the wrapper's own platform config legitimately
+  // merges before it on the real `bundle:nsis` flow — the refusal is
+  // position-aware by design and this row pins that boundary.
+  assert.equal(
+    usesValidatedNsisStaging(
+      ["bundle", "--bundles", "nsis", "--config", "other.conf.json", "--config", NSIS_STAGING_SPEC],
+      { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+    ),
+    true,
+    "a foreign config merging BEFORE the staging config cannot neutralize it and stays allowed",
+  );
+  assert.equal(
+    usesValidatedNsisStaging(
+      ["bundle", "--bundles", "nsis", "--config", NSIS_STAGING_SPEC, "--config", NSIS_STAGING_SPEC],
+      { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+    ),
+    true,
+    "duplicate spellings of the staging config itself stay allowed (idempotent merge)",
+  );
+
+  // Round-8: a hard link to the canonical config is path-invisible to
+  // realpath (the alias resolves to itself, not to the canonical path), so it
+  // used to ride the legacy path while the CLI opened the SAME inode — the
+  // legacy verdict re-injects the runtime overlay ahead of the staging
+  // nulls, the silent runtime-less direction. The inode comparison
+  // (nonzero inodes, equal device ids) closes it; rows are RED against the
+  // realpath-only identity. Hard links need no privilege on the CI
+  // filesystems; a host without link support skips the block loudly.
+  {
+    writeNsisStaging();
+    let hardLinked = true;
     try {
-      fs.symlinkSync(
+      fs.linkSync(
         path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json"),
-        aliasFilePath,
-        "file",
+        path.join(NSIS_STAGING_ROOT, "hardlink-conf.json"),
       );
     } catch {
-      fileLinked = false;
-      console.log("    # skipped: symlink privilege unavailable for the alias-file fixture");
+      hardLinked = false;
+      console.log("    # skipped: hard links unavailable for the hardlink fixture");
     }
-    if (fileLinked) {
+    if (hardLinked) {
       assert.equal(
         usesValidatedNsisStaging(
-          ["bundle", "--bundles", "nsis", "-c", "stage.json"],
+          ["bundle", "--bundles", "nsis", "-c", "hardlink-conf.json"],
           { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
         ),
         true,
-        "a differently-named symlink to the staging config must engage the gate",
+        "a hard link to the canonical staging config must engage the gate (inode identity)",
       );
       assert.throws(
-        () => usesValidatedNsisStaging(["build", "-c", "stage.json"], { tauriRoot: NSIS_TAURI_ROOT }),
+        () => usesValidatedNsisStaging(["build", "-c", "hardlink-conf.json"], { tauriRoot: NSIS_TAURI_ROOT }),
         /serves only the `tauri bundle` flow/u,
-        "the differently-named symlink must refuse on the build door too",
+        "the hard-link alias must refuse on the build door like every identity match",
       );
     }
-    assert.equal(
-      usesValidatedNsisStaging(
-        ["bundle", "--bundles", "nsis", "-c", "src-tauri/../src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json"],
-        { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
-      ),
-      true,
-      "the canonical file through a lexical spelling must still engage (control)",
-    );
   }
-}
 
-// Windows-legal case and separator variants of the staging path must still
-// trip the gate: a case-sensitive suffix test would fail open to the legacy
-// double-staging path there.
-{
-  const savedPlatform = Object.getOwnPropertyDescriptor(process, "platform");
-  try {
-    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
-    assert.equal(
-      usesValidatedNsisStaging(
-        ["bundle", "--bundles", "nsis", "--config", "SRC-TAURI\\TARGET\\Release\\NSIS-Stage\\Tauri.NSIS-Stage.Conf.Json"],
-        { verify: () => {} },
-      ),
-      true,
-      "a Windows case/separator variant of the staging config must not fail open",
-    );
-  } finally {
-    Object.defineProperty(process, "platform", savedPlatform);
-  }
-}
-
-// Cross-platform (and case-insensitive-volume) pin for `.toLowerCase()` in
-// matchesStaging: a NON-EXISTENT spec under a different prefix directory whose
-// path only ends with the staging suffix when lowercased. Because neither the
-// spec nor the canonical file exists on disk (and the directory prefix differs
-// from canonical so `samePath` is false even on case-insensitive win32), the
-// identity legs cannot match it: only the case-insensitive suffix test engages
-// the gate, which then refuses it at the identity check. Removing `toLowerCase()`
-// makes `usesValidatedNsisStaging` return false instead of throwing, on APFS too.
-{
-  const decoyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pinvou-nsis-upper-decoy-"));
-  try {
-    const decoyTauriRoot = path.join(decoyRoot, "root-a", "src-tauri");
-    const nonExistingUpperSpec = path.join(
-      decoyRoot,
-      "root-b",
-      "src-tauri",
-      "target",
-      "release",
-      "nsis-stage",
-      "TAURI.NSIS-STAGE.CONF.JSON",
-    );
-    assert.throws(
-      () => usesValidatedNsisStaging(
-        ["bundle", "--bundles", "nsis", "--config", nonExistingUpperSpec],
-        { tauriRoot: decoyTauriRoot, verify: () => {} },
-      ),
-      /is not the\s+NSIS staging config/u,
-      "a non-existing UPPERCASE staging suffix path must engage the gate via case-insensitive suffix and fail identity",
-    );
-  } finally {
-    fs.rmSync(decoyRoot, { recursive: true, force: true });
-  }
-}
-
-// The gate identity closure must engage on Win32 alias spellings that the CLI
-// itself opens as the canonical staging file (8.3 short names, trailing dots /
-// spaces, and default `::$DATA` stream). Exercised through public
-// `usesValidatedNsisStaging` with a platform seam so the Win32 logic also runs
-// on non-Windows CI, plus natively when running on win32 (libuv realpath alone
-// is NOT required to succeed — Node 26 realpaths through `\\?\` verbatim
-// paths and throws ENOENT on trailing-dot spellings).
-{
-  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pinvou-alias-gate-"));
-  try {
-    const probeTauriRoot = path.join(probeDir, "tauri-app");
-    const canonical = path.join(
-      probeTauriRoot, "target", "release", "nsis-stage",
-      "tauri.nsis-stage.conf.json",
-    );
-    fs.mkdirSync(path.dirname(canonical), { recursive: true });
-    fs.writeFileSync(canonical, "{}");
-    const differentFile = path.join(path.dirname(canonical), "tauri.nsis-stage.conf.json.copy");
-    fs.writeFileSync(differentFile, "{}");
-    const aliasSpellings = [
-      ["trailing-dot", `${canonical}.`],
-      ["trailing-space", `${canonical} `],
-      ["default data stream", `${canonical}:$DATA`],
-    ];
-    for (const [label, spelling] of aliasSpellings) {
+  // Alias spellings the lexical resolver cannot normalize: `path.resolve` is
+  // purely lexical, so a symlinked parent segment (`alias → src-tauri`,
+  // spelled `-c alias/target/release/nsis-stage/…`) leaves the text
+  // non-end-anchored while the CLI's file reads still open the REAL staging
+  // config — probed end-to-end round-5, where the gate silently returned
+  // false and the legacy path degraded the staging. The matcher must compare
+  // realpaths for EVERY existing spec — identity, not name: round-6 found
+  // the realpath pass pre-gated on exact basename resemblance, which let a
+  // differently-named symlink (and a Win32 8.3 filename alias) silently ride
+  // the legacy path. A copy at another path keeps riding the legacy path by
+  // design (the gate's contract is the staged file's identity — recorded
+  // follow-up), and the realpath seam needs no symlink privilege beyond this
+  // fixture, so hosts without it skip the block loudly.
+  {
+    const aliasSpec = "alias/target/release/nsis-stage/tauri.nsis-stage.conf.json";
+    let linked = true;
+    try {
+      fs.symlinkSync(NSIS_TAURI_ROOT, path.join(NSIS_STAGING_ROOT, "alias"), "dir");
+    } catch {
+      linked = false;
+      console.log("    # skipped: symlink privilege unavailable for the alias fixture");
+    }
+    if (linked) {
+      writeNsisStaging();
       assert.equal(
         usesValidatedNsisStaging(
-          ["bundle", "--bundles", "nsis", "--config", spelling],
-          { tauriRoot: probeTauriRoot, verify: () => {}, platform: "win32" },
+          ["bundle", "--bundles", "nsis", "-c", aliasSpec],
+          { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
         ),
         true,
-        `Win32 ${label} alias must engage the staging gate identity closure`,
+        "a staging config reached through a symlinked parent segment must engage the gate",
+      );
+      assert.throws(
+        () => usesValidatedNsisStaging(["build", "-c", aliasSpec], { tauriRoot: NSIS_TAURI_ROOT }),
+        /serves only the `tauri bundle` flow/u,
+        "an alias spelling must refuse on the build door like the canonical spelling",
       );
       assert.equal(
         usesValidatedNsisStaging(
-          ["bundle", "--bundles", "nsis", "--config", differentFile],
-          { tauriRoot: probeTauriRoot, verify: () => {}, platform: "win32" },
+          ["bundle", "--bundles", "nsis", "-dc", aliasSpec],
+          { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
         ),
-        false,
-        "a different non-canonical file must not engage identity",
+        true,
+        "the alias spelling must also engage through a combined-short -dc group",
+      );
+      // Round-6 MAJOR pin: the identity pass must not be pre-gated on the
+      // basename. A DIFFERENTLY-NAMED symlink to the canonical config used to
+      // return false before the realpath comparison ran — the CLI opened the
+      // real staging config while the legacy path re-staged and shipped the
+      // MSI (default targets [msi, nsis]) without the runtime. This row is
+      // RED against the pre-gate matcher and green here; the Win32 8.3
+      // filename-alias class (`TAURIN~1.JSON`) is the same shape and stays
+      // Linux-unobservable.
+      const aliasFilePath = path.join(NSIS_STAGING_ROOT, "stage.json");
+      let fileLinked = true;
+      try {
+        fs.symlinkSync(
+          path.join(NSIS_TAURI_ROOT, "target", "release", "nsis-stage", "tauri.nsis-stage.conf.json"),
+          aliasFilePath,
+          "file",
+        );
+      } catch {
+        fileLinked = false;
+        console.log("    # skipped: symlink privilege unavailable for the alias-file fixture");
+      }
+      if (fileLinked) {
+        assert.equal(
+          usesValidatedNsisStaging(
+            ["bundle", "--bundles", "nsis", "-c", "stage.json"],
+            { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+          ),
+          true,
+          "a differently-named symlink to the staging config must engage the gate",
+        );
+        assert.throws(
+          () => usesValidatedNsisStaging(["build", "-c", "stage.json"], { tauriRoot: NSIS_TAURI_ROOT }),
+          /serves only the `tauri bundle` flow/u,
+          "the differently-named symlink must refuse on the build door too",
+        );
+      }
+      assert.equal(
+        usesValidatedNsisStaging(
+          ["bundle", "--bundles", "nsis", "-c", "src-tauri/../src-tauri/target/release/nsis-stage/tauri.nsis-stage.conf.json"],
+          { tauriRoot: NSIS_TAURI_ROOT, verify: () => {} },
+        ),
+        true,
+        "the canonical file through a lexical spelling must still engage (control)",
       );
     }
-    if (process.platform === "win32") {
-      const shortName = path.join(path.dirname(canonical), "TAURIN~1.JSON");
-      const nativeSpellings = [...aliasSpellings.map(([, spelling]) => spelling)];
-      if (fs.existsSync(shortName)) nativeSpellings.push(shortName);
-      else console.log("    # 8.3 native probe skipped: 8.3 short-name generation disabled on this volume");
-      for (const spelling of nativeSpellings) {
+  }
+
+  // Windows-legal case and separator variants of the staging path must still
+  // trip the gate: a case-sensitive suffix test would fail open to the legacy
+  // double-staging path there.
+  {
+    const savedPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+    try {
+      Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+      assert.equal(
+        usesValidatedNsisStaging(
+          ["bundle", "--bundles", "nsis", "--config", "SRC-TAURI\\TARGET\\Release\\NSIS-Stage\\Tauri.NSIS-Stage.Conf.Json"],
+          { verify: () => {} },
+        ),
+        true,
+        "a Windows case/separator variant of the staging config must not fail open",
+      );
+    } finally {
+      Object.defineProperty(process, "platform", savedPlatform);
+    }
+  }
+
+  // Cross-platform (and case-insensitive-volume) pin for `.toLowerCase()` in
+  // matchesStaging: a NON-EXISTENT spec under a different prefix directory whose
+  // path only ends with the staging suffix when lowercased. Because neither the
+  // spec nor the canonical file exists on disk (and the directory prefix differs
+  // from canonical so `samePath` is false even on case-insensitive win32), the
+  // identity legs cannot match it: only the case-insensitive suffix test engages
+  // the gate, which then refuses it at the identity check. Removing `toLowerCase()`
+  // makes `usesValidatedNsisStaging` return false instead of throwing, on APFS too.
+  {
+    const decoyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pinvou-nsis-upper-decoy-"));
+    try {
+      const decoyTauriRoot = path.join(decoyRoot, "root-a", "src-tauri");
+      const nonExistingUpperSpec = path.join(
+        decoyRoot,
+        "root-b",
+        "src-tauri",
+        "target",
+        "release",
+        "nsis-stage",
+        "TAURI.NSIS-STAGE.CONF.JSON",
+      );
+      assert.throws(
+        () => usesValidatedNsisStaging(
+          ["bundle", "--bundles", "nsis", "--config", nonExistingUpperSpec],
+          { tauriRoot: decoyTauriRoot, verify: () => {} },
+        ),
+        /is not the\s+NSIS staging config/u,
+        "a non-existing UPPERCASE staging suffix path must engage the gate via case-insensitive suffix and fail identity",
+      );
+    } finally {
+      fs.rmSync(decoyRoot, { recursive: true, force: true });
+    }
+  }
+
+  // The gate identity closure must engage on Win32 alias spellings that the CLI
+  // itself opens as the canonical staging file (8.3 short names, trailing dots /
+  // spaces, and default `::$DATA` stream). Exercised through public
+  // `usesValidatedNsisStaging` with a platform seam so the Win32 logic also runs
+  // on non-Windows CI, plus natively when running on win32 (libuv realpath alone
+  // is NOT required to succeed — Node 26 realpaths through `\\?\` verbatim
+  // paths and throws ENOENT on trailing-dot spellings).
+  {
+    const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pinvou-alias-gate-"));
+    try {
+      const probeTauriRoot = path.join(probeDir, "tauri-app");
+      const canonical = path.join(
+        probeTauriRoot, "target", "release", "nsis-stage",
+        "tauri.nsis-stage.conf.json",
+      );
+      fs.mkdirSync(path.dirname(canonical), { recursive: true });
+      fs.writeFileSync(canonical, "{}");
+      const differentFile = path.join(path.dirname(canonical), "tauri.nsis-stage.conf.json.copy");
+      fs.writeFileSync(differentFile, "{}");
+      const aliasSpellings = [
+        ["trailing-dot", `${canonical}.`],
+        ["trailing-space", `${canonical} `],
+        ["default data stream", `${canonical}:$DATA`],
+      ];
+      for (const [label, spelling] of aliasSpellings) {
         assert.equal(
           usesValidatedNsisStaging(
             ["bundle", "--bundles", "nsis", "--config", spelling],
-            { tauriRoot: probeTauriRoot, verify: () => {} },
+            { tauriRoot: probeTauriRoot, verify: () => {}, platform: "win32" },
           ),
           true,
-          `native win32 gate must engage for alias ${spelling}`,
+          `Win32 ${label} alias must engage the staging gate identity closure`,
+        );
+        assert.equal(
+          usesValidatedNsisStaging(
+            ["bundle", "--bundles", "nsis", "--config", differentFile],
+            { tauriRoot: probeTauriRoot, verify: () => {}, platform: "win32" },
+          ),
+          false,
+          "a different non-canonical file must not engage identity",
         );
       }
+      if (process.platform === "win32") {
+        const nativeSpellings = [...aliasSpellings.map(([, spelling]) => spelling)];
+        // Query the real NTFS short path (8.3 ext is 3 letters, stems may be hex)
+        // via GetShortPathNameW rather than hardcoding "TAURIN~1.JSON". Skip ONLY
+        // when the API returns the long path unchanged (no short name exists for
+        // this file, i.e. 8.3 generation is disabled on the volume).
+        const shortPathScript = [
+          "$sig = @'",
+          "using System;",
+          "using System.Runtime.InteropServices;",
+          "using System.Text;",
+          "public static class ShortPathNative {",
+          '  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]',
+          "  public static extern uint GetShortPathNameW(string lpszLongPath, StringBuilder lpszShortPath, uint cchBuffer);",
+          "}",
+          "'@",
+          "Add-Type -TypeDefinition $sig",
+          "$sb = New-Object System.Text.StringBuilder 1024",
+          "$n = [ShortPathNative]::GetShortPathNameW($env:PINVOU_8DOT3_PROBE, $sb, $sb.Capacity)",
+          "if ($n -eq 0) { Write-Error \"GetShortPathNameW failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())\"; exit 2 }",
+          "$sb.ToString()",
+        ].join("\n");
+        const shortProbe = require("node:child_process").spawnSync(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-Command", shortPathScript],
+          {
+            encoding: "utf8",
+            timeout: 30_000,
+            env: { ...process.env, PINVOU_8DOT3_PROBE: canonical },
+          },
+        );
+        assert.equal(
+          shortProbe.status,
+          0,
+          `GetShortPathNameW must succeed for the staging fixture: ${shortProbe.error ?? shortProbe.stderr}`,
+        );
+        const shortPath = shortProbe.stdout.trim();
+        assert.ok(shortPath && fs.existsSync(shortPath), `queried 8.3 short path must exist: ${shortPath}`);
+        if (shortPath.toLowerCase() !== canonical.toLowerCase()) {
+          nativeSpellings.push(shortPath);
+        } else {
+          console.log("    # skipped: 8.3 short-name generation disabled on this volume (GetShortPathNameW returned the long path unchanged)");
+        }
+        for (const spelling of nativeSpellings) {
+          assert.equal(
+            usesValidatedNsisStaging(
+              ["bundle", "--bundles", "nsis", "--config", spelling],
+              { tauriRoot: probeTauriRoot, verify: () => {} },
+            ),
+            true,
+            `native win32 gate must engage for alias ${spelling}`,
+          );
+        }
+      } else {
+        console.log("    # skipped: native Win32 8.3 short-path probe runs on Windows only");
+      }
+    } finally {
+      fs.rmSync(probeDir, { recursive: true, force: true });
     }
-  } finally {
-    fs.rmSync(probeDir, { recursive: true, force: true });
   }
-}
 
-// The validated staging serves the NSIS bundle only: the staging config's
-// resource mappings are nulled and the runtime overlay is skipped, so any
-// other resolved bundle target would package silently without the runtime.
-// The explicit flag, a combined list (comma and space spellings — `--bundles`
-// is a multi-value option upstream, so `nsis msi` is one request carrying
-// both), and the config-driven default (windowsBundleTargets resolves a
-// missing --bundles to msi+nsis) must all refuse instead of falling back to
-// the legacy double-staging path.
-writeNsisStaging();
-for (const [label, argv] of [
-  ["a combined nsis+msi request",
-    ["bundle", "--bundles", "nsis,msi", "--config", NSIS_STAGING_SPEC]],
-  ["a space-separated nsis msi request",
-    ["bundle", "--bundles", "nsis", "msi", "--config", NSIS_STAGING_SPEC]],
-  ["an msi-only request",
-    ["bundle", "--bundles", "msi", "--config", NSIS_STAGING_SPEC]],
-  ["the default config-driven bundle targets",
-    ["bundle", "--config", NSIS_STAGING_SPEC]],
-]) {
+  // The validated staging serves the NSIS bundle only: the staging config's
+  // resource mappings are nulled and the runtime overlay is skipped, so any
+  // other resolved bundle target would package silently without the runtime.
+  // The explicit flag, a combined list (comma and space spellings — `--bundles`
+  // is a multi-value option upstream, so `nsis msi` is one request carrying
+  // both), and the config-driven default (windowsBundleTargets resolves a
+  // missing --bundles to msi+nsis) must all refuse instead of falling back to
+  // the legacy double-staging path.
+  writeNsisStaging();
+  for (const [label, argv] of [
+    ["a combined nsis+msi request",
+      ["bundle", "--bundles", "nsis,msi", "--config", NSIS_STAGING_SPEC]],
+    ["a space-separated nsis msi request",
+      ["bundle", "--bundles", "nsis", "msi", "--config", NSIS_STAGING_SPEC]],
+    ["an msi-only request",
+      ["bundle", "--bundles", "msi", "--config", NSIS_STAGING_SPEC]],
+    ["the default config-driven bundle targets",
+      ["bundle", "--config", NSIS_STAGING_SPEC]],
+  ]) {
+    assert.throws(
+      () => usesValidatedNsisStaging(argv, { tauriRoot: NSIS_TAURI_ROOT }),
+      /serves only the nsis bundle/u,
+      `the gate must refuse when the staging config meets ${label}`,
+    );
+  }
+  // The wrapper's remaining nsis spellings (`-b=` and the clap-legal attached
+  // short form) must resolve to exactly nsis and keep the skip path open.
+  for (const argv of [
+    ["bundle", "-b=nsis", "--config", NSIS_STAGING_SPEC],
+    ["bundle", "-bnsis", "--config", NSIS_STAGING_SPEC],
+  ]) {
+    assert.equal(
+      usesValidatedNsisStaging(argv, { tauriRoot: NSIS_TAURI_ROOT }),
+      true,
+      `the nsis-only spelling ${JSON.stringify(argv[1])} must keep the skip path`,
+    );
+  }
+  // Explicit value tokens that filter to nothing (upstream rejects them at
+  // arg-parse) must refuse in the parser instead of resolving to an
+  // unrepresentable empty target list.
   assert.throws(
-    () => usesValidatedNsisStaging(argv, { tauriRoot: NSIS_TAURI_ROOT }),
-    /serves only the nsis bundle/u,
-    `the gate must refuse when the staging config meets ${label}`,
+    () => windowsBundleTargets(["--bundles", ","]),
+    /值不包含任何 bundle 类型/u,
+    "a comma-only --bundles value must refuse instead of resolving to []",
   );
-}
-// The wrapper's remaining nsis spellings (`-b=` and the clap-legal attached
-// short form) must resolve to exactly nsis and keep the skip path open.
-for (const argv of [
-  ["bundle", "-b=nsis", "--config", NSIS_STAGING_SPEC],
-  ["bundle", "-bnsis", "--config", NSIS_STAGING_SPEC],
-]) {
+  assert.throws(
+    () => windowsBundleTargets(["-b="]),
+    /值不包含任何 bundle 类型/u,
+    "an empty attached -b value must refuse instead of resolving to []",
+  );
+  // Round-6: an attached-empty GROUP value (`-db=`) must also refuse — and
+  // never consume the next token as the bundles value (the CLI fails the
+  // empty value and never applies what follows).
+  assert.throws(
+    () => windowsBundleTargets(["bundle", "-db=", "nsis"]),
+    /值不包含任何 bundle 类型/u,
+    "an attached-empty group bundles value must refuse without consuming the next token",
+  );
+  // The attached-short none spelling is wrapper-owned like its siblings: the
+  // absorber reads it (it never reaches the CLI), and a real bundle type
+  // continued after it is the same conflict the space and `=` forms scan for.
+  assert.deepEqual(
+    extractBundlesNone(["build", "-bnone"]),
+    { args: ["build"], noBundle: true },
+    "the attached-short -bnone spelling must be absorbed like --bundles none",
+  );
+  assert.deepEqual(
+    extractBundlesNone(["build", "-bNone"]),
+    { args: ["build", "-bNone"], noBundle: false },
+    "a case-variant attached value is not the wrapper-owned request and must"
+      + " reach the CLI's value validation",
+  );
+  assert.throws(
+    () => bundlesNonePlan(["build", "-bnone", "deb"]),
+    /conflicting --bundles requests/u,
+    "a real bundle type continued after an absorbed -bnone must refuse",
+  );
+  // The conflict scan must also see the clap-legal attached-short REAL-type
+  // spellings (`-bmsi`, `-bnsis,deb`): left unscanned they would sit next to
+  // the injected `--no-bundle`, where the CLI silently lets --no-bundle win
+  // and the requested bundles disappear at exit 0. Case variants stay behind:
+  // upstream rejects them at arg-parse (loud), so they are not silent wins.
+  assert.throws(
+    () => bundlesNonePlan(["build", "--bundles", "none", "-bmsi"]),
+    /conflicting --bundles requests/u,
+    "an attached-short real type next to an absorbed none must refuse",
+  );
+  assert.throws(
+    () => bundlesNonePlan(["build", "--bundles", "none", "-bnsis,deb"]),
+    /conflicting --bundles requests/u,
+    "an attached-short comma list next to an absorbed none must refuse",
+  );
+  assert.deepEqual(
+    extractBundlesNone(["build", "--bundles", "none", "-bNone"]).args,
+    ["build", "-bNone"],
+    "a case-variant attached value must still pass through to the CLI's validation",
+  );
   assert.equal(
-    usesValidatedNsisStaging(argv, { tauriRoot: NSIS_TAURI_ROOT }),
+    usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
     true,
-    `the nsis-only spelling ${JSON.stringify(argv[1])} must keep the skip path`,
+    "the exact nsis request must still take the skip path after the target refusals",
   );
-}
-// Explicit value tokens that filter to nothing (upstream rejects them at
-// arg-parse) must refuse in the parser instead of resolving to an
-// unrepresentable empty target list.
-assert.throws(
-  () => windowsBundleTargets(["--bundles", ","]),
-  /值不包含任何 bundle 类型/u,
-  "a comma-only --bundles value must refuse instead of resolving to []",
-);
-assert.throws(
-  () => windowsBundleTargets(["-b="]),
-  /值不包含任何 bundle 类型/u,
-  "an empty attached -b value must refuse instead of resolving to []",
-);
-// Round-6: an attached-empty GROUP value (`-db=`) must also refuse — and
-// never consume the next token as the bundles value (the CLI fails the
-// empty value and never applies what follows).
-assert.throws(
-  () => windowsBundleTargets(["bundle", "-db=", "nsis"]),
-  /值不包含任何 bundle 类型/u,
-  "an attached-empty group bundles value must refuse without consuming the next token",
-);
-// The attached-short none spelling is wrapper-owned like its siblings: the
-// absorber reads it (it never reaches the CLI), and a real bundle type
-// continued after it is the same conflict the space and `=` forms scan for.
-assert.deepEqual(
-  extractBundlesNone(["build", "-bnone"]),
-  { args: ["build"], noBundle: true },
-  "the attached-short -bnone spelling must be absorbed like --bundles none",
-);
-assert.deepEqual(
-  extractBundlesNone(["build", "-bNone"]),
-  { args: ["build", "-bNone"], noBundle: false },
-  "a case-variant attached value is not the wrapper-owned request and must"
-    + " reach the CLI's value validation",
-);
-assert.throws(
-  () => bundlesNonePlan(["build", "-bnone", "deb"]),
-  /conflicting --bundles requests/u,
-  "a real bundle type continued after an absorbed -bnone must refuse",
-);
-// The conflict scan must also see the clap-legal attached-short REAL-type
-// spellings (`-bmsi`, `-bnsis,deb`): left unscanned they would sit next to
-// the injected `--no-bundle`, where the CLI silently lets --no-bundle win
-// and the requested bundles disappear at exit 0. Case variants stay behind:
-// upstream rejects them at arg-parse (loud), so they are not silent wins.
-assert.throws(
-  () => bundlesNonePlan(["build", "--bundles", "none", "-bmsi"]),
-  /conflicting --bundles requests/u,
-  "an attached-short real type next to an absorbed none must refuse",
-);
-assert.throws(
-  () => bundlesNonePlan(["build", "--bundles", "none", "-bnsis,deb"]),
-  /conflicting --bundles requests/u,
-  "an attached-short comma list next to an absorbed none must refuse",
-);
-assert.deepEqual(
-  extractBundlesNone(["build", "--bundles", "none", "-bNone"]).args,
-  ["build", "-bNone"],
-  "a case-variant attached value must still pass through to the CLI's validation",
-);
-assert.equal(
-  usesValidatedNsisStaging(stagingArgv, { tauriRoot: NSIS_TAURI_ROOT }),
-  true,
-  "the exact nsis request must still take the skip path after the target refusals",
-);
 
-// --validate-only must exit 0 without spawning the Tauri CLI.
-{
-  const result = require("node:child_process").spawnSync(
-    process.execPath,
-    [path.join(__dirname, "..", "scripts", "tauri", "build.js"), "--validate-only"],
-    { cwd: path.join(__dirname, ".."), encoding: "utf8" },
-  );
-  assert.equal(result.status, 0, `--validate-only must exit 0: ${result.stderr}`);
-  assert.doesNotMatch(result.stdout, /Tauri CLI started/u);
+  // --validate-only must exit 0 without spawning the Tauri CLI.
+  {
+    const result = require("node:child_process").spawnSync(
+      process.execPath,
+      [path.join(__dirname, "..", "scripts", "tauri", "build.js"), "--validate-only"],
+      { cwd: path.join(__dirname, ".."), encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, `--validate-only must exit 0: ${result.stderr}`);
+    assert.doesNotMatch(result.stdout, /Tauri CLI started/u);
+  }
+} finally {
+  fs.rmSync(NSIS_STAGING_ROOT, { recursive: true, force: true });
 }
-
-fs.rmSync(NSIS_STAGING_ROOT, { recursive: true, force: true });
 
 console.log("tauri effective config and installer resource manifest: ok");

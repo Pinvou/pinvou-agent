@@ -202,11 +202,13 @@ export async function collectEngineStartupSamples(input, {
         ready_to_turn_started_ms: Number.isFinite(turn.engineReady) && Number.isFinite(turn.engineTurnStarted)
           ? Math.max(0, turn.engineTurnStarted - turn.engineReady)
           : null,
-        // An inverted pair indicates engine_turn_started_timestamp does not
-        // belong to this turn's post-ready window (the producer attributes the
-        // stamp to the last-registered turn); a same-process wall-clock step
-        // backward can also invert a pair. The clamp keeps the reported
-        // duration non-negative; the flag keeps the anomaly visible.
+        // Inverted stamps most likely indicate a wall-clock step backward
+        // between samples: timing.rs binds both turn_started and first_output
+        // by submission_id for submitted turns (only unbound None falls back
+        // to back_mut()). For ready -> turn_started, record_engine_ready's
+        // queue-tail binding can also pair a ready stamp with an earlier
+        // turn_started. The clamp keeps the reported duration non-negative;
+        // the flag keeps the anomaly visible.
         ready_to_turn_started_inverted: Number.isFinite(turn.engineReady)
           && Number.isFinite(turn.engineTurnStarted)
           && turn.engineTurnStarted < turn.engineReady,
