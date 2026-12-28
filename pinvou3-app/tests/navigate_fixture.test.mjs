@@ -98,6 +98,26 @@ test('a matching interrupted document GET still retries to success on attempt 2'
   assert.equal(readyCalls, 1);
 });
 
+test('concurrent network-changed failures retry once and succeed on attempt 2', async () => {
+  const page = new EventEmitter();
+  page.visits = 0;
+  page.goto = async () => {
+    page.visits++;
+    if (page.visits === 1) {
+      page.emit('requestfailed', failure());
+      page.emit('requestfailed', failure({ resourceType: () => 'script' }));
+    }
+  };
+  let ready = 0;
+  await navigateFixture(page, url, signal => {
+    signal.throwIfAborted();
+    ready++;
+  }, options);
+  assert.equal(page.visits, 2);
+  assert.equal(ready, 1);
+  assert.equal(page.listenerCount('requestfailed'), 0);
+});
+
 test('non-loopback destinations fail before navigation', async () => {
   const page = pageWithFailures([]);
   await assert.rejects(navigateFixture(page, 'https://example.org/', () => {}, options), /loopback/);

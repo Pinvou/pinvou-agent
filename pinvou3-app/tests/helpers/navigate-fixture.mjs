@@ -28,7 +28,7 @@ export async function navigateFixture(page, url, ready, {
     const onFailed = request => {
       if (request.failure()?.errorText !== 'net::ERR_NETWORK_CHANGED'
           || request.method() !== 'GET' || !staticTypes.has(request.resourceType())) return;
-      if (new URL(request.url()).origin !== origin.origin) return;
+      if (networkError || new URL(request.url()).origin !== origin.origin) return;
       networkError = new Error('loopback fixture GET interrupted by a network change');
       interrupt(networkError);
       controller.abort(networkError);
