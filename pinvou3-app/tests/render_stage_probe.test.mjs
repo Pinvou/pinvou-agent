@@ -315,10 +315,11 @@ test('持续卡顿按会话节流：同一会话 10 秒内不重复，不同会�
   assert.equal(h.recorded.length, 2, '另一会话的真实 stall 不被 t1 的节流压制');
 });
 
-test('节流记录随环形淘汰释放，已完成条目仍保留 10s 窗口', () => {
+test('节流窗口按时间戳年龄过期：环形淘汰或移出 currentBySession 均不释放未到期窗口', () => {
   const h = harness();
   makeStall(h, 'evicted');
   assert.equal(h.recorded.length, 1, '首条 stall 落账');
+  assert.equal(h.probe._liveEntry('evicted'), null, 'stall 收尾后条目已移出 currentBySession');
   makeStall(h, 'evicted');
   assert.equal(h.recorded.length, 1, '条目完成后同会话节流仍然有效');
   for (let i = 0; i < 64; i++) {
@@ -327,8 +328,36 @@ test('节流记录随环形淘汰释放，已完成条目仍保留 10s 窗口', 
     flushFrames(h);
   }
   assert.equal(h.probe.snapshot().length, 64, '64 个其它周期已挤掉原会话');
+  assert.ok(!h.probe.snapshot().some((entry) => entry.sid === 'evicted'), '原会话确已不在环形缓冲');
   makeStall(h, 'evicted');
-  assert.equal(h.recorded.length, 2, '会话被环形缓冲淘汰后节流记录一并释放');
+  assert.equal(h.recorded.length, 1, '环形淘汰不释放未到期（<10s）的节流窗口');
+  h.clock.advance(9999);
+  makeStall(h, 'evicted');
+  assert.equal(h.recorded.length, 1, '距首条落账 9999ms：即使经历环形淘汰仍处 10s 窗口内');
+  h.clock.advance(1);
+  makeStall(h, 'evicted');
+  assert.equal(h.recorded.length, 2, '距上次落账满 10000ms：窗口按时间戳到期后恢复上报');
+});
+
+test('跨会话 delta 突发淘汰环槽及活条目在 currentBySession 均不旁路 10s 节流', () => {
+  const h = harness();
+  makeStall(h, 'S');
+  assert.equal(h.recorded.length, 1, 'S 首条 stall 落账');
+  for (let i = 0; i < 65; i++) {
+    h.clock.advance(2);
+    h.probe.begin('B');
+    h.probe.markDispatched('B');
+    flushFrames(h);
+  }
+  assert.ok(!h.probe.snapshot().some((entry) => entry.sid === 'S'), 'B 的 65 个周期已把 S 挤出环槽');
+  h.probe.begin('S');
+  assert.ok(h.probe._liveEntry('S') && !h.probe._liveEntry('S').finalized, 'S 有新的未完结活条目在 currentBySession');
+  h.probe._liveEntry('S').t_recv -= 500;
+  h.probe.markDispatched('S');
+  flushFrames(h);
+  assert.equal(h.recorded.length, 1, '环槽被淘汰且 currentBySession 有活条目时，窗口内 stall 仍被压制');
+  makeStall(h, 'S-other-check');
+  assert.equal(h.recorded.length, 2, '跨会话对照：其它会话不受 S 节流窗口影响');
 });
 
 // 隐藏→恢复可见不再产生横跨隐藏期的假 stall——窗口隐藏瞬间收尾武装条目。

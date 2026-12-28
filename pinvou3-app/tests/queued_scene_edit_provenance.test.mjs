@@ -43,16 +43,76 @@ import {
   createPersonalWorkbenchMessageMeta,
 } from '../src/features/chat/personal-workbench-scene.js';
 
+const readSrc = (relative) => readFileSync(new URL(`../src/${relative}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+
 function loadSharedHelpers() {
   const ctx = { window: {}, console };
   vm.createContext(ctx);
-  vm.runInContext(
-    readFileSync(new URL('../src/shared/bridge-shared-helpers.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n'),
-    ctx,
-  );
+  vm.runInContext(readSrc('shared/bridge-shared-helpers.js'), ctx);
   ctx.window.__PINVOU_SESSION_MENTION__ = { splitSessionMentionBlock, buildSessionMentionBlock };
-  ctx.window.__PINVOU_SCENE_PAYLOAD__ = { stripSceneProvenanceMark };
+  ctx.window.__PINVOU_SCENE_PAYLOAD__ = { splitScenePayload, stripSceneProvenanceMark };
   return { ctx, shared: ctx.window.PinvouBridgeShared.create('tauriChat', {}) };
+}
+
+// Loads the real tauri chat.js feature factory on top of bridge-shared-helpers.js
+// (same harness pattern as session_mention_restore.test.mjs) so queued edits run
+// production mutateQueued / detach-requeue / write-back and flushQueued → doSendFor.
+function loadChatQueueHarness(initialQueue) {
+  const root = {
+    __PINVOU_SESSION_MENTION__: { splitSessionMentionBlock, buildSessionMentionBlock },
+    __PINVOU_SCENE_PAYLOAD__: { splitScenePayload, stripSceneProvenanceMark },
+  };
+  const context = vm.createContext({
+    window: root,
+    globalThis: root,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+  });
+  vm.runInContext(readSrc('shared/bridge-shared-helpers.js'), context, { filename: 'bridge-shared-helpers.js' });
+  vm.runInContext(readSrc('platform/tauri/bridge/chat.js'), context, { filename: 'chat.js' });
+  const state = {
+    activeSessionId: 'A',
+    composerDraft: '',
+    draftEpoch: 0,
+    queued: initialQueue,
+    busy: true,
+    messages: [],
+    chatItems: [],
+    settings: { language: 'en' },
+  };
+  const sessionStates = {};
+  const sentChats = [];
+  const factory = root.__PINVOU_TAURI_BRIDGE_FEATURES__.chat;
+  const api = factory({
+    state,
+    sessionStates,
+    invoke(command, args) {
+      if (command === 'chat') {
+        sentChats.push(args);
+        return Promise.resolve();
+      }
+      return Promise.resolve({});
+    },
+    ensureSession: async () => 'A',
+    notify() {},
+    bt(key) { return key; },
+    runSyncOnSession(_sid, fn) { fn(); },
+    TAURI: null,
+    turnUsageDirty: {},
+    safeConsoleInfo() {},
+    startThinking() {},
+    stopThinking() {},
+    getBuffer() { return null; },
+    ensureSessionBufferLoaded: async () => {},
+    reconcileRemoteTurn: async () => true,
+    itemIdSeq: 10,
+    pendingAssistantText: '',
+    pendingAssistantBlocks: [],
+    currentStreamText: '',
+    currentStreamId: 0,
+  });
+  return { api, state, sentChats };
 }
 
 const { shared } = loadSharedHelpers();
@@ -89,16 +149,7 @@ const suffixScenes = [
   },
 ];
 
-// LIMITATION (stated, not hidden): queueSceneSend and applyQueuedEdit below
-// REIMPLEMENT bridge consumeUiTurnState / mutateQueued rather than calling them.
-// This suite loads bridge-shared-helpers.js but never chat.js, so production
-// `mutateQueued` has no behavioural coverage in this tree — if the bridge's
-// queued-edit write-back changes shape (field set, envelope key, ordering),
-// these tests keep passing while the real path diverges. Loading chat.js here
-// needs the full lane dependency surface and is a separate change; until then
-// treat this suite as pinning the shared envelope helpers only.
-//
-// 复刻桥 consumeUiTurnState 的排队形态：场景发送 payloadText = meta.pinvouPayloadText.trim()。
+// 场景发送的队列项由生产 makeQueuedMessage 构造：payloadText = meta.pinvouPayloadText.trim()。
 function queueSceneSend(build, composerText, attachmentPrompt) {
   const scenePrompt = markSceneComposerBody(composerText, attachmentPrompt);
   const meta = build(scenePrompt);
@@ -106,40 +157,83 @@ function queueSceneSend(build, composerText, attachmentPrompt) {
   return shared.makeQueuedMessage(1, composerText, payloadText, composerText, [], meta, false);
 }
 
-// 复刻 mutateQueued edit 分支的落盘语义：保存成功后轮次结束 flushQueued 按
-// item.payloadText 发出（doSendFor），气泡与题名链路按新文本走。
-function applyQueuedEdit(item, rebuiltPayload, rebuiltMetaPayload, edited) {
-  assert.ok(rebuiltPayload !== null, 'queued edit save must succeed (payload envelope rebuilt)');
-  assert.ok(rebuiltMetaPayload !== null, 'queued edit save must succeed (meta envelope rebuilt)');
-  item.text = edited;
-  item.payloadText = rebuiltPayload;
-  item.displayText = edited;
-  item.meta = Object.assign({}, item.meta, { pinvouPayloadText: rebuiltMetaPayload });
-}
-
-test('CR P2 repro: busy-queued document send survives editing a boilerplate-colliding title', () => {
+test('CR P2 repro: real editQueued + flushQueued send rebuilt scene payload for colliding title', async () => {
   const item = queueSceneSend(createDocumentWritingMessageMeta, '标题', SCENE_ATTACHMENT_PROMPT_COPY.zh);
   // 标记前缀让正文失去首部定位；「标题」又撞路由文案——修复前信封为 null，
   // 保存被拒（rebuild 返回 null），旧文本按旧载荷发出。
   assert.ok(item.payloadEnvelope, 'payload envelope must be built despite the mark + collision');
   assert.ok(item.metaPayloadEnvelope, 'meta envelope must be built despite the mark + collision');
+  item.unconfirmed = true;
+  const sibling = shared.makeQueuedMessage(2, '下一条', '下一条', '下一条', [], null, false);
+  const { api, state, sentChats } = loadChatQueueHarness([item, sibling]);
 
-  const edited = '改成季度营收对比';
-  const rebuiltPayload = shared.rebuiltQueuedPayload(item, edited);
-  const rebuiltMeta = shared.rebuiltQueuedMetaPayload(item, edited);
-  // 编辑重建与重跑生产入口逐字节一致：composer 标记 + 新正文 + 原场景包装。
+  const editedRaw = '  改成季度营收对比\n';
+  const edited = editedRaw.trim();
   const expected = SCENE_COMPOSER_MARK + edited + scenePayloadSuffix(
     SUFFIX_SCENE_ROUTES.find(route => route.key === 'document-writing').context,
     SUFFIX_SCENE_ROUTES.find(route => route.key === 'document-writing').audit,
   );
-  assert.equal(rebuiltPayload, expected, 'rebuilt payload === wrap around markSceneComposerBody(edited)');
-  assert.equal(rebuiltMeta, expected, 'rebuilt meta payload === wrap around markSceneComposerBody(edited)');
+  assert.equal(shared.rebuiltQueuedPayload(item, edited), expected);
+  assert.equal(shared.rebuiltQueuedMetaPayload(item, edited), expected);
 
-  // 保存落盘后，轮次结束按新文本（带标记的完整载荷）发出。
-  // applyQueuedEdit 是本文件的测试内复刻（见上方 LIMITATION），它逐字面赋值
-  // item.payloadText / item.text，再断言这两项只会复述上面已断言过的常量；
-  // 真正的 flushQueued 消费端未被装载，此处不再重复断言。
-  applyQueuedEdit(item, rebuiltPayload, rebuiltMeta, edited);
+  assert.equal(await api.editQueued('A', item.id, editedRaw), true, 'real editQueued must accept the rebuilt envelope');
+  assert.equal(state.queued.length, 2, 'mutateQueued requeues the detached item without dropping siblings');
+  const updated = state.queued[0];
+  assert.equal(updated, item, 'requeued entry is the edited queue item');
+  assert.equal(state.queued[1], sibling, 'sibling queue order is preserved');
+  assert.equal(updated.text, edited, 'mutateQueued stores the trimmed text');
+  assert.equal(updated.payloadText, expected, 'write-back stores the rebuilt scene payload');
+  assert.equal(updated.displayText, edited, 'displayText is formatAttachmentDisplayText(trimmed text)');
+  assert.equal(updated.meta.pinvouPayloadText, expected, 'meta.pinvouPayloadText is rebuilt inside its own envelope');
+  assert.equal('unconfirmed' in updated, false, 'validated edit clears the unconfirmed transport hold');
+  assert.equal(sentChats.length, 0, 'busy session holds the edited item until turn end');
+
+  state.busy = false;
+  api.flushQueued('A');
+  await new Promise(resolve => { setImmediate(resolve); });
+  assert.equal(sentChats.length, 1, 'flushQueued dispatches the edited item via real doSendFor');
+  assert.equal(sentChats[0].message, expected, 'sent chat payload is the rebuilt scene envelope, not stale text');
+  assert.equal(sentChats[0].titleText, edited, 'flush passes the edited composer text as titleText');
+  assert.equal(sentChats[0].sessionId, 'A');
+  assert.deepEqual(state.queued.map(entry => entry.id), [sibling.id], 'flushed item leaves the queue; sibling stays');
+  const userBubbles = state.chatItems.filter(entry => entry && entry.type === 'user');
+  assert.equal(userBubbles.length, 1);
+  assert.equal(userBubbles[0].text, edited, 'sent bubble uses the edited display text');
+});
+
+test('real editQueued formats attachment displayText and honors the hasMetaPayload gate', async () => {
+  const attachments = [{ basename: 'q3.docx' }];
+  const scenePrompt = markSceneComposerBody('标题', SCENE_ATTACHMENT_PROMPT_COPY.zh);
+  const sceneMeta = createDocumentWritingMessageMeta(scenePrompt);
+  const payloadText = String(sceneMeta.pinvouPayloadText).trim();
+  const withMetaPayload = shared.makeQueuedMessage(
+    11, '标题', payloadText, '标题\n\n📎 ["q3.docx"]', attachments, sceneMeta, false,
+  );
+  const metaWithoutPayload = { pinvouScene: sceneMeta.pinvouScene };
+  const unmarkedPayload = String(createDocumentWritingMessageMeta('季度总结').pinvouPayloadText);
+  const unmarkedSuffix = unmarkedPayload.slice('季度总结'.length);
+  const withoutMetaPayload = shared.makeQueuedMessage(
+    12, '季度总结', unmarkedPayload, '季度总结\n\n📎 ["q3.docx"]', attachments, metaWithoutPayload, false,
+  );
+  const { api, state } = loadChatQueueHarness([withMetaPayload, withoutMetaPayload]);
+
+  assert.equal(await api.editQueued('A', withMetaPayload.id, '  附件正文已改  '), true);
+  const firstUpdated = state.queued[0];
+  const expectedPayload = SCENE_COMPOSER_MARK + '附件正文已改' + scenePayloadSuffix(
+    SUFFIX_SCENE_ROUTES.find(route => route.key === 'document-writing').context,
+    SUFFIX_SCENE_ROUTES.find(route => route.key === 'document-writing').audit,
+  );
+  assert.equal(firstUpdated.payloadText, expectedPayload);
+  assert.equal(firstUpdated.displayText, '附件正文已改\n\n📎 ["q3.docx"]', 'displayText keeps the attachment line');
+
+  assert.equal(await api.editQueued('A', withoutMetaPayload.id, '  只改正文  '), true);
+  const secondUpdated = state.queued.find(entry => entry.id === withoutMetaPayload.id);
+  assert.ok(secondUpdated, 'edited item is requeued');
+  assert.equal(secondUpdated.text, '只改正文');
+  assert.equal(secondUpdated.payloadText, '只改正文' + unmarkedSuffix, 'payload envelope still rebuilds');
+  assert.equal(secondUpdated.displayText, '只改正文\n\n📎 ["q3.docx"]');
+  assert.equal(secondUpdated.meta, metaWithoutPayload, 'meta without pinvouPayloadText is not rewritten');
+  assert.equal('pinvouPayloadText' in secondUpdated.meta, false, 'hasMetaPayload=false never injects pinvouPayloadText');
 });
 
 test('all four suffix scenes keep queued edits editable on boilerplate-colliding inputs', () => {

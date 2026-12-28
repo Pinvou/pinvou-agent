@@ -139,26 +139,66 @@ for (const platform of ['tauri']) {
     assert.equal(harness.state.settings.search.provider, 'new');
   });
 
-  for (const failure of [false, true]) {
-    test(`${platform}: settings reads across clusters keep the newer ${failure ? 'fallback' : 'snapshot'}`, { timeout: 10000 }, async () => {
+  test(`${platform}: settings reads across clusters keep the newer snapshot`, { timeout: 10000 }, async () => {
+    const harness = boot(platform);
+    const first = harness.holdNext();
+    const refresh = harness.refresh();
+    const previous = await first.entered;
+    const second = harness.holdNext();
+    const read = harness.read();
+    await second.entered;
+    second.resolve({ sidebar: { date_grouping: false } });
+    await read;
+    const latest = harness.state.settings;
+    first.resolve(previous);
+    await refresh;
+    assert.equal(harness.state.settings, latest);
+    assert.equal(latest.sidebar.date_grouping, false);
+  });
+
+  test(`${platform}: failed non-initial settings read keeps live settings and discards superseded reads`, { timeout: 10000 }, async () => {
+    const harness = boot(platform);
+    const seeded = {
+      ...structuredClone(harness.state.settings),
+      theme: 'aurora',
+      color_scheme: 'dark',
+      language: 'en',
+      sidebar: { date_grouping: false },
+      pet: { enabled: true, selected_pet: 'mochi' },
+    };
+    harness.state.settings = seeded;
+    const first = harness.holdNext();
+    const refresh = harness.refresh();
+    await first.entered;
+    const second = harness.holdNext();
+    const read = harness.read();
+    await second.entered;
+    second.reject(new Error('current transport failure'));
+    await read;
+    assert.equal(harness.state.settings, seeded, 'failed background read must not replace live settings');
+    assert.equal(harness.state.settings.language, 'en', 'live language must not reset to zh-Hans');
+    assert.equal(harness.state.settings.theme, 'aurora');
+    assert.equal(harness.state.settings.color_scheme, 'dark');
+    assert.equal(harness.state.settings.sidebar.date_grouping, false);
+    assert.equal(harness.state.settings.pet.enabled, true);
+    assert.equal(harness.state.settings.pet.selected_pet, 'mochi');
+    first.resolve({ ...seeded, language: 'ja', theme: 'genesis', color_scheme: 'system' });
+    await refresh;
+    assert.equal(harness.state.settings, seeded, 'the superseded older response must still be discarded');
+    assert.equal(harness.state.settings.language, 'en');
+  });
+
+  test(`${platform}: cold-start initial settings failure still publishes the fallback`, { timeout: 10000 }, async () => {
+    for (const uninitialized of [null, {}]) {
       const harness = boot(platform);
-      const first = harness.holdNext();
-      const refresh = harness.refresh();
-      const previous = await first.entered;
-      const second = harness.holdNext();
-      const read = harness.read();
-      await second.entered;
-      if (failure) second.reject(new Error('current transport failure'));
-      else second.resolve({ sidebar: { date_grouping: false } });
-      await read;
-      const latest = harness.state.settings;
-      first.resolve(previous);
-      await refresh;
-      assert.equal(harness.state.settings, latest);
-      if (failure) assert.equal(latest.color_scheme, 'system', 'current failures keep the existing startup fallback');
-      else assert.equal(latest.sidebar.date_grouping, false);
-    });
-  }
+      harness.state.settings = uninitialized;
+      harness.failNext('get_settings');
+      await harness.read();
+      assert.equal(harness.state.settings.theme, 'genesis');
+      assert.equal(harness.state.settings.color_scheme, 'system');
+      assert.equal(harness.state.settings.language, 'zh-Hans');
+    }
+  });
 
   test(`${platform}: an older settings failure cannot replace a newer successful read`, { timeout: 10000 }, async () => {
     const harness = boot(platform);

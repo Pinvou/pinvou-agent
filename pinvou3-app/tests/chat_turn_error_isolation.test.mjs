@@ -1036,20 +1036,50 @@ assert.match(chatEventsSource, /addSystemItem\(notice, \{ turnErrorNotice: true 
 // follow-up shared-payload migration moved the whole reconcile body there, so the
 // lane delegation is now the shared commitReconciledWorkingSet call — pin
 // that plus the shared predicate body instead of any inline copy.
-const desktopReconcileStart = desktopBridgeSource.indexOf('  async function reconcileRemoteTurn(sid) {');
-assert.ok(desktopReconcileStart >= 0, 'desktop reconcileRemoteTurn definition must exist');
-const desktopReconcileOpen = desktopBridgeSource.indexOf('{', desktopReconcileStart);
-let desktopReconcileDepth = 0;
-let desktopReconcileEnd = -1;
-for (let index = desktopReconcileOpen; index < desktopBridgeSource.length; index += 1) {
-  if (desktopBridgeSource[index] === '{') desktopReconcileDepth += 1;
-  else if (desktopBridgeSource[index] === '}') {
-    desktopReconcileDepth -= 1;
-    if (desktopReconcileDepth === 0) { desktopReconcileEnd = index + 1; break; }
+function sliceCommentStrippedFunctionBody(source, signature) {
+  const start = source.indexOf(signature);
+  assert.ok(start >= 0, `${signature} definition must exist`);
+  const open = source.indexOf('{', start);
+  const chars = [];
+  let depth = 0;
+  let end = -1;
+  let quote = null;
+  let lineComment = false;
+  let blockComment = false;
+  for (let index = open; index < source.length; index += 1) {
+    const ch = source[index];
+    const next = source[index + 1];
+    if (lineComment) {
+      if (ch === '\n') { lineComment = false; chars.push(ch); }
+      continue;
+    }
+    if (blockComment) {
+      if (ch === '*' && next === '/') { blockComment = false; index += 1; chars.push(' '); }
+      continue;
+    }
+    if (quote) {
+      chars.push(ch);
+      if (ch === '\\') { chars.push(next); index += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '/' && next === '/') { lineComment = true; index += 1; continue; }
+    if (ch === '/' && next === '*') { blockComment = true; index += 1; continue; }
+    if (ch === '"' || ch === "'" || ch === '`') quote = ch;
+    chars.push(ch);
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) { end = index + 1; break; }
+    }
   }
+  assert.ok(end > open, 'function body slice must be bounded');
+  return chars.join('');
 }
-assert.ok(desktopReconcileEnd > desktopReconcileOpen, 'reconcileRemoteTurn body slice must be bounded');
-const desktopReconcileBody = desktopBridgeSource.slice(desktopReconcileStart, desktopReconcileEnd);
+const desktopReconcileBody = sliceCommentStrippedFunctionBody(
+  desktopBridgeSource,
+  'async function reconcileRemoteTurn(sid)',
+);
 assert.match(
   desktopReconcileBody,
   /^\s+commitReconciledWorkingSet\(sid, buf, saved\);/m,
@@ -1098,9 +1128,36 @@ assert.match(
 assert.match(chatEventsSource, /sweepUnpairedToolMeta\(\);/);
 
 assert.match(webBridgeSource, /turnErrorNotice && item\.text === notice/);
+const webReconcileSignature = 'async function reconcileRemoteTurn(sid)';
+const webCommitStatementPin = /^\s*(?:pinvouSharedweb\(\)\.)?commitReconciledWorkingSet\(sid, buf, saved\);/m;
+const webReconcileBody = sliceCommentStrippedFunctionBody(webBridgeSource, webReconcileSignature);
 assert.match(
-  webBridgeSource,
-  /commitReconciledWorkingSet\(sid, buf, saved\)/,
+  webReconcileBody,
+  webCommitStatementPin,
+  'web reconcileRemoteTurn must call commitReconciledWorkingSet as a live statement',
+);
+const webCommitCall = 'pinvouSharedweb().commitReconciledWorkingSet(sid, buf, saved);';
+assert.ok(webBridgeSource.includes(webCommitCall), 'web commit statement literal moved');
+const commentedWebSource = webBridgeSource.replace(webCommitCall, () => `// ${webCommitCall}`);
+assert.match(commentedWebSource, /commitReconciledWorkingSet\(sid, buf, saved\)/, 'comment mutant retains raw text');
+assert.doesNotMatch(
+  sliceCommentStrippedFunctionBody(commentedWebSource, webReconcileSignature),
+  webCommitStatementPin,
+  'commenting out the web commit call must fail the pin',
+);
+const blockCommentedWebSource = webBridgeSource.replace(webCommitCall, () => `/* ${webCommitCall} */`);
+assert.doesNotMatch(
+  sliceCommentStrippedFunctionBody(blockCommentedWebSource, webReconcileSignature),
+  webCommitStatementPin,
+  'block-commenting out the web commit call must fail the pin',
+);
+const uncalledHelperWebSource = webBridgeSource.replace(webCommitCall, 'void 0;')
+  + `\nfunction uncalledWebCommit(sid, buf, saved) {\n  ${webCommitCall}\n}\n`;
+assert.match(uncalledHelperWebSource, /commitReconciledWorkingSet\(sid, buf, saved\)/, 'moved-call mutant retains raw text');
+assert.doesNotMatch(
+  sliceCommentStrippedFunctionBody(uncalledHelperWebSource, webReconcileSignature),
+  webCommitStatementPin,
+  'moving the web commit call into an uncalled helper must fail the pin',
 );
 assert.match(
   read('src', 'shared', 'bridge-shared-helpers.js'),
