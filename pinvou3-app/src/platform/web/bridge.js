@@ -3006,12 +3006,61 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
     web_session_unavailable: "webSessionUnavailable",
     invalid_web_session_id: "webSessionUnavailable",
   };
+  let runtimeErrorLocalizer = null;
+  let runtimeErrorLocalizerLoad = null;
+  const fallbackLocalizeRuntimeError = function (err, language) {
+    const raw = String(err && err.message ? err.message : err || "");
+    const tag = String(language || "zh-Hans").toLowerCase();
+    const copy = tag.indexOf("en") === 0
+      ? {
+          pptx_session_profile_unavailable: "The presentation writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
+          gongwen_session_profile_unavailable: "The official-document writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
+        }
+      : tag.indexOf("ja") === 0
+        ? {
+            pptx_session_profile_unavailable: "プレゼンテーションツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
+            gongwen_session_profile_unavailable: "公文書ツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
+          }
+        : {
+            pptx_session_profile_unavailable: "演示文稿写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
+            gongwen_session_profile_unavailable: "公文写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
+          };
+    if (raw.includes("pptx_session_profile_unavailable")) return copy.pptx_session_profile_unavailable;
+    if (raw.includes("gongwen_session_profile_unavailable")) return copy.gongwen_session_profile_unavailable;
+    return raw;
+  };
+  function loadRuntimeErrorLocalizer() {
+    if (runtimeErrorLocalizer) return;
+    if (!runtimeErrorLocalizerLoad) {
+      try {
+        runtimeErrorLocalizerLoad = import("../../shared/runtime-error-messages.mjs")
+          .then(function (mod) {
+            if (mod && typeof mod.localizeRuntimeErrorMessage === "function") {
+              runtimeErrorLocalizer = mod.localizeRuntimeErrorMessage;
+            }
+          }, function () {});
+      } catch {
+        runtimeErrorLocalizerLoad = null;
+      }
+    }
+  }
+  function localizeBridgeRuntimeError(err) {
+    const raw = String(err && err.message ? err.message : err || "");
+    if (!raw.includes("pptx_session_profile_unavailable") && !raw.includes("gongwen_session_profile_unavailable")) {
+      return raw;
+    }
+    const language = state.settings && state.settings.language;
+    if (!runtimeErrorLocalizer) loadRuntimeErrorLocalizer();
+    return (runtimeErrorLocalizer || fallbackLocalizeRuntimeError)(err, language);
+  }
   function displayTurnError(err) {
     // RPC rejections arrive as Error objects (bootstrap.js wraps message.error
     // in new Error), Tauri invoke rejections as plain strings; prefer
     // Error.message over toString() so stable codes match without the
     // "Error: " prefix that toString() prepends.
     const text = String(err && err.message ? err.message : err || "");
+    const runtimeLocalized = localizeBridgeRuntimeError(err);
+    if (runtimeLocalized !== text) return runtimeLocalized;
     if (text.indexOf("image_input_unsupported") === 0) {
       return text.includes("能力未知") ? bt("imageUnknown") : bt("imageUnsupported");
     }
@@ -3174,7 +3223,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
   // flag is also set before notify() so even a caught subscriber error
   // could not fall through to the gate and double-dispatch (queued copy +
   // direct send).
-  async function doSendFor(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure, admission) {
+  async function doSendFor(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure, admission, titleText) {
     const callerToken = admission && admission.token;
     let ownerToken = callerToken;
     let requeuedInsteadOfDispatch = false;
@@ -3239,7 +3288,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
       }
       if (requeuedInsteadOfDispatch) return true;
       const accepted = await webAutoAdmissionGate(sid, function () {
-        return doSendForAdmitted(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure);
+        return doSendForAdmitted(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure, titleText);
       });
       directAccepted = accepted === true;
       return accepted;
@@ -3276,7 +3325,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
     }
   }
 
-  function doSendForAdmitted(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure) {
+  function doSendForAdmitted(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure, titleText) {
     turnUsageDirty[sid] = false; // 新一轮开始，重置口径保护
     const turnOwnerBuffer = getBuffer(sid);
     let submittedMessage = null;
@@ -3330,6 +3379,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
       }).filter(Boolean),
       sessionId: sid,
       restrictTools: !!restrictTools,
+      titleText: titleText == null ? undefined : titleText,
     };
     return invoke(chatCommand, chatArgs)
       .then(function () {
@@ -3456,7 +3506,7 @@ function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().reb
       notify();
       return;
     }
-    doSendFor(sid, item.payloadText == null ? item.text : item.payloadText, displayText, attachments, item.meta || null, !!item.restrictTools, true, { token: admissionToken })
+    doSendFor(sid, item.payloadText == null ? item.text : item.payloadText, displayText, attachments, item.meta || null, !!item.restrictTools, true, { token: admissionToken }, item.payloadText == null ? null : item.text)
       // Release + top-up drain on the accepted path (review JensenChen28 5811400272 P2): terminal
       // forwarding (chat:done) and the web_access_chat receipt are two independent publication paths, and
       // the receipt can land after this turn's terminal — at terminal time busy had dropped and the
@@ -3924,7 +3974,7 @@ function pinvouSharedwebN247496() {
       }
       // 新一轮先熄灭技能标；本轮 load_skill 会重新点亮。
       state.activeSkill = null;
-      return { snapshot: consumed, payloadText, restrictTools };
+      return { snapshot: consumed, payloadText, originalText: text, restrictTools };
     }
 function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreUiTurnState(consumed); }
     // Navigation interrupted the send: the text goes back to the session it
@@ -4047,6 +4097,9 @@ function restoreUiTurnState(consumed) { return pinvouSharedwebN247496().restoreU
         attachmentsPayload,
         meta,
         preparation.restrictTools,
+        undefined,
+        undefined,
+        preparation.payloadText === preparation.originalText ? null : preparation.originalText,
       );
     } catch (error) {
       // The admission gate THROWS (Auto posture, review zhuowp 5785283622
