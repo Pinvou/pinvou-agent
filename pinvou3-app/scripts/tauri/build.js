@@ -786,8 +786,8 @@ function windowsBundleTargets(args) {
 }
 
 /**
- * Byte-wise string order, so every list compared below is sorted by the same
- * total order regardless of the host locale.
+ * UTF-16 code-unit string order via `<` / `>` (StringComparer.Ordinal), so every
+ * list compared below is sorted by the same total order regardless of locale.
  *
  * @param {string} left First string.
  * @param {string} right Second string.
@@ -824,11 +824,10 @@ function sameStringList(left, right) {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
-// PowerShell `Sort-Object` on strings compares with the culture comparer
-// (case-insensitive, punctuation weighted below letters), not ordinal code
-// units. en-US ICU collation matches stage-resources.ps1's Sort-Object order
-// on ASCII staged paths, which the generated Delete/RMDir lines depend on.
-const NSIS_STAGING_PS_SORT = new Intl.Collator("en-US").compare;
+// stage-resources.ps1 sorts hook and manifest paths with
+// [StringComparer]::Ordinal (UTF-16 code-unit order), which is culture- and
+// NLS/ICU-independent and injective on distinct strings (zero ties). JS < / >
+// on strings compares UTF-16 code units exactly, matching byByteOrder.
 
 /**
  * Inventory every regular file and directory below `root` plus total bytes.
@@ -885,8 +884,9 @@ function quoteNsisLiteral(value) {
  * then the base packaging/windows/nsis/installer-hooks.nsh (UTF-8, BOM
  * stripped, trailing whitespace trimmed) and a final CRLF. Inputs are the
  * staged file bytes (`Ceiling(bytes / 1024)` KiB define), staged relative files
- * sorted by PowerShell Sort-Object, and staged directories sorted deepest-first
- * then Sort-Object. Written by Write-Utf8WithoutBom (UTF-8 without BOM).
+ * sorted by StringComparer.Ordinal code-unit order (byByteOrder), and staged
+ * directories sorted deepest-first then ordinal. Written by Write-Utf8WithoutBom
+ * (UTF-8 without BOM).
  *
  * @param {{tauriRoot: string, stagingResourcesRoot: string, stagedFiles: string[],
  *   stagedDirectories: string[], stagedBytes: number}} input Staging inputs.
@@ -912,12 +912,12 @@ function expectedNsisStagingHooksBuffer({
     "",
     "!macro PINVOU_UNINSTALL_STAGED_RESOURCES",
   ];
-  for (const relativeFile of [...stagedFiles].sort(NSIS_STAGING_PS_SORT)) {
+  for (const relativeFile of [...stagedFiles].sort(byByteOrder)) {
     const targetPath = quoteNsisLiteral(relativeFile.split("/").join("\\"));
     lines.push(`  Delete /REBOOTOK "$INSTDIR\\${targetPath}"`);
   }
   const directoriesByStageOrder = [...stagedDirectories].sort(
-    (left, right) => (right.split("/").length - left.split("/").length) || NSIS_STAGING_PS_SORT(left, right),
+    (left, right) => (right.split("/").length - left.split("/").length) || byByteOrder(left, right),
   );
   for (const relativeDirectory of directoriesByStageOrder) {
     const targetPath = quoteNsisLiteral(relativeDirectory.split("/").join("\\"));
@@ -1852,29 +1852,31 @@ const TARGET_MACHINE_ARCHITECTURES = {
 const HOST_FALLBACK_TARGET_TRIPLES = new Set(["universal-apple-darwin"]);
 
 /**
- * Refuse cargo `--target` options placed after `--` on `build`.
+ * Refuse cargo `--target` options placed after `--` on `build` and `dev`.
  *
  * Tauri CLI forwards post-`--` tokens verbatim to cargo: `tauri build
  * --no-bundle -- --target aarch64-unknown-linux-gnu` runs `cargo build
- * --target aarch64-unknown-linux-gnu ...` (probed on the lockfile-pinned CLI
- * 2.13.0). Tauri itself computes the binary directory from its OWN `--target`
- * option (unset here, so it looks in `target/release/`), while `targetTriple`
- * / `targetArchitecture` stop at `--` and select host overlays/sidecars. On a
- * non-clean tree Tauri can rename/package a stale host binary (exit 0) while
- * cargo compiled the target triple elsewhere. Parsing post-`--` `--target`
- * into wrapper state would not fix Tauri's lookup, so refuse and tell the
- * caller to pass `--target` before `--`.
+ * --target aarch64-unknown-linux-gnu ...`, and `tauri dev -- --target ...`
+ * runs `cargo run --target ...` (probed on the lockfile-pinned CLI 2.13.0).
+ * Tauri itself computes the binary directory from its OWN `--target`
+ * option (unset here, so it looks in `target/release/` or `target/debug/`),
+ * while `targetTriple` / `targetArchitecture` stop at `--` and select host
+ * overlays/sidecars. On a non-clean tree Tauri can use a stale host binary
+ * while cargo compiled the target triple elsewhere. Parsing post-`--`
+ * `--target` into wrapper state would not fix Tauri's lookup, so refuse and
+ * tell the caller to pass `--target` before `--`.
  *
  * Matches exact `--target` and `--target=<triple>` only: `--target-dir` is a
  * different option, and cargo's `--target` has no `-t` short (`cargo build
- * --help`). Non-`build` subcommands do not get the refusal.
+ * --help`). Non-`build`/`dev` subcommands (including `bundle`, where the CLI
+ * rejects trailing args itself) do not get the refusal.
  *
  * @param {string[]} args Full argument list passed to tauri.
  * @returns {string|null} The offending post-`--` token, or null when allowed.
  */
 function postDoubleDashCargoTarget(args) {
-  const commandIndex = tauriCommandIndex(args);
-  if (commandIndex < 0 || args[commandIndex] !== "build") return null;
+  const commandIndex = tauriSubcommandIndex(args);
+  if (commandIndex < 0 || (args[commandIndex] !== "build" && args[commandIndex] !== "dev")) return null;
   const doubleDashIndex = args.indexOf("--");
   if (doubleDashIndex === -1) return null;
   for (let index = doubleDashIndex + 1; index < args.length; index += 1) {
@@ -1889,12 +1891,13 @@ function postDoubleDashCargoTarget(args) {
 function assertNoPostDoubleDashCargoTarget(args) {
   const offending = postDoubleDashCargoTarget(args);
   if (offending === null) return;
+  const command = args[tauriSubcommandIndex(args)];
   throw new Error(
-    `Refusing cargo target option "${offending}" after "--" on build: Tauri forwards`
+    `Refusing cargo target option "${offending}" after "--" on ${command}: Tauri forwards`
       + " post-\"--\" arguments to cargo (cargo would place the binary in"
-      + " target/<triple>/release/), while Tauri itself still looks in target/release/"
-      + " and the wrapper selects host-architecture overlays/sidecars. Pass --target"
-      + " BEFORE -- to Tauri (for example: build --target <triple> -- <runner args>).",
+      + " target/<triple>/release/ or target/<triple>/debug/), while Tauri itself still looks in target/release/"
+      + " (or target/debug/ on dev) and the wrapper selects host-architecture overlays/sidecars. Pass --target"
+      + ` BEFORE -- to Tauri (for example: ${command} --target <triple> -- <runner args>).`,
   );
 }
 
@@ -1933,7 +1936,7 @@ function targetTriple(args) {
     const argument = args[i];
     // Post-`--` tokens are positionals to Tauri's own clap parser, so Tauri's
     // `--target` is not one of them and must not steer wrapper target state.
-    // On `build`, cargo DOES apply a post-`--` `--target` (Tauri forwards it);
+    // On `build` and `dev`, cargo DOES apply a post-`--` `--target` (Tauri forwards it);
     // that bypass is refused up front by assertNoPostDoubleDashCargoTarget
     // rather than misread here into state that cannot fix Tauri's lookup.
     // Past dev's first runner positional the same holds (`tauriScanLimit`).
