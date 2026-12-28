@@ -429,7 +429,8 @@ function markTurnRunning(turn, record) {
 //   - The trailing fallback pairs leftovers positionally; with more records
 //     than turns the surplus is record noise (a parked-steer resume
 //     continuation whose assistant_done attached to the original turn id), so
-//     prefer records that actually carry a terminal.
+//     prefer records that actually carry a terminal — unless a live row is
+//     in the pool, which pairs running ahead of closed leftovers.
 // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
 function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
   const timeline = pairDeepSeekTimeline(timelineEvents, options);
@@ -561,8 +562,9 @@ function assignDeepSeekTimelines(userTurns, timelineEvents, busy, options) {
     if (!turn.lifecycleKnown && !claimedTurns.has(index)) unassignedTurnEntries.push(index);
   });
   const unassignedTurns = unassignedTurnEntries.map(index => userTurns[index]);
+  const hasLiveUnassigned = unassignedRecords.some(record => record.liveTurn);
   const trailingSource = unassignedRecords.length > unassignedTurns.length
-    ? unassignedRecords.filter(record => record.status !== 'incomplete')
+    ? unassignedRecords.filter(record => (hasLiveUnassigned ? record.liveTurn : record.status !== 'incomplete'))
     : unassignedRecords;
   const trailingPairCount = Math.min(trailingSource.length, unassignedTurns.length);
   if (trailingPairCount <= 0) return;
