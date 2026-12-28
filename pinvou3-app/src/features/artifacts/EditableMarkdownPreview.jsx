@@ -379,11 +379,14 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         if (mayDiscardMarkdownDraft({ draftSettled: plan.draftSettled, editorMounted: editorMountedRef.current })) {
           discardMarkdownDraft(artifact?.path);
         } else if (plan.rebaseDraft && editorMountedRef.current) {
-          // 写入窗口内又出现了新输入：把缓存基线推进到刚落盘的 content，免得
-          // 重开对账被误判「磁盘已外部更新」而作废（plan.rebaseDraft 已含无新
-          // 重读前提；卸载实例不得写缓存）。未投影 DOM 输入在缓存里持有
-          // pendingHtml，latestDraftRef 仍是旧稿——只做期望基线 CAS 的
-          // baseline-only 更新，绝不调 rememberMarkdownDraft 覆盖 text/pendingHtml。
+          // New input arrived during the write window: advance the cache baseline
+          // to the content just persisted, so reopen reconciliation does not
+          // misjudge it as an external disk update and discard the draft
+          // (plan.rebaseDraft already implies no newer reload, and an unmounted
+          // instance must not write to the cache). Unprojected DOM input is held
+          // as pendingHtml in the cache while latestDraftRef is still the old
+          // draft — do only an expected-baseline CAS baseline-only update; never
+          // call rememberMarkdownDraft to overwrite text/pendingHtml.
           if (domPending) {
             rebaseMarkdownDraftBaseline(artifact?.path, expectedBaseline, content);
           } else {

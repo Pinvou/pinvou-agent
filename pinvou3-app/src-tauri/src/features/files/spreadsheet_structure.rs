@@ -1029,9 +1029,11 @@ fn compute_xlsx_sheet_limits<R: Read + Seek>(
     // 该名字（calamine `worksheet_cells_reader` 用 `.find` 取首个），即便
     // 首个条目 >32 MiB 或量不出跨度，也不让后续同名小表顶替绑定。
     let mut seen_sheet_names: HashSet<String> = HashSet::new();
-    // 同一 zip 条目索引只解压一次（calamine 的 cache 可能把多个路径键映射到
-    // 同一索引）；按索引备忘录缓存量程结果而非 XML 全文，既封顶重复 rel 目标
-    // 的解压成本，又避免常驻所有工作表 XML 字符串（单条声明帽 128 MiB）。
+    // Decompress each zip entry index at most once (calamine's cache can map
+    // multiple path keys to the same index); memoize span results by index
+    // rather than full XML strings to bound decompression cost for repeated
+    // rel targets without keeping every worksheet XML string resident (128 MiB
+    // cap on declared entry size).
     let mut sheet_span_cache: HashMap<usize, (Option<(u64, u64)>, Option<(u64, u64)>)> =
         HashMap::new();
     for (sheet_name, relationship_id) in sheets {
@@ -1222,18 +1224,22 @@ fn workbook_location<R: Read + Seek>(
     )))
 }
 
-/// 单张工作表预扫量程（round-12 M-B / round-13 F-15）：`formulas` 为
-/// `worksheet_formula` 推送集包围盒上界，`values` 为 `worksheet_range` 走查格
-/// 包围盒上界。两次独立遍历先镜像 `XlsxCellReader::new` preamble 走到首个
-/// `Start` `sheetData`，再分别逐事件镜像 calamine `next_formula`
-/// （`read_formula`/`read_formula_record`）与 `next_cell`（`read_value`）：
-/// 闭标签一律按完整 `e.name()` QName 匹配（不用 `local_name()`），外层 `row`/
-/// `c`/`sheetData` 状态转移用 `local_name` 与 reader 外层循环一致；XML reader
-/// 配置与 calamine `xml_reader` 完全一致（`check_end_names=false`、
-/// `expand_empty_elements=true`、`trim_text=false`、`check_comments=false`）。
-/// 属性读取走 calamine `RawAttrIter` 镜像（首匹配 `raw_attr("r")` 与
-/// `get_attrs!` 末匹配 + found 计数早退各自分开）。任何解析错误、Eof 提前或
-/// 越界/畸形引用都使对应量程返回 `None`（map 缺席 → 封锁），绝不使用部分量程。
+/// Pre-scanned spans for one worksheet: `formulas` is an upper bound on the
+/// bounding box of the set pushed by `worksheet_formula`, and `values` is an
+/// upper bound on the bounding box of cells walked by `worksheet_range`. Two
+/// independent passes first mirror the `XlsxCellReader::new` preamble up to the
+/// first `Start` `sheetData`, then mirror calamine's `next_formula`
+/// (`read_formula`/`read_formula_record`) and `next_cell` (`read_value`) event
+/// by event respectively: closing tags always match the full `e.name()` QName
+/// (never `local_name()`), while outer `row`/`c`/`sheetData` state transitions
+/// use `local_name` consistent with the reader's outer loop. XML reader config
+/// matches calamine's `xml_reader` exactly (`check_end_names=false`,
+/// `expand_empty_elements=true`, `trim_text=false`, `check_comments=false`).
+/// Attribute reading mirrors calamine's `RawAttrIter` (first-match
+/// `raw_attr("r")` and `get_attrs!` last-match + found-count early exit are kept
+/// separate). Any parse error, early `Eof`, or out-of-bounds/malformed reference
+/// returns `None` for the corresponding span (missing map entry -> blocked);
+/// partial spans are never used.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SheetCellSpans {
     pub formulas: (u64, u64),
@@ -1261,12 +1267,15 @@ fn calamine_xml_reader(xml: &str) -> Reader<&[u8]> {
     reader
 }
 
-/// 镜像 calamine `XlsxCellReader::new`（`cells_reader.rs:201-248`）的 preamble：
-/// 在首个 `Event::Start` local_name 为 `sheetData` 之前忽略一切事件（含游离的
-/// `</sheetData>` 等 End 标签与未知 Start/属性）；`<dimension>` 必须带精确 `ref`
-/// 属性且 `ref` 满足 `get_dimension` 网格范围，否则 reader 在物化前返回 `Err`。
-/// `Eof`（`NotAWorksheet`/`XmlEof`，calamine 空表或整表报错，不物化格）或 XML
-/// 解析错同样返回 `false`（不进 sheetData 走查，两路门对缺席键 fail closed）。
+/// Mirror the preamble of calamine `XlsxCellReader::new` (`cells_reader.rs:201-248`):
+/// ignore all events until the first `Event::Start` with local name `sheetData`
+/// (including stray `</sheetData>` End tags and unknown Start tags/attributes).
+/// `<dimension>` must carry an exact `ref` attribute whose value satisfies the
+/// `get_dimension` grid range, otherwise the reader returns `Err` before
+/// materializing cells. `Eof` (`NotAWorksheet`/`XmlEof`: calamine errors on an
+/// empty or whole sheet without materializing cells) or an XML parse error also
+/// returns `false` (never entering the sheetData walk; both gates fail closed on
+/// a missing map key).
 fn consume_to_sheet_data(reader: &mut Reader<&[u8]>) -> bool {
     loop {
         match reader.read_event() {

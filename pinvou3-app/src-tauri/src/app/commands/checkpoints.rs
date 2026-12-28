@@ -24,8 +24,9 @@ fn resolve_code_session_roots(
     Ok((roots.ledger, roots.execution))
 }
 
-/// `restore_checkpoint` 命中锁等待超时时返回稳定 `CHECKPOINT_BUSY` 标记，由前端
-/// 本地化「请稍后再回退」提示（其余错误保留 `context` 与错误链细节）。
+/// `restore_checkpoint` returns a stable `CHECKPOINT_BUSY` marker on lock-wait
+/// timeout so the frontend can localize a "try restoring again later" prompt
+/// (other errors keep `context` and error chain details).
 const CHECKPOINT_BUSY_MARKER: &str = "CHECKPOINT_BUSY";
 
 fn map_restore_busy_error(error: anyhow::Error, context: &str) -> String {

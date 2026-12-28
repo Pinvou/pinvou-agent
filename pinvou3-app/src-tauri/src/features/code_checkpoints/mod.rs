@@ -2339,19 +2339,24 @@ fn check_ignore_batches<'a, T: AsRef<Path>>(
 /// `git check-ignore -z --stdin` by a 1 MiB input-byte budget instead of one
 /// process per candidate or one unbounded call whose stdout can cross the 4 MiB
 /// capture kill limit. Each `-z` record emits at most its input path bytes plus
-/// NUL, so normal batch stdout stays within the same 1 MiB budget. 输入与输出
-/// 均走原始路径字节（`PathBuf` ↔ `OsStr`），非 UTF-8 路径可无损往返并与候选精确比对。
+/// NUL, so normal batch stdout stays within the same 1 MiB budget. Input and
+/// output use raw path bytes (`PathBuf` and `OsStr`), so non-UTF-8 paths
+/// round-trip losslessly and compare exactly against candidates.
 ///
-/// **Fail-closed**：git `check-ignore` 只有退出码 `0`（有 ignored 命中）与 `1`
-/// （无一命中）可信；其余一切退出码（典型如路径越过符号链接祖先时的 **128**
-/// `beyond a symbolic link`、不支持 pathspec magic 的 `128`/`129`）、信号杀死
-/// （`code() == None`）以及进程启动/超时/输出越界失败一律返回 `Err`，绝不
-/// 降级为空 ignored 集（空集会把路径误判为「未 ignored」，在放回侧触发穿链
-/// 写入或多余覆盖）。任一批失败即整体返回 `Err`；`Err` 消息不嵌入路径或 stderr
-/// （stderr 可能含敏感文件名）。
+/// **Fail-closed**: only git `check-ignore` exit codes `0` (ignored match found)
+/// and `1` (no match) are trusted; every other exit code (typically **128**
+/// `beyond a symbolic link` when a path traverses a symlink ancestor, or
+/// `128`/`129` for unsupported pathspec magic), termination by signal
+/// (`code() == None`), and process spawn/timeout/output-limit failures all
+/// return `Err` rather than degrading to an empty ignored set (an empty set
+/// would misclassify a path as "not ignored", causing writes through symlinks
+/// or unintended overwrites on restore). If any batch fails, return `Err` for
+/// the whole call; `Err` messages never embed paths or stderr (stderr may
+/// contain sensitive file names).
 ///
-/// `--stdin` 是 check-ignore 唯一支持的批量形态；各批候选依次写入 0600 暂存
-/// 文件作为子进程标准输入源，避免管道写入与超时守护互锁。
+/// `--stdin` is the only batch form `check-ignore` supports; write each batch's
+/// candidates in sequence to a 0600 staging file used as the child process's
+/// stdin source, avoiding deadlock between pipe writes and the timeout guard.
 fn batch_check_ignored(
     repo: &Path,
     execution_root: &Path,
