@@ -322,10 +322,11 @@ try {
 
   // ---- 3. resolveNativeHydrationSnapshot ----------------------------------
   // Body-read adoption: an unadvanced epoch adopts the verified first-read
-  // snapshot with no reread; an advanced epoch rereads once (stable reread
-  // wins, another advance skips warm lanes but lets cold lanes take the
-  // newest snapshot, reread failure reports and keeps warm lanes live);
-  // losing the lane aborts the whole adoption.
+  // snapshot with no reread; an advanced epoch rereads with bounded retries
+  // (each reread is accepted only when the epoch captured immediately before
+  // THAT reread is unchanged when it settles; persistent churn skips rebuild
+  // on both warm and cold lanes, reread IPC failure reports and keeps warm
+  // lanes live); losing the lane aborts the whole adoption.
   {
     // unchanged epoch: adopt the first read directly, no reread IPC.
     const stillLane = createNativeLane();
@@ -359,33 +360,65 @@ try {
       { saved: consistentSaved, skip: false, aborted: false },
     );
 
-    // advanced again during the reread: the warm lane abandons rebuild (live
-    // items are strictly newer than any in-flight snapshot).
+    // advanced again during every reread: warm lane abandons rebuild after 3
+    // bounded attempts (live items are strictly newer than any in-flight snapshot).
     const warmLane = createNativeLane();
     warmLane.hydrated = true;
     warmLane.timelineReadEpoch = 8;
+    warmLane.items = [{ id: 'warm-live', type: 'assistant', text: 'warm live answer' }];
+    let warmRereads = 0;
     const warmHydration = await resolveNativeHydrationSnapshot(warmLane, 7, consistentSaved, {
       reread: async () => {
-        warmLane.timelineReadEpoch = 9;
+        warmRereads += 1;
+        warmLane.timelineReadEpoch += 1;
         return rereadSaved;
       },
       isCurrent: () => true,
     });
     assert.deepEqual(warmHydration, { saved: null, skip: true, aborted: false },
-      'a twice-advanced read skips hydration on a warm lane without aborting the session');
+      'a persistently advancing read skips hydration on a warm lane without aborting the session');
+    assert.equal(warmRereads, 3, 'warm lane rereads are bounded at 3 attempts');
+    assert.deepEqual(warmLane.items, [{ id: 'warm-live', type: 'assistant', text: 'warm live answer' }]);
 
-    // ...the cold lane still adopts the newest available snapshot.
+    // ...the cold lane must NOT adopt a snapshot from a reread whose epoch
+    // changed in flight: after 3 exhausted attempts it skips hydrateNativeLane,
+    // leaving live items untouched and lane.hydrated false (not falsely hydrated).
     const coldLane = createNativeLane();
     coldLane.hydrated = false;
     coldLane.timelineReadEpoch = 8;
+    coldLane.items = [{ id: 'cold-live', type: 'assistant', text: 'cold live answer' }];
+    let coldRereads = 0;
     const coldHydration = await resolveNativeHydrationSnapshot(coldLane, 7, consistentSaved, {
       reread: async () => {
-        coldLane.timelineReadEpoch = 9;
+        coldRereads += 1;
+        coldLane.timelineReadEpoch += 1;
         return rereadSaved;
       },
       isCurrent: () => true,
     });
-    assert.deepEqual(coldHydration, { saved: rereadSaved, skip: false, aborted: false });
+    assert.deepEqual(coldHydration, { saved: null, skip: true, aborted: false },
+      'an epoch-mismatched reread never overwrites live items on a cold lane');
+    assert.equal(coldRereads, 3, 'cold lane rereads are bounded at 3 attempts');
+    assert.equal(coldLane.hydrated, false, 'skipped cold hydration does not set hydrated');
+    assert.deepEqual(coldLane.items, [{ id: 'cold-live', type: 'assistant', text: 'cold live answer' }]);
+
+    // cold lane where only the first reread races an epoch bump: the retry
+    // captures a fresh epoch, adopts the stable second reread, and skip=false
+    // lets the caller hydrateNativeLane (and set hydrated=true).
+    const retryColdLane = createNativeLane();
+    retryColdLane.hydrated = false;
+    retryColdLane.timelineReadEpoch = 8;
+    let retryColdRereads = 0;
+    const retryColdHydration = await resolveNativeHydrationSnapshot(retryColdLane, 7, consistentSaved, {
+      reread: async () => {
+        retryColdRereads += 1;
+        if (retryColdRereads === 1) retryColdLane.timelineReadEpoch = 9;
+        return rereadSaved;
+      },
+      isCurrent: () => true,
+    });
+    assert.deepEqual(retryColdHydration, { saved: rereadSaved, skip: false, aborted: false });
+    assert.equal(retryColdRereads, 2, 'one transient epoch bump costs one retry, not three');
 
     // reread failure: reported through onRereadFailure; the warm lane keeps
     // its live items, the cold lane falls back to the first read.
