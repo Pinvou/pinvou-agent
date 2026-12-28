@@ -56,6 +56,7 @@ import {
   applyNativeChatEvent,
   appendLocalUserMessage,
   appendNativeSystemItem,
+  createNativeColdHydrationRecovery,
   createNativeLane,
   hydrateNativeLane,
   refreshNativeTurnTimeline,
@@ -1164,6 +1165,25 @@ export function CodexAcpView({
     }
     return lane;
   }
+  // Bounded self-heal for a cold lane whose initial hydration skipped on epoch
+  // churn: retries on quiet timers and chat:done while this lane is the active,
+  // mounted lane; never overlaps its own reloads and stops once lane.hydrated.
+  const coldHydrationRecoveryRef = useRef(null);
+  if (!coldHydrationRecoveryRef.current) {
+    coldHydrationRecoveryRef.current = createNativeColdHydrationRecovery(
+      sessionId => guardedReload(sessionId),
+      {
+        isActive: (sessionId, lane) => nativeTimelineMountedRef.current
+          && activeIdRef.current === sessionId
+          && nativeSessionIdsRef.current.has(sessionId)
+          && nativeLanesRef.current.get(sessionId) === lane,
+      },
+    );
+  }
+  useEffect(() => {
+    const recovery = coldHydrationRecoveryRef.current;
+    return () => recovery?.cancel();
+  }, []);
   const activeNativeLane = isNativeAgent && activeId
     ? nativeLanesRef.current.get(activeId) || null
     : null;
@@ -2242,6 +2262,7 @@ export function CodexAcpView({
           hydrateNativeLane(lane, hydration.saved, (lane.timelineReadEpoch || 0) === laneEpoch
             ? consistentTimeline : lane.timeline);
         }
+        coldHydrationRecoveryRef.current?.onHydrationSettled(id, lane);
         // lane 随组件卸载销毁，chat:user_input_required 不重发：经后端 pending
         // 登记还原挂起的确认卡（applyNativeChatEvent 按 toolCallId 幂等去重），
         // 并顺带恢复 turn 进行中的 busy 展示。
@@ -3099,7 +3120,10 @@ export function CodexAcpView({
         language: eventContext.language,
         modelServiceState: sessionId === activeIdRef.current ? eventContext.modelServiceState : null,
       });
-      if (name === 'chat:done') void refreshNativeAuthoritativeTimeline(sessionId, lane);
+      if (name === 'chat:done') {
+        void refreshNativeAuthoritativeTimeline(sessionId, lane);
+        coldHydrationRecoveryRef.current?.onChatDone(sessionId, lane);
+      }
       if (name === 'chat:turn_started' || name === 'chat:done') {
         refreshSessions().catch(() => {});
       }

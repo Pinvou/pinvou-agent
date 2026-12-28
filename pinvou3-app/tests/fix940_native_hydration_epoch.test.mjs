@@ -1,15 +1,15 @@
 #!/usr/bin/env node
-// Regression tests for PR #940 review item 7:
+// Regression tests for PR #940 review item 7 and its cold-lane liveness follow-up:
 // cold native-lane hydration must never adopt a body snapshot taken before a
-// newer epoch bump and overwrite a completed live answer with it.
+// newer epoch bump over a completed live answer, and a cold lane that skips
+// hydration after reread churn must self-heal once the turn stream goes quiet.
 //
 // Drives the real code-native-lane.js exports and reproduces the exact
-// CodexAcpView.loadSession call sequence (CodexAcpView.jsx:2205-2232 and the
-// native chat event listener at CodexAcpView.jsx:3085-3091).
+// CodexAcpView.loadSession call sequence and native chat event listener hooks.
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { cpSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -41,7 +41,37 @@ function deferred() {
 }
 
 async function flushMicrotasks() {
-  for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  for (let i = 0; i < 40; i += 1) await Promise.resolve();
+}
+
+function createFakeTimers() {
+  let nextId = 1;
+  const pending = new Map();
+  return {
+    setTimeout(callback, ms) {
+      const id = nextId;
+      nextId += 1;
+      pending.set(id, { callback, ms });
+      return id;
+    },
+    clearTimeout(id) {
+      pending.delete(id);
+    },
+    get count() {
+      return pending.size;
+    },
+    delays() {
+      return [...pending.values()].map(entry => entry.ms);
+    },
+    runNext() {
+      const first = pending.entries().next();
+      if (first.done) return false;
+      const [id, entry] = first.value;
+      pending.delete(id);
+      entry.callback();
+      return true;
+    },
+  };
 }
 
 function textMessage(role, text) {
@@ -75,21 +105,24 @@ const CONSISTENT_TIMELINE = [
 ];
 
 try {
+  const laneModule = await import(pathToFileURL(path.join(temp, 'features', 'codex', 'code-native-lane.js')).href);
   const {
     applyNativeChatEvent,
+    createNativeColdHydrationRecovery,
     createNativeLane,
     hydrateNativeLane,
     projectNativeLane,
     refreshNativeTurnTimeline,
     resolveNativeHydrationSnapshot,
-  } = await import(pathToFileURL(path.join(temp, 'features', 'codex', 'code-native-lane.js')).href);
+  } = laneModule;
 
-  // Replays CodexAcpView.jsx:2205-2232 with a controllable load_session IPC and
-  // records the hydration object returned by resolveNativeHydrationSnapshot.
-  function startLoadSession(lane) {
+  // Replays CodexAcpView.jsx loadSession native hydration + post-hydration hook
+  // with controllable load_session IPC, an instant injected sleep, and a
+  // reference to the real cold-hydration recovery scheduler.
+  function startLoadSession(lane, { recovery = null, isCurrent = () => true, rereadHook = null } = {}) {
     const firstLoad = deferred();
     const rereadCalls = [];
-    let laneEpochAtAdoptReturn = null;
+    const sleeps = [];
     let hydrationResult = null;
     const loadDone = (async () => {
       const laneEpoch = lane.timelineReadEpoch || 0;
@@ -105,24 +138,26 @@ try {
           rereadCalls.push(call);
           return call.promise;
         },
-        isCurrent: () => true,
+        sleep: async ms => { sleeps.push(ms); },
+        isCurrent,
       });
       hydrationResult = hydration;
-      laneEpochAtAdoptReturn = lane.timelineReadEpoch || 0;
       if (hydration.aborted) return null;
       if (!hydration.skip) {
         hydrateNativeLane(lane, hydration.saved, (lane.timelineReadEpoch || 0) === laneEpoch
           ? consistentTimeline
           : lane.timeline);
       }
+      if (rereadHook) rereadHook(hydration);
+      recovery?.onHydrationSettled(SESSION_ID, lane);
       return hydration;
     })();
     return {
       firstLoad,
       rereadCalls,
+      sleeps,
       loadDone,
       getHydration: () => hydrationResult,
-      getAdoptEpoch: () => laneEpochAtAdoptReturn,
     };
   }
 
@@ -144,23 +179,25 @@ try {
     assert.equal(lane.timelineReadEpoch, 2, 'chat:done advances epoch to 2');
     assert.ok(lane.items.some(item => item.type === 'assistant' && item.text === 'Completed live answer'));
 
-    // Pre-turn reread resolves late: rejected by its epoch check, then a fresh reread succeeds.
+    // Pre-turn reread resolves late: rejected by its epoch check, backoff, then a fresh reread succeeds.
     load.rereadCalls[0].resolve(STALE_PRETURN_REREAD);
     await flushMicrotasks();
     assert.equal(load.rereadCalls.length, 2, 'mismatch on reread #1 schedules a bounded retry with a fresh epoch');
+    assert.equal(load.sleeps.length, 1, 'one backoff pause happened between reread #1 and reread #2');
     load.rereadCalls[1].resolve(FRESH_CONSISTENT_SAVED);
     await load.loadDone;
 
     const texts = lane.items.filter(item => item.type === 'assistant').map(item => item.text);
     assert.ok(texts.includes('Completed live answer'), 'the completed answer survives in lane.items');
     assert.equal(load.rereadCalls.length, 2, 'no extra rereads once an epoch-consistent snapshot is available');
+    assert.equal(load.sleeps.length, 1, 'no sleep after the final/accepted reread');
     assert.deepEqual(load.getHydration(), { saved: FRESH_CONSISTENT_SAVED, skip: false, aborted: false });
     assert.equal(lane.hydrated, true, 'hydrated is set only when an epoch-consistent snapshot was applied');
     const projected = projectNativeLane(lane, SESSION_ID);
     assert.ok(projected.turns.length >= 1, 'projected lane still renders turns');
   });
 
-  await test('exhausted retries on a cold lane keep live items untouched, do not mark hydrated, and keep timeline refresh working', async () => {
+  await test('exhausted retries on a cold lane keep live items untouched, sleep only between attempts, and timeline refresh works', async () => {
     const lane = createNativeLane();
     const load = startLoadSession(lane);
 
@@ -175,7 +212,6 @@ try {
     const liveItemsBefore = [...lane.items];
     const liveTimelineBefore = lane.timeline;
 
-    // Every reread resolves with a stale pre-turn snapshot after another turn event bumped the epoch again.
     for (let attempt = 0; attempt < 5; attempt += 1) {
       if (load.rereadCalls.length <= attempt) await flushMicrotasks();
       const pendingCall = load.rereadCalls[attempt];
@@ -190,13 +226,14 @@ try {
     await load.loadDone;
 
     assert.equal(load.rereadCalls.length, 3, 'reread attempts are bounded at 3');
+    assert.equal(load.sleeps.length, 2, '2 sleeps for 3 attempts — never after the final attempt');
+    assert.ok(load.sleeps.every(ms => ms >= 50 && ms <= 100), 'default backoff pause is 50-100ms');
     assert.deepEqual(load.getHydration(), { saved: null, skip: true, aborted: false });
     assert.equal(lane.hydrated, false, 'cold lane is not marked hydrated from a rejected stale snapshot');
     assert.deepEqual(lane.items, liveItemsBefore, 'live lane.items were never overwritten by the stale snapshot');
     assert.ok(lane.items.some(item => item.type === 'assistant' && item.text === 'Completed live answer'));
     assert.equal(lane.timeline, liveTimelineBefore, 'live lane.timeline was not swapped for the stale first read');
 
-    // Subsequent refreshNativeTurnTimeline does not depend on lane.hydrated and still updates lane.timeline.
     const refreshed = await refreshNativeTurnTimeline(lane, async () => lane.timeline.map(event => (
       event.event === 'assistant_done' ? { ...event, timestamp: event.timestamp + 100 } : { ...event }
     )), () => true);
@@ -204,10 +241,35 @@ try {
     assert.ok(lane.items.some(item => item.type === 'assistant' && item.text === 'Completed live answer'));
   });
 
+  await test('backoff checks ownership before and after sleeping and aborts promptly when session becomes non-current', async () => {
+    const lane = createNativeLane();
+    lane.timelineReadEpoch = 8;
+    let rereads = 0;
+    const sleeps = [];
+    let current = true;
+    const result = await resolveNativeHydrationSnapshot(lane, 7, OLD_SAVED, {
+      reread: async () => {
+        rereads += 1;
+        lane.timelineReadEpoch += 1;
+        return STALE_PRETURN_REREAD;
+      },
+      sleep: async ms => {
+        sleeps.push(ms);
+        current = false;
+      },
+      isCurrent: () => current,
+    });
+    assert.deepEqual(result, { saved: null, skip: true, aborted: true },
+      'losing currentness during backoff aborts the load instead of skipping as a normal cold skip');
+    assert.equal(rereads, 1, 'no further reread runs after ownership is lost during backoff');
+    assert.equal(sleeps.length, 1);
+  });
+
   await test('epoch captured immediately before each retry: fresh epoch on retry 2 is accepted without a 3rd reread', async () => {
     const lane = createNativeLane();
     lane.timelineReadEpoch = 4;
     let calls = 0;
+    const sleeps = [];
     const result = await resolveNativeHydrationSnapshot(lane, 3, OLD_SAVED, {
       reread: async () => {
         calls += 1;
@@ -217,9 +279,11 @@ try {
         }
         return FRESH_CONSISTENT_SAVED;
       },
+      sleep: async ms => { sleeps.push(ms); },
       isCurrent: () => true,
     });
     assert.equal(calls, 2);
+    assert.equal(sleeps.length, 1);
     assert.deepEqual(result, { saved: FRESH_CONSISTENT_SAVED, skip: false, aborted: false });
   });
 
@@ -239,6 +303,7 @@ try {
         churnLane.timelineReadEpoch += 1;
         return STALE_PRETURN_REREAD;
       },
+      sleep: async () => {},
       isCurrent: () => true,
     });
     assert.equal(churnCalls, 3, 'warm lane rereads are bounded too');
@@ -256,10 +321,222 @@ try {
         if (settleCalls === 1) settleLane.timelineReadEpoch = 6;
         return FRESH_CONSISTENT_SAVED;
       },
+      sleep: async () => {},
       isCurrent: () => true,
     });
     assert.equal(settleCalls, 2);
     assert.deepEqual(settleResult, { saved: FRESH_CONSISTENT_SAVED, skip: false, aborted: false });
+  });
+
+  // Shared faithful runtime harness for the CodexAcpView hooks:
+  // - loadSession native body path (laneEpoch -> resolveNativeHydrationSnapshot
+  //   -> hydrateNativeLane when !skip -> recovery.onHydrationSettled),
+  // - guardedReload (active session check before loadSession),
+  // - native chat event listener (applyNativeChatEvent + chat:done hooks).
+  function createSelfHealHarness(lane) {
+    assert.equal(typeof createNativeColdHydrationRecovery, 'function',
+      'code-native-lane.js exports createNativeColdHydrationRecovery');
+    const timers = createFakeTimers();
+    const state = {
+      activeSessionId: SESSION_ID,
+      mounted: true,
+      laneInMap: lane,
+      savedOnDisk: FRESH_CONSISTENT_SAVED,
+      firstReadChurn: false,
+      rereadChurn: false,
+      loadCalls: 0,
+      rereadCalls: 0,
+    };
+
+    const bumpTurnBoundary = label => {
+      applyNativeChatEvent(lane, 'chat:turn_started', { session_id: SESSION_ID, turn_id: label });
+    };
+
+    const runLoadSession = async () => {
+      state.loadCalls += 1;
+      const laneEpoch = lane.timelineReadEpoch || 0;
+      const firstReadSnapshot = state.firstReadChurn ? OLD_SAVED : structuredClone(state.savedOnDisk);
+      const [loaded, sessionTimeline] = await Promise.all([
+        Promise.resolve(firstReadSnapshot),
+        Promise.resolve(CONSISTENT_TIMELINE.map(event => ({ ...event }))),
+      ]);
+      // Model turn boundaries arriving while the first load_session IPC is in flight.
+      if (state.firstReadChurn) bumpTurnBoundary(`first-churn-${state.loadCalls}`);
+      const hydration = await resolveNativeHydrationSnapshot(lane, laneEpoch, loaded, {
+        reread: async () => {
+          state.rereadCalls += 1;
+          if (state.rereadChurn) bumpTurnBoundary(`reread-churn-${state.rereadCalls}`);
+          return structuredClone(STALE_PRETURN_REREAD);
+        },
+        sleep: async () => {},
+        isCurrent: () => state.mounted && state.laneInMap === lane,
+      });
+      if (hydration.aborted) return null;
+      if (!hydration.skip) {
+        hydrateNativeLane(lane, hydration.saved, (lane.timelineReadEpoch || 0) === laneEpoch
+          ? sessionTimeline
+          : lane.timeline);
+      }
+      recovery.onHydrationSettled(SESSION_ID, lane);
+      return hydration;
+    };
+
+    // Same guard as guardedReload(sessionId) in CodexAcpView.jsx.
+    const guardedReload = sessionId => (
+      state.activeSessionId === sessionId ? runLoadSession() : Promise.resolve(null)
+    );
+
+    const recovery = createNativeColdHydrationRecovery(guardedReload, {
+      isActive: (sessionId, laneArg) => state.mounted
+        && state.activeSessionId === sessionId
+        && state.laneInMap === laneArg,
+      setTimeout: (cb, ms) => timers.setTimeout(cb, ms),
+      clearTimeout: id => timers.clearTimeout(id),
+    });
+
+    return {
+      timers,
+      state,
+      recovery,
+      fireChatDone: () => {
+        applyNativeChatEvent(lane, 'chat:done', { session_id: SESSION_ID, status: 'Completed' });
+        recovery.onChatDone(SESSION_ID, lane);
+      },
+      guardedReload,
+    };
+  }
+
+  await test('self-heal on quiet chat:done: cold lane latched unhydrated after churn hydrates full history and stops reloading once hydrated', async () => {
+    const lane = createNativeLane();
+    const harness = createSelfHealHarness(lane);
+    harness.state.firstReadChurn = true;
+    harness.state.rereadChurn = true;
+
+    // Initial cold load races turn_started on first read and on all 3 rereads -> exhausts.
+    await harness.guardedReload(SESSION_ID);
+    await flushMicrotasks();
+    assert.equal(harness.state.rereadCalls, 3, '3 bounded rereads attempted during churn');
+    assert.equal(lane.hydrated, false, 'cold lane skipped hydration and is not yet hydrated');
+    assert.equal(Boolean(SESSION_ID && lane.hydrated), false, 'sessionReady formula false while unhydrated');
+    assert.deepEqual(harness.timers.delays(), [300], 'bounded delayed chain scheduled first 300ms retry');
+
+    // Subsequent quiet chat:done bumps epoch once, turn finishes (no further churn),
+    // and disk holds the full persisted history.
+    harness.state.firstReadChurn = false;
+    harness.state.rereadChurn = false;
+    lane.items = [{ type: 'assistant', text: 'partial live text' }];
+    harness.fireChatDone();
+    for (let i = 0; i < 20 && !lane.hydrated; i += 1) {
+      await flushMicrotasks();
+    }
+    await flushMicrotasks();
+
+    assert.equal(lane.hydrated, true, 'quiet chat:done self-healed lane.hydrated to true');
+    assert.equal(Boolean(SESSION_ID && lane.hydrated), true, 'sessionReady becomes true so send re-enables');
+    const userAndAssistant = lane.items
+      .filter(item => item.type === 'user' || item.type === 'assistant')
+      .map(item => `${item.type}:${item.text}`);
+    assert.deepEqual(userAndAssistant, [
+      'user:Earlier question',
+      'assistant:Earlier answer',
+      'user:Live question',
+      'assistant:Completed live answer',
+    ], 'full persisted history loaded, including live answer and prior history');
+    assert.equal(harness.timers.count, 0, 'no further recovery timer scheduled once hydrated');
+
+    const loadsAtHydration = harness.state.loadCalls;
+    const rereadsAtHydration = harness.state.rereadCalls;
+    harness.fireChatDone();
+    await flushMicrotasks();
+    assert.equal(harness.state.loadCalls, loadsAtHydration, 'repeated chat:done after hydration triggers no extra loads');
+    assert.equal(harness.state.rereadCalls, rereadsAtHydration, 'reread count stays flat once hydrated');
+  });
+
+  await test('self-heal on delayed timers: bounded chain recovers when churn subsides and never reloads inactive or disposed lanes', async () => {
+    const lane = createNativeLane();
+    const harness = createSelfHealHarness(lane);
+    harness.state.firstReadChurn = true;
+    harness.state.rereadChurn = true;
+
+    await harness.guardedReload(SESSION_ID);
+    assert.equal(lane.hydrated, false);
+    assert.deepEqual(harness.timers.delays(), [300]);
+
+    // Timer 1 fires while churn is still ongoing -> skips and advances to 800ms.
+    harness.timers.runNext();
+    for (let i = 0; i < 10 && harness.timers.delays()[0] !== 800; i += 1) await flushMicrotasks();
+    assert.equal(lane.hydrated, false);
+    assert.deepEqual(harness.timers.delays(), [800], 'second delayed retry scheduled at 800ms');
+
+    // Churn subsides before timer 2 fires -> timer 2 heals and no timer 3 is scheduled.
+    harness.state.firstReadChurn = false;
+    harness.state.rereadChurn = false;
+    harness.timers.runNext();
+    for (let i = 0; i < 20 && !lane.hydrated; i += 1) await flushMicrotasks();
+    assert.equal(lane.hydrated, true, 'delayed timer self-heal hydrated the cold lane once churn subsided');
+    assert.equal(harness.timers.count, 0, 'no 1500ms follow-up scheduled after recovery succeeded');
+
+    // Inactive guard: a fresh unhydrated lane with pending timer never reloads once session switched.
+    const lane2 = createNativeLane();
+    const harness2 = createSelfHealHarness(lane2);
+    harness2.state.firstReadChurn = true;
+    harness2.state.rereadChurn = true;
+    await harness2.guardedReload(SESSION_ID);
+    assert.equal(harness2.timers.count, 1);
+    const loadsBeforeSwitch = harness2.state.loadCalls;
+    harness2.state.activeSessionId = 'other-session';
+    harness2.timers.runNext();
+    harness2.recovery.onChatDone(SESSION_ID, lane2);
+    await flushMicrotasks();
+    assert.equal(harness2.state.loadCalls, loadsBeforeSwitch, 'neither timer nor chat:done reloads after switching active session');
+    assert.equal(lane2.hydrated, false);
+    harness2.recovery.cancel();
+    assert.equal(harness2.timers.count, 0);
+  });
+
+  await test('recovery scheduler never overlaps its own reloads and cancel() neutralizes pending timers', async () => {
+    const lane = createNativeLane();
+    const timers = createFakeTimers();
+    const gate = deferred();
+    let reloadCalls = 0;
+    const reload = () => {
+      reloadCalls += 1;
+      if (reloadCalls === 1) return gate.promise;
+      return Promise.resolve();
+    };
+    const recovery = createNativeColdHydrationRecovery(reload, {
+      isActive: () => true,
+      delaysMs: [10, 20],
+      setTimeout: (cb, ms) => timers.setTimeout(cb, ms),
+      clearTimeout: id => timers.clearTimeout(id),
+    });
+    recovery.onChatDone(SESSION_ID, lane);
+    await flushMicrotasks();
+    assert.equal(reloadCalls, 1);
+    // Second chat:done while first reload is still in flight must be coalesced (no overlap).
+    recovery.onChatDone(SESSION_ID, lane);
+    await flushMicrotasks();
+    assert.equal(reloadCalls, 1, 'chat:done during an in-flight recovery reload does not start a second reload');
+    gate.resolve();
+    await flushMicrotasks();
+
+    // Pending timer cancelled by cancel() leaves zero scheduled timers.
+    lane.timelineReadEpoch = 1;
+    recovery.onHydrationSettled(SESSION_ID, lane);
+    assert.equal(timers.count, 1);
+    recovery.cancel();
+    assert.equal(timers.count, 0);
+  });
+
+  await test('CodexAcpView wires recovery into loadSession, guardedReload, chat:done, and unmount cleanup', () => {
+    const viewSource = readFileSync(path.join(root, 'src', 'features', 'codex', 'CodexAcpView.jsx'), 'utf8');
+    assert.ok(viewSource.includes('createNativeColdHydrationRecovery('), 'CodexAcpView constructs the recovery scheduler');
+    assert.ok(viewSource.includes('sessionId => guardedReload(sessionId)'), 'recovery reload reuses guardedReload ownership check');
+    assert.ok(viewSource.includes('coldHydrationRecoveryRef.current?.onHydrationSettled(id, lane);'),
+      'loadSession reports settled hydration so skips arm recovery');
+    assert.match(viewSource, /if \(name === 'chat:done'\) \{[^}]*coldHydrationRecoveryRef\.current\?\.onChatDone\(sessionId, lane\);/,
+      'chat:done event listener notifies recovery scheduler');
+    assert.ok(viewSource.includes('recovery?.cancel()'), 'unmount cleanup cancels pending recovery timers');
   });
 } finally {
   rmSync(temp, { recursive: true, force: true });

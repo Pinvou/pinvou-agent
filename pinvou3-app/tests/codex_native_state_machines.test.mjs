@@ -367,17 +367,21 @@ try {
     warmLane.timelineReadEpoch = 8;
     warmLane.items = [{ id: 'warm-live', type: 'assistant', text: 'warm live answer' }];
     let warmRereads = 0;
+    const warmSleeps = [];
     const warmHydration = await resolveNativeHydrationSnapshot(warmLane, 7, consistentSaved, {
       reread: async () => {
         warmRereads += 1;
         warmLane.timelineReadEpoch += 1;
         return rereadSaved;
       },
+      sleep: async ms => { warmSleeps.push(ms); },
       isCurrent: () => true,
     });
     assert.deepEqual(warmHydration, { saved: null, skip: true, aborted: false },
       'a persistently advancing read skips hydration on a warm lane without aborting the session');
     assert.equal(warmRereads, 3, 'warm lane rereads are bounded at 3 attempts');
+    assert.equal(warmSleeps.length, 2, 'backoff runs between attempts only, never after the final attempt');
+    assert.ok(warmSleeps.every(ms => ms >= 50 && ms <= 100), 'backoff delay is a short 50-100ms pause');
     assert.deepEqual(warmLane.items, [{ id: 'warm-live', type: 'assistant', text: 'warm live answer' }]);
 
     // ...the cold lane must NOT adopt a snapshot from a reread whose epoch
@@ -394,6 +398,7 @@ try {
         coldLane.timelineReadEpoch += 1;
         return rereadSaved;
       },
+      sleep: async () => {},
       isCurrent: () => true,
     });
     assert.deepEqual(coldHydration, { saved: null, skip: true, aborted: false },
@@ -409,16 +414,37 @@ try {
     retryColdLane.hydrated = false;
     retryColdLane.timelineReadEpoch = 8;
     let retryColdRereads = 0;
+    const retryColdSleeps = [];
     const retryColdHydration = await resolveNativeHydrationSnapshot(retryColdLane, 7, consistentSaved, {
       reread: async () => {
         retryColdRereads += 1;
         if (retryColdRereads === 1) retryColdLane.timelineReadEpoch = 9;
         return rereadSaved;
       },
+      sleep: async ms => { retryColdSleeps.push(ms); },
       isCurrent: () => true,
     });
     assert.deepEqual(retryColdHydration, { saved: rereadSaved, skip: false, aborted: false });
     assert.equal(retryColdRereads, 2, 'one transient epoch bump costs one retry, not three');
+    assert.equal(retryColdSleeps.length, 1, 'a single retry sleeps once before the retry reread');
+
+    // losing currentness during the backoff wait aborts before another reread.
+    const abortInSleepLane = createNativeLane();
+    abortInSleepLane.timelineReadEpoch = 8;
+    let abortInSleepRereads = 0;
+    let currentInSleep = true;
+    const abortInSleep = await resolveNativeHydrationSnapshot(abortInSleepLane, 7, consistentSaved, {
+      reread: async () => {
+        abortInSleepRereads += 1;
+        abortInSleepLane.timelineReadEpoch += 1;
+        return rereadSaved;
+      },
+      sleep: async () => { currentInSleep = false; },
+      isCurrent: () => currentInSleep,
+    });
+    assert.deepEqual(abortInSleep, { saved: null, skip: true, aborted: true },
+      'a session that becomes non-current during backoff aborts without further rereads');
+    assert.equal(abortInSleepRereads, 1);
 
     // reread failure: reported through onRereadFailure; the warm lane keeps
     // its live items, the cold lane falls back to the first read.

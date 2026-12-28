@@ -1402,6 +1402,12 @@ function sameTimelineRows(current, next) {
 }
 
 const MAX_HYDRATION_REREAD_ATTEMPTS = 3;
+const HYDRATION_REREAD_BACKOFF_MS = 80;
+const COLD_HYDRATION_RECOVERY_DELAYS_MS = [300, 800, 1500];
+
+function defaultHydrationSleep(ms) {
+  return new Promise(resolve => { setTimeout(resolve, ms); });
+}
 
 /// Body adoption guard for loadSession. Live turn lifecycle events
 /// (chat:user_message / turn_started / local send / terminal chat:done via
@@ -1416,17 +1422,18 @@ const MAX_HYDRATION_REREAD_ATTEMPTS = 3;
 ///     snapshots are applied by the caller via hydrateNativeLane, which sets
 ///     lane.hydrated = true for the epoch-consistent adoption.
 ///   - Epoch advanced again during a reread: the snapshot may predate the new
-///     live progress, so retry with a freshly captured epoch, up to
-///     MAX_HYDRATION_REREAD_ATTEMPTS reread attempts in total (cold and warm
-///     lanes alike).
+///     live progress, so wait HYDRATION_REREAD_BACKOFF_MS between attempts
+///     (never after the last attempt) and retry with a freshly captured epoch,
+///     up to MAX_HYDRATION_REREAD_ATTEMPTS reread attempts in total. Backoff
+///     lets attempts span quiet windows instead of one microtask burst.
+///     io.sleep(ms) optionally injects the wait for tests. io.isCurrent() is
+///     checked before and after the wait; losing currentness aborts the load.
 ///   - Retries exhausted (persistent epoch churn): return skip=true so the
 ///     caller never calls hydrateNativeLane. Live lane.items and lane.timeline
-///     stay intact on both cold and warm lanes, and lane.hydrated is NOT set
-///     here because no snapshot was accepted for the current epoch. Skipping
-///     hydrateNativeLane is not a "self-heal" for lane.items — it is the guard
-///     that prevents data loss; lane.hydrated only becomes true on a later
-///     epoch-consistent hydration. refreshNativeTurnTimeline does not check
-///     lane.hydrated and continues to refresh lane.timeline normally.
+///     stay intact and lane.hydrated is NOT set here. For a cold lane this is
+///     a transient skip, not the final state: the caller pairs it with
+///     createNativeColdHydrationRecovery (delayed retries plus chat:done
+///     retries) so a later epoch-consistent hydration still completes.
 ///   - Reread IPC failure: report through io.onRereadFailure (no retry on
 ///     transport errors), warm lanes skip rebuild to keep live items, cold
 ///     lanes keep their prior fallback to the first read.
@@ -1436,7 +1443,9 @@ export async function resolveNativeHydrationSnapshot(lane, laneEpochAtReadStart,
   if ((lane.timelineReadEpoch || 0) === laneEpochAtReadStart) {
     return { saved: consistentSaved, skip: false, aborted: false };
   }
+  const sleep = typeof io.sleep === 'function' ? io.sleep : defaultHydrationSleep;
   for (let attempt = 0; attempt < MAX_HYDRATION_REREAD_ATTEMPTS; attempt += 1) {
+    if (!io.isCurrent()) return { saved: null, skip: true, aborted: true };
     const epochBeforeReread = lane.timelineReadEpoch || 0;
     let rereadSaved = null;
     let rereadError = null;
@@ -1454,6 +1463,108 @@ export async function resolveNativeHydrationSnapshot(lane, laneEpochAtReadStart,
     if ((lane.timelineReadEpoch || 0) === epochBeforeReread) {
       return { saved: rereadSaved || consistentSaved, skip: false, aborted: false };
     }
+    if (attempt + 1 >= MAX_HYDRATION_REREAD_ATTEMPTS) continue;
+    if (!io.isCurrent()) return { saved: null, skip: true, aborted: true };
+    await sleep(HYDRATION_REREAD_BACKOFF_MS);
+    if (!io.isCurrent()) return { saved: null, skip: true, aborted: true };
   }
   return { saved: null, skip: true, aborted: false };
+}
+
+/**
+ * Self-heals a cold lane that skipped hydration after reread epoch churn so
+ * lane.hydrated is never latched false for the session lifetime. Combines a
+ * bounded delayed-reload chain after an exhausted skip with event-driven
+ * retries on chat:done (a turn terminal is followed by a quiet window, so its
+ * reload can accept an epoch-consistent snapshot). Recovery reloads never
+ * overlap each other; once lane.hydrated becomes true (or the lane is no
+ * longer active/owned), all timers and chat:done triggers become no-ops.
+ * @param {(sessionId: string) => Promise<unknown>} reload - Guarded session reload (e.g. guardedReload).
+ * @param {object} options - Ownership predicate and optional timer/delay overrides for tests.
+ * @param {(sessionId: string, lane: object) => boolean} options.isActive - Whether lane is still the mounted active lane for sessionId.
+ * @param {number[]} [options.delaysMs] - Delays for the bounded post-exhaustion retry chain; defaults to [300, 800, 1500].
+ * @param {typeof globalThis.setTimeout | null} [options.setTimeout] - Timer factory override for tests.
+ * @param {typeof globalThis.clearTimeout | null} [options.clearTimeout] - Timer cancel override for tests.
+ */
+export function createNativeColdHydrationRecovery(reload, {
+  isActive,
+  delaysMs = COLD_HYDRATION_RECOVERY_DELAYS_MS,
+  setTimeout: setTimeoutOption = null,
+  clearTimeout: clearTimeoutOption = null,
+} = {}) {
+  const scheduleTimer = setTimeoutOption || ((callback, ms) => setTimeout(callback, ms));
+  const cancelTimer = clearTimeoutOption || (handle => clearTimeout(handle));
+  const delays = Array.isArray(delaysMs) && delaysMs.length ? delaysMs : COLD_HYDRATION_RECOVERY_DELAYS_MS;
+  let timer = null;
+  let generation = 0;
+  let nextDelayedStep = 0;
+  let inFlight = false;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      cancelTimer(timer);
+      timer = null;
+    }
+  };
+
+  const runReload = (sessionId) => {
+    inFlight = true;
+    Promise.resolve()
+      .then(() => reload(sessionId))
+      .catch(() => null)
+      .finally(() => { inFlight = false; });
+  };
+
+  const armDelayed = (sessionId, lane, step) => {
+    clearTimer();
+    const token = ++generation;
+    timer = scheduleTimer(() => {
+      if (token !== generation) return;
+      timer = null;
+      if (lane.hydrated || !isActive(sessionId, lane)) return;
+      if (inFlight) {
+        armDelayed(sessionId, lane, step);
+        return;
+      }
+      nextDelayedStep = step + 1;
+      runReload(sessionId);
+    }, delays[step]);
+  };
+
+  return {
+    // Call after loadSession has applied (or skipped) the hydration snapshot
+    // for a non-aborted hydration result.
+    onHydrationSettled(sessionId, lane) {
+      if (lane.hydrated || !isActive(sessionId, lane)) {
+        nextDelayedStep = 0;
+        generation += 1;
+        clearTimer();
+        return;
+      }
+      if (nextDelayedStep >= delays.length) {
+        clearTimer();
+        return;
+      }
+      armDelayed(sessionId, lane, nextDelayedStep);
+    },
+    // Call on native chat:done after applyNativeChatEvent has processed it.
+    onChatDone(sessionId, lane) {
+      if (lane.hydrated) {
+        nextDelayedStep = 0;
+        generation += 1;
+        clearTimer();
+        return;
+      }
+      if (!isActive(sessionId, lane) || inFlight) return;
+      nextDelayedStep = 0;
+      generation += 1;
+      clearTimer();
+      runReload(sessionId);
+    },
+    cancel() {
+      nextDelayedStep = 0;
+      generation += 1;
+      clearTimer();
+    },
+  };
 }
