@@ -930,7 +930,7 @@ fn reap_stale_checkpoint_spills(ledger_root: &Path, execution_root: &Path) {
     };
     let now = SystemTime::now();
     let is_stale = |path: &std::path::Path| -> bool {
-        path.metadata()
+        fs::symlink_metadata(path)
             .ok()
             .and_then(|metadata| metadata.modified().ok())
             .and_then(|modified| now.duration_since(modified).ok())
@@ -949,17 +949,39 @@ fn reap_stale_checkpoint_spills(ledger_root: &Path, execution_root: &Path) {
             continue;
         }
         if name == RESTORE_KEEP_DIR {
+            let root_is_real_dir = entry
+                .file_type()
+                .ok()
+                .is_some_and(|file_type| file_type.is_dir() && !file_type.is_symlink());
+            if !root_is_real_dir {
+                continue;
+            }
             let Ok(keeps) = fs::read_dir(entry.path()) else {
                 continue;
             };
             for keep in keeps.flatten() {
-                if !is_stale(&keep.path()) {
+                let keep_is_real_dir = keep
+                    .file_type()
+                    .ok()
+                    .is_some_and(|file_type| file_type.is_dir() && !file_type.is_symlink());
+                if !keep_is_real_dir {
                     continue;
                 }
-                if reconcile_keep_dir(execution_root, &keep.path()) {
-                    let _ = fs::remove_dir_all(keep.path());
+                let keep_path = keep.path();
+                if !is_stale(&keep_path) {
+                    continue;
+                }
+                if reconcile_keep_dir(execution_root, &keep_path) {
+                    let still_real_dir = fs::symlink_metadata(&keep_path)
+                        .map(|metadata| {
+                            metadata.file_type().is_dir() && !metadata.file_type().is_symlink()
+                        })
+                        .unwrap_or(false);
+                    if still_real_dir {
+                        let _ = fs::remove_dir_all(&keep_path);
+                    }
                 } else {
-                    preserve_keep_dir(&keep.path(), ledger_root);
+                    preserve_keep_dir(&keep_path, ledger_root);
                 }
             }
         }
@@ -977,6 +999,15 @@ fn reap_stale_checkpoint_spills(ledger_root: &Path, execution_root: &Path) {
 /// 对账拿不到 [`StagedSecret`] 的源模式位，放回的副本按暂存口径 0600
 /// 原样落位（偏严不偏宽，round-11 审）。
 fn reconcile_keep_dir(execution_root: &Path, keep_dir: &Path) -> bool {
+    let Ok(keep_metadata) = fs::symlink_metadata(keep_dir) else {
+        return false;
+    };
+    if keep_metadata.file_type().is_symlink() || !keep_metadata.file_type().is_dir() {
+        return false;
+    }
+    let Ok(canonical_keep_dir) = fs::canonicalize(keep_dir) else {
+        return false;
+    };
     let Ok(canonical_root) = fs::canonicalize(execution_root) else {
         return false;
     };
@@ -999,7 +1030,6 @@ fn reconcile_keep_dir(execution_root: &Path, keep_dir: &Path) -> bool {
             continue;
         };
         let destination = canonical_parent.join(file_name);
-        let copy = keep_dir.join(relative);
         // round-12 审：destination 只用 symlink_metadata 分类——`exists()`
         // 会跟随链接，悬空 symlink 会被误判「目的地缺失」而把明文穿链写到
         // 任意目标。非普通文件（FIFO/套接字/设备）同样拒绝对账写入，绝不打开。
@@ -1012,34 +1042,98 @@ fn reconcile_keep_dir(execution_root: &Path, keep_dir: &Path) -> bool {
                 reconciled = false;
                 continue;
             }
-            Ok(_) => match files_equal(&copy, &destination) {
-                Ok(true) => {
-                    let _ = fs::remove_file(&copy);
-                    continue;
+            Ok(_) => {
+                let copy = match verified_keep_source(keep_dir, &canonical_keep_dir, relative) {
+                    Ok(Some(source)) => source,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        reconciled = false;
+                        continue;
+                    }
+                };
+                match files_equal(&copy, &destination) {
+                    Ok(true) => {
+                        if !remove_verified_keep_source(keep_dir, &canonical_keep_dir, relative) {
+                            reconciled = false;
+                        }
+                        continue;
+                    }
+                    Ok(false) | Err(_) => {
+                        reconciled = false;
+                        continue;
+                    }
                 }
-                Ok(false) | Err(_) => {
-                    reconciled = false;
-                    continue;
-                }
-            },
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {
                 reconciled = false;
                 continue;
             }
         }
+        let copy = match verified_keep_source(keep_dir, &canonical_keep_dir, relative) {
+            Ok(Some(source)) => source,
+            Ok(None) => continue,
+            Err(_) => {
+                reconciled = false;
+                continue;
+            }
+        };
         // 先写同目录 O_EXCL 临时文件再原子改名——(a) 中断的拷贝不会在工作区留
         // 半截明文；(b) rename 是原子替换、不打开目标，不会写穿目标链接/FIFO；
         // (c) 临时文件自身以 create_new + O_NOFOLLOW 创建，拒绝对预置链接写穿。
         // 成功落位后顺手删除冗余明文副本，避免目录后续进 preserved 区时残留副本。
         match copy_file_atomically(&copy, &destination, None) {
             Ok(()) => {
-                let _ = fs::remove_file(&copy);
+                if !remove_verified_keep_source(keep_dir, &canonical_keep_dir, relative) {
+                    reconciled = false;
+                }
             }
             Err(_) => reconciled = false,
         }
     }
     reconciled
+}
+
+fn verified_keep_source(
+    keep_dir: &Path,
+    canonical_keep_dir: &Path,
+    relative: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    use std::io::ErrorKind;
+
+    let invalid = || std::io::Error::new(ErrorKind::InvalidInput, "unverified keep source");
+    let file_name = relative.file_name().ok_or_else(invalid)?;
+    let source = keep_dir.join(relative);
+    let parent = source.parent().ok_or_else(invalid)?;
+    let canonical_parent = match fs::canonicalize(parent) {
+        Ok(parent) => parent,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !canonical_parent.starts_with(canonical_keep_dir) {
+        return Err(invalid());
+    }
+    let canonical_source = canonical_parent.join(file_name);
+    match fs::symlink_metadata(&canonical_source) {
+        Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {
+            Ok(Some(canonical_source))
+        }
+        Ok(_) => Err(invalid()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_verified_keep_source(
+    keep_dir: &Path,
+    canonical_keep_dir: &Path,
+    relative: &Path,
+) -> bool {
+    match verified_keep_source(keep_dir, canonical_keep_dir, relative) {
+        Ok(Some(source)) => fs::remove_file(source).is_ok(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
 }
 
 /// round-13 F-29 / P1-3 加固：写入侧统一走「已校验父目录内的 O_EXCL 临时句柄 +
@@ -1145,8 +1239,8 @@ fn ensure_regular_or_missing_target(target: &Path) -> std::io::Result<()> {
 /// 很大，整读进内存不可取。读失败按「不等」由调用方保守处理。
 fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
     use std::io::Read as _;
-    let mut left = fs::File::open(a)?;
-    let mut right = fs::File::open(b)?;
+    let mut left = platform::open_regular_file_nofollow(a)?;
+    let mut right = platform::open_regular_file_nofollow(b)?;
     if left.metadata()?.len() != right.metadata()?.len() {
         return Ok(false);
     }
@@ -1175,10 +1269,18 @@ fn collect_keep_files(dir: &Path, keep_dir: &Path, out: &mut Vec<std::path::Path
         return;
     };
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if file_type.is_dir() {
             collect_keep_files(&path, keep_dir, out);
-        } else if let Ok(relative) = path.strip_prefix(keep_dir) {
+        } else if file_type.is_file()
+            && let Ok(relative) = path.strip_prefix(keep_dir)
+        {
             out.push(relative.to_path_buf());
         }
     }
@@ -2207,20 +2309,49 @@ fn stage_rescue_candidates(
     Ok(staged)
 }
 
-/// One-shot ignored set for the rescue candidates (round-7 review P-2): a
-/// single `git check-ignore -z --stdin` replaces one process spawn per
-/// candidate. 输入与输出均走原始路径字节（`PathBuf` ↔ `OsStr`），非 UTF-8
-/// 路径可无损往返并与候选精确比对。
+const CHECK_IGNORE_INPUT_BATCH_BYTES: usize = 1024 * 1024;
+
+fn check_ignore_batches<'a, T: AsRef<Path>>(
+    candidates: &'a [T],
+    max_input_bytes: usize,
+) -> Vec<&'a [T]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut batch_bytes = 0usize;
+    for (index, candidate) in candidates.iter().enumerate() {
+        let entry_bytes = platform::pathspec_bytes(candidate.as_ref())
+            .len()
+            .saturating_add(1);
+        if index > start && batch_bytes.saturating_add(entry_bytes) > max_input_bytes {
+            batches.push(&candidates[start..index]);
+            start = index;
+            batch_bytes = 0;
+        }
+        batch_bytes = batch_bytes.saturating_add(entry_bytes);
+    }
+    if start < candidates.len() {
+        batches.push(&candidates[start..]);
+    }
+    batches
+}
+
+/// Batched ignored set for rescue candidates (round-7 review P-2): batches
+/// `git check-ignore -z --stdin` by a 1 MiB input-byte budget instead of one
+/// process per candidate or one unbounded call whose stdout can cross the 4 MiB
+/// capture kill limit. Each `-z` record emits at most its input path bytes plus
+/// NUL, so normal batch stdout stays within the same 1 MiB budget. 输入与输出
+/// 均走原始路径字节（`PathBuf` ↔ `OsStr`），非 UTF-8 路径可无损往返并与候选精确比对。
 ///
 /// **Fail-closed**：git `check-ignore` 只有退出码 `0`（有 ignored 命中）与 `1`
 /// （无一命中）可信；其余一切退出码（典型如路径越过符号链接祖先时的 **128**
 /// `beyond a symbolic link`、不支持 pathspec magic 的 `128`/`129`）、信号杀死
 /// （`code() == None`）以及进程启动/超时/输出越界失败一律返回 `Err`，绝不
 /// 降级为空 ignored 集（空集会把路径误判为「未 ignored」，在放回侧触发穿链
-/// 写入或多余覆盖）。`Err` 消息不嵌入路径或 stderr（stderr 可能含敏感文件名）。
+/// 写入或多余覆盖）。任一批失败即整体返回 `Err`；`Err` 消息不嵌入路径或 stderr
+/// （stderr 可能含敏感文件名）。
 ///
-/// `--stdin` 是 check-ignore 唯一支持的批量形态；候选写 0600 暂存文件作为
-/// 子进程标准输入源（`Stdio::from(File)`），避免管道写入与超时守护互锁。
+/// `--stdin` 是 check-ignore 唯一支持的批量形态；各批候选依次写入 0600 暂存
+/// 文件作为子进程标准输入源，避免管道写入与超时守护互锁。
 fn batch_check_ignored(
     repo: &Path,
     execution_root: &Path,
@@ -2230,42 +2361,44 @@ fn batch_check_ignored(
         return Ok(std::collections::HashSet::new());
     }
     let spill = CheckpointSpill::create(repo).context("创建 check-ignore 输入暂存失败")?;
-    let mut pathspec = Vec::new();
-    for candidate in candidates {
-        pathspec.extend_from_slice(&platform::pathspec_bytes(candidate.as_ref()));
-        pathspec.push(0);
-    }
-    fs::write(spill.path(), &pathspec).context("写入 check-ignore 输入失败")?;
-    let output = git_bounded(
-        repo,
-        Some(execution_root),
-        &["check-ignore", "-z", "--stdin"],
-        Some(spill.path()),
-        |error| anyhow::anyhow!("failed to run git check-ignore: {error}"),
-    )
-    .map_err(|error| {
-        log::warn!("git check-ignore 探针执行失败（fail-closed）: {error:#}");
-        anyhow::anyhow!("git check-ignore 探针执行失败，拒绝按未忽略处理")
-    })?;
-    match output.status.code() {
-        Some(0) | Some(1) => {}
-        _ => {
-            log::warn!(
-                "git check-ignore 探针异常退出（{:?}），fail-closed 拒绝判定",
-                output.status.code()
-            );
-            bail!(
-                "git check-ignore 异常退出（退出码 {:?}），拒绝判定忽略状态",
-                output.status.code()
-            );
-        }
-    }
     let mut ignored = std::collections::HashSet::new();
-    for record in output.stdout.split(|byte| *byte == 0u8) {
-        if record.is_empty() {
-            continue;
+    for batch in check_ignore_batches(candidates, CHECK_IGNORE_INPUT_BATCH_BYTES) {
+        let mut pathspec = Vec::new();
+        for candidate in batch {
+            pathspec.extend_from_slice(&platform::pathspec_bytes(candidate.as_ref()));
+            pathspec.push(0);
         }
-        ignored.insert(platform::path_from_bytes(record));
+        fs::write(spill.path(), &pathspec).context("写入 check-ignore 输入失败")?;
+        let output = git_bounded(
+            repo,
+            Some(execution_root),
+            &["check-ignore", "-z", "--stdin"],
+            Some(spill.path()),
+            |error| anyhow::anyhow!("failed to run git check-ignore: {error}"),
+        )
+        .map_err(|error| {
+            log::warn!("git check-ignore 探针执行失败（fail-closed）: {error:#}");
+            anyhow::anyhow!("git check-ignore 探针执行失败，拒绝按未忽略处理")
+        })?;
+        match output.status.code() {
+            Some(0) | Some(1) => {}
+            _ => {
+                log::warn!(
+                    "git check-ignore 探针异常退出（{:?}），fail-closed 拒绝判定",
+                    output.status.code()
+                );
+                bail!(
+                    "git check-ignore 异常退出（退出码 {:?}），拒绝判定忽略状态",
+                    output.status.code()
+                );
+            }
+        }
+        for record in output.stdout.split(|byte| *byte == 0u8) {
+            if record.is_empty() {
+                continue;
+            }
+            ignored.insert(platform::path_from_bytes(record));
+        }
     }
     Ok(ignored)
 }
@@ -3670,6 +3803,217 @@ mod tests {
         assert!(
             beyond.is_err(),
             "git check-ignore 在符号链接之后的路径上 exit 128，必须返回 Err 而非空集"
+        );
+    }
+
+    #[test]
+    fn batch_check_ignored_handles_36000_ignored_pem_paths() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("batch36k-ledger");
+        let exec = TestDir::new("batch36k-exec");
+        exec.write(".gitignore", "*.pem\n");
+        let repo = ensure_repo(ledger.path(), exec.path()).unwrap();
+        let segment = "abcdefgh".repeat(14);
+        let ignored: Vec<PathBuf> = (0..36_000)
+            .map(|i| PathBuf::from(format!("secrets/{i:05}/{segment}key-{i:05}.pem")))
+            .collect();
+        let total_input_bytes: usize = ignored
+            .iter()
+            .map(|path| platform::pathspec_bytes(path).len() + 1)
+            .sum();
+        assert!(
+            total_input_bytes > 5_000_000,
+            "fixture must exceed 4 MiB capture limit"
+        );
+        let controls: Vec<PathBuf> = (0..32)
+            .map(|i| PathBuf::from(format!("src/tracked-{i}.rs")))
+            .collect();
+        let mut all = ignored.clone();
+        all.extend(controls.iter().cloned());
+
+        let found = batch_check_ignored(&repo, exec.path(), &all)
+            .expect("multi-megabyte check-ignore workload must not be killed at 4 MiB");
+        assert_eq!(found.len(), ignored.len());
+        for path in &ignored {
+            assert!(found.contains(path.as_path()), "missing ignored candidate");
+        }
+        for path in &controls {
+            assert!(!found.contains(path.as_path()));
+        }
+    }
+
+    #[test]
+    fn check_ignore_batches_respect_input_budget_and_single_entry_minimum() {
+        let paths = vec![
+            PathBuf::from("a".repeat(4)),
+            PathBuf::from("b".repeat(5)),
+            PathBuf::from("c".repeat(3)),
+            PathBuf::from("d".repeat(20)),
+            PathBuf::from("e".repeat(2)),
+        ];
+        let batches = check_ignore_batches(&paths, 10);
+        assert_eq!(
+            batches.iter().map(|batch| batch.len()).collect::<Vec<_>>(),
+            vec![1, 2, 1, 1]
+        );
+        assert_eq!(batches.concat(), paths);
+        for batch in &batches {
+            let bytes: usize = batch
+                .iter()
+                .map(|path| platform::pathspec_bytes(path).len() + 1)
+                .sum();
+            assert!(
+                bytes <= 10 || batch.len() == 1,
+                "only an unavoidable single oversize entry may exceed the budget"
+            );
+        }
+
+        let exact = vec![
+            PathBuf::from("x".repeat(CHECK_IGNORE_INPUT_BATCH_BYTES - 1)),
+            PathBuf::from("y"),
+        ];
+        let exact_batches = check_ignore_batches(&exact, CHECK_IGNORE_INPUT_BATCH_BYTES);
+        assert_eq!(exact_batches.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_check_ignored_fails_closed_when_a_later_batch_errors() {
+        use std::os::unix::fs::symlink;
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("batch-later128-ledger");
+        let exec = TestDir::new("batch-later128-exec");
+        let outside = TestDir::new("batch-later128-outside");
+        symlink(outside.path(), exec.path().join("linkdir")).unwrap();
+        let repo = ensure_repo(ledger.path(), exec.path()).unwrap();
+
+        let filler: Vec<PathBuf> = (0..12_000)
+            .map(|i| PathBuf::from(format!("batchfill/{i:05}/{}.pem", "x".repeat(100))))
+            .collect();
+        let first = batch_check_ignored(&repo, exec.path(), &filler).unwrap();
+        assert_eq!(
+            first.len(),
+            12_000,
+            "first multi-hundred-kilobyte ignored batch must succeed before the failing batch"
+        );
+
+        let mut all = filler;
+        all.push(PathBuf::from("linkdir/.env"));
+        let result = batch_check_ignored(&repo, exec.path(), &all);
+        assert!(
+            result.is_err(),
+            "a later batch exit 128 must fail the whole check-ignore result closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaper_refuses_symlinked_restore_keeps_root_without_touching_outside() {
+        use std::os::unix::fs::symlink;
+
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-root-link-ledger");
+        let exec = TestDir::new("keep-root-link-exec");
+        let outside = TestDir::new("keep-root-link-outside");
+        let outside_keep = outside.path().join("outside-keep");
+        fs::create_dir_all(&outside_keep).unwrap();
+        fs::write(outside_keep.join("victim.env"), b"OUTSIDE_ROOT_SECRET\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        backdate_mtime(&outside_keep, old);
+        let checkpoints = checkpoints_dir(ledger.path());
+        fs::create_dir_all(&checkpoints).unwrap();
+        let root_link = checkpoints.join(RESTORE_KEEP_DIR);
+        symlink(outside.path(), &root_link).unwrap();
+
+        reap_stale_checkpoint_spills(ledger.path(), exec.path());
+
+        assert_eq!(
+            fs::read(outside_keep.join("victim.env")).ok().as_deref(),
+            Some(b"OUTSIDE_ROOT_SECRET\n".as_slice()),
+            "reaper must never follow a symlinked restore-keeps root and delete external files"
+        );
+        assert!(!exec.path().join("victim.env").exists());
+        assert!(
+            fs::symlink_metadata(&root_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaper_skips_planted_source_symlinks_and_reconciles_legitimate_keep_dirs() {
+        use std::os::unix::fs::symlink;
+
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("keep-nested-link-ledger");
+        let exec = TestDir::new("keep-nested-link-exec");
+        let outside = TestDir::new("keep-nested-link-outside");
+        outside.write("direct.env", "OUTSIDE_DIRECT\n");
+        outside.write("nested/deep.pem", "OUTSIDE_NESTED\n");
+        let old = SystemTime::now() - Duration::from_secs(3600);
+
+        let keeps_root = checkpoints_dir(ledger.path()).join(RESTORE_KEEP_DIR);
+        fs::create_dir_all(&keeps_root).unwrap();
+        let linked_keep_target = outside.path().join("linked-keep");
+        fs::create_dir_all(&linked_keep_target).unwrap();
+        fs::write(
+            linked_keep_target.join("linked-victim.env"),
+            b"LINKED_KEEP\n",
+        )
+        .unwrap();
+        backdate_mtime(&linked_keep_target, old);
+        symlink(&linked_keep_target, keeps_root.join("keep-link")).unwrap();
+
+        let keep = keeps_root.join("crash-undo");
+        fs::create_dir_all(&keep).unwrap();
+        symlink(outside.path(), keep.join("nested")).unwrap();
+        symlink(outside.path().join("direct.env"), keep.join("leaf.env")).unwrap();
+
+        let legit = keeps_root.join("legit-crash");
+        fs::create_dir_all(legit.join("sub")).unwrap();
+        fs::write(legit.join("sub/real.pem"), b"LEGIT_SECRET\n").unwrap();
+        backdate_mtime(&legit, old);
+        backdate_mtime(&keep, old);
+
+        reap_stale_checkpoint_spills(ledger.path(), exec.path());
+
+        assert_eq!(
+            fs::read(outside.path().join("direct.env")).ok().as_deref(),
+            Some(b"OUTSIDE_DIRECT\n".as_slice())
+        );
+        assert_eq!(
+            fs::read(outside.path().join("nested/deep.pem"))
+                .ok()
+                .as_deref(),
+            Some(b"OUTSIDE_NESTED\n".as_slice())
+        );
+        assert_eq!(
+            fs::read(linked_keep_target.join("linked-victim.env"))
+                .ok()
+                .as_deref(),
+            Some(b"LINKED_KEEP\n".as_slice())
+        );
+        assert!(!exec.path().join("nested/deep.pem").exists());
+        assert!(!exec.path().join("leaf.env").exists());
+        assert!(!exec.path().join("linked-victim.env").exists());
+        assert_eq!(
+            exec.read("sub/real.pem").as_deref(),
+            Some("LEGIT_SECRET\n"),
+            "legitimate in-root keep copies must still be reconciled"
+        );
+        assert!(
+            !legit.exists(),
+            "reconciled legitimate keep dir must be cleaned up"
         );
     }
 
