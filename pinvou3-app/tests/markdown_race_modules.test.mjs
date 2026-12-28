@@ -217,10 +217,10 @@ test('planMarkdownSaveConfirmation truth table splits the three outcomes', () =>
     planMarkdownSaveConfirmation({ draftAdvanced: true, domPending: false }),
     { draftSettled: false, rebaseDraft: true, redraw: false, saveState: 'dirty' },
   );
-  // Unprojected DOM input only: stay dirty, never redraw, no rebase.
+  // Unprojected DOM input only: stay dirty, never redraw, rebase cache baseline.
   assert.deepEqual(
     planMarkdownSaveConfirmation({ draftAdvanced: false, domPending: true }),
-    { draftSettled: false, rebaseDraft: false, redraw: false, saveState: 'dirty' },
+    { draftSettled: false, rebaseDraft: true, redraw: false, saveState: 'dirty' },
   );
   assert.deepEqual(
     planMarkdownSaveConfirmation({ draftAdvanced: true, domPending: true }),

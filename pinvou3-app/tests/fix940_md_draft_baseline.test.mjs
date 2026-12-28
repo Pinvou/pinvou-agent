@@ -1,0 +1,523 @@
+// PR #940 review follow-up regressions:
+// - P1 item 3: unprojected DOM input during an in-flight save keeps the old
+//   cache baseline B0 after disk advances to D1; baseline-only CAS rebase must
+//   preserve text/pendingHtml so close/fullscreen reopen at D1 restores input.
+// - P3: a successful markdownFromDom() projection after a turndown throw must
+//   clear pendingDomEditRef and reset net-zero saveState so dirty badge and
+//   reload-conflict refusal do not stick.
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import * as draftCacheMod from '../src/features/artifacts/markdown-draft-cache.mjs';
+import * as confirmMod from '../src/features/artifacts/markdown-save-confirmation.mjs';
+import * as reloadMod from '../src/features/artifacts/markdown-reload-controller.mjs';
+import * as waitMod from '../src/features/artifacts/markdown-turndown-wait.mjs';
+
+const ts = createRequire(import.meta.url)('typescript');
+
+const PREVIEW_COMPILED_JS = (() => {
+  const source = readFileSync(
+    fileURLToPath(new URL('../src/features/artifacts/EditableMarkdownPreview.jsx', import.meta.url)),
+    'utf8',
+  ).replace(/\r\n/g, '\n');
+  return ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+})();
+
+const deferredPromise = () => {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolveFn, rejectFn) => { resolve = resolveFn; reject = rejectFn; });
+  return { promise, resolve, reject };
+};
+
+const tickMicrotasks = async (rounds = 10) => {
+  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+};
+
+const simpleHtmlToMarkdown = (html) => html
+  .replace(/<br\s*\/?>/gi, '\n')
+  .replace(/<\/p>\s*<p>/gi, '\n\n')
+  .replace(/<\/?p>/gi, '')
+  .replace(/<[^>]+>/g, '')
+  .trim();
+
+function installEditorDomGlobals(rafQueue) {
+  const saved = {
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    document: globalThis.document,
+  };
+  globalThis.requestAnimationFrame = (cb) => { rafQueue.push(cb); return rafQueue.length; };
+  globalThis.document = {
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector: () => null,
+    activeElement: null,
+  };
+  return () => {
+    if (saved.requestAnimationFrame === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = saved.requestAnimationFrame;
+    if (saved.document === undefined) delete globalThis.document;
+    else globalThis.document = saved.document;
+  };
+}
+
+function createEditorRuntime({ bridgeMock, turndownFactory }) {
+  const rafQueue = [];
+  let currentInst = null;
+  let factoryImpl = turndownFactory;
+  const cacheCalls = { remember: [], rebase: [] };
+  const draftCacheForEditor = {
+    ...draftCacheMod,
+    rememberMarkdownDraft: (...args) => {
+      cacheCalls.remember.push(args);
+      return draftCacheMod.rememberMarkdownDraft(...args);
+    },
+    rebaseMarkdownDraftBaseline: (...args) => {
+      cacheCalls.rebase.push(args);
+      return draftCacheMod.rebaseMarkdownDraftBaseline?.(...args);
+    },
+  };
+
+  function depsEq(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    return a.every((v, i) => Object.is(v, b[i]));
+  }
+  function makeFakeEl() {
+    return {
+      innerHTML: '', textContent: '', style: {},
+      setAttribute() {}, removeAttribute() {}, addEventListener() {}, removeEventListener() {},
+      focus() {}, querySelector: () => null,
+    };
+  }
+  const hooksApi = {
+    forwardRef: (fn) => (props, ref) => fn(props, ref),
+    useRef(init) {
+      const i = currentInst.cursor++;
+      if (!(i in currentInst.hooks)) currentInst.hooks[i] = { current: init };
+      return currentInst.hooks[i];
+    },
+    useState(init) {
+      const i = currentInst.cursor++;
+      if (!(i in currentInst.hooks)) currentInst.hooks[i] = { v: typeof init === 'function' ? init() : init };
+      const slot = currentInst.hooks[i];
+      return [slot.v, (next) => { slot.v = typeof next === 'function' ? next(slot.v) : next; }];
+    },
+    useCallback(fn, deps) {
+      const i = currentInst.cursor++;
+      const prev = currentInst.hooks[i];
+      if (!prev || !depsEq(prev.deps, deps)) currentInst.hooks[i] = { fn, deps };
+      return currentInst.hooks[i].fn;
+    },
+    useEffect(fn, deps) {
+      const i = currentInst.cursor++;
+      const prev = currentInst.hooks[i];
+      if (!prev || !depsEq(prev.deps, deps)) {
+        currentInst.hooks[i] = { deps, cleanup: prev ? prev.cleanup : undefined };
+        currentInst.pendingEffects.push({ slot: currentInst.hooks[i], fn });
+      }
+    },
+    useImperativeHandle(ref, create) {
+      if (ref) ref.current = create();
+      currentInst.cursor++;
+    },
+    useSyncExternalStore(sub, get) {
+      currentInst.cursor++;
+      return get();
+    },
+  };
+  function jsxFn(type, props) {
+    if (props && props.ref && typeof props.ref === 'object') {
+      if (!props.ref.__fakeEl) props.ref.__fakeEl = makeFakeEl();
+      props.ref.current = props.ref.__fakeEl;
+      currentInst.attachedRefs.add(props.ref);
+    }
+    return { type, props };
+  }
+
+  const m = { exports: {} };
+  const customRequire = (spec) => {
+    if (spec === 'react') return hooksApi;
+    if (spec === 'react/jsx-runtime') return { jsx: jsxFn, jsxs: jsxFn, Fragment: 'div' };
+    if (spec.includes('icons.jsx')) return { Check: 'Check', Sparkles: 'Sparkles', X: 'X' };
+    if (spec.includes('useBridge.js')) return { bridge: bridgeMock };
+    if (spec.includes('ime-guard.mjs')) return { isImeComposing: () => false };
+    if (spec.includes('turndown-factory.js')) return { createTurndownService: () => factoryImpl() };
+    if (spec.includes('syntax-highlighter.js')) {
+      return { getSyntaxHighlightVersion: () => 0, subscribeSyntaxHighlight: () => () => {} };
+    }
+    if (spec.includes('artifact-utils.js')) {
+      return { artifactErrorCode: () => null, artifactErrorText: (e) => String((e && e.message) || e) };
+    }
+    if (spec.endsWith('markdown-draft-cache.mjs')) return draftCacheForEditor;
+    if (spec.endsWith('markdown-save-confirmation.mjs')) return confirmMod;
+    if (spec.endsWith('markdown-reload-controller.mjs')) return reloadMod;
+    if (spec.endsWith('markdown-turndown-wait.mjs')) return waitMod;
+    throw new Error(`unexpected require: ${spec}`);
+  };
+  new Function('require', 'module', 'exports', PREVIEW_COMPILED_JS)(customRequire, m, m.exports);
+  const Comp = m.exports.EditableMarkdownPreview;
+
+  function findNode(node, predicate) {
+    if (!node || typeof node !== 'object') return null;
+    if (predicate(node)) return node;
+    const children = node.props && node.props.children;
+    const list = Array.isArray(children) ? children : [children];
+    for (const child of list) {
+      const found = findNode(child, predicate);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function mountEditor(props, ref = { current: null }) {
+    const inst = {
+      cursor: 0, hooks: [], pendingEffects: [], attachedRefs: new Set(), props, ref, tree: null, unmounted: false,
+    };
+    inst.render = (nextProps) => {
+      if (nextProps) inst.props = nextProps;
+      currentInst = inst;
+      inst.cursor = 0;
+      inst.pendingEffects = [];
+      inst.tree = Comp(inst.props, inst.ref);
+      currentInst = null;
+      const effects = [...inst.pendingEffects];
+      inst.pendingEffects = [];
+      for (const e of effects) {
+        if (typeof e.slot.cleanup === 'function') e.slot.cleanup();
+        const cleanup = e.fn();
+        e.slot.cleanup = typeof cleanup === 'function' ? cleanup : undefined;
+      }
+    };
+    inst.renderStable = () => { inst.render(); inst.render(); };
+    inst.unmount = () => {
+      if (inst.unmounted) return;
+      inst.unmounted = true;
+      // React mutation phase detaches refs before passive unmount cleanups run.
+      for (const r of inst.attachedRefs) r.current = null;
+      for (const slot of inst.hooks) {
+        if (slot && typeof slot.cleanup === 'function') {
+          const cleanup = slot.cleanup;
+          slot.cleanup = null;
+          cleanup();
+        }
+      }
+    };
+    inst.render(props);
+    inst.ce = () => findNode(inst.tree, (n) => n.props && n.props.contentEditable)?.props;
+    inst.ceEl = () => {
+      const ce = inst.ce();
+      return ce && ce.ref ? ce.ref.current : null;
+    };
+    inst.hasDirtyBadge = () => JSON.stringify(inst.tree, (key, value) => (key === 'ref' ? undefined : value)).includes('DIRTY_BADGE');
+    inst.flushRafs = () => {
+      inst.renderStable();
+      for (let round = 0; round < 10; round += 1) {
+        if (!rafQueue.length) break;
+        while (rafQueue.length) rafQueue.shift()();
+        inst.renderStable();
+      }
+    };
+    return inst;
+  }
+
+  return {
+    rafQueue, mountEditor, cacheCalls,
+    setTurndownFactory: (fn) => { factoryImpl = fn; },
+  };
+}
+
+const T = { apMdDirty: 'DIRTY_BADGE', apMdSaving: 'SAVING_BADGE', apMdSaveFailed: 'ERROR_BADGE', artifactPreview: {} };
+
+// ===================== rebaseMarkdownDraftBaseline unit contract =====================
+
+test('rebaseMarkdownDraftBaseline CAS-updates only baseline and preserves text/pendingHtml', () => {
+  const { rebaseMarkdownDraftBaseline } = draftCacheMod;
+  assert.equal(typeof rebaseMarkdownDraftBaseline, 'function');
+
+  const p = '/fix940/unit-cas.md';
+  draftCacheMod.rememberPendingHtmlDraft(p, '<p>unprojected keystrokes</p>', 'B0');
+  assert.equal(rebaseMarkdownDraftBaseline(p, 'WRONG_BASELINE', 'D1'), false);
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraftHtml(p, 'B0'), '<p>unprojected keystrokes</p>');
+
+  assert.equal(rebaseMarkdownDraftBaseline(p, 'B0', 'D1'), true);
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraftHtml(p, 'D1'), '<p>unprojected keystrokes</p>');
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'), 'B0');
+
+  // Concurrent newer write already rebased/registered under D1: a late stale
+  // rebase expecting B0 must not roll its baseline or text back.
+  draftCacheMod.rememberMarkdownDraft(p, 'newer draft', 'D1');
+  assert.equal(rebaseMarkdownDraftBaseline(p, 'B0', 'D0'), false);
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'), 'newer draft');
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraftHtml(p, 'D1'), undefined);
+
+  assert.equal(rebaseMarkdownDraftBaseline('', 'B0', 'D1'), false);
+  assert.equal(rebaseMarkdownDraftBaseline(p, null, 'D1'), false);
+  assert.equal(rebaseMarkdownDraftBaseline(p, 'D1', null), false);
+  assert.equal(rebaseMarkdownDraftBaseline('/fix940/missing.md', 'B0', 'D1'), false);
+  draftCacheMod.discardMarkdownDraft(p);
+});
+
+// ===================== P1 item 3 interleavings =====================
+
+async function assertReopenSurvivesAtD1({ runtime, inst, ref, p, html, expectedTextHalf }) {
+  // Best-effort close/fullscreen unmount: React detaches refs before passive
+  // cleanup, so :515's editableRef guard cannot re-register HTML.
+  inst.unmount();
+  const disk = 'D1';
+  const reopenHtml = draftCacheMod.peekRestorableMarkdownDraftHtml(p, disk);
+  const reopenText = draftCacheMod.peekRestorableMarkdownDraft(p, disk);
+  assert.equal(reopenHtml, html, 'pendingHtml must survive reopen at disk D1');
+  assert.equal(reopenText, expectedTextHalf, 'text half must be preserved verbatim, not clobbered');
+
+  const refN = { current: null };
+  const instN = runtime.mountEditor({
+    artifact: { path: p },
+    initialText: reopenText,
+    initialSavedText: disk,
+    initialPendingHtml: reopenHtml,
+    t: T,
+  }, refN);
+  await tickMicrotasks(20);
+  instN.flushRafs();
+  instN.renderStable();
+  assert.equal(instN.ceEl().innerHTML, html, 'restored DOM carries the exact unprojected input');
+  return { instN, refN };
+}
+
+test('P1 item 3 (turndown throw during save): baseline-only rebase saves new keystrokes across close/reopen at D1', async () => {
+  const p = '/fix940/throw-during-save.md';
+  let disk = 'B0';
+  let throwOnConvert = false;
+  const writeGate = deferredPromise();
+  const writeStarted = deferredPromise();
+  const writes = [];
+  const savedTexts = [];
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async (path, content) => {
+        writes.push(content);
+        writeStarted.resolve();
+        await writeGate.promise;
+        disk = content;
+      },
+      artifactInfo: async () => ({}),
+      readArtifactText: async () => disk,
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const turndown = {
+    turndown: (html) => {
+      if (throwOnConvert) throw new Error('turndown rule crash during save');
+      return simpleHtmlToMarkdown(html);
+    },
+  };
+  const runtime = createEditorRuntime({
+    bridgeMock,
+    turndownFactory: () => Promise.resolve(turndown),
+  });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    const ref = { current: null };
+    const inst = runtime.mountEditor({ artifact: { path: p }, initialText: 'B0', initialSavedText: 'B0', t: T }, ref);
+    await tickMicrotasks(20);
+    inst.flushRafs();
+
+    inst.ceEl().innerHTML = '<p>D1</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+
+    const savePromise = ref.current.flush();
+    await writeStarted.promise;
+    await tickMicrotasks(5);
+    assert.deepEqual(writes, ['D1']);
+
+    throwOnConvert = true;
+    const html = '<p>D1 plus NEWKEY</p>';
+    inst.ceEl().innerHTML = html;
+    inst.ce().onInput();
+    inst.renderStable();
+    assert.equal(ref.current.hasDirty(), true);
+    const rememberCountBeforeSettle = runtime.cacheCalls.remember.length;
+
+    writeGate.resolve();
+    assert.equal(await savePromise, false, 'in-flight save did not settle unprojected DOM input');
+    assert.equal(disk, 'D1');
+    const rememberCountAfterSettle = runtime.cacheCalls.remember.length;
+
+    throwOnConvert = false;
+    const { instN, refN } = await assertReopenSurvivesAtD1({ runtime, inst, ref, p, html, expectedTextHalf: 'B0' });
+    assert.equal(
+      rememberCountAfterSettle,
+      rememberCountBeforeSettle,
+      'domPending settlement must not call rememberMarkdownDraft (would clobber pendingHtml)',
+    );
+    assert.ok(
+      runtime.cacheCalls.rebase.some((args) => args[0] === p && args[1] === 'B0' && args[2] === 'D1'),
+      'baseline rebase uses expectedBaseline B0 captured before lastSavedRef overwrite and new baseline D1',
+    );
+    assert.equal(refN.current.hasDirty(), true, 'reopened projected input is still unsaved relative to D1');
+    assert.equal(await refN.current.flush(), true);
+    assert.ok(String(disk).includes('NEWKEY'), `reopened and flushed markdown contains new keystrokes (disk=${disk})`);
+    instN.unmount();
+    draftCacheMod.discardMarkdownDraft(p);
+    assert.deepEqual(savedTexts, []);
+  } finally {
+    restoreGlobals();
+  }
+});
+
+test('P1 item 3 (cold turndown window during save): baseline-only rebase saves cold input across reopen at D1', async () => {
+  const p = '/fix940/cold-during-save.md';
+  let disk = 'B0';
+  const turndownGate = deferredPromise();
+  const writeGate = deferredPromise();
+  const writeStarted = deferredPromise();
+  const writes = [];
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async (path, content) => {
+        writes.push(content);
+        writeStarted.resolve();
+        await writeGate.promise;
+        disk = content;
+      },
+      artifactInfo: async () => ({}),
+      readArtifactText: async () => disk,
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const runtime = createEditorRuntime({
+    bridgeMock,
+    turndownFactory: () => turndownGate.promise,
+  });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    // Restored unsaved draft D1 over disk B0, turndown chunk still loading.
+    const ref = { current: null };
+    const inst = runtime.mountEditor({
+      artifact: { path: p }, initialText: 'D1', initialSavedText: 'B0', t: T,
+    }, ref);
+    await tickMicrotasks(5);
+    inst.flushRafs();
+
+    const savePromise = ref.current.flush();
+    await writeStarted.promise;
+    await tickMicrotasks(5);
+    assert.deepEqual(writes, ['D1']);
+
+    const html = '<p>D1 plus COLDKEY</p>';
+    inst.ceEl().innerHTML = html;
+    inst.ce().onInput();
+    inst.renderStable();
+    assert.equal(ref.current.hasDirty(), true);
+
+    writeGate.resolve();
+    assert.equal(await savePromise, false, 'cold DOM input is still unprojected at save confirmation');
+    assert.equal(disk, 'D1');
+
+    const { instN, refN } = await assertReopenSurvivesAtD1({ runtime, inst, ref, p, html, expectedTextHalf: 'B0' });
+    assert.ok(
+      runtime.cacheCalls.rebase.some((args) => args[0] === p && args[1] === 'B0' && args[2] === 'D1'),
+      'cold-window domPending arm rebases baseline B0 -> D1 via guarded helper',
+    );
+    turndownGate.resolve({ turndown: simpleHtmlToMarkdown });
+    await tickMicrotasks(20);
+    instN.flushRafs();
+    instN.renderStable();
+
+    assert.ok(instN.ceEl().innerHTML.length > 0);
+    assert.equal(await refN.current.flush(), true);
+    assert.ok(String(disk).includes('COLDKEY'), `cold-window keystrokes reach disk after reopen (disk=${disk})`);
+    instN.unmount();
+    draftCacheMod.discardMarkdownDraft(p);
+  } finally {
+    restoreGlobals();
+  }
+});
+
+// ===================== P3 pendingDomEditRef cleanup =====================
+
+test('P3: turndown throw followed by successful undo-to-baseline clears dirty badge, cache and reload conflict', async () => {
+  const p = '/fix940/undo-after-throw.md';
+  let disk = 'B0';
+  const reloaded = [];
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const activeAutosaveTimers = new Set();
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    const id = realSetTimeout(fn, ms, ...rest);
+    if (ms === 1000) activeAutosaveTimers.add(id);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    activeAutosaveTimers.delete(id);
+    return realClearTimeout(id);
+  };
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async (path, content) => { disk = content; },
+      artifactInfo: async () => ({}),
+      readArtifactText: async () => disk,
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const turndown = {
+    turndown: (html) => {
+      if (html.includes('<table')) throw new Error('turndown rule crash');
+      return simpleHtmlToMarkdown(html);
+    },
+  };
+  const runtime = createEditorRuntime({
+    bridgeMock,
+    turndownFactory: () => Promise.resolve(turndown),
+  });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    const ref = { current: null };
+    const inst = runtime.mountEditor({
+      artifact: { path: p },
+      initialText: 'B0',
+      initialSavedText: 'B0',
+      t: T,
+      onReloaded: (text) => { reloaded.push(text); },
+    }, ref);
+    await tickMicrotasks(20);
+    inst.flushRafs();
+
+    inst.ceEl().innerHTML = '<table><tr><td>crash</td></tr></table>';
+    inst.ce().onInput();
+    inst.renderStable();
+    assert.equal(ref.current.hasDirty(), true, 'turndown throw marks DOM edit dirty');
+    assert.ok(inst.hasDirtyBadge(), 'dirty badge visible after turndown throw');
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraftHtml(p, 'B0'), '<table><tr><td>crash</td></tr></table>');
+    assert.ok(activeAutosaveTimers.size >= 1);
+
+    // Undo back to baseline once turndown works again.
+    inst.ceEl().innerHTML = '<p>B0</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+
+    assert.equal(ref.current.hasDirty(), false, 'pendingDomEditRef cleared on successful projection');
+    assert.equal(inst.hasDirtyBadge(), false, 'saveState reset on net-zero draft');
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'B0'), undefined);
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraftHtml(p, 'B0'), undefined);
+    assert.equal(activeAutosaveTimers.size, 0, 'net-zero draft disarms autosave timer');
+
+    assert.equal(await ref.current.reloadFromDisk(), true, 'clean reload is no longer refused as a conflict');
+    assert.deepEqual(reloaded, ['B0']);
+    inst.unmount();
+  } finally {
+    for (const id of activeAutosaveTimers) realClearTimeout(id);
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    restoreGlobals();
+  }
+});

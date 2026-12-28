@@ -5,7 +5,7 @@ import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { createTurndownService } from '../../shared/turndown-factory.js';
 import { getSyntaxHighlightVersion, subscribeSyntaxHighlight } from '../../shared/syntax-highlighter.js';
 import { artifactErrorCode, artifactErrorText } from '../../shared/artifact-utils.js';
-import { discardMarkdownDraft, rememberMarkdownDraft, rememberPendingHtmlDraft } from './markdown-draft-cache.mjs';
+import { discardMarkdownDraft, rebaseMarkdownDraftBaseline, rememberMarkdownDraft, rememberPendingHtmlDraft } from './markdown-draft-cache.mjs';
 import { waitTurndownReady } from './markdown-turndown-wait.mjs';
 import { createMarkdownReload } from './markdown-reload-controller.mjs';
 import { isMarkdownFlushSettled, mayDiscardMarkdownDraft, settleMarkdownSaveOutcome } from './markdown-save-confirmation.mjs';
@@ -346,6 +346,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         // 内容,并被随后的保存结算当作待保存草稿续记(rebase)。提前推进后,
         // 无论两侧元信息以何种顺序返回,等待窗口内发生过本次提交的重读都按
         // 过期作废。
+        const expectedBaseline = lastSavedRef.current;
         lastSavedRef.current = content;
         // 保存版本推进(P2-② 第二轮):重读的两个等待窗口内若发生本次提交,
         // 其读到的正文已过期,控制器会在应用前核对保存版本并作废。
@@ -364,9 +365,10 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         // 参照(与 flush 同口径)而不是与本次快照逐字比较——等待窗口内重读
         // 若已采用更新的磁盘内容,基线随之推进,快照不再是磁盘真相,不得据
         // 此误报「未保存」;同窗口启动过重读时,面板与缓存也交由重读侧收尾。
+        const domPending = pendingDomEditRef.current;
         const plan = settleMarkdownSaveOutcome({
           draftAdvanced: latestDraftRef.current !== lastSavedRef.current,
-          domPending: pendingDomEditRef.current,
+          domPending,
           reloadedSinceWrite: reloadGenerationRef.current !== reloadGenAtWrite,
         });
         // 仅当这次写入确实保存了「当前」草稿，且本编辑器仍是挂载中的活动
@@ -377,12 +379,16 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         if (mayDiscardMarkdownDraft({ draftSettled: plan.draftSettled, editorMounted: editorMountedRef.current })) {
           discardMarkdownDraft(artifact?.path);
         } else if (plan.rebaseDraft && editorMountedRef.current) {
-          // 写入窗口内又出现了新输入：把缓存记录的基线重置为刚落盘的 content,
-          // 让它继续与磁盘对账——否则会被误判「磁盘已外部更新」而作废。
-          // (plan.rebaseDraft 已含「无新重读」前提:重读采用后磁盘真相已推进,
-          // 逐键登记按当时基线入缓存的记录不得被旧快照拨回。卸载实例同样
-          // 不得按路径续记,免得覆盖新编辑器刚写入的草稿记录。)
-          rememberMarkdownDraft(artifact?.path, latestDraftRef.current, content);
+          // 写入窗口内又出现了新输入：把缓存基线推进到刚落盘的 content，免得
+          // 重开对账被误判「磁盘已外部更新」而作废（plan.rebaseDraft 已含无新
+          // 重读前提；卸载实例不得写缓存）。未投影 DOM 输入在缓存里持有
+          // pendingHtml，latestDraftRef 仍是旧稿——只做期望基线 CAS 的
+          // baseline-only 更新，绝不调 rememberMarkdownDraft 覆盖 text/pendingHtml。
+          if (domPending) {
+            rebaseMarkdownDraftBaseline(artifact?.path, expectedBaseline, content);
+          } else {
+            rememberMarkdownDraft(artifact?.path, latestDraftRef.current, content);
+          }
         }
         setSaveState(plan.saveState);
         if (plan.redraw) {
@@ -560,6 +566,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       }
       return;
     }
+    pendingDomEditRef.current = false;
     latestDraftRef.current = next;
     // 登记未保存草稿,并带上当前磁盘基线:重挂面板用它与磁盘对账
     // (2026-11-27 评审 P2-3)。净零编辑(打字后又撤销回基线)走缓存模块的
@@ -567,6 +574,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // 磁盘吻合,留着会把撤销前的内容当可恢复草稿,重挂时把用户的撤销吞掉。
     if (next === lastSavedRef.current) {
       discardMarkdownDraft(artifact?.path);
+      setSaveState('idle');
     } else {
       rememberMarkdownDraft(artifact?.path, next, lastSavedRef.current);
     }
