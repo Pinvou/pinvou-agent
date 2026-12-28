@@ -147,6 +147,12 @@ fn bind_work_session_artifact_output(
     let Some(destination) = destination.to_str() else {
         return Ok(false);
     };
+    // CodeWhale expands `${...}` placeholders in MCP `env` values at stdio spawn.
+    // Refuse a path containing a literal `${` so expansion cannot fail server
+    // startup or substitute a variable and redirect writes out of session root.
+    if destination.contains("${") {
+        return Err(());
+    }
     let mut env_map = match server.get("env") {
         None | Some(serde_json::Value::Null) => serde_json::Map::new(),
         Some(value) => match value.as_object() {
@@ -3316,5 +3322,139 @@ print(json.dumps({"resolved": resolved}))
                 }
             }
         });
+    }
+
+    #[test]
+    fn bind_work_session_artifact_output_refuses_placeholder_paths() {
+        use super::*;
+
+        let (_lock, _env) =
+            crate::platform::test_support::locked_env(&["PINVOU3_HOME", "CODEWHALE_HOME"]);
+        struct RootGuard(PathBuf);
+        impl Drop for RootGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "pinvou3-artifact-env-placeholder-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = RootGuard(root.clone());
+        // SAFETY: holding platform::paths::tests::ENV_LOCK via locked_env.
+        unsafe { std::env::set_var("CODEWHALE_HOME", &root) };
+
+        // A normal path without `${` binds byte-for-byte as before.
+        let normal_home = root.join("normal-home");
+        std::fs::create_dir_all(&normal_home).unwrap();
+        // SAFETY: holding ENV_LOCK via locked_env; env writes serialized in-process.
+        unsafe { std::env::set_var("PINVOU3_HOME", &normal_home) };
+        mcp_catalog::ensure_package_released("pptx").unwrap();
+        let normal_script = paths::bundle_mcp_package_dir("pptx")
+            .unwrap()
+            .join("server.py");
+        let normal_site = paths::marketplace_python_envs_dir()
+            .join("d".repeat(64))
+            .join("site-packages");
+        let mut normal_config = serde_json::json!({"servers": {"pptx": {
+            "command": paths::python_command(),
+            "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), normal_site, normal_script],
+        }}});
+        assert_eq!(
+            bind_work_session_artifact_output(
+                &mut normal_config,
+                "placeholder-session",
+                "pptx",
+                "make_pptx",
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            normal_config["servers"]["pptx"]["env"]["PINVOU3_SESSION_ARTIFACTS"].as_str(),
+            paths::session_artifacts_dir("placeholder-session").to_str()
+        );
+
+        for placeholder in ["prefix-${HOST_HOME}-literal", "prefix-${unterminated"] {
+            let home = root.join(placeholder);
+            std::fs::create_dir_all(&home).unwrap();
+            // SAFETY: holding ENV_LOCK via locked_env; env writes serialized in-process.
+            unsafe { std::env::set_var("PINVOU3_HOME", &home) };
+
+            for only_package in [None, Some("pptx"), Some("gongwen")] {
+                let bundle = Pinvou3Bundle::paths();
+                std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+                let mut base = serde_json::json!({"servers": {}});
+                for (package, _) in [("pptx", "make_pptx"), ("gongwen", "make_gongwen")] {
+                    if let Some(only) = only_package {
+                        if package != only {
+                            continue;
+                        }
+                    }
+                    mcp_catalog::ensure_package_released(package).unwrap();
+                    let script = paths::bundle_mcp_package_dir(package)
+                        .expect("literal id")
+                        .join("server.py");
+                    let site_packages = paths::marketplace_python_envs_dir()
+                        .join("d".repeat(64))
+                        .join("site-packages");
+                    base["servers"][package] = serde_json::json!({
+                        "command": paths::python_command(),
+                        "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script],
+                        "env": {"KEEP_EXTRA": "1"},
+                    });
+                }
+                std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+
+                for (package, tool) in [("pptx", "make_pptx"), ("gongwen", "make_gongwen")] {
+                    if base["servers"].get(package).is_none() {
+                        continue;
+                    }
+                    let mut config = base.clone();
+                    let snapshot = config.clone();
+                    assert_eq!(
+                        bind_work_session_artifact_output(
+                            &mut config,
+                            "placeholder-session",
+                            package,
+                            tool
+                        ),
+                        Err(()),
+                        "destination with placeholder token must be refused for {package}"
+                    );
+                    assert_eq!(
+                        config, snapshot,
+                        "refusal must not leave a placeholder PINVOU3_SESSION_ARTIFACTS env entry"
+                    );
+                }
+
+                let session_id = "placeholder-session";
+                let expected_error = if only_package == Some("gongwen") {
+                    "gongwen_session_profile_unavailable"
+                } else {
+                    "pptx_session_profile_unavailable"
+                };
+                let profile = bundle.work_mode_mcp_config_path_for_session(session_id);
+                assert_eq!(
+                    profile, bundle.mcp_json,
+                    "placeholder path must not produce a session profile file"
+                );
+                assert!(
+                    !paths::browser_session_mcp_json(session_id).exists(),
+                    "no session profile file with placeholder or unscoped fallback may be written"
+                );
+                assert_eq!(
+                    bundle.resolve_work_mode_mcp_fallback(session_id, &bundle.mcp_json),
+                    Err(expected_error),
+                    "spawn-time fallback must fail closed, never return global mcp.json"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&bundle.mcp_json).unwrap(),
+                    base.to_string(),
+                    "global mcp.json stays untouched and carries no placeholder env"
+                );
+            }
+        }
     }
 }
