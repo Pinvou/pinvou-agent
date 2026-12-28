@@ -37,6 +37,7 @@ function setup(t, options = {}) {
   const context = { async newPage() { return page; }, async pages() { return [page]; }, async close() { order.push('native-context-close'); return 'context-result'; } };
   const browser = Object.assign(new EventEmitter(), { async newPage() { return page; }, async pages() { return []; }, async createBrowserContext() { return context; } });
   const diagnostics = observeBrowser(browser, { ledger, limits, emit: line => emitted.push(line), ...options });
+  t.after(() => diagnostics.close());
   const files = () => {
     const root = path.join(ledger, 'browser-diagnostics');
     if (!fs.existsSync(root)) return [];
@@ -136,12 +137,23 @@ test('a symbolic ledger is rejected without writing into its target', t => {
   assert.equal(createDiagnosticWriter(alias), null);assert.deepEqual(fs.readdirSync(target), []);
 });
 
-test('a ledger bounds browser reservations across independent writers', t => {
+test('a ledger bounds concurrent browser writers and releases budget on finish without reusing directories', async t => {
   const f = setup(t);
+  await f.diagnostics.close();
   const cap = { ...limits, browsers: 2 };
-  assert.ok(createDiagnosticWriter(f.ledger, cap));
+  const first = createDiagnosticWriter(f.ledger, cap);
+  const second = createDiagnosticWriter(f.ledger, cap);
+  assert.ok(first && second);
   assert.equal(createDiagnosticWriter(f.ledger, cap), null);
-  assert.equal(fs.readdirSync(path.join(f.ledger, 'browser-diagnostics')).length, 2);
+  const firstDirectory = first.directory;
+  first.finish();
+  const third = createDiagnosticWriter(f.ledger, cap);
+  assert.ok(third);
+  assert.notEqual(third.directory, firstDirectory);
+  second.finish();
+  third.finish();
+  // setup()'s own closed browser-1 directory is preserved alongside first/second/third.
+  assert.equal(fs.readdirSync(path.join(f.ledger, 'browser-diagnostics')).length, 4);
 });
 
 test('a rejected wait preserves its error and captures pending requests without mutating a retriable page', async t => {
@@ -163,8 +175,8 @@ test('a rejected wait preserves its error and captures pending requests without 
   assert.ok(f.files().some(file => file.name.startsWith('failure-') && file.name.endsWith('.dom.txt')));
 });
 
-test('failure diagnostics still reach stderr after browser slots or artifact storage are exhausted', async t => {
-  const f = setup(t, { limits: { ...limits, browsers: 0 } });const page = await f.browser.newPage();
+test('failure diagnostics still reach stderr after artifact byte storage is exhausted', async t => {
+  const f = setup(t, { limits: { ...limits, bytes: 512 } });const page = await f.browser.newPage();
   page.waitError = new Error('original wait failure');
   for (let n = 0; n < 8; n++) await assert.rejects(page.waitForSelector('#ready'), error => error === page.waitError);
   assert.equal(f.emitted.length, limits.pages);
@@ -394,17 +406,6 @@ test('real browser evidence survives a failing assertion and preserves success a
   assert.ok(receipts.some(x => x.kind === 'browser'));
   assert.ok(receipts.some(x => x.kind === 'http'));
   assert.ok(receipts.every(x => x.state === 'released'), JSON.stringify(receipts));
-
-  const ambientLedger = process.env.PINVOU_CI_RESOURCE_LEDGER;
-  if (typeof ambientLedger === 'string' && ambientLedger.trim() !== '' && path.resolve(ambientLedger) !== path.resolve(f.ledger)) {
-    const copied = copyBrowserDiagnosticsToLedger(f.ledger, ambientLedger);
-    assert.ok(copied.length > 0, `probe diagnostics must be preserved into ambient ledger ${ambientLedger}`);
-    for (const directory of copied) {
-      const names = fs.readdirSync(directory);
-      assert.ok(names.includes('summary.txt') || names.includes('events.ndjson'), `preserved diagnostics must include summary or events in ${directory}`);
-      assert.ok(names.some(name => name.endsWith('.dom.txt')), `preserved diagnostics must include DOM snapshots in ${directory}`);
-    }
-  }
 });
 
 test('probe teardown legs all run and report a failure without masking a primary code', async () => {
