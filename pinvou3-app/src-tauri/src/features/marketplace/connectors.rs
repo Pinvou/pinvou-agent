@@ -299,10 +299,14 @@ fn pip_terminal_diagnostic(
 
 /// Remaining budget for the next pip attempt, or `None` once the whole-lane
 /// deadline has expired or only a sub-second sliver remains (skip the doomed
-/// `timed out after 0s` attempt). Whole seconds are rounded UP so the timeout
-/// diagnostic reports the real announced bound (`1800s`, not `1799s` from the
-/// tiny elapsed-since-deadline fraction), and each attempt is clamped to the
-/// per-attempt cap.
+/// `timed out after 0s` attempt). The EXACT remaining duration is returned:
+/// it feeds the runner's kill timer, so an attempt is torn down at the lane
+/// deadline and can never outlive the announced budget (rounding the timer up
+/// would let a sub-second overshoot past the deadline still report success).
+/// The whole-second display bound needs no round-up here — the runner rounds
+/// the *reported* timeout up itself (`timeout_display_secs`), so a kill at the
+/// deadline still reads `timed out after 1800s`, not `1799s`. Each attempt is
+/// clamped to the per-attempt cap.
 fn pip_attempt_budget(
     deadline: std::time::Instant,
     now: std::time::Instant,
@@ -311,10 +315,7 @@ fn pip_attempt_budget(
     if remaining < PIP_ATTEMPT_MIN_BUDGET {
         return None;
     }
-    let rounded_up = remaining
-        .as_secs()
-        .saturating_add(u64::from(remaining.subsec_nanos() > 0));
-    Some(std::time::Duration::from_secs(rounded_up).min(PIP_INSTALL_ATTEMPT_TIMEOUT))
+    Some(remaining.min(PIP_INSTALL_ATTEMPT_TIMEOUT))
 }
 
 /// Lock file for the legacy pip lane, outside `python-envs/` and unrelated to
@@ -2214,8 +2215,9 @@ mod pip_rounds_tests {
         );
         assert_eq!(
             pip_attempt_budget(now + std::time::Duration::from_millis(300_500), now),
-            Some(std::time::Duration::from_secs(301)),
-            "sub-second slivers are rounded up so the timeout message reports the real bound"
+            Some(std::time::Duration::from_millis(300_500)),
+            "the exact remaining duration feeds the kill timer (an attempt can never \
+             outlive the lane deadline); the runner rounds the reported timeout up itself"
         );
         assert_eq!(
             pip_attempt_budget(now + std::time::Duration::from_millis(999), now),
@@ -2249,6 +2251,42 @@ mod pip_rounds_tests {
                 "python3 wait error: child stderr echoed python3 timed out after 30s and output exceeded"
             ),
             "timeout/overflow anchors in child detail must not spoof terminal classification"
+        );
+    }
+
+    /// Review finding (2026-12-28): rounding the remaining duration up before
+    /// handing it to the runner's kill timer let an attempt outlive the lane
+    /// deadline by up to one second from rounding alone and still report
+    /// success. Pin that the budget never exceeds the remaining time — the
+    /// whole-second display round-up belongs to the runner
+    /// (`timeout_display_secs`), not to the timer value.
+    #[test]
+    fn pip_attempt_budget_never_exceeds_the_lane_deadline() {
+        let now = std::time::Instant::now();
+        // The reviewer's scenario: a fractional remainder just under the
+        // 1800s lane budget must reach the timer exactly, not rounded up past
+        // the deadline (the old code returned 1800s here).
+        let remaining = std::time::Duration::from_millis(1_799_500);
+        assert_eq!(
+            pip_attempt_budget(now + remaining, now),
+            Some(remaining),
+            "the kill timer must fire at the lane deadline, not up to 1s past it"
+        );
+        // Every fractional remainder stays within the deadline while still
+        // spawning an attempt.
+        for millis in [1_001u64, 1_500, 2_999, 61_421, 1_799_001, 1_799_999] {
+            let remaining = std::time::Duration::from_millis(millis);
+            let budget = pip_attempt_budget(now + remaining, now)
+                .expect("a >= 1s remainder must still spawn an attempt");
+            assert!(
+                budget <= remaining,
+                "budget {budget:?} must not exceed the remaining {remaining:?}"
+            );
+        }
+        // The per-attempt cap still clamps when remaining exceeds it.
+        assert_eq!(
+            pip_attempt_budget(now + std::time::Duration::from_millis(2_400_500), now),
+            Some(PIP_INSTALL_ATTEMPT_TIMEOUT)
         );
     }
 
