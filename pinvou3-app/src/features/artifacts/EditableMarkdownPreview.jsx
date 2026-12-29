@@ -611,6 +611,14 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   useEffect(() => {
     // pendingDomEditRef 置位时 draft 已被拨动(见 handleInput),与 refs 相等的
     // 情形互斥;真正的防抖保存仍以 draft 为准。
+    // saveState is a dependency too: a save settlement can leave
+    // draft !== lastSaved without any draft change — undoing to the previous
+    // text while a write is pending makes the write confirm over the restored
+    // text (lastSavedRef advances past it) and settle as 'dirty' while the
+    // draft state value never changes. Watching only [draft] would leave the
+    // restored text dirty with no autosave scheduled; watching saveState
+    // re-arms the timer when that settlement lands (the clean early-return
+    // and the in-flight saveNow branch keep redundant reruns harmless).
     if (draft === lastSavedRef.current) return;
     setSaveState('dirty');
     // Call via saveNowRef (round-4 m-24): onSaved is an inline arrow the
@@ -621,7 +629,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // so reading the ref here is enough and the deps keep only draft.
     const timer = setTimeout(() => { if (saveNowRef.current) saveNowRef.current(); }, 1000);
     return () => clearTimeout(timer);
-  }, [draft]);
+  }, [draft, saveState]);
 
   useEffect(() => () => {
     // No disk writes after unmount (the same path may already belong to a
