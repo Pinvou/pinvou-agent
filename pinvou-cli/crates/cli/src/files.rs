@@ -196,6 +196,20 @@ fn write_file(
         );
     }
     let mut human = summary_lines(result);
+    // The spreadsheet annotation-omission disclosure travels inside the
+    // written markdown (which retains it); without this line the human
+    // receipt would stay silent about the omission, since the `warning`
+    // chip is reserved for value-level incompleteness. The JSON output
+    // already embeds the verbatim markdown (review 2026-12-28: the receipt
+    // must carry the disclosure too).
+    if file_ingest::markdown_discloses_annotation_omission(markdown) {
+        human.push(
+            "Note: some worksheet formula/structure annotations were not extracted \
+             (cell values are unaffected); the output file discloses this in its \
+             opening note."
+                .into(),
+        );
+    }
     // The destination is caller-supplied and may carry control characters;
     // the human line collapses it like the artifacts write lane. JSON keeps
     // the verbatim path (round-39 review).
@@ -515,6 +529,63 @@ fn translate_ingest_warning(warning: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `--output` receipt must repeat the spreadsheet annotation-omission
+    /// disclosure: the written file retains the note, but without this line
+    /// the terminal receipt stays silent about it (the `warning` chip is
+    /// reserved for value-level incompleteness; review 2026-12-28).
+    #[test]
+    fn write_file_receipt_repeats_the_annotation_omission_disclosure() {
+        let omission_note =
+            "> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\nA | B\n1 | 2\n";
+        let result = IngestResult {
+            kind: "xlsx".into(),
+            basename: "report.xlsx".into(),
+            path: "/tmp/report.xlsx".into(),
+            markdown: Some(omission_note.to_owned()),
+            token_estimate: 12,
+            byte_size: 128,
+            warning: None,
+        };
+        let destination = std::env::temp_dir().join(format!(
+            "pinvou-files-receipt-omission-test-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&destination);
+        let outcome = write_file(&result, &destination, OutputMode::Human).unwrap();
+        let written = std::fs::read_to_string(&destination).unwrap();
+        let _ = std::fs::remove_file(&destination);
+        assert!(
+            outcome
+                .stdout
+                .contains("some worksheet formula/structure annotations were not extracted"),
+            "receipt must carry the disclosure: {}",
+            outcome.stdout
+        );
+        assert!(outcome.stdout.contains("Output: "));
+        assert!(
+            written.contains("注：工作表公式或结构注记未全部提取"),
+            "the written file must retain the disclosure itself"
+        );
+
+        // A healthy extraction keeps the receipt free of the note.
+        let healthy = IngestResult {
+            markdown: Some("# Heading\n\nBody\n".into()),
+            ..result
+        };
+        let destination = std::env::temp_dir().join(format!(
+            "pinvou-files-receipt-healthy-test-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&destination);
+        let outcome = write_file(&healthy, &destination, OutputMode::Human).unwrap();
+        let _ = std::fs::remove_file(&destination);
+        assert!(
+            !outcome.stdout.contains("annotations were not extracted"),
+            "healthy receipt must not grow the disclosure line: {}",
+            outcome.stdout
+        );
+    }
 
     /// Round-12 复审:后缀变体(`*.env` 家族)的翻译臂——分隔符同样比
     /// 精确组件变体长,必须先于后者尝试,否则 "`suffix .env`" 会被整体

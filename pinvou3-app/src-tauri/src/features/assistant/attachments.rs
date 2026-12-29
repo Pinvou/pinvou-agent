@@ -436,6 +436,15 @@ fn push_large_attachment_section(
              重新读取原文件。**",
             read_path, total_lines
         )
+    } else if crate::features::files::file_ingest::markdown_discloses_annotation_omission(md) {
+        // 电子表格的注记省略披露在场时,完整宣称必须限定在单元格数值上——
+        // 无限定「完整内容」与文首省略注记并列是矛盾文案(review 2026-12-28)。
+        // 数值完整所以统计/聚合引导照常保留;注记部分如需用普通重读引导补齐。
+        format!(
+            "单元格数值已是纯文本且完整,共 {} 行,路径: `{}`;文首注记表示部分公式/\
+             结构注记未能提取,如需这些注记请用 `read` 或 `file_search` 重新读取原文件",
+            total_lines, read_path
+        )
     } else {
         format!(
             "完整内容已是纯文本,共 {} 行,路径: `{}`",
@@ -519,17 +528,33 @@ fn push_text_attachment_section(
                     "**注意:以下代码块不是该文件的完整内容(抽取出现问题),仅供参考;\
                      完整内容请用 `read` 或 `file_search` 重新读取。**\n⚠️ {warning}\n"
                 ));
-            } else if read_only_tools {
-                out.push_str(
-                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\
-                     当前会话只有只读工具;不要请求 write、edit、bash 或代码执行动作。\n",
-                );
             } else {
-                out.push_str(
-                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\
-                     如需保存修改版本,用 `write` 以相对路径写到当前工作区(即每轮元信息的 \
-                     `Current workspace` 目录);单个文件过大时拆分为多个有明确用途的文件。\n",
-                );
+                // 电子表格的注记省略披露在场时,完整宣称限定在单元格数值上:
+                // 无限定「以下代码块是文件完整内容」与正文文首的省略注记并列
+                // 是矛盾文案(review 2026-12-28)。数值无需重读;注记部分指向
+                // 文首披露并给出普通重读路径。
+                let completeness_claim =
+                    if crate::features::files::file_ingest::markdown_discloses_annotation_omission(
+                        md,
+                    ) {
+                        "**以下代码块中的单元格数值是文件完整内容,不需要为数值再调 `read` 或 \
+                         `file_search` 重新读取;文首注记表示部分公式/结构注记未能提取,\
+                         如需这些注记请用 `read` 或 `file_search` 重新读取原文件。**"
+                    } else {
+                        "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**"
+                    };
+                if read_only_tools {
+                    out.push_str(&format!(
+                        "{completeness_claim}\
+                         当前会话只有只读工具;不要请求 write、edit、bash 或代码执行动作。\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{completeness_claim}\
+                         如需保存修改版本,用 `write` 以相对路径写到当前工作区(即每轮元信息的 \
+                         `Current workspace` 目录);单个文件过大时拆分为多个有明确用途的文件。\n"
+                    ));
+                }
             }
             out.push_str("```\n");
             out.push_str(md);
@@ -867,6 +892,75 @@ mod read_only_prompt_tests {
         );
         assert!(healthy.contains("完整内容已是纯文本"));
         assert!(healthy.contains("read(path=..., offset=..., limit=...)"));
+    }
+
+    #[test]
+    fn annotation_omission_note_scopes_the_inline_completeness_claim() {
+        // 电子表格的注记省略披露在场时，inline 段不得让无限定「以下代码块是
+        // 文件完整内容」与文首省略注记并列成矛盾文案：宣称限定在单元格数值，
+        // 注记部分指向重读（review 2026-12-28）。
+        let workspace = tempfile::tempdir().unwrap();
+        let md =
+            format!("> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\nA | B\n1 | 2");
+        let read_only = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![attachment(md.clone(), 10)],
+            workspace.path(),
+            true,
+        );
+        assert!(
+            !read_only.contains("以下代码块是文件完整内容"),
+            "unqualified complete claim must not coexist with the omission note: {read_only}"
+        );
+        assert!(
+            read_only.contains("单元格数值是文件完整内容"),
+            "the claim must be scoped to cell values: {read_only}"
+        );
+        assert!(read_only.contains("部分公式/结构注记未能提取"));
+        assert!(read_only.contains("当前会话只有只读工具"));
+
+        let with_tools = build_message_with_attachments(
+            "inspect".into(),
+            vec![attachment(md, 10)],
+            workspace.path(),
+        );
+        assert!(!with_tools.contains("以下代码块是文件完整内容"));
+        assert!(with_tools.contains("单元格数值是文件完整内容"));
+        assert!(with_tools.contains("部分公式/结构注记未能提取"));
+
+        // 健康附件不受影响：无限定宣称照常保留。
+        let healthy = build_message_with_attachments(
+            "inspect".into(),
+            vec![attachment("A | B\n1 | 2".into(), 10)],
+            workspace.path(),
+        );
+        assert!(healthy.contains("以下代码块是文件完整内容"));
+    }
+
+    #[test]
+    fn annotation_omission_note_scopes_the_staged_completeness_claim() {
+        // 落盘段同理：省略注记位于正文开头（预览可见），落盘宣称必须限定在
+        // 单元格数值上，不能顶着无限定「完整内容已是纯文本」。
+        let workspace = tempfile::tempdir().unwrap();
+        let md = format!(
+            "> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\n{}",
+            "row\n".repeat(20_000)
+        );
+        let prompt = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![attachment(md, 50_000)],
+            workspace.path(),
+            true,
+        );
+        assert!(
+            !prompt.contains("完整内容已是纯文本"),
+            "unqualified staged claim must not coexist with the omission note: {prompt}"
+        );
+        assert!(
+            prompt.contains("单元格数值已是纯文本且完整"),
+            "the staged claim must be scoped to cell values: {prompt}"
+        );
+        assert!(prompt.contains("部分公式/结构注记未能提取"));
     }
 
     #[test]

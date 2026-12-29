@@ -385,6 +385,17 @@ fn spreadsheet_text_from_bytes_impl(
 const FORMULA_STRUCTURE_OMISSION_NOTE: &str =
     "> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\n";
 
+/// Whether the given attachment markdown carries the spreadsheet
+/// annotation-omission disclosure: complete cell values with partially
+/// omitted formula/structure annotations. Attachment consumers use it to
+/// scope their "complete content" claims to the cell values instead of
+/// claiming unqualified completeness next to the omission note, and the CLI
+/// export receipt uses it to repeat the disclosure in terminal output (the
+/// written file always retains the note itself).
+pub fn markdown_discloses_annotation_omission(markdown: &str) -> bool {
+    markdown.contains(FORMULA_STRUCTURE_OMISSION_NOTE)
+}
+
 /// Wall-clock budget for one streaming formula scan. Calamine's
 /// `next_formula` calls `array_formula_at`, which retains/scans the active
 /// array ranges on every non-formula cell; an array-formula-heavy sheet can

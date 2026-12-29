@@ -214,6 +214,13 @@ pub(super) fn xlsx_structure_annotations(bytes: &[u8]) -> Result<XlsxStructureAn
                 continue;
             }
         };
+        // Per-sheet fill/merge cap truncation renders its note only at this
+        // sheet's tail inside the body, which the staged preview can cut off:
+        // folding the flags into `incomplete` also surfaces the aggregate
+        // omission note at the top of the body, so the disclosure survives
+        // preview staging while the rendered per-sheet detail is preserved
+        // (review 2026-12-28: opening-notice coverage).
+        incomplete |= annotations.style_cells_truncated || annotations.merges_truncated;
         // Only successfully parsed worksheet XML contributes cell visibility:
         // unknown sheets must stay conservatively scannable in the ingest.
         sheets_with_cells
@@ -1741,5 +1748,68 @@ mod tests {
         );
         let text = annotations.rendered.unwrap();
         assert!(text.contains("fill #00FF00: B2"), "{text}");
+    }
+
+    #[test]
+    fn merge_cap_truncation_flags_incomplete_and_keeps_rendered_note() {
+        // End-to-end: merge ranges past MAX_MERGED_RANGES render the tail
+        // note, and the truncation must also reach `incomplete` so the
+        // ingest prepends the aggregate omission note (the tail note alone
+        // falls beyond the staged preview; review 2026-12-28).
+        let merges = "<mergeCell ref=\"A1:B1\"/>".repeat(MAX_MERGED_RANGES + 1);
+        let sheet = format!(
+            "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"/></row></sheetData><mergeCells>{merges}</mergeCells></worksheet>"
+        );
+        let zip = single_sheet_workbook_fixture(&sheet);
+        let annotations = xlsx_structure_annotations(&zip).unwrap();
+        assert!(
+            annotations.incomplete,
+            "merge cap truncation must flag incomplete"
+        );
+        let text = annotations.rendered.unwrap();
+        assert!(
+            text.contains("合并区域过多，以上列表已截断"),
+            "rendered per-sheet detail must be preserved: {text}"
+        );
+        assert!(text.contains("合并区域: "), "{text}");
+    }
+
+    #[test]
+    fn style_cell_cap_truncation_flags_incomplete_and_keeps_rendered_note() {
+        // End-to-end: styled cells past MAX_STYLE_CELLS set the per-sheet
+        // flag; it must reach `incomplete` (aggregate omission note) while
+        // the rendered fill list and its truncation note stay intact.
+        let cells = "<c r=\"A1\" s=\"1\"/>".repeat(MAX_STYLE_CELLS + 1);
+        let sheet =
+            format!("<worksheet><sheetData><row r=\"1\">{cells}</row></sheetData></worksheet>");
+        let files = [
+            ("[Content_Types].xml", TEST_CONTENT_TYPES),
+            (
+                "_rels/.rels",
+                "<Relationships><Relationship Id=\"r1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
+            ),
+            (
+                "xl/workbook.xml",
+                "<workbook><sheets><sheet name=\"Map\" r:id=\"rG\"/></sheets></workbook>",
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                "<Relationships><Relationship Id=\"rG\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/good.xml\"/></Relationships>",
+            ),
+            ("xl/styles.xml", synthetic_styles_xml()),
+            ("xl/worksheets/good.xml", sheet.as_str()),
+        ];
+        let zip = xlsx_fixture(&files);
+        let annotations = xlsx_structure_annotations(&zip).unwrap();
+        assert!(
+            annotations.incomplete,
+            "style cell cap truncation must flag incomplete"
+        );
+        let text = annotations.rendered.unwrap();
+        assert!(text.contains("fill #00FF00"), "{text}");
+        assert!(
+            text.contains("填充单元格过多，以上列表已截断"),
+            "rendered per-sheet detail must be preserved: {text}"
+        );
     }
 }
