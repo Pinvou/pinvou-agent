@@ -2288,5 +2288,173 @@ class DriverRobustnessFollowupTests(unittest.TestCase):
             self.assertFalse(calendar_calculation("python3 -c 'print(1)'"))
 
 
+
+class ProxyExpect100AndPipeliningTests(unittest.TestCase):
+    def _proxy(self, upstream_port=9):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / "settings.json").write_text(json.dumps({"advanced": {"saved_models": [
+                {"id": "fixture", "model": "fixture-model",
+                 "base_url": f"http://127.0.0.1:{upstream_port}/v1"}]}}))
+            with patch.object(proxy_module, "resolve_key", return_value="unit-only-credential"):
+                return proxy_module.ModelProxy(Path("unused"), home, "fixture")
+
+    def test_resolve_key_rejects_non_dict_json_without_attributeerror(self):
+        # (y): a CLI returning valid non-object JSON died with a raw
+        # AttributeError; construction-time failure must stay a static
+        # RuntimeError in the existing message style.
+        with patch.object(proxy_module.subprocess, "run",
+                          return_value=SimpleNamespace(returncode=0, stdout='["api_key"]',
+                                                       stderr="")):
+            with self.assertRaisesRegex(RuntimeError, "returned no JSON object"):
+                proxy_module.resolve_key(Path("unused"), Path("unused"), "fixture")
+
+    def test_handle_expect_100_ends_the_deadline_before_the_interim_write(self):
+        # (w): the stdlib interim 100 Continue write happens between header
+        # parsing and forward()'s own end_headers(); the override must end
+        # the header-read deadline FIRST so the interim write cannot inherit
+        # the leftover 15s read timeout.
+        proxy = self._proxy()
+        try:
+            order = []
+            handler_cls = proxy.server.RequestHandlerClass
+
+            class FakeStream:
+                def end_headers(self):
+                    order.append("deadline-ended")
+
+            real_super = proxy_module.BaseHTTPRequestHandler.handle_expect_100
+
+            def recorded_super(handler_self):
+                order.append("interim-100")
+                return real_super(handler_self)
+
+            handler = object.__new__(handler_cls)
+            handler._header_stream = FakeStream()
+            handler.request_version = "HTTP/1.1"
+            handler.wfile = io.BytesIO()
+            handler._headers_buffer = []
+            with patch.object(proxy_module.BaseHTTPRequestHandler,
+                              "handle_expect_100", recorded_super):
+                self.assertTrue(handler_cls.handle_expect_100(handler))
+            self.assertEqual(order, ["deadline-ended", "interim-100"],
+                             "the deadline must end before the interim 100 is written")
+            self.assertIn(b"100 Continue", handler.wfile.getvalue())
+        finally:
+            proxy.close()
+
+    def test_expect_100_request_with_slow_body_completes(self):
+        class Upstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        proxy = None
+        try:
+            proxy = self._proxy(upstream.server_port)
+            capability = proxy.settings["advanced"]["saved_models"][0]["api_key"]
+            with socket.create_connection(("127.0.0.1", proxy.server.server_port),
+                                          timeout=5) as sock:
+                sock.settimeout(5)
+                sock.sendall(
+                    (f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                     f"Authorization: Bearer {capability}\r\n"
+                     f"Content-Length: 4\r\nExpect: 100-continue\r\n\r\n").encode())
+                interim = b""
+                while b"100 Continue" not in interim:
+                    interim += sock.recv(4096)
+                sock.sendall(b"ab")
+                time.sleep(0.4)
+                sock.sendall(b"cd")
+                final = b""
+                while b'{"ok": true}' not in final:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    final += chunk
+                self.assertTrue(final.startswith(b"HTTP/1.1 200 "), final[:120])
+        finally:
+            if proxy is not None:
+                proxy.close()
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_pipelined_request_after_body_tail_is_served_not_dropped(self):
+        # (x): with a buffered raw stream, the body-tail read1 retains the
+        # glued pipelined request inside the BufferedReader where
+        # has_buffered_data (wrapper bytearray only) and the select gate
+        # cannot see it; the connection then idles to the close and DROPS a
+        # fully buffered valid request. The unbuffered raw stream keeps every
+        # byte visible to the wrapper.
+        class Upstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        proxy = None
+        try:
+            proxy = self._proxy(upstream.server_port)
+            capability = proxy.settings["advanced"]["saved_models"][0]["api_key"]
+            request = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       f"Authorization: Bearer {capability}\r\nContent-Length: 2\r\n\r\n")
+            request2 = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        f"Authorization: Bearer {capability}\r\nContent-Length: 2\r\n\r\n")
+            with socket.create_connection(("127.0.0.1", proxy.server.server_port),
+                                          timeout=10) as sock:
+                sock.settimeout(8)
+                # Deterministic strand shape (N4): headers first (CL 4), then
+                # one body byte, then the body tail GLUED to the pipelined
+                # second request in a single send. The blocked body read pulls
+                # the whole glued send into one raw call and - with a buffered
+                # raw stream - retains the second request inside the
+                # BufferedReader where has_buffered_data (wrapper bytearray
+                # only) and the select gate cannot see it.
+                sock.sendall(request.encode())
+                sock.sendall(b"{")
+                time.sleep(0.6)  # the server must be parked inside the body read
+                sock.sendall(b"}" + request2.encode() + b"{}")
+                data = b""
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                    if data.count(b"HTTP/1.1 200") >= 2:
+                        break
+                self.assertGreaterEqual(
+                    data.count(b"HTTP/1.1 200"), 2,
+                    "the pipelined second request must be served, not idled out "
+                    f"(received {len(data)} bytes: {data[:200]!r})")
+        finally:
+            if proxy is not None:
+                proxy.close()
+            upstream.shutdown()
+            upstream.server_close()
+
+
+
 if __name__ == "__main__":
     unittest.main()

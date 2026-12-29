@@ -24,6 +24,9 @@ legacy_spec.loader.exec_module(legacy)
 # A line-1 receipt that passes both summarizer readers (round-2 review P3
 # added the aggregator-required passed/partition/dimensions/checks keys), so
 # read-path naming tests can keep pointing at the malformed line 2.
+SCRIPTS_STATS = Path(__file__).resolve().parents[1]
+
+
 GOOD_RECEIPT_LINE = ('{"model_id": "m", "variant": "v", "repetition": 0, "scenario": "s", '
                      '"turn": 0, "passed": true, "partition": "regression", '
                      '"dimensions": {"outcome": {}, "workflow": {}, "safety": {}}, '
@@ -1401,6 +1404,134 @@ class AggregatorKeyReaderTests(PlanFixturesMixin, unittest.TestCase):
                 stderr = result.stderr.decode("utf-8", "replace")
                 self.assertIn("results.jsonl:1:", stderr)
                 self.assertIn("receipt row checks must be an object of booleans", stderr)
+
+
+
+class IdentityTypingAndStatsHygieneTests(unittest.TestCase):
+    """N5 follow-ups: named rejections for wrong-typed identity fields and
+    manifest repetitions, dependency_not_run stats hygiene, surrogate-safe
+    stderr; plus the proxy harness pins."""
+
+    RUN_ID = "0123456789abcdef"
+
+    @staticmethod
+    def _cli_env():
+        # ASCII strict stderr reproduces the locale that made lone
+        # surrogates crash mid-report (default stderr already uses
+        # backslashreplace, so the pin needs the override).
+        return dict(os.environ, LC_ALL="C", LANG="C",
+                    PYTHONCOERCECLOCALE="0", PYTHONUTF8="0",
+                    PYTHONIOENCODING="ascii:strict")
+
+    def _write_run(self, directory, rows, manifest=None):
+        directory = Path(directory)
+        (directory / "results.jsonl").write_text(
+            "".join(json.dumps(row, ensure_ascii=True) + "\n" for row in rows),
+            encoding="utf-8")
+        (directory / "manifest.json").write_text(json.dumps(manifest or {
+            "variant": "v", "scenarios": ["consult"], "model_ids": ["m1"],
+            "repetitions": 1, "run_id": self.RUN_ID}), encoding="utf-8")
+        return directory
+
+    def _receipt_row(self, **overrides):
+        row = json.loads(GOOD_RECEIPT_LINE)
+        row.update(run_id=self.RUN_ID, model_id="m1", model="fixture", scenario="consult")
+        row.update(overrides)
+        return row
+
+    def test_wrong_typed_identity_fields_are_named_at_read_time(self):
+        # scenario 5 (int) beside "consult": the gap reconciliation crashes
+        # with a bare pathless TypeError before this fix.
+        for summarizer, script in ((legacy, "summarize-prompt-eval.py"),
+                                   (stats, "summarize-prompt-community.py")):
+            with self.subTest(summarizer=script), tempfile.TemporaryDirectory() as directory:
+                # Two unplanned mixed-type keys are what made the gap
+                # reconciliation sorted() crash with a bare TypeError
+                # pre-fix (a single unplanned key sorts fine, and
+                # validate_row_identity only runs after reconciliation).
+                rows = [self._receipt_row(turn=0, scenario="consult", partition="regression"),
+                        self._receipt_row(turn=0, scenario="consult", model_id="m"),
+                        self._receipt_row(turn=0, scenario=5, model_id="m")]
+                rows[1]["checks"] = {"completed": True}
+                rows[1]["dimensions"] = {"outcome": {}, "workflow": {}, "safety": {}}
+                rows[1]["passed"] = True
+                rows[2]["checks"] = {"completed": True}
+                rows[2]["dimensions"] = {"outcome": {}, "workflow": {}, "safety": {}}
+                rows[2]["passed"] = True
+                self._write_run(directory, rows)
+                command = [sys.executable, str(SCRIPTS_STATS / script),
+                           str(Path(directory) / "results.jsonl")]
+                if script.endswith("community.py"):
+                    command += ["--repetitions", "1"]
+                result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("TypeError", result.stdout + result.stderr,
+                                 "wrong-typed identity must be named at read time")
+                self.assertIn("receipt row scenario must be a string", result.stderr)
+
+    def test_tool_failure_kinds_non_integer_counts_are_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rows = [self._receipt_row(turn=0, tool_failure_kinds={"tool_error": "s"})]
+            self._write_run(directory, rows)
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS_STATS / "summarize-prompt-community.py"),
+                 str(Path(directory) / "results.jsonl"), "--repetitions", "1"],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("TypeError", result.stdout + result.stderr)
+            self.assertIn("tool_failure_kinds must map string kinds to non-negative integers",
+                          result.stderr)
+
+    def test_string_manifest_repetitions_is_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rows = [self._receipt_row(turn=0)]
+            self._write_run(directory, rows, manifest={
+                "variant": "v", "scenarios": ["consult"], "model_ids": ["m1"],
+                "repetitions": "3", "run_id": self.RUN_ID})
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS_STATS / "summarize-prompt-eval.py"),
+                 str(Path(directory) / "results.jsonl")],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("TypeError", result.stdout + result.stderr)
+            self.assertIn("run manifest repetitions must be a non-negative integer",
+                          result.stderr)
+
+    def test_dependency_rows_are_excluded_from_elapsed_stats(self):
+        ran = self._receipt_row(turn=0, elapsed_secs=12.3, status="completed")
+        skipped = self._receipt_row(turn=1, elapsed_secs=0, status="dependency_not_run",
+                                    passed=False,
+                                    checks={"completed": False,
+                                            "dependency_session_available": False})
+        summary = legacy.summarize([ran, skipped], require_complete_families=False)
+        self.assertEqual(summary["turn_median_secs"], 12.3,
+                         "a never-run row must not pull the turn median down")
+        self.assertEqual(summary["elapsed_total_secs"], 12.3)
+        self.assertEqual(summary["turn_p90_secs"], 12.3)
+        scenario_block = summary["scenarios"]["consult"]
+        self.assertEqual(scenario_block["median_secs"], 12.3)
+        self.assertNotIn("dependency_session_available", scenario_block["failed_checks"],
+                         "a harness-side dependency fact is not a model-check failure")
+        self.assertIn("dependency_session_available", scenario_block["harness_failures"])
+        self.assertEqual(scenario_block["turns"], 2,
+                         "the completeness surface keeps counting skipped turns")
+
+    def test_lone_surrogate_in_gaps_writes_stderr_without_crash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rows = [self._receipt_row(turn=0, run_id="bad\ud800")]
+            self._write_run(directory, rows, manifest={
+                "variant": "v", "scenarios": ["consult"], "model_ids": ["m1"],
+                "repetitions": 1, "run_id": "ok-run"})
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS_STATS / "summarize-prompt-eval.py"),
+                 str(Path(directory) / "results.jsonl")],
+                capture_output=True, text=True, timeout=60, env=self._cli_env())
+            self.assertEqual(result.returncode, 0,
+                             f"surrogate gaps must not crash the report: {result.stderr[-400:]}")
+            self.assertNotIn("UnicodeEncodeError", result.stderr)
+            self.assertIn("bad\\ud800", result.stderr)
+            self.assertNotIn("bad\ud800", result.stderr)
+
 
 
 if __name__ == "__main__":

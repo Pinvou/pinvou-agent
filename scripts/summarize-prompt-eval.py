@@ -124,12 +124,19 @@ def summarize(rows, require_complete_families=True):
             requests.extend(request for request in raw_requests if isinstance(request, dict))
     ttft = [request.get("ttft_ms") for request in requests
             if family_stats.finite_nonnegative(request.get("ttft_ms"))]
-    elapsed_values = [row.get("elapsed_secs") for row in rows
+    # dependency_not_run rows never ran a model turn (elapsed_secs=0 by
+    # writer contract): including them pulls turn_median_secs/elapsed_total
+    # down and counts them as timing samples. Exclude them by the explicit
+    # status, keep them visible in turns/passed and in the harness_failures
+    # grouping below; the completeness verdict logic is unchanged.
+    ran_rows = [row for row in rows if row.get("status") != "dependency_not_run"]
+    elapsed_values = [row.get("elapsed_secs") for row in ran_rows
                       if family_stats.finite_nonnegative(row.get("elapsed_secs"))]
-    elapsed_total = family_stats.safe_sum(row.get("elapsed_secs") for row in rows)
+    elapsed_total = family_stats.safe_sum(row.get("elapsed_secs") for row in ran_rows)
     family_latencies = []
     for task in families.values():
-        elapsed = [row.get("elapsed_secs") for row in task]
+        ran_task = [row for row in task if row.get("status") != "dependency_not_run"]
+        elapsed = [row.get("elapsed_secs") for row in ran_task]
         if elapsed and all(family_stats.finite_nonnegative(value) for value in elapsed):
             total = family_stats.safe_sum(elapsed)
             if total is not None:
@@ -155,8 +162,15 @@ def summarize(rows, require_complete_families=True):
             "passed_turns": sum(row["passed"] for row in task), "turns": len(task),
             "median_secs": family_stats.safe_median(
                 [row.get("elapsed_secs") for row in task
-                 if family_stats.finite_nonnegative(row.get("elapsed_secs"))], 3),
-            "failed_checks": [key for row in task for key, passed in row["checks"].items() if not passed],
+                 if row.get("status") != "dependency_not_run"
+                 and family_stats.finite_nonnegative(row.get("elapsed_secs"))], 3),
+            # dependency_session_available is a harness-side fact, not a
+            # model-check failure: list it separately so skipped-turn rows
+            # cannot read as model failures in the failed_checks section.
+            "failed_checks": [key for row in task for key, passed in row["checks"].items()
+                              if not passed and key != "dependency_session_available"],
+            "harness_failures": [key for row in task for key, passed in row["checks"].items()
+                                 if not passed and key == "dependency_session_available"],
         } for name, task in sorted(scenarios.items())},
     }
 
@@ -180,8 +194,10 @@ def planned_turn_counts(directory, manifest, manifest_path=None):
         return community_trial_counts(directory, manifest, manifest_path)
     counts = {}
     degraded = []
+    repetitions = family_stats.manifest_repetitions(
+        manifest, shown_as=str(manifest_path) if manifest_path is not None else "run manifest")
     for index, model in enumerate(manifest.get("model_ids") or []):
-        for repetition in range(manifest.get("repetitions") or 0):
+        for repetition in range(repetitions):
             for case in manifest.get("scenarios") or []:
                 key = (variant, model, repetition, case)
                 trial_dir = directory / f"m{index}-r{repetition}-{case}"
@@ -257,8 +273,10 @@ def community_trial_counts(directory, manifest, manifest_path=None):
     if not trials.is_dir():
         return {}, []
     keys_by_trial = {}
+    repetitions = family_stats.manifest_repetitions(
+        manifest, shown_as=str(manifest_path) if manifest_path is not None else "community manifest")
     for variant in family_stats.PAIRED_VARIANTS:
-        for repetition in range(manifest.get("repetitions") or 0):
+        for repetition in range(repetitions):
             for case in scenarios:
                 keys_by_trial[f"trial-{community_driver.trial_id(variant, repetition, case)}"] = (
                     variant, models[0], repetition, case)
@@ -379,6 +397,13 @@ def main():
     parser.add_argument("--strict", action="store_true",
                         help="拒绝不满足自身运行计划的报告，而不是标记 completeness")
     args = parser.parse_args()
+    # stderr 与 stdout 同钉（round-f/N6 复审）：gaps 明细按
+    # ensure_ascii=False 输出，收据字符串可能携带孤立代理字符
+    # （合法 JSON 转义 \ud800 还原即成），stderr 编码跟随 locale 时会在
+    # 报告输出中途 UnicodeEncodeError；backslashreplace 使其可见且不致命。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     groups = defaultdict(list)
     keys = set()
     plans = []
@@ -431,6 +456,17 @@ def main():
             run_id = row.get("run_id")
             if run_id is not None and not isinstance(run_id, str):
                 raise ValueError(f"{path}:{number}: receipt row run_id must be a string or null")
+            # Identity typing mirrors validate_row_identity and the community
+            # reader: a wrong-typed identity field (scenario 5 vs "consult")
+            # would otherwise crash family_groups/input_plan_gaps with a bare
+            # pathless TypeError (sorted(set(...)) mixing int/str keys).
+            for field in ("variant", "model_id", "model", "scenario"):
+                if field in row and row[field] is not None and not isinstance(row[field], str):
+                    raise ValueError(f"{path}:{number}: receipt row {field} must be a string")
+            for field in ("repetition", "turn"):
+                value = row[field]
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError(f"{path}:{number}: receipt row {field} must be an integer")
             key = (variant, model, repetition, scenario, turn)
             try:
                 hash(key)

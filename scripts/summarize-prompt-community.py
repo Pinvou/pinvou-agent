@@ -203,6 +203,18 @@ def family_groups(rows, repetitions=None, require_complete_families=True):
     return groups
 
 
+def manifest_repetitions(manifest, shown_as="run manifest"):
+    """Declared repetitions as a plain non-negative int, named on misshape.
+
+    A string "3" reaches range() and dies with a bare pathless TypeError
+    (same named-error convention as the other persisted-shape guards)."""
+    value = manifest.get("repetitions") or 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{shown_as}: run manifest repetitions must be a "
+                         f"non-negative integer (got {value!r})")
+    return value
+
+
 def manifest_of(path):
     manifest = path.parent / "manifest.json"
     if not manifest.exists():
@@ -258,7 +270,7 @@ def input_plan_gaps(path, rows, turn_counts=None):
     if model_ids is None and manifest.get("model_id"):
         model_ids = [manifest["model_id"]]
     scenarios = manifest.get("scenarios") or []
-    repetitions = manifest.get("repetitions") or 0
+    repetitions = manifest_repetitions(manifest, shown_as=str(path))
     if not scenarios or not model_ids:
         return None
     declared = manifest.get("variant")
@@ -489,6 +501,13 @@ if __name__ == "__main__":
     parser.add_argument("receipts", type=Path, nargs="+")
     parser.add_argument("--repetitions", type=int, default=5)
     args = parser.parse_args()
+    # stderr 与 stdout 同钉（N6 复审）：不完整计划的 SystemExit 明细按
+    # ensure_ascii=False 输出，收据字符串可能携带孤立代理字符，stderr 编码
+    # 跟随 locale 时会在退出消息上 UnicodeEncodeError；backslashreplace
+    # 使其可见且不致命。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     if args.repetitions < 1:
         # 聚合前钉住分母（round-8 评审 minor，与 runner 侧守卫同措辞）：
         # 0 或负数在空回执下会输出空报告 exit 0，在有余回执时以
@@ -558,6 +577,22 @@ if __name__ == "__main__":
                 value = row[field]
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise ValueError(f"{path}:{number}: receipt row {field} must be an integer")
+            # String typing for the remaining identity fields (mirrors
+            # validate_row_identity, which runs only inside family_groups
+            # after plan reconciliation): a wrong-typed variant/scenario
+            # would crash the gap reconciliation with a bare TypeError.
+            for field in ("variant", "model_id", "model", "scenario"):
+                if field in row and row[field] is not None and not isinstance(row[field], str):
+                    raise ValueError(f"{path}:{number}: receipt row {field} must be a string")
+            # Counter.update sums the values: a non-integer (or boolean)
+            # kind count would raise a bare TypeError inside summarize().
+            kinds = row.get("tool_failure_kinds")
+            if kinds is not None and (not isinstance(kinds, dict) or not all(
+                    isinstance(kind, str) and isinstance(count, int)
+                    and not isinstance(count, bool) and count >= 0
+                    for kind, count in kinds.items())):
+                raise ValueError(f"{path}:{number}: receipt row tool_failure_kinds must "
+                                 f"map string kinds to non-negative integers")
             if type(row["passed"]) is not bool:
                 raise ValueError(f"{path}:{number}: receipt row passed must be a boolean")
             if not isinstance(row["partition"], str):

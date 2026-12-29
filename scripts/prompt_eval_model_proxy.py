@@ -189,6 +189,16 @@ class _HeaderDeadlineStream:
         else:
             self._connection.settimeout(IDLE_KEEPALIVE_TIMEOUT_SECONDS)
 
+    def _read_raw_chunk(self, size):
+        """At most one underlying call, possibly fewer bytes than asked.
+
+        The buffered raw stream exposes read1; the unbuffered SocketIO does
+        not, and its read(n) is exactly one recv — the same contract."""
+        read1 = getattr(self._raw, "read1", None)
+        if read1 is not None:
+            return read1(size)
+        return self._raw.read(65536 if size is None or size < 0 else size)
+
     def readline(self, size=-1):
         size = -1 if size is None else size
         while True:
@@ -201,7 +211,7 @@ class _HeaderDeadlineStream:
                 end = size
                 break
             self._apply_read_timeout()
-            chunk = self._raw.read1(65536)
+            chunk = self._read_raw_chunk(65536)
             if not chunk:
                 end = len(self._buffer)
                 break
@@ -216,7 +226,7 @@ class _HeaderDeadlineStream:
             data = bytes(self._buffer[:end])
             del self._buffer[:end]
             return data
-        return self._raw.read1(size)
+        return self._read_raw_chunk(size)
 
     def read(self, size=-1):
         if size is None or size < 0:
@@ -272,6 +282,8 @@ def resolve_key(cli, home_template, model_id):
     if result.returncode:
         raise RuntimeError("configured model credential resolution failed")
     result = json.loads(result.stdout)
+    if not isinstance(result, dict):
+        raise RuntimeError("configured model credential resolution returned no JSON object")
     key = result.get("api_key")
     if not key:
         raise RuntimeError("configured model credential is unavailable")
@@ -336,8 +348,29 @@ class ModelProxy:
                 super().setup()
                 self._served_requests = 0
                 self._fresh_connection_started = time.monotonic()
+                # The wrapper's raw stream must be unbuffered (SocketIO):
+                # a buffered raw read1 retains surplus body-tail bytes inside
+                # the BufferedReader where has_buffered_data (wrapper
+                # bytearray only) and the select gate cannot see them, so a
+                # pipelined next request glued after a short body tail would
+                # idle past the 120s close and be DROPPED although fully
+                # buffered (vanilla http.server serves it). The wrapper keeps
+                # its own bytearray buffering semantics; read1 still performs
+                # at most one underlying recv.
+                buffered_raw = self.rfile
+                self.rfile = self.connection.makefile("rb", buffering=0)
+                buffered_raw.close()
                 self._header_stream = _HeaderDeadlineStream(self.connection, self.rfile)
                 self.rfile = self._header_stream
+
+            def handle_expect_100(self):
+                # The stdlib interim "100 Continue" write happens between
+                # header parsing and forward()'s own end_headers(): end the
+                # header-read deadline first so the interim write cannot
+                # inherit the leftover 15s read timeout (same defect class
+                # the GET/CL:0 response path already closed).
+                self._header_stream.end_headers()
+                return super().handle_expect_100()
 
             def handle_one_request(self):
                 # Established keep-alive idle waits use IDLE_KEEPALIVE_TIMEOUT_SECONDS;
