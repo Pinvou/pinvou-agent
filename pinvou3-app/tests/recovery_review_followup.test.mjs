@@ -2529,3 +2529,43 @@ test('P2-1 dedupe deadline gate is direction-aware on both arms (round-5)', () =
   );
   assert.equal(tieMismatch.length, 2, 'equal-attempt tie with differing deadlines renders both');
 });
+
+test('P2-2 localOnly projection preference attaches the hydrated record, not the stale local one', () => {
+  // Round-5 P2-2: the localOnly stamp on surviving local-only timeline rows
+  // (their turn is absent from the fetched snapshot) is what lets the
+  // projection's trailing fallback prefer hydrated records for hydrated
+  // turns. The stamp is non-enumerable and was mutation-neutral across the
+  // whole suite before this pin. Shape: a snapshot truncated before the
+  // newest local turn (rows persisted locally, but the turn never became an
+  // admitted bubble in the truncated transcript), so a pre-reload local
+  // Interrupted record exists beside the authoritative fetched record.
+  // Without the filter the tail-biased fallback picks the NEWEST record —
+  // the stale local one — and stamps its Interrupted/error onto the
+  // hydrated turn.
+  const base = Date.now();
+  const lane = createNativeLane();
+  lane.items.push({ id: 1, type: 'user', text: 'first', localEchoTs: base });
+  lane.timeline.push(
+    { turn_id: 'T1', event: 'user_start', timestamp: base - 2000, ui_turn_index: 0 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: base + 100, status: 'Completed' },
+    { turn_id: 'T2', event: 'user_start', timestamp: base + 500, ui_turn_index: 1 },
+    { turn_id: 'T2', event: 'assistant_done', timestamp: base + 800, status: 'Interrupted', error: 'Rate limit exceeded: stale' },
+  );
+  // The disk snapshot caught up for turn 1 but is truncated before turn 2,
+  // which has no admitted user bubble in the restored transcript.
+  hydrateNativeLane(lane, { messages: [userMsg('first')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: base - 2000 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: base + 100, status: 'Completed' },
+  ], { language: 'en', busy: false });
+  assert.equal(lane.items.filter(item => item.type === 'user').length, 1,
+    'the echo absorbs its own fetched row (pure dedupe control)');
+  const records = pairDeepSeekTimeline(lane.timeline, { language: 'en' });
+  assert.equal(records.find(record => record.id === 'T2')?.localOnly, true,
+    'the surviving local-only turn is stamped for the projection filter');
+  assert.equal(records.find(record => record.id === 'T1')?.status, 'Completed',
+    'the fetched turn-1 record carries the hydrated terminal');
+  const projection = projectNativeLane(lane, 'localonly-pin', { language: 'en' });
+  assert.deepEqual(projection.turns.map(turn => turn.status), ['Completed'],
+    'the trailing fallback attaches the hydrated record status, not the stale local Interrupted');
+  assert.equal(projection.turns[0].error, null, 'no stale local error card lands on the hydrated turn');
+});
