@@ -2077,6 +2077,11 @@ test('P2-3 strict cached/persisted dedupe match also keeps the newer receipt', (
   );
   assert.equal(tiedStrict.length, 1, 'attempt tie on a strict pair dedupes to one notice');
   assert.equal(tiedStrict[0].recoveryTurnId, 'turn_op_tie', 'attempt tie keeps the persisted reconstruction');
+  // The count and turn-id assertions above would also pass if a tie
+  // regression let the cached copy win and merely graft the persisted turn
+  // id. The texts differ on purpose, so assert the persisted text to pin the
+  // winner identity itself.
+  assert.equal(tiedStrict[0].text, 'persisted tie', 'attempt tie keeps the persisted text, not the cached copy');
 });
 
 test('P2-2 persisted two-newline attachment separator matches the optimistic bubble', () => {
