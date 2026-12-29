@@ -67,20 +67,28 @@ use crate::platform::paths;
 /// not reentrant — round-11 B1).
 ///
 /// Scope of the claim (round-13 m5): this settles **only** the
-/// TRANSACTION↔FILE edge. The pre-existing TRANSACTION↔import_lock pairing
-/// is not ordered: uninstall nests TRANSACTION → import_lock (companion
-/// cleanup), while `restore_plugin` holds import_lock across `install_upload`
-/// → TRANSACTION (round-21 minor 4: `import_plugin_package` in plugin_import.rs
-/// is a second import_lock → TRANSACTION crossing of the same shape; round-32
-/// minor 4 adds a third, same-direction crossing in this PR — extraction.rs's
-/// retired-tool cleanup holds import_lock(id) across its residue
-/// `uninstall(id)`, so the family is no longer exclusively pre-existing). A
-/// theoretical same-instance inversion exists at their cross (review R14
-/// minor): pack X sits in the recycle bin while also being a declared
-/// companion of a tool being uninstalled — cleanup's `uninstall(X)` waits on
-/// import_lock(X) under TRANSACTION while `restore_plugin(X)` holds
-/// import_lock(X) waiting on TRANSACTION. Known, unresolved; this doc must
-/// not be cited as proof of a settled global lock order.
+/// TRANSACTION↔FILE edge. The TRANSACTION↔import_lock pairing (round-4
+/// review R4-1): the uninstall and Python-repair-downgrade companion sweeps
+/// no longer take per-id import locks under the transaction — the physical
+/// sweep is deferred past the transaction scope
+/// (`teardown_deferred_companion_skills`), so the companion teardown's order
+/// is the skill lane's own (import_lock → market write lock). This also
+/// dissolves the R14-minor same-instance inversion (cleanup's
+/// `uninstall(X)` under TRANSACTION vs `restore_plugin(X)` holding
+/// import_lock(X) waiting on TRANSACTION). Residuals of the pairing: (a)
+/// `restore_plugin` and `import_plugin_package` hold import_lock across
+/// `install_upload` → TRANSACTION — that is the same import_lock-first
+/// direction the import lane already documents, not an inversion; (b) the
+/// retired-tool residue sweep in runtime_bundle/platform/extraction.rs holds
+/// import_lock(tool) AND its own `MarketplaceWriteLock` across
+/// `uninstall_leased`, so the deferred companion sweep still runs inside a
+/// caller-held market write lock there — a startup-only residual (retired
+/// catalog tool + residue manifest declaring companions + concurrent
+/// same-companion skill import) that needs either extraction.rs releasing
+/// its market lock before the uninstall or a lock-skipping skill-lane entry
+/// (`uninstall_locked` is module-private in skill_marketplace.rs); both are
+/// outside this file. This doc must not be cited as proof of a settled
+/// global lock order.
 ///
 /// Cross-process marketplace write lock (`.imports.lock`, round-52 review
 /// M1): this lock sits ABOVE the transaction lock, and the order is uniform.
@@ -676,6 +684,22 @@ impl MarketplaceWriteTxn {
 struct MarketplaceStateTransaction {
     snapshot: MarketplaceStateSnapshot,
     finished: bool,
+}
+
+/// Companion skills of one uninstalled tool whose physical teardown is
+/// deferred past the market write transaction (R4-1, review #1038 M3/M6).
+/// Produced by [`MarketplaceManager::strip_uninstalled_scope_state`] while
+/// the transaction is held, consumed by
+/// [`MarketplaceManager::teardown_deferred_companion_skills`] after its guard
+/// drops.
+#[derive(Debug)]
+struct DeferredCompanionTeardown {
+    /// The tool whose uninstall produced this sweep (for diagnostics and
+    /// the owner-row strip).
+    tool_id: String,
+    /// (skill_id, owner) pairs from the pre-transaction owner snapshot,
+    /// filtered to the physical-uninstall candidates.
+    companions: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -1938,6 +1962,47 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         tool_id: &str,
         upload_preflight: impl FnOnce() -> Result<G, String>,
     ) -> Result<bool, String> {
+        // R4-1 (review #1038 M3/M6, P2 ABBA): the post-commit companion sweep
+        // calls `SkillMarketplaceManager::uninstall`, which parks on the
+        // per-id `import_lock` BEFORE joining the market write lock (the
+        // skill lane's documented order). Running that call inside this
+        // function's `MarketplaceWriteTxn` is the LOCK_SECTION↔import_lock
+        // ABBA: a standalone skill install/zip-import/display-edit of the
+        // same companion id holds `import_lock(X)` first and then queues on
+        // `LOCK_SECTION` (plugin_import.rs), which the uninstaller held
+        // across the strip — both waits are unbounded std mutexes, so the
+        // pairing hangs both UI commands (three shipped catalog tools
+        // declare companion skills, and the skill lane takes no landing
+        // lease, so the pair is reachable).
+        // Option B (chosen): the sweep is DEFERRED past the transaction
+        // scope. Options A/C (pre-acquire the companion import locks with a
+        // held-guard handoff, or a market-lock-subsuming uninstall entry)
+        // both need a lock-skipping entry point in skill_marketplace.rs —
+        // `uninstall_locked` is module-private there — which is outside this
+        // file's ownership; a naive pre-acquire self-deadlocks on the
+        // non-reentrant std mutex at the strip's own `.lock()`. With the
+        // sweep outside the transaction its lock order is exactly the skill
+        // lane's own (import_lock → market lock), so no cycle can form.
+        // The sweep's residual windows are documented on
+        // `teardown_deferred_companion_skills`.
+        let (removed_install_record, deferred_companion_sweep) =
+            self.uninstall_registration_under_write_txn(tool_id, upload_preflight)?;
+        if let Some(sweep) = deferred_companion_sweep {
+            self.teardown_deferred_companion_skills(vec![sweep]);
+        }
+        Ok(removed_install_record)
+    }
+
+    /// The registration teardown of [`Self::uninstall_leased_with_upload_preflight`],
+    /// under one `MarketplaceWriteTxn`. Returns whether THIS call removed the
+    /// install record plus the companion sweep the caller must run AFTER this
+    /// transaction guard drops (R4-1: the sweep takes per-id import locks and
+    /// must never run under the market write transaction).
+    fn uninstall_registration_under_write_txn<G>(
+        &self,
+        tool_id: &str,
+        upload_preflight: impl FnOnce() -> Result<G, String>,
+    ) -> Result<(bool, Option<DeferredCompanionTeardown>), String> {
         // 并发守护（M2）由事务锁承担：卸载全程持 MARKETPLACE_TRANSACTION_LOCK，
         // 同 id 并发卸载时后到者等先到者卸完再重读登记，看到的是「已回收」终态，
         // 回收失败回滚不会把先删的记录复活成幽灵 installed；顺带串行化跨 id 的
@@ -2142,18 +2207,27 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         // 预置 companion 物理删除沿用既有语义（可重获得）。
         self.cleanup_uninstalled_tool_state(tool_id, &secret_targets);
         // The gate follows `strip_uninstalled_scope_state`'s vacuous-uninstall doctrine.
-        if removed_install_record {
-            self.strip_uninstalled_scope_state(tool_id, false, &companion_owners, recycles_upload);
-        }
+        // The physical companion sweep is NOT run here (R4-1): the strip only
+        // strips consent rows and returns the deferred sweep, which the
+        // caller runs after this transaction guard drops.
+        let deferred_companion_sweep = if removed_install_record {
+            self.strip_uninstalled_scope_state(tool_id, false, &companion_owners, recycles_upload)
+        } else {
+            None
+        };
 
         // Environments and wheel caches are garbage-collected by reference to the still-installed MCPs.
         // A failed cleanup never rolls back the finished uninstall; the next uninstall retries, so a held file cannot leave the tool stuck in a half state where the config is gone but uninstall keeps erroring.
         // Re-read the just-committed installed.json inside the transaction lock; a snapshot taken before the lock may be stale.
+        // (The prune stays inside the transaction — its registry read is the
+        // writer variant. It only touches MCP-managed Python environments, so
+        // running it before the deferred companion sweep, which touches
+        // skill dirs and consent rows, is order-free.)
         if let Err(error) = self.prune_from_committed_state() {
             log::warn!("[marketplace] prune Python dependencies failed: {error}");
         }
 
-        Ok(removed_install_record)
+        Ok((removed_install_record, deferred_companion_sweep))
     }
 
     fn active_python_locks_from_committed_state(
@@ -2278,10 +2352,15 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// registered the entries but whose record has not landed yet) must
     /// leave the entries alone, or it would re-enable the package as it
     /// lands. Only the scope legs are gated; secrets of a provisioned
-    /// manifest still belong to this teardown. The strips here run under
+    /// manifest still belong to this teardown. The row strips here run under
     /// MARKETPLACE_TRANSACTION_LOCK — a registration a concurrent install
-    /// makes after this point survives; there is no
-    /// post-return strip.
+    /// makes after this point survives. The companion-skill PHYSICAL
+    /// teardown is not run here anymore (R4-1, review #1038 M3/M6): the
+    /// skill lane's uninstall parks on the per-id `import_lock` before
+    /// joining the market write lock, so taking it under the transaction is
+    /// the LOCK_SECTION↔import_lock ABBA — the sweep is returned to the
+    /// caller and runs after the transaction guard drops (see
+    /// [`Self::teardown_deferred_companion_skills`]).
     ///
     /// `preserve_companion_skills`：跳过 companion 技能物理删除 —— 修复降级路径
     /// 上 Upload 整包回收失败（技能目录仍在盘上）时由调用方置位：宁可留下残留
@@ -2295,13 +2374,17 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// undeclared `skills/<name>/`, letting the exact removal erase THAT
     /// pack's consent rows. Callers snapshot with claims alive and thread the
     /// pairs in; the best-effort swallow stays per this leg's policy.
+    ///
+    /// Returns the deferred physical sweep, or `None` when nothing needs a
+    /// physical teardown (vacuous uninstall, preserved companions,
+    /// Upload-recycle rows-only arm, or no unavailable companions).
     fn strip_uninstalled_scope_state(
         &self,
         tool_id: &str,
         preserve_companion_skills: bool,
         companion_owners: &[(String, String)],
         recycles_upload_or_equivalent: bool,
-    ) {
+    ) -> Option<DeferredCompanionTeardown> {
         // Round-26 MAJOR 1 (review #455): `tool_id` is a pack id and this
         // cleanup runs after the dir is deleted/redeliverable-stripped — the
         // normalized form's gating fallback could re-own the absent id onto a
@@ -2316,13 +2399,12 @@ impl<S: CredentialStore> MarketplaceManager<S> {
                 "[marketplace] persisting the post-uninstall switch/visibility cleanup for {tool_id} failed (stale entries would be inherited by a same-id reinstall): {e}"
             );
         }
-        // No companion needs disposition → the cleanup loop below iterates
-        // nothing, so the registry read + bundles walk computing `unavailable`
-        // would be discarded work; skip both. Log-only delta: the
-        // "skipping the ... cleanup" warn no longer fires when there is
-        // nothing to clean.
+        // No companion needs disposition → no sweep, and the registry read +
+        // bundles walk computing `unavailable` would be discarded work; skip
+        // both. Log-only delta: the "skipping the ... cleanup" warn no longer
+        // fires when there is nothing to clean.
         if preserve_companion_skills || companion_owners.is_empty() {
-            return;
+            return None;
         }
         let unavailable: std::collections::HashSet<String> =
             // Round-17 minor 5: the read is try-style; on Err the companion
@@ -2334,7 +2416,7 @@ impl<S: CredentialStore> MarketplaceManager<S> {
                     log::warn!(
                         "[marketplace] skipping the post-uninstall companion-skill cleanup for {tool_id} (prefer keeping entries over deleting while the install set is unreadable): {e}"
                     );
-                    return;
+                    return None;
                 }
             }
             .into_iter()
@@ -2344,6 +2426,7 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         // manifest (and with it the live companion list) is gone by the time
         // this cleanup runs — the snapshot is the only record of which
         // companions existed.
+        let mut physical_companions = Vec::new();
         for (skill_id, owner) in companion_owners.iter() {
             let skill_id = skill_id.as_str();
             let owner = owner.as_str();
@@ -2354,7 +2437,9 @@ impl<S: CredentialStore> MarketplaceManager<S> {
             // retired-tool sweep already holds across `uninstall_leased` —
             // a non-reentrant std Mutex on the boot thread, i.e. a boot
             // hang. The tool's own teardown is this very call, so a
-            // self-companion entry is garbage: skip it loudly.
+            // self-companion entry is garbage: skip it loudly. (The same
+            // exclusion keeps the deferred sweep from pre-touching an import
+            // lock the calling thread may already hold.)
             if skill_id == tool_id {
                 log::warn!(
                     "[marketplace] residue manifest of {tool_id} declares itself as its own companion skill; skipping the self-companion cleanup entry"
@@ -2383,23 +2468,101 @@ impl<S: CredentialStore> MarketplaceManager<S> {
             if !unavailable.contains(skill_id) {
                 continue;
             }
-            // Keep the deny entry when the skill teardown fails: the skill is
-            // still on disk, and clearing its entry here would silently
-            // re-enable it in initialized DenyAll scopes (same fail-closed
-            // policy as ima_logout's failed-uninstall branch and the eager
-            // twin's abort-on-failure). A vacuous uninstall (never installed)
-            // keeps them too.
-            match skill_marketplace::SkillMarketplaceManager::new().uninstall(&skill_id) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(error) => {
-                    log::warn!(
-                        "[marketplace] companion skill '{skill_id}' cleanup failed while uninstalling {tool_id}; keeping its deny entry (fail-closed): {error}"
-                    );
+            // Defer the physical teardown (R4-1): it goes through the skill
+            // lane's uninstall, which parks on the per-id import lock before
+            // joining the market write lock — running it under the
+            // transaction is the confirmed ABBA. The candidate set is fixed
+            // HERE (under the transaction, while the deny-first landing of a
+            // same-id skill is still blocked by the market lock); the sweep
+            // re-checks claimants fresh outside it.
+            physical_companions.push((skill_id.to_string(), owner.to_string()));
+        }
+        if physical_companions.is_empty() {
+            return None;
+        }
+        Some(DeferredCompanionTeardown {
+            tool_id: tool_id.to_string(),
+            companions: physical_companions,
+        })
+    }
+
+    /// Run the companion sweeps collected while holding the market write
+    /// transaction (R4-1, Option B). MUST be called with NO
+    /// `MarketplaceWriteTxn` and NO `MarketplaceWriteLock` held: every
+    /// teardown below parks on the per-id `import_lock` first and joins the
+    /// market write lock second (the skill lane's documented order), so with
+    /// zero market locks held the sweep's lock order is exactly the skill
+    /// lane's own and no LOCK_SECTION↔import_lock cycle can form.
+    ///
+    /// Trade-offs (the cost of not taking the import locks up front, which
+    /// needs a lock-skipping entry in skill_marketplace.rs outside this
+    /// file's ownership):
+    /// - Landing race: a standalone skill import of a swept companion id
+    ///   that lands between the transaction drop and the sweep's
+    ///   `uninstall(X)` is torn down by the sweep (pre-defer it was blocked
+    ///   behind the transaction until the strip finished). The fresh
+    ///   claimant re-check below narrows the window to the recheck→teardown
+    ///   gap; the residual is microsecond scale and the same fail-open class
+    ///   already disclosed for `uninstall_and_strip_scope`
+    ///   (capability-governance §3.2).
+    /// - Crash window: a crash between the registration commit and this
+    ///   sweep leaves the companion installed but orphaned (its claimant is
+    ///   gone) with consent rows intact — fail-closed, and the pre-defer
+    ///   code had the same window between commit and its in-transaction
+    ///   strip.
+    /// - Benefit over the pre-defer behavior: a companion whose claimant was
+    ///   re-established between the commit and the sweep (another tool that
+    ///   declares the same id was installed once the transaction dropped) is
+    ///   now KEPT instead of being torn down under the previous
+    ///   transaction's stale snapshot.
+    fn teardown_deferred_companion_skills(&self, sweeps: Vec<DeferredCompanionTeardown>) {
+        if sweeps.is_empty() {
+            return;
+        }
+        // Fresh claimant re-check OUTSIDE the transaction, through the
+        // read-only registry variant (the writer variant's corrupt-recovery
+        // persistence is only legal under MARKETPLACE_TRANSACTION_LOCK). On
+        // Err the whole sweep is skipped: deleting leftovers based on an
+        // unknown installed set would garbage-collect live skills (round-17
+        // minor 5 discipline).
+        let unavailable: std::collections::HashSet<String> = match self
+            .unavailable_companion_skills_without_market_txn()
+        {
+            Ok(unavailable) => unavailable.into_iter().collect(),
+            Err(error) => {
+                log::warn!(
+                    "[marketplace] skipping the deferred companion-skill sweep (prefer keeping entries over deleting while the install set is unreadable): {error}"
+                );
+                return;
+            }
+        };
+        for sweep in sweeps {
+            for (skill_id, owner) in &sweep.companions {
+                if !unavailable.contains(skill_id.as_str()) {
+                    // A claimant re-appeared between the in-transaction
+                    // snapshot and this sweep: keep the skill and its consent
+                    // rows for the live claimant.
                     continue;
                 }
+                // Keep the deny entry when the skill teardown fails: the skill is
+                // still on disk, and clearing its entry here would silently
+                // re-enable it in initialized DenyAll scopes (same fail-closed
+                // policy as ima_logout's failed-uninstall branch and the eager
+                // twin's abort-on-failure). A vacuous uninstall (never installed)
+                // keeps them too.
+                match skill_marketplace::SkillMarketplaceManager::new().uninstall(skill_id) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        log::warn!(
+                            "[marketplace] companion skill '{skill_id}' cleanup failed while uninstalling {}; keeping its deny entry (fail-closed): {error}",
+                            sweep.tool_id
+                        );
+                        continue;
+                    }
+                }
+                Self::strip_companion_rows(&sweep.tool_id, skill_id, owner);
             }
-            Self::strip_companion_rows(tool_id, skill_id, owner);
         }
     }
 
@@ -2437,7 +2600,11 @@ impl<S: CredentialStore> MarketplaceManager<S> {
             .collect()
     }
 
-    fn mark_tool_uninstalled_locked(&self, tool_id: &str) -> Result<(), DowngradeError> {
+    fn mark_tool_uninstalled_locked(
+        &self,
+        tool_id: &str,
+        deferred_companion_sweeps: &mut Vec<DeferredCompanionTeardown>,
+    ) -> Result<(), DowngradeError> {
         let secret_targets = self
             .load_manifest(tool_id)
             .map(|manifest| secrets::manifest_secret_targets(&manifest))
@@ -2494,12 +2661,17 @@ impl<S: CredentialStore> MarketplaceManager<S> {
                 self.cleanup_uninstalled_tool_state(tool_id, &secret_targets);
                 // The repair path always removes the install record, so the
                 // scope strip runs unconditionally (no vacuous-uninstall gate).
-                self.strip_uninstalled_scope_state(
+                // The physical companion sweep is NOT run here (R4-1): it is
+                // collected and executed after the caller's write-transaction
+                // guard drops — see `teardown_deferred_companion_skills`.
+                if let Some(sweep) = self.strip_uninstalled_scope_state(
                     tool_id,
                     preserve_companions,
                     &companion_owners,
                     companions_moved_with_package,
-                );
+                ) {
+                    deferred_companion_sweeps.push(sweep);
+                }
                 if let Err(error) = store::BundleStore::new().remove(tool_id) {
                     log::warn!(
                         "[marketplace] bundles.json mirror cleanup failed during Python repair ({tool_id}): {error}"
@@ -2521,11 +2693,12 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         tool_id: &str,
         message: &str,
         repair_errors: &mut Vec<String>,
+        deferred_companion_sweeps: &mut Vec<DeferredCompanionTeardown>,
     ) -> Result<(), String> {
         let diagnostic = format!(
             "tool '{tool_id}' has a permanently invalid embedded dependency declaration: {message}"
         );
-        match self.mark_tool_uninstalled_locked(tool_id) {
+        match self.mark_tool_uninstalled_locked(tool_id, deferred_companion_sweeps) {
             Ok(()) => repair_errors.push(format!("{diagnostic}; registration was downgraded")),
             Err(DowngradeError::StatePreserved(state_error)) => repair_errors.push(format!(
                 "{diagnostic}; downgrade failed and was rolled back: {state_error}"
@@ -2829,10 +3002,19 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         }
 
         // Phase 2 (under the marketplace write transaction): apply the fast
-        // state transitions (downgrade, runtime patch, prune).
-        let _write_txn = MarketplaceWriteTxn::begin()?;
-        let current_installed: std::collections::HashSet<String> =
-            match self.try_installed_ids_for_writer() {
+        // state transitions (downgrade, runtime patch, prune). The deferred
+        // companion sweeps are collected under the transaction and executed
+        // right after its guard drops (R4-1, review #1038 M3/M6 — same
+        // rationale as the uninstall path: the skill lane's uninstall parks
+        // on the per-id import lock before joining the market write lock, so
+        // it must never run under the transaction). An integrity `return`
+        // below drops the not-yet-run sweeps: their consent rows are kept
+        // (fail-closed), matching a crash between commit and sweep.
+        let (repair_errors, deferred_companion_sweeps) = {
+            let _write_txn = MarketplaceWriteTxn::begin()?;
+            let current_installed: std::collections::HashSet<String> = match self
+                .try_installed_ids_for_writer()
+            {
                 Ok(installed) => installed.into_iter().collect(),
                 Err(error) => {
                     return Ok(vec![format!(
@@ -2840,130 +3022,147 @@ impl<S: CredentialStore> MarketplaceManager<S> {
                     )]);
                 }
             };
-        let mut repair_errors = Vec::new();
-        for (tool_id, prepared_repair) in prepared {
-            let snapshot = match &prepared_repair {
-                PreparedRepair::Skip => continue,
-                PreparedRepair::ManifestError(_, snapshot)
-                | PreparedRepair::InvalidLock { snapshot, .. }
-                | PreparedRepair::PreflightSkipped { snapshot, .. }
-                | PreparedRepair::Prepared { snapshot, .. } => snapshot,
-            };
-            if !self.repair_snapshot_still_valid(
-                &tool_id,
-                current_installed.contains(&tool_id),
-                snapshot,
-            ) {
-                continue;
-            }
-            match prepared_repair {
-                PreparedRepair::Skip => continue,
-                PreparedRepair::ManifestError(error, _) => match error {
-                    ManagedDependencyError::Permanent(message) => {
+            let mut repair_errors = Vec::new();
+            let mut deferred_companion_sweeps = Vec::new();
+            for (tool_id, prepared_repair) in prepared {
+                let snapshot = match &prepared_repair {
+                    PreparedRepair::Skip => continue,
+                    PreparedRepair::ManifestError(_, snapshot)
+                    | PreparedRepair::InvalidLock { snapshot, .. }
+                    | PreparedRepair::PreflightSkipped { snapshot, .. }
+                    | PreparedRepair::Prepared { snapshot, .. } => snapshot,
+                };
+                if !self.repair_snapshot_still_valid(
+                    &tool_id,
+                    current_installed.contains(&tool_id),
+                    snapshot,
+                ) {
+                    continue;
+                }
+                match prepared_repair {
+                    PreparedRepair::Skip => continue,
+                    PreparedRepair::ManifestError(error, _) => match error {
+                        ManagedDependencyError::Permanent(message) => {
+                            self.downgrade_permanently_invalid_dependency(
+                                &tool_id,
+                                &message,
+                                &mut repair_errors,
+                                &mut deferred_companion_sweeps,
+                            )?;
+                        }
+                        error => {
+                            repair_errors.push(format!(
+                                "tool '{tool_id}' dependency repair skipped: {}",
+                                error.message()
+                            ));
+                        }
+                    },
+                    PreparedRepair::InvalidLock { message, .. } => {
+                        // Never gated on the mcp.json preflight: no preparation ran
+                        // for an invalid lock, and the deterministic Permanent
+                        // downgrade must still commit.
                         self.downgrade_permanently_invalid_dependency(
                             &tool_id,
                             &message,
                             &mut repair_errors,
+                            &mut deferred_companion_sweeps,
                         )?;
                     }
-                    error => {
+                    PreparedRepair::PreflightSkipped { error, .. } => {
                         repair_errors.push(format!(
-                            "tool '{tool_id}' dependency repair skipped: {}",
-                            error.message()
+                            "tool '{tool_id}' dependency repair skipped before dependency preparation: {error}"
                         ));
                     }
-                },
-                PreparedRepair::InvalidLock { message, .. } => {
-                    // Never gated on the mcp.json preflight: no preparation ran
-                    // for an invalid lock, and the deterministic Permanent
-                    // downgrade must still commit.
-                    self.downgrade_permanently_invalid_dependency(
-                        &tool_id,
-                        &message,
-                        &mut repair_errors,
-                    )?;
-                }
-                PreparedRepair::PreflightSkipped { error, .. } => {
-                    repair_errors.push(format!(
-                        "tool '{tool_id}' dependency repair skipped before dependency preparation: {error}"
-                    ));
-                }
-                PreparedRepair::Prepared {
-                    manifest, install, ..
-                } => {
-                    let repair: Result<(), ManagedDependencyError> = (|| {
-                        let environment = install?;
-                        let Some(environment) = environment else {
-                            return Ok(());
-                        };
-                        if !environment.site_packages.exists() {
-                            return Err(ManagedDependencyError::Transient(format!(
-                                "prepared Python environment for '{tool_id}' is missing after dependency preparation"
-                            )));
-                        }
-                        connectors::load_mcp_json_for_reconcile()
-                            .map_err(ManagedDependencyError::Transient)?;
-                        mcp_catalog::ensure_package_released(&tool_id)
-                            .map_err(ManagedDependencyError::Transient)?;
-                        let server_dir = mcp_catalog::package_mcp_dir(&tool_id);
-                        let transaction = MarketplaceStateTransaction::begin(&self.installed_file)
-                            .map_err(ManagedDependencyError::Integrity)?;
-                        let result =
-                            self.patch_managed_python_runtime(&manifest, &server_dir, &environment);
-                        match result {
-                            Ok(()) => transaction
-                                .commit()
-                                .map_err(ManagedDependencyError::Integrity),
-                            Err(error) => {
-                                transaction.rollback().map_err(|rollback| {
-                                    ManagedDependencyError::Integrity(format!(
-                                        "{error}; marketplace state rollback failed: {rollback}"
-                                    ))
-                                })?;
-                                Err(ManagedDependencyError::Transient(error))
+                    PreparedRepair::Prepared {
+                        manifest, install, ..
+                    } => {
+                        let repair: Result<(), ManagedDependencyError> = (|| {
+                            let environment = install?;
+                            let Some(environment) = environment else {
+                                return Ok(());
+                            };
+                            if !environment.site_packages.exists() {
+                                return Err(ManagedDependencyError::Transient(format!(
+                                    "prepared Python environment for '{tool_id}' is missing after dependency preparation"
+                                )));
                             }
-                        }
-                    })();
+                            connectors::load_mcp_json_for_reconcile()
+                                .map_err(ManagedDependencyError::Transient)?;
+                            mcp_catalog::ensure_package_released(&tool_id)
+                                .map_err(ManagedDependencyError::Transient)?;
+                            let server_dir = mcp_catalog::package_mcp_dir(&tool_id);
+                            let transaction =
+                                MarketplaceStateTransaction::begin(&self.installed_file)
+                                    .map_err(ManagedDependencyError::Integrity)?;
+                            let result = self.patch_managed_python_runtime(
+                                &manifest,
+                                &server_dir,
+                                &environment,
+                            );
+                            match result {
+                                Ok(()) => transaction
+                                    .commit()
+                                    .map_err(ManagedDependencyError::Integrity),
+                                Err(error) => {
+                                    transaction.rollback().map_err(|rollback| {
+                                        ManagedDependencyError::Integrity(format!(
+                                            "{error}; marketplace state rollback failed: {rollback}"
+                                        ))
+                                    })?;
+                                    Err(ManagedDependencyError::Transient(error))
+                                }
+                            }
+                        })(
+                        );
 
-                    if let Err(error) = repair {
-                        match error {
-                            ManagedDependencyError::Transient(message)
-                            | ManagedDependencyError::Untrusted(message) => {
-                                repair_errors.push(format!(
-                                    "tool '{tool_id}' dependency repair will retry: {message}"
-                                ));
-                            }
-                            ManagedDependencyError::Permanent(message) => {
-                                self.downgrade_permanently_invalid_dependency(
-                                    &tool_id,
-                                    &message,
-                                    &mut repair_errors,
-                                )?;
-                            }
-                            ManagedDependencyError::Integrity(message) => {
-                                return Err(format!(
-                                    "tool '{tool_id}' dependency repair integrity failure: {message}"
-                                ));
+                        if let Err(error) = repair {
+                            match error {
+                                ManagedDependencyError::Transient(message)
+                                | ManagedDependencyError::Untrusted(message) => {
+                                    repair_errors.push(format!(
+                                        "tool '{tool_id}' dependency repair will retry: {message}"
+                                    ));
+                                }
+                                ManagedDependencyError::Permanent(message) => {
+                                    self.downgrade_permanently_invalid_dependency(
+                                        &tool_id,
+                                        &message,
+                                        &mut repair_errors,
+                                        &mut deferred_companion_sweeps,
+                                    )?;
+                                }
+                                ManagedDependencyError::Integrity(message) => {
+                                    return Err(format!(
+                                        "tool '{tool_id}' dependency repair integrity failure: {message}"
+                                    ));
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        // Once repair/downgrade persistent state is committed, physically removing unreferenced caches is retryable maintenance.
-        // Orphan processes, antivirus, or indexers can briefly hold .pyd files on Windows; that must never block assistant startup.
-        // Skip cleanup while transient failures exist: this round's active lock set may have shifted with a catalog upgrade while existing
-        // mcp.json entries still target the old environment — pruning then would turn working tools permanently broken (review 2026-08-28).
-        if repair_errors.is_empty() {
-            if let Err(error) = self.prune_from_committed_state() {
-                log::warn!("[marketplace] prune Python dependencies after repair failed: {error}");
+            // Once repair/downgrade persistent state is committed, physically removing unreferenced caches is retryable maintenance.
+            // Orphan processes, antivirus, or indexers can briefly hold .pyd files on Windows; that must never block assistant startup.
+            // Skip cleanup while transient failures exist: this round's active lock set may have shifted with a catalog upgrade while existing
+            // mcp.json entries still target the old environment — pruning then would turn working tools permanently broken (review 2026-08-28).
+            // (The prune stays inside the transaction — its registry read is
+            // the writer variant; the deferred sweeps below only touch skill
+            // dirs and consent rows.)
+            if repair_errors.is_empty() {
+                if let Err(error) = self.prune_from_committed_state() {
+                    log::warn!(
+                        "[marketplace] prune Python dependencies after repair failed: {error}"
+                    );
+                }
+            } else {
+                log::warn!(
+                    "[marketplace] {} python tool(s) await dependency repair retry; environment prune deferred to a clean startup",
+                    repair_errors.len()
+                );
             }
-        } else {
-            log::warn!(
-                "[marketplace] {} python tool(s) await dependency repair retry; environment prune deferred to a clean startup",
-                repair_errors.len()
-            );
-        }
+            (repair_errors, deferred_companion_sweeps)
+        };
+        self.teardown_deferred_companion_skills(deferred_companion_sweeps);
         Ok(repair_errors)
     }
 
@@ -3380,8 +3579,23 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// is the wrong read here; the writer variant fails loudly and the caller
     /// skips the deletion pass.
     pub fn unavailable_companion_skills(&self) -> Result<Vec<String>, String> {
-        let installed: std::collections::HashSet<String> =
-            self.try_installed_ids_for_writer()?.into_iter().collect();
+        self.unavailable_companion_skills_with_installed(self.try_installed_ids_for_writer())
+    }
+
+    /// [`Self::unavailable_companion_skills`] for callers OUTSIDE the market
+    /// write transaction (the deferred companion sweep): the same computation
+    /// through the read-only registry variant — the writer variant's
+    /// corrupt-recovery persistence is only legal while
+    /// MARKETPLACE_TRANSACTION_LOCK is held.
+    fn unavailable_companion_skills_without_market_txn(&self) -> Result<Vec<String>, String> {
+        self.unavailable_companion_skills_with_installed(self.try_installed_ids())
+    }
+
+    fn unavailable_companion_skills_with_installed(
+        &self,
+        installed: Result<Vec<String>, String>,
+    ) -> Result<Vec<String>, String> {
+        let installed: std::collections::HashSet<String> = installed?.into_iter().collect();
         let mut declared = std::collections::HashSet::new();
         let mut active = std::collections::HashSet::new();
         for manifest in self.available_tools() {
@@ -3792,18 +4006,22 @@ pub(crate) mod tests {
                 .unwrap();
 
             // Phase 1: broken store -> skill uninstall aborts fail-closed ->
-            // the deny entry must survive.
+            // the deny entry must survive. (The deferred-sweep split: the
+            // strip computes `unavailable` under the transaction; the broken
+            // store makes that read fail, so no sweep is returned and the
+            // deferred teardown runs nothing.)
             let store_path = paths::pinvou3_home()
                 .join("marketplace")
                 .join("bundles.json");
             std::fs::create_dir_all(&store_path).unwrap();
             let mgr = MarketplaceManager::with_store(MemoryCredentialStore::default());
-            mgr.strip_uninstalled_scope_state(
+            let deferred = mgr.strip_uninstalled_scope_state(
                 "tencent-docs",
                 false,
                 &[("tencent-docs-skill".to_string(), "tencent-docs".to_string())],
                 false,
             );
+            mgr.teardown_deferred_companion_skills(deferred.into_iter().collect());
             assert!(
                 load_disabled_bundles_for(ConnectorScope::Plain)
                     .contains(&"tencent-docs-skill".to_string()),
@@ -3813,18 +4031,291 @@ pub(crate) mod tests {
             // Phase 2: store readable again -> teardown succeeds -> the entry
             // is removed with the skill actually gone.
             std::fs::remove_dir_all(&store_path).unwrap();
-            mgr.strip_uninstalled_scope_state(
+            let deferred = mgr.strip_uninstalled_scope_state(
                 "tencent-docs",
                 false,
                 &[("tencent-docs-skill".to_string(), "tencent-docs".to_string())],
                 false,
             );
+            mgr.teardown_deferred_companion_skills(deferred.into_iter().collect());
             assert!(
                 !load_disabled_bundles_for(ConnectorScope::Plain)
                     .contains(&"tencent-docs-skill".to_string()),
                 "a successful companion uninstall removes the deny entry as before"
             );
         });
+    }
+
+    /// R4-1 ABBA regression (review #1038 M3/M6, P2). The deferred companion
+    /// sweep must park on the per-id `import_lock` with NO market write
+    /// transaction held: pre-fix, the in-transaction strip called
+    /// `SkillMarketplaceManager::uninstall` while holding
+    /// `LOCK_SECTION` + `MARKETPLACE_TRANSACTION_LOCK` (held by
+    /// `MarketplaceWriteTxn` across the whole strip), so a standalone skill
+    /// install/zip-import/display-edit of the same companion id — which takes
+    /// `import_lock(X)` first and then queues on `LOCK_SECTION`
+    /// (plugin_import.rs) — deadlocked both sides with zero timeouts. Three
+    /// shipped catalog tools declare companion skills and the skill lane
+    /// takes no landing lease, so the pairing is reachable in production.
+    ///
+    /// Bounded on purpose: pre-fix this test FAILS at the market-lock probe
+    /// after ~5s (the probe's `MarketplaceWriteTxn::begin()` cannot complete
+    /// within its 3s bound because the parked uninstaller holds the locks);
+    /// it does NOT hang CI — every wait is `recv_timeout`, all workers are
+    /// joined before the verdict, and the fixture releases the import lock so
+    /// the parked uninstaller always finishes. Post-fix the probe acquires
+    /// immediately while the sweep waits on the import lock, and everything
+    /// completes once the fixture releases it.
+    #[test]
+    fn companion_sweep_parks_on_the_import_lock_without_holding_the_market_lock() {
+        use crate::features::marketplace::ConnectorScope;
+        use crate::features::marketplace::scope::{
+            load_disabled_bundles_for, save_disabled_bundles_for,
+        };
+        with_temp_home(|| {
+            write_tool_manifest_fixture(
+                "abba-tool",
+                "AbbaTool",
+                r#""mcp_tools":[],"command":"python","args":["server.py"],
+                    "companion_skills":["abba-comp"]"#,
+            );
+            let skill_dir =
+                crate::platform::paths::bundles_root().join("abba-tool/skills/abba-comp");
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(skill_dir.join("SKILL.md"), "---\nname: abba-comp\n---\n").unwrap();
+            store::plant_installed_record("abba-tool", store::BundleSource::Preset);
+            write_installed_ids(&["abba-tool".to_string()]);
+            save_disabled_bundles_for(
+                ConnectorScope::Plain,
+                &["abba-tool".to_string(), "abba-comp".to_string()],
+            )
+            .unwrap();
+
+            // The peer skill-lane writer's shape: hold the companion id's
+            // per-id import lock (the lock a standalone skill install of
+            // `abba-comp` holds while it queues on the market write lock).
+            let import_lock = plugin_import::import_lock_for("abba-comp");
+            let import_guard = import_lock.lock().unwrap_or_else(|p| p.into_inner());
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let mgr = MarketplaceManager::with_store(MemoryCredentialStore::default());
+                let result = mgr.uninstall("abba-tool");
+                let _ = tx.send(result);
+            });
+            // Both pre-fix and post-fix the uninstaller must be parked here
+            // (pre-fix: inside the in-transaction strip; post-fix: in the
+            // deferred sweep) — the park itself proves the sweep reaches the
+            // companion teardown.
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_secs(2)).is_err(),
+                "the uninstall must block while the fixture holds the companion import lock"
+            );
+
+            // The discriminator: a bounded market write transaction
+            // acquisition while the uninstaller is parked. Pre-fix the parked
+            // uninstaller holds the transaction + section locks through the
+            // strip, so this times out (the ABBA evidence); post-fix the
+            // parked sweep holds no market lock and the probe acquires at
+            // once. The probe drops its guard inside the closure before
+            // sending, so it never holds the transaction across the wait.
+            let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+            let probe = std::thread::spawn(move || {
+                let acquired = MarketplaceWriteTxn::begin().is_ok();
+                let _ = probe_tx.send(acquired);
+            });
+            let market_lock_acquirable = probe_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap_or_else(|_| {
+                    // Pre-fix this is the ABBA: record it, clean up, and fail
+                    // with the verdict below so the test never hangs CI.
+                    false
+                });
+
+            // Cleanup FIRST (release the import lock so the parked uninstaller
+            // — and, pre-fix, the blocked probe — can finish), then join every
+            // worker, and only then render the verdict.
+            drop(import_guard);
+            let removed = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the uninstall completes once the companion import lock is released")
+                .expect("the uninstall succeeds after waiting out the peer skill lane");
+            worker.join().expect("uninstall worker should finish");
+            probe.join().expect("market-lock probe should finish");
+            assert!(
+                market_lock_acquirable,
+                "pre-fix ABBA evidence: the market write transaction stayed \
+                 locked for the whole 3s probe while the uninstaller parked on \
+                 the companion import lock — the sweep ran under the \
+                 transaction (R4-1); post-fix the parked sweep must hold no \
+                 market lock"
+            );
+            assert!(
+                removed,
+                "the uninstall must remove the tool's install record"
+            );
+            assert!(
+                !skill_dir.exists(),
+                "the deferred sweep must physically tear the companion skill down"
+            );
+            let disabled = load_disabled_bundles_for(ConnectorScope::Plain);
+            assert!(
+                !disabled.contains(&"abba-comp".to_string()),
+                "the successful companion uninstall strips its deny entry"
+            );
+            assert!(
+                !disabled.contains(&"abba-tool".to_string()),
+                "the tool's own row is stripped by the in-transaction strip"
+            );
+        });
+    }
+
+    /// The deferred sweep's fresh claimant re-check: a companion whose
+    /// claimant re-appeared between the in-transaction candidate snapshot and
+    /// the sweep (another tool that declares the same id was installed once
+    /// the transaction dropped) must be KEPT — its directories and its
+    /// consent rows belong to the live claimant now. Direct `Vec` input keeps
+    /// this deterministic (no mid-uninstall interleaving to arrange).
+    #[test]
+    fn deferred_companion_sweep_keeps_a_companion_that_gained_a_live_claimant() {
+        use crate::features::marketplace::ConnectorScope;
+        use crate::features::marketplace::scope::{
+            load_disabled_bundles_for, save_disabled_bundles_for,
+        };
+        with_temp_home(|| {
+            write_tool_manifest_fixture(
+                "sweep-claimant",
+                "SweepClaimant",
+                r#""mcp_tools":[],"command":"python","args":["server.py"],
+                    "companion_skills":["shared-comp"]"#,
+            );
+            let skill_dir =
+                crate::platform::paths::bundles_root().join("sweep-claimant/skills/shared-comp");
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(skill_dir.join("SKILL.md"), "---\nname: shared-comp\n---\n").unwrap();
+            store::plant_installed_record("sweep-claimant", store::BundleSource::Preset);
+            write_installed_ids(&["sweep-claimant".to_string()]);
+            save_disabled_bundles_for(ConnectorScope::Plain, &["shared-comp".to_string()]).unwrap();
+
+            // The sweep a `sweep-gone` uninstall would have returned while its
+            // claim was still alive: by now `sweep-gone` is uninstalled, but
+            // `sweep-claimant` (installed) declares the same companion id, so
+            // the fresh re-check must see it as available and skip it.
+            let mgr = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            mgr.teardown_deferred_companion_skills(vec![DeferredCompanionTeardown {
+                tool_id: "sweep-gone".to_string(),
+                companions: vec![("shared-comp".to_string(), "sweep-gone".to_string())],
+            }]);
+
+            assert!(
+                skill_dir.exists(),
+                "a companion with a live claimant must not be torn down by a stale sweep"
+            );
+            // The loader folds the row onto the live claimant at read time,
+            // so the kept row may surface under either the raw skill id or
+            // its normalized owner id — either form still gates the skill.
+            let disabled = load_disabled_bundles_for(ConnectorScope::Plain);
+            let owner = crate::features::marketplace::scope::resolve_pack_owner_id("shared-comp");
+            assert!(
+                disabled.contains(&"shared-comp".to_string()) || disabled.contains(&owner),
+                "a skipped companion keeps its consent rows (fail-closed for the live claimant); \
+                 rows: {disabled:?}, owner: {owner}"
+            );
+        });
+    }
+
+    /// R4-1 ordering pin (source-shape, same style as
+    /// `write_transaction_drops_the_market_lock_last`): the companion sweep
+    /// must live OUTSIDE the market write transaction on both paths — the
+    /// uninstall entry runs it after the registration function (which owns
+    /// the transaction) returns, and neither the strip nor the repair
+    /// downgrade may call the skill lane under the transaction. A refactor
+    /// that moves the sweep back inside the transaction scope re-opens the
+    /// confirmed LOCK_SECTION↔import_lock ABBA with clean tests.
+    #[test]
+    fn companion_sweep_runs_outside_the_market_write_transaction() {
+        let source = include_str!("mod.rs").replace("\r\n", "\n");
+        let production = &source[..source
+            .find("#[cfg(test)]\n// Tests borrow platform::paths::tests::ENV_LOCK")
+            .expect("production/test split marker must exist")];
+        let compact =
+            |text: &str| -> String { text.chars().filter(|ch| !ch.is_whitespace()).collect() };
+        let window = |start_marker: &str, end_marker: &str| -> String {
+            let start = production
+                .find(start_marker)
+                .unwrap_or_else(|| panic!("{start_marker} must exist"));
+            let end = production[start..]
+                .find(end_marker)
+                .map(|offset| start + offset)
+                .unwrap_or_else(|| panic!("{end_marker} must follow {start_marker}"));
+            compact(&production[start..end])
+        };
+
+        // The strip itself must not take the per-id import locks: no
+        // skill-lane uninstall call inside `strip_uninstalled_scope_state`.
+        // (End marker is the sweep fn that follows it; using
+        // strip_companion_rows would swallow the sweep — which legitimately
+        // calls the skill lane — into the window.)
+        let strip_window = window(
+            "fn strip_uninstalled_scope_state(",
+            "fn teardown_deferred_companion_skills(",
+        );
+        assert!(
+            !strip_window.contains("SkillMarketplaceManager::new().uninstall("),
+            "strip_uninstalled_scope_state must not call the skill lane under \
+             the write transaction (R4-1); the physical sweep is deferred"
+        );
+
+        // Uninstall path: the transaction lives in the registration function;
+        // the sweep runs in the entry AFTER it returns.
+        let entry_window = window(
+            "fn uninstall_leased_with_upload_preflight<",
+            "fn uninstall_registration_under_write_txn<",
+        );
+        assert!(
+            entry_window.contains("self.teardown_deferred_companion_skills(")
+                && !entry_window.contains("MarketplaceWriteTxn::begin()"),
+            "the uninstall entry must run the companion sweep with no write \
+             transaction of its own (the registration function owns the \
+             transaction and returns before the sweep)"
+        );
+        let registration_window = window(
+            "fn uninstall_registration_under_write_txn<",
+            "fn active_python_locks_from_committed_state(",
+        );
+        assert!(
+            registration_window.contains("MarketplaceWriteTxn::begin()?")
+                && registration_window.contains("self.strip_uninstalled_scope_state(")
+                && !registration_window.contains("self.teardown_deferred_companion_skills("),
+            "the registration function must hold the transaction across the \
+             row strip and NOT run the companion sweep under it"
+        );
+
+        // Repair path: the sweeps are collected under the Phase-2 transaction
+        // and executed after its scope closes (after the last begin()).
+        let repair_window = window(
+            "fn repair_installed_python_tools_inner(",
+            "pub fn reconcile_installed_mcp_entries(",
+        );
+        let last_txn = repair_window
+            .rfind("MarketplaceWriteTxn::begin()?")
+            .expect("repair Phase 2 must acquire the write transaction");
+        let sweep_at = repair_window
+            .find("self.teardown_deferred_companion_skills(")
+            .expect("repair must run the deferred companion sweeps");
+        assert!(
+            last_txn < sweep_at,
+            "repair must run the companion sweeps only after its Phase-2 \
+             write transaction scope closes"
+        );
+        assert_eq!(
+            repair_window
+                .matches("&mutdeferred_companion_sweeps")
+                .count(),
+            3,
+            "every repair downgrade call site must thread the sweeps out to \
+             the post-transaction runner, not run them in place"
+        );
     }
 
     /// Shared body of the two temp-home harnesses (`with_temp_home` /
@@ -11783,7 +12274,9 @@ pub(crate) mod tests {
             )
             .unwrap();
 
-            mgr.mark_tool_uninstalled_locked("up-repair").unwrap();
+            let mut deferred_sweeps = Vec::new();
+            mgr.mark_tool_uninstalled_locked("up-repair", &mut deferred_sweeps)
+                .unwrap();
 
             assert!(
                 !mgr.installed_ids().contains(&"up-repair".to_string()),
@@ -11853,7 +12346,13 @@ pub(crate) mod tests {
             .unwrap();
 
             let mgr = MarketplaceManager::new();
-            mgr.mark_tool_uninstalled_locked("preset-repair").unwrap();
+            // The downgrade collects the companion sweep under the caller's
+            // write transaction; the physical teardown runs after its guard
+            // drops (R4-1) — run the collected sweep here.
+            let mut deferred_sweeps = Vec::new();
+            mgr.mark_tool_uninstalled_locked("preset-repair", &mut deferred_sweeps)
+                .unwrap();
+            mgr.teardown_deferred_companion_skills(deferred_sweeps);
 
             assert!(
                 !skill_dir.exists(),
