@@ -2931,9 +2931,12 @@ const App = () => {
               if (activeCodexId === id) updateActiveCodexSession(null);
               await refreshCodexSessions().catch(() => {});
             }
-            // PR #1025 评审 P2:保留策略在归档中淘汰了会话本体时,归档行已不存在
-            // ——不发指向【已收纳】的 toast/View(那里没有该行的 Restore 入口),
-            // 改发中性的保留策略清理提示;仅真实归档保留可还原的 toast 语义。
+            // PR #1025 review P2: when retention evicts the session itself
+            // during archiving, the archived row no longer exists — do not
+            // send the Archived toast/View (there is no Restore entry for
+            // that row there); send the neutral retention-cleanup notice
+            // instead. Only a real retained archive keeps the restorable
+            // toast semantics.
             if (archived === 'evicted') setSettingsToast(t.archiveRetentionRemoved);
             else setArchiveToast(true);
           } catch (error) {
@@ -3272,8 +3275,9 @@ const App = () => {
           updateActiveCodexSession(null);
         }
         if (result.succeeded > 0) setArchiveToast(true);
-        // PR #1025 评审 P2:仅剩淘汰结果时不发【已收纳】toast(行已不存在),
-        // 与单会话归档的保留策略提示同语义。
+        // PR #1025 review P2: when only eviction results remain, do not
+        // send the Archived toast (the row no longer exists) — same
+        // semantics as the single-session archive retention notice.
         else if (result.evicted > 0) setSettingsToast(t.archiveRetentionRemoved);
         reportBatchFailures(result);
         return result;

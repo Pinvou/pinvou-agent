@@ -2241,8 +2241,9 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
   async function switchToSessionInternal(id, preserveScheduledRunContext, errorScope, options) {
     const requestToken = ++sessionSwitchRequestToken;
     settlePendingCapabilitySessionSwitch(false);
-    // PR #1025 评审 P2:导航开始时的删除登记版本,提交前判定目标是否在导航
-    // 期间被删除(见下方 pre-commit 闸)。
+    // PR #1025 review P2: removed-session registry stamp taken when the
+    // navigation starts; before committing, decide whether the target was
+    // removed mid-navigation (see the pre-commit gate below).
     const removalStamp = sessionRemovedStamp();
     const forceDurableLoad = !!(options && options.forceDurableLoad);
     let hydrateLiveSession = !!(options && options.hydrateLiveSession);
@@ -2344,11 +2345,17 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       reportSessionSwitchFailure(new Error(bt("sessionDataInvalid")), errorScope);
       return false;
     }
-    // PR #1025 评审 P2:导航期间会话可能被删除/保留策略淘汰(session:deleted
-    // 已清列表与缓冲),load 的在途返回仍可能带着已删数据回来。这是提交 active
-    // 前的最后一个 await 边界——按删除登记表逐 id 拦截本导航期间的删除,不报
-    // 切换失败(删除不是用户的操作错误),也不前移全局 token,无关在途选会话
-    // 照常完成;导航开始前的登记项不拦,删除后重建的同 id 会话仍可正常打开。
+    // PR #1025 review P2: a session may be deleted or retention-evicted
+    // mid-navigation (session:deleted already cleared the list and
+    // buffer), and the in-flight load return can still come back carrying
+    // data for the removed session. This is the last await boundary
+    // before committing active — check the removed-session registry per
+    // id to intercept deletions that happened during this navigation.
+    // Do not report a switch failure (a deletion is not a user error)
+    // and do not advance the global token, so unrelated in-flight
+    // selections complete normally; entries recorded before the
+    // navigation started do not block it, and a session re-created with
+    // the same id after deletion still opens normally.
     if (isSessionRemovedSince(id, removalStamp)) return false;
     raisePinvouSummonHighwater(pinvouReviews); // 验收后才抬底:被拒导航不得抬账目底(JensenChen28 审 P2)
 
@@ -2552,9 +2559,13 @@ function applyDeletedSession(id) {
   return result;
 }
 
-// 删除登记表查询:switchToSessionInternal 的在途导航用它逐 id 拦截「导航开始
-// 后才被删除」的目标(PR #1025 评审 P2),不前移全局导航 token,无关在途选会
-// 话不受影响;导航开始前已存在的删除登记项不拦新导航(删除后可重建同 id 会话)。
+// Removed-session registry queries: the in-flight switchToSessionInternal
+// navigation uses them to intercept, per id, targets removed after the
+// navigation started (PR #1025 review P2), without advancing the global
+// navigation token, so unrelated in-flight selections are unaffected;
+// entries already recorded before the navigation started do not block
+// a new navigation (a session with the same id can be re-created after
+// deletion).
 function sessionRemovedStamp() { return pinvouSharedweb().sessionRemovedStamp(); }
 function isSessionRemovedSince(id, stamp) { return pinvouSharedweb().isSessionRemovedSince(id, stamp); }
 

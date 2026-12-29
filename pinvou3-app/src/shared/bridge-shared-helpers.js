@@ -2235,15 +2235,22 @@
     sessionDeletedListeners.add(listener);
     return function () { sessionDeletedListeners.delete(listener); };
   }
-  // 已删除会话登记表:applyDeletedSession 是唯一观察每个已删 id 的路径,这里
-  // 记下最近删除的 id → 删除版本号(有界 FIFO,防止长会话进程无界增长)。
-  // switchToSession 在导航开始时读取当前版本,提交前用 isSessionRemovedSince
-  // 逐 id 判定「删除发生在本导航开始之后」——全局 sessionSwitchRequestToken
-  // 只在用户发起新导航时前移,删除不得作废无关在途选会话;而删除前就已存在
-  // 的登记项不得拦住「删除后重建同 id 会话」的新导航(id 可被复用,approval
-  // tombstone 清扫语义即依赖这一点)。版本判定双锁:既拦「导航中被删」的在途
-  // 响应(否则会把已删除会话重新提交为 active,PR #1025 评审 P2),又不误伤
-  // 先删后建的正常重开。
+  // Removed-session registry: applyDeletedSession is the only path that
+  // observes every deleted id, so record the recently deleted id ->
+  // removal stamp here (bounded FIFO, so a long-lived session process
+  // cannot grow without bound). switchToSession reads the current stamp
+  // when navigation starts and, before committing, uses
+  // isSessionRemovedSince to decide per id whether "the deletion happened
+  // after this navigation started" — the global sessionSwitchRequestToken
+  // only advances when the user starts a new navigation, so a deletion
+  // must not invalidate unrelated in-flight selections; conversely,
+  // entries recorded before the deletion must not block a new navigation
+  // that re-creates a session with the same id (ids are reusable; the
+  // approval tombstone sweep semantics depend on this). The stamp check
+  // guards both ways: it stops the in-flight response of a navigation
+  // whose target was removed mid-flight (otherwise the deleted session
+  // would be re-committed as active, PR #1025 review P2), while leaving
+  // the normal delete-then-reopen flow untouched.
   const removedSessionIds = new Map();
   const REMOVED_SESSION_IDS_LIMIT = 128;
   let removedSessionStampSeq = 0;
@@ -2374,11 +2381,13 @@
     }
   }
 
-  // web+tauriSessions 共享
-  // PR #1025 评审 P2:后端以 SessionVisibilityOutcome.retention_evicted 区分
-  // 「已归档」与「保留策略删除」。两个归档分支共享同一判定:淘汰即执行删除清理
-  // 并返回类型化淘汰结果,保留归档才返回 true——挂载端据此把可还原 toast/View
-  // 语义只留给仍存在的归档行。
+  // Shared by web+tauriSessions
+  // PR #1025 review P2: the backend distinguishes "archived" from
+  // "removed by retention" via SessionVisibilityOutcome.retention_evicted.
+  // Both archive arms share this verdict: on eviction, run the deletion
+  // cleanup and return the typed evicted outcome; only a retained archive
+  // returns true — the mounted callers rely on this to reserve the
+  // restorable toast/View semantics for archive rows that still exist.
   function archiveEvictionOutcome(outcome, id) {
     if (!outcome || outcome.retention_evicted !== true) return true;
     applyDeletedSession(id);
