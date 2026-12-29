@@ -103,6 +103,11 @@ function injectSource() {
             window.__KB_GATE_INDEX__ = false;
             return new Promise(resolve => { window.__KB_RESOLVE_INDEX__ = resolve; });
           }
+          // 复审 P2 钉住轮询:带 jobId 的请求按具名任务表应答(桌面轮询把本
+          // 视图启动的任务按 ID 读到终态回执);未登记的具名任务回落全局状态。
+          if (args && args.jobId && window.__KB_NAMED_INDEX_STATES__ && window.__KB_NAMED_INDEX_STATES__[args.jobId]) {
+            return Promise.resolve(window.__KB_NAMED_INDEX_STATES__[args.jobId]);
+          }
           return Promise.resolve(window.__KB_INDEX_STATE__ || {running:false,done:0,total:0,failed:0});
         case 'kb_index_resume': window.__KB_INDEX_STATE__={...window.__KB_INDEX_STATE__,running:true,resumable:false}; return Promise.resolve(window.__KB_INDEX_STATE__);
         case 'kb_index_cancel': window.__KB_INDEX_STATE__={...window.__KB_INDEX_STATE__,running:false,resumable:false}; return Promise.resolve(null);
@@ -112,7 +117,7 @@ function injectSource() {
           return Promise.resolve(window.__KB_FAILED_PAGE__ || {files:[],nextOffset:null});
         case 'kb_index_retry_file': window.__KB_INDEX_STATE__={...window.__KB_INDEX_STATE__,running:true,failed:0,failedFiles:[]}; return Promise.resolve(window.__KB_INDEX_STATE__);
         case 'kb_collection_create': return Promise.resolve(3);
-        case 'kb_collection_add_sources': return Promise.resolve({running:true,done:0,total:2});
+        case 'kb_collection_add_sources': return Promise.resolve(window.__KB_ADD_SOURCES_STATE__ || {running:true,done:0,total:2});
         case 'kb_remove_document': {
           if (window.__KB_FAIL_REMOVE_DOCUMENT__) {
             window.__KB_FAIL_REMOVE_DOCUMENT__ = false;
@@ -1642,6 +1647,70 @@ async function chooseRemoteUploadSource(page, testId) {
   rec('⑫ 索引完成轮询落地后刷新真实当前集(当前 B 补全刷新,旧 A 不得回写)',
     gateHeld && docsAtSwitch.includes(2) && currentRefreshed && !staleReloaded,
     JSON.stringify({ gateHeld, docsAtSwitch, docsAfterRelease, currentRefreshed, staleReloaded }));
+
+  // 复审 P2(zhuowp @ 4a756d24):本视图动作启动的任务必须按 ID 钉住轮询到
+  // 终态回执展示,再交还全局状态。旧失败任务 A(done_with_errors)在全局
+  // 选择器里永远压过刚拒绝部分替换、以 done 终态落库的新任务 B——不钉住
+  // 时 B 的拒绝回执(skippedFiles)在轮询的下一拍被 A 顶掉且轮询停止,用户
+  // 在不知道重导入被拒的情况下继续依赖旧索引。回归形态:一个旧失败任务 +
+  // 一个只含拒绝的新完成,拒绝回执必须先可见,A 的失败面板随后照常浮出。
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__ = {
+      'kb-import-refusal': {
+        jobId:'kb-import-refusal',running:true,resumable:false,collectionId:2,
+        done:1,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+        skippedFiles:[],failedFiles:[],
+      },
+    };
+    window.__KB_ADD_SOURCES_STATE__ = { jobId:'kb-import-refusal', running:true, done:0, total:2 };
+    window.__KB_INDEX_STATE__ = {
+      jobId:'kb-import-old-failed',running:false,resumable:false,collectionId:1,phase:'done_with_errors',
+      done:2,total:2,completed:0,skipped:0,failed:2,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      failedFiles:[{itemId:1,name:'旧失败-1.md',path:'/tmp/旧失败-1.md',error:'解析失败'}],
+    };
+  });
+  // 重进视图:挂载的全局状态拉取让 A 的失败面板先可见(旧失败可达的基线)。
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地文件管理')?.click());
+  await sleep(150);
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地知识库')?.click());
+  await sleep(450);
+  const oldFailureBaseline = await page.evaluate(() => document.body.innerText.includes('旧失败-1.md'));
+  // 触发导入(添加→文件,同 ⑤ 的流程):add_sources 返回带 jobId 的新任务 B。
+  await page.evaluate(() => { const b = [...document.querySelectorAll('button')].find(b => (b.textContent || '').includes('添加') && !b.disabled); if (b) b.click(); });
+  await sleep(300);
+  await page.evaluate(() => { const item = document.querySelector('[data-testid="kb-add-files"]'); if (item) item.click(); });
+  await sleep(500);
+  const namedPolled = await page.waitForFunction(() => window.__KB_CALLS__.some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-refusal'), { timeout: 5000 }).then(() => true).catch(() => false);
+  // B 以「拒绝部分替换」终态落库:具名状态翻为 done + skippedFiles 回执。
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-refusal'] = {
+      jobId:'kb-import-refusal',running:false,resumable:false,collectionId:2,
+      done:2,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[{itemId:9,name:'拒绝.md',path:'/tmp/拒绝.md',error:'Refused to overwrite a complete index with a partial parse: sheet 2'}],
+      failedFiles:[],
+    };
+  });
+  const refusalShown = await page.waitForFunction(() => {
+    const notice = document.querySelector('[data-testid="kb-import-skipped-files"]');
+    return !!notice && (notice.innerText || '').includes('拒绝.md');
+  }, { timeout: 5000 }).then(() => true).catch(() => false);
+  // 回执展示后交还全局状态:A 的失败面板重新可见(旧失败可达性保持)。
+  const oldFailureBack = await page.waitForFunction(() => document.body.innerText.includes('旧失败-1.md'), { timeout: 5000 }).then(() => true).catch(() => false);
+  const namedCallsAtReturn = await page.evaluate(() => window.__KB_CALLS__.filter(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-refusal').length);
+  await sleep(1600);
+  const namedSettled = await page.evaluate((before) => window.__KB_CALLS__
+    .filter(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-refusal').length === before, namedCallsAtReturn);
+  rec('⑬ 本视图启动的任务按 ID 钉住到拒绝回执展示再交还全局状态(旧失败任务不得遮蔽新拒绝)',
+    oldFailureBaseline && namedPolled && refusalShown && oldFailureBack && namedSettled,
+    JSON.stringify({ oldFailureBaseline, namedPolled, refusalShown, oldFailureBack, namedSettled, namedCallsAtReturn }));
+  // 清理:撤掉具名/启动 mock,恢复 ⑫ 遗留的全局状态,后续用例不受影响。
+  await page.evaluate(() => {
+    delete window.__KB_NAMED_INDEX_STATES__;
+    delete window.__KB_ADD_SOURCES_STATE__;
+    window.__KB_INDEX_STATE__ = { running: false, done: 2, total: 2, failed: 0, jobId: 'kb-race', collectionId: 1 };
+  });
 
   const localRowsBeforeDelete = await page.$$eval('[data-testid="kb-remove-document"]', buttons => buttons.length);
   await page.evaluate(() => { window.__KB_DEFER_REMOVE_DOCUMENT__ = true; });

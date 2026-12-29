@@ -1112,13 +1112,59 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         if (!outputsOnly && kbm.startupReady) loadColls();
       }, [outputsOnly, kbm.startupReady, loadColls]);
 
-      const indexing = !!(idx && idx.running);
+      // 本视图动作(添加来源/继续导入/单文件重试)启动的任务按 ID 钉住轮询,
+      // 直到它的终态回执被展示一拍,再交还全局状态(复审 P2:全局选择器偏爱
+      // done_with_errors/interrupted,旧失败任务 A 会在新任务 B 刚以 done 终态
+      // 落库——如拒绝部分替换——后的下一拍顶掉 B 的回执并让轮询停止,拒绝
+      // 原因就此不可见;按 ID 读 B 的终态回执才能保住它,A 的失败面板随后
+      // 照常浮出,旧失败的可达性不受影响)。
+      const [pinnedJobId, setPinnedJobId] = useState(null);
+      const pinnedReturningRef = useRef(false);
+      const pinImportJob = useCallback((jobId) => {
+        if (!jobId) return;
+        pinnedReturningRef.current = false;
+        setPinnedJobId(jobId);
+      }, []);
+      const indexing = !!(idx && idx.running) || pinnedJobId != null;
       // 索引进度 1s 轮询(#817 B3 起走共享的 useIntervalWhen;回调 latest-ref
       // 取最新 replaceIndexState/loadColls/loadDocs/activeColl)。
       useIntervalWhen(async () => {
         // 发起时先钉住本次轮询的集:await 会跨越用户切集,闭包捕获的
         try {
+          const pinnedId = pinnedJobId;
+          if (pinnedId && !pinnedReturningRef.current) {
+            let s;
+            try {
+              s = await invokeTauri('kb_index_status', { jobId: pinnedId });
+            } catch {
+              // 钉住的任务已不可读(如被清理):放弃钉住,下一拍回落全局状态。
+              pinnedReturningRef.current = false;
+              setPinnedJobId(null);
+              return;
+            }
+            if (s.jobId && s.jobId !== pinnedId) {
+              // 应答不是钉住的任务(兜底层按全局选择器作答):钉住语义失效,
+              // 静默放弃钉住(展示与分页代际都不动——replaceIndexState 会把
+              // 在途失败分页的 loading 复位),后续拍自然回落全局轮询。
+              pinnedReturningRef.current = false;
+              setPinnedJobId(null);
+              return;
+            }
+            replaceIndexState(s);
+            if (!s.running) {
+              // 终态回执在本拍渲染,本拍只负责展示:绝不能触发 loadColls
+              // (其内嵌的全局状态回读会把回执同拍顶掉,复审 P2 回归);
+              // 完成刷新挪到交还拍,彼时回执已完整展示过一拍。
+              pinnedReturningRef.current = true;
+            }
+            return;
+          }
           const s = await invokeTauri('kb_index_status'); replaceIndexState(s);
+          if (pinnedId) {
+            // 交还拍:全局状态接管展示,轮询门随钉住清除而复位。
+            pinnedReturningRef.current = false;
+            setPinnedJobId(null);
+          }
           if (!s.running) {
             loadColls();
             // 复审 P2×2 的合流语义:轮询是全局任务,唯一正确的刷新目标是
@@ -1143,7 +1189,9 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         invalidateFailedPagination();
         setImportError('');
         try {
-          replaceIndexState(await invokeTauri('kb_index_resume', { jobId: idx.jobId }));
+          const next = await invokeTauri('kb_index_resume', { jobId: idx.jobId });
+          pinImportJob(next && next.jobId);
+          replaceIndexState(next);
         } catch (e) {
           setImportError(`${t.kbResumeImportFailed}: ${String((e && e.message) || e)}`);
           try { replaceIndexState(await invokeTauri('kb_index_status')); } catch { /* silently degrade */ }
@@ -1167,7 +1215,9 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         invalidateFailedPagination();
         setImportError('');
         try {
-          replaceIndexState(await invokeTauri('kb_index_retry_file', { jobId: idx.jobId, itemId }));
+          const next = await invokeTauri('kb_index_retry_file', { jobId: idx.jobId, itemId });
+          pinImportJob(next && next.jobId);
+          replaceIndexState(next);
         } catch (e) {
           setImportError(`${t.kbRetryImportFailed}: ${String((e && e.message) || e)}`);
           try { replaceIndexState(await invokeTauri('kb_index_status')); } catch { /* silently degrade */ }
@@ -1276,11 +1326,21 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         try { paths = await picker(); } catch { paths = []; }
         if (!paths || !paths.length) return;
         if (singleCollectionShortcut) {
-          if (colls.length === 1) { try { replaceIndexState(await invokeTauri('kb_collection_add_sources', { collectionId: colls[0].id, paths })); } catch { /* silently degrade */ } }
+          if (colls.length === 1) {
+            try {
+              const started = await invokeTauri('kb_collection_add_sources', { collectionId: colls[0].id, paths });
+              pinImportJob(started && started.jobId);
+              replaceIndexState(started);
+            } catch { /* silently degrade */ }
+          }
           else { setAddToKb(paths); }
           return;
         }
-        try { replaceIndexState(await invokeTauri('kb_collection_add_sources', { collectionId, paths })); } catch { /* silently degrade */ }
+        try {
+          const started = await invokeTauri('kb_collection_add_sources', { collectionId, paths });
+          pinImportJob(started && started.jobId);
+          replaceIndexState(started);
+        } catch { /* silently degrade */ }
       };
       // 「+ 添加 ▾」下拉菜单：文件 / 文件夹。portal 到 body 以免被 overflow-y-auto 裁剪。
       const [addMenu, setAddMenu] = useState(null); // null | {left,top,width,src}
@@ -2168,7 +2228,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               ) : (
                 <div className="flex flex-col gap-1 mb-4 max-h-[240px] overflow-y-auto">
                   {colls.map((c) => (
-                    <button type="button" key={c.id} onClick={async () => { try { replaceIndexState(await invokeTauri('kb_collection_add_sources', { collectionId: c.id, paths: Array.isArray(addToKb) ? addToKb : [addToKb] })); } catch { /* silently degrade */ } setAddToKb(null); setSub('kb'); }}
+                    <button type="button" key={c.id} onClick={async () => { try { const started = await invokeTauri('kb_collection_add_sources', { collectionId: c.id, paths: Array.isArray(addToKb) ? addToKb : [addToKb] }); pinImportJob(started && started.jobId); replaceIndexState(started); } catch { /* silently degrade */ } setAddToKb(null); setSub('kb'); }}
                       className={`text-left px-4 py-2.5 rounded-xl text-[14px] ${card} ${iconHover} ${ink}`}>{c.name}</button>
                   ))}
                 </div>

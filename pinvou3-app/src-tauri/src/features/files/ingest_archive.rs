@@ -111,6 +111,10 @@ pub(super) fn ingest_archive(
     }
 
     let mut sections = Vec::new();
+    // 成员的部分提取告警必须聚合到外层结果（复审 P2）：「可读工作表 + 跳过
+    // 工作表」的压缩包若丢失成员告警，会被当成完整文档入库（parse_complete=1），
+    // 重导入时降级守卫随之放行，不完整正文顶掉已知的完整索引。
+    let mut member_partial_warnings = Vec::new();
     for f in &files {
         let rel = f
             .strip_prefix(&canonical_tmpdir)
@@ -127,6 +131,10 @@ pub(super) fn ingest_archive(
             continue;
         }
         let r = ingest(f);
+        for w in &r.partial_warnings {
+            // 冠以成员相对路径前缀：聚合后必须能定位到是哪个成员不完整。
+            member_partial_warnings.push(format!("{rel}: {w}"));
+        }
         let body = match (&r.markdown, &r.warning) {
             (Some(md), _) => md.clone(),
             (None, Some(w)) => format!("⚠️ {w}"),
@@ -145,9 +153,30 @@ pub(super) fn ingest_archive(
         files.len(),
         sections.join("\n")
     );
-    Ok(IngestResult::with_markdown(
-        "archive", &basename, path, byte_size, content,
-    ))
+    // with_markdown 归零 partial_warnings；成员告警在此回填（仅此一字段，
+    // markdown/warning 语义与既有压缩包结果一致）。
+    let mut result = IngestResult::with_markdown("archive", &basename, path, byte_size, content);
+    result.partial_warnings = aggregate_member_warnings(member_partial_warnings);
+    Ok(result)
+}
+
+/// 聚合进压缩包文档 `parse_warnings` 的成员告警上限：成员告警逐条带成员
+/// 路径前缀，超限截断后以一条计数收尾，让「还有更多」可感知（parse_warnings
+/// 是单文档行上的 JSON 文本列，不设界会被大压缩包撑爆）。
+const ARCHIVE_MEMBER_WARNING_CAP: usize = 20;
+
+/// 成员部分提取告警聚合（纯函数）：按 [`ARCHIVE_MEMBER_WARNING_CAP`] 截断，
+/// 截断时追加计数收尾条目；未超限原样返回。
+fn aggregate_member_warnings(mut warnings: Vec<String>) -> Vec<String> {
+    let total = warnings.len();
+    if total > ARCHIVE_MEMBER_WARNING_CAP {
+        warnings.truncate(ARCHIVE_MEMBER_WARNING_CAP);
+        warnings.push(format!(
+            "...and {} more member partial-extraction warning(s) truncated",
+            total - ARCHIVE_MEMBER_WARNING_CAP
+        ));
+    }
+    warnings
 }
 
 fn check_archive_limits(
@@ -396,6 +425,49 @@ mod tests {
     fn archive_caps_hold_shipped_values() {
         assert_eq!(MAX_ARCHIVE_ENTRIES, 200);
         assert_eq!(MAX_ARCHIVE_EXPANDED_BYTES, 100 * 1024 * 1024);
+    }
+
+    /// Value tripwire for the member-warning aggregate bound (round-1061
+    /// review P2): the behavioral test below is cap-relative, so hold the
+    /// shipped cap literally too.
+    #[test]
+    fn archive_member_warning_cap_holds_shipped_value() {
+        assert_eq!(ARCHIVE_MEMBER_WARNING_CAP, 20);
+    }
+
+    /// Round-1061 review P2: member partial-extraction warnings aggregated on
+    /// the outer archive result stay bounded, keep a visible tail count when
+    /// truncated, and pass entries through verbatim below the cap.
+    #[test]
+    fn member_warning_aggregation_is_bounded_with_visible_tail() {
+        let under = aggregate_member_warnings(vec!["a.xlsx: 部分工作表".to_string()]);
+        assert_eq!(under, vec!["a.xlsx: 部分工作表".to_string()]);
+
+        let at_cap: Vec<String> = (0..ARCHIVE_MEMBER_WARNING_CAP)
+            .map(|i| format!("m{i}.xlsx: w"))
+            .collect();
+        assert_eq!(aggregate_member_warnings(at_cap.clone()), at_cap);
+
+        let over: Vec<String> = (0..ARCHIVE_MEMBER_WARNING_CAP + 3)
+            .map(|i| format!("m{i}.xlsx: w"))
+            .collect();
+        let aggregated = aggregate_member_warnings(over);
+        assert_eq!(
+            aggregated.len(),
+            ARCHIVE_MEMBER_WARNING_CAP + 1,
+            "{aggregated:?}"
+        );
+        assert!(
+            aggregated[ARCHIVE_MEMBER_WARNING_CAP].contains("3 more"),
+            "the tail must disclose the dropped count: {aggregated:?}"
+        );
+        assert!(
+            aggregated
+                .iter()
+                .take(ARCHIVE_MEMBER_WARNING_CAP)
+                .all(|w| w.ends_with(": w")),
+            "{aggregated:?}"
+        );
     }
 
     #[test]

@@ -2559,4 +2559,137 @@ mod tests {
             "the refresh must actually replace the legacy index"
         );
     }
+
+    /// Round-1061 review P2: member partial-extraction warnings must survive
+    /// archive ingestion. An archive holding a workbook with a readable sheet
+    /// and a skipped sheet must be stored as a partial document (warnings
+    /// carried with the member prefix, parse_complete=0), and its reimport
+    /// over a known-complete index must be REFUSED with the previous chunks
+    /// preserved — before the aggregation the archive read as complete and
+    /// the incomplete body silently replaced a complete index. Requires 7z
+    /// for the real extraction path (same gate as the file_ingest zip e2e).
+    #[test]
+    #[ignore = "需要 7z (p7zip-full)"]
+    fn archive_member_partial_warnings_flow_into_import_and_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_zip = |zip_path: &Path, inner_name: &str, bytes: &[u8]| {
+            let staging = dir.path().join(format!("staging-{}", now()));
+            fs::create_dir_all(&staging).unwrap();
+            fs::write(staging.join(inner_name), bytes).unwrap();
+            let out = std::process::Command::new("7z")
+                .current_dir(&staging)
+                .arg("a")
+                .arg("-tzip")
+                .arg(zip_path)
+                .arg(inner_name)
+                .output()
+                .expect("run 7z");
+            let _ = fs::remove_dir_all(&staging);
+            assert!(
+                out.status.success(),
+                "7z a failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let chunks_of = |l1: &L1Store, doc: i64| -> Vec<(i64, String)> {
+            let conn = l1.conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT ord,text FROM chunks WHERE document_id=?1 ORDER BY ord")
+                .unwrap();
+            stmt.query_map(params![doc], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+
+        let l1 = mem();
+        let cid = l1.create_collection("archive-partial", None, None).unwrap();
+        let clean_bytes = crate::features::files::file_ingest::clean_workbook_fixture_bytes();
+        let partial_bytes = crate::features::files::file_ingest::partial_workbook_fixture_bytes();
+
+        // First import of the clean archive at this path: a complete index.
+        let zip = dir.path().join("bundle.zip");
+        make_zip(&zip, "Report.xlsx", &clean_bytes);
+        let (j1, j1_id, _, out1) = run_one_import(&l1, cid, &zip);
+        assert!(matches!(out1, ImportIngestOutcome::Completed));
+        j1.finish(&j1_id).unwrap();
+        let (doc_id, prior_complete, prior_warnings): (i64, i64, String) = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT id,parse_complete,parse_warnings FROM documents WHERE path=?1",
+                params![zip.to_string_lossy().as_ref()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            prior_complete, 1,
+            "an archive with no member warnings must be recorded complete"
+        );
+        assert_eq!(prior_warnings, "[]", "{prior_warnings}");
+        let prior_chunks = chunks_of(&l1, doc_id);
+        assert!(!prior_chunks.is_empty());
+
+        // Reimport the SAME path whose archive now holds the mixed workbook:
+        // the aggregated member warning must trip the downgrade guard instead
+        // of letting the incomplete archive replace the complete index.
+        make_zip(&zip, "Report.xlsx", &partial_bytes);
+        let (j2, j2_id, item2, out2) = run_one_import(&l1, cid, &zip);
+        assert!(
+            matches!(out2, ImportIngestOutcome::Skipped),
+            "the incomplete archive must not replace a known-complete index"
+        );
+        j2.finish(&j2_id).unwrap();
+        assert_eq!(chunks_of(&l1, doc_id), prior_chunks, "prior chunks kept");
+        assert_eq!(doc_parse_warnings(&l1, &zip), "[]");
+        let (item_state, item_error): (String, Option<String>) = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT state,error FROM knowledge_import_items WHERE id=?1",
+                params![item2],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(item_state, "skipped");
+        assert!(item_error.unwrap_or_default().contains("complete index"));
+        let refused = j2.state(&j2_id).unwrap();
+        assert_eq!(refused.skipped_files.len(), 1, "{refused:?}");
+        assert_eq!(refused.skipped_files[0].item_id, item2);
+
+        // Fresh path: the FIRST import of a partial archive records the
+        // member warning (member-prefixed) and stamps completeness 0, with
+        // the readable member's chunks preserved as the body.
+        let partial_zip = dir.path().join("partial.zip");
+        make_zip(&partial_zip, "Report.xlsx", &partial_bytes);
+        let (j3, j3_id, _, out3) = run_one_import(&l1, cid, &partial_zip);
+        assert!(matches!(out3, ImportIngestOutcome::Completed));
+        j3.finish(&j3_id).unwrap();
+        let warnings = doc_parse_warnings(&l1, &partial_zip);
+        assert!(warnings.contains("Report.xlsx:"), "{warnings}");
+        assert!(warnings.contains("Worksheet Map skipped"), "{warnings}");
+        let first_complete: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT parse_complete FROM documents WHERE path=?1",
+                params![partial_zip.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            first_complete, 0,
+            "a partial archive must stamp parse_complete=0"
+        );
+        let partial_doc: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT id FROM documents WHERE path=?1",
+                params![partial_zip.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!chunks_of(&l1, partial_doc).is_empty());
+    }
 }

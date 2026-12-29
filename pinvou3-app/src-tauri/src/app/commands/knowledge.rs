@@ -335,8 +335,17 @@ sync_command_passthrough!(
     ) -> IndexState
 );
 #[tauri::command]
-pub fn kb_index_status(state: State<'_, KnowledgeService>) -> IndexState {
-    state.index_status()
+pub fn kb_index_status(
+    state: State<'_, KnowledgeService>,
+    job_id: Option<String>,
+) -> Result<IndexState, String> {
+    // 带 jobId 读取「具名任务」状态：桌面轮询把本视图动作启动的任务按 ID
+    // 钉住到终态回执展示（复审 P2），不能中途被全局选择器的优先级换成旧
+    // 失败任务。不带 jobId 保持全局选择器语义（浮出仍需处理的旧任务）。
+    match job_id {
+        Some(id) => state.index_job_state(&id),
+        None => Ok(state.index_status()),
+    }
 }
 #[tauri::command]
 pub fn kb_index_cancel(state: State<'_, KnowledgeService>) -> Result<(), String> {
