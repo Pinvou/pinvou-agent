@@ -1151,12 +1151,22 @@ function mapExactAndOperationLocalStarts(merged, prior, fetchedStartIds, ghostTu
   }
 }
 
-function estimateClockOffsetMs(localToFetchedTurnId, prior, fetchedUserStarts) {
+function estimateClockOffsetMs(localToFetchedTurnId, prior, fetchedUserStarts, cloneEventKeys) {
   const fetchedTsById = new Map(fetchedUserStarts.map(row => [String(row.turn_id), Number(row.timestamp) || 0]));
   const deltas = [];
   for (const event of prior) {
     if (!event || event.event !== 'user_start' || !event.turn_id) continue;
     const localId = String(event.turn_id);
+    // A prior start that byte-matches a fetched row (same event, turn id and
+    // timestamp) is a verbatim clone written back by a previous
+    // non-authoritative hydration, not a genuine local anchor. Pairing it
+    // with its own fetched twin yields a delta of 0 and a fake anchored
+    // offset that neutralizes every calibrated comparison downstream. An
+    // id-colliding row with its own differing timestamp is a real anchor
+    // (its delta carries the true skew), so only the verbatim byte-match is
+    // excluded; genuine local starts carry ui_native_ ids that can never
+    // collide with fetched ids at all.
+    if (cloneEventKeys && cloneEventKeys.has(`user_start:${localId}:${Number(event.timestamp) || 0}`)) continue;
     const mapped = localToFetchedTurnId.get(localId)
       || (fetchedTsById.has(localId) ? localId : null);
     if (!mapped || !fetchedTsById.has(String(mapped))) continue;
@@ -1186,6 +1196,21 @@ function doneCandidateAllowed(doneTs, localTs, localTerminated, clockOffsetMs, h
   return doneTs - clockOffsetMs >= localTs - LOCAL_START_DONE_GRACE_MS;
 }
 
+/// Whether a fetched candidate may pair with a local start. A done-bearing
+/// candidate defers to doneCandidateAllowed (see its calibration notes). A
+/// done-less candidate is still in flight and used to pair with zero
+/// evidence, letting a local start be consumed by an older open turn whose
+/// real chat:done was then silently lost — the same conservative refusal
+/// applies: anchors plus an offset-adjusted freshness comparison, or the
+/// in-flight start being the newest in the snapshot (the local start's own
+/// turn caught mid-flight by the snapshot).
+function fetchedCandidatePairingAllowed(doneTs, fetchedId, fetchedTs, localTs, localTerminated, newestFetchedStartId, clockOffsetMs, hasClockAnchors) {
+  if (doneTs != null) return doneCandidateAllowed(doneTs, localTs, localTerminated, clockOffsetMs, hasClockAnchors);
+  if (fetchedId === newestFetchedStartId) return true;
+  return hasClockAnchors
+    && fetchedTs - clockOffsetMs >= localTs - LOCAL_START_DONE_GRACE_MS;
+}
+
 function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context) {
   const { usedFetchedIds, localToFetchedTurnId, replacedLocalStartIds, clockOffsetMs = 0, hasClockAnchors = false } = context;
   const localStarts = [];
@@ -1205,6 +1230,11 @@ function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, done
   const orderedFetchedStarts = [...fetchedUserStarts]
     .filter(row => !ghostTurnIds.has(String(row.turn_id)))
     .sort((left, right) => (Number(left.timestamp) || 0) - (Number(right.timestamp) || 0));
+  // The newest visible fetched start is the only done-less candidate that may
+  // pair without calibrated evidence (see the in-flight guard below).
+  const newestFetchedStartId = orderedFetchedStarts.length
+    ? String(orderedFetchedStarts[orderedFetchedStarts.length - 1].turn_id)
+    : null;
   const pairs = [];
   for (const local of localStarts) {
     for (const row of orderedFetchedStarts) {
@@ -1217,7 +1247,7 @@ function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, done
       const delta = Math.abs(adjustedFetchedTs - local.timestamp);
       if (delta > MAX_LOCAL_START_PAIR_DELTA_MS) continue;
       const doneTs = doneTimesByTurn.get(fetchedId);
-      if (doneTs != null && !doneCandidateAllowed(doneTs, local.timestamp, localDoneTurnIds.has(local.localId), clockOffsetMs, hasClockAnchors)) continue;
+      if (!fetchedCandidatePairingAllowed(doneTs, fetchedId, fetchedTs, local.timestamp, localDoneTurnIds.has(local.localId), newestFetchedStartId, clockOffsetMs, hasClockAnchors)) continue;
       pairs.push({ localId: local.localId, fetchedId, delta, localTs: local.timestamp, fetchedTs });
     }
   }
@@ -1243,13 +1273,21 @@ function mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior) {
   const fetchedStartIds = new Set(fetchedUserStarts.map(event => String(event.turn_id)));
   const ghostTurnIds = sendErrorTurnIds(merged);
   const doneTimesByTurn = earliestDoneTimestampsByTurn(merged);
+  // Byte-match keys of fetched rows: a prior row matching one of these is a
+  // verbatim hydration clone (see the self-pair exclusion below and the
+  // clone exclusion of the repeated-prompt gate).
+  const fetchedCloneEventKeys = new Set();
+  for (const event of merged) {
+    if (!event || !event.turn_id) continue;
+    fetchedCloneEventKeys.add(`${event.event}:${String(event.turn_id)}:${Number(event.timestamp) || 0}`);
+  }
   const context = {
     usedFetchedIds: new Set(),
     localToFetchedTurnId: new Map(),
     replacedLocalStartIds: new Set(),
   };
   mapExactAndOperationLocalStarts(merged, prior, fetchedStartIds, ghostTurnIds, context);
-  const clock = estimateClockOffsetMs(context.localToFetchedTurnId, prior, fetchedUserStarts);
+  const clock = estimateClockOffsetMs(context.localToFetchedTurnId, prior, fetchedUserStarts, fetchedCloneEventKeys);
   context.clockOffsetMs = clock.offsetMs;
   context.hasClockAnchors = clock.anchored;
   mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context);
@@ -2098,8 +2136,20 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     // later local terminal) needs the anchorless conservative rejection —
     // otherwise a server-ahead offset would duplicate the already-closed old
     // turn as a second row.
+    // A prior assistant_done that byte-matches a fetched row (same event,
+    // turn id and timestamp) is itself a verbatim hydration clone, not local
+    // termination evidence: its server-stamped timestamp would falsely mark
+    // an in-flight echo as locally terminated under a server-ahead clock.
+    // Re-keyed genuine local terminals (mapped onto a fetched turn id but
+    // carrying their own client timestamp) never byte-match and stay.
+    const fetchedCloneEventKeys = new Set();
+    for (const event of fetchedTimeline) {
+      if (!event || !event.turn_id) continue;
+      fetchedCloneEventKeys.add(`${event.event}:${String(event.turn_id)}:${Number(event.timestamp) || 0}`);
+    }
     const priorDoneTsList = priorTimeline
-      .filter(event => event && event.event === 'assistant_done')
+      .filter(event => event && event.event === 'assistant_done'
+        && !fetchedCloneEventKeys.has(`assistant_done:${String(event.turn_id)}:${Number(event.timestamp) || 0}`))
       .map(event => Number(event.timestamp) || 0);
     const locallyTerminatedEcho = echoTs => priorDoneTsList.some(doneTs => doneTs >= echoTs);
     for (let priorIndex = 0; priorIndex < priorItems.length; priorIndex += 1) {
@@ -2112,16 +2162,45 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
         // already terminated before this optimistic send is a new turn, not
         // the same bubble: keep it as a trailing live user instead of merging
         // it into the closed saved turn (which would lose the old turn's error).
-        if (priorUser.localEchoTs != null && fetchedUserStartsAligned) {
-          const terminalTs = fetchedUserTurnTerminalTs[cursor];
-          if (terminalTs != null) {
-            // offset = server − client：终态比较式统一换算到客户端时钟域。
-            // 锚定：校准比较，行为不变。无锚点 + in-flight echo（本地无终态）：
-            // server 终态与客户端 echo 属于不可比时钟域，保守拒绝吸收 —— 重复
-            // prompt 保持独立 trailing turn。无锚点但本地已终态：原年龄比较
-            //（offset 为 0，同修复前行为），纯去重吸收不受影响。
-            if (!recoveryMerge.hasClockAnchors && !locallyTerminatedEcho(priorUser.localEchoTs)) continue;
-            if (terminalTs - recoveryMerge.clockOffsetMs < priorUser.localEchoTs - 1000) continue;
+        if (priorUser.localEchoTs != null) {
+          if (fetchedUserStartsAligned) {
+            const terminalTs = fetchedUserTurnTerminalTs[cursor];
+            if (terminalTs == null) {
+              // Done-less fetched candidate (turn still in flight): folding
+              // the echo in unconditionally let an in-flight older turn
+              // swallow a repeated prompt, whose real terminal record was
+              // then silently lost. Require conservative evidence — anchors
+              // plus an offset-adjusted comparison against the echo time, or
+              // the candidate being the newest start in the snapshot (the
+              // echo's own turn caught mid-flight); otherwise keep the
+              // repeat trailing.
+              const candidateStartTs = Number((fetchedUserStarts[cursor] || {}).timestamp) || 0;
+              const anchorFresh = recoveryMerge.hasClockAnchors
+                && candidateStartTs - recoveryMerge.clockOffsetMs >= priorUser.localEchoTs - 1000;
+              if (!anchorFresh && cursor !== fetchedUserStarts.length - 1) continue;
+            } else {
+              // offset = server − client：终态比较式统一换算到客户端时钟域。
+              // 锚定：校准比较，行为不变。无锚点 + in-flight echo（本地无终态）：
+              // server 终态与客户端 echo 属于不可比时钟域，保守拒绝吸收 —— 重复
+              // prompt 保持独立 trailing turn。无锚点但本地已终态：原年龄比较
+              //（offset 为 0，同修复前行为），纯去重吸收不受影响。
+              if (!recoveryMerge.hasClockAnchors && !locallyTerminatedEcho(priorUser.localEchoTs)) continue;
+              if (terminalTs - recoveryMerge.clockOffsetMs < priorUser.localEchoTs - 1000) continue;
+            }
+          } else if (priorDoneTsList.length > 0
+            && !recoveryMerge.hasClockAnchors
+            && !locallyTerminatedEcho(priorUser.localEchoTs)) {
+            // Misaligned fetched side (hydration/transcript count skew, or a
+            // failed get_session_timeline hydrating an empty timeline): the
+            // per-row calibrated terminal comparison is unavailable, but the
+            // prior lane's own terminals still are. Mirror the aligned
+            // anchorless refusal: an in-flight echo (no local terminal at or
+            // after its time) must not fold into a same-text row while the
+            // local lane shows other, older turns already terminal — the
+            // repeat keeps trailing instead of the gate silently switching
+            // off. An echo that is locally terminated (or an anchored lane)
+            // keeps the pure-dedupe absorb.
+            continue;
           }
         }
         matchedHydratedUsers.add(cursor);
