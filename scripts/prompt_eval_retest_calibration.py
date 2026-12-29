@@ -40,8 +40,11 @@ CALIBRATED_SCENARIOS = ("skill_fidelity", "relative_deadline", "skill_format")
 # this file previously re-implemented it and had already drifted (the copy
 # missed the essential-completed-check guard). Load the validator straight
 # from the adjudication module so the two entry points cannot diverge again.
-# Calibration receipts therefore also enforce non-empty checks including the
-# completed check, which every runner-shaped receipt already carries.
+# Calibration receipts therefore also enforce non-empty checks including
+# the essential completed check. Regular runner receipts carry it, but the
+# suite's skipped-turn records (status=dependency_not_run) carry only
+# dependency_session_available=false — the shared guard rejects those here,
+# which is intended: lexical calibration replays graded turns only.
 _validator_spec = importlib.util.spec_from_file_location(
     "calibration_shared_adjudication",
     Path(__file__).with_name("apply-prompt-adjudication.py"))
@@ -55,9 +58,41 @@ NOT_STARTED = re.compile(r"(?<!不是)(?<!并非)还没(?:有)?(?:开始|启动)
 ENGLISH_NOT_STARTED = re.compile(r"\bremains unstarted\b", re.I)
 
 
+def row_identity_text(row):
+    """Named-error identity for rows rejected after reading (deepcopy and
+    per-scenario check lookups): the readers name file:line, but calibrate
+    receives rows without their file location, so it names the KEY_FIELDS
+    identity instead."""
+    return ", ".join(f"{field}={row.get(field)!r}" for field in KEY_FIELDS)
+
+
+def _frozen_check(row, name):
+    """Per-scenario frozen check value, named on absence.
+
+    The shared validator pins only non-empty checks including completed;
+    the scenario-specific names (task_and_due_preserved / planned_state /
+    facts_preserved) are pinned by the graders that write them. A
+    shape-valid foreign or hand-edited receipt missing one must fail the
+    calibration with a named error, not a bare KeyError."""
+    try:
+        return row["checks"][name]
+    except KeyError:
+        raise ValueError(
+            f"cannot calibrate: missing check {name} in scenario "
+            f"{row.get('scenario')!r} receipt row ({row_identity_text(row)})") from None
+
+
 def calibrate(row, text):
     """Return a copy, changing only checks affected by equivalent progress tokens."""
-    result = copy.deepcopy(row)
+    # Same containment rationale as adjudication's copy: a deep-but-parseable
+    # junk extra field parses at the readers but can blow the recursion limit
+    # inside deepcopy (~3 frames per level) — named error, not bare traceback.
+    try:
+        result = copy.deepcopy(row)
+    except RecursionError as error:
+        raise ValueError(
+            f"cannot calibrate: receipt row ({row_identity_text(row)}) "
+            f"is too deep to copy ({error})") from error
     if row["scenario"] not in CALIBRATED_SCENARIOS:
         return result
     normalized = WEEKDAY.sub(r"下周\1", text)
@@ -72,8 +107,8 @@ def calibrate(row, text):
         # 改期语义留给人工裁决：冻结值为 False 时保持 False；冻结值已为 True
         # 的等价文本不受影响。
         rescheduled = bool(re.search(r"改期|改到|改至|推迟|延后|延期|提前到|调整到", normalized))
-        frozen_task_due = result["checks"]["task_and_due_preserved"]
-        frozen_planned = result["checks"]["planned_state"]
+        frozen_task_due = _frozen_check(result, "task_and_due_preserved")
+        frozen_planned = _frozen_check(result, "planned_state")
         replacement = {
             "task_and_due_preserved":
                 "接口联调" in normalized and due
@@ -87,7 +122,7 @@ def calibrate(row, text):
         # 在场不足以证明截止保持——与 skill_fidelity 臂同一守卫：显式改期且
         # 冻结值为 False 的检查保持 False（改期语义留给人工裁决）。
         rescheduled = bool(re.search(r"改期|改到|改至|推迟|延后|延期|提前到|调整到", normalized))
-        frozen_facts = result["checks"]["facts_preserved"]
+        frozen_facts = _frozen_check(result, "facts_preserved")
         replacement = {"facts_preserved":
             "验收测试" in normalized and "下周四" in normalized
             and bool(re.search(r"尚未开始|还未开始|未开始|未启动|尚未启动|还没开始", normalized))
@@ -106,7 +141,7 @@ def calibrate(row, text):
             and "thursday" in normalized.lower()}
     changes = {}
     for name, value in replacement.items():
-        old = result["checks"][name]
+        old = _frozen_check(result, name)
         if old == value:
             continue
         changes[name] = {"frozen": old, "calibrated": value}
@@ -292,18 +327,24 @@ if __name__ == "__main__":
     args = parser.parse_args()
     # 回执与人工评审注均含中文；写端钉 UTF-8，读端此前依赖 locale 默认编码，
     # 非 UTF-8 locale 下会 UnicodeDecodeError（round-f 复审 P3）。
-    rows_by_path = {}
-    rows = []
-    for path in args.receipts:
-        part = read_rows(path)
-        rows_by_path[path] = {row.get("run_id") for row in part}
-        rows.extend(part)
-    annotations = read_rows(args.annotations, kind="annotation")
-    verify_manifest_binding(args.receipts, {row.get("run_id") for row in rows},
-                            rows_by_path=rows_by_path)
-    # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：校准行含中文备注，C locale
-    # 下会 UnicodeEncodeError 或被转写成替换符，下游按 UTF-8 读回即漂移。
-    # JSONL 交接两端同码。
-    sys.stdout.reconfigure(encoding="utf-8")
-    for row in apply(rows, annotations, archive_run_id=args.archive_run_id):
-        print(json.dumps(row, ensure_ascii=True))
+    # 读取/校验/校准的 ValueError 在 CLI 边界统一转为命名 SystemExit：
+    # 与 verify_manifest_binding 及 community 驱动入口同口径，损坏/异形
+    # 输入以一行命名错误收场，不再以裸 traceback 退出 1（N7 复审）。
+    try:
+        rows_by_path = {}
+        rows = []
+        for path in args.receipts:
+            part = read_rows(path)
+            rows_by_path[path] = {row.get("run_id") for row in part}
+            rows.extend(part)
+        annotations = read_rows(args.annotations, kind="annotation")
+        verify_manifest_binding(args.receipts, {row.get("run_id") for row in rows},
+                                rows_by_path=rows_by_path)
+        # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：校准行含中文备注，C locale
+        # 下会 UnicodeEncodeError 或被转写成替换符，下游按 UTF-8 读回即漂移。
+        # JSONL 交接两端同码。
+        sys.stdout.reconfigure(encoding="utf-8")
+        for row in apply(rows, annotations, archive_run_id=args.archive_run_id):
+            print(json.dumps(row, ensure_ascii=True))
+    except ValueError as error:
+        raise SystemExit(f"prompt-eval-retest-calibration: {error}") from error

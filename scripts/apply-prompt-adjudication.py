@@ -58,6 +58,13 @@ def key(row):
     return tuple(row[field] for field in KEY_FIELDS)
 
 
+def row_identity_text(row):
+    """Named-error identity for rows rejected after reading (deepcopy and
+    friends): the readers name file:line, but apply() receives rows without
+    their file location, so it names the KEY_FIELDS identity instead."""
+    return ", ".join(f"{field}={row.get(field)!r}" for field in KEY_FIELDS)
+
+
 def boolean(annotation, name):
     value = annotation.get(name)
     if type(value) is not bool:
@@ -166,7 +173,17 @@ def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None)
                          f"does not match receipt run_id {next(iter(receipt_runs))!r}")
     result = []
     for original in rows:
-        row = copy.deepcopy(original)
+        # A deep-but-parseable junk extra field parses fine at the readers
+        # but makes copy.deepcopy spend ~3 frames per nesting level, so the
+        # copy can blow the recursion limit long after the row was accepted:
+        # convert to the named-error convention instead of a bare pathless
+        # traceback (the readers name file:line; here the row identity).
+        try:
+            row = copy.deepcopy(original)
+        except RecursionError as error:
+            raise ValueError(
+                f"cannot adjudicate: receipt row ({row_identity_text(original)}) "
+                f"is too deep to copy ({error})") from error
         annotation = indexed[key(row)]
         row["automatic_passed"] = original["passed"]
         row["automatic_checks"] = copy.deepcopy(original["checks"])

@@ -132,7 +132,14 @@ def turn_blocks(root, report, turn):
 
 
 def tool_events(blocks):
+    # Pairing cost: the earlier per-block linear rescans made long turns
+    # quadratic (legacy archives with ~10k blocks spent tens of seconds per
+    # row). The unsettled buckets keep the exact pairing semantics — the
+    # newest unsettled event per id settles a result, overlapping duplicate
+    # ids keep every affected call unsettled, and settled events leave their
+    # bucket — at amortized O(1) per block.
     events = []
+    unsettled = {}
     for block in blocks:
         if not isinstance(block, dict):
             continue
@@ -144,24 +151,26 @@ def tool_events(blocks):
             tool_input = block.get("input", {})
             if not isinstance(tool_input, dict):
                 tool_input = {}
-            pending = [event for event in events
-                       if event["id"] == tool_id and event["failed"] is None]
+            bucket = unsettled.setdefault(tool_id, [])
             # Overlapping duplicate IDs cannot identify which call a result
             # settles. Keep every affected call unsettled for this turn.
-            for event in pending:
+            for event in bucket:
                 event["ambiguous_id"] = True
-            events.append({"id": tool_id, "name": name,
-                           "input": tool_input, "failed": None,
-                           "ambiguous_id": bool(pending)})
+            event = {"id": tool_id, "name": name,
+                     "input": tool_input, "failed": None,
+                     "ambiguous_id": bool(bucket)}
+            bucket.append(event)
+            events.append(event)
         elif block.get("type") == "tool_result":
             tool_use_id = block.get("tool_use_id")
             if not isinstance(tool_use_id, str):
                 continue
-            event = next((event for event in reversed(events)
-                          if event["id"] == tool_use_id and event["failed"] is None), None)
+            bucket = unsettled.get(tool_use_id)
+            event = bucket[-1] if bucket else None
             if event is not None:
                 if event["ambiguous_id"]:
                     continue
+                bucket.pop()
                 content = str(block.get("content", ""))
                 event["failed"] = bool(block.get("is_error"))
                 if event["failed"]:

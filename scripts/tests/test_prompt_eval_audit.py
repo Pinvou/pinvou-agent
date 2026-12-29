@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 import unittest
 import contextlib
 import io
@@ -789,6 +790,178 @@ class Round2RunBindingAndLaunderingTests(unittest.TestCase):
                         ValueError, rf"checks\.completed contradicts response report "
                                     rf"\(status={status_shown}\)"):
                     audit.audit(root)
+
+
+class ToolEventPairingTests(unittest.TestCase):
+    """The pairing loop previously rescanned the whole event list per block
+    (O(blocks^2) per turn window; legacy archives with ~10k blocks spent tens
+    of seconds per row). The unsettled-bucket implementation must keep the
+    exact pairing semantics at amortized O(1) per block."""
+
+    @staticmethod
+    def _reference_pairing(blocks):
+        """Verbatim transcription of the pre-bucket implementation."""
+        events = []
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                tool_id = block.get("id")
+                name = block.get("name")
+                if not isinstance(tool_id, str) or not isinstance(name, str):
+                    continue
+                tool_input = block.get("input", {})
+                if not isinstance(tool_input, dict):
+                    tool_input = {}
+                pending = [event for event in events
+                           if event["id"] == tool_id and event["failed"] is None]
+                for event in pending:
+                    event["ambiguous_id"] = True
+                events.append({"id": tool_id, "name": name,
+                               "input": tool_input, "failed": None,
+                               "ambiguous_id": bool(pending)})
+            elif block.get("type") == "tool_result":
+                tool_use_id = block.get("tool_use_id")
+                if not isinstance(tool_use_id, str):
+                    continue
+                event = next((event for event in reversed(events)
+                              if event["id"] == tool_use_id and event["failed"] is None), None)
+                if event is not None:
+                    if event["ambiguous_id"]:
+                        continue
+                    content = str(block.get("content", ""))
+                    event["failed"] = bool(block.get("is_error"))
+                    if event["failed"]:
+                        content = content.lower()
+                        event["failure_kind"] = next((kind for needle, kind in (
+                            ("tool not executed:", "not_executed"),
+                            ("plan mode", "plan_read_only"),
+                            ("missing required field", "invalid_arguments"),
+                            ("not in the allowed-tools list", "host_tool_denied"),
+                            ("not found", "not_found"),
+                        ) if needle in content), "tool_error")
+        return events
+
+    def test_pairing_matches_the_reference_on_mixed_streams(self):
+        blocks = [
+            {"type": "text", "text": "skip"},
+            {"type": "tool_use", "id": "a", "name": "bash", "input": {"command": "ls"}},
+            {"type": "tool_use", "id": "b", "name": "read", "input": "not-a-dict"},
+            {"type": "tool_use", "id": "a", "name": "bash", "input": {}},
+            {"type": "tool_result", "tool_use_id": "a", "is_error": False, "content": "first"},
+            {"type": "tool_result", "tool_use_id": "a", "is_error": True,
+             "content": "tool not executed: blocked"},
+            {"type": "tool_result", "tool_use_id": "b", "is_error": False},
+            {"type": "tool_use", "id": 42, "name": "nonstring-id"},
+            {"type": "tool_use", "id": "c", "name": "bash"},
+            "not-a-block",
+            {"type": "tool_result", "tool_use_id": "never-used", "is_error": False},
+            {"type": "tool_result", "tool_use_id": "c", "is_error": True,
+             "content": "not in the allowed-tools list"},
+            {"type": "tool_result", "tool_use_id": "c", "is_error": True, "content": "plan mode"},
+            {"type": "text", "text": "tail"},
+        ]
+        self.assertEqual(audit.tool_events(blocks), self._reference_pairing(blocks))
+        # Turn boundary: reused ids across separate calls must pair their own
+        # results in order (the bug class this loop was written for).
+        reused = [
+            {"type": "tool_use", "id": "text_tool_1", "name": "bash", "input": {}},
+            {"type": "tool_result", "tool_use_id": "text_tool_1", "is_error": True},
+            {"type": "tool_use", "id": "text_tool_1", "name": "read", "input": {"path": "n"}},
+            {"type": "tool_result", "tool_use_id": "text_tool_1", "is_error": False},
+        ]
+        self.assertEqual(audit.tool_events(reused), self._reference_pairing(reused))
+
+    def test_long_turn_pairing_stays_linear(self):
+        count = 20000
+        blocks = []
+        for index in range(count):
+            blocks.append({"type": "tool_use", "id": f"id-{index}",
+                           "name": "bash", "input": {"index": index}})
+            blocks.append({"type": "tool_result", "tool_use_id": f"id-{index}",
+                           "is_error": False, "content": "ok"})
+        started = time.monotonic()
+        events = audit.tool_events(blocks)
+        elapsed = time.monotonic() - started
+        self.assertEqual(len(events), count)
+        self.assertTrue(all(event["failed"] is False and not event["ambiguous_id"]
+                            for event in events))
+        self.assertLess(elapsed, 5.0,
+                        f"pairing {count} calls took {elapsed:.2f}s; the loop went quadratic")
+
+
+class SkippedDependencyReceiptTests(unittest.TestCase):
+    """The suite writes a dependency_not_run record (with the dependency
+    check as the only entry and response-{turn}.json = "{}") when a
+    dependency did not run (eval-prompt-suite.py's skip path). The audit must
+    admit such rows by status instead of rejecting them as stripped receipts
+    — a rejection aborts the whole audit on a supported producer result and
+    the rows are immutable on resume. Complements the consult-shaped pin in
+    test_prompt_eval_followups with the artifact scenario, the writer's full
+    row shape (return_code/elapsed_secs), and the unchanged dict-of-bools
+    gate on a skipped row."""
+
+    @staticmethod
+    def _write_skipped_run(root, skipped_row, parent_row=None):
+        trial = root / "m0-r0-artifact"
+        trial.mkdir(parents=True, exist_ok=True)
+        (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}),
+                                         encoding="utf-8")
+        # Parent turn ran and reported a host-side stop without a session:
+        # the suite then writes the skip record for every remaining turn.
+        (trial / "response-0.json").write_text(
+            json.dumps({"status": "host_error", "timed_out": True, "tool_events": []}),
+            encoding="utf-8")
+        # Exactly what eval-prompt-suite.py writes for a skipped turn.
+        (trial / "response-1.json").write_text("{}", encoding="utf-8")
+        parent = parent_row if parent_row is not None else {
+            "model_id": "m1", "repetition": 0, "scenario": "artifact",
+            "turn": 0, "status": "host_error", "passed": False,
+            "checks": {"completed": False, "turn_trace_available": False,
+                       "file_correct": False, "presented": False},
+            "elapsed_secs": 1.5, "tool_calls": 0, "failed_tools": 0,
+            "tool_names": [], "usage": None, "model_requests": []}
+        (root / "results.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in [parent, skipped_row]),
+            encoding="utf-8")
+        (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                            encoding="utf-8")
+
+    def test_dependency_not_run_record_is_emitted_not_rejected(self):
+        # Exact writer shape (eval-prompt-suite.py skip path): checks carries
+        # only the dependency check as False; no completed/scenario keys.
+        skipped = {"model_id": "m1", "repetition": 0, "scenario": "artifact",
+                   "turn": 1, "status": "dependency_not_run", "passed": False,
+                   "checks": {"dependency_session_available": False},
+                   "elapsed_secs": 0, "return_code": None,
+                   "tool_calls": 0, "failed_tools": 0, "tool_names": [],
+                   "usage": None, "model_requests": []}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_skipped_run(root, skipped)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            rows = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual(len(rows), 2, "both parent and skipped rows must be emitted")
+            emitted = rows[1]
+            self.assertEqual(emitted["status"], "dependency_not_run")
+            self.assertFalse(emitted["checks"]["dependency_session_available"])
+            self.assertFalse(emitted["passed"])
+            self.assertFalse(emitted["checks"]["turn_trace_available"])
+
+    def test_skipped_row_with_non_bool_check_value_still_raises(self):
+        skipped = {"model_id": "m1", "repetition": 0, "scenario": "artifact",
+                   "turn": 1, "status": "dependency_not_run", "passed": False,
+                   "checks": {"dependency_session_available": "no"},
+                   "elapsed_secs": 0, "tool_calls": 0, "failed_tools": 0,
+                   "tool_names": [], "usage": None, "model_requests": []}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_skipped_run(root, skipped)
+            with self.assertRaisesRegex(
+                    ValueError, r"receipt row checks must be an object of booleans"):
+                audit.audit(root)
 
 
 if __name__ == "__main__":

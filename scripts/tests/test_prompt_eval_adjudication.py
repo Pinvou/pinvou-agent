@@ -357,5 +357,37 @@ class StrictReceiptAndAnnotationTests(unittest.TestCase):
             adjudication.apply([row], [missing])
 
 
+
+class DeepRowCopyContainmentTests(unittest.TestCase):
+    """A deep-but-parseable junk extra field parses at the readers but blows
+    the recursion limit inside copy.deepcopy (~3 frames per level) long after
+    the row was accepted: the copy must convert to the named-error
+    convention instead of a bare pathless RecursionError traceback."""
+
+    @staticmethod
+    def _deep_row():
+        import copy
+        row, annotation = TranscriptAdjudicationTests().fixture()
+        for depth in (300, 600, 1200, 2400):
+            deep = current = []
+            for _ in range(depth):
+                nxt = []
+                current.append(nxt)
+                current = nxt
+            row["extra"] = deep
+            try:
+                copy.deepcopy(row)
+            except RecursionError:
+                return row, annotation
+        raise unittest.SkipTest("interpreter tolerates every probed depth in deepcopy")
+
+    def test_deep_extra_field_is_named_not_bare_recursion(self):
+        row, annotation = self._deep_row()
+        with self.assertRaisesRegex(ValueError,
+                                    r"cannot adjudicate: receipt row .*too deep to copy"):
+            adjudication.apply([row], [annotation])
+
+
+
 if __name__ == "__main__":
     unittest.main()

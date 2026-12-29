@@ -14,7 +14,12 @@ def case_source_files(module):
         if id(current) in seen:
             continue
         seen.add(id(current))
-        paths.add(Path(current.__file__).resolve())
+        # Namespace/namespace-package modules have no __file__: skip their
+        # own hash entry (same falsy-skip convention as the child filter
+        # below) instead of a raw AttributeError.
+        current_file = getattr(current, "__file__", None)
+        if current_file:
+            paths.add(Path(current_file).resolve())
         pending.extend(value for value in vars(current).values()
                        if isinstance(value, ModuleType)
                        and Path(getattr(value, "__file__", "") or "").stem.startswith("prompt_eval_"))

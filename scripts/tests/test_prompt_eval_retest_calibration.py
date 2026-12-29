@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,8 @@ from unittest.mock import patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+SCRIPTS = Path(__file__).resolve().parents[1]
 from prompt_eval_retest_calibration import apply, calibrate, read_rows, verify_manifest_binding
 
 
@@ -389,6 +392,154 @@ class PayloadAndBindingHardeningTests(unittest.TestCase):
             good = {paths[0]: {"run-a"}, paths[1]: {"run-b"}}
             verify_manifest_binding(paths, {"run-a", "run-b"}, rows_by_path=good)
 
+
+
+class CalibrationHardeningFollowupTests(unittest.TestCase):
+    """N7 follow-ups: named failures for deep rows, missing per-scenario
+    checks and the CLI boundary, plus the shared-validator binding pin."""
+
+    RUN_ID = "0123456789abcdef"
+
+    def row(self, case="relative_deadline", **other):
+        checks = ({"facts_preserved": False} if case == "relative_deadline"
+                  else {"task_and_due_preserved": False, "planned_state": True})
+        checks.update(completed=True, format_preserved=True, **other)
+        return {"scenario": case, "checks": checks, "dimensions": {"outcome": dict(checks)},
+                "passed": False, "run_id": self.RUN_ID,
+                "model_id": "local", "variant": "candidate", "repetition": 0, "turn": 0}
+
+    @staticmethod
+    def annotation_for(row):
+        annotation = {name: row[name] for name in
+                      ("model_id", "variant", "repetition", "scenario", "turn")}
+        # The equivalence text must actually change under normalization
+        # (还没开始 -> 尚未开始) so calibrate reaches the frozen-check lookups
+        # instead of returning early on an unchanged string.
+        annotation.update(progress_calibration_text="接口联调还没开始，计划下周一完成。",
+                          run_id=row["run_id"])
+        return annotation
+
+    @staticmethod
+    def _deep_row(base):
+        import copy
+        for depth in (300, 600, 1200, 2400):
+            deep = current = []
+            for _ in range(depth):
+                nxt = []
+                current.append(nxt)
+                current = nxt
+            row = dict(base)
+            row["extra"] = deep
+            try:
+                copy.deepcopy(row)
+            except RecursionError:
+                return row
+        raise unittest.SkipTest("interpreter tolerates every probed depth in deepcopy")
+
+    def test_deep_extra_field_is_named_not_bare_recursion(self):
+        row = self._deep_row(self.row())
+        with self.assertRaisesRegex(ValueError,
+                                    r"cannot calibrate: receipt row .*too deep to copy"):
+            calibrate(row, "验收测试尚未开始，计划下周四提交。")
+
+    def test_missing_per_scenario_check_is_named_not_bare_keyerror(self):
+        # The shared validator pins only non-empty checks + completed; a
+        # shape-valid receipt missing the scenario-specific frozen check
+        # must fail with the named cannot-calibrate error, not a bare
+        # KeyError from checks[name].
+        stripped = self.row(case="skill_fidelity",
+                            task_and_due_preserved=True, planned_state=True)
+        stripped["checks"].pop("task_and_due_preserved")
+        with self.assertRaisesRegex(
+                ValueError,
+                r"cannot calibrate: missing check task_and_due_preserved in scenario "
+                r"'skill_fidelity'"):
+            calibrate(stripped, "接口联调还没开始，计划下周一完成。")
+        # The changes loop is the first lookup for the skill_format arm
+        # (facts_preserved has no frozen fetch there); the equivalence text
+        # must change (remains unstarted -> has not started).
+        format_row = self.row(case="skill_format")
+        format_row["checks"].pop("facts_preserved", None)
+        with self.assertRaisesRegex(
+                ValueError, r"cannot calibrate: missing check facts_preserved"):
+            calibrate(format_row,
+                      "Data migration remains unstarted; completion is planned for Thursday.")
+
+    def test_apply_reaches_the_named_calibration_error(self):
+        stripped = self.row(case="skill_fidelity",
+                            task_and_due_preserved=True, planned_state=True)
+        stripped["checks"].pop("task_and_due_preserved")
+        with self.assertRaisesRegex(ValueError, r"cannot calibrate: missing check"):
+            apply([stripped], [self.annotation_for(stripped)])
+
+    def test_cli_boundary_converts_value_errors_to_named_systemexit(self):
+        # (p): read/verify/apply ValueErrors exit as a one-line named
+        # SystemExit at the CLI, matching verify_manifest_binding and the
+        # community driver - never a bare traceback.
+        with tempfile.TemporaryDirectory() as directory:
+            receipts = Path(directory) / "receipts.jsonl"
+            receipts.write_text("{broken json\n", encoding="utf-8")
+            annotations = Path(directory) / "annotations.jsonl"
+            annotations.write_text("{}", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS / "prompt_eval_retest_calibration.py"),
+                 str(receipts), "--annotations", str(annotations)],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertIn("prompt-eval-retest-calibration:", result.stderr)
+            self.assertLess(len(result.stderr.strip().splitlines()), 5, result.stderr)
+        # The missing-check named error surfaces through the same boundary.
+        with tempfile.TemporaryDirectory() as directory:
+            stripped = self.row(case="skill_fidelity",
+                                task_and_due_preserved=True, planned_state=True)
+            stripped["checks"] = {"completed": True, "format_preserved": True}
+            receipts = Path(directory) / "receipts.jsonl"
+            receipts.write_text(json.dumps(stripped) + "\n", encoding="utf-8")
+            annotations = Path(directory) / "annotations.jsonl"
+            annotations.write_text(json.dumps(self.annotation_for(stripped)) + "\n",
+                                   encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS / "prompt_eval_retest_calibration.py"),
+                 str(receipts), "--annotations", str(annotations)],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertIn("cannot calibrate: missing check", result.stderr)
+
+    def test_shared_validator_is_live_bound_not_re_implemented(self):
+        # (q): calibration's validator must BE the adjudication-owned one
+        # (function-object identity against the loaded shared module) and
+        # read_rows/apply must resolve it dynamically, so the checks={}
+        # guard fires on the calibration path and cannot silently rot into
+        # a private no-op copy again.
+        import prompt_eval_retest_calibration as calibration_module
+        self.assertIs(calibration_module.validate_receipt_payload,
+                      calibration_module._adjudication.validate_receipt_payload)
+        empty_checks = self.row()
+        empty_checks["checks"] = {}
+        empty_checks["dimensions"] = {"outcome": {}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "receipts.jsonl"
+            path.write_text(json.dumps(empty_checks) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError,
+                    r"receipt row checks must be non-empty and include the essential completed check"):
+                calibration_module.read_rows(path)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "receipts.jsonl"
+            path.write_text(json.dumps(empty_checks) + "\n", encoding="utf-8")
+            # read_rows/apply must resolve the validator through the module
+            # global at call time, so replacing the shared binding changes
+            # their behavior (a frozen local copy would not).
+            with patch.object(calibration_module, "validate_receipt_payload",
+                              side_effect=ValueError("shared-guard-fired")):
+                with self.assertRaisesRegex(ValueError, "shared-guard-fired"):
+                    calibration_module.read_rows(path)
+            with patch.object(calibration_module, "validate_receipt_payload",
+                              side_effect=ValueError("shared-guard-fired-apply")):
+                with self.assertRaisesRegex(ValueError, "shared-guard-fired-apply"):
+                    apply([empty_checks], [])
 
 if __name__ == "__main__":
     unittest.main()
