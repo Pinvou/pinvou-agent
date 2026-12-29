@@ -295,7 +295,12 @@ test('editLastTurn accepted edit drops old foreground waiting while keeping chil
   const addNotice = (text, extra) => rt.state.chatItems.push({ id: rt.nextChatItemId(), type: 'system', text, ...extra });
   upsertRecoveryNotice(fg, rt.state.chatItems, addNotice, 'en');
   upsertRecoveryNotice(child, rt.state.chatItems, addNotice, 'en');
-  const activeFg = items => items.filter(item => modelRecovery.isActiveRecoveryNotice(item) && !item.modelRecovery.agent_id);
+  // Inline foreground-wait predicate (same shape as the web bridge fixture):
+  // isActiveRecoveryNotice is not part of the base model-recovery export
+  // surface, so the helper stays self-contained and the assertions evaluate
+  // real semantics on the PR base too.
+  const activeFg = items => items.filter(item => item.modelRecovery && !item.modelRecovery.agent_id
+    && item.modelRecovery.state === 'waiting' && !item.legacyConversationOnly);
 
   const result = rt.api.editLastTurn('accepted replacement');
   assert.equal(activeFg(rt.state.chatItems).length, 0,
@@ -315,7 +320,12 @@ test('editLastTurn rejected edit rollback restores prior foreground waiting noti
   const fg = { state: 'waiting', attempt: 1, max_attempts: 20, operation_id: 'fg-edit-restore' };
   const addNotice = (text, extra) => rt.state.chatItems.push({ id: rt.nextChatItemId(), type: 'system', text, ...extra });
   upsertRecoveryNotice(fg, rt.state.chatItems, addNotice, 'en');
-  const activeFg = items => items.filter(item => modelRecovery.isActiveRecoveryNotice(item) && !item.modelRecovery.agent_id);
+  // Inline foreground-wait predicate (same shape as the web bridge fixture):
+  // isActiveRecoveryNotice is not part of the base model-recovery export
+  // surface, so the helper stays self-contained and the assertions evaluate
+  // real semantics on the PR base too.
+  const activeFg = items => items.filter(item => item.modelRecovery && !item.modelRecovery.agent_id
+    && item.modelRecovery.state === 'waiting' && !item.legacyConversationOnly);
 
   const result = rt.api.editLastTurn('rejected replacement');
   assert.equal(activeFg(rt.state.chatItems).length, 0);

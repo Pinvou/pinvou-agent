@@ -2317,3 +2317,78 @@ test('P4-7 attachment marker edge matrix keeps the strip narrow', () => {
   assert.equal(guardUsers.find(item => item.localEchoTs != null)?.text, 'msg\n📎 ,',
     'the echo marker lands on the comma-tail row');
 });
+
+// ── Round-4 fix-wave pins: dedupe continuity and bridge directions ───────────
+
+test('P4-6 retry-deadline continuity gates the op-less cached-wins dedupe', () => {
+  const context = vm.createContext({
+    PinvouModelRecovery: modelRecovery, window: {}, console, setTimeout, clearTimeout, structuredClone,
+  });
+  vm.runInContext(readSrc('src/shared/bridge-shared-helpers.js'), context);
+  const dedupe = context.window.PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices;
+  const notice = (receipt, turnId, text) => ({
+    type: 'system', turnErrorNotice: true, modelRecovery: receipt, recoveryTurnId: turnId, text,
+  });
+  const wait = (attempt, retryAt) => {
+    const receipt = { state: 'waiting', attempt, max_attempts: 5 };
+    return retryAt == null ? receipt : { ...receipt, next_retry_at_ms: retryAt };
+  };
+  const now = Date.now();
+
+  // (a) NEW distinct wait: a stale cached ceiling card (attempt 5, expired
+  // deadline) must not absorb the new wait's attempt-1 row (future deadline);
+  // the attempt ordering is only a freshness proxy WITHIN one wait.
+  const newWait = dedupe(
+    [notice(wait(5, now - 1000), 'ui_local_new_wait', 'cached 5/5 old deadline')],
+    [notice(wait(1, now + 60_000), 'turn_new_wait', 'persisted 1/5 new deadline')],
+    modelRecovery,
+  );
+  assert.equal(newWait.length, 2, 'the new wait renders beside the stale ceiling card');
+  assert.equal(newWait[0].recoveryTurnId, 'ui_local_new_wait', 'cached ceiling card stays un-grafted');
+  assert.equal(newWait[1].recoveryTurnId, 'turn_new_wait', 'the new wait keeps its own card');
+
+  // (b) Continuity boundary: an equal persisted deadline still collapses
+  // (only a strictly later persisted deadline breaks continuity).
+  const boundary = dedupe(
+    [notice(wait(2, now + 60_000), 'ui_local_boundary', 'cached 2/5')],
+    [notice(wait(1, now + 60_000), 'turn_boundary', 'persisted 1/5')],
+    modelRecovery,
+  );
+  assert.equal(boundary.length, 1, 'equal deadlines stay inside one wait: collapse');
+  assert.equal(boundary[0].modelRecovery.attempt, 2, 'newer cached attempt wins the boundary collapse');
+  assert.equal(boundary[0].recoveryTurnId, 'turn_boundary', 'cached-wins collapse grafts the persisted turn id');
+
+  // (c) Missing deadlines on both sides carry no ordering evidence: collapse
+  // unchanged.
+  const missing = dedupe(
+    [notice(wait(2), 'ui_local_missing', 'cached 2/5')],
+    [notice(wait(1), 'turn_missing', 'persisted 1/5')],
+    modelRecovery,
+  );
+  assert.equal(missing.length, 1, 'missing deadlines collapse unchanged');
+  assert.equal(missing[0].modelRecovery.attempt, 2);
+  assert.equal(missing[0].recoveryTurnId, 'turn_missing');
+
+  // (d) Strict-pair exemption: the same explicit operation_id proves the same
+  // lineage outright, so the collapse stays allowed with graft even when the
+  // persisted deadline is strictly later than the cached one.
+  const strict = dedupe(
+    [notice({ ...wait(3, now - 1000), operation_id: 'op-strict-exempt' }, 'ui_op_exempt', 'cached 3/5')],
+    [notice({ ...wait(2, now + 60_000), operation_id: 'op-strict-exempt' }, 'turn_op_exempt', 'persisted 2/5')],
+    modelRecovery,
+  );
+  assert.equal(strict.length, 1, 'strict identity pair still collapses');
+  assert.equal(strict[0].modelRecovery.attempt, 3, 'newer cached attempt wins on the strict pair');
+  assert.equal(strict[0].recoveryTurnId, 'turn_op_exempt', 'strict cached-wins grafts the persisted turn id');
+
+  // (e) Same-wait lag with a strictly older persisted deadline collapses (the
+  // pinned P2-1 same-wait shape, strictly-older variant).
+  const lag = dedupe(
+    [notice(wait(2, now + 120_000), 'ui_local_lag', 'cached 2/5')],
+    [notice(wait(1, now + 60_000), 'turn_lag', 'persisted 1/5')],
+    modelRecovery,
+  );
+  assert.equal(lag.length, 1, 'same-wait lag with an older persisted deadline collapses');
+  assert.equal(lag[0].modelRecovery.attempt, 2);
+  assert.equal(lag[0].recoveryTurnId, 'turn_lag');
+});

@@ -246,6 +246,40 @@ test('desktop cold reopen dedupe keeps the newer persisted attempt of an op-less
   assert.ok(String(waits[0].text || '').includes('2/5'), 'attempt-2 text rendered');
 });
 
+test('desktop cold reopen dedupe keeps a newer cached attempt of the same op-less wait', async () => {
+  // Direction mirror of the fixture above: the cached attempt-2 card is
+  // continuity-compatible with the persisted attempt-1 row (the persisted
+  // retry deadline is not later than the cached one), so the op-less
+  // cached-wins collapse stays allowed and grafts the backend turn id onto
+  // the cached copy for later closure checks.
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  rt.state.activeSessionId = 'other';
+  rt.sessionStates['cold-cached-newer'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{
+      id: 211, type: 'system', text: 'Model service rate limited, 2/5 attempts.', turnErrorNotice: true,
+      modelRecovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 },
+      recoveryTurnId: 'ui_local_cached_newer',
+    }],
+  };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn_cached_newer', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_cached_newer', event: 'model_recovery', timestamp: t0 + 10,
+      model_recovery: { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: t0 + 60_000 } },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'cold-cached-newer' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'cold-cached-newer', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const waits = rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(waits.length, 1, 'cached attempt-2 + persisted attempt-1 of the same op-less wait render once');
+  assert.equal(waits[0].modelRecovery.attempt, 2, 'the newer cached attempt wins');
+  assert.equal(waits[0].recoveryTurnId, 'turn_cached_newer', 'surviving cached item grafts the backend recoveryTurnId');
+  assert.ok(String(waits[0].text || '').includes('2/5'), 'cached attempt-2 text rendered');
+});
+
 test('desktop recovery slow disk hydration drops stale cached foreground waiting closed on disk', async () => {
   const rt = loadSessionsFeature({ rerenderFromMessages() {} });
   const t0 = Date.now() - 60_000;
