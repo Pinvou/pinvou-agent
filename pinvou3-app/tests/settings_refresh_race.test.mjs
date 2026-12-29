@@ -18,8 +18,34 @@ function boot(platform) {
   // save would not survive a real native `update_search_settings` round trip.
   let persisted = {
     sidebar: { date_grouping: true }, search: { provider: 'bing' },
+    memory_enabled: false,
     pet: { enabled: false, selected_pet: 'kept' },
     computer_use: { enabled: false }, global_shortcut_enabled: false,
+  };
+  // serde fidelity for the two settings-write commands: both patch structs
+  // deserialize with deny_unknown_fields (GeneralSettingsPatch at
+  // src-tauri/src/app/commands/settings.rs:2154, WebSettingsPatch at :2168),
+  // and the web variant accepts ONLY memory_enabled and search — sidebar and
+  // the rest are desktop authority the real web_access_update_settings
+  // rejects (remote_control.rs web_access_update_settings). Nested structs
+  // merge like the Rust fold: notifications field-by-field, sidebar/chat and
+  // web search wholesale.
+  const generalPatchKeys = ['theme', 'color_scheme', 'language', 'memory_enabled', 'notifications', 'sidebar', 'chat', 'advanced'];
+  const webPatchKeys = ['memory_enabled', 'search'];
+  const applySettingsPatch = (patchKeys, patch) => {
+    for (const key of Object.keys(patch)) {
+      if (!patchKeys.includes(key)) {
+        throw new Error(`unknown field \`${key}\`, expected one of ${patchKeys.map(name => `\`${name}\``).join(', ')}: patch rejected`);
+      }
+    }
+    const merged = { ...persisted };
+    for (const key of patchKeys) {
+      if (patch[key] !== undefined) merged[key] = patch[key];
+    }
+    if (patch.notifications !== undefined) {
+      merged.notifications = { ...persisted.notifications, ...patch.notifications };
+    }
+    return merged;
   };
   let state;
   const invoke = async (command, args) => {
@@ -27,8 +53,11 @@ function boot(platform) {
     if (failedCommands.delete(command)) throw new Error('fixture write failed');
     let value;
     if (command === 'get_settings') value = structuredClone(persisted);
-    else if (command === 'update_settings' || command === 'web_access_update_settings') {
-      persisted = { ...persisted, ...args.patch };
+    else if (command === 'update_settings') {
+      persisted = applySettingsPatch(generalPatchKeys, args.patch);
+      value = structuredClone(persisted);
+    } else if (command === 'web_access_update_settings') {
+      persisted = applySettingsPatch(webPatchKeys, args.patch);
       value = structuredClone(persisted);
     } else if (command === 'update_search_settings') {
       persisted = { ...persisted, search: args.search };
@@ -235,22 +264,41 @@ for (const platform of ['tauri']) {
 }
 
 // Write serialization does not touch the stripped web events lane; keep both
-// platform legs.
+// platform legs. The web lane reaches web_access_update_settings, whose
+// WebSettingsPatch contract denies unknown fields — sidebar is desktop
+// authority and the real command would reject it — so the web leg drives the
+// same ordered writes through memory_enabled instead.
 for (const platform of ['tauri', 'web']) {
   test(`${platform}: settings writes remain serialized while background reads run independently`, { timeout: 10000 }, async () => {
     const harness = boot(platform);
+    const [firstPatch, secondPatch, finalValue] = platform === 'tauri'
+      ? [{ sidebar: { date_grouping: false } }, { sidebar: { date_grouping: true } }, () => harness.state.settings.sidebar.date_grouping]
+      : [{ memory_enabled: false }, { memory_enabled: true }, () => harness.state.settings.memory_enabled];
     const held = harness.holdNext(harness.writeCommand);
-    const first = harness.settings.saveSettings({ sidebar: { date_grouping: false } });
+    const first = harness.settings.saveSettings(firstPatch);
     const response = await held.entered;
-    const second = harness.settings.saveSettings({ sidebar: { date_grouping: true } });
+    const second = harness.settings.saveSettings(secondPatch);
     await harness.read();
     assert.equal(harness.calls.filter(({ command }) => command === harness.writeCommand).length, 1);
     held.resolve(response);
     assert.equal(await first, true);
     assert.equal(await second, true);
-    assert.equal(harness.state.settings.sidebar.date_grouping, true);
+    assert.equal(finalValue(), true);
   });
 }
+
+test('web: saveSettings honors the WebSettingsPatch accept/deny contract', { timeout: 10000 }, async () => {
+  const harness = boot('web');
+  // serde deny_unknown_fields: a real web_access_update_settings rejects
+  // sidebar (desktop authority outside WebSettingsPatch), so the bridge must
+  // surface failure and persisted settings must stay untouched.
+  assert.equal(await harness.settings.saveSettings({ sidebar: { date_grouping: false } }), false,
+    'the web lane must not report success for a field the WebSettingsPatch contract denies');
+  assert.equal(harness.state.settings.sidebar.date_grouping, true, 'a denied patch must not touch persisted settings');
+  assert.equal(await harness.settings.saveSettings({ memory_enabled: true }), true,
+    'memory_enabled is inside the WebSettingsPatch contract and must save');
+  assert.equal(harness.state.settings.memory_enabled, true);
+});
 
 for (const failure of [false, true]) {
   test(`tauri: pet events protect the new partial setting from a delayed ${failure ? 'error' : 'response'}`, { timeout: 10000 }, async () => {

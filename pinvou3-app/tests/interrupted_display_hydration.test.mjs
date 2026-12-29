@@ -29,6 +29,23 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// CRLF checkouts (core.autocrlf=true on Windows) hand us \r\n text while the
+// merge end marker below embeds a literal LF. Boundary search must run on
+// normalized text, or indexOf returns -1, end lands before the function start
+// and both lanes report "merge slice not found" before any hydration runs.
+const readHostSource = hostPath =>
+  fs.readFileSync(path.join(appRoot, hostPath), 'utf8').replace(/\r\n?/g, '\n');
+
+const MERGE_START_MARKER = 'function mergeHydratedChatItems(liveChatItems, liveCurrentStreamId)';
+const MERGE_END_MARKER = '    return remappedCurrentStreamId;\n  }';
+
+function findMergeSlice(hostSource, hostPath) {
+  const start = hostSource.indexOf(MERGE_START_MARKER);
+  const end = hostSource.indexOf(MERGE_END_MARKER, start) + MERGE_END_MARKER.length;
+  assert.ok(start > 0 && end > start, `${hostPath} merge slice not found`);
+  return hostSource.slice(start, end);
+}
+
 const helperSource = fs.readFileSync(path.join(appRoot, 'src/shared/bridge-shared-helpers.js'), 'utf8');
 
 function loadShared() {
@@ -53,15 +70,10 @@ function loadLaneMerge(runtime) {
   const hostPath = runtime === 'web'
     ? 'src/platform/web/bridge.js'
     : 'src/platform/tauri/bridge/sessions.js';
-  const hostSource = fs.readFileSync(path.join(appRoot, hostPath), 'utf8');
-  const start = hostSource.indexOf('function mergeHydratedChatItems(liveChatItems, liveCurrentStreamId)');
-  const endMarker = '    return remappedCurrentStreamId;\n  }';
-  const end = hostSource.indexOf(endMarker, start) + endMarker.length;
-  assert.ok(start > 0 && end > start, `${hostPath} merge slice not found`);
   const deps = { state };
   const cluster = runtime === 'web' ? 'web' : 'tauriSessions';
   const keyed = shared.create(cluster, deps);
-  const merge = vm.runInContext(`(${hostSource.slice(start, end)})`, Object.assign(context, {
+  const merge = vm.runInContext(`(${findMergeSlice(readHostSource(hostPath), hostPath)})`, Object.assign(context, {
     state,
     hydratedChatItemKey: keyed.hydratedChatItemKey,
     // 两条 lane 的计数器都是纯数字：web merge 闭包读裸 itemIdSeq、tauri merge
@@ -106,7 +118,7 @@ function runColdDiskHydration(runtime) {
   const hostPath = runtime === 'web'
     ? 'src/platform/web/bridge.js'
     : 'src/platform/tauri/bridge/sessions.js';
-  const hostSource = fs.readFileSync(path.join(appRoot, hostPath), 'utf8');
+  const hostSource = readHostSource(hostPath);
   const markerIndex = hostSource.indexOf('The slow-path disk rehydration bypasses getBuffer');
   const startMarker = 'sessionStates[id] = freshBuffer();';
   const start = hostSource.lastIndexOf(startMarker, markerIndex);
@@ -732,4 +744,25 @@ test('shared loadWorkingSetFrom mirrors loadedFromDisk onto the working set (pre
   assert.equal(state.workingSetFromDisk, true, 'loaded buffer must confirm the shared history prefix');
   instance.loadWorkingSetFrom({ messages: [], chatItems: [] });
   assert.equal(state.workingSetFromDisk, false, 'partial background buffer must not claim the prefix');
+});
+
+test('merge slice boundaries survive CRLF checkouts (core.autocrlf=true)', () => {
+  // Windows regression guard (review of 16cae390): with autocrlf checkouts the
+  // LF-terminated end marker never appears in the raw text, indexOf returns -1
+  // and the calculated end lands before the function start, so both lanes
+  // failed with "merge slice not found" before exercising hydration. The
+  // negative control below must hold on every platform for this pin to be
+  // meaningful on an LF working tree like macOS.
+  for (const hostPath of ['src/platform/web/bridge.js', 'src/platform/tauri/bridge/sessions.js']) {
+    const lfSource = fs.readFileSync(path.join(appRoot, hostPath), 'utf8').replace(/\r\n?/g, '\n');
+    const crlfSource = lfSource.replace(/\n/g, '\r\n');
+    assert.equal(crlfSource.indexOf(MERGE_END_MARKER), -1,
+      `${hostPath}: raw CRLF text must hide the LF-terminated end marker for this pin to hold`);
+    const slice = findMergeSlice(crlfSource.replace(/\r\n?/g, '\n'), hostPath);
+    assert.ok(slice.startsWith(MERGE_START_MARKER), `${hostPath}: normalized CRLF text must yield the merge function`);
+    assert.ok(slice.endsWith(MERGE_END_MARKER), `${hostPath}: the slice must include the full function tail`);
+    // The real disk-read path (possibly CRLF on a Windows checkout) stays green.
+    assert.ok(findMergeSlice(readHostSource(hostPath), hostPath).includes('return remappedCurrentStreamId'),
+      `${hostPath}: the normalized disk source must expose the merge tail`);
+  }
 });

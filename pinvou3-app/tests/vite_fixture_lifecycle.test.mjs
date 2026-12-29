@@ -253,16 +253,19 @@ for (const mode of ['http', 'middleware', 'mixed', 'beforeExit']) {
   });
 }
 
-test('a failed setup must not leave an unconfirmed resource behind', async () => {
-  // 反例：createViteServer 抛错时旧 verify 以 setupFailed 中毒，
-  // closeOnly 永远不确认 → destroy 跳过 → 从未启动的服务器泄漏一个
-  // pinvou-vite-* 缓存目录。
-  // 修复后：从未启动 = 无需确认 = 关闭确认通过、目录随 remove 退役。
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-setup-fail-'));
-  const fixtureModule = fileURLToPath(new URL('./helpers/vite-fixture.mjs', import.meta.url));
-  const scopeModule = fileURLToPath(new URL('./helpers/fixture-scope.mjs', import.meta.url));
-  const source = `
-    import { createServer } from ${JSON.stringify(fixtureModule)};
+// Child ESM import specifiers must stay file URLs (new URL(...).href, as in
+// the signal-probe loop above): fileURLToPath yields drive-letter paths on
+// Windows ("C:\..."), and Node's ESM loader rejects those with
+// ERR_UNSUPPORTED_ESM_URL_SCHEME before the module even loads. Filesystem
+// paths remain correct for file operations (fs.existsSync(gate) below).
+const helperImport = name => new URL(`./helpers/${name}`, import.meta.url).href;
+const assertFileUrlSpecifier = specifier => {
+  assert.equal(new URL(specifier).protocol, 'file:', `child import specifier must be a file URL, got ${specifier}`);
+  return specifier;
+};
+
+const setupFailureSource = ({ viteModule, scopeModule }) => `
+    import { createServer } from ${JSON.stringify(viteModule)};
     import { fixtureScope } from ${JSON.stringify(scopeModule)};
     try {
       await createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'error',
@@ -274,32 +277,10 @@ test('a failed setup must not leave an unconfirmed resource behind', async () =>
     await fixtureScope.close();
     console.log('SCOPE_CLOSED');
   `;
-  try {
-    const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
-      env: { ...process.env },
-      encoding: 'utf8', timeout: 60_000, windowsHide: true,
-    });
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /SETUP_FAILED: boom/);
-    assert.doesNotMatch(result.stdout, /UNEXPECTED_SETUP_SUCCESS/);
-    assert.match(result.stdout, /SCOPE_CLOSED/);
-    assert.doesNotMatch(result.stderr, /was not confirmed/u);
-  } finally { fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL); }
-});
 
-test('teardown overlapping an unsettled setup confirms nothing and still closes the started server', () => {
-  // Counter-example: teardown begins while createViteServer is unsettled. The
-  // previous verify passed immediately, so it deleted the cacheDir a starting
-  // server still needed, filed a released receipt and memoised release(); a
-  // later server.close() then never closed the native server and the bound port
-  // survived.
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-inflight-'));
-  const gate = path.join(directory, 'release-gate');
-  const fixtureModule = fileURLToPath(new URL('./helpers/vite-fixture.mjs', import.meta.url));
-  const scopeModule = fileURLToPath(new URL('./helpers/fixture-scope.mjs', import.meta.url));
-  const source = `
+const inFlightTeardownSource = ({ gate, viteModule, scopeModule }) => `
     import fs from 'node:fs';
-    import { createServer } from ${JSON.stringify(fixtureModule)};
+    import { createServer } from ${JSON.stringify(viteModule)};
     import { fixtureScope } from ${JSON.stringify(scopeModule)};
     const gate = ${JSON.stringify(gate)};
     const pending = createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'error',
@@ -321,6 +302,78 @@ test('teardown overlapping an unsettled setup confirms nothing and still closes 
     // leaked listener cannot turn this assertion into a spawnSync timeout.
     process.exit(0);
   `;
+
+test('a failed setup must not leave an unconfirmed resource behind', async () => {
+  // 反例：createViteServer 抛错时旧 verify 以 setupFailed 中毒，
+  // closeOnly 永远不确认 → destroy 跳过 → 从未启动的服务器泄漏一个
+  // pinvou-vite-* 缓存目录。
+  // 修复后：从未启动 = 无需确认 = 关闭确认通过、目录随 remove 退役。
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-setup-fail-'));
+  const source = setupFailureSource({
+    viteModule: assertFileUrlSpecifier(helperImport('vite-fixture.mjs')),
+    scopeModule: assertFileUrlSpecifier(helperImport('fixture-scope.mjs')),
+  });
+  try {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
+      env: { ...process.env },
+      encoding: 'utf8', timeout: 60_000, windowsHide: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /SETUP_FAILED: boom/);
+    assert.doesNotMatch(result.stdout, /UNEXPECTED_SETUP_SUCCESS/);
+    assert.match(result.stdout, /SCOPE_CLOSED/);
+    assert.doesNotMatch(result.stderr, /was not confirmed/u);
+  } finally { fs.rmSync(directory, OWNED_DIRECTORY_REMOVAL); }
+});
+
+test('generated child sources import helper modules through file URLs, never drive-letter paths', () => {
+  // Windows regression guard (review of 16cae390): the two child sources below
+  // used fileURLToPath() specifiers, and on Windows Node's ESM loader rejected
+  // the resulting "C:\..." specifier with ERR_UNSUPPORTED_ESM_URL_SCHEME
+  // before the child loaded anything. assertFileUrlSpecifier must reject that
+  // shape on every platform for this pin to hold on macOS, where a bare
+  // absolute path happens to load fine.
+  const sources = [
+    setupFailureSource({
+      viteModule: helperImport('vite-fixture.mjs'),
+      scopeModule: helperImport('fixture-scope.mjs'),
+    }),
+    inFlightTeardownSource({
+      gate: path.join(os.tmpdir(), 'pinvou-vite-specifier-gate'),
+      viteModule: helperImport('vite-fixture.mjs'),
+      scopeModule: helperImport('fixture-scope.mjs'),
+    }),
+  ];
+  for (const source of sources) {
+    for (const name of ['vite-fixture.mjs', 'fixture-scope.mjs']) {
+      const specifier = helperImport(name);
+      assert.ok(source.includes(`from ${JSON.stringify(specifier)}`), `child source must import ${name} via its URL specifier`);
+      assertFileUrlSpecifier(specifier);
+    }
+  }
+  // The exact pre-fix shape: a drive-letter filesystem path parses with a
+  // non-file scheme (or throws), never file:.
+  const driveLetter = process.platform === 'win32'
+    ? fileURLToPath(helperImport('vite-fixture.mjs'))
+    : `C:${fileURLToPath(helperImport('vite-fixture.mjs'))}`;
+  let rejected;
+  try { rejected = new URL(driveLetter).protocol !== 'file:'; } catch { rejected = true; }
+  assert.ok(rejected, 'a drive-letter path must not pass the file-URL specifier check');
+});
+
+test('teardown overlapping an unsettled setup confirms nothing and still closes the started server', () => {
+  // Counter-example: teardown begins while createViteServer is unsettled. The
+  // previous verify passed immediately, so it deleted the cacheDir a starting
+  // server still needed, filed a released receipt and memoised release(); a
+  // later server.close() then never closed the native server and the bound port
+  // survived.
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-inflight-'));
+  const gate = path.join(directory, 'release-gate');
+  const source = inFlightTeardownSource({
+    gate,
+    viteModule: assertFileUrlSpecifier(helperImport('vite-fixture.mjs')),
+    scopeModule: assertFileUrlSpecifier(helperImport('fixture-scope.mjs')),
+  });
   try {
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
       env: { ...process.env },
