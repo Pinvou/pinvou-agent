@@ -510,6 +510,55 @@ class CommunityLiveLoopContainmentTests(unittest.TestCase):
         for row in rows:
             self.assertEqual(row["status"], "host_error")
 
+    def test_inflated_model_home_settings_fail_stopped_capped_before_model_spend(self):
+        # N9 P2-B: home is bound writable into the trial sandbox, so a model
+        # can inflate its own settings.json; the resume refresh must read it
+        # through the trusted-size capped reader and fail closed with a named
+        # error before any model spend, not pull unbounded bytes into memory.
+        report = {"status": "completed", "assistant_text": "ok", "tool_events": [], "usage": None}
+        spawn_attempts = []
+
+        def on_process(_args):
+            spawn_attempts.append(1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            workdir = Path(directory)
+            rows, _text, _args = self._run_driver(json.dumps(report), case_name="consult",
+                                                  workdir=workdir)
+            self.assertEqual(len(rows), 2)
+            settings_paths = sorted(workdir.glob("out/trials/*/home/settings.json"))
+            self.assertEqual(len(settings_paths), 2)
+            # Sanity: settings files inside the cap resume without a stop.
+            (workdir / "out" / "results.jsonl").unlink()
+            rows, _text, _args = self._run_driver(json.dumps(report), case_name="consult",
+                                                  workdir=workdir, on_process=on_process)
+            self.assertEqual(len(rows), 2)
+            self.assertGreaterEqual(len(spawn_attempts), 2)
+            # Inflated model-writable settings + small cap: named fail-stop.
+            # Valid JSON — only the size cap may reject it.
+            inflated = json.dumps({"advanced": {"saved_models": []},
+                                   "padding": "x" * 4096})
+            for settings_path in settings_paths:
+                settings_path.write_text(inflated, encoding="utf-8")
+            (workdir / "out" / "results.jsonl").unlink()
+            with patch.object(community_driver.sandbox, "MAX_TRIAL_FILE_BYTES", 64):
+                with self.assertRaisesRegex(
+                        ValueError,
+                        r"settings\.json: unreadable isolated settings JSON"):
+                    self._run_driver(json.dumps(report), case_name="consult",
+                                     workdir=workdir, on_process=on_process)
+            self.assertEqual(len(spawn_attempts), 2,
+                             "the capped fail-stop must happen before any model spend")
+            # Absent settings degrade to the same named fail-stop, not a raw
+            # read error.
+            for settings_path in settings_paths:
+                settings_path.unlink()
+            with self.assertRaisesRegex(
+                    ValueError,
+                    r"settings\.json: unreadable isolated settings JSON"):
+                self._run_driver(json.dumps(report), case_name="consult",
+                                 workdir=workdir)
+
 
 class ProxyDrainFollowupTests(unittest.TestCase):
     def _proxy(self):

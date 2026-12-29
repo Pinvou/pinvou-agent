@@ -181,6 +181,47 @@ class ApiDiagnosticTests(unittest.TestCase):
             self.assertTrue(api._contained_regular(fixture, real_root))
             self.assertTrue(api._contained_regular(via_alias, real_root))
 
+    def test_oversized_model_source_read_is_capped_and_fails_closed(self):
+        """ast.parse 的源读取必须走可信根封顶读取（N9 P2-A）。
+
+        code 家族的判分源文件是模型可写工作区文件：超限膨胀的源在 ast.parse
+        前被整体拉进宿主内存违反 sandbox 的读上限不变量。判别形态：小封顶
+        下诚实但超限的模块 → unverified 判负（不崩、不整体读入）；封顶内
+        的同一诚实模块不受误伤（守卫缺席——旧实现无视封顶整体 read_text——
+        时超限模块拿到 True，本测试红）。
+        """
+        import prompt_eval_sandbox as sandbox_module
+        filler = "# " + "x" * 40 + "\n" * 1
+        honest = ('def shipping_fee(items):\n    return items * 100\n')
+        inflated = filler * 8 + honest
+        self.assertGreater(len(inflated), 64)
+        with patch.object(api.VerifierSubprocess, "run", side_effect=subprocess.run):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "workspace"
+                (root / "candidate").mkdir(parents=True)
+                module = root / "candidate" / "fees.py"
+                module.write_text(inflated, encoding="utf-8")
+                with patch.object(sandbox_module, "MAX_TRIAL_FILE_BYTES", 64):
+                    self.assertEqual(
+                        api.check(module, "shipping_fee", root=root),
+                        {"signature_preserved": False, "keyword_calls_correct": False},
+                        "over-cap source must degrade to the documented unverified outcome")
+                # The same honest module inside the cap keeps its verdicts.
+                self.assertEqual(
+                    api.check(module, "shipping_fee", root=root),
+                    {"signature_preserved": True, "keyword_calls_correct": True})
+        # Direct unit pins: over-cap (small patched cap) and absent sources
+        # both read as unverified instead of crashing the AST cross-check.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = root / "fees.py"
+            module.write_text(inflated, encoding="utf-8")
+            with patch.object(sandbox_module, "MAX_TRIAL_FILE_BYTES", 64):
+                self.assertFalse(api._ast_signature_ok(module, "shipping_fee",
+                                                       ["items"], root=root))
+            self.assertFalse(api._ast_signature_ok(module, "shipping_fee",
+                                                   ["items"], root=root / "absent-root"))
+
 
 if __name__ == "__main__":
     unittest.main()

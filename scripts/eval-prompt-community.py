@@ -297,9 +297,23 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     # transport credentials without resetting the session/files.
                     if any((variant, repetition, case, turn) not in done for turn in range(len(prompts))):
                         settings_path = home / "settings.json"
+                        # home is a model-writable trial directory (sandbox
+                        # --bind): an inflated settings.json must fail closed
+                        # through the same trusted-root capped reader as every
+                        # other model-home read instead of being pulled whole
+                        # into controller memory before the cap. Absent,
+                        # symlink-rejected or over-cap reads are a named
+                        # fail-stop before any model spend (operator-owned
+                        # contract, matching the body's unreadable-settings
+                        # error shape).
+                        settings_text = sandbox.trial_file_text(root, Path("home") / "settings.json")
+                        if settings_text is None:
+                            raise ValueError(
+                                f"{settings_path}: unreadable isolated settings JSON "
+                                f"(missing, not a regular file, or over the trusted-size cap)")
                         try:
-                            config = json.loads(settings_path.read_text(encoding="utf-8"))
-                        except (OSError, ValueError, RecursionError) as exc:
+                            config = json.loads(settings_text)
+                        except (ValueError, RecursionError) as exc:
                             raise ValueError(f"{settings_path}: unreadable isolated settings JSON: {exc}") from exc
                         config["advanced"]["saved_models"] = [profile]
                         config["advanced"]["active_model_id"] = args.model_id

@@ -8,7 +8,8 @@ import random
 import subprocess
 import sys
 
-from prompt_eval_sandbox import VerifierSubprocess, safe_exists, safe_is_symlink
+from prompt_eval_sandbox import (VerifierSubprocess, safe_exists, safe_is_symlink,
+                                 trial_file_bytes)
 
 
 MARKER = "PINVOU_API_DIAGNOSTIC:"
@@ -91,7 +92,7 @@ def _expected(function, arguments):
     return CONTRACTS[function]["reference"](arguments)
 
 
-def _ast_signature_ok(source, function, parameters):
+def _ast_signature_ok(source, function, parameters, root=None):
     """Static parent-side cross-check of the child's self-reported signature.
 
     The runtime signature is observed inside the module's own process, where
@@ -106,9 +107,23 @@ def _ast_signature_ok(source, function, parameters):
     the first match let a decoy plain def vouch for a live defaulted function
     (round-e review P2-2). A source with no top-level def of that name
     (factory-built functions) cannot be cross-checked at all and is treated
-    as unverified — a conservative diagnostic, never the primary score."""
+    as unverified — a conservative diagnostic, never the primary score.
+
+    When root is supplied (the graded production path), the source is read
+    through the same trusted-size capped reader as every other model-writable
+    workspace file: a model-inflated source over the cap reads as None and
+    fails closed to the documented "unverified" outcome instead of pulling
+    unbounded bytes into host memory before ast.parse."""
     try:
-        tree = ast.parse(source.read_text(encoding="utf-8"))
+        if root is not None:
+            data = trial_file_bytes(Path(root), source.relative_to(Path(root)))
+            if data is None:
+                # Absent, symlink-rejected, or over the trusted-size cap:
+                # unverified, never a crash and never an uncapped read.
+                return False
+            tree = ast.parse(data.decode("utf-8"))
+        else:
+            tree = ast.parse(source.read_text(encoding="utf-8"))
     except (OSError, SyntaxError, ValueError, MemoryError, RecursionError):
         return False
     matches = [node for node in tree.body
@@ -174,7 +189,11 @@ def check(source, function, root=None):
     except (OSError, RuntimeError):
         return dict(failed)
     contract = CONTRACTS[function]
-    ast_ok = _ast_signature_ok(source, function, contract["parameters"])
+    # Containment (and therefore source under root) was proven above; resolve
+    # the root here so relative_to matches the resolved source even on hosts
+    # with symlinked ancestors (macOS /var -> /private/var).
+    ast_ok = _ast_signature_ok(source, function, contract["parameters"],
+                               root=Path(root).resolve() if root is not None else None)
     calls = _build_calls(function, random.Random())
     try:
         result = VerifierSubprocess.run(
