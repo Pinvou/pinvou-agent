@@ -257,7 +257,13 @@ const EXPECTED_SURFACE = {
   // literal gains a dep — count only (+2 → 340 after the main rebase).
   // finishDeletedArchive + archiveNonListSession (+2): archiveSession error/eviction helpers
   // reuse existing refreshHistoryList/applyDeletedSession/invoke deps — count only, no literal change.
-  sharedFnCount: 346,
+  // sessionRemovedStamp + isSessionRemovedSince (+2, PR #1025 review P2): the removed-session
+  // registry lives in the shared closure (applyDeletedSession records; the lanes' switchToSession
+  // pre-commit gate queries) — pure closure reads, no cluster literal gains a dep — count only.
+  // archiveEvictionOutcome (+1, PR #1025 review P2 + CI lint): the typed retention-eviction
+  // result leg shared by both archiveSession arms (sonarjs cognitive-complexity back under the
+  // limit) reuses applyDeletedSession — count only, no literal change.
+  sharedFnCount: 349,
   // PR #1040 review fixes (+4): settleModeSwitchFailure, isModeSwitchAttemptStale,
   // rememberConfirmedAskOnGuardrail, lastConfirmedAskOnGuardrail are pure base-local
   // helpers over the module-scope mode fence/confirmed-ask maps — no cluster literal

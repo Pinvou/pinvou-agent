@@ -348,7 +348,13 @@ impl SessionStore {
         Ok(plain >= MAX_SESSIONS_PER_KIND)
     }
 
-    pub(crate) fn enforce_session_retention_locked(&self) -> Result<RetentionSweepOutcome> {
+    /// Returns the sweep outcome plus the ids the destructive pass committed,
+    /// in eviction order. Callers that own a user-visible surface must relay
+    /// every committed removal (not just their own mutated id) to their
+    /// consumers; see [`Self::reconcile_retention`].
+    pub(crate) fn enforce_session_retention_locked(
+        &self,
+    ) -> Result<(RetentionSweepOutcome, Vec<String>)> {
         let sessions = self
             .list_sessions_cached()
             .context("list sessions for retention")?
@@ -366,7 +372,7 @@ impl SessionStore {
                  (the pin file is unusable, or absent after an earlier fault such as a \
                  quarantine), so evicting could delete pinned sessions"
             );
-            return Ok(RetentionSweepOutcome::Ran);
+            return Ok((RetentionSweepOutcome::Ran, Vec::new()));
         };
         // Rewind admission exclusion for destructive deletions: deleting a
         // session removes its checkpoint shadow repo and unlinks the held
@@ -422,7 +428,7 @@ impl SessionStore {
             .into_iter()
             .flatten();
         match (errors.next(), errors.next()) {
-            (None, _) => Ok(outcome),
+            (None, _) => Ok((outcome, deleted_ids)),
             (Some(single), None) => Err(single),
             (Some(first), Some(second)) => {
                 let mut message = format!(
@@ -787,8 +793,8 @@ impl SessionStore {
             .with_context(save_context)?;
         if reconcile_retention && self.claim_save_path_retention_sweep(record_is_new) {
             match self.enforce_session_retention_locked() {
-                Ok(RetentionSweepOutcome::Ran) => {}
-                Ok(RetentionSweepOutcome::SkippedAdmission) => {
+                Ok((RetentionSweepOutcome::Ran, _evicted_ids)) => {}
+                Ok((RetentionSweepOutcome::SkippedAdmission, _evicted_ids)) => {
                     // The throttle was claimed (stamp taken) but admission
                     // contention skipped every deletion; restore the "due"
                     // state so the next persist retries instead of waiting a
@@ -881,9 +887,22 @@ impl SessionStore {
     /// both locked and unlocked paths (`create_scheduled_run` already holds
     /// the guard). Failures are reported to stderr and do not fail the caller:
     /// the caller's own mutation is already durable at this point.
-    pub fn reconcile_retention(&self, event: &'static str) {
-        if let Err(error) = self.enforce_session_retention_locked() {
-            eprintln!("[sessions] retention reconciliation failed after {event}: {error:#}");
+    ///
+    /// Returns the ids the destructive pass committed, in eviction order
+    /// (empty on a skipped or failed pass): a sweep triggered by one session's
+    /// mutation can evict a DIFFERENT session, and callers that own a
+    /// user-visible surface must notify their consumers of every committed
+    /// removal, not just the mutated id (PR #1025 review P2: the GUI's
+    /// list-changed event names only the changed conversation, so the
+    /// unnotified removal kept the evicted conversation's view and buffer
+    /// alive in the mounted UI).
+    pub fn reconcile_retention(&self, event: &'static str) -> Vec<String> {
+        match self.enforce_session_retention_locked() {
+            Ok((_outcome, evicted_ids)) => evicted_ids,
+            Err(error) => {
+                eprintln!("[sessions] retention reconciliation failed after {event}: {error:#}");
+                Vec::new()
+            }
         }
     }
 
@@ -909,10 +928,15 @@ impl SessionStore {
     /// transcript back over the deletion and resurrect a session the sweep
     /// just evicted. Callers must not already hold `scheduled_mutation`
     /// (non-reentrant); no current caller does.
-    pub fn reconcile_retention_with_fresh_metadata(&self, event: &'static str) {
+    ///
+    /// Returns the ids the sweep committed, in eviction order (see
+    /// [`Self::reconcile_retention`]): a caller that changed one session's
+    /// exemption must still notify its surface of a DIFFERENT session's
+    /// removal committed by the same sweep.
+    pub fn reconcile_retention_with_fresh_metadata(&self, event: &'static str) -> Vec<String> {
         let _mutation = self.scheduled_mutation.lock();
         self.invalidate_list_cache();
-        self.reconcile_retention(event);
+        self.reconcile_retention(event)
     }
 
     pub fn reconcile_scheduled_profiles(&self) -> Result<()> {

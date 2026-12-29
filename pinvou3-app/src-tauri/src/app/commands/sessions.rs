@@ -139,17 +139,40 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Reconcile retention after a visibility mutation cleared an exemption
+/// (unpin/archive). Returns whether the MUTATED session's own record is gone
+/// (reported as `retention_evicted` on the outcome) plus every id the sweep
+/// committed, in eviction order, so the caller can notify the frontend of
+/// removals that hit OTHER conversations (PR #1025 review P2: the
+/// list-changed event names only the mutated id, so an unnotified eviction
+/// left the evicted conversation's active view and buffer open).
 async fn reconcile_session_visibility_retention(
     store: SessionStore,
     id: String,
     event: &'static str,
-) -> Result<bool, String> {
+) -> Result<(bool, Vec<String>), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        store.reconcile_retention_with_fresh_metadata(event);
-        store.durable_session_record_is_absent(&id)
+        let evicted_ids = store.reconcile_retention_with_fresh_metadata(event);
+        let mutated_evicted = store.durable_session_record_is_absent(&id);
+        (mutated_evicted, evicted_ids)
     })
     .await
     .map_err(|error| format!("retention reconciliation task failed: {error}"))
+}
+
+/// Emit the exact `delete_session` payload (`{ "id": ... }`) for every
+/// committed removal that hit a session OTHER than the one the command
+/// mutated. Desktop and Web both consume `session:deleted` through
+/// `applyDeletedSession`, which clears the correct conversation's lists,
+/// buffer, and active view. The mutated id is deliberately excluded: it is
+/// already reported through `retention_evicted` on the list-changed event /
+/// outcome, and duplicating it would double-fire the frontend cleanup for it.
+fn emit_other_retention_removals(app: &AppHandle, evicted_ids: &[String], mutated_id: &str) {
+    for evicted_id in evicted_ids {
+        if evicted_id != mutated_id {
+            emit_session_deleted_event(app, evicted_id);
+        }
+    }
 }
 
 /// Mirror the CLI's half-landed archive fallback: `set_hidden` clears the
@@ -158,22 +181,27 @@ async fn reconcile_session_visibility_retention(
 /// readable and no longer holds the id, reconcile retention on fresh metadata
 /// before returning the original error; a surviving or unreadable pin stays
 /// fail-closed (no reconciliation without a verified removal). Returns whether
-/// the reconciliation evicted the session's record.
-async fn reconcile_half_landed_archive_removal(store: SessionStore, id: String) -> bool {
+/// the reconciliation evicted the session's record, plus every OTHER id the
+/// sweep committed (same notification duty as the success path).
+async fn reconcile_half_landed_archive_removal(
+    store: SessionStore,
+    id: String,
+) -> (bool, Vec<String>) {
     tauri::async_runtime::spawn_blocking(move || {
         let Some(pins) = store.durable_pinned_sessions() else {
-            return false;
+            return (false, Vec::new());
         };
         if pins.contains(&id) {
-            return false;
+            return (false, Vec::new());
         }
-        store.reconcile_retention_with_fresh_metadata(
+        let evicted_ids = store.reconcile_retention_with_fresh_metadata(
             "archive (pin cleared, hidden persist failed)",
         );
-        store.durable_session_record_is_absent(&id)
+        let removed = store.durable_session_record_is_absent(&id);
+        (removed, evicted_ids)
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or((false, Vec::new()))
 }
 
 fn title_contains_attachment_marker(title: &str) -> bool {
@@ -1654,11 +1682,18 @@ pub async fn set_session_pinned(
         crate::platform::paths::redact_storage_prefix(&format!("set_session_pinned({id}): {e:#}"))
     })?;
     let mut retention_evicted = false;
+    let mut evicted_ids = Vec::new();
     if !pinned {
-        retention_evicted =
+        let (mutated_evicted, ids) =
             reconcile_session_visibility_retention(store.inner().clone(), id.clone(), "unpin")
                 .await?;
+        retention_evicted = mutated_evicted;
+        evicted_ids = ids;
     }
+    // The sweep may have committed removals beyond this command's own id;
+    // every one of them must reach the frontend or its conversation stays
+    // open (PR #1025 review P2).
+    emit_other_retention_removals(&app, &evicted_ids, &id);
     let action = if pinned { "pinned" } else { "unpinned" };
     emit_session_visibility_event(&app, "session:list_changed", &id, action, retention_evicted);
     Ok(SessionVisibilityOutcome {
@@ -1690,18 +1725,21 @@ pub async fn set_session_archived(
         crate::platform::paths::redact_storage_prefix(&format!("set_session_archived({id}): {e:#}"))
     });
     if let Err(error) = set_result {
-        if archived
-            && reconcile_half_landed_archive_removal(store.inner().clone(), id.clone()).await
-        {
-            // Retention evicted the record: emit `session:deleted` with the exact
-            // `delete_session` payload so the frontend removes it instead of
-            // rolling the archived entry back into `state.sessions`.
-            emit_session_deleted_event(&app, &id);
-            return Err(format!(
-                "set_session_archived({id}): hidden-sessions sidecar did not persist the change \
-                 and retention removed the session (root cause: {error}); the record no longer \
-                 exists, so there is nothing to retry"
-            ));
+        if archived {
+            let (removed, evicted_ids) =
+                reconcile_half_landed_archive_removal(store.inner().clone(), id.clone()).await;
+            emit_other_retention_removals(&app, &evicted_ids, &id);
+            if removed {
+                // Retention evicted the record: emit `session:deleted` with the exact
+                // `delete_session` payload so the frontend removes it instead of
+                // rolling the archived entry back into `state.sessions`.
+                emit_session_deleted_event(&app, &id);
+                return Err(format!(
+                    "set_session_archived({id}): hidden-sessions sidecar did not persist the change \
+                     and retention removed the session (root cause: {error}); the record no longer \
+                     exists, so there is nothing to retry"
+                ));
+            }
         }
         return Err(error);
     }
@@ -1725,9 +1763,13 @@ pub async fn set_session_archived(
                 ));
             }
         }
-        retention_evicted =
+        let (mutated_evicted, evicted_ids) =
             reconcile_session_visibility_retention(store.inner().clone(), id.clone(), "archive")
                 .await?;
+        retention_evicted = mutated_evicted;
+        // Same notification duty as unpin: the sweep's committed removals may
+        // hit conversations other than the archived one.
+        emit_other_retention_removals(&app, &evicted_ids, &id);
     }
     let action = if archived { "archived" } else { "restored" };
     emit_session_visibility_event(&app, "session:list_changed", &id, action, retention_evicted);

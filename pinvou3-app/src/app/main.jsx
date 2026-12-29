@@ -2931,7 +2931,11 @@ const App = () => {
               if (activeCodexId === id) updateActiveCodexSession(null);
               await refreshCodexSessions().catch(() => {});
             }
-            setArchiveToast(true);
+            // PR #1025 评审 P2:保留策略在归档中淘汰了会话本体时,归档行已不存在
+            // ——不发指向【已收纳】的 toast/View(那里没有该行的 Restore 入口),
+            // 改发中性的保留策略清理提示;仅真实归档保留可还原的 toast 语义。
+            if (archived === 'evicted') setSettingsToast(t.archiveRetentionRemoved);
+            else setArchiveToast(true);
           } catch (error) {
             console.warn('archive session failed', error);
             setSettingsToast(t.sessionBatchFailed(1));
@@ -3268,6 +3272,9 @@ const App = () => {
           updateActiveCodexSession(null);
         }
         if (result.succeeded > 0) setArchiveToast(true);
+        // PR #1025 评审 P2:仅剩淘汰结果时不发【已收纳】toast(行已不存在),
+        // 与单会话归档的保留策略提示同语义。
+        else if (result.evicted > 0) setSettingsToast(t.archiveRetentionRemoved);
         reportBatchFailures(result);
         return result;
       }

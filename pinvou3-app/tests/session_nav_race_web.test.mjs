@@ -1015,6 +1015,39 @@ test('web session:list_changed retention_evicted → 清理已淘汰 active 会�
   assert.equal(rt.view().activeSessionId, 'chat-b', 'non-eviction event must not clear active session');
 });
 
+// ── 删除后的在途导航（PR #1025 评审 P2：pending selection 失效，web 桥镜像）──
+
+test('web switchToSession：目标会话在导航期间被删除 → 提交前拦截，不复活已删会话', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
+  assert.equal(await rt.sessions.switchToSession('chat-other'), true);
+  // setHandler 优先于 defer：用受控 promise 挂住目标会话的分块下载。
+  let releaseChunk;
+  const chunkGate = new Promise(resolve => { releaseChunk = resolve; });
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => (
+    id === 'chat-doomed' ? chunkGate : Promise.resolve(savedWithParentTurn(id))
+  ));
+  const pending = rt.sessions.switchToSession('chat-doomed');
+  await new Promise(r => { setTimeout(r, 0); });
+  // session:deleted / 保留策略淘汰在分块下载返回前到达：列表与缓冲已清。
+  rt.emit('session:deleted', { id: 'chat-doomed' });
+  releaseChunk(chunkResponse({ metadata: { id: 'chat-doomed', title: 'D' }, artifacts: [], messages: [] }));
+  assert.equal(await pending, false, '删除后的在途导航必须在提交 active 前中止');
+  assert.equal(rt.view().activeSessionId, 'chat-other', 'pending 响应不得把已删除会话恢复为 active');
+  assert.equal(rt.view().sessionBusy['chat-doomed'], undefined, '中止的导航不得为已删会话重建缓冲');
+});
+
+test('web switchToSession：删除的是别的会话 → 无关在途选会话照常完成（逐 id 失效）', async () => {
+  const rt = bootWebBridge();
+  const chunk = rt.defer('web_access_load_session_chunk');
+  const pending = rt.sessions.switchToSession('chat-incoming');
+  await new Promise(r => { setTimeout(r, 0); });
+  rt.emit('session:deleted', { id: 'chat-doomed' });
+  chunk.resolve(chunkResponse({ metadata: { id: 'chat-incoming', title: 'I' }, artifacts: [], messages: [] }));
+  assert.equal(await pending, true, '无关在途选会话不得被别的删除作废');
+  assert.equal(rt.view().activeSessionId, 'chat-incoming');
+});
+
 test('web archiveSession（非列表会话）：confirmed eviction 事件先于 Err → 返回 true 并清理缓冲', async () => {
   const rt = bootWebBridge();
   rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
@@ -1029,7 +1062,7 @@ test('web archiveSession（非列表会话）：confirmed eviction 事件先于 
   await new Promise(r => { setTimeout(r, 0); });
   rt.emit('session:deleted', { id: 'codex-1' });
   set.reject(new Error('hidden persist failed; retention evicted'));
-  assert.equal(await pending, true, 'confirmed eviction archive outcome is already landed on disk');
+  assert.equal(await pending, 'evicted', 'confirmed eviction archive outcome is already landed on disk and is reported typed');
   assert.equal(rt.view().activeSessionId, null, '已删除会话不得留下幽灵 activeSessionId');
   assert.equal(rt.view().sessions.length, 0);
 });

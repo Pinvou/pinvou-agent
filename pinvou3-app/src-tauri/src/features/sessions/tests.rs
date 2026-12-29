@@ -12916,6 +12916,85 @@ fn visibility_change_reconcile_evicts_the_oldest_record_at_the_cap() {
     );
 }
 
+/// The fresh-metadata reconciliation must report EVERY id its sweep commits,
+/// not just prove the mutated record's absence (PR #1025 review P2): an
+/// unpin/archive that clears one session's exemption can evict a DIFFERENT
+/// oldest record, and the GUI command layer can only notify the frontend's
+/// `session:deleted` consumers about that conversation when the sweep hands
+/// the id back. Without the report the evicted conversation's active view and
+/// buffer stay open in the mounted UI while every list shows it gone.
+#[test]
+fn fresh_metadata_reconcile_reports_cross_session_eviction_ids() {
+    let (store, _g) = isolated_store();
+    let rewrite_updated_at = |store: &SessionStore, id: &str, age_minutes: i64| {
+        let path = store.manager.sessions_dir().join(format!("{id}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["metadata"]["updated_at"] = serde_json::json!(
+            (chrono::Utc::now() - chrono::Duration::minutes(age_minutes)).to_rfc3339()
+        );
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    let record_path = |id: &str| store.manager.sessions_dir().join(format!("{id}.json"));
+
+    // Same population fixture as
+    // `visibility_change_reconcile_evicts_the_oldest_record_at_the_cap`: the
+    // 500th create's own reconcile evicts filler#0, leaving 499 counted
+    // records.
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = store
+            .create_new("test-model".into(), None, std::env::temp_dir())
+            .expect("create filler");
+        filler_ids.push(session.metadata.id);
+    }
+    for (index, id) in filler_ids.iter().enumerate() {
+        rewrite_updated_at(&store, id, 600 - index as i64);
+    }
+    store.list_sessions_cached().expect("refill the cache");
+
+    // The exemption holder stays NEWEST: unpinning it must evict the actual
+    // oldest counted record — a different conversation — not the mutated one.
+    let protagonist = store
+        .create_new("/protagonist".into(), None, std::env::temp_dir())
+        .expect("create protagonist");
+    let protagonist_id = protagonist.metadata.id.clone();
+    store.set_pinned(&protagonist_id, true).expect("pin");
+    store
+        .create_new("test-model".into(), None, std::env::temp_dir())
+        .expect("refill after pin");
+    let victim = &filler_ids[1];
+    assert!(
+        record_path(victim).exists(),
+        "fixture setup: the oldest counted filler must still be present before the unpin"
+    );
+
+    store.set_pinned(&protagonist_id, false).expect("unpin");
+    let evicted_ids = store.reconcile_retention_with_fresh_metadata("unpin");
+    assert!(
+        evicted_ids.contains(victim),
+        "the sweep must report the OTHER conversation it evicted, got {evicted_ids:?}"
+    );
+    assert!(
+        !evicted_ids.contains(&protagonist_id),
+        "the mutated id is reported through retention_evicted, not the removal list: \
+         the command layer excludes it from re-emission"
+    );
+    assert_eq!(
+        evicted_ids.len(),
+        1,
+        "exactly one record crosses the cap: 499 fillers + protagonist + refill = 501 counted"
+    );
+    assert!(
+        !record_path(victim).exists(),
+        "the reported victim must actually be gone from disk"
+    );
+    assert!(
+        record_path(&protagonist_id).exists(),
+        "the freshly unpinned protagonist must survive: it is the newest record"
+    );
+}
+
 /// The GUI fresh-metadata reconciliation is serialized with every other store
 /// mutation through `scheduled_mutation`: holding the guard must block the
 /// destructive sweep (a concurrent save/delete cannot race it and resurrect a

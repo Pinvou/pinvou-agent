@@ -2241,6 +2241,9 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
   async function switchToSessionInternal(id, preserveScheduledRunContext, errorScope, options) {
     const requestToken = ++sessionSwitchRequestToken;
     settlePendingCapabilitySessionSwitch(false);
+    // PR #1025 评审 P2:导航开始时的删除登记版本,提交前判定目标是否在导航
+    // 期间被删除(见下方 pre-commit 闸)。
+    const removalStamp = sessionRemovedStamp();
     const forceDurableLoad = !!(options && options.forceDurableLoad);
     let hydrateLiveSession = !!(options && options.hydrateLiveSession);
     if (!id) {
@@ -2341,6 +2344,12 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       reportSessionSwitchFailure(new Error(bt("sessionDataInvalid")), errorScope);
       return false;
     }
+    // PR #1025 评审 P2:导航期间会话可能被删除/保留策略淘汰(session:deleted
+    // 已清列表与缓冲),load 的在途返回仍可能带着已删数据回来。这是提交 active
+    // 前的最后一个 await 边界——按删除登记表逐 id 拦截本导航期间的删除,不报
+    // 切换失败(删除不是用户的操作错误),也不前移全局 token,无关在途选会话
+    // 照常完成;导航开始前的登记项不拦,删除后重建的同 id 会话仍可正常打开。
+    if (isSessionRemovedSince(id, removalStamp)) return false;
     raisePinvouSummonHighwater(pinvouReviews); // 验收后才抬底:被拒导航不得抬账目底(JensenChen28 审 P2)
 
     // load_session 与必要的直接会话数据均成功后，才一次性提交 active/context。
@@ -2542,6 +2551,12 @@ function applyDeletedSession(id) {
   sweepWebSessionScopedMaps(id);
   return result;
 }
+
+// 删除登记表查询:switchToSessionInternal 的在途导航用它逐 id 拦截「导航开始
+// 后才被删除」的目标(PR #1025 评审 P2),不前移全局导航 token,无关在途选会
+// 话不受影响;导航开始前已存在的删除登记项不拦新导航(删除后可重建同 id 会话)。
+function sessionRemovedStamp() { return pinvouSharedweb().sessionRemovedStamp(); }
+function isSessionRemovedSince(id, stamp) { return pinvouSharedweb().isSessionRemovedSince(id, stamp); }
 
 function onSessionDeleted(listener) { return pinvouSharedweb().onSessionDeleted(listener); }
 

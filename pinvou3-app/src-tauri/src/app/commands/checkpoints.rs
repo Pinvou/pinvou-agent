@@ -1037,7 +1037,14 @@ pub async fn undo_last_rewind(
     if let Some(error) = join_error {
         return Err(error);
     }
-    let restore_result = restore_result.expect("join error handled above");
+    let Some(restore_result) = restore_result else {
+        // Unreachable: join failure already early-returned above with the
+        // guard still owned by the failed task, so `restore_result` can only
+        // be None together with `join_error`. Defensively fail closed instead
+        // of panicking (clippy::expect_used is a warn that the production
+        // leg's -D warnings hard gate would fail on).
+        return Err("恢复对话任务失败: join 结果缺失".to_string());
+    };
     let restored_messages = restore_result.map_err(|error| {
         // 区分可重试与条件已破（评审 M7）：revision/turn 数不匹配（「不可反悔」）
         // 时重试必然再败，如实告知记录仍在、需人工处理，不把用户引向无效重试；
