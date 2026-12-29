@@ -6,6 +6,7 @@
 //!
 //! [`ingest`]: super::ingest
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE;
@@ -45,10 +46,12 @@ pub(super) fn ingest_archive(
 
     // Precheck: intercept zip bombs with a 7z listing before extracting, and
     // keep the non-directory member count for the post-extraction cross-check.
-    let list_stats = match archive_list_stats(path) {
-        Ok(stats) => {
-            check_archive_limits(byte_size, stats.entries, stats.total_bytes)?;
-            stats
+    // The listing also provides the rename evidence for the post-extraction
+    // metadata filter (see ArchiveListing).
+    let listing = match archive_listing(path) {
+        Ok(listing) => {
+            check_archive_limits(byte_size, listing.stats.entries, listing.stats.total_bytes)?;
+            listing
         }
         Err(e) if e == ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE => {
             return Err(AttachmentLimitViolation::ArchiveExpandedTooLarge {
@@ -141,12 +144,14 @@ pub(super) fn ingest_archive(
     // Well-known desktop metadata never carries user documents; skipping it
     // before `ingest` avoids spawning pandoc/LibreOffice on AppleDouble stubs.
     // Other unsupported binary members still go through `ingest` and remain
-    // incomplete when their content cannot be represented.
+    // incomplete when their content cannot be represented. Classification is
+    // evidence-checked against the listing so only genuine `-aou` rename
+    // products are dropped, never stored numbered members.
     let files: Vec<PathBuf> = files
         .into_iter()
         .filter(|file| {
             let rel = file.strip_prefix(&canonical_tmpdir).unwrap_or(file);
-            !is_archive_metadata_path(rel)
+            !is_archive_metadata_path(rel, &listing.file_leaf_names)
         })
         .collect();
 
@@ -182,9 +187,10 @@ pub(super) fn ingest_archive(
     // 到时，汇总必须如实携带「预检列出 X 个，实际收集 0 个」的失配 warning
     // （extraction_incomplete），而不是把真实成员的存在覆盖成「压缩包为空」
     // ——后者的语义只属于真空列表（条目为 0 或全部是目录/元数据成员）。
-    let expected_files = list_stats
+    let expected_files = listing
+        .stats
         .file_entries
-        .saturating_sub(list_stats.metadata_file_entries);
+        .saturating_sub(listing.stats.metadata_file_entries);
     if sections.is_empty() && expected_files == 0 {
         return Ok(mk_err("压缩包为空或无可识别文件".into()));
     }
@@ -401,16 +407,32 @@ fn apply_archive_collection_limits(
     }
 }
 
-fn is_archive_metadata_path(path: &Path) -> bool {
+fn is_archive_metadata_path(path: &Path, listing_leaf_names: &BTreeSet<String>) -> bool {
     let text = path.to_string_lossy();
-    is_archive_metadata_member_name(&text)
+    is_archive_metadata_member_name(&text, listing_leaf_names)
 }
 
-fn is_archive_metadata_member_name(path: &str) -> bool {
+/// Classify an extracted member as desktop metadata. Plain known-leaf names
+/// (`desktop.ini`, `Thumbs.db`, `.DS_Store`, AppleDouble `._*`) always match.
+/// A `_<digits>` suffix matches only as a genuine `-aou` rename product: the
+/// derived original must be a listed member while the numbered name itself is
+/// not (rename products exist only on disk, never in the listing). Archives
+/// legitimately store numbered members such as `desktop_2026.ini`, and
+/// dropping them here would silently lose ordinary content.
+fn is_archive_metadata_member_name(path: &str, listing_leaf_names: &BTreeSet<String>) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    is_archive_metadata_leaf_name(name)
-        || numeric_duplicate_original_names(name)
-            .any(|candidate| is_archive_metadata_leaf_name(&candidate))
+    if is_archive_metadata_leaf_name(name) {
+        return true;
+    }
+    if listing_leaf_names.contains(&name.to_ascii_lowercase()) {
+        // The archive really stores this numbered name, so it was not
+        // manufactured by `-aou` and must keep its content.
+        return false;
+    }
+    numeric_duplicate_original_names(name).any(|candidate| {
+        is_archive_metadata_leaf_name(&candidate)
+            && listing_leaf_names.contains(&candidate.to_ascii_lowercase())
+    })
 }
 
 fn is_archive_metadata_leaf_name(name: &str) -> bool {
@@ -422,8 +444,10 @@ fn is_archive_metadata_leaf_name(name: &str) -> bool {
 
 /// Derive the pre-`-aou` names for a member auto-renamed with a `_<digits>`
 /// suffix. `7z x -aou` renames a duplicate `Thumbs.db` to `Thumbs_1.db` and a
-/// duplicate dotfile `.DS_Store` to `.DS_Store_1`; recognize both shapes so
-/// listing metadata counts and post-extraction filtering stay consistent.
+/// duplicate dotfile `.DS_Store` to `.DS_Store_1`; recognize both shapes.
+/// Callers must confirm a candidate against the listing before treating a
+/// member as renamed: a suffix alone also occurs on ordinary stored members
+/// (`desktop_2026.ini`, a copy of `report_1.txt`).
 fn numeric_duplicate_original_names(name: &str) -> impl Iterator<Item = String> {
     let mut candidates = Vec::with_capacity(2);
     if let Some(stripped) = strip_numeric_duplicate_suffix(name) {
@@ -477,10 +501,25 @@ struct ArchiveListStats {
     entries: usize,
     /// Number of non-directory file entries (including desktop metadata).
     file_entries: usize,
-    /// Non-directory file entries recognized as desktop metadata and skipped
-    /// after extraction, excluded from the post-extraction count check.
+    /// Non-directory file entries recognized as desktop metadata by their
+    /// stored plain leaf name, excluded from the post-extraction count
+    /// check. Stored numbered members (`desktop_2026.ini`) are ordinary
+    /// files and stay counted as expected content; `-aou` rename products
+    /// never appear in a listing, so no numeric rule applies at this stage.
     metadata_file_entries: usize,
     total_bytes: u64,
+}
+
+/// A parsed `7z l -slt -ba` listing: the statistics plus the rename-evidence
+/// context for the post-extraction filter. Listing members are stored names,
+/// so the lowercased leaf names collected here are exactly the evidence that
+/// distinguishes a manufactured `-aou` rename product (original listed,
+/// numbered name not listed) from an ordinary stored numbered member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveListing {
+    stats: ArchiveListStats,
+    /// Lowercased leaf names of all non-directory file members.
+    file_leaf_names: BTreeSet<String>,
 }
 
 /// Entry statistics from `7z l -slt -ba`, used for the pre-extraction bomb
@@ -488,7 +527,7 @@ struct ArchiveListStats {
 /// `-ba` suppresses the archive header, comment block, and `----------`
 /// separator, so a ZIP comment can neither add nor hide member records.
 /// 带 kill-tree 超时兜底：列目录是短命令，卡死即按超时失败。
-fn archive_list_stats(path: &Path) -> Result<ArchiveListStats, String> {
+fn archive_listing(path: &Path) -> Result<ArchiveListing, String> {
     let mut command = archive_tool_command();
     command.arg("l").arg("-slt").arg("-ba").arg(path);
     let out = crate::platform::process::output_with_timeout_and_kill_tree(
@@ -500,7 +539,7 @@ fn archive_list_stats(path: &Path) -> Result<ArchiveListStats, String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    parse_archive_list_stats(&text)
+    parse_archive_listing(&text)
 }
 
 /// 把 `7z l` 的平台层错误映射成面向用户的拒绝原因。列表输出本身越过
@@ -531,7 +570,7 @@ fn map_archive_list_error(error: String) -> String {
     }
 }
 
-fn parse_archive_list_stats(text: &str) -> Result<ArchiveListStats, String> {
+fn parse_archive_listing(text: &str) -> Result<ArchiveListing, String> {
     let lines: Vec<&str> = text.lines().collect();
     // `-ba` output is member blocks only (no header/comment/separator). If a
     // legacy listing still carries a separator, ignore everything through the
@@ -555,6 +594,23 @@ fn parse_archive_list_stats(text: &str) -> Result<ArchiveListStats, String> {
         blocks.push(current);
     }
 
+    // Rename evidence first: `-aou` renames only on collision with a member
+    // this same archive already extracted into the fresh temp dir, so the
+    // derived original of a manufactured copy must itself be listed. Listing
+    // members are stored names, and rename products never appear among them.
+    let mut file_leaf_names = BTreeSet::new();
+    for block in &blocks {
+        if let Some(member_path) = block.first().and_then(|line| line.strip_prefix("Path = "))
+            && !archive_list_block_is_dir(block)
+        {
+            let leaf = member_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(member_path);
+            file_leaf_names.insert(leaf.to_ascii_lowercase());
+        }
+    }
+
     let mut entries = 0_usize;
     let mut file_entries = 0_usize;
     let mut metadata_file_entries = 0_usize;
@@ -572,7 +628,14 @@ fn parse_archive_list_stats(text: &str) -> Result<ArchiveListStats, String> {
             continue;
         }
         file_entries += 1;
-        if is_archive_metadata_member_name(member_path) {
+        // Stored names classify by their plain leaf only: a `_<digits>`
+        // suffix never justifies metadata counting here (see
+        // ArchiveListStats::metadata_file_entries).
+        let member_leaf = member_path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(member_path);
+        if is_archive_metadata_leaf_name(member_leaf) {
             metadata_file_entries += 1;
         }
         if let Some(value) = block
@@ -603,11 +666,14 @@ fn parse_archive_list_stats(text: &str) -> Result<ArchiveListStats, String> {
     if entries == 0 && !text.trim().is_empty() {
         return Err("7z 列表格式无法识别：未找到成员记录".into());
     }
-    Ok(ArchiveListStats {
-        entries,
-        file_entries,
-        metadata_file_entries,
-        total_bytes,
+    Ok(ArchiveListing {
+        stats: ArchiveListStats {
+            entries,
+            file_entries,
+            metadata_file_entries,
+            total_bytes,
+        },
+        file_leaf_names,
     })
 }
 
@@ -870,13 +936,13 @@ mod tests {
         );
 
         assert_eq!(
-            parse_archive_list_stats(&listing),
+            parse_archive_listing(&listing),
             Err(ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string())
         );
 
         let unrepresentable_size = "Path = huge.bin\nSize = 18446744073709551616\n";
         assert_eq!(
-            parse_archive_list_stats(unrepresentable_size),
+            parse_archive_listing(unrepresentable_size),
             Err(ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string())
         );
     }
@@ -890,7 +956,7 @@ mod tests {
             "Path = subdir/b.txt\nFolder = -\nSize = 6\n"
         );
         assert_eq!(
-            parse_archive_list_stats(listing).unwrap(),
+            parse_archive_listing(listing).unwrap().stats,
             ArchiveListStats {
                 entries: 4,
                 file_entries: 3,
@@ -907,7 +973,7 @@ mod tests {
             "Path = b.txt\nFolder = -\nSize = 7\n"
         );
         assert_eq!(
-            parse_archive_list_stats(listing).unwrap(),
+            parse_archive_listing(listing).unwrap().stats,
             ArchiveListStats {
                 entries: 2,
                 file_entries: 2,
@@ -922,13 +988,13 @@ mod tests {
             metadata_file_entries: 0,
             total_bytes: 0,
         };
-        assert_eq!(parse_archive_list_stats("").unwrap(), empty);
-        assert_eq!(parse_archive_list_stats("  \n\n").unwrap(), empty);
+        assert_eq!(parse_archive_listing("").unwrap().stats, empty);
+        assert_eq!(parse_archive_listing("  \n\n").unwrap().stats, empty);
 
         // A non-empty listing shape without any recognized member block must
         // fail closed instead of silently zeroing the bomb precheck.
-        assert!(parse_archive_list_stats("garbage lines\nwithout member records\n").is_err());
-        assert!(parse_archive_list_stats("Pathless = x\nSize = 1\n").is_err());
+        assert!(parse_archive_listing("garbage lines\nwithout member records\n").is_err());
+        assert!(parse_archive_listing("Pathless = x\nSize = 1\n").is_err());
     }
 
     #[test]
@@ -938,7 +1004,7 @@ mod tests {
             "Path = dir\nPath = fake_dir\nFolder = +\nFolder = -\nSize = 1\nAttributes = _ -rw-r--r--\n\n",
             "Path = __MACOSX/._report.txt\nFolder = -\nSize = 2\n"
         );
-        let stats = parse_archive_list_stats(listing).unwrap();
+        let stats = parse_archive_listing(listing).unwrap().stats;
         assert_eq!(stats.entries, 2, "{stats:?}");
         assert_eq!(stats.file_entries, 2, "{stats:?}");
         assert_eq!(stats.metadata_file_entries, 1, "{stats:?}");
@@ -954,35 +1020,56 @@ mod tests {
             "Path = first.txt\nFolder = -\nSize = 1000\n\n",
             "Path = second.txt\nFolder = -\nSize = 5\n"
         );
-        let stats = parse_archive_list_stats(listing).unwrap();
+        let stats = parse_archive_listing(listing).unwrap().stats;
         assert_eq!(stats.entries, 2, "{stats:?}");
         assert_eq!(stats.file_entries, 2, "{stats:?}");
         assert_eq!(stats.total_bytes, 1005, "{stats:?}");
         assert!(
             check_archive_limits(2048, stats.entries, stats.total_bytes).is_ok(),
-            "the full expanded bytes must be visible to the precheck"
+            "the large first member must be visible to check_archive_limits"
         );
     }
 
     #[test]
-    fn archive_list_stats_counts_duplicate_metadata_renames() {
+    fn archive_list_stats_keeps_stored_numbered_members_out_of_metadata() {
+        // Listing members are stored names: `-aou` rename products never
+        // appear in a listing, so a `_<digits>` suffix never justifies
+        // metadata counting at this stage. An ordinary `desktop_2026.ini`
+        // stays expected content (P2 regression pin) and only plain known
+        // leaves (.DS_Store here) are excluded from the expected count.
         let listing = concat!(
             "Path = report.txt\nFolder = -\nSize = 10\n\n",
             "Path = .DS_Store\nFolder = -\nSize = 2\n\n",
             "Path = .DS_Store_1\nFolder = -\nSize = 2\n\n",
             "Path = Thumbs_1.db\nFolder = -\nSize = 3\n\n",
-            "Path = desktop_2.ini\nFolder = -\nSize = 4\n\n",
+            "Path = desktop_2026.ini\nFolder = -\nSize = 4\n\n",
             "Path = __MACOSX/real.txt\nFolder = -\nSize = 5\n"
         );
-        let stats = parse_archive_list_stats(listing).unwrap();
+        let parsed = parse_archive_listing(listing).unwrap();
+        let stats = &parsed.stats;
         assert_eq!(stats.entries, 6, "{stats:?}");
         assert_eq!(stats.file_entries, 6, "{stats:?}");
-        assert_eq!(stats.metadata_file_entries, 4, "{stats:?}");
+        assert_eq!(stats.metadata_file_entries, 1, "{stats:?}");
         assert_eq!(stats.total_bytes, 26, "{stats:?}");
+        for leaf in [
+            "report.txt",
+            ".ds_store",
+            ".ds_store_1",
+            "thumbs_1.db",
+            "desktop_2026.ini",
+            "real.txt",
+        ] {
+            assert!(
+                parsed.file_leaf_names.contains(leaf),
+                "rename evidence must cover {leaf}: {parsed:?}"
+            );
+        }
     }
 
     #[test]
     fn archive_metadata_member_names_are_recognized() {
+        // Plain metadata leaves need no listing evidence.
+        let no_listing = BTreeSet::new();
         for path in [
             ".DS_Store",
             "sub/.DS_Store",
@@ -990,16 +1077,48 @@ mod tests {
             "sub/._notes.txt",
             "Thumbs.db",
             "sub/DESKTOP.INI",
+            "__MACOSX/._report_1.txt",
+        ] {
+            assert!(is_archive_metadata_member_name(path, &no_listing), "{path}");
+        }
+        // A `_<digits>` name is a manufactured `-aou` rename product only
+        // when the derived original is a listed member and the numbered name
+        // itself is not: stored numbered members are ordinary files and must
+        // never be dropped as metadata (P2 regression pin).
+        let listed = BTreeSet::from([
+            ".ds_store".to_string(),
+            "thumbs.db".to_string(),
+            "desktop.ini".to_string(),
+        ]);
+        for path in [
             ".DS_Store_1",
             "sub/.DS_Store_2",
             "Thumbs_1.db",
             "sub/Thumbs_12.db",
             "desktop_1.ini",
             "sub/DESKTOP_2.INI",
-            "__MACOSX/._report_1.txt",
         ] {
-            assert!(is_archive_metadata_member_name(path), "{path}");
+            assert!(is_archive_metadata_member_name(path, &listed), "{path}");
+            assert!(
+                !is_archive_metadata_member_name(path, &no_listing),
+                "without the original member in the listing, {path} is an ordinary file"
+            );
         }
+        // Even with the original metadata name listed alongside, a numbered
+        // member that the archive itself stores keeps its content; only the
+        // unlisted on-disk copy shape (duplicate `desktop.ini` renamed by
+        // `-aou`) is dropped.
+        let listed_with_stored_numbered =
+            BTreeSet::from(["desktop.ini".to_string(), "desktop_2026.ini".to_string()]);
+        assert!(!is_archive_metadata_member_name(
+            "desktop_2026.ini",
+            &listed_with_stored_numbered
+        ));
+        assert!(is_archive_metadata_member_name(
+            "desktop_1.ini",
+            &listed_with_stored_numbered
+        ));
+
         for path in [
             "__MACOSX",
             "__MACOSX/real.txt",
@@ -1012,7 +1131,11 @@ mod tests {
             "desktop_1.txt",
             "report_1.txt",
         ] {
-            assert!(!is_archive_metadata_member_name(path), "{path}");
+            assert!(!is_archive_metadata_member_name(path, &listed), "{path}");
+            assert!(
+                !is_archive_metadata_member_name(path, &no_listing),
+                "{path}"
+            );
         }
     }
 
@@ -1835,7 +1958,7 @@ mod tests {
             .expect("start Python for spoof zip");
         assert!(out.status.success());
 
-        let stats = archive_list_stats(&zip).unwrap();
+        let stats = archive_listing(&zip).unwrap().stats;
         assert_eq!(stats.entries, 2, "{stats:?}");
         assert_eq!(stats.file_entries, 2, "{stats:?}");
         assert_eq!(stats.total_bytes, 10, "{stats:?}");
@@ -1871,7 +1994,7 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
 
-        let stats = archive_list_stats(&zip).unwrap();
+        let stats = archive_listing(&zip).unwrap().stats;
         assert_eq!(stats.entries, 2, "{stats:?}");
         assert_eq!(stats.file_entries, 2, "{stats:?}");
         assert_eq!(stats.total_bytes, 1005, "{stats:?}");
@@ -1926,6 +2049,67 @@ mod tests {
             assert!(
                 !markdown.contains(junk),
                 "metadata leaked: {junk}\n{markdown}"
+            );
+        }
+    }
+
+    #[test]
+    fn numbered_ini_member_is_preserved_alongside_duplicate_metadata_end_to_end() {
+        // P2 regression: an ordinary numbered text member whose name never
+        // changed (`desktop_2026.ini`) must survive both the expected count
+        // and the collected filter — dropping it made the counts agree and
+        // reported the rest complete with no warning, silently losing its
+        // content. The confirmed duplicate `desktop.ini` entries (the second
+        // one `-aou`-renamed on disk) are still skipped, and the counts stay
+        // honest on both sides.
+        if skip_unless_sevenzip() {
+            return;
+        }
+        let python = crate::platform::paths::python_command();
+        if !crate::platform::os::command_exists(&python) {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-numbered-ini-test");
+        let zip = sandbox.0.join("numbered-ini.zip");
+        let script = concat!(
+            "import sys, zipfile\n",
+            "with zipfile.ZipFile(sys.argv[1], 'w') as z:\n",
+            "    z.writestr('report.txt', 'clean report body')\n",
+            "    z.writestr('desktop_2026.ini', '[export]\\nyear=2026 real notes')\n",
+            "    z.writestr('desktop.ini', 'junk ini one')\n",
+            "    z.writestr('desktop.ini', 'junk ini two')\n"
+        );
+        let out = std::process::Command::new(&python)
+            .arg("-c")
+            .arg(script)
+            .arg(&zip)
+            .output()
+            .expect("start Python to create numbered-ini zip");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let result = ingest_test_archive(&zip);
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.unwrap();
+        assert!(markdown.contains("clean report body"), "{markdown}");
+        assert!(
+            markdown.contains("year=2026 real notes"),
+            "the independently numbered ini member must keep its content: {markdown}"
+        );
+        assert!(markdown.contains("含 2 个文件"), "{markdown}");
+        for junk in [
+            "junk ini one",
+            "junk ini two",
+            "desktop_1.ini",
+            "desktop.ini",
+        ] {
+            assert!(
+                !markdown.contains(junk),
+                "duplicate metadata must stay skipped: {junk}\n{markdown}"
             );
         }
     }
