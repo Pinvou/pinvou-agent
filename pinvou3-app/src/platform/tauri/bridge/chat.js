@@ -22,8 +22,10 @@ function pinvouSharedtauriChat() {
     const recordAuthoritySyncDiagnostic = context.recordAuthoritySyncDiagnostic || function () {};
     const authoritySyncBufferSnapshot = context.authoritySyncBufferSnapshot || function () { return {}; };
     const btBase = context.bt;
-    // Runtime marker keys live in bridge-messages.js (and web BT_TABLE); desktop
-    // BT_TABLE in bridge.js is a closed table, so fall back on undefined.
+    // Runtime marker copy has a single ESM owner (see shared runtime error
+    // messages) and is served through bridge-messages.js; the web lane keeps
+    // its own BT_TABLE. Desktop BT_TABLE in bridge.js is a closed table, so
+    // fall back on undefined.
     function bt(key) {
       const translated = btBase(key);
       if (translated !== undefined && translated !== null) return translated;

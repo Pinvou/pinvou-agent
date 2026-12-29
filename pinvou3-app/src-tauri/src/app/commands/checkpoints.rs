@@ -41,12 +41,18 @@ fn map_diff_busy_error(error: anyhow::Error) -> String {
     map_restore_busy_error(error, "读取检查点差异失败")
 }
 
-/// Turn 快照捕获结果映射（非 cfg 纯函数，供单测直接钉 busy 不被静默吞成 `Ok(None)`）：
-/// - `Ok(Some(meta))` → 返回快照 id；
-/// - `Ok(None)` → 主动跳过（超体积预算等），返回 `Ok(None)`；
-/// - `Err` 且为 `CheckpointWorkspaceBusy`（Windows 有界锁等待超时）→ 返回 **`Err`**，
-///   明确告知本轮在无回退快照保护下运行；不得按普通快照失败静默降级为 `Ok(None)`；
-/// - 其他 `Err` → 返回 `Ok(None)`，由调用方按既有 alias/普通失败分级日志降级处理。
+/// Turn snapshot capture result mapping (not a `cfg`-gated pure function, so
+/// unit tests can pin the busy arm directly instead of it being silently
+/// swallowed into `Ok(None)`):
+/// - `Ok(Some(meta))` → returns the snapshot id;
+/// - `Ok(None)` → skipped on purpose (over the volume budget, etc.), returns
+///   `Ok(None)`;
+/// - `Err` holding `CheckpointWorkspaceBusy` (bounded lock-wait timeout on
+///   Windows) → returns **`Err`**, stating explicitly that this turn runs
+///   without fallback snapshot protection; it must not be silently downgraded
+///   to `Ok(None)` like an ordinary snapshot failure;
+/// - other `Err` → returns `Ok(None)`, downgraded by the caller through the
+///   existing alias/ordinary-failure leveled logging.
 fn map_turn_snapshot_result(
     result: anyhow::Result<Option<CheckpointMeta>>,
 ) -> Result<Option<String>, String> {
@@ -62,12 +68,16 @@ fn map_turn_snapshot_result(
 
 /// Turn 开始前的影子 git checkpoint 前奏，`chat` 与 `accept_plan`（均发送真实
 /// 用户消息，与底座 era 计数 `count_user_turns` 同口径）共用。流程：执行根体积门 →
-/// turn 序号计数 → `create_checkpoint` → 失败分级处理：超预算跳过与 git alias/普通
-/// 快照失败沿用设计 §5 降级语义（记日志不阻断 turn）；`CheckpointWorkspaceBusy`
-/// 经 [`map_turn_snapshot_result`] 产出显式 `Err` 并以 `log::error!` 高声上报
-/// （不再与普通失败同路只打 `warn!` 静默吞没）。返回本轮成功登记的快照 id（或
-/// `None`）；`chat.rs`/`interaction.rs` 调用点按 `Option<String>` 契约接收该返回值，
-/// 发送失败时调用方按 id 精确作废「未成活」快照（评审 M5）。
+/// turn number counting → `create_checkpoint` → tiered failure handling:
+/// over-budget skips and git alias/ordinary snapshot failures keep the design
+/// §5 degradation semantics (log, do not block the turn);
+/// `CheckpointWorkspaceBusy` produces an explicit `Err` via
+/// [`map_turn_snapshot_result`] and is reported loudly with `log::error!`
+/// (no longer silently swallowed on the ordinary-failure `warn!` path).
+/// Returns the snapshot id registered for this turn (or `None`);
+/// `chat.rs`/`interaction.rs` call sites receive that value under the
+/// `Option<String>` contract, and on send failure invalidate exactly the
+/// "not yet alive" snapshot by id (review M5).
 pub(super) async fn create_turn_checkpoint(
     store: &SessionStore,
     session_id: &str,
@@ -120,8 +130,9 @@ pub(super) async fn create_turn_checkpoint(
     match snapshot {
         Ok(result @ Err(_)) => {
             if let Err(error) = &result {
-                // 锁等待超时由 map_turn_snapshot_result 映射为显式 Err，下方
-                // error! 上报；非 busy 失败沿用既有 alias/普通分级日志。
+                // Lock-wait timeouts are mapped by map_turn_snapshot_result
+                // into an explicit Err reported via error! below; non-busy
+                // failures keep the existing alias/ordinary leveled logging.
                 if !error.is::<checkpoints::CheckpointWorkspaceBusy>() {
                     if format!("{error:#}").contains("alias") {
                         log::error!(
@@ -137,9 +148,11 @@ pub(super) async fn create_turn_checkpoint(
             match map_turn_snapshot_result(result) {
                 Ok(id) => id,
                 Err(busy_error) => {
-                    // 显式错误对象 + error 级日志（用户/运维可在日志看到本轮无
-                    // 快照保护；不在此处返回非 Option 类型以免破坏未改动的
-                    // chat/accept_plan 调用点签名约定）。
+                    // Explicit error object plus error-level logging (users
+                    // and operators can see in the logs that this turn ran
+                    // without snapshot protection; we do not return a
+                    // non-Option type here to avoid breaking the unchanged
+                    // chat/accept_plan call-site signature contract).
                     log::error!(
                         "[pinvou3][{caller}] checkpoint busy failure surfaced sid={session_id}: {busy_error}"
                     );
@@ -456,8 +469,9 @@ pub async fn rewind_to_turn(
         // 下抢占新分支同号 turn 的对齐锚（再次回退静默恢复出被弃分支的代码）。
         // sidecar 备份先于截断落盘，其记录是可靠凭据：`turn > kept_turns` 且
         // 创建于该次回退之前的快照必属被弃分支（新分支同号快照创建于回退后）。
-        // Windows 锁冲突中止预检并提示用户稍后手动重试，避免用尚未清理的旧锚；
-        // 其他失败沿用日志降级。
+        // On Windows a lock conflict aborts the precheck and asks the user to
+        // retry manually later, so stale anchors that have not been cleaned up
+        // are never used; other failures keep the log-and-degrade path.
         match store_snapshot.rewound_turns_records(&session_id_snapshot) {
             Ok(records) => {
                 for record in records {
@@ -546,11 +560,14 @@ pub async fn rewind_to_turn(
         })
         .await
         .map_err(|error| format!("回滚检查点任务失败: {error}"))??;
-        // 恢复回执的保留清单：clean 曾会物理删除这类文件（CR 指控 A），
-        // 现已暂存后放回。日志只记数量——逐路径打印会把密钥文件的存放位置
-        // 明文带进 stderr 日志（CodeQL rust/cleartext-logging）；成功返回时
-        // keep_dir 已清理，完整路径清单仅存于 outcome 内存中、不落盘持久化，
-        // 前端 wire 形状不变。
+        // Preserved-files receipt for the restore: clean used to physically
+        // delete these files (CR allegation A); they are now staged and put
+        // back. Logs record only the count — per-path printing would leak the
+        // storage locations of secret files into stderr logs in cleartext
+        // (CodeQL rust/cleartext-logging); on successful return keep_dir has
+        // already been removed, and the full path list lives only in the
+        // in-memory outcome and is never persisted; the frontend wire shape
+        // is unchanged.
         if !outcome.preserved_secrets.is_empty() {
             eprintln!(
                 "[checkpoints] 本次回退保留了 {} 个被排除的敏感文件（已原样放回）",
@@ -799,10 +816,13 @@ pub async fn undo_last_rewind(
         })
         .await
         .map_err(|error| format!("恢复回滚点任务失败: {error}"))??;
-        // 反悔同样会把 clean 波及的敏感文件原样放回,披露不能只存在于
-        // rewind 一条路径(round-6 审;与 CLI 侧 preserved_secrets_note 的
-        // 修复同理由)。日志记数量即可——逐路径打印是 rewind 侧已按 CodeQL
-        // cleartext-logging 收掉的模式;keep_dir 成功后即删,清单不另行落盘。
+        // Undo likewise puts the sensitive files touched by clean back
+        // verbatim; the disclosure must not exist only on the rewind path
+        // (round-6 review; same rationale as the CLI-side
+        // preserved_secrets_note fix). Logging the count is enough — per-path
+        // printing is the pattern already eliminated on the rewind side per
+        // CodeQL cleartext-logging; keep_dir is removed on success and the
+        // list is never persisted.
         if !outcome.preserved_secrets.is_empty() {
             eprintln!(
                 "[checkpoints] 本次反悔保留了 {} 个被排除的敏感文件(已原样放回)",
@@ -864,8 +884,9 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// P2-8b：`CheckpointWorkspaceBusy`（Windows 有界锁等待超时）必须映射为显式
-    /// `Err` 而非 `Ok(None)`；超预算跳过与普通快照失败仍沿用既有降级语义。
+    /// P2-8b: `CheckpointWorkspaceBusy` (bounded lock-wait timeout on Windows)
+    /// must map to an explicit `Err` rather than `Ok(None)`; over-budget skips
+    /// and ordinary snapshot failures keep the existing degradation semantics.
     #[test]
     fn turn_snapshot_busy_is_surfaced_not_silently_none() {
         let busy: anyhow::Error = checkpoints::CheckpointWorkspaceBusy.into();
@@ -934,17 +955,20 @@ mod tests {
         );
     }
 
-    /// 保留敏感文件的披露在 app 两侧都是 count-only(与 CLI 侧
-    /// preserved_secrets_note 同理,CodeQL cleartext-logging):rewind 与
-    /// undo 两个调用点各恰好一次,且格式串只嵌数量、不嵌路径。CLI 侧已有
-    /// 同形针(code.rs 6418+),这里补 app 侧——回归成逐路径打印必须红。
+    /// The preserved-secrets disclosure stays count-only on the app side too
+    /// (same as the CLI-side preserved_secrets_note, per CodeQL
+    /// cleartext-logging): exactly once at each of the rewind and undo call
+    /// sites, and the format strings interpolate only the count, never paths.
+    /// The CLI side already has a matching pin (code.rs 6418+); this adds the
+    /// app-side one — regressing to per-path printing must turn this red.
     #[test]
     fn preserved_secrets_disclosures_are_count_only_and_on_both_paths() {
         let source = include_str!("checkpoints.rs");
-        // concat! 拆词防 include_str 自匹配(CLI 侧同款手法)。
+        // concat! splits the phrase so include_str cannot self-match here
+        // (same technique as the CLI side).
         let rewind_text = concat!("本次回退保留了 {} 个被排除的敏感", "文件");
         let undo_text = concat!("本次反悔保留了 {} 个被排除的敏感", "文件");
-        // 两个调用点各恰好一次:恢复(rewind)与撤销(undo)。
+        // Exactly one occurrence per call site: restore (rewind) and undo.
         assert_eq!(
             source.matches(rewind_text).count(),
             1,
@@ -955,8 +979,9 @@ mod tests {
             1,
             "undo disclosure must stay a single count-only site"
         );
-        // count-only:全文件恰好两处插值 len()(两条路径各一),回归成逐路径
-        // 打印或整清单插值必然改变计数。
+        // count-only: exactly two len() interpolations in the whole file (one
+        // per path); regressing to per-path printing or interpolating the
+        // whole list necessarily changes the count.
         assert_eq!(
             source
                 .matches(concat!("preserved_secrets", ".len()"))
@@ -971,9 +996,11 @@ mod tests {
         );
     }
 
-    // Message 由 commands prelude 重导出提供（round-11 minor 集群为
-    // save_session_messages 的 `Vec<Message>` 形参重新加回了该 re-export，
-    // 生产路径 sessions.rs 也在消费）；测试助手为与生产同源而走同一入口。
+    // Message is provided by the commands prelude re-export (the round-11
+    // minor cluster re-added that re-export for the `Vec<Message>` parameter
+    // of save_session_messages, and the production path sessions.rs consumes
+    // it too); the test helper goes through the same entry point to stay
+    // identical to production.
     use deepseek_tui::models::Message;
     // git 可用性探测与 feature 层测试共用（features/code_checkpoints 内唯一实现）。
     use checkpoints::git_available;

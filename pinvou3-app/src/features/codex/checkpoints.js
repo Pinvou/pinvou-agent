@@ -161,8 +161,8 @@ export async function reloadSessionAfterRewind({ reload, bumpTick }) {
 }
 
 /**
- * diff 预览错误文案：CHECKPOINT_BUSY 标记按 UI 语言本地化，其余错误保留
- * 原有 `String(error)` 字符串不变。
+ * Diff-preview error copy: the CHECKPOINT_BUSY marker is localized to the UI
+ * language; every other error keeps the original `String(error)` text.
  */
 export function localizeCheckpointPreviewError(error, language) {
   return localizeRuntimeErrorMessage(String(error), language);

@@ -1,4 +1,11 @@
-const COPY = {
+// Single copy owner for the stable backend runtime markers (checkpoint busy
+// and writer session-profile rejections). The zh/en/ja copy lives only here:
+// shared/bridge-messages.js (a classic script that cannot import ESM) reaches
+// this exact table through the window.PinvouRuntimeErrorMessages global
+// published below, so a wording change or a new marker never needs a parallel
+// table edit. The web lane's own BT_TABLE keeps its UI copy family per
+// existing bridge ownership.
+export const RUNTIME_ERROR_MESSAGES = {
   zh: {
     CHECKPOINT_BUSY: '检查点正在更新，请稍后再回退',
     pptx_session_profile_unavailable:
@@ -36,10 +43,21 @@ export function localizeRuntimeErrorMessage(error, language) {
       : String(error);
   const tag = String(language || 'zh-Hans').toLowerCase();
   const table = tag.startsWith('en')
-    ? COPY.en
+    ? RUNTIME_ERROR_MESSAGES.en
     : tag.startsWith('ja')
-      ? COPY.ja
-      : COPY.zh;
+      ? RUNTIME_ERROR_MESSAGES.ja
+      : RUNTIME_ERROR_MESSAGES.zh;
   const marker = MARKERS.find((key) => raw.includes(key));
   return marker ? table[marker] : raw;
+}
+
+// Classic-script consumers must not import ESM, so publish the table under a
+// stable window global when the app bundle executes. bridge-messages.js reads
+// it lazily at call time, which also keeps classic-script load order
+// irrelevant (this module is deferred and runs after the classic scripts).
+if (typeof window !== 'undefined') {
+  window.PinvouRuntimeErrorMessages = Object.freeze({
+    messages: RUNTIME_ERROR_MESSAGES,
+    localize: localizeRuntimeErrorMessage,
+  });
 }
