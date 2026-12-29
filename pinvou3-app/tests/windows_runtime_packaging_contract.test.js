@@ -286,6 +286,17 @@ assert.match(runtimeManifestContract, /\$null -eq \$Manifest\.stagedFiles/u);
 assert.match(runtimeManifestContract, /Dictionary\[string, object\]/u);
 assert.match(runtimeManifestContract, /Windows runtime lifecycle contains an extra file/u);
 assert.match(runtimeManifestContract, /Windows runtime staged file failed verification/u);
+// Missing stagedFiles entry metadata must be named by the diagnostic (entry
+// index + missing fields) instead of degrading into the generic per-file
+// verification failure, and the verification failure itself must name the
+// failed field with both sides (a size drift is not a content drift).
+assert.match(
+  runtimeManifestContract,
+  /is missing metadata: \$\(\$missingMetadata -join ', '\)/u,
+  "missing stagedFiles entry metadata must be named by the diagnostic (path/bytes/sha256)",
+);
+assert.match(runtimeManifestContract, /failed verification \(bytes: manifest/u);
+assert.match(runtimeManifestContract, /failed verification \(sha256: manifest/u);
 // Windows PowerShell 5.1 spawned under a pwsh 7 parent (CI step shells, pwsh
 // terminals) inherits pwsh's PSModulePath: Get-FileHash then raises
 // CommandNotFound and Get-Acl resolves the unloadable PowerShell 7 module,
@@ -508,6 +519,21 @@ assert.match(
   runtimeManifestHarness,
   /Assert-Throws -Name "atomic replace under a sharing reader"/u,
   "the manifest harness must prove a failed atomic replacement preserves the previous descriptor",
+);
+// The schema-1 pass-through in the harness exercises the legacy-tolerant
+// Assert-WindowsRuntimeStagedFiles* helpers; production staging and reuse
+// read the trusted manifest only through Read-CompatibleRuntimeManifest, so
+// the harness must pin that reader's schema-2 requirement behaviorally:
+// a manifest shape the legacy helpers still accept must fail closed there.
+assert.match(
+  runtimeManifestHarness,
+  /Read-CompatibleRuntimeManifest -ManifestPath \$readerManifestPath/u,
+  "the manifest harness must exercise the production manifest reader (Read-CompatibleRuntimeManifest), not only the legacy tolerant staged-files helpers",
+);
+assert.match(
+  runtimeManifestHarness,
+  /reader rejects legacy schema1/u,
+  "the manifest harness must pin that the production reader rejects the legacy schema-1 shape its helper coverage still accepts",
 );
 assert.match(initScript, /\$previousErrorActionPreference = \$ErrorActionPreference/);
 assert.match(initScript, /\$ErrorActionPreference = "Continue"/);
