@@ -825,10 +825,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // 测试连接成功后按「仅空字段」规则自动填入的端点事实;一次性小字,手动
       // 改字段或显式换模型即清除,绝不覆盖用户已填值。
       const [filledFromEndpoint, setFilledFromEndpoint] = useState(false);
-      // 逐行/批量添加后的行内结果:{ ok, text } | null——ok 决定状态行红/绿
+      // 逐行/批量添加后的行内结果:{ ok, text, addedCount? } | null——ok 决定状态行红/绿
       // (复审 M4:失败曾硬编码绿色);失败时 picker 保持打开重试,同一份提示经
-      // addNotice 透传进 picker,不再被其全屏遮罩挡住。
-      const [endpointAddResult, setEndpointAddResult] = useState(/** @type {{ ok: boolean, text: string } | null} */ (null));
+      // addNotice 透传进 picker,不再被其全屏遮罩挡住。成功通知的 addedCount
+      // (迟到刷新复审)供渲染层在读取降级期间换算刷新失败文案,见下 endpointAddNotice。
+      const [endpointAddResult, setEndpointAddResult] = useState(/** @type {{ ok: boolean, text: string, addedCount?: number } | null} */ (null));
       const [addingAllModels, setAddingAllModels] = useState(false);
       // 单行添加在飞(round-3 审 M3):state 驱动 picker 行按钮禁用,ref 同步
       // 挡同一 tick 的双击(异步 setState 在下一次渲染才可见,挡不住连击)。
@@ -997,6 +998,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // medium→high，或 openai_compatible 改到官方 deepseek 端点后档位从无到有 → 默认
       // high）。与目录选择（chooseModel / applyCatalogItem）的「重置到默认」区分：目录
       // 选择是显式换模型，手输是改字段，保留有效值更符合直觉且不会误清用户的旧选择。
+      // 两个手输入口送进来的字段必须是 JS trim 后的草稿——渲染档表的描述符
+      // （useModelReasoningTierState）与 doSave payload 都按 model.trim()/baseUrl.trim()
+      // 解析 route：JS trim 会剥掉首尾 U+FEFF BOM，而档位路由谓词内的 rustTrim 镜像
+      // 刻意保留它（对齐底座 str::trim 的 fail-closed），喂原始草稿会以与显示/保存
+      // 不同的 route 归一——地址框里一个不可见的粘贴前缀就能在保存地址不变的情况下
+      // 清掉/改写已选档位（复审：三条路径共用同一份归一草稿）。
       function renormalizeReasoningEffort(modelDescriptor) {
         setReasoningEffort(normalizeStoredReasoningEffort(modelDescriptor, reasoningEffort));
       }
@@ -1006,11 +1013,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // (review P2 follow-up @a087b1fe2): on an explicitly selected Responses
         // route, manual model-ID effort normalization must also carry
         // endpoint_mode, or normalizing as implicit chat clears a valid tier.
+        // The trim is the same invariant (see renormalizeReasoningEffort above):
+        // normalize on the JS-trimmed draft the tier table and doSave see.
         renormalizeReasoningEffort({
           preset,
-          model: value,
+          model: value.trim(),
           vendor,
-          base_url: baseUrl,
+          base_url: baseUrl.trim(),
           endpoint_mode: endpointMode,
         });
         // 手输模型 ID 是显式换模型(round-3 审 minor:此前只有目录项切换/
@@ -1026,11 +1035,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // 避免红色提示挂在已修正的 URL 上（端口框下次输入会重新校验）。
         setBaseUrlPortError(null);
         // Same here: manual base-URL edit renormalizes with endpoint_mode included.
+        // JS-trimmed draft for the same invariant (see renormalizeReasoningEffort):
+        // the tier table and the save payload resolve the route on the trimmed URL.
         renormalizeReasoningEffort({
           preset,
-          model,
+          model: model.trim(),
           vendor,
-          base_url: value,
+          base_url: value.trim(),
           endpoint_mode: endpointMode,
         });
         // base URL 变更即失效既有探测结果(复审 M5):URL A 上探到的列表绝不许
@@ -1266,7 +1277,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // 已落库:进父层「已提交未确认」簿(r3 复审刷新失败分支);链尾裁定
           // 说身份已被删(刷新尾窗内)则不入簿(复审 P2×2,见 bookSaveOutcome)。
           bookSaveOutcome(pickKeys, outcome);
-          setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(1) });
+          // 计数留在通知上(复审·迟到刷新):此刻仍挂起的更新读取若随后降级,
+          // 状态行会按下面的渲染口径换成带该计数的刷新失败文案——与批量路径同一臂。
+          setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(1), addedCount: 1 });
         } catch (e) {
           // 失败:picker 保持打开供重试,提示以 addNotice 就地透传(复审 M4)。
           setEndpointAddResult({ ok: false, text: settingsCopy.imageCapabilitySaveFailed(normalizeSaveError(e, settingsCopy.saveModelUnknownError)) });
@@ -1551,7 +1564,12 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             setEndpointPickerOpen(false);
             return;
           }
-          setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(added) });
+          // 上面的证据裁定是一次性的:此刻仍有更新的序号栅栏读取在飞,它在绿色
+          // 通知落定之后才 resolve,一旦失败(loadModels 清空显示列表)名单就会
+          // 在绿色「已添加 N」下变空。把已保存计数留在通知上,渲染层
+          // (endpointAddNotice)在读取保持降级期间把它换成刷新失败文案;
+          // 下一次健康读取再把该行翻回绿色。
+          setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(added), addedCount: added });
           setEndpointPickerOpen(false);
         } catch (e) {
           if (batchReloadAvailable) {
@@ -2025,7 +2043,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
           // 同一 provider 内换模型时重置思考深度到新模型的默认档位：K2.6 选 off 后切 K3
           // 会残留不在 K3 档位表内的 off，界面无高亮且保存仍写旧值；与 applyCatalogItem 一致。
-          setReasoningEffort(reasoningEffortForModelSwitch({ preset, model: nextModel, vendor, base_url: baseUrl, endpoint_mode: endpointMode }));
+          // base_url 同样按 JS trim 后的草稿解析（与档表/保存同口径，
+          // 见 renormalizeReasoningEffort）：不可见的粘贴前缀不该让默认档位
+          // 落在与显示/保存不同的 route 上。
+          setReasoningEffort(reasoningEffortForModelSwitch({ preset, model: nextModel, vendor, base_url: baseUrl.trim(), endpoint_mode: endpointMode }));
           // Explicit model switches also reset the manual context window and the output cap so neither leaks across models (same reset discipline as applyCatalogItem).
           setContextWindow('');
           setMaxOutput('');
@@ -2574,6 +2595,28 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           </section>
         );
       };
+      // 迟到刷新降级(复审):批量/单行成功路径对已发布证据只在关闭时检查一次;
+      // 此刻仍挂起的更新序号栅栏读取在绿色通知落定之后才 resolve,一旦降级,
+      // loadModels 会清空显示列表,名单就在绿色「已添加 N」下变空。这里的渲染
+      // 派生在读取保持降级期间把状态行换成带已保存计数的刷新失败文案(计数不丢,
+      // 复审:保留已保存数量并在迟到警告到达时呈现);下一次健康读取把该行翻回
+      // 绿色——与镜像 effect 的既有语义同源:失败读出的空列表不是权威结果,已
+      // 落库条目仍在(lastConfirmedModels 保留)。失败判定与镜像 effect 同口径:
+      // props 快照标记 OR 活体证据(覆盖 publication→commit 窗口);bridge 未提供
+      // 活体读取时只看 props。
+      const liveModelsEvidence = typeof bridge.models?.readPublishedModelsEvidence === 'function'
+        ? bridge.models.readPublishedModelsEvidence()
+        : null;
+      const modelsListReadFailed = !!(bs && bs.modelsListLoadFailed)
+        || !!(liveModelsEvidence && liveModelsEvidence.failed);
+      const endpointAddNotice = endpointAddResult && endpointAddResult.ok
+        && endpointAddResult.addedCount != null
+        && modelsListReadFailed
+        ? {
+          ok: false,
+          text: settingsCopy.addedCountReloadFailed(endpointAddResult.addedCount, settingsCopy.modelsListRefreshDegraded),
+        }
+        : endpointAddResult;
       if (initial.__new && pickerOpen) {
         return (
           <div data-testid="model-form-backdrop" className="fixed inset-0 z-[100] flex items-center justify-center bg-black/45 px-4 animate-in fade-in duration-150">
@@ -2812,11 +2855,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                       </button>
                     </div>
                   </div>
-                  {(fetchModelsMessage || endpointAddResult) && (
+                  {(fetchModelsMessage || endpointAddNotice) && (
                     // 复审 M4:添加结果按 .ok 双色显示,不再硬编码绿色;失败时
                     // picker 保持打开,同一份提示经 addNotice 在 picker 内可见。
-                    <div data-testid="model-form-fetch-lists-status" className={`px-1 mt-1.5 text-[12px] leading-4 ${fetchModelsMessage ? (fetchModelsMessage.ok ? 'text-[#137333] dark:text-[#93D5A6]' : 'text-[#FF3B30]') : (endpointAddResult.ok ? 'text-[#137333] dark:text-[#93D5A6]' : 'text-[#FF3B30]')}`}>
-                      {fetchModelsMessage ? fetchModelsMessage.message : endpointAddResult.text}
+                    // endpointAddNotice(而非 endpointAddResult):迟到刷新降级期间
+                    // 绿色成功行换成带计数的刷新失败文案(见上面的渲染派生)。
+                    <div data-testid="model-form-fetch-lists-status" className={`px-1 mt-1.5 text-[12px] leading-4 ${fetchModelsMessage ? (fetchModelsMessage.ok ? 'text-[#137333] dark:text-[#93D5A6]' : 'text-[#FF3B30]') : (endpointAddNotice.ok ? 'text-[#137333] dark:text-[#93D5A6]' : 'text-[#FF3B30]')}`}>
+                      {fetchModelsMessage ? fetchModelsMessage.message : endpointAddNotice.text}
                     </div>
                   )}
                 </section>
@@ -2892,7 +2937,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
               }
               return keys;
             })()}
-            addNotice={endpointAddResult}
+            addNotice={endpointAddNotice}
             pickBusy={pickSavingModel || savingModel || !!localAddBusyKey || addingAllModels}
             t={t}
           />

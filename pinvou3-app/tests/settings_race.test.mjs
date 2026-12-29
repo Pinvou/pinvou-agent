@@ -939,6 +939,13 @@ test('manual-edit handlers renormalize with the same complete descriptor (review
   // endpoint_mode; handleModelIdChange and handleBaseUrlChange renormalize
   // against the SAME descriptor or an explicitly selected Responses route
   // normalizes against the implicit chat route and clears a valid effort.
+  // "Same" also means the same JS-TRIMMED draft (late review): the tier hook
+  // (FEFF parity test below) and doSave resolve/persist model.trim()/
+  // baseUrl.trim(), and JS trim strips an edge U+FEFF BOM that the route
+  // predicates' rustTrim twin deliberately keeps (backend parity) — raw
+  // draft text normalized a DIFFERENT route, so an invisible leading paste
+  // character wiped or changed the stored tier while the saved address
+  // stayed the same.
   for (const handler of ['function handleModelIdChange(value) {', 'function handleBaseUrlChange(value) {']) {
     const start = settingsViewSource.indexOf(handler);
     assert.ok(start >= 0, `${handler} must stay extractable`);
@@ -949,29 +956,58 @@ test('manual-edit handlers renormalize with the same complete descriptor (review
       /renormalizeReasoningEffort\(\{[^}]*endpoint_mode: endpointMode/,
       `${handler} must pass endpoint_mode in its renormalizeReasoningEffort descriptor (same complete descriptor as the rendered tier table)`,
     );
+    assert.match(
+      body,
+      /renormalizeReasoningEffort\(\{[^}]*model: (?:value|model)\.trim\(\),/,
+      `${handler} must normalize on the JS-trimmed model draft (same caliber as the tier hook and doSave)`,
+    );
+    if (handler.startsWith('function handleModelIdChange')) {
+      assert.match(
+        body,
+        /renormalizeReasoningEffort\(\{[^}]*base_url: baseUrl\.trim\(\),/,
+        'handleModelIdChange must normalize on the JS-trimmed base_url draft (the tier hook receives baseUrl.trim())',
+      );
+    }
     if (handler.startsWith('function handleBaseUrlChange')) {
       assert.match(
         body,
-        /renormalizeReasoningEffort\(\{[^}]*base_url: value,\s*endpoint_mode: endpointMode/,
-        'handleBaseUrlChange must pass the new base_url value (not stale closure baseUrl) — kills M22',
+        /renormalizeReasoningEffort\(\{[^}]*base_url: value\.trim\(\),\s*endpoint_mode: endpointMode/,
+        'handleBaseUrlChange must pass the new JS-trimmed base_url value (not stale closure baseUrl) — kills M22',
       );
     }
   }
 
-  // Behavioral M22 pin: execute the real handler and inspect the descriptor.
+  // Behavioral M22 pin: execute the real handler and inspect the descriptor —
+  // the cross-field state joins the descriptor JS-trimmed as well.
   const handleBaseUrlSrc = extractFunctionBlock(settingsViewSource, 'function handleBaseUrlChange(value) {', 'function parseHttpUrl(');
-  const calls = [];
-  const renormalizeReasoningEffort = (descriptor) => { calls.push(descriptor); };
+  const baseUrlCalls = [];
   runExtractedWithStubs(handleBaseUrlSrc, 'handleBaseUrlChange', {
     preset: 'openai',
-    model: 'gpt-6.1-sol',
+    model: ' gpt-6.1-sol ',
     vendor: 'openai',
     endpointMode: 'responses',
-    renormalizeReasoningEffort,
-  })('new-base');
-  assert.equal(calls.length, 1, 'handleBaseUrlChange renormalizes once per edit');
-  assert.equal(calls[0].base_url, 'new-base', 'M22: renormalizeReasoningEffort must receive base_url: value');
-  assert.equal(calls[0].endpoint_mode, 'responses');
+    renormalizeReasoningEffort: (descriptor) => { baseUrlCalls.push(descriptor); },
+  })('  new-base  ');
+  assert.equal(baseUrlCalls.length, 1, 'handleBaseUrlChange renormalizes once per edit');
+  assert.equal(baseUrlCalls[0].base_url, 'new-base', 'M22: renormalizeReasoningEffort must receive the new base_url value, JS-trimmed');
+  assert.equal(baseUrlCalls[0].model, 'gpt-6.1-sol', 'the cross-field model draft joins the descriptor JS-trimmed too');
+  assert.equal(baseUrlCalls[0].endpoint_mode, 'responses');
+
+  // Behavioral late-review pin (BOM): an edge U+FEFF on a pasted value must
+  // never reach the route descriptor — the trimmed draft is what the tier
+  // table renders and what doSave persists.
+  const handleModelIdSrc = extractFunctionBlock(settingsViewSource, 'function handleModelIdChange(value) {', 'function handleBaseUrlChange(value) {');
+  const modelCalls = [];
+  runExtractedWithStubs(handleModelIdSrc, 'handleModelIdChange', {
+    preset: 'openai_compatible',
+    baseUrl: '\uFEFFhttps://api.deepseek.com',
+    vendor: '',
+    endpointMode: '',
+    renormalizeReasoningEffort: (descriptor) => { modelCalls.push(descriptor); },
+  })('\uFEFFdeepseek-chat');
+  assert.equal(modelCalls.length, 1, 'handleModelIdChange renormalizes once per edit');
+  assert.equal(modelCalls[0].model, 'deepseek-chat', 'the model draft is normalized JS-trimmed — the BOM never reaches the route');
+  assert.equal(modelCalls[0].base_url, 'https://api.deepseek.com', 'the cross-field base_url draft joins the descriptor JS-trimmed too');
 });
 
 test('normalizeSaveError executes the shipped SettingsView declaration (kills M19/M20)', () => {
@@ -1082,6 +1118,100 @@ test('form tier state hook receives the same JS-trimmed model/base URL that doSa
     settingsViewSource,
     /reasoning_effort: reasoningEffortTiers\.length > 0 \? \(reasoningEffort \|\| null\) : null,\s*\n\s*model: model\.trim\(\), base_url: baseUrl\.trim\(\),/,
     'doSave must gate reasoning_effort on the trimmed-input tiers and persist model.trim()/baseUrl.trim()',
+  );
+  assert.match(
+    settingsViewSource,
+    /reasoningEffortForModelSwitch\(\{ preset, model: nextModel, vendor, base_url: baseUrl\.trim\(\), endpoint_mode: endpointMode \}\)/,
+    'chooseModel (in-form provider switch) must reset the effort on the same JS-trimmed base_url the tier hook and doSave see',
+  );
+});
+
+test('a success notice degrades with its saved count when a late list refresh lands failed (late-refresh review)', () => {
+  // The batch/single-row close inspects the published evidence ONCE; a newer
+  // seq-fenced read still pending at that instant can resolve FAILED after
+  // the green notice — loadModels then empties the roster under it. The
+  // render-derived notice must keep the saved count and surface the refresh
+  // warning for as long as the read stays degraded (the next healthy read
+  // flips the line back to green); failure notices and count-less notices
+  // pass through untouched.
+  const start = settingsViewSource.indexOf('const liveModelsEvidence = typeof bridge.models?.readPublishedModelsEvidence');
+  assert.ok(start >= 0, 'the late-refresh derivation must stay extractable');
+  const endMarker = ': endpointAddResult;';
+  const end = settingsViewSource.indexOf(endMarker, start);
+  assert.ok(end > start, 'the derivation must end at the endpointAddNotice ternary');
+  const blockSrc = settingsViewSource.slice(start, end + endMarker.length);
+  const runDerivation = (env) => new Function(
+    'bridge', 'bs', 'endpointAddResult', 'settingsCopy',
+    `${blockSrc}\nreturn endpointAddNotice;`,
+  )(env.bridge, env.bs, env.endpointAddResult, env.settingsCopy);
+  const copy = {
+    addedCountReloadFailed: (n, error) => `Added ${n} models; refresh failed: ${error}`,
+    modelsListRefreshDegraded: 'degraded-copy',
+  };
+  const success = { ok: true, text: 'Added 2 models', addedCount: 2 };
+  const liveFailedBridge = { models: { readPublishedModelsEvidence: () => ({ failed: true, seq: 9, models: [] }) } };
+  const liveHealthyBridge = { models: { readPublishedModelsEvidence: () => ({ failed: false, seq: 9, models: [{ id: 'x' }] }) } };
+
+  const degraded = runDerivation({ bridge: liveFailedBridge, bs: {}, endpointAddResult: success, settingsCopy: copy });
+  assert.deepEqual(
+    degraded,
+    { ok: false, text: 'Added 2 models; refresh failed: degraded-copy' },
+    'a degraded read swaps the green notice for the reload-failed form KEEPING the saved count',
+  );
+  assert.strictEqual(
+    runDerivation({ bridge: liveHealthyBridge, bs: {}, endpointAddResult: success, settingsCopy: copy }),
+    success,
+    'a healthy read passes the success notice through untouched',
+  );
+  assert.deepEqual(
+    runDerivation({ bridge: { models: {} }, bs: { modelsListLoadFailed: true }, endpointAddResult: success, settingsCopy: copy }),
+    { ok: false, text: 'Added 2 models; refresh failed: degraded-copy' },
+    'the props failure flag drives the swap when the bridge has no live-evidence reader',
+  );
+  assert.strictEqual(
+    runDerivation({ bridge: { models: {} }, bs: { modelsListLoadFailed: false }, endpointAddResult: success, settingsCopy: copy }),
+    success,
+    'healthy props with no live reader keep the green notice',
+  );
+  const failureNotice = { ok: false, text: 'partial failure' };
+  assert.strictEqual(
+    runDerivation({ bridge: liveFailedBridge, bs: {}, endpointAddResult: failureNotice, settingsCopy: copy }),
+    failureNotice,
+    'an already-failing notice passes through (no double formatting)',
+  );
+  const countLessSuccess = { ok: true, text: 'Added some models' };
+  assert.strictEqual(
+    runDerivation({ bridge: liveFailedBridge, bs: {}, endpointAddResult: countLessSuccess, settingsCopy: copy }),
+    countLessSuccess,
+    'a success notice without a saved count cannot fabricate one — it passes through',
+  );
+
+  // Source pins: both success sites carry the count, and the status line (plus
+  // the picker's addNotice) render the derived notice, not the raw state.
+  assert.match(
+    settingsViewSource,
+    /setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\), addedCount: added \}\);/,
+    'the batch success must keep the saved count on the notice',
+  );
+  assert.match(
+    settingsViewSource,
+    /setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(1\), addedCount: 1 \}\);/,
+    'the single-row success must keep its count on the notice too (same late-refresh arm)',
+  );
+  assert.match(
+    settingsViewSource,
+    /endpointAddNotice\.ok \? 'text-\[#137333\] dark:text-\[#93D5A6\]' : 'text-\[#FF3B30\]'/,
+    'the status line must color from the derived notice',
+  );
+  assert.match(
+    settingsViewSource,
+    /fetchModelsMessage \? fetchModelsMessage\.message : endpointAddNotice\.text/,
+    'the status line must render the derived notice text',
+  );
+  assert.match(
+    settingsViewSource,
+    /addNotice=\{endpointAddNotice\}/,
+    'the picker must receive the derived notice so its inline line cannot stay green either',
   );
 });
 

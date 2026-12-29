@@ -378,13 +378,15 @@ assert.match(
   /const modelRef = useRef\(model\);\s*modelRef\.current = model;/,
   'the wire model must be mirrored into a render-time ref (declaration AND the render-mirror assignment) so the async resolve compares the live value — deleting the mirror line freezes the ref at mount and silently disables the fact_model comparison (runtime-covered by ⑥.5k2b/⑥.5k2c since round-4)',
 );
-// 复审 M4(添加结果的可见性):endpointAddResult 升级为 { ok, text } | null——
+// 复审 M4(添加结果的可见性):endpointAddResult 升级为 { ok, text, addedCount? } | null——
 // 失败曾是硬编码绿色,且 picker 打开时表单状态行被全屏遮罩挡住。钉四条形状:
-// 状态对象、.ok 双色三目、.text 渲染、prop 透传进 picker。
+// 状态对象、.ok 双色三目、.text 渲染、prop 透传进 picker。(迟到刷新复审:
+// 成功通知带 addedCount,状态行/picker 渲染派生的 endpointAddNotice——读取
+// 保持降级期间绿色成功行换成带计数的刷新失败文案。)
 assert.match(
   settingsViewSource,
-  /setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(1\) \}\)/,
-  'a single-row add success must record { ok: true, text } (the status line colors by .ok)',
+  /setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(1\), addedCount: 1 \}\)/,
+  'a single-row add success must record { ok: true, text, addedCount } (the status line colors by .ok; the count feeds the late-refresh degrade)',
 );
 assert.match(
   settingsViewSource,
@@ -393,18 +395,18 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /endpointAddResult\.ok \? 'text-\[#137333\] dark:text-\[#93D5A6\]' : 'text-\[#FF3B30\]'/,
+  /endpointAddNotice\.ok \? 'text-\[#137333\] dark:text-\[#93D5A6\]' : 'text-\[#FF3B30\]'/,
   'the add-result status line must color by .ok (green success / red failure), never hardcoded green',
 );
 assert.match(
   settingsViewSource,
-  /endpointAddResult\.text/,
-  'the add-result status line must render the notice text field (object shape, not a bare string)',
+  /endpointAddNotice\.text/,
+  'the add-result status line must render the derived notice text field (object shape, not a bare string)',
 );
 assert.match(
   settingsViewSource,
-  /addNotice=\{endpointAddResult\}/,
-  'the chat-line picker must receive the add notice so a failed row/batch is visible while the picker stays open',
+  /addNotice=\{endpointAddNotice\}/,
+  'the chat-line picker must receive the derived add notice so a failed row/batch is visible while the picker stays open',
 );
 // 复审 M4(提示生命周期):新一轮探测开始与关闭 picker 都必须清空添加提示,
 // 旧结果绝不跨探测/跨开关残留。
@@ -944,7 +946,7 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /grantBatchClosingFloor\(closing\.seq\);[\s\S]{0,1800}if \(rowFailures\.length > 0\) \{[\s\S]{0,1800}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*if \(reloadFailure != null\) \{[\s\S]{0,800}addedCountReloadFailed\(\s*added,[\s\S]{0,300}\}\);\s*setEndpointPickerOpen\(false\);\s*return;\s*\}\s*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\) \}\);/,
+  /grantBatchClosingFloor\(closing\.seq\);[\s\S]{0,1800}if \(rowFailures\.length > 0\) \{[\s\S]{0,1800}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*if \(reloadFailure != null\) \{[\s\S]{0,800}addedCountReloadFailed\(\s*added,[\s\S]{0,300}\}\);\s*setEndpointPickerOpen\(false\);\s*return;\s*\}\s*(?:\/\/[^\n]*\n\s*)*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\), addedCount: added \}\);/,
   'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3), and a per-row refusal must surface a PARTIAL result (landed prefix kept, picker kept open) instead of aborting the batch or reporting full success; a closing-reload failure folds into the partial reasons rather than losing the landed count, and a RELOAD-ONLY failure (every row landed, closing refresh failed) must NOT rethrow into the generic catch — it keeps the landed count and reports the refresh problem as its own distinct message (round-38 finding 9)',
 );
 assert.match(
