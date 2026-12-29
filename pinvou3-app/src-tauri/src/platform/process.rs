@@ -168,6 +168,44 @@ pub const GIT_IDENTITY_KEYS: [&str; 6] = [
     "GIT_COMMITTER_DATE",
 ];
 
+/// `PYTHON*`/`PIP_*` redirection/config-injection variables for the pip lane's
+/// child interpreters, stripped with the same doctrine as
+/// [`GIT_OVERRIDE_KEYS`]: `PYTHONPATH`/`PYTHONUSERBASE`/`PYTHONHOME` exported
+/// by the launching (development) shell redirect imports and the user-site
+/// tree to unrelated code, `PYTHONSTARTUP`/`PYTHONINSPECT` alter interpreter
+/// startup/REPL behavior, and `PIP_INDEX_URL`/`PIP_CONFIG_FILE`/
+/// `PIP_REQUIRE_VIRTUALENV`/`PIP_TARGET` override which index the install
+/// lane talks to, which config it honors, and where packages land — a probe
+/// could be false-satisfied and the install redirected from the host shell's
+/// environment. Deliberately a FIXED key list removed one by one via
+/// `env_remove` (never iterate `env::vars_os()` and delete matches — see the
+/// [`strip_git_override_env`] threading note). No `--isolated`/`-I` flag is
+/// added here: the pip lane's children (`python3 -m pip install --user`)
+/// legitimately need the user's site-packages, so isolation is env-stripping
+/// only. (The wheel lane's interpreter children go further with
+/// `-I -S -B` plus a pinned site-packages path; this lane at least strips the
+/// redirection surface.)
+pub const PYTHON_OVERRIDE_KEYS: [&str; 9] = [
+    "PYTHONPATH",
+    "PYTHONUSERBASE",
+    "PYTHONSTARTUP",
+    "PYTHONINSPECT",
+    "PYTHONHOME",
+    "PIP_INDEX_URL",
+    "PIP_CONFIG_FILE",
+    "PIP_REQUIRE_VIRTUALENV",
+    "PIP_TARGET",
+];
+
+/// Strips the [`PYTHON_OVERRIDE_KEYS`] redirection variables from a child
+/// command. Callers: the pip satisfied-probe and the pip install ladder (the
+/// two ambient-`python3` children of the marketplace connectors lane).
+pub(crate) fn strip_python_override_env(command: &mut Command) {
+    for key in PYTHON_OVERRIDE_KEYS {
+        command.env_remove(key);
+    }
+}
+
 fn is_windows_command_script(executable: &Path) -> bool {
     executable
         .extension()
@@ -1511,6 +1549,37 @@ mod tests {
                     .get_envs()
                     .any(|(name, _)| name == std::ffi::OsStr::new(key)),
                 "strip_git_override_env must not touch identity key {key}"
+            );
+        }
+    }
+
+    /// The pip lane's env isolation must translate [`PYTHON_OVERRIDE_KEYS`]
+    /// into explicit `env_remove` entries on the child Command (same
+    /// observability contract as the git strip helpers above), and must not
+    /// touch anything outside the fixed list.
+    #[test]
+    fn strip_python_override_env_removes_every_listed_key() {
+        let mut command = std::process::Command::new("python3");
+        strip_python_override_env(&mut command);
+        let removed: Vec<std::ffi::OsString> = command
+            .get_envs()
+            .filter_map(|(name, value)| value.is_none().then(|| name.to_os_string()))
+            .collect();
+        for key in PYTHON_OVERRIDE_KEYS {
+            assert!(
+                removed.iter().any(|entry| entry == key),
+                "strip_python_override_env must env_remove {key}"
+            );
+        }
+        // The fixed list is exactly the redirection surface: no adjacent
+        // benign variables (PATH, PYTHONWARNINGS behavior hint, the user's
+        // own virtualenv marker) may be swept.
+        for key in ["PATH", "VIRTUAL_ENV", "PYTHONWARNINGS", "HOME"] {
+            assert!(
+                !removed
+                    .iter()
+                    .any(|entry| entry == std::ffi::OsStr::new(key)),
+                "strip_python_override_env must not touch {key}"
             );
         }
     }

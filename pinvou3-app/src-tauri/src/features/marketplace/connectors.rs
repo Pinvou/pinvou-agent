@@ -567,6 +567,15 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
         //    不设界,挂起方式与安装梯子要防的一模一样。超时/失败按「未满足」
         //    处理,落入有界安装梯子。
         let mut probe = std::process::Command::new(python_cmd);
+        // Env isolation (same doctrine as GIT_OVERRIDE_KEYS for git children):
+        // strip the ambient PYTHON*/PIP_* redirection variables so a GUI
+        // launched from a development shell cannot false-satisfy the probe
+        // from a redirected PYTHONPATH/PYTHONUSERBASE import path. No
+        // `--isolated`/`-I` flag — the probe only reads importlib.metadata
+        // for the ambient interpreter, but the isolation stays env-stripping
+        // only for symmetry with the install ladder below (see the wheel
+        // lane's stronger `-I -S -B` children in python_dependencies).
+        crate::platform::process::strip_python_override_env(&mut probe);
         probe
             .arg("-c")
             .arg("import importlib.metadata as m, sys; [m.version(p) for p in sys.argv[1:]]")
@@ -596,6 +605,17 @@ impl<S: crate::platform::credential_store::CredentialStore> MarketplaceManager<S
                    attempt_timeout: std::time::Duration|
          -> Result<std::process::Output, String> {
             let mut cmd = std::process::Command::new(python_cmd);
+            // Same env isolation as the satisfied probe above: the install
+            // children must not inherit PYTHONPATH/PYTHONUSERBASE/
+            // PIP_INDEX_URL/PIP_CONFIG_FILE/PIP_TARGET redirection exported
+            // by the host shell, or installs could be redirected to another
+            // index/target. Deliberately no `--isolated`/`-I` flag: the
+            // `--user` ladder legitimately needs the user's site-packages,
+            // so the isolation is env-stripping only (the wheel lane's
+            // interpreter children in python_dependencies go further with
+            // `-I -S -B` plus a pinned site-packages path; this lane at
+            // least strips the redirect env).
+            crate::platform::process::strip_python_override_env(&mut cmd);
             cmd.args([
                 "-m",
                 "pip",
@@ -2122,6 +2142,10 @@ mod pip_rounds_tests {
             ),
             "the satisfied probe must run under the bounded sanitized kill-tree helper"
         );
+        assert!(
+            window.contains("crate::platform::process::strip_python_override_env(&mutprobe)"),
+            "the satisfied probe must strip the ambient PYTHON*/PIP_* override env before spawning"
+        );
         let wrapper_start = source
             .find("pub(super) fn pip_install_deps(")
             .expect("pip_install_deps entry present");
@@ -2729,6 +2753,10 @@ mod pip_rounds_tests {
                 "output_with_timeout_and_kill_tree_sanitized(cmd,attempt_timeout,&redact_pip_failure_secrets,)"
             ),
             "run must pass attempt_timeout into the sanitized bounded runner"
+        );
+        assert!(
+            run_window.contains("crate::platform::process::strip_python_override_env(&mutcmd)"),
+            "the install children must strip the ambient PYTHON*/PIP_* override env before spawning"
         );
         assert!(
             !run_window

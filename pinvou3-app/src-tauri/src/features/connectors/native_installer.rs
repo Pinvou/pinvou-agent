@@ -161,6 +161,41 @@ fn artifact_download_urls_with_prefix(prefix: Option<&str>, artifact: &Artifact)
     urls
 }
 
+/// Drop guard for the connector's `.{filename}.installing-{pid}` staging
+/// binary: removes the file on every early return after creation (write,
+/// permission-flush, old-binary removal, or rename failure), so a failed
+/// attempt no longer leaves a ≤128 MiB staging residue per try. The success
+/// path (`rename` consumed the staging path) calls
+/// [`StagingFileGuard::disarm`]. Must be declared BEFORE the staging `File`
+/// handle so Drop order is file-first — Windows cannot remove a file that
+/// still has an open handle (same convention as
+/// `platform::download::PartGuard`).
+struct StagingFileGuard {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+
+impl StagingFileGuard {
+    /// Marks success: the staging file has been `rename`d into its
+    /// destination, so Drop must not delete anything.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(error) = std::fs::remove_file(&self.path) {
+                log::warn!(
+                    "[connectors] staging binary cleanup failed (the next install's dead-pid sweep retries): {}: {error}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
 /// 安装一个锁定版本的厂家原生 CLI。
 ///
 /// 版本化布局（marketplace-unification §4）：二进制落
@@ -188,6 +223,10 @@ pub fn ensure_native_cli(name: &str) -> Result<(), String> {
     let version_dir = crate::platform::paths::assets_cli_dir(&artifact.name, &artifact.version);
     let filename = crate::platform::connector_lock::executable_name(name);
     let destination = version_dir.join(&filename);
+    // Sweep stale `.{filename}.installing-{pid}` residues from earlier failed
+    // attempts before staging our own entry (INSTALL_LOCK is held; the sweep
+    // is pid-liveness gated, see [`sweep_stale_installing_staging`]).
+    sweep_stale_installing_staging(&version_dir, &filename);
     if file_sha256_matches(&destination, &artifact.binary_sha256) {
         // 二进制已就位(hash 比对通过)时 license 必然随上次释放落过盘,不再重写,
         // 避免每次按需检查都白写一次 license 文件。
@@ -230,6 +269,12 @@ pub fn ensure_native_cli(name: &str) -> Result<(), String> {
 
     let staging = version_dir.join(format!(".{filename}.installing-{}", std::process::id()));
     let _ = fs::remove_file(&staging);
+    // Drop guard (declared BEFORE the File handle so it drops after the file
+    // is closed, see [`StagingFileGuard`]): covers every early return below.
+    let mut staging_guard = StagingFileGuard {
+        path: staging.clone(),
+        armed: true,
+    };
     let mut file = File::create(&staging).map_err(|e| format!("创建安装暂存文件失败: {e}"))?;
     file.write_all(&binary)
         .and_then(|()| file.sync_all())
@@ -240,6 +285,7 @@ pub fn ensure_native_cli(name: &str) -> Result<(), String> {
         fs::remove_file(&destination).map_err(|e| format!("替换旧连接器失败: {e}"))?;
     }
     fs::rename(&staging, &destination).map_err(|e| format!("完成连接器安装失败: {e}"))?;
+    staging_guard.disarm();
     // Once the install lands, a legacy same-name leftover turns from "the only
     // local runtime" into "a stale copy shadowing the pinned version"; reuse
     // the migration entry to remove it (the migration call at the top of this
@@ -546,6 +592,62 @@ fn read_limited(reader: &mut impl Read, max: u64) -> io::Result<Vec<u8>> {
 
 fn file_sha256_matches(path: &Path, expected: &str) -> bool {
     crate::platform::hashing::sha256_file(path).is_ok_and(|actual| actual == expected)
+}
+
+/// Name prefix `ensure_native_cli` stages a connector binary under before the
+/// atomic rename into place: `.{filename}.installing-<pid>`.
+fn installing_staging_prefix(filename: &str) -> String {
+    format!(".{filename}.installing-")
+}
+
+/// Whether `name` is a `.{filename}.installing-{pid}` staging entry with an
+/// all-digit pid. The pinned binary, license files, and every other name
+/// never match.
+fn is_installing_staging_name(name: &str, prefix: &str) -> bool {
+    match name.strip_prefix(prefix) {
+        Some(pid) => !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// Embedded pid of a staging entry name; `None` when it does not parse to a
+/// u32 (non-digit residue or u32 overflow — kept rather than guessed stale).
+fn installing_staging_process_id(name: &str, prefix: &str) -> Option<u32> {
+    name.strip_prefix(prefix)?.parse().ok()
+}
+
+/// Conservative stale-staging sweep for one version directory, called while
+/// holding INSTALL_LOCK — defense in depth alongside that lock, mirroring the
+/// wheel lane's `cleanup_stale_install_artifacts` semantics. A
+/// `.{filename}.installing-{pid}` residue is removed ONLY when its embedded
+/// `<pid>` parses to a u32 AND `process_alive(pid)` is false, so a peer
+/// process's live staging binary is never deleted out from under it. Read and
+/// removal failures are logged, never fatal: the residue is inert and the
+/// next install retries.
+fn sweep_stale_installing_staging(version_dir: &Path, filename: &str) {
+    let prefix = installing_staging_prefix(filename);
+    let Ok(entries) = fs::read_dir(version_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if !is_file || !is_installing_staging_name(&name, &prefix) {
+            continue;
+        }
+        let Some(pid) = installing_staging_process_id(&name, &prefix) else {
+            continue;
+        };
+        if crate::platform::os::process_alive(pid) {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => log::info!("[connectors] stale staging binary removed: {name}"),
+            Err(error) => log::warn!(
+                "[connectors] stale staging binary removal failed (retried on next install): {name}: {error}"
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -985,5 +1087,98 @@ mod tests {
             );
             assert!(!legacy.exists());
         });
+    }
+
+    /// Finds a PID that is definitely not alive right now (same recipe as the
+    /// wheel lane's sweep tests: scan above this process's pid, verified via
+    /// `process_alive`).
+    fn dead_pid_for_test() -> u32 {
+        let own_pid = std::process::id();
+        (own_pid.saturating_add(10_000)..own_pid.saturating_add(80_000))
+            .find(|pid| *pid != 0 && !crate::platform::os::process_alive(*pid))
+            .expect("an unused non-zero PID must exist in the test range")
+    }
+
+    /// The version-dir staging sweep reclaims a dead-pid
+    /// `.{filename}.installing-{pid}` residue but never touches a live pid's
+    /// in-flight staging file, an unparseable-overflow pid, the pinned
+    /// binary, or another pattern's names.
+    #[test]
+    fn stale_staging_sweep_respects_owner_pid_liveness() {
+        with_temp_home("pinvou3-connector-staging-sweep", || {
+            let version_dir =
+                crate::platform::paths::assets_cli_dir("wecom-cli", "0.0.0-sweep-test");
+            fs::create_dir_all(&version_dir).unwrap();
+            let live_pid = std::process::id();
+            assert!(crate::platform::os::process_alive(live_pid));
+            let dead_pid = dead_pid_for_test();
+            let prefix = installing_staging_prefix("wecom-cli");
+            let live_staging = version_dir.join(format!("{prefix}{live_pid}"));
+            let dead_staging = version_dir.join(format!("{prefix}{dead_pid}"));
+            let overflow_staging = version_dir.join(format!("{prefix}99999999999999999999"));
+            fs::write(&live_staging, b"live staging").unwrap();
+            fs::write(&dead_staging, b"dead staging").unwrap();
+            fs::write(&overflow_staging, b"overflow staging").unwrap();
+            let pinned = version_dir.join("wecom-cli");
+            fs::write(&pinned, b"pinned binary").unwrap();
+            let other_connector = version_dir.join(".dws.installing-1");
+            fs::write(&other_connector, b"other connector residue").unwrap();
+
+            sweep_stale_installing_staging(&version_dir, "wecom-cli");
+
+            assert!(
+                live_staging.is_file(),
+                "a live pid's in-flight staging file must never be deleted"
+            );
+            assert!(
+                overflow_staging.is_file(),
+                "an unparseable-overflow pid must be kept, not guessed stale"
+            );
+            assert!(pinned.is_file(), "the pinned binary must never be swept");
+            assert!(
+                other_connector.is_file(),
+                "names outside the staging pattern must never be swept"
+            );
+            assert!(
+                !dead_staging.exists(),
+                "a dead pid's staging residue must be reclaimed"
+            );
+        });
+    }
+
+    /// The staging Drop guard removes the residue on any early return after
+    /// creation; the success path's `disarm` protects the promoted file.
+    #[test]
+    fn staging_file_guard_removes_on_drop_unless_disarmed() {
+        let root = std::env::temp_dir().join(format!(
+            "pinvou3-connector-staging-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(".wecom-cli.installing-guard");
+        fs::write(&path, b"residue").unwrap();
+        {
+            let mut guard = StagingFileGuard {
+                path: path.clone(),
+                armed: true,
+            };
+            guard.disarm();
+        }
+        assert!(
+            path.is_file(),
+            "a disarmed guard must not delete the promoted file"
+        );
+        {
+            let _guard = StagingFileGuard {
+                path: path.clone(),
+                armed: true,
+            };
+        }
+        assert!(
+            !path.exists(),
+            "an armed guard must remove the staging residue on drop"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }
