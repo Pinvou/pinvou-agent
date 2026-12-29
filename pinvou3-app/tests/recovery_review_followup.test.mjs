@@ -1940,8 +1940,13 @@ test('V-P2 stream supersede check is scoped to same turn and attachments dedupe 
     assert.equal(result.lane.streamText, 'Hello');
   }
   {
+    // Locally terminated echo: normalization pins stay on the pure dedupe
+    // absorb path (round-5 P2-3: an in-flight zero-evidence echo refuses on
+    // the misaligned arm).
     const lane = createNativeLane();
-    lane.items.push({ id: 1, type: 'user', text: 'see a.png\n📎 file.png', localEchoTs: Date.now() });
+    const echoTs = Date.now();
+    lane.items.push({ id: 1, type: 'user', text: 'see a.png\n📎 file.png', localEchoTs: echoTs });
+    lane.timeline.push({ turn_id: 'ui_native_vp2', event: 'assistant_done', timestamp: echoTs + 500, status: 'Completed' });
     hydrateNativeLane(lane, { messages: [userMsg('see a.png')] }, [], { language: 'en', busy: true });
     const users = lane.items.filter(item => item.type === 'user');
     assert.equal(users.length, 1, 'decorated optimistic attachment bubble does not duplicate saved plain text');
@@ -2089,8 +2094,13 @@ test('P2-3 strict cached/persisted dedupe match also keeps the newer receipt', (
 });
 
 test('P2-2 persisted two-newline attachment separator matches the optimistic bubble', () => {
+  // Locally terminated echo: this pin targets separator normalization, so it
+  // stays on the pure dedupe absorb path (round-5 P2-3: an in-flight
+  // zero-evidence echo refuses on the misaligned arm).
   const lane = createNativeLane();
-  lane.items.push({ id: 1, type: 'user', text: 'see a.png\n📎 file.png', localEchoTs: Date.now() });
+  const echoTs = Date.now();
+  lane.items.push({ id: 1, type: 'user', text: 'see a.png\n📎 file.png', localEchoTs: echoTs });
+  lane.timeline.push({ turn_id: 'ui_native_sep', event: 'assistant_done', timestamp: echoTs + 500, status: 'Completed' });
   // chat.rs display_chat_message persists "message\n\n📎 names" while the
   // optimistic bubble joins the marker with a single newline; the separator
   // difference must not defeat sameUserBubbleText or the saved turn renders
@@ -2106,7 +2116,15 @@ test('P2-2 persisted two-newline attachment separator matches the optimistic bub
 
 function hydrateOptimisticAgainstSaved(savedText, optimisticText) {
   const lane = createNativeLane();
-  lane.items.push({ id: 1, type: 'user', text: optimisticText, localEchoTs: Date.now() });
+  const localEchoTs = Date.now();
+  lane.items.push({ id: 1, type: 'user', text: optimisticText, localEchoTs });
+  // These fixtures pin TEXT normalization parity, not absorption policy; a
+  // locally terminated echo keeps them on the pure-dedupe absorb path under
+  // the misaligned-arm evidence rule (an in-flight zero-evidence echo now
+  // refuses instead of absorbing — see the round-5 P2-3 pin).
+  lane.timeline.push({
+    turn_id: 'ui_native_norm', event: 'assistant_done', timestamp: localEchoTs + 500, status: 'Completed',
+  });
   hydrateNativeLane(lane, { messages: [userMsg(savedText)] }, [], { language: 'en', busy: true });
   return lane.items.filter(item => item.type === 'user');
 }
@@ -2259,13 +2277,75 @@ test('P4-4 failed timeline fetch falls back to the anchorless prior-terminal ref
     ['continue', 'continue', 'continue'],
     'misaligned fetched side: the in-flight repeat trails instead of folding into turn 2');
 
-  // Narrowness control: without prior terminal evidence the pure-dedupe
-  // absorb stays (the pinned P2-2 direction).
+  // Round-5 flip (P2-3): without ANY prior terminal evidence the misaligned
+  // arm used to fail open and absorb — exactly the zero-evidence lane cold
+  // remounts produce (every prior done is a hydration clone). Conservative
+  // refusal is the only sound evidence rule for a misaligned lane, so a
+  // zero-evidence in-flight echo now trails too (the locally-terminated
+  // pure-dedupe absorb stays — see the round-5 P2-3 pin).
   const control = createNativeLane();
   appendLocalUserMessage(control, 'continue');
   hydrateNativeLane(control, { messages: [userMsg('continue')] }, [], { language: 'en', busy: true });
-  assert.equal(control.items.filter(item => item.type === 'user').length, 1,
-    'control: no prior terminal evidence still absorbs');
+  assert.deepEqual(control.items.filter(item => item.type === 'user').map(item => item.text),
+    ['continue', 'continue'],
+    'control: zero-evidence in-flight echo refuses on the misaligned arm (round-5 flip)');
+});
+
+test('P2-3 misaligned refusal covers zero-evidence lanes, completed rows, and anchored lanes', async () => {
+  // Round-5 P2-3 (F1 probe A2): the misaligned-arm refusal used to require
+  // priorDoneTsList.length > 0 AND no clock anchors, failing open exactly
+  // when local terminal evidence was provably absent (canonical remounts —
+  // every prior done is a hydration clone) and on anchored+misaligned lanes
+  // (the anchor conjunct short-circuited the whole refusal). An in-flight
+  // optimistic repeat was absorbed into a provably completed older saved
+  // turn with its echo ts grafted onto that row.
+  const lane = createNativeLane();
+  appendLocalUserMessage(lane, 'continue');
+  // The timeline fetch fails (the anchored `.catch(() => [])` shape): the
+  // fetched side is empty, the saved transcript holds the older completed
+  // "continue" turn (its assistant reply is in the transcript — provably
+  // completed, not ambiguous).
+  hydrateNativeLane(lane, { messages: [userMsg('continue'), asstMsg('older reply')] }, [], { language: 'en', busy: true });
+  const users = lane.items.filter(item => item.type === 'user');
+  assert.deepEqual(users.map(item => item.text), ['continue', 'continue'],
+    'failed-fetch remount: the in-flight echo trails instead of merging into the completed saved turn');
+  assert.ok(users[1].localEchoTs != null, 'the trailing echo keeps its own echo marker');
+  assert.equal(users[0].localEchoTs == null, true, 'the completed row does not inherit the in-flight echo ts');
+
+  // Anchored + misaligned lane (round-5 P3 upgrade): an op-mapped clock
+  // anchor exists, but the fetched side is misaligned (2 fetched starts, 1
+  // hydrated user). The anchor conjunct used to skip the terminal comparison
+  // entirely and absorb the in-flight echo into the older completed row.
+  const now = Date.now();
+  const skew = 60_000;
+  const anchored = createNativeLane();
+  anchored.items.push({ id: 1, type: 'user', text: 'anchor prompt', localEchoTs: now - 60_000 });
+  anchored.timeline.push(
+    { turn_id: 'ui_native_anchor', event: 'user_start', timestamp: now - 60_000 },
+    { turn_id: 'ui_native_anchor', event: 'model_recovery', timestamp: now - 59_000,
+      model_recovery: { operation_id: 'op-anchor', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: now + 60_000 } },
+  );
+  appendLocalUserMessage(anchored, 'continue');
+  hydrateNativeLane(anchored, { messages: [userMsg('continue')] }, [
+    { turn_id: 'turn_anchor', event: 'user_start', timestamp: now - 60_000 + skew },
+    { turn_id: 'turn_anchor', event: 'model_recovery', timestamp: now - 59_000 + skew,
+      model_recovery: { operation_id: 'op-anchor', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: now + 120_000 } },
+    { turn_id: 'T_old', event: 'user_start', timestamp: now - 16_000 + skew },
+    { turn_id: 'T_old', event: 'assistant_done', timestamp: now - 11_000 + skew, status: 'Interrupted', error: 'Rate limit exceeded: old' },
+  ], { language: 'en', busy: true });
+  assert.deepEqual(anchored.items.filter(item => item.type === 'user').map(item => item.text),
+    ['continue', 'anchor prompt', 'continue'],
+    'anchored+misaligned: the in-flight echo trails instead of absorbing into the completed row'
+    + ' (the saved older row leads; the unmatched anchor bubble and the refused echo trail)');
+
+  // Narrowness control: a locally terminated echo still absorbs (the pure
+  // dedupe direction must not flip to over-strict refusal).
+  const closed = createNativeLane();
+  appendLocalUserMessage(closed, 'continue');
+  applyNativeChatEvent(closed, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+  hydrateNativeLane(closed, { messages: [userMsg('continue')] }, [], { language: 'en', busy: false });
+  assert.equal(closed.items.filter(item => item.type === 'user').length, 1,
+    'locally-terminated pure-dedupe absorb stays green');
 });
 
 test('P4-5 workspace-reference prefix turns match their optimistic bubbles', () => {
@@ -2303,8 +2383,13 @@ test('P4-7 attachment marker edge matrix keeps the strip narrow', () => {
 
   // Negative branch: a mid-line marker is body text, not a decoration — the
   // bubble must match its own row instead of collapsing into the plain row.
+  // The locally terminated echo keeps these normalization pins on the pure
+  // dedupe absorb path (round-5 P2-3: an in-flight zero-evidence echo would
+  // now refuse on the misaligned arm).
   const midLine = createNativeLane();
-  midLine.items.push({ id: 1, type: 'user', text: 'report 📎 draft one', localEchoTs: Date.now() });
+  const midEchoTs = Date.now();
+  midLine.items.push({ id: 1, type: 'user', text: 'report 📎 draft one', localEchoTs: midEchoTs });
+  midLine.timeline.push({ turn_id: 'ui_native_mid', event: 'assistant_done', timestamp: midEchoTs + 500, status: 'Completed' });
   hydrateNativeLane(midLine, { messages: [userMsg('report'), userMsg('report 📎 draft one')] }, [], { language: 'en', busy: true });
   const midUsers = midLine.items.filter(item => item.type === 'user');
   assert.equal(midUsers.length, 2, 'mid-line marker rows stay matched row for row');
@@ -2313,8 +2398,11 @@ test('P4-7 attachment marker edge matrix keeps the strip narrow', () => {
 
   // Canonical producer guard: a comma-only tail is not a producer form and
   // must not collapse a distinct turn into its plain sibling row.
+  // (Locally terminated echo — same pure-dedupe absorb path as above.)
   const guard = createNativeLane();
-  guard.items.push({ id: 1, type: 'user', text: 'msg\n📎 ,', localEchoTs: Date.now() });
+  const guardEchoTs = Date.now();
+  guard.items.push({ id: 1, type: 'user', text: 'msg\n📎 ,', localEchoTs: guardEchoTs });
+  guard.timeline.push({ turn_id: 'ui_native_guard', event: 'assistant_done', timestamp: guardEchoTs + 500, status: 'Completed' });
   hydrateNativeLane(guard, { messages: [userMsg('msg'), userMsg('msg\n📎 ,')] }, [], { language: 'en', busy: true });
   const guardUsers = guard.items.filter(item => item.type === 'user');
   assert.equal(guardUsers.length, 2, 'comma-only tail matched its own row');

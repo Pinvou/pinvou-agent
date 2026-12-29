@@ -2240,19 +2240,21 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
               if (!recoveryMerge.hasClockAnchors && !locallyTerminatedEcho(priorUser.localEchoTs)) continue;
               if (terminalTs - recoveryMerge.clockOffsetMs < priorUser.localEchoTs - 1000) continue;
             }
-          } else if (priorDoneTsList.length > 0
-            && !recoveryMerge.hasClockAnchors
-            && !locallyTerminatedEcho(priorUser.localEchoTs)) {
+          } else if (!locallyTerminatedEcho(priorUser.localEchoTs)) {
             // Misaligned fetched side (hydration/transcript count skew, or a
             // failed get_session_timeline hydrating an empty timeline): the
-            // per-row calibrated terminal comparison is unavailable, but the
-            // prior lane's own terminals still are. Mirror the aligned
-            // anchorless refusal: an in-flight echo (no local terminal at or
-            // after its time) must not fold into a same-text row while the
-            // local lane shows other, older turns already terminal — the
-            // repeat keeps trailing instead of the gate silently switching
-            // off. An echo that is locally terminated (or an anchored lane)
-            // keeps the pure-dedupe absorb.
+            // per-row calibrated terminal comparison is unavailable, and a
+            // misaligned lane has no per-row mapping, so terminal evidence is
+            // the only sound absorb rule. Refuse whenever the echo is not
+            // LOCALLY terminated (no local assistant_done at or after its
+            // time): an in-flight repeat must keep trailing instead of
+            // folding into a same-text row — including rows that are
+            // provably completed on the server (a zero-evidence lane used to
+            // fail open here: canonical remounts hold no local terminals at
+            // all because every prior done is a hydration clone, and the
+            // anchor conjunct used to short-circuit the whole refusal on
+            // anchored+misaligned lanes). A locally terminated echo keeps
+            // the pure-dedupe absorb.
             continue;
           }
         }
