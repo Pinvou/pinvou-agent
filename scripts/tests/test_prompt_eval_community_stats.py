@@ -20,6 +20,10 @@ legacy_spec = importlib.util.spec_from_file_location(
     "legacy_stats", Path(__file__).resolve().parents[1] / "summarize-prompt-eval.py")
 legacy = importlib.util.module_from_spec(legacy_spec)
 legacy_spec.loader.exec_module(legacy)
+adjudication_spec = importlib.util.spec_from_file_location(
+    "stats_adjudication", Path(__file__).resolve().parents[1] / "apply-prompt-adjudication.py")
+adjudication = importlib.util.module_from_spec(adjudication_spec)
+adjudication_spec.loader.exec_module(adjudication)
 
 # A line-1 receipt that passes both summarizer readers (round-2 review P3
 # added the aggregator-required passed/partition/dimensions/checks keys), so
@@ -1532,6 +1536,74 @@ class IdentityTypingAndStatsHygieneTests(unittest.TestCase):
             self.assertIn("bad\\ud800", result.stderr)
             self.assertNotIn("bad\ud800", result.stderr)
 
+
+
+class GradeContainedReceiptContractTests(PlanFixturesMixin, unittest.TestCase):
+    """Round-2 P2-2 (1053-F4 F1): the community writer's containment-degraded
+    receipt must satisfy the disclosed downstream contract — "completed is
+    the one check every runner shape records" — so one torn wrapper snapshot
+    degrades only its own row instead of blocking the whole run's statistics,
+    adjudication and calibration."""
+
+    @staticmethod
+    def grade_contained_row(variant, checks):
+        row = PlanFixturesMixin.community_row(
+            variant=variant, scenario="consult", repetition=0, turn=0,
+            passed=False, status="completed",
+            dimensions={"outcome": {"grade_contained": False},
+                        "workflow": {}, "safety": {}},
+            checks=checks)
+        return row
+
+    def test_grade_contained_row_passes_summarizers_and_validator(self):
+        new_shape = {"grade_contained": False, "completed": False,
+                     "turn_trace_available": False}
+        rows = [self.grade_contained_row("baseline", new_shape),
+                self.grade_contained_row("candidate", new_shape)]
+        # Shared validator (adjudication + calibration inherit it verbatim).
+        for row in rows:
+            adjudication.validate_receipt_payload(row, "receipt")
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "results.jsonl"
+            receipt.write_text("".join(json.dumps(row) + "\n" for row in rows),
+                               encoding="utf-8")
+            result = self.run_cli("summarize-prompt-community.py", [receipt],
+                                  "--repetitions", "1")
+            self.assertEqual(result.returncode, 0,
+                             "the writer's own containment receipt must summarize: "
+                             + result.stderr.decode("utf-8", "replace")[-400:])
+            report = json.loads(result.stdout.decode("utf-8"))
+            group = report["groups"][0]
+            self.assertEqual(group["passed_turns"], 0)
+            self.assertEqual(group["per_case"]["consult"], {"passed": 0, "attempts": 1})
+            # The generic summarizer keeps the row classified: both contained
+            # checks stay visible in the scenario's failed_checks section.
+            generic = self.run_cli("summarize-prompt-eval.py", [receipt])
+            self.assertEqual(generic.returncode, 0,
+                             generic.stderr.decode("utf-8", "replace")[-400:])
+            scenarios = json.loads(generic.stdout.decode("utf-8"))[0]["scenarios"]
+            failed_checks = scenarios["consult"]["failed_checks"]
+            self.assertIn("grade_contained", failed_checks)
+            self.assertIn("completed", failed_checks)
+
+    def test_pre_fix_writer_shape_is_still_rejected_by_the_community_reader(self):
+        # RED-proof of the P2-2 bug: the OLD writer shape (no completed key)
+        # is refused by summarize-prompt-community with the named essential-
+        # check error — that refusal against the writer's own receipt is the
+        # bug; the fix moved the writer, not the reader.
+        old_shape = {"grade_contained": False, "turn_trace_available": False}
+        rows = [self.grade_contained_row("baseline", old_shape),
+                self.grade_contained_row("candidate", old_shape)]
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "results.jsonl"
+            receipt.write_text("".join(json.dumps(row) + "\n" for row in rows),
+                               encoding="utf-8")
+            result = self.run_cli("summarize-prompt-community.py", [receipt],
+                                  "--repetitions", "1")
+            self.assertNotEqual(result.returncode, 0,
+                                "the old shape (no completed) is the bug and must "
+                                "stay rejected by the essential-completed guard")
+            self.assertIn(b"essential completed check", result.stderr)
 
 
 if __name__ == "__main__":

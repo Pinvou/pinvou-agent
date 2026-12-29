@@ -1718,6 +1718,10 @@ class MalformedUsageDriverTests(unittest.TestCase):
                 for row in rows:
                     self.assertFalse(row["passed"])
                     self.assertFalse(row["checks"]["grade_contained"])
+                    # Round-r2 P2-2: the containment shape must satisfy the
+                    # disclosed validator contract — completed is recorded by
+                    # every runner shape, explicitly False here.
+                    self.assertFalse(row["checks"]["completed"])
                     self.assertFalse(row["checks"]["turn_trace_available"])
                     self.assertFalse(row["dimensions"]["outcome"]["grade_contained"])
 
@@ -2446,6 +2450,7 @@ class DriverRobustnessFollowupTests(unittest.TestCase):
                              "a torn snapshot must not abort the run after model spend")
             for row in rows:
                 self.assertFalse(row["checks"]["grade_contained"])
+                self.assertFalse(row["checks"]["completed"])
                 self.assertFalse(row["passed"])
 
     def test_bash_needle_checks_keep_semantics_after_single_traversal(self):

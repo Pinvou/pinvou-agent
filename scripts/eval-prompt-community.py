@@ -448,8 +448,12 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         # 判分读取位于模型花费之后，此处崩溃会丢掉本回合回执、
                         # resume 时同一损坏快照在同一个 grade 调用上再炸——
                         # 每次续跑都重耗真实模型调用。降级为 grade_contained
-                        # 显式落账（N7/N9 复审收敛）。
-                        checks = {"grade_contained": False}
+                        # 显式落账（N7/N9 复审收敛）。checks 携带显式
+                        # completed=False：满足下游读取端「每个 runner 形态都
+                        # 记录 completed」的契约（round-2 评审 P2-2），一个撕
+                        # 裂快照只降级本行回执，不再让整份运行的汇总/裁决/校
+                        # 准被拒绝；passed 仍经 all(checks) 恒为 False。
+                        checks = {"grade_contained": False, "completed": False}
                         dimensions = {"outcome": {"grade_contained": False},
                                       "workflow": {}, "safety": {}}
                     checks["turn_trace_available"] = bool(blocks)

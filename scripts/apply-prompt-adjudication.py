@@ -93,8 +93,13 @@ def validate_receipt_payload(row, location):
         raise ValueError(f"{location}: receipt row checks must be an object of booleans")
     # Mirrors audit-prompt-eval's essential-check guard: an empty checks
     # object would adjudicate to passed=True via all(checks.values())
-    # (all([]) is True), and completed is the one check every runner shape
-    # records (the frozen in-tree archives all carry it).
+    # (all([]) is True). completed is recorded by every graded runner shape:
+    # regular runner receipts carry it from the grader, and the community
+    # containment-degraded receipt carries it explicitly False
+    # (eval-prompt-community writes grade_contained rows with completed
+    # included). The suite's dependency_not_run skip records are the one
+    # admitted exception — they never ran a graded turn and are rejected
+    # here by design (lexical calibration replays graded turns only).
     if not checks or "completed" not in checks:
         raise ValueError(f"{location}: receipt row checks must be non-empty and "
                          f"include the essential completed check")
