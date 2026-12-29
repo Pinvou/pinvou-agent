@@ -976,10 +976,21 @@ pub fn models_probe_url(upstream: &str) -> String {
 /// probes and aux chat lanes used before the route-mirror rewrite. `Some`
 /// only when the engine-mirrored rewrite actually moved the route; equality
 /// cases (versioned bases, the Gemini `/v1beta/openai` surface) return `None`
-/// so callers never re-request the same URL twice.
+/// so callers never re-request the same URL twice. A query/fragment suffix is
+/// kept after the assembled path — the same discipline as the primary
+/// builder — because appending the endpoint to the raw base would produce
+/// `.../api?key=1/chat/completions`: a request that misses the configured
+/// path, mutates the query value, and makes an already-versioned suffixed
+/// base look moved (a spurious second candidate).
 fn unversioned_route_fallback(base_url: &str, endpoint: &str) -> Option<String> {
     let primary = versioned_api_url(base_url, endpoint);
-    let original = format!("{}/{endpoint}", base_url.trim().trim_end_matches('/'));
+    let trimmed = base_url.trim();
+    let (route_base, suffix) = match trimmed.find(['?', '#']) {
+        Some(index) => (&trimmed[..index], &trimmed[index..]),
+        None => (trimmed, ""),
+    };
+    let mut original = format!("{}/{endpoint}", route_base.trim_end_matches('/'));
+    original.push_str(suffix);
     (primary != original).then_some(original)
 }
 
@@ -3210,6 +3221,36 @@ pub(crate) mod tests {
         );
         assert_eq!(
             chat_completions_fallback_url("https://api.moonshot.ai/v1"),
+            None
+        );
+        // Query/fragment suffixes stay after the assembled path on both
+        // candidates: appending the endpoint after the suffix would target
+        // the wrong path or mutate the query value.
+        assert_eq!(
+            models_probe_fallback_url("https://gw.example/api?key=abc"),
+            Some("https://gw.example/api/models?key=abc".to_string())
+        );
+        assert_eq!(
+            chat_completions_fallback_url("https://gw.example/api?key=abc"),
+            Some("https://gw.example/api/chat/completions?key=abc".to_string())
+        );
+        assert_eq!(
+            chat_completions_fallback_url("https://gw.example/api/#frag"),
+            Some("https://gw.example/api/chat/completions#frag".to_string())
+        );
+        // An already-versioned suffixed base is NOT a moved route: the
+        // candidates must compare equal after the suffix is kept separate,
+        // so no spurious second request is armed.
+        assert_eq!(
+            models_probe_fallback_url("https://gw.example/v1?key=abc"),
+            None
+        );
+        assert_eq!(
+            chat_completions_fallback_url("https://gw.example/v1?key=abc"),
+            None
+        );
+        assert_eq!(
+            chat_completions_fallback_url("https://gw.example/v1#frag"),
             None
         );
     }

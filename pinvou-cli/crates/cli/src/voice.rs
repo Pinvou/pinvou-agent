@@ -2243,20 +2243,36 @@ fn postprocess_http_exchange(
     };
     // The send→status→json chain both wire lanes share, with the one failure
     // message both carry verbatim (`summarize_request_error` keeps only
-    // the error class, never the URL).
-    let send_json =
-        |request: reqwest::blocking::RequestBuilder| -> Result<serde_json::Value, CliError> {
-            request
-                .send()
-                .and_then(|response| response.error_for_status())
-                .and_then(|response| response.json())
-                .map_err(|error| {
-                    CliError::failed(format!(
-                        "model endpoint request failed: {}",
-                        summarize_request_error(&error, "model endpoint")
-                    ))
-                })
+    // the error class, never the URL). `fallback_request` is the configured
+    // unversioned route leg (route preservation, same 404-only convention as
+    // the GUI's voice postprocess lane and the model probes): it is sent
+    // exactly once and only after a primary 404 — the one signal that the
+    // path itself is absent; a 405 says the path exists (wrong method), auth
+    // failures are not helped by switching paths, and transport errors mean
+    // the host is unreachable.
+    let send_json = |request: reqwest::blocking::RequestBuilder,
+                     fallback_request: Option<reqwest::blocking::RequestBuilder>|
+     -> Result<serde_json::Value, CliError> {
+        let summarize = |error: reqwest::Error| {
+            CliError::failed(format!(
+                "model endpoint request failed: {}",
+                summarize_request_error(&error, "model endpoint")
+            ))
         };
+        let response = request.send().map_err(summarize)?;
+        let response = if response.status().as_u16() == 404 {
+            match fallback_request {
+                Some(request) => request.send().map_err(summarize)?,
+                None => response,
+            }
+        } else {
+            response
+        };
+        response
+            .error_for_status()
+            .and_then(|response| response.json())
+            .map_err(summarize)
+    };
 
     if preset == pinvou3_lib::platform::prefs::ModelPreset::Anthropic {
         // Mirror of core::model_endpoint::post_anthropic_messages.
@@ -2282,7 +2298,7 @@ fn postprocess_http_exchange(
         if !declares_no_auth && !api_key.trim().is_empty() {
             request = request.header("x-api-key", api_key.trim());
         }
-        let value = send_json(request)?;
+        let value = send_json(request, None)?;
         // GUI parity (`post_anthropic_messages` errors with "no text block
         // in anthropic messages response"): a 200 with no text block is a
         // malformed endpoint answer, not an empty edit — `unwrap_or_default`
@@ -2342,19 +2358,36 @@ fn postprocess_http_exchange(
         &base_url,
         &wire_model,
     );
-    let mut request = postprocess_chat_request_builder(&client, &base_url);
-    // Same conditional gateway header as the Anthropic lane above.
-    request = with_opencode_session(request);
-    // Keyless parity (round-5 review): a keyless-declared endpoint receives
-    // no Authorization header at all — an empty `Bearer ` would contradict
-    // the toggle's "no credentials are sent" contract. The GUI mirror
-    // (`app/commands/voice.rs`) applies the same rule via the same bridge
-    // predicate; undeclared empty-key records keep the historical
-    // empty-bearer shape.
-    if !declares_no_auth {
-        request = request.bearer_auth(api_key);
-    }
-    let value = send_json(request.json(&body))?;
+    // Route preservation (P2 review): the primary POST mirrors the engine's
+    // versioned join, and the pre-mirror unversioned `{base}/chat/completions`
+    // route stays reachable via one 404 retry in `send_json` above — an
+    // existing custom endpoint that only ever served the configured route
+    // keeps working, exactly like the GUI's `app/commands/voice.rs`
+    // postprocess lane and the `models probe` lane. Both legs share the
+    // gateway header and the keyless declaration posture through
+    // `with_postprocess_auth` so the retry is wire-identical.
+    let fallback_url = pinvou3_lib::model_probe::chat_completions_fallback_url(&base_url);
+    let with_postprocess_auth = |request: reqwest::blocking::RequestBuilder| {
+        // Same conditional gateway header as the Anthropic lane above.
+        let mut request = with_opencode_session(request);
+        // Keyless parity (round-5 review): a keyless-declared endpoint receives
+        // no Authorization header at all — an empty `Bearer ` would contradict
+        // the toggle's "no credentials are sent" contract. The GUI mirror
+        // (`app/commands/voice.rs`) applies the same rule via the same bridge
+        // predicate; undeclared empty-key records keep the historical
+        // empty-bearer shape.
+        if !declares_no_auth {
+            request = request.bearer_auth(api_key.clone());
+        }
+        request
+    };
+    let fallback_request = fallback_url
+        .map(|url| with_postprocess_auth(client.post(url)))
+        .map(|request| request.json(&body));
+    let value = send_json(
+        with_postprocess_auth(postprocess_chat_request_builder(&client, &base_url)).json(&body),
+        fallback_request,
+    )?;
     let message = value
         .get("choices")
         .and_then(|choices| choices.as_array())
@@ -2932,6 +2965,109 @@ content-length: {}\r\n\r\n{}",
         (format!("http://127.0.0.1:{port}"), rx)
     }
 
+    /// Hit counter for [`serve_routes`], shaped like the desktop voice lane's
+    /// `models_mock` accessor: `hits_for` reports how many requests landed on
+    /// a route so a test can pin which leg fired and how often.
+    struct RouteMock {
+        base_url: String,
+        hits: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    }
+
+    impl RouteMock {
+        fn hits_for(&self, route: &str) -> usize {
+            self.hits
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(route)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    /// Path-routed loopback mock shaped like the desktop voice lane's
+    /// `models_mock::spawn` (`app/commands/voice.rs`): each request is
+    /// matched by exact request-target path (query stripped), answered with
+    /// that route's status/body, and counted per route. Unmatched requests
+    /// get a bare 404. Serves up to 4 sequential requests; every response
+    /// closes the connection so each leg is a distinct wire round-trip.
+    /// Hermetic: a `std::net::TcpListener` on loopback, no external network.
+    fn serve_routes(routes: &[(&str, u16, &str)]) -> RouteMock {
+        use std::io::{Read as _, Write as _};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let routes: Vec<(String, u16, String)> = routes
+            .iter()
+            .map(|(path, status, body)| ((*path).to_owned(), *status, (*body).to_owned()))
+            .collect();
+        let hits: Arc<Mutex<std::collections::HashMap<String, usize>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let hits_thread = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let read = match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => read,
+                    };
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((headers, received)) = text.split_once("\r\n\r\n") {
+                        let content_length = headers.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        });
+                        match content_length {
+                            // The length prefix ends the request: the client
+                            // holds the connection open awaiting the response.
+                            Some(length) if received.len() >= length => break,
+                            // No length prefix: the header block is the whole
+                            // request.
+                            None => break,
+                            Some(_) => {}
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let target = request.split_whitespace().nth(1).unwrap_or("");
+                let path = target.split('?').next().unwrap_or(target);
+                let found = routes.iter().find(|(route, _, _)| route == path);
+                let record_key = found
+                    .map(|(route, _, _)| route.clone())
+                    .unwrap_or_else(|| path.to_owned());
+                *hits_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .entry(record_key)
+                    .or_insert(0) += 1;
+                let (status, reason, body) = match found {
+                    Some((_, status, body)) => {
+                        let reason = if *status == 200 { "OK" } else { "Mock Status" };
+                        (*status, reason, body.clone())
+                    }
+                    None => (404, "Not Found", "{}".to_owned()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n\
+connection: close\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        RouteMock {
+            base_url: format!("http://127.0.0.1:{port}"),
+            hits,
+        }
+    }
+
     /// Panic-safe env restore for the fixture tests below: each entry is a
     /// variable name plus the value to install — `Some(value)` sets it,
     /// `None` removes it — and every variable's PREVIOUS value is captured
@@ -3293,6 +3429,118 @@ content-length: {}\r\n\r\n{}",
             region.matches("chat_completions_url(").count(),
             0,
             "postprocess_http_exchange must not bypass the helper with a second chat URL builder"
+        );
+        // Route preservation (P2 review): the configured unversioned route
+        // must stay reachable from the exchange so an existing custom
+        // endpoint keeps serving voice postprocess (GUI parity).
+        assert!(
+            region.contains("pinvou3_lib::model_probe::chat_completions_fallback_url(&base_url)"),
+            "postprocess_http_exchange must derive its configured-route retry leg \
+             from the shared fallback helper"
+        );
+        assert!(
+            region.contains("response.status().as_u16() == 404"),
+            "the configured-route retry must stay gated on a primary 404"
+        );
+    }
+
+    /// Route preservation (P2 review): an existing custom endpoint that
+    /// serves ONLY the pre-mirror unversioned `{base}/chat/completions` keeps
+    /// serving `pinvou voice postprocess` — the engine-mirrored
+    /// `/v1/chat/completions` primary 404s once and the configured route is
+    /// retried exactly once with the identical wire. Same contract the GUI
+    /// lane pins in `app/commands/voice.rs`
+    /// (`call_voice_postprocess_model_falls_back_to_unversioned_route`).
+    /// Hermetic: the server is a `std::net::TcpListener` on loopback, no
+    /// external network.
+    #[test]
+    fn postprocess_exchange_falls_back_to_the_configured_route_on_404() {
+        use std::time::Duration;
+
+        let exchange = |base_url: String| {
+            postprocess_http_exchange(
+                base_url,
+                String::new(),
+                false,
+                "openai_compatible".to_owned(),
+                pinvou3_lib::platform::prefs::ModelPreset::Minimax,
+                voice_postprocess_prompt("task"),
+                "user".to_owned(),
+                "model".to_owned(),
+                voice_postprocess_max_tokens("task", false),
+                Duration::from_secs(10),
+            )
+        };
+        let mock = serve_routes(&[
+            ("/v1/chat/completions", 404, "{}"),
+            (
+                "/chat/completions",
+                200,
+                "{\"choices\":[{\"message\":{\"content\":\"legacy ok\"},\
+\"finish_reason\":\"stop\"}]}",
+            ),
+        ]);
+        let (text, truncated) = exchange(mock.base_url.clone())
+            .expect("unversioned-only endpoints keep serving voice postprocess");
+        assert_eq!(text, "legacy ok");
+        assert!(!truncated);
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
+
+        // A versioned base keeps its route: no distinct fallback candidate,
+        // so the primary answer wins without a second request (the GUI's
+        // no-fallback branch, `chat_completions_fallback_url == None`).
+        let versioned = serve_routes(&[("/v1/chat/completions", 404, "{}")]);
+        let error = exchange(format!("{}/v1", versioned.base_url))
+            .expect_err("a versioned base has no distinct fallback route");
+        assert!(
+            error.to_string().contains("http 404"),
+            "the primary status must surface: {error}"
+        );
+        assert_eq!(
+            versioned.hits_for("/v1/chat/completions"),
+            1,
+            "a versioned base must not pay a second request"
+        );
+    }
+
+    /// The 404-only policy: a non-404 primary failure is surfaced as-is. A
+    /// 500 says the path exists, so switching routes could only launder the
+    /// status (same convention as the model probes' fallback rule).
+    /// Hermetic: the server is a `std::net::TcpListener` on loopback, no
+    /// external network.
+    #[test]
+    fn postprocess_exchange_does_not_switch_routes_on_non_404_failures() {
+        let mock = serve_routes(&[
+            ("/v1/chat/completions", 500, "{}"),
+            (
+                "/chat/completions",
+                200,
+                "{\"choices\":[{\"message\":{\"content\":\"must not be reached\"}}]}",
+            ),
+        ]);
+        let error = postprocess_http_exchange(
+            mock.base_url.clone(),
+            String::new(),
+            false,
+            "openai_compatible".to_owned(),
+            pinvou3_lib::platform::prefs::ModelPreset::Minimax,
+            voice_postprocess_prompt("task"),
+            "user".to_owned(),
+            "model".to_owned(),
+            voice_postprocess_max_tokens("task", false),
+            std::time::Duration::from_secs(10),
+        )
+        .expect_err("a 500 on the primary route must surface");
+        assert!(
+            error.to_string().contains("http 500"),
+            "the primary status must surface: {error}"
+        );
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(
+            mock.hits_for("/chat/completions"),
+            0,
+            "a non-404 failure must leave the fallback route untouched"
         );
     }
 
