@@ -218,19 +218,32 @@ test('after-smoke requires at least one browser-* dir with full evidence and cle
   assert.equal(runGate(leftoverAfterSmoke, 'after-smoke').status, 1);
 });
 
-test('after-smoke rejects any broken sibling browser-* dir even when another dir is valid', (t) => {
+test('after-smoke passes a successful retry whose own bundle is complete despite an earlier summary-only attempt bundle', (t) => {
   const sandbox = makeSandbox(t);
   writeReceipt(sandbox, 'a');
-  writeBrowserEvidence(sandbox, 1, { events: 5 });
-  writeBrowserEvidence(sandbox, 2, { summaryRaw: 'x' });
-  const mixed = runGate(sandbox, 'after-smoke');
-  assert.equal(mixed.status, 1, 'broken browser-2 must fail post-smoke gate even with valid browser-1');
+  // Attempt 1 stopped before any diagnostic event was available (for example
+  // a browser disconnect takes the skip-capture close path), leaving the
+  // summary-only bundle diagnostic writers never remove.
+  writeBrowserEvidence(sandbox, 1, { events: 0, ndjson: '' });
+  // The retry launched its own browser, left complete evidence, and closed
+  // its receipts; the gate must judge this final state green.
+  writeBrowserEvidence(sandbox, 2, { events: 5, ndjson: '{"type":"console"}\n{"type":"pageerror"}\n', dom: '<h1>retry</h1>' });
+  const retry = runGate(sandbox, 'after-smoke');
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.ok(retry.stderr.includes('::warning::') && retry.stderr.includes('browser-1'),
+    'the partial earlier bundle must stay visible as a warning for investigation');
+});
 
-  fs.rmSync(path.join(sandbox.ledger, 'browser-diagnostics', 'browser-2'), { recursive: true, force: true });
-  fs.mkdirSync(path.join(sandbox.ledger, 'browser-diagnostics', 'browser-3'));
-  fs.writeFileSync(path.join(sandbox.ledger, 'browser-diagnostics', 'browser-3', 'summary.txt'), JSON.stringify({ events: 0 }));
-  const emptySummaryOnly = runGate(sandbox, 'after-smoke');
-  assert.equal(emptySummaryOnly.status, 1, 'summary-only browser-3 without evidence must fail even alongside valid browser-1');
+test('after-smoke still rejects a genuinely evidence-less final state (no complete bundle at all)', (t) => {
+  const sandbox = makeSandbox(t);
+  writeReceipt(sandbox, 'a');
+  writeBrowserEvidence(sandbox, 1, { events: 0, ndjson: '' });
+  writeBrowserEvidence(sandbox, 2, { summaryRaw: 'x' });
+  const result = runGate(sandbox, 'after-smoke');
+  assert.equal(result.status, 1, 'with zero complete bundles every partial bundle stays a hard failure');
+  assert.match(result.stderr, /no valid browser-\* evidence/u);
+  assert.match(result.stderr, /browser diagnostic directory browser-1/u);
+  assert.match(result.stderr, /browser diagnostic directory browser-2/u);
 });
 
 test('after-smoke allows zero browser-* dirs only when selected smokes are raw-only, never on missing BASE/HEAD', (t) => {

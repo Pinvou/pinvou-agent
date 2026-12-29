@@ -250,16 +250,32 @@ function checkBrowserDiagnostics(ledger, currentMode, requireSmokeEvidence) {
     errors: evaluateBrowserDirectory(path.join(diagnosticsRoot, name)),
   }));
   const validDirs = results.filter((result) => result.errors.length === 0);
+  const postSmokeEvidenceRequired = currentMode === 'after-smoke' && requireSmokeEvidence;
 
-  if (currentMode === 'after-smoke' && requireSmokeEvidence && browserDirs.length === 0) {
+  if (postSmokeEvidenceRequired && browserDirs.length === 0) {
     fail(`browser-diagnostics at ${diagnosticsRoot} contains no browser-* directory after wrapped browser smokes`);
   }
   for (const result of results) {
     for (const error of result.errors) {
-      fail(`browser diagnostic directory ${result.name}: ${error}`);
+      if (postSmokeEvidenceRequired && validDirs.length > 0) {
+        // Completeness is required for the attempt that satisfied the smoke
+        // check (>=1 complete bundle), not for every accumulated bundle: the
+        // smoke runner retries each failing smoke once, and the first attempt
+        // can legitimately stop before any diagnostic event was captured
+        // (e.g. a browser disconnect takes the skip-capture close path and
+        // finish() still files a summary-only directory that is never
+        // removed). A successful retry must not be failed by that earlier
+        // partial bundle; it stays on disk, in the uploaded artifact, and
+        // visible here for investigation. With zero valid bundles every
+        // per-directory error stays a hard failure so the missing evidence
+        // is explained, and receipt/fixture-root failures are unaffected.
+        console.warn(`::warning::partial earlier browser diagnostic directory kept for investigation (a later complete bundle satisfied the smoke evidence gate): ${result.name}: ${error}`);
+      } else {
+        fail(`browser diagnostic directory ${result.name}: ${error}`);
+      }
     }
   }
-  if (currentMode === 'after-smoke' && requireSmokeEvidence && validDirs.length === 0) {
+  if (postSmokeEvidenceRequired && validDirs.length === 0) {
     fail(`post-smoke browser diagnostics at ${diagnosticsRoot} contain no valid browser-* evidence`);
   }
   return { browserDirs: browserDirs.length, validDirs: validDirs.length };
