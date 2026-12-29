@@ -2447,6 +2447,33 @@ mod pip_rounds_tests {
         assert_eq!(pip_failure_tail(plain_wheel), plain_wheel);
     }
 
+    /// Pip diagnostics embed nested-scheme URLs whose continuation glues a
+    /// sensitive query pair onto the authority
+    /// (`...?next=https://h2&token=secret`): the pip lane shares the platform
+    /// span walker, so the authority walk must terminate at the glued
+    /// `key=` separator and the pairs tail must be redacted without a `?`
+    /// anchor. Pinned on the pip side because pip error bodies are the lane
+    /// that actually carries `?next=`-shaped redirect URLs.
+    #[test]
+    fn pip_url_redaction_redacts_pairs_glued_after_nested_scheme_authority() {
+        let nested = redact_pip_url_secrets("https://h/x?next=https://h2&token=secret");
+        assert_eq!(
+            nested, "https://h/x?next=https://h2&token=[REDACTED]",
+            "the glued pair after a nested scheme's authority must be pair-redacted"
+        );
+        let semicolon = redact_pip_url_secrets("https://h/x?next=https://h2;token=secret");
+        assert_eq!(
+            semicolon, "https://h/x?next=https://h2;token=[REDACTED]",
+            "a glued `;token=` pair must be redacted like the `&` variant"
+        );
+        // Pinned no-regression: path semicolons stay legible, the query
+        // anchor still redacts.
+        assert_eq!(
+            redact_pip_url_secrets("https://h/a;b?token=x"),
+            "https://h/a;b?token=[REDACTED]"
+        );
+    }
+
     #[test]
     fn pip_failure_tail_keeps_ordinary_diagnostics_legible() {
         for (case_index, line) in [

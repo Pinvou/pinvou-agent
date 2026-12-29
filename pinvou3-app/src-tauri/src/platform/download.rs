@@ -1,18 +1,25 @@
-//! 流式下载校验 helper:下载到 `.part` → 逐块取消/进度 → sha256 校验 → 原子 rename。
+//! Streaming, verified download helper: download to a `.part` file →
+//! per-chunk cancellation/progress → sha256 verification → atomic rename.
 //!
-//! 收敛 voice 异步下载的「下载 → 校验 → 提升」骨架(现网仅 voice_asr 一路
-//! 接入),取消谓词与进度回调由调用方以闭包注入,helper 不假定统一取消源。
+//! Converges the async voice-download "download → verify → promote" skeleton
+//! (only voice_asr is wired to it today); the cancellation predicate and the
+//! progress callback are injected by the caller as closures, and the helper
+//! assumes no single cancellation source.
 //!
-//! **设计取舍**:本函数为 `async fn`(reqwest 异步流式)。连接器归档 / Python
-//! wheel 的下载跑在 `reqwest::blocking` 上,且常在 `tokio::task::spawn_blocking`
-//! 内被调用(飞书/钉钉/企微 ensure_cli),该线程上没有可 `.await` 的异步运行时;
-//! 强行 `block_on` 嵌套运行时会与外层 tauri runtime 冲突,属于 force-fit。故异步
-//! helper 只服务 voice 一路; the sync side converges on the
-//! [`download_verified_blocking`] candidate-loop skeleton (#817 B5); the
-//! connector-archive and Python-wheel download lanes share this one
-//! implementation and are intentionally not merged.
+//! **Design trade-off**: this entry point is an `async fn` (reqwest async
+//! streaming). The connector-archive / Python-wheel downloads run on
+//! `reqwest::blocking` and are usually invoked inside
+//! `tokio::task::spawn_blocking` (Lark/DingTalk/WeCom `ensure_cli`), where no
+//! async runtime is available to `.await` on; a nested `block_on` would
+//! collide with the outer Tauri runtime, so nesting is a force-fit. The async
+//! helper therefore serves the voice lane only;
+//! the sync side converges on the [`download_verified_blocking`]
+//! candidate-loop skeleton (#817 B5); the connector-archive and Python-wheel
+//! download lanes share this one implementation and are intentionally not
+//! merged.
 //!
-//! 复用 [`crate::platform::hashing::sha256_file`] 做校验,不重复实现 sha256。
+//! Verification reuses [`crate::platform::hashing::sha256_file`] instead of
+//! reimplementing sha256.
 
 use std::error::Error as _;
 use std::fs::File;
@@ -373,7 +380,11 @@ fn redact_fragment_pairs(fragment: &str) -> String {
 }
 
 /// Redacts sensitive query and fragment values in a URL path/query/fragment
-/// slice (`[?query][#fragment]`), keeping the URL legible otherwise.
+/// slice (`[?query][#fragment]`), keeping the URL legible otherwise. A slice
+/// that STARTS with `&`/`;` is a nested scheme's glued query continuation
+/// (the authority walk ended right before the separator): its pairs are
+/// redacted directly — there is no `?` anchor to find, and skipping the
+/// redaction would let the swallowed pair (`token=secret`) survive.
 pub(crate) fn redact_url_query_fragment(path_part: &str) -> String {
     let fragment_start = path_part.find('#');
     let before_fragment = match fragment_start {
@@ -384,6 +395,12 @@ pub(crate) fn redact_url_query_fragment(path_part: &str) -> String {
     if let Some(query_pos) = before_fragment.find('?') {
         out.push_str(&before_fragment[..=query_pos]);
         out.push_str(&redact_query_pairs(&before_fragment[query_pos + 1..]));
+    } else if let Some(pairs) = before_fragment
+        .strip_prefix('&')
+        .or_else(|| before_fragment.strip_prefix(';'))
+    {
+        out.push_str(&before_fragment[..1]);
+        out.push_str(&redact_query_pairs(pairs));
     } else {
         out.push_str(before_fragment);
     }
@@ -424,17 +441,38 @@ fn is_authority_delimiter(ch: char) -> bool {
     ch == '/' || ch == '?' || ch == '#' || ch.is_whitespace()
 }
 
+/// Whether the text right after an `&`/`;` separator starts a `key=value`
+/// query pair: the next `&`/`;`-free segment contains an `=` (the same
+/// next-segment shape `redact_query_pairs` uses to split on `;`). Used to
+/// terminate the authority walk at a glued query continuation
+/// (`https://h2&token=secret`): `&`/`;` never occur in a reg-name/IP
+/// authority, so a key=-shaped segment after them means the span swallowed a
+/// nested scheme's query tail, which must be re-scanned as pairs instead of
+/// emitted verbatim as an "authority".
+fn glued_query_pairs_follow(after_separator: &str) -> bool {
+    let next_end = after_separator
+        .find(['&', ';'])
+        .unwrap_or(after_separator.len());
+    after_separator[..next_end].contains('=')
+}
+
 /// Finds the next `http(s)://` span in `text` at or after `cursor`, using
 /// `lower` (`text.to_ascii_lowercase()`) for the case-insensitive scheme
-/// search. The authority ends at a structural delimiter or at an embedded
+/// search. The authority ends at a structural delimiter, at an embedded
 /// `http(s)://` (so `https://a,https://user:pass@b` and an acceleration
 /// prefix `https://user:pass@proxy.example/https://user2:pass2@host` become
 /// separately re-scanned spans instead of swallowing the second URL's
-/// credentials). The rest ends at whitespace/angle/quote delimiters or at the
-/// next embedded scheme; apostrophes stay inside the rest so a sensitive
-/// query value like `?token=abc'def` is redacted whole. Bare commas and
-/// semicolons stay inside the span because they are legal in path/query
-/// values; only a following embedded scheme starts a new span.
+/// credentials), or at an `&`/`;` that starts a `key=value` pair when no `@`
+/// follows before the next structural delimiter (a nested scheme's glued
+/// query tail — `https://h2&token=secret` — must be re-scanned as pairs
+/// instead of being emitted verbatim as an "authority"; the `@` guard keeps
+/// userinfo passwords containing `;`/`&` on the whole-userinfo redaction
+/// path, since a reg-name/IP authority itself never contains `@`). The rest
+/// ends at whitespace/angle/quote delimiters or at the next embedded scheme;
+/// apostrophes stay inside the rest so a sensitive query value like
+/// `?token=abc'def` is redacted whole. Bare commas and semicolons stay inside
+/// the span because they are legal in path/query values; only a following
+/// embedded scheme starts a new span.
 pub(crate) fn next_url_span(lower: &str, text: &str, cursor: usize) -> Option<UrlSpan> {
     let next_http = lower[cursor..].find("http://").map(|pos| cursor + pos);
     let next_https = lower[cursor..].find("https://").map(|pos| cursor + pos);
@@ -461,7 +499,20 @@ pub(crate) fn next_url_span(lower: &str, text: &str, cursor: usize) -> Option<Ur
                             || after_scheme_lower[..index].chars().next_back().is_some_and(
                                 |prev| matches!(prev, ',' | ';' | ')' | '(' | '\'' | '"' | '@'),
                             ));
-                (is_authority_delimiter(ch) || embedded_scheme).then_some(index)
+                // `&`/`;` followed by a `key=`-shaped segment terminate the
+                // authority only when the remaining candidate authority has
+                // no `@`: with one, the separator lives inside userinfo and
+                // the whole-userinfo redaction must stay in charge.
+                let glued_query = matches!(ch, '&' | ';')
+                    && glued_query_pairs_follow(&after_scheme[index + ch.len_utf8()..])
+                    && !after_scheme[index..]
+                        .char_indices()
+                        .find_map(|(offset, candidate)| {
+                            is_authority_delimiter(candidate).then_some(offset)
+                        })
+                        .map(|end| after_scheme[index..index + end].contains('@'))
+                        .unwrap_or_else(|| after_scheme[index..].contains('@'));
+                (is_authority_delimiter(ch) || embedded_scheme || glued_query).then_some(index)
             })
             .unwrap_or(after_scheme.len());
     let rest = &after_scheme[authority_len..];
@@ -1936,6 +1987,50 @@ mod tests {
 
         let semicolon_value = redact_url_credentials_in_text("https://host/x?token=abc;defsecret");
         assert!(!semicolon_value.contains("defsecret"), "{semicolon_value}");
+    }
+
+    /// Nested-scheme continuations glue query pairs onto the authority
+    /// (`?next=https://h2&token=secret`): `&`/`;` never delimit an authority,
+    /// so the second span's authority walk used to swallow the pair and emit
+    /// it verbatim — the sensitive pair survived the redactor. The walk now
+    /// ends at a glued `key=` separator (guarded so userinfo passwords
+    /// containing `;`/`&` keep the whole-userinfo redaction), and the pairs
+    /// tail is redacted even without a `?` anchor.
+    #[test]
+    fn nested_scheme_authority_terminates_at_glued_query_pairs() {
+        let nested = redact_url_credentials_in_text("https://h/x?next=https://h2&token=secret");
+        assert_eq!(
+            nested, "https://h/x?next=https://h2&token=[REDACTED]",
+            "the glued pair after a nested scheme's authority must be pair-redacted"
+        );
+
+        // Same termination for the `;` separator variant.
+        let semicolon = redact_url_credentials_in_text("https://h/x?next=https://h2;token=secret");
+        assert_eq!(
+            semicolon, "https://h/x?next=https://h2;token=[REDACTED]",
+            "a glued `;token=` pair must be redacted like the `&` variant"
+        );
+
+        // The finding's sibling shape: path semicolons are not authority
+        // material either — the query anchor still redacts and the path stays
+        // legible (pinned so the glued fix cannot regress it).
+        let path_semicolon = redact_url_credentials_in_text("https://h/a;b?token=x");
+        assert_eq!(path_semicolon, "https://h/a;b?token=[REDACTED]");
+
+        // Userinfo guard: `;`/`&` + `key=`-shaped password text keeps the
+        // whole-userinfo redaction path (no partial leak of the password
+        // prefix, which a glued authority cut would have exposed verbatim).
+        let userinfo_semicolon =
+            redact_url_credentials_in_text("https://alice:p;a=b@host.example/x");
+        assert_eq!(
+            userinfo_semicolon, "https://host.example/x",
+            "userinfo containing `;key=` must still be dropped wholesale"
+        );
+        let userinfo_amp = redact_url_credentials_in_text("https://alice:pa&b=c@host.example/x");
+        assert_eq!(
+            userinfo_amp, "https://host.example/x",
+            "userinfo containing `&key=` must still be dropped wholesale"
+        );
     }
 
     #[test]
