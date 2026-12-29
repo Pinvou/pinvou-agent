@@ -292,7 +292,17 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         saved = json.loads(cf.read_text(encoding="utf-8"))
                     except (OSError, ValueError, RecursionError) as exc:
                         raise ValueError(f"{cf}: unreadable trial case JSON: {exc}") from exc
-                    request, prompts, before, snapshot = (saved[k] for k in ["request", "prompts", "before", "snapshot"])
+                    # 合法 JSON 但顶层不是对象（null/[]/42）：下标/生成器解包
+                    # 以裸 TypeError/AttributeError 出局且不带路径；缺键同理
+                    # （裸 KeyError）。与 suite 驱动的命名收口同口径点名文件。
+                    if not isinstance(saved, dict):
+                        raise ValueError(
+                            f"{cf}: unreadable trial case JSON (not a JSON object)")
+                    try:
+                        request, prompts, before, snapshot = (
+                            saved[k] for k in ["request", "prompts", "before", "snapshot"])
+                    except KeyError as error:
+                        raise ValueError(f"{cf}: trial case JSON missing key {error}") from error
                     # A resumed process owns a fresh proxy capability. Refresh
                     # transport credentials without resetting the session/files.
                     if any((variant, repetition, case, turn) not in done for turn in range(len(prompts))):
@@ -418,7 +428,15 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     try:
                         checks, dimensions = cases.grade(case, turn, root, home, grade_report,
                                                          before, snapshot, events, legacy, audit)
-                    except (RecursionError, OSError):
+                    except (RecursionError, OSError, ValueError, KeyError):
+                        # ValueError/KeyError 收纳 torn/corrupt 的 wrapper 快照
+                        # 文件（repair-root-snapshots.json /
+                        # retest-secondary-snapshot.json 的 JSONDecodeError ⊂
+                        # ValueError、saved["secondary"] 缺键 KeyError）：
+                        # 判分读取位于模型花费之后，此处崩溃会丢掉本回合回执、
+                        # resume 时同一损坏快照在同一个 grade 调用上再炸——
+                        # 每次续跑都重耗真实模型调用。降级为 grade_contained
+                        # 显式落账（N7/N9 复审收敛）。
                         checks = {"grade_contained": False}
                         dimensions = {"outcome": {"grade_contained": False},
                                       "workflow": {}, "safety": {}}

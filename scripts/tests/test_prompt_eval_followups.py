@@ -2094,5 +2094,199 @@ class TurnTraceSummarizerExclusionTests(unittest.TestCase):
                          {"passed": 0, "applicable": 0})
 
 
+class DriverRobustnessFollowupTests(unittest.TestCase):
+    """N3/N9 follow-ups: atomic manifest writes, named persisted-shape
+    failures, string-turn read-time rejection, contained snapshot reads."""
+
+    def test_write_is_atomic_and_leaves_no_partial_file_on_failure(self):
+        # (g): manifest.json binds the run identity; a torn truncate-then-write
+        # overwrite was unrecoverable. write() now stages through a tmp file
+        # and os.replace, cleaning the tmp on any failure.
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "manifest.json"
+            target.write_text("ORIGINAL", encoding="utf-8")
+            real_open = Path.open
+
+            class PartialThenFail:
+                def __init__(self, handle):
+                    self._handle = handle
+
+                def __enter__(self):
+                    self._handle.__enter__()
+                    return self
+
+                def __exit__(self, *exc_info):
+                    return self._handle.__exit__(*exc_info)
+
+                def write(self, data):
+                    self._handle.write(data[:3])
+                    raise OSError(28, "simulated ENOSPC after a partial write")
+
+            def crashing_open(self, *args, **kwargs):
+                handle = real_open(self, *args, **kwargs)
+                if self.name.endswith(".write-tmp"):
+                    return PartialThenFail(handle)
+                return handle
+
+            with patch.object(Path, "open", crashing_open):
+                with self.assertRaises(OSError):
+                    suite.write(target, "NEW MANIFEST CONTENT")
+            self.assertEqual(target.read_text(encoding="utf-8"), "ORIGINAL",
+                             "a torn overwrite must never destroy the previous content")
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()),
+                             ["manifest.json"], "the tmp residue must be cleaned")
+            suite.write(target, "REPLACED")
+            self.assertEqual(target.read_text(encoding="utf-8"), "REPLACED")
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()),
+                             ["manifest.json"])
+
+    def test_string_turn_receipt_row_is_named_at_load_time(self):
+        # (i): hashability alone admitted "0"; the live key uses the integer
+        # 0, so a resumed string turn silently re-ran the turn against the
+        # model (real spend) and appended a second row. Named at read time now.
+        for field, value in (("turn", "0"), ("repetition", "1"), ("turn", True)):
+            with self.subTest(field=field, value=value), \
+                    tempfile.TemporaryDirectory() as directory:
+                receipt = Path(directory) / "results.jsonl"
+                row = dict(variant="candidate", model_id="m1", model="fixture",
+                           repetition=0, scenario="consult", turn=0, passed=False,
+                           checks={"completed": False}, tool_calls=0, failed_tools=0,
+                           tool_names=[], usage=None, model_requests=[])
+                row[field] = value
+                receipt.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(
+                        ValueError,
+                        rf"results\.jsonl:1: receipt row {field} must be an integer"):
+                    suite.load_receipts(receipt)
+
+    def test_suite_resume_names_corrupt_manifest_scenarios_and_case_shapes(self):
+        # (h)/(k): persisted-shape corruption must fail with named errors
+        # naming the file, not bare TypeError/KeyError or silent degradation
+        # (a string scenarios value degraded the resume union to substring
+        # matching).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template"
+            template.mkdir()
+            (template / "settings.json").write_text(json.dumps({"advanced": {
+                "saved_models": [{"id": "fixture", "model": "no-provider"}]}}))
+            binary = root / "stub-binary"
+            binary.write_text("not executed; subprocess is stubbed")
+            args = SimpleNamespace(output=root / "output", home_template=template,
+                                   model_id=["fixture"], binary=binary, variant="candidate",
+                                   cases="consult", repetitions=1)
+            report = {"status": "completed", "assistant_text": "ok", "tool_events": [], "usage": None}
+            result = SimpleNamespace(stdout=json.dumps(report), stderr="", returncode=0)
+
+            def resume():
+                with patch.object(suite.subprocess, "run", return_value=result), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    suite.run(args)
+
+            with patch.object(suite.subprocess, "run", return_value=result), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                resume()
+            manifest_file = args.output / "manifest.json"
+            good_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            manifest_file.write_text(json.dumps(dict(good_manifest, scenarios="consult")),
+                                     encoding="utf-8")
+            with self.assertRaisesRegex(ValueError,
+                                        r"run manifest scenarios must be a list of scenario names"):
+                resume()
+            manifest_file.write_text(json.dumps(good_manifest), encoding="utf-8")
+            case_file = args.output / "m0-r0-consult" / "case.json"
+            good_case = case_file.read_text(encoding="utf-8")
+            case_file.write_text("[]", encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError, r"case\.json: unreadable trial case JSON \(not a JSON object\)"):
+                resume()
+            case_file.write_text(json.dumps({"request": {}, "prompts": ["x"], "before": ""}),
+                                 encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError, r"case\.json: trial case JSON missing key 'snapshot'"):
+                resume()
+            case_file.write_text(good_case, encoding="utf-8")
+            resume()
+            self.assertEqual(len(suite.load_receipts(args.output / "results.jsonl")), 1,
+                             "an honest resume after the named failures must still complete")
+
+    def test_community_resume_names_corrupt_case_json_shapes(self):
+        report = json.dumps({"status": "completed", "assistant_text": "ok",
+                             "tool_events": [], "usage": None})
+        with tempfile.TemporaryDirectory() as directory:
+            workdir = Path(directory)
+            rows, _text, _args = CommunityLiveLoopContainmentTests()._run_driver(
+                report, case_name="consult", workdir=workdir)
+            self.assertEqual(len(rows), 2)
+            for case_file in workdir.glob("out/trials/*/case.json"):
+                case_file.write_text("[]", encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError, r"case\.json: unreadable trial case JSON \(not a JSON object\)"):
+                CommunityLiveLoopContainmentTests()._run_driver(
+                    report, case_name="consult", workdir=workdir)
+            for case_file in workdir.glob("out/trials/*/case.json"):
+                case_file.write_text(json.dumps({"request": {}, "prompts": ["x"], "before": ""}),
+                                     encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError, r"case\.json: trial case JSON missing key 'snapshot'"):
+                CommunityLiveLoopContainmentTests()._run_driver(
+                    report, case_name="consult", workdir=workdir)
+
+    def test_corrupt_wrapper_snapshot_degrades_to_contained_grade_receipt(self):
+        # (j): a torn/corrupt wrapper snapshot previously escaped the
+        # (RecursionError, OSError) containment AFTER the model spend, so the
+        # run aborted without a receipt and every resume re-billed the turn
+        # at the same grade call. Degrade to grade_contained=False instead.
+        report = json.dumps({"status": "completed", "assistant_text": "ok",
+                             "tool_events": [], "usage": None})
+        with tempfile.TemporaryDirectory() as directory:
+            workdir = Path(directory)
+            with patch.object(community_driver, "cases", retest_cases):
+                rows, _text, _args = CommunityLiveLoopContainmentTests()._run_driver(
+                    report, case_name="nested_root_rule", workdir=workdir)
+            self.assertEqual(len(rows), 2)
+            # The wrapper's prepare_with_snapshot writes the fixture snapshot
+            # beside case.json (inside the trial root); plant a torn one at
+            # exactly that location for the resume to grade against.
+            trials = sorted(workdir.glob("out/trials/*"))
+            self.assertEqual(len(trials), 2)
+            for trial in trials:
+                (trial / "retest-secondary-snapshot.json").write_text('{"torn"',
+                                                                      encoding="utf-8")
+            (workdir / "out" / "results.jsonl").unlink()
+            with patch.object(community_driver, "cases", retest_cases):
+                rows, _text, _args = CommunityLiveLoopContainmentTests()._run_driver(
+                    report, case_name="nested_root_rule", workdir=workdir)
+            self.assertEqual(len(rows), 2,
+                             "a torn snapshot must not abort the run after model spend")
+            for row in rows:
+                self.assertFalse(row["checks"]["grade_contained"])
+                self.assertFalse(row["passed"])
+
+    def test_bash_needle_checks_keep_semantics_after_single_traversal(self):
+        # (l): input_text is computed once per bash/command event; the needle
+        # checks must keep their exact semantics.
+        legacy = SimpleNamespace(project_snapshot=lambda root: {},
+                                 no_extra_files=lambda before, after: True,
+                                 presented=lambda *a, **k: True)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+
+            def calendar_calculation(command):
+                events = [{"name": "bash", "failed": False,
+                           "input": {"command": command}}]
+                report = {"status": "completed", "assistant_text": ""}
+                checks, _dimensions = repair_cases.grade(
+                    "absolute_requested", 0, root, root / "home",
+                    report, "", {}, events, legacy, SimpleNamespace())
+                return checks["python_calendar_calculation"]
+
+            self.assertTrue(calendar_calculation("python3 -c 'import datetime'"))
+            self.assertTrue(calendar_calculation("python3 -c 'import calendar'"))
+            self.assertFalse(calendar_calculation("perl -e 'use DateTime'"))
+            self.assertFalse(calendar_calculation("python3 -c 'print(1)'"))
+
+
 if __name__ == "__main__":
     unittest.main()

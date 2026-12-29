@@ -94,6 +94,17 @@ def load_receipts(path, expected_revision=None):
                 except TypeError as error:
                     raise ValueError(
                         f"{path}:{index + 1}: receipt row {field} is unhashable") from error
+        for field in ("repetition", "turn"):
+            if field in row:
+                value = row[field]
+                # Hashability alone admits "0": the live key uses the integer
+                # 0, so a resumed string turn would silently re-run the turn
+                # against the model (real spend) and append a second row.
+                # Same non-bool int predicate as the summarizers' read loops.
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError(
+                        f"{path}:{index + 1}: receipt row {field} must be an integer "
+                        f"(got {value!r})")
         if "passed" in row and type(row["passed"]) is not bool:
             raise ValueError(f"{path}:{index + 1}: receipt row passed must be a boolean")
         if "checks" in row:
@@ -257,8 +268,26 @@ def run_trusted(argv, **kwargs):
 
 
 def write(path, text):
+    """Atomic write (tmp file + os.replace in the target directory).
+
+    Consumers include manifest.json (the run_id binding a torn overwrite
+    would destroy unrecoverably), fixture case.json, the wrapper snapshot
+    files, and per-turn request/stdout files: a crash mid-write must leave
+    the previous content intact and at most a residue-free tmp behind, the
+    same contract as load_receipts' repair-tmp rewrite."""
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    tmp = path.with_name(path.name + ".write-tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def seed_code(root):
@@ -694,6 +723,14 @@ def _run_locked(args, output):
             # 评审：漂移键缺键已点名，紧邻的 scenarios 裸 KeyError 是同族
             # 漏网——补齐同口径）。
             previous_cases = old["scenarios"]
+            # 合法 JSON 的非列表/非字符串项 scenarios（"consult" 字符串会让
+            # 下方并集退化成子串匹配，42 会裸 TypeError）：与漂移键同口径
+            # 点名 manifest 拒绝。
+            if (not isinstance(previous_cases, list)
+                    or not all(isinstance(case, str) for case in previous_cases)):
+                raise ValueError(
+                    f"{manifest_file}: run manifest scenarios must be a list of "
+                    f"scenario names (got {previous_cases!r})")
             drifted = (old["binary_sha256"] != binary_hash or old["variant"] != args.variant
                        or old.get("suite_sha256") != suite_hash
                        or old.get("grader_revision") != grader_revision
@@ -764,8 +801,18 @@ def _run_locked(args, output):
                         raise ValueError(
                             f"{case_file}: unreadable trial case JSON: {exc}"
                         ) from exc
-                    request, prompts, before = saved["request"], saved["prompts"], saved["before"]
-                    snapshot = saved["snapshot"]
+                    # 合法 JSON 但顶层不是对象（null/[]/42）：下标会以裸
+                    # TypeError 出局且不带路径；缺键同理（裸 KeyError）。
+                    # 与 stored_run_manifest 的命名收口同口径点名文件。
+                    if not isinstance(saved, dict):
+                        raise ValueError(
+                            f"{case_file}: unreadable trial case JSON (not a JSON object)")
+                    try:
+                        request, prompts, before = saved["request"], saved["prompts"], saved["before"]
+                        snapshot = saved["snapshot"]
+                    except KeyError as error:
+                        raise ValueError(
+                            f"{case_file}: trial case JSON missing key {error}") from error
                     if all((model_id, repetition, case, t) in done for t in range(len(prompts))):
                         continue
                 elif root.exists():
