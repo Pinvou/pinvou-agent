@@ -437,9 +437,12 @@ fn push_large_attachment_section(
             read_path, total_lines
         )
     } else if crate::features::files::file_ingest::markdown_discloses_annotation_omission(md) {
-        // 电子表格的注记省略披露在场时,完整宣称必须限定在单元格数值上——
-        // 无限定「完整内容」与文首省略注记并列是矛盾文案(review 2026-12-28)。
-        // 数值完整所以统计/聚合引导照常保留;注记部分如需用普通重读引导补齐。
+        // When the spreadsheet annotation-omission disclosure is present, the
+        // completeness claim must be scoped to cell values — an unqualified
+        // "complete content" claim juxtaposed with the leading omission note is
+        // contradictory copy (review 2026-12-28). Values are complete, so the
+        // stats/aggregation guidance stays as usual; for the omitted annotations,
+        // point to the ordinary re-read guidance.
         format!(
             "单元格数值已是纯文本且完整,共 {} 行,路径: `{}`;文首注记表示部分公式/\
              结构注记未能提取,如需这些注记请用 `read` 或 `file_search` 重新读取原文件",
@@ -529,10 +532,13 @@ fn push_text_attachment_section(
                      完整内容请用 `read` 或 `file_search` 重新读取。**\n⚠️ {warning}\n"
                 ));
             } else {
-                // 电子表格的注记省略披露在场时,完整宣称限定在单元格数值上:
-                // 无限定「以下代码块是文件完整内容」与正文文首的省略注记并列
-                // 是矛盾文案(review 2026-12-28)。数值无需重读;注记部分指向
-                // 文首披露并给出普通重读路径。
+                // When the spreadsheet annotation-omission disclosure is present,
+                // the completeness claim is scoped to cell values: an unqualified
+                // "the code block below is the file's complete content" juxtaposed
+                // with the omission note at the top of the body is contradictory
+                // copy (review 2026-12-28). Values need no re-read; for the
+                // annotations, point to the leading disclosure and give the
+                // ordinary re-read path.
                 let completeness_claim =
                     if crate::features::files::file_ingest::markdown_discloses_annotation_omission(
                         md,
@@ -896,9 +902,11 @@ mod read_only_prompt_tests {
 
     #[test]
     fn annotation_omission_note_scopes_the_inline_completeness_claim() {
-        // 电子表格的注记省略披露在场时，inline 段不得让无限定「以下代码块是
-        // 文件完整内容」与文首省略注记并列成矛盾文案：宣称限定在单元格数值，
-        // 注记部分指向重读（review 2026-12-28）。
+        // When the spreadsheet annotation-omission disclosure is present, the
+        // inline section must not let the unqualified "the code block below is
+        // the file's complete content" claim stand beside the leading omission
+        // note as contradictory copy: the claim is scoped to cell values and the
+        // annotation part points to re-reading (review 2026-12-28).
         let workspace = tempfile::tempdir().unwrap();
         let md =
             format!("> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\nA | B\n1 | 2");
@@ -928,7 +936,7 @@ mod read_only_prompt_tests {
         assert!(with_tools.contains("单元格数值是文件完整内容"));
         assert!(with_tools.contains("部分公式/结构注记未能提取"));
 
-        // 健康附件不受影响：无限定宣称照常保留。
+        // Healthy attachments are unaffected: the unqualified claim is kept as usual.
         let healthy = build_message_with_attachments(
             "inspect".into(),
             vec![attachment("A | B\n1 | 2".into(), 10)],
@@ -939,8 +947,10 @@ mod read_only_prompt_tests {
 
     #[test]
     fn annotation_omission_note_scopes_the_staged_completeness_claim() {
-        // 落盘段同理：省略注记位于正文开头（预览可见），落盘宣称必须限定在
-        // 单元格数值上，不能顶着无限定「完整内容已是纯文本」。
+        // Same for the staged section: the omission note sits at the top of the
+        // body (visible in the preview), so the staged claim must be scoped to
+        // cell values and must not carry the unqualified "complete content is
+        // plain text" label.
         let workspace = tempfile::tempdir().unwrap();
         let md = format!(
             "> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\n{}",
