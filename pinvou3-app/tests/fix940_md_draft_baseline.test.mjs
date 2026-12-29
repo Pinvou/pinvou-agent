@@ -681,3 +681,117 @@ test('P3: turndown throw followed by successful undo-to-baseline clears dirty ba
     restoreGlobals();
   }
 });
+
+// zhuowp review follow-up (nonblocking): undoing to the previous text while an
+// autosave write is pending must reschedule the autosave. The in-flight write
+// confirms over the restored text (lastSavedRef advances past it) and the
+// settlement lands saveState 'dirty' while the draft state value never
+// changes — watching only [draft] left the restored text dirty with no timer.
+test('P3: undo to previous text during a pending autosave reschedules the save at settlement', async () => {
+  const p = '/fix940/undo-during-pending-save.md';
+  let disk = 'B0';
+  const writes = [];
+  const writeStarted = deferredPromise();
+  let releaseWrite = null;
+  let gateFirstWrite = true;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const autosaveTimers = new Map();
+  let nextTimerId = 1;
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    if (ms === 1000) {
+      const id = nextTimerId++;
+      autosaveTimers.set(id, () => fn(...rest));
+      return id;
+    }
+    return realSetTimeout(fn, ms, ...rest);
+  };
+  globalThis.clearTimeout = (id) => {
+    if (autosaveTimers.delete(id)) return;
+    return realClearTimeout(id);
+  };
+  const pendingAutosaveCount = () => autosaveTimers.size;
+  const fireAutosaves = async () => {
+    const callbacks = [...autosaveTimers.values()];
+    autosaveTimers.clear();
+    for (const cb of callbacks) cb();
+    await tickMicrotasks(20);
+  };
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async (path, content) => {
+        writes.push(content);
+        if (gateFirstWrite) {
+          gateFirstWrite = false;
+          writeStarted.resolve();
+          await new Promise((resolve) => { releaseWrite = resolve; });
+        }
+        disk = content;
+      },
+      artifactInfo: async () => ({}),
+      readArtifactText: async () => disk,
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const turndown = { turndown: (html) => simpleHtmlToMarkdown(html) };
+  const runtime = createEditorRuntime({
+    bridgeMock,
+    turndownFactory: () => Promise.resolve(turndown),
+  });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    const ref = { current: null };
+    const inst = runtime.mountEditor({ artifact: { path: p }, initialText: 'B0', initialSavedText: 'B0', t: T }, ref);
+    await tickMicrotasks(20);
+    inst.flushRafs();
+
+    // Type D1 and let the autosave fire into a gated write.
+    inst.ceEl().innerHTML = '<p>D1</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    await fireAutosaves();
+    await writeStarted.promise;
+    await tickMicrotasks(5);
+    assert.equal(disk, 'B0', 'precondition: gated write has not reached disk yet');
+    assert.equal(pendingAutosaveCount(), 0);
+
+    // Undo to the previous text while the write is in flight: B0 is still the
+    // save baseline at this instant, so the projection is net-zero — the cache
+    // record is dropped and no autosave timer exists.
+    inst.ceEl().innerHTML = '<p>B0</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    assert.equal(inst.hasDirtyBadge(), false, 'net-zero undo shows clean state before settlement');
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'B0'), undefined);
+    assert.equal(pendingAutosaveCount(), 0, 'net-zero undo arms no timer by itself');
+
+    // The in-flight write settles over the restored text: lastSavedRef
+    // advances B0 → D1, the settlement rebases the cache to (B0, D1) and
+    // marks the editor dirty — with no draft state change.
+    releaseWrite();
+    await tickMicrotasks(20);
+    inst.renderStable();
+    assert.equal(disk, 'D1');
+    assert.equal(ref.current.hasDirty(), true, 'restored B0 is dirty against the advanced D1 baseline');
+    assert.ok(inst.hasDirtyBadge(), 'settlement shows the dirty badge');
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'), 'B0', 'settlement rebases the cache to (B0, D1)');
+
+    // THE PIN: the settlement itself must re-arm the autosave timer even
+    // though the draft value never changed.
+    assert.equal(pendingAutosaveCount(), 1, 'settlement after undo must reschedule the autosave');
+    await fireAutosaves();
+    await tickMicrotasks(20);
+    inst.renderStable();
+    assert.equal(disk, 'B0', 'rescheduled autosave persists the restored text');
+    assert.equal(ref.current.hasDirty(), false, 'restored text settles clean');
+    assert.ok(!inst.hasDirtyBadge(), 'dirty badge clears after the rescheduled save');
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'B0'), undefined, 'cache cleared once the restored draft is saved');
+    inst.unmount();
+  } finally {
+    autosaveTimers.clear();
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    restoreGlobals();
+  }
+});
