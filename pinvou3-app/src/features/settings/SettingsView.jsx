@@ -827,8 +827,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const [filledFromEndpoint, setFilledFromEndpoint] = useState(false);
       // 逐行/批量添加后的行内结果:{ ok, text, addedCount? } | null——ok 决定状态行红/绿
       // (复审 M4:失败曾硬编码绿色);失败时 picker 保持打开重试,同一份提示经
-      // addNotice 透传进 picker,不再被其全屏遮罩挡住。成功通知的 addedCount
-      // (迟到刷新复审)供渲染层在读取降级期间换算刷新失败文案,见下 endpointAddNotice。
+      // addNotice 透传进 picker,不再被其全屏遮罩挡住。
+      // Successful notices carry addedCount (late-refresh review) so the render
+      // layer can swap in the reload-failed copy while the read is degraded;
+      // see endpointAddNotice below.
       const [endpointAddResult, setEndpointAddResult] = useState(/** @type {{ ok: boolean, text: string, addedCount?: number } | null} */ (null));
       const [addingAllModels, setAddingAllModels] = useState(false);
       // 单行添加在飞(round-3 审 M3):state 驱动 picker 行按钮禁用,ref 同步
@@ -998,12 +1000,16 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // medium→high，或 openai_compatible 改到官方 deepseek 端点后档位从无到有 → 默认
       // high）。与目录选择（chooseModel / applyCatalogItem）的「重置到默认」区分：目录
       // 选择是显式换模型，手输是改字段，保留有效值更符合直觉且不会误清用户的旧选择。
-      // 两个手输入口送进来的字段必须是 JS trim 后的草稿——渲染档表的描述符
-      // （useModelReasoningTierState）与 doSave payload 都按 model.trim()/baseUrl.trim()
-      // 解析 route：JS trim 会剥掉首尾 U+FEFF BOM，而档位路由谓词内的 rustTrim 镜像
-      // 刻意保留它（对齐底座 str::trim 的 fail-closed），喂原始草稿会以与显示/保存
-      // 不同的 route 归一——地址框里一个不可见的粘贴前缀就能在保存地址不变的情况下
-      // 清掉/改写已选档位（复审：三条路径共用同一份归一草稿）。
+      // The fields fed in through both manual-entry handlers must be the
+      // JS-trimmed draft — the tier table descriptor (useModelReasoningTierState)
+      // and the doSave payload both resolve the route on
+      // model.trim()/baseUrl.trim(): JS trim strips an edge U+FEFF BOM while the
+      // rustTrim twin inside the tier route predicates deliberately keeps it
+      // (fail-closed parity with the foundation's str::trim), so feeding the raw
+      // draft normalizes on a route different from display/save — a single
+      // invisible pasted prefix in the address box could clear/rewrite the
+      // selected tier while the saved address stays unchanged (review: the
+      // three paths share one normalized draft).
       function renormalizeReasoningEffort(modelDescriptor) {
         setReasoningEffort(normalizeStoredReasoningEffort(modelDescriptor, reasoningEffort));
       }
@@ -1277,8 +1283,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           // 已落库:进父层「已提交未确认」簿(r3 复审刷新失败分支);链尾裁定
           // 说身份已被删(刷新尾窗内)则不入簿(复审 P2×2,见 bookSaveOutcome)。
           bookSaveOutcome(pickKeys, outcome);
-          // 计数留在通知上(复审·迟到刷新):此刻仍挂起的更新读取若随后降级,
-          // 状态行会按下面的渲染口径换成带该计数的刷新失败文案——与批量路径同一臂。
+          // Keep the count on the notice (review, late refresh): if the update
+          // read still pending at this moment degrades afterwards, the status
+          // line swaps in the reload-failed copy carrying that count per the
+          // render derivation below — same arm as the batch path.
           setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(1), addedCount: 1 });
         } catch (e) {
           // 失败:picker 保持打开供重试,提示以 addNotice 就地透传(复审 M4)。
@@ -1564,11 +1572,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             setEndpointPickerOpen(false);
             return;
           }
-          // 上面的证据裁定是一次性的:此刻仍有更新的序号栅栏读取在飞,它在绿色
-          // 通知落定之后才 resolve,一旦失败(loadModels 清空显示列表)名单就会
-          // 在绿色「已添加 N」下变空。把已保存计数留在通知上,渲染层
-          // (endpointAddNotice)在读取保持降级期间把它换成刷新失败文案;
-          // 下一次健康读取再把该行翻回绿色。
+          // The evidence verdict above is one-shot: a newer seq-fenced read may
+          // still be in flight at this instant, resolving only after the green
+          // notice lands; once it fails (loadModels empties the displayed list)
+          // the roster goes empty under the green "Added N". Keep the saved
+          // count on the notice so the render layer (endpointAddNotice) swaps
+          // it for the reload-failed copy while the read stays degraded; the
+          // next healthy read flips the line back to green.
           setEndpointAddResult({ ok: true, text: settingsCopy.addedCount(added), addedCount: added });
           setEndpointPickerOpen(false);
         } catch (e) {
@@ -2043,9 +2053,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           }
           // 同一 provider 内换模型时重置思考深度到新模型的默认档位：K2.6 选 off 后切 K3
           // 会残留不在 K3 档位表内的 off，界面无高亮且保存仍写旧值；与 applyCatalogItem 一致。
-          // base_url 同样按 JS trim 后的草稿解析（与档表/保存同口径，
-          // 见 renormalizeReasoningEffort）：不可见的粘贴前缀不该让默认档位
-          // 落在与显示/保存不同的 route 上。
+          // base_url is likewise resolved on the JS-trimmed draft (same scope
+          // as the tier table/save, see renormalizeReasoningEffort): an
+          // invisible pasted prefix must not land the default tier on a route
+          // different from display/save.
           setReasoningEffort(reasoningEffortForModelSwitch({ preset, model: nextModel, vendor, base_url: baseUrl.trim(), endpoint_mode: endpointMode }));
           // Explicit model switches also reset the manual context window and the output cap so neither leaks across models (same reset discipline as applyCatalogItem).
           setContextWindow('');
@@ -2595,15 +2606,21 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           </section>
         );
       };
-      // 迟到刷新降级(复审):批量/单行成功路径对已发布证据只在关闭时检查一次;
-      // 此刻仍挂起的更新序号栅栏读取在绿色通知落定之后才 resolve,一旦降级,
-      // loadModels 会清空显示列表,名单就在绿色「已添加 N」下变空。这里的渲染
-      // 派生在读取保持降级期间把状态行换成带已保存计数的刷新失败文案(计数不丢,
-      // 复审:保留已保存数量并在迟到警告到达时呈现);下一次健康读取把该行翻回
-      // 绿色——与镜像 effect 的既有语义同源:失败读出的空列表不是权威结果,已
-      // 落库条目仍在(lastConfirmedModels 保留)。失败判定与镜像 effect 同口径:
-      // props 快照标记 OR 活体证据(覆盖 publication→commit 窗口);bridge 未提供
-      // 活体读取时只看 props。
+      // Late-refresh degrade (review): the batch/single-row success paths check
+      // the published evidence only once, at close; an update seq-fenced read
+      // still pending at that instant resolves after the green notice lands,
+      // and once it degrades loadModels empties the displayed list, leaving the
+      // roster empty under the green "Added N". This render derivation swaps
+      // the status line for the reload-failed copy carrying the saved count for
+      // as long as the read stays degraded (the count is not lost — review:
+      // keep the saved count and present it when the late warning arrives); the
+      // next healthy read flips the line back to green. Same lineage as the
+      // mirror effect's existing semantics: an empty list from a failed read is
+      // not an authoritative result, the persisted entries are still there
+      // (lastConfirmedModels retains them). The failure check shares the mirror
+      // effect's scope: props snapshot flag OR live evidence (covering the
+      // publication→commit window); when the bridge offers no live read, only
+      // props are consulted.
       const liveModelsEvidence = typeof bridge.models?.readPublishedModelsEvidence === 'function'
         ? bridge.models.readPublishedModelsEvidence()
         : null;
@@ -2858,8 +2875,10 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   {(fetchModelsMessage || endpointAddNotice) && (
                     // 复审 M4:添加结果按 .ok 双色显示,不再硬编码绿色;失败时
                     // picker 保持打开,同一份提示经 addNotice 在 picker 内可见。
-                    // endpointAddNotice(而非 endpointAddResult):迟到刷新降级期间
-                    // 绿色成功行换成带计数的刷新失败文案(见上面的渲染派生)。
+                    // endpointAddNotice (not endpointAddResult): during a
+                    // late-refresh degrade the green success line swaps for the
+                    // reload-failed copy with the count (see the render
+                    // derivation above).
                     <div data-testid="model-form-fetch-lists-status" className={`px-1 mt-1.5 text-[12px] leading-4 ${fetchModelsMessage ? (fetchModelsMessage.ok ? 'text-[#137333] dark:text-[#93D5A6]' : 'text-[#FF3B30]') : (endpointAddNotice.ok ? 'text-[#137333] dark:text-[#93D5A6]' : 'text-[#FF3B30]')}`}>
                       {fetchModelsMessage ? fetchModelsMessage.message : endpointAddNotice.text}
                     </div>

@@ -380,9 +380,11 @@ assert.match(
 );
 // 复审 M4(添加结果的可见性):endpointAddResult 升级为 { ok, text, addedCount? } | null——
 // 失败曾是硬编码绿色,且 picker 打开时表单状态行被全屏遮罩挡住。钉四条形状:
-// 状态对象、.ok 双色三目、.text 渲染、prop 透传进 picker。(迟到刷新复审:
-// 成功通知带 addedCount,状态行/picker 渲染派生的 endpointAddNotice——读取
-// 保持降级期间绿色成功行换成带计数的刷新失败文案。)
+// 状态对象、.ok 双色三目、.text 渲染、prop 透传进 picker。
+// (Late-refresh review: successful notices carry addedCount, and the status
+// line / picker render the derived endpointAddNotice — for as long as the read
+// stays degraded, the green success line swaps for the reload-failed copy
+// carrying the count.)
 assert.match(
   settingsViewSource,
   /setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(1\), addedCount: 1 \}\)/,
