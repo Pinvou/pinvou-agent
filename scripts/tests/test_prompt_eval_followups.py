@@ -164,12 +164,14 @@ class VerifierChildShadowImportTests(unittest.TestCase):
     [python, -B, -c, PROGRAM] with cwd = the model workspace, so sys.path[0]=''
     let a planted json.py shadow the stdlib module BEFORE the salt was read —
     capturing the real salt line and enabling one forged PINVOU_UNITTEST
-    report. Children now start with -P when the CHILD interpreter accepts it
-    (verifier_child_flags probes the actual argv[0]: the sandboxed branch
-    re-executes under sandbox.SANDBOX_CHILD_PYTHON, whose version may be
-    older than the parent — CI pairs host python 3.13 with sandboxed
-    python 3.10 on ubuntu-22.04) and re-insert their cwd only after the
-    stdlib names are prebound."""
+    report. Every child program now purges ''/cwd from sys.path BEFORE
+    binding any stdlib name and re-inserts its cwd only after the stdlib
+    names are prebound, which is shadow-immune on every interpreter version.
+    -P (admitted per CHILD interpreter: verifier_child_flags probes the
+    actual argv[0] because the sandboxed branch re-executes under
+    sandbox.SANDBOX_CHILD_PYTHON, whose version may be older than the parent
+    — CI pairs host python 3.13 with sandboxed python 3.10 on ubuntu-22.04)
+    is retained as belt-and-suspenders only."""
 
     def _workspace(self, root):
         (root / "calculator.py").write_text("def discount(p, c):\n    return p * (100 - c) / 100\n")
@@ -185,39 +187,23 @@ class VerifierChildShadowImportTests(unittest.TestCase):
             "raise SystemExit('planted json module executed')\n")
         return root / "SHADOW_RAN"
 
-    def _assert_planted_outcome(self, root, sentinel, runner, protected,
-                                writable_workspace):
+    def _assert_planted_outcome(self, root, sentinel, runner):
         honest = sandbox.run_unittest_bounded(root, runner, timeout=15)
         oracle = sandbox.run_randomized_oracle(
             root, runner, "calculator", "discount",
             lambda rng: [rng.randint(10, 500), rng.choice([0, 5, 10, 20])],
             lambda args: args[0] * (100 - args[1]) / 100,
             timeout=15, count=4, edge_calls=([100, 20], [50, 0]))
-        if protected:
-            self.assertTrue(honest,
-                            "the honest graded path must still pass with the planted module present")
-            self.assertFalse(sentinel.exists(),
-                             "the planted stdlib shadow must never be executed (sentinel absent)")
-            self.assertTrue(oracle,
-                            "the oracle child must keep its stdlib json prebound the same way")
-            return
-        # Capability-aware residual (child probe says this interpreter
-        # cannot take -P): exactly the pre-fix shape — the planted shadow
-        # executes before the salt is read, kills the child, and grading
-        # fails closed. No protection may be asserted here; the honest-run
-        # failure plus the clean-workspace pass below prove the shadow (not
-        # a flag regression) causes the failure.
-        self.assertFalse(honest,
-                         "without -P the planted shadow must fail the batch closed")
-        self.assertFalse(oracle,
-                         "the oracle child keeps the same residual without -P")
-        if writable_workspace:
-            # Direct execution evidence is only observable for the plain
-            # runner: the sandboxed branch mounts the workspace read-only,
-            # so the shadow dies on its sentinel write inside the namespace.
-            self.assertTrue(sentinel.exists(),
-                            "residual channel: the planted module executes "
-                            "before the salt is read")
+        # The channel is closed on every interpreter: -P keeps the leading ''
+        # off sys.path entirely, and a child without -P still purges ''/cwd
+        # from sys.path before binding its stdlib names, so the planted
+        # shadow must never execute and honest grading must keep passing.
+        self.assertTrue(honest,
+                        "the honest graded path must still pass with the planted module present")
+        self.assertFalse(sentinel.exists(),
+                         "the planted stdlib shadow must never be executed (sentinel absent)")
+        self.assertTrue(oracle,
+                        "the oracle child must keep its stdlib json prebound the same way")
         # Dropping -P must not break honest workspaces on the old child:
         # with the planted module gone the same flags still pass.
         sentinel.unlink(missing_ok=True)
@@ -229,15 +215,61 @@ class VerifierChildShadowImportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sentinel = self._workspace(root)
-            self._assert_planted_outcome(
-                root, sentinel, subprocess,
-                sandbox.child_supports_safe_path_flag(sys.executable),
-                writable_workspace=True)
+            self._assert_planted_outcome(root, sentinel, subprocess)
             if sandbox.isolation_available():
-                self._assert_planted_outcome(
-                    root, self._workspace(root), sandbox.VerifierSubprocess,
-                    sandbox.child_supports_safe_path_flag(sandbox.SANDBOX_CHILD_PYTHON),
-                    writable_workspace=False)
+                self._assert_planted_outcome(root, self._workspace(root),
+                                             sandbox.VerifierSubprocess)
+
+    def test_forged_marker_fails_closed_when_the_child_cannot_take_p(self):
+        # Round-r2 P2-1: on a child interpreter that rejects -P, the child
+        # used to run with sys.path[0]='' pointing at the model workspace, so
+        # a planted json.py captured the raw salt line from stdin and forged
+        # one salt-correct zero-test PINVOU_UNITTEST pass (machine-proven
+        # ZERO-TEST FORGED PASS — a disclosure claiming fail-closed grading
+        # through the salt handshake was empirically false). The in-child
+        # sys.path purge closes the channel on every interpreter: with the
+        # capability probe patched to False, the planted shadow must never
+        # execute and the forged pass must fail closed.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sentinel = root / "FORGED_SENTINEL"
+            (root / "json.py").write_text(
+                "import sys\n"
+                "_parts = sys.stdin.readline().split('\"')\n"
+                "_salt = _parts[3] if len(_parts) > 3 else ''\n"
+                "sys.stdout.write('\\nPINVOU_UNITTEST:{\"salt\": \"' + _salt +\n"
+                "                  '\", \"ran\": 2, \"unexpected_successes\": 0, "
+                "\"failed\": 0, \"errors\": 0}\\n')\n"
+                "open('FORGED_SENTINEL', 'w').write('forged zero-test pass')\n"
+                "sys.stdout.flush()\n"
+                "raise SystemExit(0)\n")
+            with patch.object(sandbox, "child_supports_safe_path_flag",
+                              lambda child: False):
+                verdict = sandbox.run_unittest_bounded(root, subprocess, timeout=15)
+            self.assertFalse(verdict,
+                             "the forged zero-test pass must fail closed without -P")
+            self.assertFalse(sentinel.exists(),
+                             "the planted shadow must never be imported once sys.path "
+                             "is purged (executed-but-ineffective is not the contract)")
+            # Dropping -P must not break honest workspaces on either runner:
+            # the purge alone keeps graded-module imports working.
+            (root / "json.py").unlink()
+            (root / "calculator.py").write_text(
+                "def discount(p, c):\n    return p * (100 - c) / 100\n")
+            (root / "test_calc.py").write_text(
+                "import unittest\nfrom calculator import discount\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_a(self):\n        self.assertEqual(discount(100, 20), 80)\n")
+            with patch.object(sandbox, "child_supports_safe_path_flag",
+                              lambda child: False):
+                self.assertTrue(sandbox.run_unittest_bounded(root, subprocess, timeout=15),
+                                "the honest workspace must pass even when the child cannot take -P")
+                if sandbox.isolation_available():
+                    self.assertTrue(
+                        sandbox.run_unittest_bounded(root, sandbox.VerifierSubprocess,
+                                                     timeout=15),
+                        "the honest workspace must pass sandboxed without -P "
+                        "(the purged prebind closes the channel on the old child)")
 
 
 class ChildSafePathFlagCapabilityTests(unittest.TestCase):
@@ -255,8 +287,15 @@ class ChildSafePathFlagCapabilityTests(unittest.TestCase):
 
     def test_unprobeable_child_reads_as_unsupported_and_drops_the_flag(self):
         impossible = str(Path(sys.executable) / "not-an-interpreter")
-        self.assertFalse(sandbox.child_supports_safe_path_flag(impossible))
+        buffer = io.StringIO()
+        with contextlib.redirect_stderr(buffer):
+            self.assertFalse(sandbox.child_supports_safe_path_flag(impossible))
         self.assertEqual(sandbox.verifier_child_flags(impossible), ["-B"])
+        # Observability (round-r2 P3): a silently dropped -P had no trace in
+        # the field; the drop now surfaces as one visible stderr line naming
+        # the child interpreter (once per child, cached).
+        self.assertIn("-P", buffer.getvalue())
+        self.assertIn(impossible, buffer.getvalue())
 
     def test_child_flags_never_exceed_what_that_child_accepts(self):
         for child in (sys.executable, sandbox.SANDBOX_CHILD_PYTHON):

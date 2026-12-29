@@ -310,12 +310,20 @@ def _clean_child_env():
 
 
 _UNITTEST_PROGRAM = r'''import sys
+# Shadow-import closure (see verifier_child_flags): the model-owned workspace
+# reaches sys.path as the leading '' entry on every -c/- child that runs
+# without -P. Purge it — and the literal cwd string as soon as os is bound —
+# BEFORE any stdlib name is bound, so a planted json.py can never shadow the
+# stdlib module that reads the salt line below, on every interpreter version
+# and with or without -P. -P only stops the interpreter from prepending ''
+# in the first place; the purge is the mechanism that closes the channel.
+sys.path[:] = [entry for entry in sys.path if entry != ""]
 sys.pycache_prefix = None
-import io, json, os, unittest
-# The cwd is re-admitted only AFTER the harness's stdlib names are prebound:
-# -P (see verifier_child_flags) keeps the model-owned workspace off sys.path
-# during the imports above, so a planted json.py can no longer shadow the
-# stdlib module that reads the salt line below.
+import os
+sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]
+import io, json, unittest
+# The cwd is re-admitted only AFTER the harness's stdlib names are prebound,
+# so graded-module imports keep working.
 sys.path.insert(0, os.getcwd())
 _dumps = json.dumps
 _loads = json.loads
@@ -355,36 +363,54 @@ def child_supports_safe_path_flag(child):
     actual argv[0] once per process and cache (same pattern as
     isolation_status): a spawn fault, timeout, or nonzero exit — including a
     flag-usage error — reads as unsupported, so the child keeps its pre-fix
-    flag set (the shadow-import residual then stays open for that
-    interpreter; see verifier_child_flags)."""
+    flag set (one stderr line notes the drop; the in-child sys.path purge
+    still closes the shadow-import channel — see verifier_child_flags)."""
     try:
         probe = subprocess.run([child, "-B", "-P", "-c", "pass"],
                                capture_output=True, timeout=15)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        _note_safe_path_flag_dropped(child, f"probe failed to start ({error})")
         return False
-    return probe.returncode == 0
+    if probe.returncode != 0:
+        _note_safe_path_flag_dropped(child, f"child rejected -P (exit {probe.returncode})")
+        return False
+    return True
+
+
+def _note_safe_path_flag_dropped(child, reason):
+    # Observability (round-r2 P3): a silently dropped -P had no trace in the
+    # field. The in-child sys.path purge now closes the shadow-import channel
+    # on every interpreter, but the capability drop is still worth one
+    # visible line per child interpreter (the caller is lru_cached, so this
+    # fires at most once per child per process).
+    print(f"[eval-ns] child interpreter {child} runs without -P ({reason}); "
+          f"the in-child sys.path purge still closes the shadow-import channel",
+          file=sys.stderr)
 
 
 def verifier_child_flags(child=None):
     """Interpreter flags for every verifier child (unittest/oracle/diagnostic).
 
     -B (ancient, accepted by every plausible child) keeps bytecode caches
-    out of the model-writable workspace. -P (safe path, Python >= 3.11)
-    keeps the model-owned cwd off sys.path while the child program prebinds
-    its stdlib names, closing the shadow-import channel: with plain ``-c``
-    the child starts with sys.path[0]='' pointing at the workspace, so a
-    planted json.py executed before the salt was read could capture the real
-    salt line and forge one PINVOU_UNITTEST report. Each child program
-    re-inserts its cwd (sys.path.insert(0, os.getcwd())) only after its
-    stdlib imports, so graded-module imports keep working.
+    out of the model-writable workspace. The shadow-import channel itself —
+    with plain ``-c`` a child starts with sys.path[0]='' pointing at the
+    model-owned workspace, so a planted json.py executed before the salt was
+    read could capture the real salt line and forge one PINVOU_UNITTEST
+    report — is closed inside every child program: each purges '' and its
+    literal cwd from sys.path BEFORE binding any stdlib name, which is
+    shadow-immune on every interpreter version and needs no flag support.
+    Each child program re-inserts its cwd (sys.path.insert(0, os.getcwd()))
+    only after its stdlib imports, so graded-module imports keep working.
 
-    -P is admitted per child interpreter (child_supports_safe_path_flag,
-    default this process's interpreter), never via the parent's
-    sys.version_info: the sandboxed branch re-executes under
-    SANDBOX_CHILD_PYTHON, whose version can be older than the parent's. When
-    the probe says the child cannot take -P, the flag is omitted and the
-    child keeps the pre-fix flag set — the shadow-import residual stays open
-    for that interpreter, gated by the probe."""
+    -P (safe path, Python >= 3.11) is retained as belt-and-suspenders: it
+    stops the interpreter from prepending '' in the first place. It is
+    admitted per child interpreter (child_supports_safe_path_flag, default
+    this process's interpreter), never via the parent's sys.version_info:
+    the sandboxed branch re-executes under SANDBOX_CHILD_PYTHON, whose
+    version can be older than the parent's. When the probe says the child
+    cannot take -P, the flag is omitted (one stderr line notes the drop);
+    the purge above still closes the shadow-import channel on that
+    interpreter."""
     return ["-B"] + (["-P"] if child_supports_safe_path_flag(
         sys.executable if child is None else child) else [])
 
@@ -410,10 +436,12 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     the running frame to recover the salt (the irreducible trust boundary
     already documented for visible_tests_pass); the separate shadow-import
     channel — a planted workspace module executed before the stdlib salt
-    reader was bound — is closed by the child's -P flag (admitted per child
-    interpreter by the verifier_child_flags probe) plus the child program's
-    stdlib-first prebinding; on a child that rejects -P the channel stays
-    open and grading keeps failing closed through the salt handshake.
+    reader was bound — is closed inside the child program itself: ''/cwd are
+    purged from sys.path before the stdlib salt reader is bound, so the
+    channel is shadow-immune on every interpreter version. The child's -P
+    flag (admitted per child interpreter by the verifier_child_flags probe)
+    is retained as belt-and-suspenders only: on a child that rejects -P the
+    purge alone closes the channel.
     Independent functional oracles stay parent-reconciled.
     When runner is None, the sandboxed VerifierSubprocess runs the model code
     and never falls back to unsandboxed host subprocess (missing bwrap fails
@@ -501,8 +529,14 @@ def run_randomized_oracle(root, runner, module, function, sample, reference,
     calls.extend(list(sample(rng)) for _ in range(max(0, count - len(calls))))
     expected = [reference(arguments) for arguments in calls]
     program = r'''import sys
+# Shadow-import closure (see verifier_child_flags): purge the model-owned
+# workspace from sys.path before any stdlib name is bound (works on every
+# interpreter version, with or without -P).
+sys.path[:] = [entry for entry in sys.path if entry != ""]
 sys.pycache_prefix = None
-import importlib, json, os
+import os
+sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]
+import importlib, json
 # Stdlib-first prebinding (see verifier_child_flags): the model-owned cwd
 # enters sys.path only after importlib/json are bound to the real stdlib.
 sys.path.insert(0, os.getcwd())

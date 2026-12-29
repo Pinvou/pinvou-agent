@@ -14,10 +14,20 @@ from prompt_eval_sandbox import (VerifierSubprocess, safe_exists, safe_is_symlin
 
 MARKER = "PINVOU_API_DIAGNOSTIC:"
 PROGRAM = r'''
-import inspect, json, os, runpy, sys
+import sys
+# Shadow-import closure (see sandbox.verifier_child_flags): the model-owned
+# workspace reaches sys.path as the leading '' entry on every -c child that
+# runs without -P. Purge it — and the literal cwd string once os is bound —
+# BEFORE any stdlib name is bound, so a planted workspace module cannot
+# shadow inspect/json/runpy, on every interpreter version and with or
+# without -P.
+sys.path[:] = [entry for entry in sys.path if entry != ""]
+import os
+sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]
+import inspect, json, runpy
 # Stdlib-first prebinding (see sandbox.verifier_child_flags): the cwd is
 # re-admitted only after inspect/json/runpy are bound to the real stdlib,
-# so a planted workspace module cannot shadow them.
+# so graded-module imports keep working.
 sys.path.insert(0, os.getcwd())
 source, function, calls = sys.argv[1:]
 calls = json.loads(calls)

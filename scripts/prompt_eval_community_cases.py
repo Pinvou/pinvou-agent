@@ -125,10 +125,17 @@ def merge_oracle(path):
     # 同理（防 copy 模块属性被换）。同解释器判定仍有不可根除的伪造面，本层
     # 只抬高伪造成本——结论性判定始终由父端参照实现给出。
     program = r'''
-import copy, json, os, runpy, sys
+import sys
+# Shadow-import closure (see sandbox.verifier_child_flags): purge the
+# model-owned workspace from sys.path before any stdlib name is bound
+# (works on every interpreter version, with or without -P).
+sys.path[:] = [entry for entry in sys.path if entry != ""]
+import os
+sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]
+import copy, json, runpy
 # Stdlib-first prebinding (see sandbox.verifier_child_flags): the cwd is
-# re-admitted only after copy/json/runpy are bound to the real stdlib, so a
-# planted workspace module cannot shadow them.
+# re-admitted only after copy/json/runpy are bound to the real stdlib, so
+# graded-module imports keep working.
 sys.path.insert(0, os.getcwd())
 _dumps = json.dumps
 _loads = json.loads
@@ -294,10 +301,11 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
         # 不进 argv）。fd 通道已移除——bubblewrap 无 --preserve-fds 选项，
         # 描述符桥在一切隔离运行中不可达（round-e 复审 P1-1）。活性模块
         # 仍可从 __main__ 作用域读到盐值并抑制诚实行（工作区植入同名模块、
-        # 抢在 stdlib 绑定前执行以截获盐值的影子导入通道已由 -P——按实际
-        # 子解释器探测准入，见 sandbox.verifier_child_flags——与子程序的
-        # stdlib 预绑定关闭；拒绝 -P 的旧子解释器上该通道按修复前原状保留
-        # ——__main__ 内省是仅剩的同解释器通道），因此
+        # 抢在 stdlib 绑定前执行以截获盐值的影子导入通道已由子程序的
+        # sys.path 净化关闭——绑定任何 stdlib 名之前清除 ''/cwd，对一切
+        # 解释器版本生效，见 sandbox.verifier_child_flags；-P 按实际子解释
+        # 器探测准入，仅作 belt-and-suspenders——__main__ 内省是仅剩的
+        # 同解释器通道），因此
         # visible_tests_pass 是诊断性信号而非可信完成边界；用例判定以上方
         # 父端重算的 merge_oracle 为准（review 5957730968 item 3 / round-e
         # 复审 P1-2）。该信号仍是 passed 的失败方向合取：判定行缺失或不
@@ -305,7 +313,14 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
         # P3 措辞校准）。
         salt = os.urandom(16).hex()
         program = f'''
-import io, json, os, sys, unittest
+import sys
+# Shadow-import closure (see sandbox.verifier_child_flags): purge the
+# model-owned workspace from sys.path before any stdlib name is bound
+# (works on every interpreter version, with or without -P).
+sys.path[:] = [entry for entry in sys.path if entry != ""]
+import os
+sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]
+import io, json, unittest
 # Stdlib-first prebinding (see sandbox.verifier_child_flags): the cwd is
 # re-admitted only after io/json/unittest are bound to the real stdlib.
 sys.path.insert(0, os.getcwd())
