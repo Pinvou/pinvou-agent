@@ -2103,31 +2103,46 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     let hydratedCursor = 0;
     let lastMatchedPriorIndex = -1;
     const matchedPriorUser = Array.from({ length: priorItems.length }, () => false);
-    // send_error ghost turns (a rejected send persists user_start but never
-    // yields a hydrated user item) must not count into the alignment gate: an
-    // off-by-one count slams the whole gate shut and folds repeated prompts
-    // back into the old turn. Only admitted rows are compared — the same
-    // ghost exclusion the ui_turn_index recompute channel below applies to
-    // lane.timeline.
+    // send_error ghost turns (a rejected send persists user_start) follow the
+    // same dual-case selection as the placements channel above and the
+    // ui_turn_index recompute below: when the saved messages still contain
+    // the rejected user bubble, the hydrated bubbles align 1:1 with ALL
+    // user_starts (ghost start included); otherwise they align with the
+    // non-send_error starts. Hardcoding a single case yields an off-by-one
+    // count that slams the whole alignment gate shut and folds repeated
+    // prompts back into the old turn.
     const fetchedSendErrorTurnIds = sendErrorTurnIds(fetchedTimeline);
-    const fetchedUserStarts = fetchedTimeline.filter(event => event && event.event === 'user_start'
-      && event.turn_id && !fetchedSendErrorTurnIds.has(String(event.turn_id)));
-    const fetchedUserTurnTerminalTs = fetchedUserStarts.map(start => {
-      const turnId = String(start.turn_id);
-      let latest = null;
-      for (const event of fetchedTimeline) {
-        if (!event || String(event.turn_id || '') !== turnId) continue;
-        const timestamp = Number(event.timestamp);
-        if (!Number.isFinite(timestamp)) continue;
-        const terminal = event.event === 'assistant_done'
-          || event.event === 'model_recovery_terminal'
-          || (event.event === 'model_recovery' && event.model_recovery
-            && event.model_recovery.state && event.model_recovery.state !== 'waiting');
-        if (!terminal) continue;
-        if (latest == null || timestamp > latest) latest = timestamp;
+    const allFetchedUserStarts = fetchedTimeline.filter(event => event && event.event === 'user_start' && event.turn_id);
+    const visibleFetchedUserStarts = allFetchedUserStarts
+      .filter(event => !fetchedSendErrorTurnIds.has(String(event.turn_id)));
+    const fetchedUserStarts = hydratedUserIndices.length === visibleFetchedUserStarts.length
+      ? visibleFetchedUserStarts
+      : allFetchedUserStarts;
+    // Turn id → latest terminal timestamp, single pass like
+    // earliestDoneTimestampsByTurn, built lazily on the first echo-bearing
+    // comparison (its only consumer): a cold open with zero echoes used to
+    // pay an eager O(starts × events) rescan of the whole fetched timeline.
+    let fetchedTerminalTsByTurn = null;
+    const fetchedUserTurnTerminalTs = cursor => {
+      if (!fetchedTerminalTsByTurn) {
+        fetchedTerminalTsByTurn = new Map();
+        for (const event of fetchedTimeline) {
+          if (!event || !event.turn_id) continue;
+          const terminal = event.event === 'assistant_done'
+            || event.event === 'model_recovery_terminal'
+            || (event.event === 'model_recovery' && event.model_recovery
+              && event.model_recovery.state && event.model_recovery.state !== 'waiting');
+          if (!terminal) continue;
+          const timestamp = Number(event.timestamp);
+          if (!Number.isFinite(timestamp)) continue;
+          const id = String(event.turn_id);
+          const known = fetchedTerminalTsByTurn.get(id);
+          if (known == null || timestamp > known) fetchedTerminalTsByTurn.set(id, timestamp);
+        }
       }
-      return latest;
-    });
+      const start = fetchedUserStarts[cursor];
+      return start ? (fetchedTerminalTsByTurn.get(String(start.turn_id)) ?? null) : null;
+    };
     const fetchedUserStartsAligned = fetchedUserStarts.length === hydratedUserIndices.length;
     // Absorbing an old bubble that already carries a local terminal (the
     // prior timeline holds an assistant_done whose timestamp is later than
@@ -2164,7 +2179,7 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
         // it into the closed saved turn (which would lose the old turn's error).
         if (priorUser.localEchoTs != null) {
           if (fetchedUserStartsAligned) {
-            const terminalTs = fetchedUserTurnTerminalTs[cursor];
+            const terminalTs = fetchedUserTurnTerminalTs(cursor);
             if (terminalTs == null) {
               // Done-less fetched candidate (turn still in flight): folding
               // the echo in unconditionally let an in-flight older turn
