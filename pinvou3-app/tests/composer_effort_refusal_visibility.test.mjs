@@ -13,6 +13,17 @@
 //   - refreshed list omits model  → banner still rendered (standalone branch);
 //   - refreshed list empty        → banner still rendered (no early null);
 //   - empty list, no failure      → selector stays hidden (unchanged behavior).
+//
+// Native Code parent boundary (PR #1014 review P2, round-4, zhuowp +
+// JensenChen28): the child-side controls above cannot help when the PARENT
+// unmounts the child outright. The native Code composer gated its selector
+// mount on nonempty model choices, so a degraded/failed recovery refresh
+// (which publishes an empty display list) removed the child — the
+// effortSaveError state owner — before the refusal could render. The suite
+// therefore also extracts the SHIPPED native parent mount JSX verbatim from
+// CodexAcpView.jsx, composes it around the real shipped child fixture, and
+// pins: selected model → selector rendered; degraded empty list + pending
+// refusal → refusal still rendered; empty list without a refusal → nothing.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,6 +38,7 @@ import { dict } from './helpers/i18n-all.js';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.join(here, '..');
 const composerSharedPath = path.join(appRoot, 'src', 'features', 'settings', 'composer-shared.jsx');
+const codexViewPath = path.join(appRoot, 'src', 'features', 'codex', 'CodexAcpView.jsx');
 
 // The refusal copy the composer catch stores comes straight from the shipped
 // dictionaries (the [refusal:<code>] token selects modelSaveRefusals copy;
@@ -42,6 +54,7 @@ assert.ok(typeof REFUSAL_COPY === 'string' && REFUSAL_COPY.length > 40, 'the shi
 const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
 
 const fixturePath = path.join(os.tmpdir(), `pinvou-composer-refusal-fixture-${process.pid}-${Date.now()}.jsx`);
+const nativeFixturePath = path.join(os.tmpdir(), `pinvou-native-mount-fixture-${process.pid}-${Date.now()}.jsx`);
 
 /** Extract the shipped component and wrap it in a stubbed render harness. */
 function buildComposerFixture() {
@@ -97,6 +110,60 @@ function buildComposerFixture() {
 
 buildComposerFixture();
 
+/**
+ * Extract the shipped native Code parent mount of ComposerModelSelector
+ * (CodexAcpView.jsx, verbatim, anchor comment through the element close).
+ * The reviewed defect lived exactly here: gating this mount on model
+ * choices unmounted the child — the refusal's state owner — whenever the
+ * recovery refresh published an empty display list. The static ban and the
+ * behavioral pins below keep the mount unconditional.
+ */
+function buildNativeMountFixture() {
+  const source = fs.readFileSync(codexViewPath, 'utf8').replace(/\r\n/g, '\n');
+  const anchor = '{/* The selector must stay mounted';
+  const start = source.indexOf(anchor);
+  assert.ok(start >= 0, 'the native mount anchor comment must stay in place');
+  const elementStart = source.indexOf('<ComposerModelSelector', start);
+  assert.ok(elementStart > start, 'the native mount must render ComposerModelSelector after the anchor');
+  // Slice through the next sibling so a re-introduced mount gate (whatever
+  // it keys on) lands INSIDE the fixture, parses, and is caught by the
+  // behavioral pins below — not merely by a parse error.
+  const end = source.indexOf('<ComposerToolMenu', elementStart);
+  assert.ok(end > elementStart, 'the native mount region must end before ComposerToolMenu');
+  const sliced = source.slice(start, end).trimEnd();
+  assert.ok(!sliced.includes('nativeModelChoices'), 'the native mount must not be gated on model choices');
+
+  // Bindings mirror the shipped native call site; `bs`/`selectedId` stay
+  // render-time globals so each scenario can drive its own bridge state.
+  const prelude = [
+    'const React = globalThis.__PINVOU_FIXTURE_REACT__;',
+    'const ComposerModelSelector = globalThis.__PINVOU_FIXTURE_CHILD_COMPONENT__;',
+    'const NativeModelSelectorMount = () => {',
+    '  const state = globalThis.__PINVOU_FIXTURE_NATIVE_STATE__;',
+    '  const t = globalThis.__PINVOU_FIXTURE_T__;',
+    '  const bs = state.bs;',
+    '  const onGotoModelSettings = () => {};',
+    '  const activeId = state.activeId;',
+    '  const nativeSessionModelId = state.selectedId;',
+    '  const busy = false;',
+    '  const working = false;',
+    '  const switchNativeModel = () => {};',
+    '  const nativeMultiAgentEnabled = false;',
+    '  const nativeMultiAgentAvailable = true;',
+    '  const switchNativeMultiAgent = () => {};',
+    '  return (',
+    '    <>',
+    `      ${sliced}`,
+    '    </>',
+    '  );',
+    '};',
+    'export { NativeModelSelectorMount };',
+  ].join('\n');
+  fs.writeFileSync(nativeFixturePath, `${prelude}\n`);
+}
+
+buildNativeMountFixture();
+
 globalThis.window = globalThis.window || { TauriBridge: undefined };
 // Hand the fixture the REAL React instance the SSR renderer uses, so the
 // extracted component builds genuine elements despite the stubbed scope.
@@ -115,10 +182,17 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 const { ComposerModelSelector } = await vite.ssrLoadModule(fixturePath);
+// Compose the shipped native parent mount around the REAL shipped child:
+// the parent-boundary regression must exercise the actual parent→child
+// handoff, not another double of the selector.
+globalThis.__PINVOU_FIXTURE_CHILD_COMPONENT__ = ComposerModelSelector;
+globalThis.__PINVOU_FIXTURE_T__ = t;
+const { NativeModelSelectorMount } = await vite.ssrLoadModule(nativeFixturePath);
 
 after(async () => {
   await vite.close();
   fs.rmSync(fixturePath, { force: true });
+  fs.rmSync(nativeFixturePath, { force: true });
   if (!hadWindow) delete globalThis.window;
 });
 
@@ -201,4 +275,65 @@ test('an empty list without a pending refusal keeps hiding the selector', () => 
   });
   assert.equal(emptyNoError, '', 'the pre-existing no-models early return must stay byte-identical when nothing needs reporting');
   assert.ok(!emptyNoError.includes('composer-effort-save-error'), 'no banner may render without a stored refusal');
+});
+
+/** Render the shipped native parent mount wrapping the shipped child selector. */
+function renderNativeMount({ savedModels, selectedId, effortSaveError, open = true }) {
+  // Same hook-order pin as renderPostFailure: the queue is consumed by the
+  // SHIPPED child rendered underneath the shipped parent mount.
+  globalThis.__PINVOU_FIXTURE_HOOK_QUEUE__ = [
+    [open, noop], // open — a failed save keeps the popover open
+    [false, noop], // multiAgentBusy
+    [false, noop], // multiAgentRevealing
+    [effortSaveError, noop], // set by the localized catch before this render
+  ];
+  globalThis.__PINVOU_FIXTURE_NATIVE_STATE__ = {
+    activeId: 'session-1',
+    selectedId,
+    bs: {
+      savedModels,
+      activeSessionId: 'session-1',
+      activeModelId: selectedId,
+      currentSessionModelId: selectedId,
+      busy: false,
+    },
+  };
+  return renderToStaticMarkup(React.createElement(NativeModelSelectorMount));
+}
+
+test('the native Code parent keeps the refusal visible across a degraded recovery refresh', () => {
+  // Start state: a selected model is listed, so the native parent renders the
+  // selector trigger (the popover starts closed).
+  const mounted = renderNativeMount({
+    savedModels: [SELECTED],
+    selectedId: SELECTED.id,
+    effortSaveError: '',
+    open: false,
+  });
+  assert.ok(mounted.includes('gpt-x'), 'the native parent must render the selector while a model is selected');
+
+  // The reviewed parent transition (zhuowp + JensenChen28 P2): the refused
+  // save's recovery refresh publishes a degraded EMPTY display list before
+  // the refusal rethrows. The mount must not gate on model choices — the
+  // child (the effortSaveError state owner) stays mounted through the
+  // shipped parent JSX and the localized refusal stays visible. Pre-fix,
+  // this render produced empty markup: the parent dropped the child and the
+  // notice with it.
+  const degraded = renderNativeMount({
+    savedModels: [],
+    selectedId: SELECTED.id,
+    effortSaveError: REFUSAL_COPY,
+  });
+  assert.ok(degraded.includes('data-testid="composer-effort-save-error"'), 'the refusal banner must survive the degraded empty recovery list at the parent boundary');
+  assert.ok(degraded.includes(REFUSAL_COPY), 'the localized refusal copy must render through the shipped native parent mount');
+
+  // Unchanged behavior: an empty list without a pending refusal keeps the
+  // native parent rendering nothing (the child's own guard hides it).
+  const hidden = renderNativeMount({
+    savedModels: [],
+    selectedId: null,
+    effortSaveError: '',
+    open: false,
+  });
+  assert.equal(hidden, '', 'an empty list without a refusal must keep the native selector hidden');
 });
