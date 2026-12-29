@@ -1810,6 +1810,17 @@ function stripUserAttachmentDecoration(text) {
   // cleanup regex, so the preceding newline run is stripped with a plain loop.
   const lineStart = raw.lastIndexOf('\n') + 1;
   if (!raw.startsWith('📎 ', lineStart)) return raw;
+  // Canonical producer guard: chat.rs display_chat_message appends either a
+  // JSON name array ("📎 [\"a.png\"]") or the legacy comma list ("📎 a.png,
+  // b.png"), and the optimistic bubble emits plain basenames — every producer
+  // form is "📎 " followed by at least one comma/space-separated non-empty
+  // name token. A bare or whitespace/comma-only tail is not a producer form
+  // and stays untouched. A stricter structural check is impossible (plain
+  // basenames are indistinguishable from prose words), so a final prose line
+  // that merely starts with "📎 " plus words still strips — the collision
+  // surface stays narrow and symmetric (both sides normalize identically).
+  const names = raw.slice(lineStart + '📎 '.length).split(/[\s,]+/).filter(Boolean);
+  if (!names.length) return raw;
   // Drop the decoration line plus ALL immediately preceding newlines: the
   // optimistic bubble joins the marker with a single newline while the
   // persisted display message (chat.rs display_chat_message) joins with two,
@@ -1820,9 +1831,36 @@ function stripUserAttachmentDecoration(text) {
   return raw.slice(0, start);
 }
 
+function stripWorkspaceReferencePrefix(text) {
+  // The optimistic bubble carries the bare display text, while the persisted
+  // transcript and the chat:user_message echo keep the workspace-reference
+  // mentions as a dedicated leading line ("@docs/a.md @docs/b.md" + blank
+  // line — prepended to the wire message in CodexAcpView sendBody and wrapped
+  // verbatim by chat.rs display_chat_message). A first line consisting only
+  // of @-mention tokens is producer prefix rather than message body: drop it
+  // (and the newline run after it) from the compared text so a reference
+  // turn matches its optimistic bubble. A line carrying any non-mention
+  // token, or a @token inside the body, is left untouched.
+  if (!text.startsWith('@')) return text;
+  const lineEnd = text.indexOf('\n');
+  const firstLine = lineEnd < 0 ? text : text.slice(0, lineEnd);
+  const tokens = firstLine.split(/\s+/).filter(Boolean);
+  if (!tokens.length || tokens.some(token => !token.startsWith('@') || token.length < 2)) return text;
+  let start = lineEnd < 0 ? text.length : lineEnd + 1;
+  while (start < text.length && (text[start] === '\n' || text[start] === '\r')) start += 1;
+  return text.slice(start);
+}
+
+function normalizeUserBubbleText(text) {
+  // Strip the attachment decoration first (the optimistic bubble joins the
+  // marker with one newline, the persisted display message with two), then
+  // the workspace-reference mention prefix line.
+  return stripWorkspaceReferencePrefix(stripUserAttachmentDecoration(text));
+}
+
 function sameUserBubbleText(left, right) {
   if (left === right) return true;
-  return stripUserAttachmentDecoration(left) === stripUserAttachmentDecoration(right);
+  return normalizeUserBubbleText(left) === normalizeUserBubbleText(right);
 }
 
 /// SavedSession messages → lane.items（hydration 是 rerenderFromMessages 的精简版：
