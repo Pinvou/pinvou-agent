@@ -2569,7 +2569,7 @@ mod tests {
     /// the incomplete body silently replaced a complete index. Requires 7z
     /// for the real extraction path (same gate as the file_ingest zip e2e).
     #[test]
-    #[ignore = "需要 7z (p7zip-full)"]
+    #[ignore = "requires 7z (p7zip-full)"]
     fn archive_member_partial_warnings_flow_into_import_and_guard() {
         let dir = tempfile::tempdir().unwrap();
         let make_zip = |zip_path: &Path, inner_name: &str, bytes: &[u8]| {

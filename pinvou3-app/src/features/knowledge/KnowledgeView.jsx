@@ -1112,12 +1112,15 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         if (!outputsOnly && kbm.startupReady) loadColls();
       }, [outputsOnly, kbm.startupReady, loadColls]);
 
-      // 本视图动作(添加来源/继续导入/单文件重试)启动的任务按 ID 钉住轮询,
-      // 直到它的终态回执被展示一拍,再交还全局状态(复审 P2:全局选择器偏爱
-      // done_with_errors/interrupted,旧失败任务 A 会在新任务 B 刚以 done 终态
-      // 落库——如拒绝部分替换——后的下一拍顶掉 B 的回执并让轮询停止,拒绝
-      // 原因就此不可见;按 ID 读 B 的终态回执才能保住它,A 的失败面板随后
-      // 照常浮出,旧失败的可达性不受影响)。
+      // Jobs started by this view's own actions (add sources / resume import /
+      // single-file retry) pin the poll by ID until their terminal receipt has
+      // been displayed for one tick, then hand back to the global state
+      // (review P2: the global selector prefers done_with_errors/interrupted,
+      // so an old failed job A would, on the tick after new job B lands with a
+      // done terminal state — e.g. refusing a partial replace — override B's
+      // receipt and stop the poll, leaving the refusal reason invisible; only
+      // reading B's terminal receipt by ID preserves it, and A's failure panel
+      // then resurfaces as usual, keeping older failures reachable).
       const [pinnedJobId, setPinnedJobId] = useState(null);
       const pinnedReturningRef = useRef(false);
       const pinImportJob = useCallback((jobId) => {
@@ -1137,31 +1140,39 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
             try {
               s = await invokeTauri('kb_index_status', { jobId: pinnedId });
             } catch {
-              // 钉住的任务已不可读(如被清理):放弃钉住,下一拍回落全局状态。
+              // The pinned job is no longer readable (e.g. cleaned up): drop
+              // the pin and fall back to the global state on the next tick.
               pinnedReturningRef.current = false;
               setPinnedJobId(null);
               return;
             }
             if (s.jobId && s.jobId !== pinnedId) {
-              // 应答不是钉住的任务(兜底层按全局选择器作答):钉住语义失效,
-              // 静默放弃钉住(展示与分页代际都不动——replaceIndexState 会把
-              // 在途失败分页的 loading 复位),后续拍自然回落全局轮询。
+              // The response is not the pinned job (the fallback layer answers
+              // via the global selector): the pin semantics no longer hold.
+              // Drop the pin silently (neither the display nor the pagination
+              // generation moves — replaceIndexState resets the loading state
+              // of an in-flight failed page), and later ticks naturally fall
+              // back to the global poll.
               pinnedReturningRef.current = false;
               setPinnedJobId(null);
               return;
             }
             replaceIndexState(s);
             if (!s.running) {
-              // 终态回执在本拍渲染,本拍只负责展示:绝不能触发 loadColls
-              // (其内嵌的全局状态回读会把回执同拍顶掉,复审 P2 回归);
-              // 完成刷新挪到交还拍,彼时回执已完整展示过一拍。
+              // The terminal receipt renders on this tick, and this tick is
+              // display-only: it must never trigger loadColls (its embedded
+              // global-state read-back would override the receipt on the same
+              // tick, a review-P2 regression); the completion refresh moves to
+              // the hand-back tick, by which time the receipt has been fully
+              // displayed for one tick.
               pinnedReturningRef.current = true;
             }
             return;
           }
           const s = await invokeTauri('kb_index_status'); replaceIndexState(s);
           if (pinnedId) {
-            // 交还拍:全局状态接管展示,轮询门随钉住清除而复位。
+            // Hand-back tick: the global state takes over the display, and the
+            // poll gate resets as the pin is cleared.
             pinnedReturningRef.current = false;
             setPinnedJobId(null);
           }

@@ -339,9 +339,11 @@ pub fn kb_index_status(
     state: State<'_, KnowledgeService>,
     job_id: Option<String>,
 ) -> Result<IndexState, String> {
-    // 带 jobId 读取「具名任务」状态：桌面轮询把本视图动作启动的任务按 ID
-    // 钉住到终态回执展示（复审 P2），不能中途被全局选择器的优先级换成旧
-    // 失败任务。不带 jobId 保持全局选择器语义（浮出仍需处理的旧任务）。
+    // With a jobId, read the named job's state: the desktop poll pins the job
+    // started by this view's own actions by ID until its terminal receipt has
+    // been displayed (review P2), so the global selector must not swap in an
+    // older failed job mid-poll. Without a jobId, keep the global-selector
+    // semantics (older still-actionable failures resurface).
     match job_id {
         Some(id) => state.index_job_state(&id),
         None => Ok(state.index_status()),

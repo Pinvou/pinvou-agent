@@ -103,8 +103,10 @@ function injectSource() {
             window.__KB_GATE_INDEX__ = false;
             return new Promise(resolve => { window.__KB_RESOLVE_INDEX__ = resolve; });
           }
-          // 复审 P2 钉住轮询:带 jobId 的请求按具名任务表应答(桌面轮询把本
-          // 视图启动的任务按 ID 读到终态回执);未登记的具名任务回落全局状态。
+          // Review-P2 pinned polling: requests with a jobId are answered from
+          // the named-job table (the desktop poll reads this view's started
+          // job by ID to its terminal receipt); unregistered named jobs fall
+          // back to the global state.
           if (args && args.jobId && window.__KB_NAMED_INDEX_STATES__ && window.__KB_NAMED_INDEX_STATES__[args.jobId]) {
             return Promise.resolve(window.__KB_NAMED_INDEX_STATES__[args.jobId]);
           }
@@ -1648,12 +1650,17 @@ async function chooseRemoteUploadSource(page, testId) {
     gateHeld && docsAtSwitch.includes(2) && currentRefreshed && !staleReloaded,
     JSON.stringify({ gateHeld, docsAtSwitch, docsAfterRelease, currentRefreshed, staleReloaded }));
 
-  // 复审 P2(zhuowp @ 4a756d24):本视图动作启动的任务必须按 ID 钉住轮询到
-  // 终态回执展示,再交还全局状态。旧失败任务 A(done_with_errors)在全局
-  // 选择器里永远压过刚拒绝部分替换、以 done 终态落库的新任务 B——不钉住
-  // 时 B 的拒绝回执(skippedFiles)在轮询的下一拍被 A 顶掉且轮询停止,用户
-  // 在不知道重导入被拒的情况下继续依赖旧索引。回归形态:一个旧失败任务 +
-  // 一个只含拒绝的新完成,拒绝回执必须先可见,A 的失败面板随后照常浮出。
+  // Review P2 (zhuowp @ 4a756d24): jobs started by this view's own actions
+  // must pin the poll by ID until the terminal receipt is displayed, then
+  // hand back to the global state. An old failed job A (done_with_errors)
+  // always outranks, in the global selector, a new job B that just landed
+  // with a done terminal state after refusing a partial replace — without
+  // the pin, B's refusal receipt (skippedFiles) is overridden by A on the
+  // next poll tick and the poll stops, so the user keeps relying on the old
+  // index without knowing the reimport was refused. Regression shape: one
+  // old failed job + one new completion that contains only a refusal; the
+  // refusal receipt must be visible first, and A's failure panel then
+  // resurfaces as usual.
   await page.evaluate(() => {
     window.__KB_NAMED_INDEX_STATES__ = {
       'kb-import-refusal': {
@@ -1669,7 +1676,8 @@ async function chooseRemoteUploadSource(page, testId) {
       failedFiles:[{itemId:1,name:'旧失败-1.md',path:'/tmp/旧失败-1.md',error:'解析失败'}],
     };
   });
-  // 重进视图:挂载的全局状态拉取让 A 的失败面板先可见(旧失败可达的基线)。
+  // Re-enter the view: the mount-time global state fetch makes A's failure
+  // panel visible first (baseline: the old failure is reachable).
   await page.evaluate(() => [...document.querySelectorAll('button')]
     .find(b => (b.textContent || '').trim() === '本地文件管理')?.click());
   await sleep(150);
@@ -1677,13 +1685,15 @@ async function chooseRemoteUploadSource(page, testId) {
     .find(b => (b.textContent || '').trim() === '本地知识库')?.click());
   await sleep(450);
   const oldFailureBaseline = await page.evaluate(() => document.body.innerText.includes('旧失败-1.md'));
-  // 触发导入(添加→文件,同 ⑤ 的流程):add_sources 返回带 jobId 的新任务 B。
+  // Trigger the import (add -> file, same flow as step ⑤): add_sources
+  // returns the new job B with a jobId.
   await page.evaluate(() => { const b = [...document.querySelectorAll('button')].find(b => (b.textContent || '').includes('添加') && !b.disabled); if (b) b.click(); });
   await sleep(300);
   await page.evaluate(() => { const item = document.querySelector('[data-testid="kb-add-files"]'); if (item) item.click(); });
   await sleep(500);
   const namedPolled = await page.waitForFunction(() => window.__KB_CALLS__.some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-refusal'), { timeout: 5000 }).then(() => true).catch(() => false);
-  // B 以「拒绝部分替换」终态落库:具名状态翻为 done + skippedFiles 回执。
+  // B lands with a "refused partial replace" terminal state: the named
+  // state flips to done + a skippedFiles receipt.
   await page.evaluate(() => {
     window.__KB_NAMED_INDEX_STATES__['kb-import-refusal'] = {
       jobId:'kb-import-refusal',running:false,resumable:false,collectionId:2,
@@ -1696,7 +1706,8 @@ async function chooseRemoteUploadSource(page, testId) {
     const notice = document.querySelector('[data-testid="kb-import-skipped-files"]');
     return !!notice && (notice.innerText || '').includes('拒绝.md');
   }, { timeout: 5000 }).then(() => true).catch(() => false);
-  // 回执展示后交还全局状态:A 的失败面板重新可见(旧失败可达性保持)。
+  // After the receipt is displayed, hand back to the global state: A's
+  // failure panel is visible again (older-failure reachability preserved).
   const oldFailureBack = await page.waitForFunction(() => document.body.innerText.includes('旧失败-1.md'), { timeout: 5000 }).then(() => true).catch(() => false);
   const namedCallsAtReturn = await page.evaluate(() => window.__KB_CALLS__.filter(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-refusal').length);
   await sleep(1600);
@@ -1705,7 +1716,8 @@ async function chooseRemoteUploadSource(page, testId) {
   rec('⑬ 本视图启动的任务按 ID 钉住到拒绝回执展示再交还全局状态(旧失败任务不得遮蔽新拒绝)',
     oldFailureBaseline && namedPolled && refusalShown && oldFailureBack && namedSettled,
     JSON.stringify({ oldFailureBaseline, namedPolled, refusalShown, oldFailureBack, namedSettled, namedCallsAtReturn }));
-  // 清理:撤掉具名/启动 mock,恢复 ⑫ 遗留的全局状态,后续用例不受影响。
+  // Cleanup: remove the named/startup mocks and restore the global state
+  // left by step ⑫ so later cases are unaffected.
   await page.evaluate(() => {
     delete window.__KB_NAMED_INDEX_STATES__;
     delete window.__KB_ADD_SOURCES_STATE__;

@@ -670,12 +670,15 @@ pub(super) fn ocr_pdf(
     result
 }
 
-/// OCR 页循环后的结果裁决（纯函数）。先按「是否真的取回了文本」分流：
-/// `parts` 为空（全部尝试页都失败或空白）就是零文本提取失败，按
-/// 「未识别到文字」告警返回——截断注记绝不充当正文，否则 31 页全失败的
-/// 扫描件会因注记让字符串非空，被当成 partial 正文入库（复审 P2：与
-/// 30 页全失败走的无文本路径不一致）。确实取回了部分文本，才拼接截断/
-/// 失败页注记并如实携带 partial_warnings。
+/// Verdict after the OCR page loop (pure function). Branch first on whether
+/// text was actually recovered: an empty `parts` (every attempted page failed
+/// or was blank) is a zero-text extraction failure returned as the "no text
+/// recognized" warning — the truncation note must never act as the body,
+/// otherwise a 31-page scan with every page failed would have a non-empty
+/// string because of the note and be stored as a partial body (review P2:
+/// inconsistent with the no-text path taken when 30 pages all fail). Only
+/// when some text was recovered are the truncation/failed-page notes appended
+/// and partial_warnings carried faithfully.
 fn ocr_verdict(
     parts: Vec<String>,
     failed_pages: usize,
@@ -701,7 +704,8 @@ fn ocr_verdict(
             "\n\n> ⚠️ 扫描件页数较多，OCR 仅处理前 {max_pages} 页"
         ));
     }
-    // 部分页失败必须注记：静默丢失会让用户/模型误以为内容完整。
+    // Partial page failures must be annotated: silently dropping them would
+    // make the user/model believe the content is complete.
     if failed_pages > 0 {
         content.push_str(&format!(
             "\n\n> ⚠️ 有 {failed_pages} 页 OCR 处理失败（可能超时），内容可能不完整"
@@ -716,8 +720,9 @@ fn ocr_verdict(
     if failed_pages > 0 {
         partial_warnings.push(format!("{failed_pages} PDF page(s) failed OCR"));
     }
-    // 同时带 markdown 与 warning（OCR 误差提示），不符合任何构造器，
-    // 保留字面量 —— 这是「正文 + 告警」的特例。
+    // Carries both markdown and a warning (the OCR accuracy caveat), which
+    // matches no constructor, so the literal is kept — this is the special
+    // "body + warning" case.
     let tokens = super::estimate_tokens(&content);
     IngestResult {
         kind: "pdf".into(),

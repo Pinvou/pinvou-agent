@@ -111,9 +111,11 @@ pub(super) fn ingest_archive(
     }
 
     let mut sections = Vec::new();
-    // 成员的部分提取告警必须聚合到外层结果（复审 P2）：「可读工作表 + 跳过
-    // 工作表」的压缩包若丢失成员告警，会被当成完整文档入库（parse_complete=1），
-    // 重导入时降级守卫随之放行，不完整正文顶掉已知的完整索引。
+    // Member partial-extraction warnings must be aggregated onto the outer
+    // result (review P2): an archive holding "readable sheet + skipped sheet"
+    // members would otherwise be stored as a complete document
+    // (parse_complete=1), the downgrade guard would then let its reimport
+    // through, and the incomplete body would replace a known-complete index.
     let mut member_partial_warnings = Vec::new();
     for f in &files {
         let rel = f
@@ -132,7 +134,8 @@ pub(super) fn ingest_archive(
         }
         let r = ingest(f);
         for w in &r.partial_warnings {
-            // 冠以成员相对路径前缀：聚合后必须能定位到是哪个成员不完整。
+            // Prefix with the member's relative path: after aggregation it
+            // must stay traceable which member is incomplete.
             member_partial_warnings.push(format!("{rel}: {w}"));
         }
         let body = match (&r.markdown, &r.warning) {
@@ -153,20 +156,24 @@ pub(super) fn ingest_archive(
         files.len(),
         sections.join("\n")
     );
-    // with_markdown 归零 partial_warnings；成员告警在此回填（仅此一字段，
-    // markdown/warning 语义与既有压缩包结果一致）。
+    // with_markdown zeroes partial_warnings; member warnings are backfilled
+    // here (this field only — the markdown/warning semantics match the
+    // existing archive result).
     let mut result = IngestResult::with_markdown("archive", &basename, path, byte_size, content);
     result.partial_warnings = aggregate_member_warnings(member_partial_warnings);
     Ok(result)
 }
 
-/// 聚合进压缩包文档 `parse_warnings` 的成员告警上限：成员告警逐条带成员
-/// 路径前缀，超限截断后以一条计数收尾，让「还有更多」可感知（parse_warnings
-/// 是单文档行上的 JSON 文本列，不设界会被大压缩包撑爆）。
+/// Cap on member warnings aggregated into the archive document's
+/// `parse_warnings`: each member warning carries the member path prefix, and
+/// over-cap entries are truncated to end with a single trailing count entry
+/// so "there is more" stays perceivable (parse_warnings is a JSON text column
+/// on the single-document row; unbounded, a large archive would blow it up).
 const ARCHIVE_MEMBER_WARNING_CAP: usize = 20;
 
-/// 成员部分提取告警聚合（纯函数）：按 [`ARCHIVE_MEMBER_WARNING_CAP`] 截断，
-/// 截断时追加计数收尾条目；未超限原样返回。
+/// Aggregation of member partial-extraction warnings (pure function):
+/// truncates to [`ARCHIVE_MEMBER_WARNING_CAP`], appending a trailing count
+/// entry when truncated; returns the input verbatim below the cap.
 fn aggregate_member_warnings(mut warnings: Vec<String>) -> Vec<String> {
     let total = warnings.len();
     if total > ARCHIVE_MEMBER_WARNING_CAP {
