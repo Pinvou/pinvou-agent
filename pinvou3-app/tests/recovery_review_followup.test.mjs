@@ -1991,11 +1991,15 @@ test('P2-1 op-less cached/persisted dedupe fallback is symmetric and op-id scope
     'kept cached copy carries the persisted backend turn id for closure checks');
 
   // Shipped-direction mirror: cached attempt-1 + persisted attempt-2 keeps
-  // the newer persisted copy; an attempt tie also keeps the persisted
-  // reconstruction from the authoritative timeline.
+  // the newer persisted copy when the deadline moved forward monotonically
+  // (retry backoff strictly advances the absolute retry time). An attempt
+  // tie also keeps the persisted reconstruction from the authoritative
+  // timeline when the deadlines are equal (a true tie — same receipt
+  // content); the equal-deadline NON-tie shape renders both instead (see
+  // the round-5 direction-aware gate pin).
   const persistedNewer = dedupe(
     [notice(wait(1), 'ui_local_old')],
-    [notice(wait(2), 'turn_backend_new')],
+    [notice({ ...wait(2), next_retry_at_ms: deadline + 60_000 }, 'turn_backend_new')],
     modelRecovery,
   );
   assert.equal(persistedNewer.length, 1, 'older cached attempt absorbs into the newer persisted row');
@@ -2358,16 +2362,20 @@ test('P4-6 retry-deadline continuity gates the op-less cached-wins dedupe', () =
   assert.equal(boundary[0].modelRecovery.attempt, 2, 'newer cached attempt wins the boundary collapse');
   assert.equal(boundary[0].recoveryTurnId, 'turn_boundary', 'cached-wins collapse grafts the persisted turn id');
 
-  // (c) Missing deadlines on both sides carry no ordering evidence: collapse
-  // unchanged.
+  // (c) Missing deadlines on either side carry no ordering evidence for a
+  // cross-wait decision and the ceiling-only op-less identity cannot prove
+  // the same lineage by itself: render both un-grafted (round-5 flip — the
+  // old fail-open let a stale card absorb a NEW wait whose receipt lacked
+  // next_retry_at_ms; observe() genuinely produces those and legacy
+  // persisted rows may lack the field entirely).
   const missing = dedupe(
     [notice(wait(2), 'ui_local_missing', 'cached 2/5')],
     [notice(wait(1), 'turn_missing', 'persisted 1/5')],
     modelRecovery,
   );
-  assert.equal(missing.length, 1, 'missing deadlines collapse unchanged');
-  assert.equal(missing[0].modelRecovery.attempt, 2);
-  assert.equal(missing[0].recoveryTurnId, 'turn_missing');
+  assert.equal(missing.length, 2, 'missing deadlines render both instead of guessing one wait');
+  assert.equal(missing[0].recoveryTurnId, 'ui_local_missing', 'cached card stays un-grafted');
+  assert.equal(missing[1].recoveryTurnId, 'turn_missing', 'the persisted row keeps its own card');
 
   // (d) Strict-pair exemption: the same explicit operation_id proves the same
   // lineage outright, so the collapse stays allowed with graft even when the
@@ -2391,4 +2399,133 @@ test('P4-6 retry-deadline continuity gates the op-less cached-wins dedupe', () =
   assert.equal(lag.length, 1, 'same-wait lag with an older persisted deadline collapses');
   assert.equal(lag[0].modelRecovery.attempt, 2);
   assert.equal(lag[0].recoveryTurnId, 'turn_lag');
+});
+
+test('P2-1 dedupe deadline gate is direction-aware on both arms (round-5)', () => {
+  // Round-5 P2-1: the round-4 continuity gate bound only the op-less
+  // cached-wins arm and fail-opened on degenerate deadlines, so a NEW
+  // distinct wait could still be absorbed + frozen at a stale ceiling —
+  // both in a deadline-inverted timing window (cached-wins) and mirrored on
+  // the persisted-wins arm (stale crashed OPEN row replacing the live wait
+  // card). The gate is now direction-aware: each arm admits only the
+  // deadline shape consistent with its winner, degenerate deadlines render
+  // both, and a large cached-attempt gap proves distinct waits.
+  const context = vm.createContext({
+    PinvouModelRecovery: modelRecovery, window: {}, console, setTimeout, clearTimeout, structuredClone,
+  });
+  vm.runInContext(readSrc('src/shared/bridge-shared-helpers.js'), context);
+  const dedupe = context.window.PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices;
+  const notice = (receipt, turnId, text) => ({
+    type: 'system', turnErrorNotice: true, modelRecovery: receipt, recoveryTurnId: turnId, text,
+  });
+  const wait = (attempt, retryAt) => {
+    const receipt = { state: 'waiting', attempt, max_attempts: 5 };
+    return retryAt == null ? receipt : { ...receipt, next_retry_at_ms: retryAt };
+  };
+  const now = Date.now();
+
+  // (a) Cached-wins, deadline-inverted residual (round-5 probe R1): the
+  // stale ceiling card's deadline is still far in the future (force-quit
+  // mid-backoff, immediate re-send) so the persisted attempt-1 deadline is
+  // EARLIER — the old continuity check passed and absorbed + grafted +
+  // froze. The 4-attempt gap proves distinct waits: render both.
+  const farFuture = dedupe(
+    [notice(wait(5, now + 100_000), 'ui_local_far_future', 'cached 5/5 far-future deadline')],
+    [notice(wait(1, now + 5_000), 'turn_far_future', 'persisted 1/5 near deadline')],
+    modelRecovery,
+  );
+  assert.equal(farFuture.length, 2, 'a deadline-inverted stale ceiling cannot absorb the new wait');
+  assert.equal(farFuture[0].recoveryTurnId, 'ui_local_far_future', 'stale ceiling card stays un-grafted');
+  assert.equal(farFuture[1].recoveryTurnId, 'turn_far_future', 'the new wait keeps its own card');
+  // Freeze amplification is gone with the graft: the new wait's attempt-2
+  // upsert must progress its own card instead of being rejected as
+  // regressive against the absorbed 5/5 ceiling.
+  const r1Items = farFuture.map(x => ({ ...x, modelRecovery: { ...x.modelRecovery } }));
+  upsertRecoveryNotice({ ...wait(2, now + 200_000) }, r1Items, () => {}, 'en', 'turn_far_future');
+  assert.equal(r1Items.find(i => i.recoveryTurnId === 'turn_far_future')?.modelRecovery?.attempt, 2,
+    'the new wait still progresses its own card (no freeze at the stale ceiling)');
+  assert.equal(r1Items.find(i => i.recoveryTurnId === 'ui_local_far_future')?.modelRecovery?.attempt, 5,
+    'the stale ceiling card stays untouched at 5/5');
+
+  // (b) Isolates the attempt-gap rule from the deadline direction: deadlines
+  // here are continuity-compatible (persisted not later than cached), but a
+  // genuine same-wait reconstruction lags the card by at most the in-flight
+  // attempt under monotone backoff — 2+ attempts apart is a fresh re-send
+  // (which restarts at attempt 1), not a lag.
+  const gap = dedupe(
+    [notice(wait(3, now + 120_000), 'ui_local_gap', 'cached 3/5')],
+    [notice(wait(1, now + 60_000), 'turn_gap', 'persisted 1/5')],
+    modelRecovery,
+  );
+  assert.equal(gap.length, 2, 'a 2-attempt gap is a distinct wait even with continuity-compatible deadlines');
+  assert.equal(gap[0].recoveryTurnId, 'ui_local_gap', 'cached card stays un-grafted');
+  assert.equal(gap[1].recoveryTurnId, 'turn_gap', 'the new wait keeps its own card');
+
+  // (c) Persisted-wins stale-crashed shape (round-5 F3, mirrored arm): a
+  // stale OPEN persisted row (crashed wait at ceiling, expired deadline)
+  // must not replace the new wait's live cached attempt-1 card — the old
+  // arm collapsed on attempt ordering alone with zero deadline evidence.
+  const staleCrashed = dedupe(
+    [notice(wait(1, now + 60_000), 'ui_local_live_wait', 'cached 1/5 live new wait')],
+    [notice(wait(5, now - 1000), 'turn_crashed_ceiling', 'persisted 5/5 stale crashed row')],
+    modelRecovery,
+  );
+  assert.equal(staleCrashed.length, 2, 'the dead ceiling row cannot replace the live wait card');
+  assert.equal(staleCrashed[0].recoveryTurnId, 'ui_local_live_wait', 'live wait card survives');
+  assert.equal(staleCrashed[1].recoveryTurnId, 'turn_crashed_ceiling', 'the stale row keeps its own card');
+
+  // (d) Canonical same-wait progression stays collapsing: monotone backoff
+  // moves the persisted attempt-2 deadline strictly forward.
+  const progression = dedupe(
+    [notice(wait(1, now + 60_000), 'ui_local_progress', 'cached 1/5')],
+    [notice(wait(2, now + 120_000), 'turn_progress', 'persisted 2/5')],
+    modelRecovery,
+  );
+  assert.equal(progression.length, 1, 'monotone same-wait progression still collapses');
+  assert.equal(progression[0].modelRecovery.attempt, 2, 'the newer persisted attempt wins');
+  assert.equal(progression[0].recoveryTurnId, 'turn_progress', 'the surviving row keeps the backend turn id');
+
+  // (e) Degenerate deadlines on either side render both on BOTH arms — the
+  // old gate fail-opened any missing-deadline shape into an absorb+graft.
+  const cachedMissing = dedupe(
+    [notice(wait(2), 'ui_local_r6', 'cached no deadline')],
+    [notice(wait(1, now + 60_000), 'turn_r6', 'persisted future')],
+    modelRecovery,
+  );
+  assert.equal(cachedMissing.length, 2, 'cached-side missing deadline renders both');
+  const persistedMissing = dedupe(
+    [notice(wait(2, now + 60_000), 'ui_local_r9', 'cached future')],
+    [notice(wait(1), 'turn_r9', 'persisted no deadline')],
+    modelRecovery,
+  );
+  assert.equal(persistedMissing.length, 2, 'persisted-side missing deadline renders both');
+  const persistedArmMissing = dedupe(
+    [notice(wait(1), 'ui_local_r10', 'cached no deadline')],
+    [notice(wait(2, now + 60_000), 'turn_r10', 'persisted future, newer attempt')],
+    modelRecovery,
+  );
+  assert.equal(persistedArmMissing.length, 2, 'the persisted-wins arm refuses degenerate deadlines too');
+
+  // (f) Equal-deadline NON-tie on the persisted-wins arm is not provable
+  // progression (a quota-window clamp can pin both attempts to one deadline,
+  // but so can an unrelated stale row): render both, healing at closure.
+  const clamped = dedupe(
+    [notice(wait(1, now + 60_000), 'ui_local_clamp', 'cached 1/5')],
+    [notice(wait(2, now + 60_000), 'turn_clamp', 'persisted 2/5, equal deadline')],
+    modelRecovery,
+  );
+  assert.equal(clamped.length, 2, 'equal-deadline persisted-newer renders both instead of guessing');
+
+  // (g) Equal attempts with differing deadlines is likewise not a true tie
+  // (a true tie replays the same receipt content); only equal deadlines
+  // keep the persisted-wins tie policy (pinned in the symmetric fallback
+  // test above). The persisted inner turn_id defeats the strict identity
+  // predicate so the op-less fallback decides (same idiom as the tie
+  // fixture in the symmetric-fallback pin).
+  const tieMismatch = dedupe(
+    [notice(wait(2, now + 60_000), 'ui_local_tie_shift', 'cached 2/5')],
+    [notice({ ...wait(2, now + 120_000), turn_id: 'turn_inner_shift' }, 'turn_tie_shift', 'persisted 2/5, later deadline')],
+    modelRecovery,
+  );
+  assert.equal(tieMismatch.length, 2, 'equal-attempt tie with differing deadlines renders both');
 });

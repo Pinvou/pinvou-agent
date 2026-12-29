@@ -6946,22 +6946,48 @@
     return Number.isFinite(value) ? value : null;
   }
 
-  // Same-wait guard for the op-less cached-wins collapse in the dedupe below:
-  // attempt progression WITHIN one wait moves the retry deadline monotonically
-  // forward, so the persisted row can only be an earlier attempt of the
-  // cached card's wait when its deadline is not later than the cached one.
-  // Without the gate a stale cached card at an old wait's ceiling (attempt
-  // 5/5, expired deadline) absorbs a NEW distinct wait's attempt-1 row
-  // (future deadline), grafts the new turn id onto itself, and freezes at
-  // 5/5 for the entire new wait — the new wait's later upserts are rejected
-  // as regressive. Missing/degenerate deadlines on either side keep
-  // continuity (see numericRetryAt above). Applies ONLY where cached wins:
-  // a persisted-newer collapse already keeps the authoritative timeline row,
-  // and strict-identity pairs prove the same lineage outright.
-  function hasRetryDeadlineContinuity(cached, persisted) {
+  // Same-wait guard for BOTH op-less collapse arms in the dedupe below,
+  // direction-aware because each arm admits only the deadline shape
+  // consistent with its winner:
+  // - cached-wins (persisted attempt < cached attempt): attempt progression
+  //   WITHIN one wait moves the retry deadline monotonically forward, so the
+  //   persisted row can only be an earlier attempt of the cached card's wait
+  //   when its deadline is not later than the cached one. A gap of 2+ full
+  //   attempts is treated as a distinct wait even then: under monotone
+  //   backoff a genuine same-wait reconstruction can lag the card by at most
+  //   the in-flight attempt, while a fresh re-send restarts at attempt 1.
+  //   Residual ambiguity (honest): a 1-attempt lag with an earlier persisted
+  //   deadline (cached N/5 vs persisted N-1/5) is indistinguishable from the
+  //   legitimate same-wait lag shape at this layer and stays collapsing —
+  //   only a backend-issued wait-lineage id could close that class.
+  // - persisted-wins (persisted attempt > cached attempt): replacing the
+  //   cached card additionally requires the persisted deadline to be strictly
+  //   later (monotone progression). Without this the stale OPEN row of a
+  //   crashed wait (attempt 5/5, expired deadline) replaced a NEW wait's live
+  //   cached card on attempt ordering alone — the mirrored invisible-new-wait
+  //   harm. Equal attempts keep the persisted tie policy only for equal
+  //   deadlines (a true tie replays the same receipt content); an
+  //   equal-deadline non-tie (e.g. a quota-window clamp pinning both attempts
+  //   to one deadline) renders both transiently and heals at closure — the
+  //   documented cost of requiring provable progression.
+  // - Missing/degenerate deadlines on either side of ANY op-less collapse
+  //   render both: they carry no ordering evidence, and the ceiling-only
+  //   op-less identity cannot prove the same lineage by itself (the old
+  //   fail-open let a stale card absorb a NEW wait whose receipt lacked
+  //   next_retry_at_ms — observe() genuinely produces those, and legacy
+  //   persisted rows may lack the field). Strict-identity pairs prove the
+  //   same lineage outright and never consult this gate.
+  function hasOpLessDeadlineContinuity(cached, persisted) {
     const cachedRetryAt = numericRetryAt(cached);
     const persistedRetryAt = numericRetryAt(persisted);
-    if (cachedRetryAt == null || persistedRetryAt == null) return true;
+    if (cachedRetryAt == null || persistedRetryAt == null) return false;
+    const cachedAttempt = Number(cached.attempt) || 0;
+    const persistedAttempt = Number(persisted.attempt) || 0;
+    if (persistedAttempt >= cachedAttempt) {
+      if (persistedAttempt === cachedAttempt) return persistedRetryAt === cachedRetryAt;
+      return persistedRetryAt > cachedRetryAt;
+    }
+    if (cachedAttempt - persistedAttempt >= 2) return false;
     return persistedRetryAt <= cachedRetryAt;
   }
 
@@ -6987,15 +7013,16 @@
         // Same-wait pair (strict identity, or the op-less foreground fallback
         // when no identity matches — see isOpLessForegroundPair): select by
         // freshness with the shared policy above. The op-less fallback must
-        // also pass the deadline-continuity gate when cached would win
-        // (hasRetryDeadlineContinuity): the ceiling-only op-less identity
-        // cannot tell a same-wait lag from a NEW wait restarting at attempt 1.
-        // Strict pairs keep the plain freshness policy — their shared
-        // identity already proves the same lineage.
-        const opLessPair = isOpLessForegroundPair(left, right)
-          && (isNewerPersistedRecoveryReceipt(left, right)
-              || hasRetryDeadlineContinuity(left, right));
-        if (isStrictDuplicateRecoveryPair(existing, item, helper) || opLessPair) {
+        // ALSO pass the direction-aware deadline gate
+        // (hasOpLessDeadlineContinuity): the ceiling-only op-less identity
+        // cannot tell a same-wait lag/progression from two DISTINCT waits at
+        // different attempts, on either arm. Strict pairs keep the plain
+        // freshness policy — their shared identity already proves the same
+        // lineage.
+        const strictPair = isStrictDuplicateRecoveryPair(existing, item, helper);
+        const opLessPair = !strictPair && isOpLessForegroundPair(left, right)
+          && hasOpLessDeadlineContinuity(left, right);
+        if (strictPair || opLessPair) {
           duplicateAt = index;
           keepPersisted = isNewerPersistedRecoveryReceipt(left, right);
           if (!keepPersisted && item.recoveryTurnId) {

@@ -457,14 +457,16 @@ test('Web cold reopen dedupe keeps the newer persisted attempt of an op-less wai
   // Attempt progression mirror of the tauri sessions fixture: the cached
   // attempt-1 card and the persisted attempt-2 reconstruction share no
   // operation_id and live in different turn-id namespaces; the shared
-  // dedupe must keep exactly the newer persisted copy.
+  // dedupe must keep exactly the newer persisted copy when the deadline
+  // moved forward monotonically (retry backoff strictly advances the
+  // absolute retry time), otherwise both render side by side.
   const rt = bootWebBridge();
   const t0 = Date.now() - 60_000;
   rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
   rt.setHandler('get_session_timeline', async () => [
     { turn_id: 'turn-web-progress', event: 'user_start', timestamp: t0 },
     { turn_id: 'turn-web-progress', event: 'model_recovery', timestamp: t0 + 10,
-      model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 } },
+      model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 180_000 } },
   ]);
   await rt.sessions.switchToSession('scheduled-web-progress');
   rt.emit('chat:transient_error', {
@@ -516,6 +518,41 @@ test('Web cold reopen dedupe keeps a newer cached attempt of the same op-less wa
   assert.equal(waits[0].modelRecovery.attempt, 2, 'the newer cached attempt wins');
   assert.equal(waits[0].recoveryTurnId, 'turn-web-cached-newer', 'surviving cached item grafts the backend recoveryTurnId');
   assert.ok(String(waits[0].text || '').includes('2/5'), 'cached attempt-2 text rendered');
+});
+
+test('Web cold reopen renders a deadline-inverted stale ceiling beside the new wait', async () => {
+  // Round-5 P2-1 residual mirror of the tauri sessions fixture (probe R1)
+  // through the real web cold-reopen call path: the cached 5/5 card's
+  // deadline is still far in the future (force-quit mid-backoff, immediate
+  // re-send) while the disk reconstruction holds the new wait's attempt-1
+  // row with a near deadline. The op-less cached-wins collapse used to
+  // absorb + graft + freeze the new wait at the stale ceiling; the
+  // direction-aware deadline gate renders both un-grafted instead.
+  const rt = bootWebBridge();
+  const t0 = Date.now() - 60_000;
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'turn-web-new-wait', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn-web-new-wait', event: 'model_recovery', timestamp: t0 + 10,
+      model_recovery: { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: t0 + 60_000 } },
+  ]);
+  await rt.sessions.switchToSession('other');
+  rt.sessionStates['scheduled-web-stale-ceiling'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{
+      id: 221, type: 'system', text: 'Model service rate limited, 5/5 attempts.', turnErrorNotice: true,
+      modelRecovery: { state: 'waiting', attempt: 5, max_attempts: 5, next_retry_at_ms: t0 + 600_000 },
+      recoveryTurnId: 'ui_local_stale_ceiling',
+    }],
+  };
+  assert.equal(await rt.flat.openScheduledRunChat({
+    sessionId: 'scheduled-web-stale-ceiling', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const staleWaits = rt.view().chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(staleWaits.length, 2, 'the stale ceiling card and the new wait render side by side');
+  assert.equal(staleWaits[0].recoveryTurnId, 'ui_local_stale_ceiling', 'stale ceiling card stays un-grafted');
+  assert.equal(staleWaits[1].recoveryTurnId, 'turn-web-new-wait', 'the new wait keeps its own card');
 });
 
 test('Web editLastTurn accepted edit drops old foreground waiting and rejected edit restores it', async () => {

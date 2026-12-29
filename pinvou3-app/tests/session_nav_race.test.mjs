@@ -216,8 +216,9 @@ test('desktop cold reopen dedupe keeps the newer persisted attempt of an op-less
   // entry, so a cached attempt-1 card and the persisted attempt-2
   // reconstruction share no operation_id and live in different turn-id
   // namespaces (ui_* vs turn_*). The identity predicates match nothing; the
-  // op-less attempt/max_attempts rule must dedupe them to the NEWER copy,
-  // otherwise both render side by side ("1/5" + "2/5").
+  // op-less attempt/max_attempts rule dedupes them to the NEWER copy when
+  // the deadline moved forward monotonically (retry backoff strictly
+  // advances the absolute retry time), otherwise both render side by side.
   const rt = loadSessionsFeature({ rerenderFromMessages() {} });
   const t0 = Date.now() - 60_000;
   rt.state.activeSessionId = 'other';
@@ -233,7 +234,7 @@ test('desktop cold reopen dedupe keeps the newer persisted attempt of an op-less
   rt.setHandler('get_session_timeline', () => [
     { turn_id: 'turn_cold_progress', event: 'user_start', timestamp: t0 },
     { turn_id: 'turn_cold_progress', event: 'model_recovery', timestamp: t0 + 10,
-      model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 } },
+      model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 180_000 } },
   ]);
   rt.setHandler('load_session', () => ({ metadata: { id: 'cold-attempt-progress' }, messages: [], artifacts: [] }));
   assert.equal(await rt.api.openScheduledRunChat({
@@ -278,6 +279,41 @@ test('desktop cold reopen dedupe keeps a newer cached attempt of the same op-les
   assert.equal(waits[0].modelRecovery.attempt, 2, 'the newer cached attempt wins');
   assert.equal(waits[0].recoveryTurnId, 'turn_cached_newer', 'surviving cached item grafts the backend recoveryTurnId');
   assert.ok(String(waits[0].text || '').includes('2/5'), 'cached attempt-2 text rendered');
+});
+
+test('desktop cold reopen renders a deadline-inverted stale ceiling beside the new wait', async () => {
+  // Round-5 P2-1 residual (probe R1) through the real cold-reopen call path:
+  // the cached 5/5 card's deadline is still far in the future (force-quit
+  // mid-backoff, immediate re-send) while the disk reconstruction holds the
+  // new wait's attempt-1 row with a near deadline. The op-less cached-wins
+  // collapse used to absorb + graft + freeze the new wait at the stale
+  // ceiling (its later attempt-2 upsert was then rejected as regressive);
+  // the direction-aware deadline gate renders both un-grafted instead.
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  rt.state.activeSessionId = 'other';
+  rt.sessionStates['cold-stale-ceiling'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{
+      id: 212, type: 'system', text: 'Model service rate limited, 5/5 attempts.', turnErrorNotice: true,
+      modelRecovery: { state: 'waiting', attempt: 5, max_attempts: 5, next_retry_at_ms: t0 + 600_000 },
+      recoveryTurnId: 'ui_local_stale_ceiling',
+    }],
+  };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn_new_wait', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_new_wait', event: 'model_recovery', timestamp: t0 + 10,
+      model_recovery: { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: t0 + 60_000 } },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'cold-stale-ceiling' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'cold-stale-ceiling', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const waits = rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(waits.length, 2, 'the stale ceiling card and the new wait render side by side');
+  assert.equal(waits[0].recoveryTurnId, 'ui_local_stale_ceiling', 'stale ceiling card stays un-grafted');
+  assert.equal(waits[1].recoveryTurnId, 'turn_new_wait', 'the new wait keeps its own card');
 });
 
 test('desktop recovery slow disk hydration drops stale cached foreground waiting closed on disk', async () => {
