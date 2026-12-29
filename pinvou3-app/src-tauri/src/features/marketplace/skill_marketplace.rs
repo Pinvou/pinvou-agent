@@ -1098,7 +1098,7 @@ impl SkillMarketplaceManager {
     /// (ima logout); the skill command lane keeps its own post-return strip
     /// with a pre-teardown owner snapshot (its callers are the ones that
     /// know the owner), and the tool uninstall's companion legs strip inside
-    /// `cleanup_uninstalled_tool_state` instead.
+    /// `strip_uninstalled_scope_state` instead.
     pub fn uninstall_and_strip_scope(&self, skill_id: &str) -> Result<bool, String> {
         let dir_name = self.precheck_uninstall(skill_id)?;
         let import_lock = super::plugin_import::import_lock_for(skill_id);

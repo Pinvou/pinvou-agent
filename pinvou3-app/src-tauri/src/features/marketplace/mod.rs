@@ -4007,9 +4007,11 @@ pub(crate) mod tests {
 
             // Phase 1: broken store -> skill uninstall aborts fail-closed ->
             // the deny entry must survive. (The deferred-sweep split: the
-            // strip computes `unavailable` under the transaction; the broken
-            // store makes that read fail, so no sweep is returned and the
-            // deferred teardown runs nothing.)
+            // strip's `unavailable` read only touches installed.json, so it
+            // succeeds despite the broken store and the sweep IS returned;
+            // the deferred teardown then runs and its
+            // SkillMarketplaceManager::uninstall aborts fail-closed inside
+            // uninstall_locked's bundles.json store read.)
             let store_path = paths::pinvou3_home()
                 .join("marketplace")
                 .join("bundles.json");

@@ -770,7 +770,7 @@ fn uninstall_marketplace_tool_sync_with_upload_preflight<G>(
         crate::features::marketplace::scope::remove_bundle_from_disabled_scopes_exact(owner)?;
     }
     // The scope strips happen INSIDE the transaction (the in-lock leg in
-    // cleanup_uninstalled_tool_state, gated on this call's real removal
+    // strip_uninstalled_scope_state, gated on this call's real removal
     // outcome): there is deliberately no post-return strip here. A strip
     // after `mgr.uninstall` returned would run outside the transaction lock
     // and could undo the deny-first entry a concurrent same-id install
@@ -1693,7 +1693,7 @@ mod tests {
     }
 
     /// The Upload-recycle uninstall strips the owner's and the companions'
-    /// deny entries INSIDE the transaction (cleanup_uninstalled_tool_state
+    /// deny entries INSIDE the transaction (strip_uninstalled_scope_state
     /// under MARKETPLACE_TRANSACTION_LOCK): no scope write
     /// happens after `mgr.uninstall` returns, so a deny-first entry a
     /// concurrent same-id install registers past that point survives. The
