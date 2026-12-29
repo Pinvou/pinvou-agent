@@ -84,6 +84,28 @@ try {
       -Manifest ([pscustomobject]@{ schemaVersion = 2; stagedFiles = @() }) `
       -StageRoot $schema2Root
   }
+
+  # Missing per-entry metadata must be named (entry index + missing fields),
+  # not degraded into the generic verification failure or, for a missing
+  # path, a canonical-path error with an empty path.
+  $entryWithoutPath = [pscustomobject]@{ bytes = 1; sha256 = ("0" * 64) }
+  Assert-Throws -Name "schema2 missing path metadata" -MessagePattern "is missing metadata: path" -Action {
+    Assert-WindowsRuntimeStagedFilesExact `
+      -Manifest ([pscustomobject]@{ schemaVersion = 2; stagedFiles = @($entryWithoutPath) }) `
+      -StageRoot $schema2Root
+  }
+  $entryWithoutBytes = [pscustomobject]@{ path = "payload/archive.zip"; sha256 = ("0" * 64) }
+  Assert-Throws -Name "schema2 missing bytes metadata" -MessagePattern "is missing metadata: bytes" -Action {
+    Assert-WindowsRuntimeStagedFilesExact `
+      -Manifest ([pscustomobject]@{ schemaVersion = 2; stagedFiles = @($entryWithoutBytes) }) `
+      -StageRoot $schema2Root
+  }
+  $entryWithoutSha256 = [pscustomobject]@{ path = "payload/archive.zip"; bytes = 1 }
+  Assert-Throws -Name "schema2 missing sha256 metadata" -MessagePattern "is missing metadata: sha256" -Action {
+    Assert-WindowsRuntimeStagedFilesExact `
+      -Manifest ([pscustomobject]@{ schemaVersion = 2; stagedFiles = @($entryWithoutSha256) }) `
+      -StageRoot $schema2Root
+  }
   Assert-Throws -Name "schema2 missing lifecycle root" -MessagePattern "lifecycle root is missing" -Action {
     Assert-WindowsRuntimeStagedFilesExact `
       -Manifest $schema2Manifest `
@@ -91,11 +113,11 @@ try {
   }
 
   Write-FixtureFile -Root $schema2Root -RelativePath "payload/archive.zip" -Content "archive-tampered" | Out-Null
-  Assert-Throws -Name "schema2 byte mismatch" -MessagePattern "failed verification" -Action {
+  Assert-Throws -Name "schema2 byte mismatch" -MessagePattern "failed verification \(bytes:" -Action {
     Assert-WindowsRuntimeStagedFilesExact -Manifest $schema2Manifest -StageRoot $schema2Root
   }
   Write-FixtureFile -Root $schema2Root -RelativePath "payload/archive.zip" -Content "Archive" | Out-Null
-  Assert-Throws -Name "schema2 sha256 mismatch" -MessagePattern "failed verification" -Action {
+  Assert-Throws -Name "schema2 sha256 mismatch" -MessagePattern "failed verification \(sha256:" -Action {
     Assert-WindowsRuntimeStagedFilesExact -Manifest $schema2Manifest -StageRoot $schema2Root
   }
   Write-FixtureFile -Root $schema2Root -RelativePath "payload/archive.zip" -Content "archive" | Out-Null
@@ -192,6 +214,38 @@ try {
   # replacement must swap the file in atomically, a failed replacement must
   # preserve the previous generation and leave no temp litter behind.
   . (Join-Path $PSScriptRoot "resolve-runtime.ps1") -ImportFunctionsOnly
+  # Production-reader schema-2 requirement, pinned directly. The schema-1
+  # pass-through in the Windows block above belongs to the legacy-tolerant
+  # Assert-WindowsRuntimeStagedFiles* helpers; production staging and reuse
+  # read the trusted manifest only through Read-CompatibleRuntimeManifest,
+  # which must demand schemaVersion 2 exactly (and a non-empty stagedFiles
+  # set), so a manifest shape the legacy helpers still accept fails closed
+  # here.
+  $readerManifestRoot = Join-Path $fixtureRoot "reader-schema"
+  New-Item -ItemType Directory -Path $readerManifestRoot | Out-Null
+  $readerManifestPath = Join-Path $readerManifestRoot "runtime-manifest.json"
+  $readerEntries = @([pscustomobject]@{ path = "payload/archive.zip"; bytes = 1; sha256 = ("0" * 64) })
+  foreach ($readerCase in @(
+    @{ Name = "reader accepts schema2"; SchemaVersion = 2; StagedFiles = $readerEntries; MustFail = $false }
+    @{ Name = "reader rejects legacy schema1"; SchemaVersion = 1; StagedFiles = $readerEntries; MustFail = $true }
+    @{ Name = "reader rejects schema3"; SchemaVersion = 3; StagedFiles = $readerEntries; MustFail = $true }
+    @{ Name = "reader rejects empty stagedFiles"; SchemaVersion = 2; StagedFiles = @(); MustFail = $true }
+  )) {
+    Write-Utf8WithoutBom -Path $readerManifestPath -Content (
+      [pscustomobject]@{
+        schemaVersion = $readerCase.SchemaVersion
+        target = [string]$lock.target
+        stagedFiles = $readerCase.StagedFiles
+      } | ConvertTo-Json -Depth 6
+    )
+    if ($readerCase.MustFail) {
+      Assert-Throws -Name $readerCase.Name -MessagePattern "schema or target is incompatible" -Action {
+        Read-CompatibleRuntimeManifest -ManifestPath $readerManifestPath
+      }
+    } elseif ($null -eq (Read-CompatibleRuntimeManifest -ManifestPath $readerManifestPath)) {
+      throw "reader fixture '$($readerCase.Name)' must return the parsed manifest."
+    }
+  }
   $atomicRoot = Join-Path $fixtureRoot "atomic"
   New-Item -ItemType Directory -Path $atomicRoot | Out-Null
   $atomicPath = Join-Path $atomicRoot "descriptor.json"

@@ -86,12 +86,20 @@ const localNsisBuildScriptPath = path.join(
 );
 const localNsisBuildScript = fs.readFileSync(localNsisBuildScriptPath, "utf8");
 const packageJson = JSON.parse(read("package.json"));
-// The CLI pin drives every provenance-version assertion below: the Windows
-// templates are re-based on the bundler version package.json pins, so bind
-// the header pins to the dependency instead of a version that silently
-// drifts away from it.
-const cliPin = packageJson.devDependencies["@tauri-apps/cli"];
-const cliVersion = String(cliPin).replace(/^[~^><= ]*/, "");
+const packageLock = JSON.parse(read("package-lock.json"));
+// The lockfile drives every provenance-version assertion below: npm ci
+// installs from the lockfile, so the bundler that actually renders the
+// templates is the locked @tauri-apps/cli version. Binding to the
+// devDependencies range floor instead let the headers silently drift from
+// the bundler they name (the "^2.12.6" range resolves to a locked 2.13.0
+// install).
+const cliLockEntry =
+  packageLock.packages && packageLock.packages["node_modules/@tauri-apps/cli"];
+assert.ok(
+  cliLockEntry,
+  "package-lock.json must pin node_modules/@tauri-apps/cli; provenance assertions derive the bundler version from it",
+);
+const cliVersion = String(cliLockEntry.version);
 const cliVersionPattern = cliVersion.replaceAll(".", "\\.");
 
 assert.doesNotMatch(
@@ -380,18 +388,17 @@ assert.match(
 );
 assert.doesNotMatch(baseInstallerHooks, /PINVOU_(?:UN)?INSTALL_STAGED_RESOURCES/u);
 
-// The template must satisfy the bundler version pinned by package.json: its
-// generated utils.nsh pulls RestartManager macros (so Win\RestartManager.nsh
-// must be included) and CheckIfAppIsRunning registers an absolute path with
-// Restart Manager. The provenance header records the re-base source.
+// The template must satisfy the bundler version locked by package-lock.json:
+// its generated utils.nsh pulls RestartManager macros (so
+// Win\RestartManager.nsh must be included) and CheckIfAppIsRunning registers
+// an absolute path with Restart Manager. The Base label names the true
+// re-base source: upstream refactored installer.nsi between v2.12.6 and
+// v2.13.0, so the fork content is not re-based onto the locked bundler yet
+// and the label must not claim the locked version.
 assert.match(
   installerTemplate,
-  new RegExp(
-    "; Pinvou fork of the Tauri bundler NSIS template\\. Base: tauri-cli-v" +
-      cliVersionPattern,
-    "u",
-  ),
-  "re-base the template on the bundler version pinned by package.json before adding deltas",
+  /; Pinvou fork of the Tauri bundler NSIS template\. Base: tauri-cli-v2\.12\.6/u,
+  "the NSIS template Base label must stay at its true re-base source (v2.12.6) until the content is actually re-based onto a newer upstream template",
 );
 assert.match(
   installerTemplate,
@@ -554,10 +561,14 @@ assert.match(
   /msiexec \/x <msi> PINVOU_REMOVE_USER_DATA=1/u,
   "the in-template documentation must use the working msiexec uninstall form",
 );
+// Upstream did not change main.wxs between v2.12.6 and v2.13.0, so this
+// re-base is content-neutral and the label tracks the locked bundler.
 assert.match(
   mainWxs,
   new RegExp("Base: tauri-cli-v" + cliVersionPattern, "u"),
-  "main.wxs must carry the same provenance contract as the NSIS template",
+  "the MSI template provenance label must track the locked @tauri-apps/cli (" +
+    cliVersion +
+    ")",
 );
 // Ported from the tauri-v2.12.6 bundler template: a major upgrade must only
 // re-create the desktop shortcut when the user still has it, otherwise the
@@ -572,15 +583,22 @@ assert.match(
   /<Condition>NOT WIX_UPGRADE_DETECTED OR DESKTOPSHORTCUTEXISTS<\/Condition>/u,
   "the desktop shortcut must only be re-created during a major upgrade when the user still has it",
 );
-// The provenance version must track the bundler actually pinned by
-// package.json: a CLI bump without re-basing the template passes every
-// other pin (no CI lane runs makensis), so bind the header to the
-// dependency.
-assert.ok(
-  cliVersion && installerTemplate.includes("Base: tauri-cli-v" + cliVersion),
-  "the template provenance header must track the pinned @tauri-apps/cli (" +
-    cliPin +
-    "); re-base the template when the CLI moves",
+// The locked bundler version must be disclosed in the NSIS header and must
+// equal the lockfile: a lock bump without a template re-base would otherwise
+// pass every other pin silently (no CI lane runs makensis). The Base label
+// keeps naming the true re-base source; this disclosure is what surfaces the
+// label-versus-lock difference until the content re-base lands.
+assert.match(
+  installerTemplate,
+  new RegExp("Locked @tauri-apps/cli: " + cliVersionPattern + "\\b", "u"),
+  "the NSIS template must disclose the locked @tauri-apps/cli version (" +
+    cliVersion +
+    "); update the disclosure (or re-base the template) when the lock moves",
+);
+assert.match(
+  installerTemplate,
+  /content re-base pending/u,
+  "the NSIS template must state that its content is not yet re-based onto the locked bundler",
 );
 // The NSIS delete-app-data checkbox must remove the prompting user's
 // ~/.pinvou3 and app-data directories (MSI RemovePinvouUserData parity),

@@ -90,7 +90,20 @@ function Assert-WindowsRuntimeStagedFilesExact {
   $entries = @($Manifest.stagedFiles)
 
   $expected = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
-  foreach ($entry in $entries) {
+  for ($entryIndex = 0; $entryIndex -lt $entries.Count; $entryIndex++) {
+    $entry = $entries[$entryIndex]
+    # A PSCustomObject missing a metadata property reads as $null. Name the
+    # missing fields here so the diagnostic points at the manifest format
+    # instead of degrading into a generic per-file verification failure (or,
+    # for a missing path, a canonical-path error with an empty path).
+    $missingMetadata = @(
+      if ($null -eq $entry.path) { "path" }
+      if ($null -eq $entry.bytes) { "bytes" }
+      if ($null -eq $entry.sha256) { "sha256" }
+    )
+    if ($missingMetadata.Count -gt 0) {
+      throw "Windows runtime stagedFiles entry $entryIndex is missing metadata: $($missingMetadata -join ', ')."
+    }
     $canonicalPath = Get-CanonicalWindowsRuntimeManifestPath -Path ([string]$entry.path)
     if ($expected.ContainsKey($canonicalPath)) {
       throw "Windows runtime stagedFiles contains a duplicate canonical path: $canonicalPath"
@@ -122,8 +135,13 @@ function Assert-WindowsRuntimeStagedFilesExact {
     $entry = $expected[$canonicalPath]
     $file = $actual[$canonicalPath]
     $sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ([long]$file.Length -ne [long]$entry.bytes -or $sha256 -ne [string]$entry.sha256) {
-      throw "Windows runtime staged file failed verification: $canonicalPath"
+    # Name the failed field with both sides: a bare "failed verification"
+    # cannot distinguish a size drift from a content drift on a staged tree.
+    if ([long]$file.Length -ne [long]$entry.bytes) {
+      throw "Windows runtime staged file failed verification (bytes: manifest $($entry.bytes), actual $($file.Length)): $canonicalPath"
+    }
+    if ($sha256 -ne [string]$entry.sha256) {
+      throw "Windows runtime staged file failed verification (sha256: manifest $([string]$entry.sha256), actual $sha256): $canonicalPath"
     }
   }
 }
