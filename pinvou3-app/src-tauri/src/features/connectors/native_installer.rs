@@ -225,8 +225,13 @@ pub fn ensure_native_cli(name: &str) -> Result<(), String> {
     let destination = version_dir.join(&filename);
     // Sweep stale `.{filename}.installing-{pid}` residues from earlier failed
     // attempts before staging our own entry (INSTALL_LOCK is held; the sweep
-    // is pid-liveness gated, see [`sweep_stale_installing_staging`]).
-    sweep_stale_installing_staging(&version_dir, &filename);
+    // is pid-liveness gated, see [`sweep_stale_installing_staging`]). The
+    // walk covers the connector's whole version tree, so crash orphans left
+    // in superseded version directories are reclaimed too.
+    sweep_stale_installing_staging(
+        &crate::platform::paths::assets_cli_connector_dir(&artifact.name),
+        &filename,
+    );
     if file_sha256_matches(&destination, &artifact.binary_sha256) {
         // 二进制已就位(hash 比对通过)时 license 必然随上次释放落过盘,不再重写,
         // 避免每次按需检查都白写一次 license 文件。
@@ -616,36 +621,60 @@ fn installing_staging_process_id(name: &str, prefix: &str) -> Option<u32> {
     name.strip_prefix(prefix)?.parse().ok()
 }
 
-/// Conservative stale-staging sweep for one version directory, called while
-/// holding INSTALL_LOCK — defense in depth alongside that lock, mirroring the
-/// wheel lane's `cleanup_stale_install_artifacts` semantics. A
+/// Conservative stale-staging sweep over one connector's whole version tree
+/// (`assets/cli/<name>/`), called while holding INSTALL_LOCK — defense in
+/// depth alongside that lock, mirroring the wheel lane's
+/// `cleanup_stale_install_artifacts` semantics. A
 /// `.{filename}.installing-{pid}` residue is removed ONLY when its embedded
 /// `<pid>` parses to a u32 AND `process_alive(pid)` is false, so a peer
-/// process's live staging binary is never deleted out from under it. Read and
-/// removal failures are logged, never fatal: the residue is inert and the
-/// next install retries.
-fn sweep_stale_installing_staging(version_dir: &Path, filename: &str) {
-    let prefix = installing_staging_prefix(filename);
-    let Ok(entries) = fs::read_dir(version_dir) else {
+/// process's live staging binary is never deleted out from under it. The
+/// walk covers every version directory, not just the lock's current one: a
+/// crash mid-install of a superseded version leaves an orphan that the lock
+/// bump would otherwise strand forever (version directories are never
+/// garbage-collected). Symlinks are never followed (`DirEntry::file_type`
+/// reports the link itself, so neither a link-to-dir is walked nor a
+/// link-to-file removed), and only regular files matching the strict
+/// staging-name shape are candidates. Read and removal failures are logged,
+/// never fatal: the residue is inert and the next install retries.
+fn sweep_stale_installing_staging(connector_dir: &Path, filename: &str) {
+    sweep_stale_installing_staging_in_dir(connector_dir, &installing_staging_prefix(filename), 0);
+}
+
+/// One recursion level of [`sweep_stale_installing_staging`]. The version
+/// layout is `assets/cli/<name>/<version>/<files>`, so the small depth cap
+/// bounds pathological planted trees while comfortably covering the real
+/// layout.
+fn sweep_stale_installing_staging_in_dir(dir: &Path, prefix: &str, depth: u8) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
-        if !is_file || !is_installing_staging_name(&name, &prefix) {
-            continue;
-        }
-        let Some(pid) = installing_staging_process_id(&name, &prefix) else {
-            continue;
-        };
-        if crate::platform::os::process_alive(pid) {
-            continue;
-        }
-        match fs::remove_file(entry.path()) {
-            Ok(()) => log::info!("[connectors] stale staging binary removed: {name}"),
-            Err(error) => log::warn!(
-                "[connectors] stale staging binary removal failed (retried on next install): {name}: {error}"
-            ),
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {
+                sweep_stale_installing_staging_in_dir(&entry.path(), prefix, depth + 1)
+            }
+            Ok(kind) if kind.is_file() => {
+                if !is_installing_staging_name(&name, prefix) {
+                    continue;
+                }
+                let Some(pid) = installing_staging_process_id(&name, prefix) else {
+                    continue;
+                };
+                if crate::platform::os::process_alive(pid) {
+                    continue;
+                }
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => log::info!("[connectors] stale staging binary removed: {name}"),
+                    Err(error) => log::warn!(
+                        "[connectors] stale staging binary removal failed (retried on next install): {name}: {error}"
+                    ),
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1143,6 +1172,59 @@ mod tests {
                 !dead_staging.exists(),
                 "a dead pid's staging residue must be reclaimed"
             );
+        });
+    }
+
+    /// The connector-tree sweep reclaims a dead-pid orphan left in a
+    /// superseded version directory (the lock-bump stranding shape: a crash
+    /// mid-install of the old version, then the lock moves on and no future
+    /// install sweeps that dir again), keeps a live pid's file anywhere in
+    /// the tree, and still reclaims the current version's own dead-pid
+    /// residue (the pre-widening behavior, unchanged).
+    #[test]
+    fn stale_staging_sweep_covers_superseded_version_dirs() {
+        with_temp_home("pinvou3-connector-staging-sweep-tree", || {
+            let connector_dir = crate::platform::paths::assets_cli_connector_dir("wecom-cli");
+            let current = connector_dir.join("2.0.0");
+            let superseded = connector_dir.join("1.0.0");
+            fs::create_dir_all(&current).unwrap();
+            fs::create_dir_all(&superseded).unwrap();
+            let live_pid = std::process::id();
+            assert!(crate::platform::os::process_alive(live_pid));
+            let dead_pid = dead_pid_for_test();
+            let prefix = installing_staging_prefix("wecom-cli");
+            // The stranded shape: a crash mid-install of 1.0.0 left a dead-pid
+            // orphan in the superseded version dir.
+            let orphan = superseded.join(format!("{prefix}{dead_pid}"));
+            fs::write(&orphan, b"orphan staging").unwrap();
+            // A live pid's in-flight file must survive the walk in ANY
+            // version dir (its owner may still be installing that version).
+            let live_in_superseded = superseded.join(format!("{prefix}{live_pid}"));
+            let live_in_current = current.join(format!("{prefix}{live_pid}"));
+            fs::write(&live_in_superseded, b"live staging").unwrap();
+            fs::write(&live_in_current, b"live staging").unwrap();
+            // The pre-widening behavior on the current version dir itself is
+            // unchanged.
+            let dead_in_current = current.join(format!("{prefix}{dead_pid}"));
+            fs::write(&dead_in_current, b"dead staging").unwrap();
+            let pinned = current.join("wecom-cli");
+            fs::write(&pinned, b"pinned binary").unwrap();
+
+            sweep_stale_installing_staging(&connector_dir, "wecom-cli");
+
+            assert!(
+                !orphan.exists(),
+                "a dead-pid orphan in a superseded version dir must be reclaimed by the install-time sweep"
+            );
+            assert!(
+                !dead_in_current.exists(),
+                "the current version's own dead-pid residue must still be reclaimed"
+            );
+            assert!(
+                live_in_superseded.is_file() && live_in_current.is_file(),
+                "a live pid's in-flight staging file must never be deleted, in any version dir"
+            );
+            assert!(pinned.is_file(), "the pinned binary must never be swept");
         });
     }
 
