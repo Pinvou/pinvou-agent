@@ -6,7 +6,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import { isActiveChildRecoveryNotice } from '../src/features/conversation/model-recovery.js';
-import { localizeRuntimeErrorMessage } from '../src/shared/runtime-error-messages.mjs';
+import { localizeRuntimeErrorMessage, RUNTIME_ERROR_MESSAGES } from '../src/shared/runtime-error-messages.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -48,6 +48,12 @@ function createTauriChatHarness(options = {}) {
     console,
     setTimeout,
     clearTimeout,
+  };
+  // Mirror production wiring: the app bundle (ESM) publishes the shared
+  // runtime-marker table that bridge-messages.js consumes.
+  sandbox.window.PinvouRuntimeErrorMessages = {
+    messages: RUNTIME_ERROR_MESSAGES,
+    localize: localizeRuntimeErrorMessage,
   };
   vm.runInNewContext(read('src', 'shared', 'bridge-messages.js'), sandbox, {
     filename: 'shared/bridge-messages.js',
@@ -518,8 +524,12 @@ test('F11: web queued scene send flushes with unwrapped titleText and keeps admi
   assert.match(source, /doSendForAdmitted\(sid, text, displayText, attachmentsPayload, meta, restrictTools, surfaceFailure, titleText\)/);
 });
 
-test('bridge-messages.js runtime error dictionaries match runtime-error-messages.mjs 1:1 with zh/en/ja key parity', () => {
+test('bridge-messages.js runtime error copy is owned by runtime-error-messages.mjs with zh/en/ja parity', () => {
   const sandbox = { window: {} };
+  sandbox.window.PinvouRuntimeErrorMessages = {
+    messages: RUNTIME_ERROR_MESSAGES,
+    localize: localizeRuntimeErrorMessage,
+  };
   vm.runInNewContext(read('src', 'shared', 'bridge-messages.js'), sandbox, { filename: 'shared/bridge-messages.js' });
   const api = sandbox.window.PinvouBridgeMessages;
   assert.ok(api && api.runtimeErrorMessages && typeof api.runtimeErrorMessage === 'function');
@@ -537,6 +547,27 @@ test('bridge-messages.js runtime error dictionaries match runtime-error-messages
     assert.equal(api.runtimeErrorMessage(key, 'zh-Hans'), localizeRuntimeErrorMessage(token, 'zh-Hans'));
     assert.equal(api.runtimeErrorMessage(key, 'en'), localizeRuntimeErrorMessage(token, 'en'));
     assert.equal(api.runtimeErrorMessage(key, 'ja'), localizeRuntimeErrorMessage(token, 'ja'));
+    assert.equal(table.zh[key], localizeRuntimeErrorMessage(token, 'zh-Hans'));
+    assert.equal(table.en[key], localizeRuntimeErrorMessage(token, 'en'));
+    assert.equal(table.ja[key], localizeRuntimeErrorMessage(token, 'ja'));
+  }
+  // Without the published shared table the classic lookup degrades to
+  // undefined instead of resurrecting a local copy: the ESM owner is the only
+  // place this copy may live.
+  const bare = { window: {} };
+  vm.runInNewContext(read('src', 'shared', 'bridge-messages.js'), bare, { filename: 'shared/bridge-messages.js' });
+  assert.equal(bare.window.PinvouBridgeMessages.runtimeErrorMessage('checkpointBusy', 'en'), undefined);
+  const bareTable = bare.window.PinvouBridgeMessages.runtimeErrorMessages;
+  assert.deepEqual(Object.keys(bareTable).sort((a, b) => a.localeCompare(b)), ['en', 'ja', 'zh']);
+  for (const locale of ['zh', 'en', 'ja']) {
+    assert.deepEqual(
+      [...Object.keys(bareTable[locale])].sort((a, b) => a.localeCompare(b)),
+      expectedKeys,
+      `${locale} still exposes the camelCase key surface without the shared table`,
+    );
+    for (const key of expectedKeys) {
+      assert.equal(bareTable[locale][key], undefined, `${locale}/${key} must not resurrect a local copy`);
+    }
   }
 });
 

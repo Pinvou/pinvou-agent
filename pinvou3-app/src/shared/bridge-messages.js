@@ -107,32 +107,31 @@
     },
   ];
 
-  // Stable backend runtime markers (kept in sync with runtime-error-messages.mjs
-  // for ESM callers; classic bridges reach this through bt()).
-  const runtimeErrorMessages = {
-    "zh": {
-      pptxSessionProfileUnavailable: "演示文稿写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
-      gongwenSessionProfileUnavailable: "公文写入器的会话隔离配置不可用，已拒绝运行未隔离的写入器。请检查本地工具运行环境后重试。",
-      checkpointBusy: "检查点正在更新，请稍后再回退",
-    },
-    "en": {
-      pptxSessionProfileUnavailable: "The presentation writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
-      gongwenSessionProfileUnavailable: "The official-document writer session profile is unavailable, so the unscoped writer was not run. Check the local tool runtime and try again.",
-      checkpointBusy: "Checkpoints are being updated. Try again shortly.",
-    },
-    "ja": {
-      pptxSessionProfileUnavailable: "プレゼンテーションツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
-      gongwenSessionProfileUnavailable: "公文書ツールのセッション分離設定が利用できないため、分離されていないライターの実行を拒否しました。ローカル実行環境を確認して再試行してください。",
-      checkpointBusy: "チェックポイントを更新中です。しばらくしてから再度お試しください。",
-    },
+  // Runtime-marker copy is owned by shared/runtime-error-messages.mjs (the
+  // single zh/en/ja table). That ESM module publishes the same table to
+  // window.PinvouRuntimeErrorMessages when the app bundle executes; this
+  // classic script cannot import it, so the table is read lazily at call
+  // time (the classic script loads first by design). The camelCase keys are
+  // this bridge's stable bt() keys, mapped to the backend marker tokens.
+  const runtimeErrorMarkerTokens = {
+    pptxSessionProfileUnavailable: "pptx_session_profile_unavailable",
+    gongwenSessionProfileUnavailable: "gongwen_session_profile_unavailable",
+    checkpointBusy: "CHECKPOINT_BUSY",
   };
+  const emptyRuntimeErrorMessages = { zh: {}, en: {}, ja: {} };
+
+  function sharedRuntimeErrorMessages() {
+    const shared = typeof window !== "undefined" && window.PinvouRuntimeErrorMessages;
+    return shared && shared.messages ? shared.messages : emptyRuntimeErrorMessages;
+  }
 
   function runtimeErrorMessage(key, language) {
+    const table = sharedRuntimeErrorMessages();
     const tag = String(language || "zh-Hans").toLowerCase();
-    const table = tag.indexOf("en") === 0 ? runtimeErrorMessages.en
-      : tag.indexOf("ja") === 0 ? runtimeErrorMessages.ja
-        : runtimeErrorMessages.zh;
-    return table[key];
+    const copy = tag.indexOf("en") === 0 ? table.en
+      : tag.indexOf("ja") === 0 ? table.ja
+        : table.zh;
+    return copy[runtimeErrorMarkerTokens[key]];
   }
 
   function computerUseKnownErrorText(message, language) {
@@ -394,7 +393,24 @@
     COMPACTION_CHECKPOINT_PROVENANCE,
     computerUseKnownErrorText,
     runtimeErrorMessage,
-    runtimeErrorMessages,
+    // Locale-first camelCase projection of the shared runtime-marker table
+    // (owner: shared/runtime-error-messages.mjs via
+    // window.PinvouRuntimeErrorMessages); empty per locale until the app
+    // bundle publishes the shared table, and value parity with the owner
+    // holds by construction.
+    get runtimeErrorMessages() {
+      const table = sharedRuntimeErrorMessages();
+      const projected = { zh: {}, en: {}, ja: {} };
+      const keys = Object.keys(runtimeErrorMarkerTokens);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const token = runtimeErrorMarkerTokens[key];
+        projected.zh[key] = table.zh[token];
+        projected.en[key] = table.en[token];
+        projected.ja[key] = table.ja[token];
+      }
+      return projected;
+    },
     // Error texts the gate missed (gateway/proxy custom bodies, raw
     // provider messages) do not become model-service notices but still get
     // displayed as bare strings / red text. Redact unconditionally in

@@ -48,10 +48,14 @@ const SUFFIX_ROUTES = [
   { key: POSTER_SCENE_KEY, context: VISUAL_POSTER_CONTEXT, audit: VISUAL_POSTER_AUDIT },
 ];
 
-// 与 Rust `SCHEDULED_TASK_CHAT_PROMPT`（src-tauri/src/features/scheduled/tasks.rs）
-// 逐字节一致（tasks.rs 与 bridge 发送路径 tests 交叉校验）。定时任务创建会话发送时
-// 桥把 `scheduledTaskPendingGuide + "\n\n"` 拼在模型载荷最外层（提及块与场景包装之外），
-// 气泡与题名只能显示用户原文，故统一在这里按「精确全文 + \n\n、仅在字符串起始」剥离。
+// Kept byte-identical with the Rust `SCHEDULED_TASK_CHAT_PROMPT`
+// (src-tauri/src/features/scheduled/tasks.rs); tasks.rs and the bridge send
+// path tests cross-check each other. When a scheduled-task creation flow sends
+// from its session, the bridge prepends `scheduledTaskPendingGuide + "\n\n"`
+// to the outermost model payload (outside the mention block and scene
+// wrappers); bubbles and titles can only show the user's own text, so the
+// prefix is stripped uniformly here — exact full text plus "\n\n", only at the
+// very start of the string.
 export const SCHEDULED_TASK_CHAT_GUIDE = [
   "我想创建一个 Pinvou 定时任务。请通过提问帮我确定方案，回复保持简短，不要长篇解释。",
   "",
@@ -161,36 +165,55 @@ function splitStaleRoute(payload, sceneHint) {
   return body === null ? null : { scene: sceneHint, text: body };
 }
 
-// ── 持久题名源解析（重放自动命名专用，2026-11-27 评审 P2）──────────────
+// ── Persistent title-source parsing (replay auto-naming only, review
+// 2026-11-27 P2) ────────────────────────────────────────────────────────────
 //
-// 权威转写里的 user 消息是 chat.rs display_chat_message / 桥 formatAttachmentDisplayText
-// 的生产格式：正文后追加「\n\n📎 <JSON 文件名数组>」一行（纯附件消息整条就是
-// 「📎 <数组>」；JSON 之前的旧转写是「📎 a · b」）。重放命名直接拿它解包场景
-// 载荷时，后缀式的逐字节互逆必然失败——载荷不再以路由尾巴结尾——分隔线与
-// 路由指引残段会进侧栏标题。场景解包前先剥尾部附件行（并取首附件名作空正文
-// 的兜底语义，与 chat.rs auto_title_source 的 fallback 同源），再走两级解包；
-// 非场景兜底保留正文原样（与 chat.rs first_send_title_source 一致）。
+// User messages in the authoritative transcript use the production format of
+// chat.rs display_chat_message / the bridge formatAttachmentDisplayText: the
+// body is followed by a "\n\n📎 <JSON file-name array>" line (an
+// attachment-only message is just "📎 <array>"; transcripts from before JSON
+// records used "📎 a · b"). If replay naming unwrapped scene payloads from
+// that text directly, the suffix-style byte-exact inverse would always fail —
+// the payload no longer ends with the route tail — and the separator plus
+// route-guide remnants would leak into the sidebar title. Strip the trailing
+// attachment line before scene unwrapping (with the first attachment name as
+// the empty-body fallback, same source as chat.rs auto_title_source's
+// fallback), then run the two-tier unwrap; the non-scene fallback keeps the
+// body verbatim (matching chat.rs first_send_title_source).
 //
-// 附件行的读取按形态分新旧（2026-11-28 评审 P3）：当前生产格式对纯附件消息
-// 只产出「📎 <JSON 数组>」，消息开头的 JSON 形式才认作附件记录；消息开头的
-// 旧「 · 」形式与手打回形针正文同形（无附件的单行「📎 预算 · 草稿」），按
-// 正文保留，题名与 chat.rs 直发同语义。正文后追加的尾部记录行新旧格式都兼容
-// 读取（供场景载荷互逆前剥离），非场景消息不据此截断用户正文。
+// Attachment lines are read by form and vintage (review 2026-11-28 P3): the
+// current production format emits only "📎 <JSON array>" for attachment-only
+// messages, and only a JSON form at the very start of the message counts as
+// an attachment record; a legacy " · " form at the start is shaped exactly
+// like hand-typed paperclip body text (an attachment-less single line
+// "📎 预算 · 草稿"), so it stays in the body and the title keeps the same
+// semantics as chat.rs direct sends. Trailing record lines appended after the
+// body are read in both old and new formats (for stripping before the
+// scene-payload inverse); non-scene messages never truncate user body text
+// based on this.
 //
-// 场景载荷解包出的「正文」还可能是界面补入的本地化提示：空 composer 发场景
-// 附件时 ChatView 把 t.uiChatScenes.attachmentPrompt 拼进载荷。解包文本整句
-// 等值于三语任一副本即按空原文处理，首附件名兜底成题名（与 chat.rs 直发的
-// explicit-blank 腿同语义），提示句不进标题（2026-11-28 评审 P3）。
+// The "body" unwrapped from a scene payload may also be a localized prompt
+// injected by the UI: when an empty composer sends scene attachments, ChatView
+// concatenates t.uiChatScenes.attachmentPrompt into the payload. If the
+// unwrapped text equals any of the three-language copies verbatim, treat it as
+// empty original text with the first attachment name as the title fallback
+// (same semantics as the explicit-blank leg of chat.rs direct sends); the
+// prompt sentence never becomes the title (review 2026-11-28 P3).
 //
-// 两级解包都失败但文本仍带着场景包装的锚（各场景路由正文首行 / 工作台请求
-// 标记）时返回 null：旧版本文案没有场景 sidecar 提示就无法安全互逆，调用方
-// 必须保留原标题（默认名/卡牌占位），宁可让会话继续用旧名，也不把解析残段
-// 存成标题。锚的识别是启发式（与 splitStaleRoute 的标题锚定同级），但后果
-// 更保守——只放弃命名，不剥任何用户内容。
+// When both unwrapping tiers fail but the text still carries a scene wrapper
+// anchor (each scene route's first body line / the workbench request mark),
+// return null: copy from older versions cannot be inverted safely without a
+// scene sidecar hint, so the caller must keep the original title (default
+// name/card placeholder) — better to let the session keep its old name than
+// store parsing remnants as a title. Anchor recognition is heuristic (same
+// level as splitStaleRoute's title anchoring) but errs conservative — only
+// naming is given up; no user content is stripped.
 
-// 标记行的 JSON 形式（当前生产格式）；跨行或非 JSON 数组返回 null。旧
-// 「 · 」形式的兼容拆分只在尾部形式（正文后追加的记录行）里做——消息开头
-// 的旧形式与手打回形针正文同形，见 splitAttachmentDisplayTail。
+// JSON form of the marker line (current production format); returns null for
+// multi-line input or non-JSON-array content. The legacy " · " form is parsed
+// compatibly only in the trailing form (a record line appended after the
+// body) — a legacy form at the start of a message is shaped like hand-typed
+// paperclip body text; see splitAttachmentDisplayTail.
 function parseAttachmentJsonTail(tail) {
   if (tail.includes('\n')) return null;
   const trimmed = tail.trim();
@@ -205,13 +228,15 @@ function parseAttachmentJsonTail(tail) {
 }
 
 function parseAttachmentMarkerTail(tail) {
-  // 与 Rust 侧 attachment_names_from_display_message 同判：标记行必须单行，
-  // 跨行的「📎 」是正文内容而不是附件行（新旧两种格式同守此线）。
+  // Same rule as the Rust side attachment_names_from_display_message: the
+  // marker line must be single-line; a multi-line "📎 " is body content, not
+  // an attachment line (both old and new formats hold this line).
   if (tail.includes('\n')) return null;
   const jsonNames = parseAttachmentJsonTail(tail);
   if (jsonNames) return jsonNames;
-  // JSON 行之前的旧转写格式（「📎 a · b」）；文件名里的「 · 」在旧格式里本就
-  // 不可表达，与 Rust 侧兼容分支一致。
+  // Legacy transcript format from before JSON records ("📎 a · b"); a " · "
+  // inside a file name was not expressible in the old format anyway, matching
+  // the Rust-side compatibility branch.
   return tail
     .trim()
     .split(' · ')
@@ -220,32 +245,44 @@ function parseAttachmentMarkerTail(tail) {
 }
 
 function splitAttachmentDisplayTail(text) {
-  // 消息开头的「📎 」只认 JSON 形式（当前生产格式的纯附件消息）。旧「 · 」
-  // 形式出现在开头时与手打回形针正文同形——「有自动改名资格的会话发送无
-  // 附件的单行『📎 预算 · 草稿』」按附件记录读会把「预算」当成标题，而
-  // chat.rs 直发（title_text 非空走 first_send_title_source）记的是全文；
-  // 按正文保留，题名与直发同语义（2026-11-28 评审 P3）。生产写入的开头
-  // JSON 形式继续取首附件名（空正文兜底）；JSON 数组为空时生产格式不可能
-  // 产出（两侧生产者都只在有附件时追加标记行），同样按正文保留。
+  // A "📎 " at the start of the message is only honored in JSON form (the
+  // current production format for attachment-only messages). A legacy " · "
+  // form at the start is shaped exactly like hand-typed paperclip body text —
+  // reading "an auto-rename-eligible session sent an attachment-less single
+  // line '📎 预算 · 草稿'" as an attachment record would turn "预算" into the
+  // title, while chat.rs direct send (non-empty title_text goes through
+  // first_send_title_source) records the full text; keep it in the body so
+  // the title matches direct-send semantics (review 2026-11-28 P3). The
+  // leading JSON form written by production still yields the first attachment
+  // name (empty-body fallback); an empty JSON array is impossible from
+  // production (producers on both sides append the marker line only when
+  // attachments exist) and likewise stays in the body.
   if (text.startsWith('📎 ')) {
     const jsonNames = parseAttachmentJsonTail(text.slice('📎 '.length));
     if (jsonNames && jsonNames.length) return { body: '', names: jsonNames, leadingAttachment: true };
   }
-  // 开头不是纯附件 JSON 记录时继续找尾部记录行：正文以「📎 」开头（手打
-  // 回形针正文、或场景 composer 原文以回形针开头）且确有附件时，逐字节
-  // 互逆会因载荷带附件行而失败，不落到这里题名就永远停在占位名
-  // （2026-11-28 评审 P3）。尾部形式新旧两种记录格式都兼容读取——但只在
-  // 场景包装成功解包时用于题名剥离；非场景消息按 Rust first_send_title_source
-  // 保留含回形字段落的完整正文。
+  // When the start is not an attachment-only JSON record, keep looking for a
+  // trailing record line: if the body starts with "📎 " (hand-typed paperclip
+  // text, or scene composer text starting with a paperclip) and attachments do
+  // exist, the byte-exact inverse fails because the payload carries the
+  // attachment line, and without reaching this branch the title would stay
+  // stuck on the placeholder name (review 2026-11-28 P3). The trailing form
+  // reads both old and new record formats — but is used for title stripping
+  // only when the scene wrapper unwraps successfully; non-scene messages keep
+  // the full body including the paperclip field per Rust
+  // first_send_title_source.
   const index = text.lastIndexOf('\n\n📎 ');
   if (index <= 0) return null;
   const names = parseAttachmentMarkerTail(text.slice(index + '\n\n📎 '.length));
   return names ? { body: text.slice(0, index), names, leadingAttachment: false } : null;
 }
 
-// 解包失败但仍认得出是场景包装：按当前文案的锚识别（路由正文首行带
-// 分隔线前缀且紧跟「- 」bullet，与 splitSuffixRoute 兜底锚同一口径；工作台是
-// 提示词首句 + 请求标记）。文案随版本漂移的旧载荷在这里被判定为「认得出但解不开」。
+// Unwrap failed but the payload is still recognizable as a scene wrapper:
+// recognized by the current copy's anchors (the route body's first line
+// prefixed with the separator and followed by a "- " bullet, same rule as
+// splitSuffixRoute's fallback anchor; the workbench uses the prompt's first
+// sentence plus the request mark). Old payloads whose copy drifted across
+// versions are judged here as "recognizable but not invertible".
 function looksLikeUnresolvedSceneWrapper(payload) {
   const separator = SCENE_PAYLOAD_SEPARATOR;
   for (const route of SUFFIX_ROUTES) {
@@ -261,21 +298,28 @@ function looksLikeUnresolvedSceneWrapper(payload) {
   return false;
 }
 
-// 空 composer 的场景发送（仅附件）补进载荷的界面提示文案（ChatView 的
-// t.uiChatScenes.attachmentPrompt，三语同源于 shared/scene-attachment-prompt-copy.js）。
-// 解包结果整句等值于任一语言副本即视为「composer 原文为空」的指纹。
+// Scene sends with an empty composer (attachments only) have the UI prompt
+// copy injected into the payload (ChatView's t.uiChatScenes.attachmentPrompt;
+// all three languages derive from shared/scene-attachment-prompt-copy.js).
+// An unwrapped result equal to any language copy verbatim is the fingerprint
+// for "the composer carried no hand-typed text".
 function isSceneAttachmentPromptText(text) {
   return Object.values(SCENE_ATTACHMENT_PROMPT_COPY).includes(text);
 }
 
-// 展示还原：剥掉载荷里的来源标记（机器契约，见
-// shared/scene-attachment-prompt-copy.js 的标记约定）。无标记原样返回。
-// 桥侧共享投影（bridge-shared-helpers 的重放渲染）经 window 全局消费。
-// 标记按首次出现剥离而非头部 startsWith：单一生产点把标记写在正文头部，
-// 但规范提及块（以及历史载荷中未在入口剥掉的包装前缀）可能拼在标记之前，
-// 使标记落在字符串中段——头部 startsWith 剥离会让机器标记漏进气泡与题名
-// （round-10 审 M-10）。producer 每次发送只写一个标记，其后同形字符串
-// 只能是用户手打的相似文本，必须保留。
+// Display restoration: strip the provenance marks from the payload (machine
+// contract; see the mark conventions in
+// shared/scene-attachment-prompt-copy.js). Without a mark the text returns
+// as-is. The bridge-side shared projection (bridge-shared-helpers replay
+// rendering) consumes this via the window global.
+// Marks are stripped by first occurrence rather than a head startsWith: the
+// single producer writes the mark at the head of the body, but the canonical
+// mention block (and wrapper prefixes that historical payloads never had
+// stripped at the entry point) may be concatenated before the mark, placing
+// it mid-string — head startsWith stripping would leak the machine mark into
+// bubbles and titles (round-10 review M-10). The producer writes exactly one
+// mark per send; any identical-looking string after it can only be similar
+// text typed by the user and must be preserved.
 export function stripSceneProvenanceMark(text) {
   const raw = String(text || '');
   const promptAt = raw.indexOf(SCENE_ATTACHMENT_PROMPT_MARK);
@@ -290,12 +334,16 @@ export function stripSceneProvenanceMark(text) {
 }
 
 /**
- * 场景解包片段（调用方已剥离规范提及块）还原出的用户气泡正文。
- * 与 sceneTitleSource 的正文判定共用同一规则：auto-attachment-prompt 标记
- * 或无标记整句提示文案指纹映射为空串（composer 无手输正文），composer 标记
- * 或普通正文保留剥标记后的原文。
- * @param {string} text splitScenePayload 解包并剥离提及块后的片段
- * @returns {string} 用户原文（空 composer 场景附件发送返回 ''）
+ * User bubble body restored from an unwrapped scene fragment (the caller has
+ * already stripped the canonical mention block). Shares one body rule with
+ * sceneTitleSource: an auto-attachment-prompt mark, or the full prompt copy
+ * fingerprint without a mark, maps to the empty string (the composer had no
+ * hand-typed text); a composer mark or ordinary body keeps the original text
+ * with the mark stripped.
+ * @param {string} text fragment unwrapped by splitScenePayload with the
+ *   mention block stripped
+ * @returns {string} the user's original text ('' for empty-composer scene
+ *   attachment sends)
  */
 export function sceneDisplayBody(text) {
   const body = (text || '').trim();
@@ -308,12 +356,16 @@ export function sceneDisplayBody(text) {
 }
 
 /**
- * 把落盘 user 消息解析成重放命名的题名源。
- * @param {string} payload 落盘 user 消息的全文（含附件行）
+ * Parse a persisted user message into the title source for replay naming.
+ * @param {string} payload full text of the persisted user message (including
+ *   attachment lines)
  * @returns {{ text: string, attachmentNames: string[] } | null}
- *   text = composer 原文（或普通消息正文）；attachmentNames = 附件行里的文件名
- *   （供空正文时的首附件名兜底）。识别为场景包装但无法安全互逆（旧版本文案、
- *   无场景提示）时为 null——调用方必须保留原标题，不得把残段存成标题。
+ *   text = the composer text (or an ordinary message body);
+ *   attachmentNames = file names from the attachment line (for the
+ *   first-attachment fallback when the body is empty). Returns null when the
+ *   payload is recognizable as a scene wrapper but cannot be inverted safely
+ *   (older-version copy, no scene hint) — the caller must keep the original
+ *   title and must not store parsing remnants as a title.
  */
 export function sceneTitleSource(payload) {
   const raw = stripScheduledTaskGuidePrefix(payload || '');
@@ -322,19 +374,28 @@ export function sceneTitleSource(payload) {
   const names = stripped ? stripped.names : [];
   const split = splitScenePayload(body, '');
   if (split) {
-    // 规范提及块拼在场景包装之外的载荷最外层头部（ChatView 发送路径），解包
-    // 结果因此可能带块前缀。块不是用户正文、永不进题名（与桥侧消费链和
-    // chat.rs first_send_title_source 同链），题名源先剥块再判来源。
-    // 新转写凭来源标记区分空 composer 提示句与用户手输正文（手输恰好等于提示句
-    // 仍保留），旧无标记转写按整句等值指纹判空（sceneDisplayBody 统一规则，指纹
-    // 已在上方剥提及块之后计算；手打普通消息不走此识别）。
+    // The canonical mention block is concatenated at the outermost head of
+    // the payload, outside the scene wrapper (ChatView send path), so unwrap
+    // results may carry the block prefix. The block is not user text and
+    // never enters the title (same chain as the bridge consumption path and
+    // chat.rs first_send_title_source); strip the block before judging the
+    // title source. New transcripts tell the empty-composer prompt sentence
+    // apart from hand-typed text via provenance marks (hand-typed text that
+    // happens to equal the prompt is still kept); old transcripts without
+    // marks use the verbatim-equality fingerprint to detect empty (the
+    // unified sceneDisplayBody rule; the fingerprint is computed after the
+    // mention block is stripped above; hand-typed ordinary messages never go
+    // through this recognition).
     const text = splitSessionMentionBlock(split.text.trim()).text.trim();
     return { text: sceneDisplayBody(text), attachmentNames: names };
   }
   if (looksLikeUnresolvedSceneWrapper(body)) return null;
-  // 非场景兜底与 Rust first_send_title_source 对齐：非空正文逐字保留（含手打的
-  // 尾部「\n\n📎 ...」段落，不截成附件名）。只保留消息开头的纯附件 JSON 记录
-  // 剥离，供正文为空的纯附件消息取首附件名兜底。
+  // The non-scene fallback matches Rust first_send_title_source: non-empty
+  // bodies are kept verbatim (including a hand-typed trailing "\n\n📎 ..."
+  // paragraph, not truncated into attachment names). Only an attachment-only
+  // JSON record at the very start of the message is stripped, so
+  // attachment-only messages with an empty body can fall back to the first
+  // attachment name.
   if (stripped && stripped.leadingAttachment) {
     return { text: body.trim(), attachmentNames: names };
   }
@@ -372,8 +433,11 @@ export function splitScenePayload(payload, sceneHint = '') {
 
 if (typeof window !== 'undefined') {
   const publisher = { splitScenePayload, sceneTitleSource, stripSceneProvenanceMark };
-  // 经典桥消费的非枚举辅助面（`Object.keys` 的公开三解析器面保持不变，属性读取照常命中）：
-  // 非场景消息没有场景包装可拆，桥仍需精确剥掉头部的定时任务内部引导文案。
+  // Non-enumerable helper surface consumed by the classic bridge (the public
+  // three-parser surface for `Object.keys` stays unchanged; property reads
+  // still hit it): non-scene messages have no scene wrapper to unwrap, but
+  // the bridge still needs to strip the scheduled-task internal guide copy
+  // from the head precisely.
   Object.defineProperty(publisher, 'stripScheduledTaskGuidePrefix', {
     value: stripScheduledTaskGuidePrefix,
     enumerable: false,

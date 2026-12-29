@@ -36,19 +36,26 @@ const statusText = (t, state) => {
 const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   artifact,
   initialText,
-  // 面板刚从磁盘读出的基线文本:保存基线必须来自磁盘,而不是草稿——恢复的
-  // 未保存草稿要保持「脏」,关闭/切换时的 flush 才会真正落盘(2026-11-27
-  // 评审 P2-3)。未提供时回落 initialText(与旧挂载语义一致)。
+  // Baseline text the panel just read from disk: the save baseline must come
+  // from disk, not from the draft — a restored unsaved draft must stay
+  // "dirty" so the close/switch flush actually persists it (review
+  // 2026-11-27 P2-3). Falls back to initialText when absent (same semantics
+  // as the old mount).
   initialSavedText,
-  // 上一实例卸载前登记的未投影 contenteditable 状态(审阅 P2 跟进:懒转换
-  // 器超时/不可用时 saveNow 只能登记原始 DOM——重挂时按原样放回并置未投
-  // 影标记,转换器就绪后由既有投影回调补投影)。与 initialText 一样只在换
-  // 文件边缘消费。
+  // Unprojected contenteditable state registered by the previous instance
+  // before unmount (review P2 follow-up: when the lazy converter times out or
+  // is unavailable, saveNow can only register the raw DOM — on remount it is
+  // put back verbatim with the unprojected mark set, and the existing
+  // projection callback back-fills once the converter is ready). Consumed
+  // only at file-switch edges, like initialText.
   initialPendingHtml,
   initialInfo,
-  // 命中当前文件的最新磁盘更新通知序号槽(面板的 useRef,2026-11-28 评审
-  // P2):重读控制器在提交点核对等待窗口内有无更新的文件通知——含因脏稿
-  // 未能发起新一轮读取的通知。未提供时控制器跳过该核对。
+  // Sequence slot of the latest disk-update notification hitting the current
+  // file (a panel-level useRef, review 2026-11-28 P2): the reload controller
+  // checks at commit points whether a newer file notification arrived inside
+  // the wait windows — including notifications that could not start a new
+  // read because of a dirty draft. The controller skips this check when
+  // absent.
   notifySeqRef,
   t,
   onSaved,
@@ -59,30 +66,44 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   const overlayRef = useRef(null);
   const latestDraftRef = useRef(initialText || '');
   const lastSavedRef = useRef(initialText || '');
-  // 当前挂载的 artifact 路径:重读控制器的「当前文件」核对用它,避免
-  // 异步等待窗口内切换文件后旧内容仍被应用(2026-11-27 评审 P2-4)。
+  // Currently mounted artifact path: the reload controller's "current file"
+  // check uses it so stale content is not applied after a file switch inside
+  // an async wait window (review 2026-11-27 P2-4).
   const artifactPathRef = useRef(artifact?.path || null);
-  // 重读代际槽 + 保存版本号(2026-11-28 评审 P2-①② 第二轮):两者都随编辑
-  // 器实例存续——面板每次渲染都会创建新的重读回调,编辑器随之重建控制器,
-  // 槽放在 ref 里,跨重渲的所有控制器共享同一代际,先开始的旧读取无法顶掉
-  // 已采用的新结果;保存基线每次推进(保存提交、换文件重挂)时推进版本号,
-  // 供控制器在应用前核对两个等待窗口内是否发生过保存(防止迟到的重读把
-  // 刚保存的内容从界面上撤回)。
+  // Reload generation slot + save version (review 2026-11-28 P2-①②, second
+  // round): both live as long as the editor instance — the panel creates a
+  // new reload callback on every render and the editor rebuilds its
+  // controller accordingly, so the slots live in refs; all controllers across
+  // re-renders share one generation, and an older read that started earlier
+  // can never displace an already-adopted newer result. The save version
+  // advances whenever the save baseline advances (save commit, file-switch
+  // remount), letting the controller verify before applying whether a save
+  // happened inside either wait window (so a late reload cannot pull just
+  // saved content back off the screen).
   const reloadGenerationRef = useRef(0);
   const savedVersionRef = useRef(0);
-  // 本实例是否仍是挂载中的活动编辑器（2026-11-28 评审 P2-② 第三轮）：卸载
-  // 兜底保存与在途保存的结算都可能拖到组件卸载之后，此刻按路径清缓存会
-  // 清掉新编辑器续写的新稿；保存结算的缓存清退以它为前提之一。
+  // Whether this instance is still the active mounted editor (review
+  // 2026-11-28 P2-②, third round): the unmount fallback save and in-flight
+  // save settlements can land after the component unmounts; clearing the
+  // cache by path at that point would wipe the new draft the new editor is
+  // continuing to write. Cache cleanup on save settlement is conditioned on
+  // this among other things.
   const editorMountedRef = useRef(true);
   const savingPromiseRef = useRef(null);
-  // 写入在飞标记（CR 6102416659 P2）：保存写入已发出、尚未确认（成败未知）
-  // 的窗口。这个窗口里磁盘内容可能已是本次写入落盘的结果而编辑器尚不知情
-  // （保存版本要在确认时才推进），撤回编辑又能让草稿回到基线、脏检查通过
-  // ——重读（含读故障横幅 force 发起的重试）此时提交会把写入内容盖回编辑
-  // 区，随后的写入确认结算再按「草稿已落定」清掉草稿缓存，撤回内容从编辑
-  // 状态与缓存中双双被替换。确认（含失败）即解除；确认之后的重读由保存版
-  // 本核对接管，写入确认与保存收尾之间的重读采用语义仍由保存收尾交付核对
-  // 定义，不纳入本标记。
+  // Write-in-flight mark (CR 6102416659 P2): the window where a save write has
+  // been issued but not yet confirmed (outcome unknown). Inside this window
+  // the disk may already hold the result of this write while the editor does
+  // not know yet (the save version only advances on confirmation), and
+  // undoing edits can bring the draft back to baseline so the dirty check
+  // passes — a reload committed now (including retries forced from the
+  // read-failure banner) would paint the written content back over the editor,
+  // and the subsequent write-confirmation settlement would then clear the
+  // draft cache under the "draft settled" rule, replacing the undone content
+  // in both editor state and cache. Cleared on confirmation (including
+  // failure); reloads after confirmation are handled by the save-version
+  // check, and adoption semantics for reloads between write confirmation and
+  // save settlement are defined by the save settlement's delivery check, not
+  // by this mark.
   const writeInFlightRef = useRef(false);
   /** @type {import('react').MutableRefObject<(() => Promise<boolean>) | null>} */
   const saveNowRef = useRef(null);
@@ -116,11 +137,15 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     }
   }, [syntaxVersion]);
 
-  // 未投影 DOM → markdown 的补投影,就绪回调与还原完成重试共用(审阅 P2
-  // 跟进 @3d092e9f4)。挂载重置/还原的 applying 窗口内调用会跳过投影并返回
-  // false——调用方此时必须保留 pendingDomEditRef(投影没有发生,清掉它会让
-  // saveNow 走「干净」分支误报已保存、hasDirty 报干净,还原的 DOM 编辑随后
-  // 被磁盘刷新盖掉且缓存作废)。返回 true = 投影已发生,标记已清。
+  // Back-projection of unprojected DOM → markdown, shared by the ready
+  // callback and the restore-completion retry (review P2 follow-up
+  // @3d092e9f4). Called inside the applying window of a mount reset/restore,
+  // it skips projection and returns false — the caller must then keep
+  // pendingDomEditRef set (projection did not happen; clearing it would make
+  // saveNow take the "clean" branch and falsely report saved, hasDirty would
+  // report clean, and the restored DOM edits would later be overwritten by a
+  // disk refresh with the cache invalidated). Returns true = projection
+  // happened and the mark is cleared.
   const projectPendingDomEdit = useCallback((instance) => {
     const el = editableRef.current;
     if (!el || applyingHtmlRef.current || !instance) return false;
@@ -162,10 +187,13 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     if (turndownRef.current || turndownReadyRef.current) return;
     let readyInstance = null;
     turndownReadyRef.current = Promise.resolve().then(() => createTurndownService()).then((instance) => {
-      // 投影被跳过(挂载重置/还原的 applying 窗口)时保留未投影标记——由
-      // 还原完成的 rAF 重试或下一次 saveNow 接管(审阅 P2:无条件清标记会
-      // 让还原的 DOM 编辑在 refs 相等分支被误报已保存)。先补投影再发布
-      // turndownRef,投影阶段抛错由 catch 复位,不留半初始化状态。
+      // When projection was skipped (the applying window of a mount
+      // reset/restore), keep the unprojected mark — the restore-completion
+      // rAF retry or the next saveNow takes over (review P2: clearing the
+      // mark unconditionally would make restored DOM edits falsely report
+      // saved on the refs-equal branch). Back-fill the projection before
+      // publishing turndownRef; a throw during projection is reset by the
+      // catch, leaving no half-initialized state.
       projectPendingDomEdit(instance);
       readyInstance = instance;
       turndownRef.current = instance;
@@ -196,24 +224,31 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
 
   useEffect(() => {
     const text = initialText || '';
-    // 保存基线取面板刚读出的磁盘内容(initialSavedText),而不是草稿:
-    // initialText 可能携带上次未落盘的草稿(peekRestorableMarkdownDraft
-    // 恢复),把它同时写进「上次保存值」会让关闭检查误报已保存(2026-11-27
-    // 评审 P2-3)。恢复的草稿与磁盘基线不等 → 直接呈现未保存态。
+    // The save baseline takes the disk content the panel just read
+    // (initialSavedText), not the draft: initialText may carry a draft that
+    // was never persisted last time (restored via peekRestorableMarkdownDraft),
+    // and writing it into "last saved value" too would make the close check
+    // falsely report saved (review 2026-11-27 P2-3). Restored draft differing
+    // from the disk baseline → present as unsaved right away.
     const saved = typeof initialSavedText === 'string' ? initialSavedText : text;
     latestDraftRef.current = text;
     lastSavedRef.current = saved;
     artifactPathRef.current = artifact?.path || null;
-    // 换文件即换「当前选择」(P2-① 第二轮):推进代际作废旧选择名下的在途
-    // 读取;保存基线重建同时推进保存版本(P2-② 第二轮),早于重挂启动的重读
-    // 即使路径核对侥幸通过,也会在提交点按过期作废。
+    // Switching files switches the "current selection" (P2-① second round):
+    // advancing the generation invalidates in-flight reads under the old
+    // selection; rebuilding the save baseline also advances the save version
+    // (P2-② second round), so a reload started before the remount is
+    // invalidated as stale at the commit point even if its path check
+    // happens to pass.
     reloadGenerationRef.current += 1;
     savedVersionRef.current += 1;
     pendingDomEditRef.current = false;
     setDraft(text);
-    // 只登记未保存内容:纯磁盘文本(initialText===saved)不进缓存,面板
-    // 关闭期间的外部更新才不会被旧记录盖掉。还原 pendingHtml 时不登记普通
-    // 草稿,避免覆盖已有 pendingHtml 半边、把未投影 DOM 变成 stale text。
+    // Register only unsaved content: pure disk text (initialText===saved)
+    // stays out of the cache so external updates made while the panel is
+    // closed are not clobbered by a stale record. While restoring pendingHtml,
+    // no ordinary draft is registered — that would overwrite the existing
+    // pendingHtml half and turn the unprojected DOM into stale text.
     if (text !== saved && typeof initialPendingHtml !== 'string') {
       rememberMarkdownDraft(artifact?.path, text, saved);
     }
@@ -223,25 +258,31 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     setAiInputOpen(false);
     setAiInstruction('');
     applyMarkdownToDom(text);
-    // 上一实例登记的未投影 DOM 状态原样放回(审阅 P2 跟进):转换器超时/
-    // 失败时 saveNow 只能登记原始 HTML——此刻 DOM 已含未投影编辑,置标记
-    // 让 hasDirty/saveNow/投影回调保持诚实;draft 状态仍是磁盘基线,显式
-    // 呈现脏态。转换器就绪后由既有投影回调把 DOM 投影成 draft 并升级缓存
-    // 记录为普通草稿。
+    // Put the unprojected DOM state registered by the previous instance back
+    // verbatim (review P2 follow-up): when the converter timed out or failed,
+    // saveNow could only register the raw HTML — the DOM now holds unprojected
+    // edits, and setting the mark keeps hasDirty/saveNow/the projection
+    // callback honest; the draft state is still the disk baseline, presented
+    // explicitly as dirty. Once the converter is ready, the existing
+    // projection callback projects the DOM into the draft and upgrades the
+    // cache record to an ordinary draft.
     if (typeof initialPendingHtml === 'string' && editableRef.current) {
       applyingHtmlRef.current = true;
       editableRef.current.innerHTML = initialPendingHtml;
       requestAnimationFrame(() => {
         applyingHtmlRef.current = false;
-        // 还原完成即补投影(审阅 P2 跟进):就绪回调若在 applying 窗口内
-        // 跳过投影(标记被保留),此刻转换器已就绪的话由这里以同一语义补
-        // 一次;仍未就绪则留给就绪回调/saveNow。
+        // Back-fill the projection as soon as the restore completes (review
+        // P2 follow-up): if the ready callback skipped projection inside the
+        // applying window (mark kept), do it here with the same semantics
+        // when the converter is ready by now; otherwise leave it to the ready
+        // callback/saveNow.
         if (turndownRef.current) projectPendingDomEdit(turndownRef.current);
       });
       pendingDomEditRef.current = true;
       setSaveState('dirty');
     }
-    // initialSavedText 与 initialInfo 一样随预览刷新;只在换文件时重挂。
+    // initialSavedText refreshes with the preview, like initialInfo; remount
+    // happens only on file switches.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reset wholesale only on artifact path edges; initialText changes under the same path must not wipe user edits
   }, [artifact?.path, applyMarkdownToDom]);
 
@@ -255,9 +296,11 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     return instance.turndown(el.innerHTML).trim();
   }, []);
 
-  // saveNow 的未投影编辑兜底:能投影则返回投影后的 markdown(空串 '' 是合法
-  // 的空文档投影);无法投影/投影抛错时把原始 DOM HTML 登记进恢复缓存并返回
-  // null,调用方据此返回 false 且绝不写盘。
+  // saveNow's fallback for unprojected edits: returns the projected markdown
+  // when projection works ('' is a legitimate empty-document projection);
+  // when projection is impossible or throws, registers the raw DOM HTML into
+  // the recovery cache and returns null, on which the caller returns false
+  // and never writes to disk.
   const projectPendingDomForSave = useCallback(() => {
     const el = editableRef.current;
     if (!el) return null;
@@ -280,7 +323,9 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     try {
       if (!artifact?.path) return true;
       if (!bridge.artifacts.writeArtifactText) return false;
-      // 卸载后的兜底/递归重试不再写盘或改共享缓存:同路径可能已由新编辑器接管。
+      // Fallback/recursive retries after unmount no longer write to disk or
+      // touch the shared cache: the same path may already belong to a new
+      // editor.
       if (!editorMountedRef.current) return false;
 
       if (savingPromiseRef.current) {
@@ -294,12 +339,17 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         return latestDraftRef.current === lastSavedRef.current && !pendingDomEditRef.current;
       }
 
-      // 冷加载窗口(审阅 P2):输入已发生而懒转换器仍在加载时,编辑只存在于
-      // DOM,投影与草稿缓存都未发生;此刻直接返回 false 会让 Close/全屏的尽力
-      // flush 落空并卸载编辑器,只存在于旧实例的输入丢失。界限等待一次转换器
-      // 就绪:就绪回调会补投影并按磁盘基线登记草稿缓存,随后走常规保存路径
-      // (即使写入仍失败,缓存已可恢复);超时则继续走下方如实报告 false 的分
-      // 支,不把用户困在等待里(与全屏退出不困守闸门同一口径)。
+      // Cold-load window (review P2): when input already happened and the
+      // lazy converter is still loading, the edits exist only in the DOM —
+      // projection and the draft cache have not happened. Returning false
+      // right away would defeat the best-effort flush of Close/fullscreen and
+      // unmount the editor, losing input that existed only in the old
+      // instance. Bounded-wait once for the converter: the ready callback
+      // back-fills the projection and registers the draft cache against the
+      // disk baseline, then the regular save path runs (even if the write
+      // still fails, the cache is recoverable); on timeout, fall through to
+      // the branch below that honestly reports false instead of trapping the
+      // user in a wait (same policy as fullscreen exit not gating on it).
       if (pendingDomEditRef.current && !turndownRef.current && turndownReadyRef.current) {
         await waitTurndownReady(turndownReadyRef.current);
       }
@@ -307,8 +357,10 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
 
       let content = latestDraftRef.current;
       if (pendingDomEditRef.current) {
-        // 未投影 DOM 编辑独立于 refs 是否已脏处理:已脏草稿上继续输入时
-        // latestDraftRef 仍是旧快照,直接落盘会把旧稿写回磁盘并毁掉 pendingHtml。
+        // Unprojected DOM edits are handled independently of whether the refs
+        // look dirty: when typing continues on an already-dirty draft,
+        // latestDraftRef still holds the old snapshot, and writing it to disk
+        // directly would write the old draft back and destroy pendingHtml.
         content = projectPendingDomForSave();
         if (content == null) return false;
         pendingDomEditRef.current = false;
@@ -324,59 +376,83 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       } else if (!editableRef.current) {
         return false;
       }
-      // 写入前登记本次提交内容与磁盘基线:写入失败(如大小拒绝)时,重挂面板
-      // 仍能恢复真实草稿;成功路径随后按「确已保存当前草稿」口径清缓存。
+      // Register this commit's content and the disk baseline before writing:
+      // if the write fails (e.g. size rejection), the remounted panel can
+      // still recover the real draft; on success the cache is cleared under
+      // the "current draft was indeed saved" rule.
       rememberMarkdownDraft(artifact?.path, content, lastSavedRef.current);
 
       setSaveState('saving');
       setErrorText('');
-      // 写入发出即开启在飞窗口（与下方 IIFE 的写入调用同一同步段,提交点不会
-      // 看到「写入已发出、标记未置位」的中间态）。
+      // The in-flight window opens as soon as the write is issued (same
+      // synchronous section as the write call in the IIFE below, so commit
+      // points never see the intermediate state "write issued, mark not set").
       writeInFlightRef.current = true;
       const promise = (async () => {
         await bridge.artifacts.writeArtifactText(artifact.path, content);
-        // 写入确认：在飞窗口闭合。与紧随的基线/版本推进在同一同步段——重读
-        // 提交点要么看到「在飞 + 旧版本」,要么看到「已结算 + 新版本」,不会
-        // 看到确认后未推进的中间态。
+        // Write confirmation: the in-flight window closes. In the same
+        // synchronous section as the baseline/version advances right below —
+        // reload commit points see either "in flight + old version" or
+        // "settled + new version", never the un-advanced intermediate state
+        // after confirmation.
         writeInFlightRef.current = false;
-        // 写入确认即推进保存基线与版本,不等保存侧元信息(2026-11-28 评审
-        // P2-② 第四轮):磁盘内容此刻已经落定,元信息只影响展示(mtime/size),
-        // 不参与保存语义。旧口径把推进放在 artifactInfo 之后——两侧元信息
-        // 倒序返回(重读侧先返回)时,重读的提交核对看到的仍是旧版本号;用户
-        // 此时已把草稿编辑回旧基线的话,脏检查同样通过,旧正文被采用替换可见
-        // 内容,并被随后的保存结算当作待保存草稿续记(rebase)。提前推进后,
-        // 无论两侧元信息以何种顺序返回,等待窗口内发生过本次提交的重读都按
-        // 过期作废。
+        // Advance the save baseline and version on write confirmation without
+        // waiting for save-side metadata (review 2026-11-28 P2-② fourth
+        // round): the disk content is settled at this moment; metadata only
+        // affects display (mtime/size) and takes no part in save semantics.
+        // The old ordering advanced after artifactInfo — when the two sides'
+        // metadata returned out of order (the reload side first), the
+        // reload's commit check still saw the old version; if the user had by
+        // then edited the draft back to the old baseline, the dirty check
+        // passed too, the old body was adopted and replaced the visible
+        // content, and the subsequent save settlement re-registered it as a
+        // draft to save (rebase). After advancing early, no matter in which
+        // order the two sides' metadata returns, any reload whose wait window
+        // overlaps this commit is invalidated as stale.
         const expectedBaseline = lastSavedRef.current;
         lastSavedRef.current = content;
-        // 保存版本推进(P2-② 第二轮):重读的两个等待窗口内若发生本次提交,
-        // 其读到的正文已过期,控制器会在应用前核对保存版本并作废。
+        // Save version advance (P2-② second round): if this commit happens
+        // inside either reload wait window, the body it read is stale, and
+        // the controller verifies the save version before applying and
+        // discards it.
         savedVersionRef.current += 1;
-        // 重读代际快照(2026-11-28 评审 第六轮 P2):与版本推进同点固定「本轮
-        // 写入已知悉的重读进度」。此后启动的每一轮重读都带着更新的磁盘内容
-        // (成功采用会接管编辑器基线与面板,失败呈现重试入口),保存收尾据此
-        // 让位——快照必须先于 artifactInfo 等待,等待窗口内启动的重读才能
-        // 被识别。
+        // Reload generation snapshot (review 2026-11-28, sixth round P2):
+        // pinned at the same point as the version advance to record "the
+        // reload progress this write is aware of". Every reload started after
+        // this point carries newer disk content (on successful adoption it
+        // takes over the editor baseline and the panel; on failure it presents
+        // a retry entry), and the save settlement yields to it accordingly —
+        // the snapshot must be taken before awaiting artifactInfo so reloads
+        // started inside the wait window are recognized.
         const reloadGenAtWrite = reloadGenerationRef.current;
         let info = initialInfo || null;
         try { info = await bridge.artifacts.artifactInfo(artifact.path); } catch { /* no-op by design; see surrounding context */ }
-        // 确认保存结果(2026-11-28 评审 P2-③;第六轮收紧参照与交付):落盘的
-        // 是发起保存那一刻的快照,写入等待窗口内的新输入(草稿推进,含仅存
-        // 于编辑区的未投影输入)必须原样保留。落定口径以活动已保存基线为
-        // 参照(与 flush 同口径)而不是与本次快照逐字比较——等待窗口内重读
-        // 若已采用更新的磁盘内容,基线随之推进,快照不再是磁盘真相,不得据
-        // 此误报「未保存」;同窗口启动过重读时,面板与缓存也交由重读侧收尾。
+        // Confirm the save outcome (review 2026-11-28 P2-③; sixth-round
+        // tightening of the reference and delivery): what was persisted is
+        // the snapshot taken when the save started; new input inside the
+        // write wait window (draft advancement, including input existing only
+        // as unprojected editor content) must be preserved as-is. The settled
+        // check references the active saved baseline (same rule as flush)
+        // rather than comparing verbatim against this snapshot — if a reload
+        // inside the wait window adopted newer disk content, the baseline
+        // advanced with it, the snapshot is no longer the disk truth, and it
+        // must not be reported as "unsaved" on that basis; when a reload
+        // started in the same window, the panel and cache are handed to the
+        // reload side to settle too.
         const domPending = pendingDomEditRef.current;
         const plan = settleMarkdownSaveOutcome({
           draftAdvanced: latestDraftRef.current !== lastSavedRef.current,
           domPending,
           reloadedSinceWrite: reloadGenerationRef.current !== reloadGenAtWrite,
         });
-        // 仅当这次写入确实保存了「当前」草稿，且本编辑器仍是挂载中的活动
-        // 实例，才清缓存（2026-11-27 评审 P2-3；2026-11-28 评审 P2-② 第三
-        // 轮：卸载后的迟到结算不得按路径清掉新编辑器续写的新稿——布局切换
-        // 是双实例重挂，新稿可能已按同一路径入缓存；自己留下的旧记录若已
-        // 过期，peek 的基线对账自会淘汰）。
+        // Clear the cache only when this write really saved the "current"
+        // draft and this editor is still the active mounted instance
+        // (review 2026-11-27 P2-3; review 2026-11-28 P2-② third round: a
+        // late settlement after unmount must not wipe, by path, the new draft
+        // the new editor is continuing — layout switches mount two instances,
+        // and the new draft may already be cached under the same path; if the
+        // old record we left behind is stale, peek's baseline reconciliation
+        // evicts it on its own).
         if (mayDiscardMarkdownDraft({ draftSettled: plan.draftSettled, editorMounted: editorMountedRef.current })) {
           discardMarkdownDraft(artifact?.path);
         } else if (plan.rebaseDraft && editorMountedRef.current) {
@@ -396,30 +472,40 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         }
         setSaveState(plan.saveState);
         if (plan.redraw) {
-          // 保存成功即草稿==已保存:立即补一次懒语言重放。刚保存的内容若含
-          // 首次出现的懒语言围栏,注册可能在保存后才完成;syntaxVersion bump
-          // 的重放 effect 依赖 latestDraftRef==lastSavedRef,此刻两者恰好相等,
-          // 直接投影幂等且与该 effect 同语义。对象取当前落定草稿而不是本次
-          // 快照:写入确认后重读若已采用新内容,重放旧快照会把编辑区正文拨
-          // 回旧保存结果。
+          // Save succeeded means draft==saved: run a lazy-language replay
+          // right away. If the just-saved content contains lazily registered
+          // fences appearing for the first time, registration may only have
+          // completed after the save; the syntaxVersion-bump replay effect
+          // requires latestDraftRef==lastSavedRef, which holds exactly now,
+          // so projecting directly is idempotent and matches that effect's
+          // semantics. The operand is the current settled draft, not this
+          // snapshot: if a reload adopted newer content after write
+          // confirmation, replaying the old snapshot would dial the editor
+          // body back to the old saved result.
           applyMarkdownToDomRef.current?.(latestDraftRef.current);
         }
         if (plan.deliverToPanel) {
-          // 面板回填(正文、元信息、横幅)只在「写入确认以来没有新重读启动」
-          // 时交付:较新的重读已(或即将)把磁盘真相投给面板,或以读取故障横幅
-          // 呈现——旧回执无条件回填会撤销其结果并清掉重试入口(2026-11-28
-          // 评审 第六轮 P2)。
+          // Panel back-fill (body, metadata, banner) is delivered only when
+          // "no new reload has started since write confirmation": a newer
+          // reload has already (or is about to) deliver the disk truth to the
+          // panel, or present it as a read-failure banner — an older receipt
+          // back-filling unconditionally would undo its result and clear the
+          // retry entry (review 2026-11-28, sixth round P2).
           onSaved?.(content, info);
         }
         return true;
       })().catch((e) => {
-        // 写入失败同样闭合在飞窗口：写入未落盘，磁盘仍是可读的旧基线，重读
-        // 不必为这次失败的写入让位（结算中的异常也会落到这里，标记此刻已
-        // 解除，重复置回 false 无副作用）。
+        // A failed write closes the in-flight window too: nothing reached the
+        // disk, the disk still holds the readable old baseline, and reloads
+        // need not yield to this failed write (an exception inside the
+        // settlement also lands here; the mark is already cleared by then, so
+        // setting it back to false is a no-op).
         writeInFlightRef.current = false;
         setSaveState('error');
-        // round-14 评审：保留错误分类——Web 桥拒绝是标准 Error 对象,先归一化
-        // 取 message 再转字符串,`Error: ` 前缀会让稳定码匹配失配。
+        // Round-14 review: keep the error classification — Web bridge
+        // rejections are standard Error objects; normalize to the message
+        // before stringifying, since an `Error: ` prefix breaks stable-code
+        // matching.
         setErrorText(artifactErrorText(e));
         return false;
       });
@@ -433,8 +519,9 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       }
       return ok;
     } catch {
-      // saveNow 供 onBlur/卸载兜底等裸调用方直接调用:任何异常都内部收敛为
-      // false,绝不向外抛出未处理的 Promise rejection。
+      // saveNow is called bare by onBlur/unmount-fallback callers: any
+      // exception is contained internally as false; an unhandled Promise
+      // rejection must never escape outward.
       return false;
     }
   }, [artifact?.path, initialInfo, onSaved, projectPendingDomForSave]);
@@ -443,21 +530,29 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     saveNowRef.current = saveNow;
   }, [saveNow]);
 
-  // 重读流程委托给 markdown-reload-controller(2026-11-27 评审 P2-2/4):
-  // 两个异步等待(读文本、取元信息)都结束后、替换内容前,由控制器核对
-  // 当前文件(artifactPathRef)、当前草稿(含仅存于编辑区的未投影输入)与
-  // 保存版本,覆盖期间落地的输入和等待窗口内的保存提交绝不被重读结果
-  // 覆盖;并发重读由代际令牌约束,先开始、后完成的旧读取不得覆盖已采用
-  // 结果(2026-11-28 评审 P2-②)。代际槽由本编辑器实例持有
-  // (reloadGenerationRef):面板每次渲染都会创建新的重读回调、控制器随之
-  // 重建,共享的槽保证跨重渲的代际连续(P2-① 第二轮);读取故障一律按
-  // 'read_failed' 交面板呈现重试入口,不再分流「保存失败」态,未保存编辑
-  // 保持自身脏状态(2026-11-28 评审 P2-⑤)。返回契约与横幅映射见
-  // markdown-reload-result.mjs。
-  // useCallback 首参必须是内联函数表达式(react-compiler manual memoization
-  // 校验),工厂调用移入箭头体内按调用时创建:控制器全部状态都在编辑器/面板
-  // 持有的稳定槽(generationRef/notifySeqRef 等)里,工厂本就每次渲染都会执行,
-  // 创建时机推迟到调用不改变任何可观察行为。
+  // The reload flow is delegated to markdown-reload-controller (review
+  // 2026-11-27 P2-2/4): after both async waits (read text, fetch metadata)
+  // finish and before replacing content, the controller checks the current
+  // file (artifactPathRef), the current draft (including input existing only
+  // in the editor's unprojected DOM), and the save version, so input that
+  // landed while covered and save commits inside the wait windows are never
+  // overwritten by a reload result; concurrent reloads are constrained by a
+  // generation token — an older read that started earlier and finished later
+  // must not displace an already-adopted result (review 2026-11-28 P2-②).
+  // The generation slot is owned by this editor instance
+  // (reloadGenerationRef): the panel creates a new reload callback on every
+  // render and the controller is rebuilt with it, so the shared slot keeps
+  // the generation continuous across re-renders (P2-① second round); read
+  // failures are always surfaced to the panel as 'read_failed' with a retry
+  // entry instead of branching into the "save failed" state, and unsaved
+  // edits keep their own dirty state (review 2026-11-28 P2-⑤). For the
+  // return contract and banner mapping see markdown-reload-result.mjs.
+  // The first argument of useCallback must be an inline function expression
+  // (react-compiler manual memoization validation), so the factory call moved
+  // into the arrow body and runs per invocation: all controller state lives
+  // in stable slots owned by the editor/panel (generationRef/notifySeqRef
+  // etc.) and the factory already ran on every render, so deferring creation
+  // to call time changes no observable behavior.
   const reloadFromDisk = useCallback((...args) => createMarkdownReload({
     readText: (path) => bridge.artifacts.readArtifactText(path),
     fetchInfo: (path) => bridge.artifacts.artifactInfo(path),
@@ -466,17 +561,22 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       canRead: !!bridge.artifacts.readArtifactText,
       domPending: pendingDomEditRef.current,
       dirty: latestDraftRef.current !== lastSavedRef.current,
-      // 保存版本(P2-② 第二轮):窗口内发生保存提交 → 读到的正文已过期。
+      // Save version (P2-② second round): a save commit inside the window →
+      // the body it read is stale.
       savedVersion: savedVersionRef.current,
-      // 写入在飞(CR 6102416659 P2):窗口内有未确认的保存写入 → 磁盘内容
-      // 可能已是该写入落盘的结果而编辑器尚不知情(撤回编辑会让脏检查通过),
-      // 提交点按 'stale' 让位,写入确认后由保存版本核对接管。
+      // Write in flight (CR 6102416659 P2): an unconfirmed save write inside
+      // the window → the disk may already hold that write's result while the
+      // editor does not know yet (undoing edits would pass the dirty check);
+      // the commit point yields as 'stale', and after write confirmation the
+      // save-version check takes over.
       writeInFlight: !!writeInFlightRef.current,
     }),
     fallbackInfo: initialInfo || null,
     generationRef: reloadGenerationRef,
-    // 文件通知序号槽(2026-11-28 评审 P2):窗口内出现过更新的磁盘通知
-    // (含因脏稿未发起读取的)→ 读到的正文已过期,提交点按 'stale' 作废。
+    // File-notification sequence slot (review 2026-11-28 P2): a newer disk
+    // notification appeared inside the window (including ones that could not
+    // start a read because of a dirty draft) → the body it read is stale and
+    // the commit point invalidates it as 'stale'.
     notifySeqRef,
     adopt: (text, info) => {
       latestDraftRef.current = text;
@@ -490,11 +590,14 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   })(...args), [applyMarkdownToDom, initialInfo, notifySeqRef, onReloaded]);
 
   useImperativeHandle(ref, () => ({
-    // flush(关闭/切换前的兜底保存)返回值语义(2026-11-28 评审 P2-③ 第二
-    // 轮):saveNow 的写入只保证「发起那一刻」的快照落盘;写入等待窗口内
-    // 继续输入时最新草稿并未落盘,原样返回写入成功会让调用方带着未保存
-    // 内容继续关闭/切换。只有落定核对(复用保存确认计划)通过才报告成功,
-    // 否则编辑器保持打开呈现未保存状态。
+    // flush (the fallback save before close/switch) return-value semantics
+    // (review 2026-11-28 P2-③ second round): saveNow's write only guarantees
+    // that the snapshot from the moment it was initiated reached the disk;
+    // if typing continued inside the write wait window, the latest draft did
+    // not reach the disk, and returning the write's success as-is would let
+    // the caller keep closing/switching with unsaved content. Report success
+    // only when the settlement check (reusing the save-confirmation plan)
+    // passes; otherwise the editor stays open presenting the unsaved state.
     flush: async () => isMarkdownFlushSettled({
       saveOk: await saveNow(),
       draftAdvanced: latestDraftRef.current !== lastSavedRef.current,
@@ -510,26 +613,32 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // 情形互斥;真正的防抖保存仍以 draft 为准。
     if (draft === lastSavedRef.current) return;
     setSaveState('dirty');
-    // 经 saveNowRef 调用(round-4 m-24)：onSaved 是父组件每渲染新建的内联箭头,
-    // saveNow 因此每次渲染都换新引用;若把它放进依赖,父组件的连续渲染会不断
-    // 重置这把 1000ms 定时器,自动保存被饿死到卸载兜底。saveNowRef 已在
-    // :332 同步到最新实例,这里读 ref 即可,依赖只留 draft。
+    // Call via saveNowRef (round-4 m-24): onSaved is an inline arrow the
+    // parent rebuilds on every render, so saveNow gets a new identity each
+    // render too; putting it in the deps would let the parent's consecutive
+    // renders keep resetting this 1000ms timer, starving autosave down to the
+    // unmount fallback. saveNowRef is synced to the latest instance at :332,
+    // so reading the ref here is enough and the deps keep only draft.
     const timer = setTimeout(() => { if (saveNowRef.current) saveNowRef.current(); }, 1000);
     return () => clearTimeout(timer);
   }, [draft]);
 
   useEffect(() => () => {
-    // 卸载后不再触发写盘(同路径可能已交给新挂载的编辑器实例;本实例草稿在
-    // handleInput/saveNow 起始已入缓存)。若未投影 DOM 仍在可及处,仅补登
-    // 原始 HTML 供恢复,不覆盖已有普通草稿或写盘。
+    // No disk writes after unmount (the same path may already belong to a
+    // newly mounted editor instance; this instance's draft entered the cache
+    // at the start of handleInput/saveNow). If the unprojected DOM is still
+    // reachable, register only the raw HTML for recovery, without
+    // overwriting an existing ordinary draft or writing to disk.
     if (pendingDomEditRef.current && editableRef.current) {
       rememberPendingHtmlDraft(artifactPathRef.current, editableRef.current.innerHTML, lastSavedRef.current);
     }
   }, []);
 
-  // 挂载/卸载边界（P2-② 第三轮）：卸载兜底保存的结算在组件卸载后落定，
-  // editorMountedRef 是结算点判断「本实例是否仍是活动编辑器」的依据。
-  // setup 里复位为 true，兼容 StrictMode 的模拟卸载重放。
+  // Mount/unmount boundary (P2-② third round): the unmount fallback save's
+  // settlement lands after the component unmounts, and editorMountedRef is
+  // how settlement points decide "is this instance still the active editor".
+  // Reset to true in setup, compatible with StrictMode's simulated
+  // unmount/replay.
   useEffect(() => {
     editorMountedRef.current = true;
     return () => { editorMountedRef.current = false; };
@@ -544,13 +653,15 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       // flush 因 refs 相等短路,这段输入会被静默丢弃。
       pendingDomEditRef.current = true;
       setDraft((prev) => (prev === lastSavedRef.current ? `${prev}\u200B` : prev));
-      // 同步登记原始 DOM:未经 flush 的外部卸载里 passive cleanup 运行时
-      // editableRef 已 detach,不能等到 saveNow 才第一次保留这段输入。
+      // Register the raw DOM synchronously: in an external unmount without
+      // flush, editableRef is already detached by the time the passive
+      // cleanup runs — this input cannot wait for saveNow to be preserved
+      // for the first time.
       const pendingEl = editableRef.current;
       if (pendingEl) rememberPendingHtmlDraft(artifact?.path, pendingEl.innerHTML, lastSavedRef.current);
       try {
         loadTurndown();
-      } catch { /* 加载失败内部结算;下方已保留 pendingHtml/未投影标记 */ }
+      } catch { /* load failure settles internally; pendingHtml/unprojected mark already kept below */ }
       return;
     }
     let next;
@@ -560,8 +671,10 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       next = null;
     }
     if (next == null) {
-      // turndown 转换抛错或 DOM 暂缺:绝不向输入事件抛同步异常;把原始 DOM
-      // 登记进恢复缓存并保留未投影标记,后续 saveNow/重开仍可接管。
+      // turndown threw or the DOM is temporarily unavailable: never throw a
+      // synchronous exception out of an input event; register the raw DOM
+      // into the recovery cache and keep the unprojected mark so a later
+      // saveNow/reopen can still take over.
       const el = editableRef.current;
       if (el) {
         pendingDomEditRef.current = true;
@@ -572,10 +685,14 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     }
     pendingDomEditRef.current = false;
     latestDraftRef.current = next;
-    // 登记未保存草稿,并带上当前磁盘基线:重挂面板用它与磁盘对账
-    // (2026-11-27 评审 P2-3)。净零编辑(打字后又撤销回基线)走缓存模块的
-    // 「干净预览不登记」不变式——删除既有记录而不是照登记:记录的基线仍与
-    // 磁盘吻合,留着会把撤销前的内容当可恢复草稿,重挂时把用户的撤销吞掉。
+    // Register the unsaved draft together with the current disk baseline: the
+    // remounted panel reconciles against the disk with it (review 2026-11-27
+    // P2-3). A net-zero edit (typing then undoing back to the baseline) goes
+    // through the cache module's "clean preview is not registered" invariant —
+    // discard the existing record instead of registering over it: the
+    // record's baseline still matches the disk, and keeping it would treat
+    // the pre-undo content as a recoverable draft, silently swallowing the
+    // user's undo on remount.
     if (next === lastSavedRef.current) {
       discardMarkdownDraft(artifact?.path);
       setSaveState('idle');
@@ -709,8 +826,9 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
 
   const status = statusText(t, saveState);
   const showStatus = ['dirty', 'saving', 'error'].includes(saveState);
-  // Web 稳定码(如 web_artifact_edit_too_large)命中时渲染共享 i18n 本地化
-  // 指引,裸码不再直显;桌面原文/未知码维持 `状态: ${errorText}` 兜底。
+  // When a Web stable code (e.g. web_artifact_edit_too_large) matches, render
+  // the shared i18n localized guidance instead of the bare code; desktop
+  // original text/unknown codes keep the `状态: ${errorText}` fallback.
   const errorCodeLabel = saveState === 'error' && t?.artifactPreview?.[artifactErrorCode(errorText)];
 
   return (
