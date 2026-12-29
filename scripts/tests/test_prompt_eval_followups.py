@@ -811,6 +811,43 @@ class CommunityLiveLoopContainmentTests(unittest.TestCase):
                 self._run_driver(json.dumps(report), case_name="consult",
                                  workdir=workdir)
 
+    def test_shape_wrong_model_home_settings_fail_stopped_named_before_model_spend(self):
+        # Round-r2 P2-3 (1053-F2): home is a model-writable rw bind, so the
+        # model can plant any JSON-valid but shape-wrong settings file. The
+        # resume credential refresh validated readability/cap/JSON but then
+        # did config["advanced"]["saved_models"] = [...] with no shape check:
+        # {"advanced": null} / [1, 2] / {"a": 1} / "x" crashed with a bare
+        # pathless TypeError/KeyError OUTSIDE the except-ValueError contract,
+        # aborting the batch and re-crashing on every later resume until the
+        # operator hand-edits the model-owned file. The refresh must fail
+        # stop with the same named unreadable-settings shape, before any
+        # model spend.
+        report = {"status": "completed", "assistant_text": "ok", "tool_events": [], "usage": None}
+        spawn_attempts = []
+
+        def on_process(_args):
+            spawn_attempts.append(1)
+
+        for planted in ('{"advanced": null}', '[1, 2]', '{"a": 1}', '"x"'):
+            with self.subTest(planted=planted), tempfile.TemporaryDirectory() as directory:
+                workdir = Path(directory)
+                rows, _text, _args = self._run_driver(json.dumps(report), case_name="consult",
+                                                      workdir=workdir)
+                self.assertEqual(len(rows), 2)
+                settings_paths = sorted(workdir.glob("out/trials/*/home/settings.json"))
+                self.assertEqual(len(settings_paths), 2)
+                for settings_path in settings_paths:
+                    settings_path.write_text(planted, encoding="utf-8")
+                (workdir / "out" / "results.jsonl").unlink()
+                before = len(spawn_attempts)
+                with self.assertRaisesRegex(
+                        ValueError,
+                        r"settings\.json: unreadable isolated settings JSON"):
+                    self._run_driver(json.dumps(report), case_name="consult",
+                                     workdir=workdir, on_process=on_process)
+                self.assertEqual(len(spawn_attempts), before,
+                                 "the settings shape guard must fail stop before any model spend")
+
 
 class ProxyDrainFollowupTests(unittest.TestCase):
     def _proxy(self):

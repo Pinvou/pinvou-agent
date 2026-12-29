@@ -325,6 +325,18 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                             config = json.loads(settings_text)
                         except (ValueError, RecursionError) as exc:
                             raise ValueError(f"{settings_path}: unreadable isolated settings JSON: {exc}") from exc
+                        # home is a model-writable rw bind: any JSON-valid but
+                        # shape-wrong file ({"advanced": null}, a list root,
+                        # ...) would crash the subscription writes below with
+                        # a bare pathless TypeError/KeyError OUTSIDE the
+                        # except-ValueError contract — aborting the batch and
+                        # re-crashing on every later resume until the operator
+                        # hand-edits the model-owned file. Fail stop with the
+                        # same named unreadable-settings shape instead.
+                        if not isinstance(config, dict) or not isinstance(config.get("advanced"), dict):
+                            raise ValueError(
+                                f"{settings_path}: unreadable isolated settings JSON "
+                                f"(settings must be a JSON object with an advanced object)")
                         config["advanced"]["saved_models"] = [profile]
                         config["advanced"]["active_model_id"] = args.model_id
                         config["advanced"]["custom_base_url"] = profile["base_url"]
