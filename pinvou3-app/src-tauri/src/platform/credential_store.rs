@@ -480,15 +480,16 @@ impl SystemCredentialStore {
         // 快路径:命中进程级缓存(含"已知不存在"的 None)即直接返回,不触碰 Keychain —— 这是
         // macOS ad-hoc 签名下避免反复弹窗的关键(见 VALUE_CACHE 注释)。
         if !bypass_cache {
-            if let Ok(cache) = value_cache().lock() {
-                if let Some(cached) = cache.get(&cache_key) {
-                    log::info!(
-                        "[credential_store] get cache hit service={} account={}",
-                        reference.service,
-                        reference.account
-                    );
-                    return Ok(cached.clone());
-                }
+            let cache = value_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = cache.get(&cache_key) {
+                log::info!(
+                    "[credential_store] get cache hit service={} account={}",
+                    reference.service,
+                    reference.account
+                );
+                return Ok(cached.clone());
             }
         }
         // 未命中:取 per-key 锁,在持锁临界区内"再次检查缓存(double-check)→ 访问 Keychain
@@ -497,15 +498,16 @@ impl SystemCredentialStore {
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         // double-check:另一线程可能刚把结果写入缓存,命中即避免重复访问 Keychain/重复弹窗。
         if !bypass_cache {
-            if let Ok(cache) = value_cache().lock() {
-                if let Some(cached) = cache.get(&cache_key) {
-                    log::info!(
-                        "[credential_store] get cache hit (double-check) service={} account={}",
-                        reference.service,
-                        reference.account
-                    );
-                    return Ok(cached.clone());
-                }
+            let cache = value_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = cache.get(&cache_key) {
+                log::info!(
+                    "[credential_store] get cache hit (double-check) service={} account={}",
+                    reference.service,
+                    reference.account
+                );
+                return Ok(cached.clone());
             }
         }
         let started_at = Instant::now();
@@ -533,9 +535,10 @@ impl SystemCredentialStore {
         // 文件回退中的 None 可能只是 OS keyring 不可达,不能用它覆盖
         // 进程里仍可用的旧凭据。
         if let Ok(value) = &result {
-            if (value.is_some() || !self.os_keyring_unreachable(reference))
-                && let Ok(mut cache) = value_cache().lock()
-            {
+            if value.is_some() || !self.os_keyring_unreachable(reference) {
+                let mut cache = value_cache()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 cache.insert(cache_key, value.clone());
             }
         }
@@ -601,12 +604,13 @@ impl CredentialStore for SystemCredentialStore {
         );
         // 写入成功后同步更新缓存(仍在同一 per-key 临界区内),后续 get 命中即不再访问 Keychain。
         if result.is_ok() {
-            if let Ok(mut cache) = value_cache().lock() {
-                cache.insert(
-                    (reference.service.clone(), reference.account.clone()),
-                    Some(value.to_string()),
-                );
-            }
+            let mut cache = value_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.insert(
+                (reference.service.clone(), reference.account.clone()),
+                Some(value.to_string()),
+            );
         }
         result
     }
@@ -645,13 +649,20 @@ impl CredentialStore for SystemCredentialStore {
         // effects could reorder); a leftover registration converges on the
         // next delete.
         if result.is_ok() {
-            if let Ok(mut cache) = value_cache().lock() {
-                cache.remove(&(reference.service.clone(), reference.account.clone()));
-            }
-            if let Ok(mut locks) = key_locks().lock() {
-                if Arc::strong_count(&lock) == 2 {
-                    locks.remove(&(reference.service.clone(), reference.account.clone()));
-                }
+            // Poison recovery is load-bearing here: a silent skip would leave
+            // the DELETED credential's cached value in place, and every later
+            // `get` would serve it from the cache until restart even though
+            // the backend no longer has it.
+            let mut cache = value_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.remove(&(reference.service.clone(), reference.account.clone()));
+            drop(cache);
+            let mut locks = key_locks()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if Arc::strong_count(&lock) == 2 {
+                locks.remove(&(reference.service.clone(), reference.account.clone()));
             }
         }
         result
@@ -1220,17 +1231,20 @@ mod tests {
         let count_before_delete = backend.get_count();
         // After the delete the cache entry is removed rather than left as a None placeholder.
         store.delete(&reference).unwrap();
+        // Poison-tolerant reads: a sibling test in this binary poisons the
+        // globals to simulate a panicking guard holder, and these assertions
+        // must hold on the recovered map regardless of execution order.
         assert!(
             !value_cache()
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains_key(&(reference.service.clone(), reference.account.clone())),
             "after delete the cache entry must be removed, not kept as a None placeholder"
         );
         assert!(
             !key_locks()
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains_key(&(reference.service.clone(), reference.account.clone())),
             "after delete the per-key lock registration must be removed"
         );
@@ -1243,6 +1257,87 @@ mod tests {
         );
         // A second delete still succeeds (idempotent; the backend no longer has the entry).
         store.delete(&reference).unwrap();
+    }
+
+    /// A poisoned `VALUE_CACHE`/`KEY_LOCKS` guard holder (e.g. a panicking
+    /// custom log impl under the lock) must not silently disable the cache:
+    /// every site follows the module's poisoned-lock recovery convention, so
+    /// a poisoned cache keeps working (get/set/delete + `delete`'s
+    /// `cache.remove`). Before the fix the six `if let Ok(...)` sites skipped
+    /// silently — worst case, `delete` left the cached value in place and
+    /// every later `get` served a DELETED credential until restart.
+    #[test]
+    fn poisoned_value_cache_lock_recovers_and_delete_still_removes_entry() {
+        let backend = Arc::new(FakeKeyringStore::new());
+        backend.seed("model:poison-cache-probe", "sk-poison-1234567890");
+        let store = SystemCredentialStore::new();
+        inject_fake_secrets(
+            &store,
+            MODEL_API_KEY_SERVICE,
+            Arc::new(Secrets::new(backend.clone())),
+        );
+
+        // Simulate a panic unwinding through the value-cache lock: the guard
+        // drops during unwind, which poisons the mutex (same recipe as the
+        // EnvVarGuard unwind test in platform::paths).
+        let cache = value_cache();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            panic!("simulate a panic while the value cache lock is held");
+        }));
+        assert!(panicked.is_err(), "the simulation must actually panic");
+        assert!(
+            cache.is_poisoned(),
+            "the unwound guard must poison the cache"
+        );
+
+        let reference = CredentialReference::for_model("poison-cache-probe");
+        // With recovery, the first get misses the cache (nothing cached yet),
+        // reads the backend, and writes the value back through the poisoned
+        // lock; pre-fix the insert was skipped silently.
+        assert_eq!(
+            store.get(&reference).unwrap().as_deref(),
+            Some("sk-poison-1234567890")
+        );
+        assert_eq!(backend.get_count(), 1);
+        // The recovered cache now serves the value without touching the
+        // backend again — the prompt-avoidance cache survives the poison.
+        assert_eq!(
+            store.get(&reference).unwrap().as_deref(),
+            Some("sk-poison-1234567890")
+        );
+        assert_eq!(
+            backend.get_count(),
+            1,
+            "second get must hit the recovered cache, not the backend"
+        );
+
+        // delete must still remove the cache entry under the poisoned lock:
+        // the next get misses the cache and reaches the backend (pre-fix it
+        // served the cached value forever, without ever touching the
+        // backend again). The fake backend's delete removes the value, so
+        // the confirming get observes absence — what matters is that it
+        // RE-TOUCHES the backend instead of serving the stale cache entry.
+        store.delete(&reference).unwrap();
+        assert_eq!(store.get(&reference).unwrap(), None);
+        assert_eq!(
+            backend.get_count(),
+            2,
+            "post-delete get must miss the cache and touch the backend"
+        );
+
+        // Leave no residue for sibling tests (the mutex itself stays poisoned
+        // for the rest of the process — reads recover via into_inner).
+        value_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(reference.service.clone(), reference.account.clone()));
+        key_locks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(reference.service.clone(), reference.account.clone()));
     }
 
     /// 缓存按 `(service, account)` 隔离:一个凭据的缓存不影响另一凭据的后端访问。

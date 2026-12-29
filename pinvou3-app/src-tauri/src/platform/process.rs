@@ -994,11 +994,21 @@ pub fn kill_process_tree(pid: u32) -> std::io::Result<()> {
             }
         };
         let Some(status) = finished else {
-            let _ = taskkill.kill();
-            let _ = taskkill.wait();
+            // The helper itself wedged past its budget: kill it and reap it
+            // bounded by REAP_GRACE (the same doctrine as
+            // `reap_killed_child`). A blocking `wait()` here would re-open
+            // the unbounded hang the budget above exists to close, and a
+            // failed kill request must reach the caller's error text instead
+            // of being discarded.
+            let kill_note = kill_note_suffix(taskkill.kill());
+            let reap_note = match taskkill.wait_timeout(REAP_GRACE) {
+                Ok(Some(_)) => String::new(),
+                Ok(None) => String::from("; taskkill itself lingers past the reap grace"),
+                Err(error) => format!("; reaping taskkill failed: {error}"),
+            };
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!("taskkill for pid {pid} exceeded the kill budget"),
+                format!("taskkill for pid {pid} exceeded the kill budget{kill_note}{reap_note}"),
             ));
         };
         // A failing taskkill must not be folded into a successful
