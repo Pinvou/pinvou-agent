@@ -664,10 +664,22 @@ try {
   // ── 远端用户消息（遥控端发送）：去重本地乐观气泡 ────────────────
   const lane5 = createNativeLane();
   appendLocalUserMessage(lane5, '本地一句\n📎 a.png');
-  applyNativeChatEvent(lane5, 'chat:user_message', { session_id: 's5', content: '本地一句' });
-  assert.equal(lane5.items.filter(item => item.type === 'user').length, 1, '发送后 30 秒内的回声按本地气泡去重');
+  // 生产回声带持久化展示修饰（chat.rs display_chat_message 的
+  // "message\n\n📎 [names]" 完整形态经 engine.rs 原样回放）：30 秒窗口内
+  // 仍按本地气泡去重（窗口分支，文本分支对不上）。
+  applyNativeChatEvent(lane5, 'chat:user_message', { session_id: 's5', content: '本地一句\n\n📎 ["a.png"]' });
+  assert.equal(lane5.items.filter(item => item.type === 'user').length, 1, '发送后 30 秒内的生产装饰回声按本地气泡去重');
   applyNativeChatEvent(lane5, 'chat:user_message', { session_id: 's5', content: '手机端来的' });
   assert.equal(lane5.items.filter(item => item.type === 'user').length, 2);
+
+  // 窗口外（>30s）的同形回声是第二条气泡：窗口分支确实是有界窗口，
+  // 与文本分支可区分（纯文本回声靠文本分支在窗口外仍会去重）。
+  const idLateEcho = appendLocalUserMessage(lane5, '第二句\n📎 b.png');
+  lane5.items.find(item => item.id === idLateEcho).localEchoTs = Date.now() - 31_000;
+  applyNativeChatEvent(lane5, 'chat:user_message', { session_id: 's5', content: '第二句\n\n📎 ["b.png"]' });
+  const lane5Users = lane5.items.filter(item => item.type === 'user');
+  assert.equal(lane5Users.length, 4, '超过 30 秒窗口的装饰回声不并入本地气泡');
+  assert.equal(lane5Users[3].text, '第二句\n\n📎 ["b.png"]', '窗口外的回声按回声文本独立成泡');
 
   // ── 后台 shell 任务终态：工具卡更新为最终状态并合并输出尾段 ──────
   const lane6 = createNativeLane();

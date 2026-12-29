@@ -1541,8 +1541,8 @@ test('P2-4 model_recovery_terminal rejects regressive attempt and keeps closedAg
 
 // ── Verification-lane fix-wave regressions (2026-12-25) ─────────────────────
 
-async function pendingHydrationLane({ saved, timeline, sessionId = 'V1' }) {
-  const lane = createNativeLane();
+async function pendingHydrationLane({ saved, timeline, sessionId = 'V1', lane: existingLane }) {
+  const lane = existingLane || createNativeLane();
   const pendingReached = deferred();
   const pendingReply = deferred();
   const invoke = cmd => {
@@ -2096,4 +2096,224 @@ test('P2-2 persisted two-newline attachment separator matches the optimistic bub
   assert.equal(users.length, 1, 'persisted two-newline attachment form does not duplicate the optimistic bubble');
   assert.equal(users[0].text, 'see a.png\n\n📎 ["file.png"]');
   assert.ok(users[0].localEchoTs, 'matched saved user keeps the local echo marker');
+});
+
+// ── Round-4 fix-wave pins: re-hydration refusal, ghost dual-case, references ─
+
+function hydrateOptimisticAgainstSaved(savedText, optimisticText) {
+  const lane = createNativeLane();
+  lane.items.push({ id: 1, type: 'user', text: optimisticText, localEchoTs: Date.now() });
+  hydrateNativeLane(lane, { messages: [userMsg(savedText)] }, [], { language: 'en', busy: true });
+  return lane.items.filter(item => item.type === 'user');
+}
+
+test('P4-1 realistic reconnect re-hydration under server-ahead skew keeps the in-flight repeat trailing', async () => {
+  const now = Date.now();
+  const skew = 60_000;
+  // Cold open: the backend timeline rows are already persisted with a +60s
+  // server-ahead clock while the transcript message has not landed yet, so the
+  // lane keeps the fetched rows verbatim (the next hydration's clones).
+  const first = await pendingHydrationLane({
+    saved: [],
+    timeline: [
+      { turn_id: 'T1', event: 'user_start', timestamp: now - 16_000 + skew },
+      { turn_id: 'T1', event: 'assistant_done', timestamp: now - 11_000 + skew, status: 'Interrupted', error: 'Rate limit exceeded: old' },
+    ],
+  });
+  first.resolvePending({ busy: false, pending: [] });
+  await first.run;
+  assert.equal(first.lane.timeline.length, 2, 'hydration wrote the fetched rows verbatim');
+
+  // Reconnect on the SAME lane (the realistic reconnect shape): the old turn
+  // message has landed and the user repeats it while the load is in flight.
+  const second = await pendingHydrationLane({
+    lane: first.lane,
+    saved: [userMsg('continue')],
+    timeline: [
+      { turn_id: 'T1', event: 'user_start', timestamp: now - 16_000 + skew },
+      { turn_id: 'T1', event: 'assistant_done', timestamp: now - 11_000 + skew, status: 'Interrupted', error: 'Rate limit exceeded: old' },
+    ],
+  });
+  appendLocalUserMessage(second.lane, 'continue');
+  second.resolvePending({ busy: false, pending: [] });
+  const result = await second.run;
+  assert.deepEqual(result.lane.items.filter(item => item.type === 'user').map(item => item.text),
+    ['continue', 'continue'],
+    'verbatim clones never calibrate the gate: the in-flight repeat stays trailing');
+  assert.ok(result.lane.timeline.some(event => event.event === 'user_start'
+    && String(event.turn_id).startsWith('ui_native_')), 'the in-flight local start survives pairing');
+  applyNativeChatEvent(result.lane, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+  const dones = result.lane.timeline.filter(event => event.event === 'assistant_done');
+  assert.equal(dones.some(event => event.turn_id === 'T1' && event.status === 'Interrupted'), true,
+    'the old turn keeps its own Interrupted terminal record');
+  assert.equal(dones.filter(event => String(event.turn_id).startsWith('ui_native_')).length, 1,
+    'the repeat terminal is recorded on the surviving local start instead of being swallowed');
+});
+
+test('P4-1 isolation variant: pre-seeded hydration clones poison the gate on a partial prior lane', () => {
+  const now = Date.now();
+  const skew = 60_000;
+  const fetchedRows = [
+    { turn_id: 'T1', event: 'user_start', timestamp: now - 16_000 + skew },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: now - 11_000 + skew, status: 'Interrupted', error: 'Rate limit exceeded: old' },
+  ];
+  // Partial prior lane: only the in-flight repeat is an item while the
+  // timeline already holds the verbatim server-stamped rows a previous
+  // non-authoritative hydration wrote back. This isolates the poisoned gate
+  // the realistic reconnect above carries (self-protected by cursor
+  // consumption there would be observable only through these clones).
+  const lane = createNativeLane();
+  appendLocalUserMessage(lane, 'continue');
+  lane.timeline.push(...fetchedRows.map(row => ({ ...row })));
+  hydrateNativeLane(lane, { messages: [userMsg('continue')] }, fetchedRows, { language: 'en', busy: true });
+  assert.deepEqual(lane.items.filter(item => item.type === 'user').map(item => item.text),
+    ['continue', 'continue'], 'clone self-pairs never calibrate the gate: the repeat stays trailing');
+  assert.ok(lane.timeline.some(event => event.event === 'user_start'
+    && String(event.turn_id).startsWith('ui_native_')), 'the in-flight local start survives pairing');
+  applyNativeChatEvent(lane, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+  const dones = lane.timeline.filter(event => event.event === 'assistant_done');
+  assert.equal(dones.filter(event => String(event.turn_id).startsWith('ui_native_')).length, 1,
+    'the repeat terminal is recorded on the surviving local start');
+});
+
+test('P4-2 send_error ghost with a persisted bubble keeps the repeated-prompt gate on (dual-case)', async () => {
+  const t0 = Date.now() - 60_000;
+  const ghostTimeline = [
+    { turn_id: 'T1', event: 'user_start', timestamp: t0 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: t0 + 1000, status: 'Interrupted', error: 'Rate limit exceeded: old' },
+    { turn_id: 'T_ghost', event: 'user_start', timestamp: t0 + 2000 },
+    { turn_id: 'T_ghost', event: 'assistant_done', timestamp: t0 + 2001, status: 'send_error' },
+  ];
+  // The rejected send persists BOTH its user_start row and its user bubble:
+  // the hydrated bubbles align 1:1 with ALL user starts (ghost included), so
+  // the gate stays on instead of silently switching off on a count mismatch.
+  const harness = await pendingHydrationLane({
+    saved: [userMsg('continue'), userMsg('rejected send')],
+    timeline: ghostTimeline,
+  });
+  appendLocalUserMessage(harness.lane, 'continue');
+  applyNativeChatEvent(harness.lane, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+  harness.resolvePending({ busy: false, pending: [] });
+  const result = await harness.run;
+  assert.deepEqual(result.lane.items.filter(item => item.type === 'user').map(item => item.text),
+    ['continue', 'rejected send', 'continue'], 'persisted ghost bubble keeps the gate on: the repeat stays trailing');
+
+  // Control (the pinned ghost-WITHOUT-bubble shape): the gate stays on via the
+  // visible-start case and the repeat still trails.
+  const control = await pendingHydrationLane({
+    saved: [userMsg('continue')],
+    timeline: ghostTimeline,
+    sessionId: 'V2',
+  });
+  appendLocalUserMessage(control.lane, 'continue');
+  applyNativeChatEvent(control.lane, 'chat:done', { session_id: 'V2', status: 'Completed' }, { language: 'en' });
+  control.resolvePending({ busy: false, pending: [] });
+  const controlResult = await control.run;
+  assert.equal(controlResult.lane.items.filter(item => item.type === 'user').length, 2,
+    'control: without a persisted ghost bubble the repeat still trails');
+});
+
+test('P4-3 done-less fetched candidate refuses an older-text repeat; the newest-start escape still absorbs', () => {
+  const t0 = Date.now() - 30_000;
+  // The candidate T_old has NO terminal yet and is not the newest start:
+  // folding the repeat in unconditionally would swallow its real terminal.
+  const lane = createNativeLane();
+  appendLocalUserMessage(lane, 'older prompt');
+  hydrateNativeLane(lane, { messages: [userMsg('older prompt'), userMsg('newer prompt')] }, [
+    { turn_id: 'T_old', event: 'user_start', timestamp: t0 },
+    { turn_id: 'T_new', event: 'user_start', timestamp: t0 + 1000 },
+  ], { language: 'en', busy: true });
+  assert.deepEqual(lane.items.filter(item => item.type === 'user').map(item => item.text),
+    ['older prompt', 'newer prompt', 'older prompt'], 'done-less older candidate keeps the repeat trailing');
+
+  // Escape control: matching the newest start still absorbs (the pinned
+  // running-turn behavior).
+  const escape = createNativeLane();
+  appendLocalUserMessage(escape, 'newer prompt');
+  hydrateNativeLane(escape, { messages: [userMsg('older prompt'), userMsg('newer prompt')] }, [
+    { turn_id: 'T_old', event: 'user_start', timestamp: t0 },
+    { turn_id: 'T_new', event: 'user_start', timestamp: t0 + 1000 },
+  ], { language: 'en', busy: true });
+  assert.equal(escape.items.filter(item => item.type === 'user').length, 2,
+    'escape control: the newest-start repeat still absorbs');
+  assert.equal(escape.timeline.filter(event => event.event === 'user_start').length, 2,
+    'escape control: the in-flight local start folds into the newest fetched start');
+});
+
+test('P4-4 failed timeline fetch falls back to the anchorless prior-terminal refusal', async () => {
+  // Live lane: turn 1 sent and completed locally; the same prompt also landed
+  // from another window (never observed here); the user repeats it. The
+  // timeline fetch fails (the .catch(() => []) shape) so the per-row
+  // calibrated comparison is unavailable and the prior lane terminals decide.
+  const lane = createNativeLane();
+  appendLocalUserMessage(lane, 'continue');
+  applyNativeChatEvent(lane, 'chat:done', { session_id: 'V1', status: 'Completed' }, { language: 'en' });
+  await new Promise(resolve => { setTimeout(resolve, 5); });
+  appendLocalUserMessage(lane, 'continue');
+  hydrateNativeLane(lane, { messages: [userMsg('continue'), userMsg('continue')] }, [], { language: 'en', busy: true });
+  assert.deepEqual(lane.items.filter(item => item.type === 'user').map(item => item.text),
+    ['continue', 'continue', 'continue'],
+    'misaligned fetched side: the in-flight repeat trails instead of folding into turn 2');
+
+  // Narrowness control: without prior terminal evidence the pure-dedupe
+  // absorb stays (the pinned P2-2 direction).
+  const control = createNativeLane();
+  appendLocalUserMessage(control, 'continue');
+  hydrateNativeLane(control, { messages: [userMsg('continue')] }, [], { language: 'en', busy: true });
+  assert.equal(control.items.filter(item => item.type === 'user').length, 1,
+    'control: no prior terminal evidence still absorbs');
+});
+
+test('P4-5 workspace-reference prefix turns match their optimistic bubbles', () => {
+  // CodexAcpView prepends the reference mentions to the wire message while the
+  // optimistic bubble carries the bare display text, and chat.rs persists the
+  // prefixed text verbatim, so every reload used to re-append the bubble.
+  const refsAttach = hydrateOptimisticAgainstSaved('@p1 @p2\n\nmsg\n\n📎 ["a.png"]', 'msg\n📎 a.png');
+  assert.equal(refsAttach.length, 1, 'refs+attachments turn does not duplicate its optimistic bubble');
+  assert.equal(refsAttach[0].text, '@p1 @p2\n\nmsg\n\n📎 ["a.png"]');
+  assert.ok(refsAttach[0].localEchoTs, 'matched saved user keeps the local echo marker');
+
+  const refsOnly = hydrateOptimisticAgainstSaved('@docs/a.md @docs/b.md\n\nsummarize this', 'summarize this');
+  assert.equal(refsOnly.length, 1, 'refs-only turn does not duplicate its optimistic bubble');
+
+  // Control: the no-reference shape stays matched (the pinned P2-2 direction).
+  const noRefs = hydrateOptimisticAgainstSaved('see a.png\n\n📎 ["file.png"]', 'see a.png\n📎 file.png');
+  assert.equal(noRefs.length, 1, 'control: no-reference shape stays matched');
+
+  const basenameList = hydrateOptimisticAgainstSaved('msg\n\n📎 ["a.png", "b.png"]', 'msg\n📎 a.png, b.png');
+  assert.equal(basenameList.length, 1, 'plain-basename optimistic list still strips');
+
+  // CRLF variant: the mention-prefix strip is CRLF-safe end to end.
+  const crlf = hydrateOptimisticAgainstSaved('@p1 @p2\r\n\r\nmsg\n\n📎 ["a.png"]', 'msg\n📎 a.png');
+  assert.equal(crlf.length, 1, 'CRLF mention form matches the optimistic bubble');
+});
+
+test('P4-7 attachment marker edge matrix keeps the strip narrow', () => {
+  // Marker at string index 0: an attachment-only message still matches.
+  assert.equal(hydrateOptimisticAgainstSaved('📎 ["a.png"]', '📎 a.png').length, 1,
+    'marker at string index 0 matches');
+
+  // Marker after three newlines: separator runs never leak into the compare.
+  assert.equal(hydrateOptimisticAgainstSaved('msg\n\n\n📎 ["a.png"]', 'msg\n📎 a.png').length, 1,
+    'marker after three newlines matches');
+
+  // Negative branch: a mid-line marker is body text, not a decoration — the
+  // bubble must match its own row instead of collapsing into the plain row.
+  const midLine = createNativeLane();
+  midLine.items.push({ id: 1, type: 'user', text: 'report 📎 draft one', localEchoTs: Date.now() });
+  hydrateNativeLane(midLine, { messages: [userMsg('report'), userMsg('report 📎 draft one')] }, [], { language: 'en', busy: true });
+  const midUsers = midLine.items.filter(item => item.type === 'user');
+  assert.equal(midUsers.length, 2, 'mid-line marker rows stay matched row for row');
+  assert.equal(midUsers.find(item => item.localEchoTs != null)?.text, 'report 📎 draft one',
+    'the echo marker lands on the marker-bearing row');
+
+  // Canonical producer guard: a comma-only tail is not a producer form and
+  // must not collapse a distinct turn into its plain sibling row.
+  const guard = createNativeLane();
+  guard.items.push({ id: 1, type: 'user', text: 'msg\n📎 ,', localEchoTs: Date.now() });
+  hydrateNativeLane(guard, { messages: [userMsg('msg'), userMsg('msg\n📎 ,')] }, [], { language: 'en', busy: true });
+  const guardUsers = guard.items.filter(item => item.type === 'user');
+  assert.equal(guardUsers.length, 2, 'comma-only tail matched its own row');
+  assert.equal(guardUsers.find(item => item.localEchoTs != null)?.text, 'msg\n📎 ,',
+    'the echo marker lands on the comma-tail row');
 });
