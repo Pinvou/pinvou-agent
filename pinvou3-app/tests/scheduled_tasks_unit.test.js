@@ -7994,14 +7994,20 @@ async function restoreArchivedSessionRejectionRollsBackSidebar() {
     return [{ id: "sB", title: "Session B", archived_at: "2026-07-15T11:00:00Z" }];
   };
   await bridge.lifecycle.init();
+  // Record the outgoing arguments instead of asserting inside this rejecting
+  // callback: an AssertionError raised here would be swallowed as the intended
+  // command failure, so the rollback assertions below would still pass.
+  let rejectedRestoreArgs = null;
   harness.handlers.set_session_archived = function (args) {
-    assert.strictEqual(args.id, "sB");
-    assert.strictEqual(args.archived, false);
+    rejectedRestoreArgs = args;
     throw new Error("restore rejected");
   };
 
   const restored = await bridge.sessions.restoreArchivedSession("sB");
   assert.strictEqual(restored, false, "rejected restore IPC must report failure");
+  assert.strictEqual(rejectedRestoreArgs.id, "sB",
+    "the rejected restore must send the unarchive command for sB");
+  assert.strictEqual(rejectedRestoreArgs.archived, false);
   const state = bridge.state.get("sessions");
   assert.deepStrictEqual(
     Array.from(state.sessions, function (s) { return s.id; }),

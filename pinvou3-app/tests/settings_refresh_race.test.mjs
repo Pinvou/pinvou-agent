@@ -13,8 +13,11 @@ function boot(platform) {
   const heldCommands = new Map();
   const failedCommands = new Set();
   const calls = [];
+  // Search provider values must stay inside the native `SearchProvider` serde
+  // enum (snake_case: bing | metaso | bocha | baidu | tavily), otherwise the
+  // save would not survive a real native `update_search_settings` round trip.
   let persisted = {
-    sidebar: { date_grouping: true }, search: { provider: 'old' },
+    sidebar: { date_grouping: true }, search: { provider: 'bing' },
     pet: { enabled: false, selected_pet: 'kept' },
     computer_use: { enabled: false }, global_shortcut_enabled: false,
   };
@@ -133,10 +136,10 @@ for (const platform of ['tauri']) {
     const old = harness.holdNext();
     const refresh = harness.refresh();
     const previous = await old.entered;
-    assert.equal(await harness.settings.saveSearchSettings({ provider: 'new' }), true);
+    assert.equal(await harness.settings.saveSearchSettings({ provider: 'metaso' }), true);
     old.resolve(previous);
     await refresh;
-    assert.equal(harness.state.settings.search.provider, 'new');
+    assert.equal(harness.state.settings.search.provider, 'metaso');
   });
 
   test(`${platform}: settings reads across clusters keep the newer snapshot`, { timeout: 10000 }, async () => {
