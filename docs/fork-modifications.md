@@ -647,7 +647,7 @@
 
 `crates/tui/src/tools/schema_sanitize.rs` 在实际发布的 #183（squash `c895b52d80bb`，
 2026-12-23 合入 `pinvou3-clean`）上为 20,338 行（#183 父提交 `189193a7fe` 上 18,532 行），
-本面对该文件 +2,226 / −420（净 +1,806 行）；PR 整体 17 个文件 +3,290 / −751，
+本面对该文件 +2,226 / −420（净 +1,806 行）；PR 整体 18 个文件 +3,290 / −751，
 仍远超 §1.2 的单文件 fork-distinct 改动 200 行软上限。
 按 §1.2「超过不是自动拒绝，但必须记录保留原因和减量顺序」登记如下。
 （订正：本记录早先按从未发布的评审头 `604db98ed3` 测算——53,242 行、40 个文件
@@ -1133,7 +1133,7 @@ docs/fork-policy.md §2 仍把「所有 CodeWhale embedder 都受益」路由到
 提上游 PR」，发布面闭集 builder 与工具墙的通用半边**仍然欠一个上游 PR**（见 §12 减量顺序
 第 1 条）。登记在此的理由是 §1.1 第 5 档与 §12 的保留记录，而不是判定该面不可上游化。
 
-### 保留内容（fork-distinct，均以发布头 `c895b52d80bb` 实测 = 消费头 `feda3212085` 同文件逐字节一致）
+### 保留内容（fork-distinct，按发布头 `c895b52d80bb` 实测并与消费头 `feda3212085` 同文件核对：所列 7 个文件中 6 个逐字节一致；`client.rs` 登记的激活门 `deepseek_strict_tools_route_ok` 两侧原文一致，但整文件内容不同——后续消费批在该文件无关的 rustls 测试助手行有 ring→aws_lc_rs 改动 17+/17−，指纹以消费头命中为准）
 
 - `crates/tui/src/tools/schema_sanitize.rs`：closed-allowlist strict builder
   `build_strict_tool_schema`（`additionalProperties: false` + 排序全量 `required`，
