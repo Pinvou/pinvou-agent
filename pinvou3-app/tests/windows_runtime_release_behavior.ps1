@@ -13,7 +13,22 @@ $nsisScripts = Join-Path $appRoot 'src-tauri\packaging\windows\nsis\scripts'
 . (Join-Path $nsisScripts 'stage-resources.ps1') -ImportFunctionsOnly
 . (Join-Path $runtimeScripts 'release-assets.ps1') -ImportFunctionsOnly
 . (Join-Path $runtimeScripts 'resolve-runtime.ps1') -ImportFunctionsOnly
-Add-Type -AssemblyName System.IO.Compression
+# Load the zip helper assemblies before first use: Windows PowerShell 5.1 does
+# not preload System.IO.Compression* (pwsh 7 already has them), and the deep
+# zip fixture below resolves ZipArchiveMode at runtime instead of via a type
+# literal. Add-Type is idempotent; the guard keeps the script usable when an
+# assembly is already loaded or its simple name cannot be probed in a
+# constrained host - the zip fixture itself asserts a clear failure if the
+# enum truly cannot resolve.
+foreach ($zipAssemblyName in @('System.IO.Compression', 'System.IO.Compression.FileSystem')) {
+  try {
+    Add-Type -AssemblyName $zipAssemblyName -ErrorAction Stop | Out-Null
+  } catch {
+    # Already loaded or unavailable in this host; the zip fixture below
+    # reports a clear resolution failure instead of Enum::Parse's
+    # "Parameter name: enumType" null error.
+  }
+}
 
 function Assert-True {
   param([bool]$Condition, [string]$Message)
@@ -1296,8 +1311,20 @@ Write-Output 'ALL_IMPORT_ONLY_OK'
     $zipPath = Join-Path $fixtureRoot 'deep-entry.zip'
     # Write the zip entry from a payload string directly so fixture creation
     # itself never hands an unprefixed >MAX_PATH path to ZipFile/WriteAllText.
-    # Resolve ZipArchiveMode at runtime (avoid PS 5.1 parse-time enum literal resolution).
-    $zipCreateMode = [Enum]::Parse([Type]::GetType('System.IO.Compression.ZipArchiveMode, System.IO.Compression'), 'Create')
+    # Resolve ZipArchiveMode from the loaded System.IO.Compression assembly.
+    # The one-argument [Type]::GetType requires a fully assembly-qualified
+    # name and returns $null for a partial qualifier (even when the assembly
+    # is loaded), which made [Enum]::Parse throw "Parameter name: enumType"
+    # under Windows PowerShell 5.1.
+    $zipCompressionAssembly = [AppDomain]::CurrentDomain.GetAssemblies() |
+      Where-Object { $_.GetName().Name -eq 'System.IO.Compression' } |
+      Select-Object -First 1
+    $zipArchiveModeType = $null
+    if ($null -ne $zipCompressionAssembly) {
+      $zipArchiveModeType = $zipCompressionAssembly.GetType('System.IO.Compression.ZipArchiveMode')
+    }
+    Assert-True ($zipArchiveModeType -is [type]) 'ZipArchiveMode must resolve from the loaded System.IO.Compression assembly before zip fixtures run'
+    $zipCreateMode = [Enum]::Parse($zipArchiveModeType, 'Create')
     $zipArchive = [System.IO.Compression.ZipFile]::Open($zipPath, $zipCreateMode)
     try {
       $zipEntry = $zipArchive.CreateEntry($zipRelFile)
