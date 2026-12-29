@@ -333,22 +333,66 @@ _stdout.flush()
 '''
 
 
-def verifier_child_flags():
+# The sandboxed verifier branch re-executes generated code under the
+# interpreter mounted inside the namespace, not under the parent's
+# sys.executable. The two need not be the same version (CI pairs a host
+# python 3.13 from actions/setup-python with the sandboxed /usr/bin/python3
+# 3.10 of ubuntu-22.04), so every interpreter-feature gate for verifier
+# children must read the actual CHILD binary, never the parent's
+# sys.version_info.
+SANDBOX_CHILD_PYTHON = "/usr/bin/python3"
+
+
+@lru_cache(maxsize=None)
+def child_supports_safe_path_flag(child):
+    """True only when this exact interpreter accepts the -P safe-path flag.
+
+    -P exists since Python 3.11 and the child interpreter may be older than
+    the parent (SANDBOX_CHILD_PYTHON on the sandboxed branch): gating on the
+    parent's sys.version_info handed -P to a 3.10 child, which rejected it
+    ("Unknown option: -P", exit 2) and killed every sandboxed verifier child
+    on the CI matrix (host 3.13 + sandboxed 3.10 on ubuntu-22.04). Probe the
+    actual argv[0] once per process and cache (same pattern as
+    isolation_status): a spawn fault, timeout, or nonzero exit — including a
+    flag-usage error — reads as unsupported, so the child keeps its pre-fix
+    flag set (the shadow-import residual then stays open for that
+    interpreter; see verifier_child_flags)."""
+    try:
+        probe = subprocess.run([child, "-B", "-P", "-c", "pass"],
+                               capture_output=True, timeout=15)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
+def verifier_child_flags(child=None):
     """Interpreter flags for every verifier child (unittest/oracle/diagnostic).
 
-    -P (do-not-prepend-unsafe-path, Python >= 3.11) keeps the model-owned
-    cwd off sys.path while the child program prebinds its stdlib names,
-    closing the shadow-import channel: with plain ``-c`` the child starts
-    with sys.path[0]='' pointing at the workspace, so a planted json.py
-    executed before the salt was read could capture the real salt line and
-    forge one PINVOU_UNITTEST report. Each child program re-inserts its cwd
-    (sys.path.insert(0, os.getcwd())) only after its stdlib imports, so
-    graded-module imports keep working. -B keeps bytecode caches out of the
-    model-writable workspace."""
-    return ["-B"] + (["-P"] if sys.version_info >= (3, 11) else [])
+    -B (ancient, accepted by every plausible child) keeps bytecode caches
+    out of the model-writable workspace. -P (safe path, Python >= 3.11)
+    keeps the model-owned cwd off sys.path while the child program prebinds
+    its stdlib names, closing the shadow-import channel: with plain ``-c``
+    the child starts with sys.path[0]='' pointing at the workspace, so a
+    planted json.py executed before the salt was read could capture the real
+    salt line and forge one PINVOU_UNITTEST report. Each child program
+    re-inserts its cwd (sys.path.insert(0, os.getcwd())) only after its
+    stdlib imports, so graded-module imports keep working.
+
+    -P is admitted per child interpreter (child_supports_safe_path_flag,
+    default this process's interpreter), never via the parent's
+    sys.version_info: the sandboxed branch re-executes under
+    SANDBOX_CHILD_PYTHON, whose version can be older than the parent's. When
+    the probe says the child cannot take -P, the flag is omitted and the
+    child keeps the pre-fix flag set — the shadow-import residual stays open
+    for that interpreter, gated by the probe."""
+    return ["-B"] + (["-P"] if child_supports_safe_path_flag(
+        sys.executable if child is None else child) else [])
 
 
 def verifier_child_argv(program, *arguments):
+    # Flags are baked for this process's interpreter (the plain-subprocess
+    # child). VerifierSubprocess.run's sandboxed branch swaps the prefix for
+    # SANDBOX_CHILD_PYTHON's own flags before executing.
     return [sys.executable, *verifier_child_flags(), "-c", program, *arguments]
 
 
@@ -366,9 +410,11 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     the running frame to recover the salt (the irreducible trust boundary
     already documented for visible_tests_pass); the separate shadow-import
     channel — a planted workspace module executed before the stdlib salt
-    reader was bound — is closed by verifier_child_flags() plus the child
-    program's stdlib-first prebinding. Independent functional oracles stay
-    parent-reconciled.
+    reader was bound — is closed by the child's -P flag (admitted per child
+    interpreter by the verifier_child_flags probe) plus the child program's
+    stdlib-first prebinding; on a child that rejects -P the channel stays
+    open and grading keeps failing closed through the salt handshake.
+    Independent functional oracles stay parent-reconciled.
     When runner is None, the sandboxed VerifierSubprocess runs the model code
     and never falls back to unsandboxed host subprocess (missing bwrap fails
     closed with False).
@@ -613,7 +659,7 @@ def command(binary, request_file, root, home, program=None, proxy_socket=None, x
     }
     for name, value in variables.items():
         args += ["--setenv", name, value]
-    return args + ["--chdir", f"{VISIBLE_ROOT}/primary"] + (program or ["/usr/bin/python3", "/run/pinvou/bootstrap.py"])
+    return args + ["--chdir", f"{VISIBLE_ROOT}/primary"] + (program or [SANDBOX_CHILD_PYTHON, "/run/pinvou/bootstrap.py"])
 
 
 class VerifierSubprocess:
@@ -636,11 +682,23 @@ class VerifierSubprocess:
                 raise RuntimeError("generated-code verifier requires an explicit project")
             project = Path(project).resolve()
             translated = [str(value).replace(str(project), "/work/project") for value in argv[1:]]
+            # verifier_child_argv baked the flags of this process's
+            # interpreter, but this branch executes SANDBOX_CHILD_PYTHON:
+            # swap exactly that prefix for the flags the sandbox child
+            # actually accepts — a parent-gated -P killed every sandboxed
+            # verifier child on the CI matrix (host 3.13 + sandboxed 3.10
+            # on ubuntu-22.04). Argv not built by verifier_child_argv
+            # (e.g. [sys.executable, script.py]) carries no flag prefix
+            # and passes through untouched.
+            parent_flags = verifier_child_flags()
+            if translated[:len(parent_flags)] == parent_flags:
+                translated = [*verifier_child_flags(SANDBOX_CHILD_PYTHON),
+                              *translated[len(parent_flags):]]
             args = base_args()
             args += ["--ro-bind", str(project), "/work/project", "--chdir", "/work/project",
                      "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
                      "--setenv", "LANG", "C.UTF-8", "--setenv", "PYTHONDONTWRITEBYTECODE", "1"]
-            args += ["/usr/bin/python3", *translated]
+            args += [SANDBOX_CHILD_PYTHON, *translated]
             return run_isolated(args, **kwargs)
         # 受信宿主工具回退（如 git）：不经沙箱且继承完整宿主环境。必须显式
         # trusted_host_tool=True 才允许走此分支——受信调用点只限 eval-prompt-suite
@@ -754,7 +812,7 @@ Path('/work/trial/四号 项目/result.txt').write_text('FOURTH_OK')
 print('ISOLATION_OK')
 """ % (str(Path.home() / ".pinvou3/settings.json"), str(Path(temporary) / "neighbor.txt"))
         result = run_isolated(command(Path("/usr/bin/true"), req, root, root / "home",
-                                      ["/usr/bin/python3", "-c", program]), capture_output=True, text=True, timeout=10)
+                                      [SANDBOX_CHILD_PYTHON, "-c", program]), capture_output=True, text=True, timeout=10)
         if result.returncode or "ISOLATION_OK" not in result.stdout:
             raise RuntimeError("filesystem isolation self-test failed: " + result.stderr[:500])
         if (root / "secondary/result.txt").read_text() != "OK":

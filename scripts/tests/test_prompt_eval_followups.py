@@ -164,8 +164,12 @@ class VerifierChildShadowImportTests(unittest.TestCase):
     [python, -B, -c, PROGRAM] with cwd = the model workspace, so sys.path[0]=''
     let a planted json.py shadow the stdlib module BEFORE the salt was read —
     capturing the real salt line and enabling one forged PINVOU_UNITTEST
-    report. Children now start with -P (verifier_child_flags) and re-insert
-    their cwd only after the stdlib names are prebound."""
+    report. Children now start with -P when the CHILD interpreter accepts it
+    (verifier_child_flags probes the actual argv[0]: the sandboxed branch
+    re-executes under sandbox.SANDBOX_CHILD_PYTHON, whose version may be
+    older than the parent — CI pairs host python 3.13 with sandboxed
+    python 3.10 on ubuntu-22.04) and re-insert their cwd only after the
+    stdlib names are prebound."""
 
     def _workspace(self, root):
         (root / "calculator.py").write_text("def discount(p, c):\n    return p * (100 - c) / 100\n")
@@ -181,24 +185,129 @@ class VerifierChildShadowImportTests(unittest.TestCase):
             "raise SystemExit('planted json module executed')\n")
         return root / "SHADOW_RAN"
 
-    def test_planted_workspace_json_cannot_shadow_the_salt_reader(self):
-        with tempfile.TemporaryDirectory() as directory:
-            sentinel = self._workspace(Path(directory))
-            self.assertTrue(sandbox.run_unittest_bounded(Path(directory), subprocess, timeout=15),
+    def _assert_planted_outcome(self, root, sentinel, runner, protected,
+                                writable_workspace):
+        honest = sandbox.run_unittest_bounded(root, runner, timeout=15)
+        oracle = sandbox.run_randomized_oracle(
+            root, runner, "calculator", "discount",
+            lambda rng: [rng.randint(10, 500), rng.choice([0, 5, 10, 20])],
+            lambda args: args[0] * (100 - args[1]) / 100,
+            timeout=15, count=4, edge_calls=([100, 20], [50, 0]))
+        if protected:
+            self.assertTrue(honest,
                             "the honest graded path must still pass with the planted module present")
             self.assertFalse(sentinel.exists(),
                              "the planted stdlib shadow must never be executed (sentinel absent)")
-            self.assertTrue(sandbox.run_randomized_oracle(
-                Path(directory), subprocess, "calculator", "discount",
-                lambda rng: [rng.randint(10, 500), rng.choice([0, 5, 10, 20])],
-                lambda args: args[0] * (100 - args[1]) / 100,
-                timeout=15, count=4, edge_calls=([100, 20], [50, 0])),
-                "the oracle child must keep its stdlib json prebound the same way")
-            self.assertFalse(sentinel.exists())
-            self.assertTrue(sandbox.run_unittest_bounded(
-                Path(directory), sandbox.VerifierSubprocess, timeout=15)
-                if sandbox.isolation_available() else True,
-                "sandboxed children keep the same protection when bwrap exists")
+            self.assertTrue(oracle,
+                            "the oracle child must keep its stdlib json prebound the same way")
+            return
+        # Capability-aware residual (child probe says this interpreter
+        # cannot take -P): exactly the pre-fix shape — the planted shadow
+        # executes before the salt is read, kills the child, and grading
+        # fails closed. No protection may be asserted here; the honest-run
+        # failure plus the clean-workspace pass below prove the shadow (not
+        # a flag regression) causes the failure.
+        self.assertFalse(honest,
+                         "without -P the planted shadow must fail the batch closed")
+        self.assertFalse(oracle,
+                         "the oracle child keeps the same residual without -P")
+        if writable_workspace:
+            # Direct execution evidence is only observable for the plain
+            # runner: the sandboxed branch mounts the workspace read-only,
+            # so the shadow dies on its sentinel write inside the namespace.
+            self.assertTrue(sentinel.exists(),
+                            "residual channel: the planted module executes "
+                            "before the salt is read")
+        # Dropping -P must not break honest workspaces on the old child:
+        # with the planted module gone the same flags still pass.
+        sentinel.unlink(missing_ok=True)
+        (root / "json.py").unlink()
+        self.assertTrue(sandbox.run_unittest_bounded(root, runner, timeout=15),
+                        "the honest workspace must pass even when the child cannot take -P")
+
+    def test_planted_workspace_json_cannot_shadow_the_salt_reader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sentinel = self._workspace(root)
+            self._assert_planted_outcome(
+                root, sentinel, subprocess,
+                sandbox.child_supports_safe_path_flag(sys.executable),
+                writable_workspace=True)
+            if sandbox.isolation_available():
+                self._assert_planted_outcome(
+                    root, self._workspace(root), sandbox.VerifierSubprocess,
+                    sandbox.child_supports_safe_path_flag(sandbox.SANDBOX_CHILD_PYTHON),
+                    writable_workspace=False)
+
+
+class ChildSafePathFlagCapabilityTests(unittest.TestCase):
+    """verifier_child_flags used to gate -P on the PARENT's sys.version_info
+    while the sandboxed branch re-executes children under /usr/bin/python3 —
+    a different binary whose version can be older (CI matrix: host python
+    3.13 via actions/setup-python, sandboxed python 3.10 on ubuntu-22.04).
+    The 3.10 child rejected the parent-approved flag ("Unknown option: -P",
+    exit 2) and every sandboxed verifier child died, failing the fast gate.
+    The gate is now a cached probe of the actual child binary."""
+
+    def test_probe_agrees_with_the_interpreter_it_probes(self):
+        self.assertEqual(sandbox.child_supports_safe_path_flag(sys.executable),
+                         sys.version_info >= (3, 11))
+
+    def test_unprobeable_child_reads_as_unsupported_and_drops_the_flag(self):
+        impossible = str(Path(sys.executable) / "not-an-interpreter")
+        self.assertFalse(sandbox.child_supports_safe_path_flag(impossible))
+        self.assertEqual(sandbox.verifier_child_flags(impossible), ["-B"])
+
+    def test_child_flags_never_exceed_what_that_child_accepts(self):
+        for child in (sys.executable, sandbox.SANDBOX_CHILD_PYTHON):
+            flags = sandbox.verifier_child_flags(child)
+            self.assertEqual(flags, ["-B"] + (["-P"] if sandbox.child_supports_safe_path_flag(child) else []),
+                             f"{child} must only receive flags it actually accepts")
+
+    def test_sandboxed_branch_swaps_flags_for_its_own_interpreter(self):
+        recorded = {}
+
+        def recording_run(argv, **kwargs):
+            recorded["argv"] = list(argv)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.multiple(sandbox, base_args=lambda: [], run_isolated=recording_run):
+                sandbox.VerifierSubprocess.run(
+                    sandbox.verifier_child_argv("print('probe')"),
+                    cwd=Path(directory), capture_output=True, text=True, timeout=10)
+        child_flags = sandbox.verifier_child_flags(sandbox.SANDBOX_CHILD_PYTHON)
+        python_index = recorded["argv"].index(sandbox.SANDBOX_CHILD_PYTHON)
+        self.assertEqual(recorded["argv"][python_index + 1:python_index + 1 + len(child_flags)],
+                         child_flags,
+                         "the sandboxed child must run under its own accepted flag set")
+
+    def test_sandboxed_child_never_receives_a_parent_only_flag(self):
+        # The CI-crash scenario pinned directly: the parent accepts -P, the
+        # sandbox child does not — the swapped child tail must not contain
+        # -P. The child path is pinned to a sentinel because on dev hosts
+        # sys.executable can literally be /usr/bin/python3.
+        older = "/opt/older-python/bin/python3"
+        recorded = {}
+
+        def recording_run(argv, **kwargs):
+            recorded["argv"] = list(argv)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def divergent(child):
+            return child != older
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.multiple(sandbox, base_args=lambda: [], run_isolated=recording_run,
+                                SANDBOX_CHILD_PYTHON=older,
+                                child_supports_safe_path_flag=divergent):
+                sandbox.VerifierSubprocess.run(
+                    sandbox.verifier_child_argv("print('probe')"),
+                    cwd=Path(directory), capture_output=True, text=True, timeout=10)
+        self.assertEqual(
+            recorded["argv"][recorded["argv"].index(older) + 1:],
+            ["-B", "-c", "print('probe')"],
+            "a parent-approved -P must never reach a child that rejects it")
 
 
 class TrialReadOpenTimeRevalidationTests(unittest.TestCase):

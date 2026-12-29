@@ -294,8 +294,10 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
         # 不进 argv）。fd 通道已移除——bubblewrap 无 --preserve-fds 选项，
         # 描述符桥在一切隔离运行中不可达（round-e 复审 P1-1）。活性模块
         # 仍可从 __main__ 作用域读到盐值并抑制诚实行（工作区植入同名模块、
-        # 抢在 stdlib 绑定前执行以截获盐值的影子导入通道已由 -P 与子程序
-        # 的 stdlib 预绑定关闭——__main__ 内省是仅剩的同解释器通道），因此
+        # 抢在 stdlib 绑定前执行以截获盐值的影子导入通道已由 -P——按实际
+        # 子解释器探测准入，见 sandbox.verifier_child_flags——与子程序的
+        # stdlib 预绑定关闭；拒绝 -P 的旧子解释器上该通道按修复前原状保留
+        # ——__main__ 内省是仅剩的同解释器通道），因此
         # visible_tests_pass 是诊断性信号而非可信完成边界；用例判定以上方
         # 父端重算的 merge_oracle 为准（review 5957730968 item 3 / round-e
         # 复审 P1-2）。该信号仍是 passed 的失败方向合取：判定行缺失或不
