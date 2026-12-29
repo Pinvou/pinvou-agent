@@ -634,6 +634,66 @@ test('oversized sidecars read only the newest tail window and drop the partial f
   }
 });
 
+test('a tail window starting exactly on a line boundary keeps its first complete record', async (t) => {
+  // Dropping through the first LF exists only to remove a PARTIAL first
+  // line. When the window's first byte lands exactly on a line boundary
+  // (the previous byte is an LF), the blind drop used to discard the first
+  // complete record inside the window too, silently shrinking the retained
+  // samples. One lookahead byte before the window now tells the two cases
+  // apart; a revert to the blind drop turns this red (turn-8 would lose its
+  // assistant_done even though the window starts at its first byte).
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinvou-engine-boundary-'));
+  const errors = [];
+  t.mock.method(console, 'error', (...args) => { errors.push(args.join(' ')); });
+  try {
+    const file = path.join(root, 'timing_events.jsonl');
+    const lines = [];
+    for (let index = 0; index < 10; index += 1) {
+      lines.push(...turnEvents(`turn-${index}`, 'cold', 3_000 + index, 10_000 + index * 100)
+        .split('\n'));
+    }
+    const targetIndex = lines.findIndex((line) => {
+      const event = JSON.parse(line);
+      return event.turn_id === 'turn-8' && event.event === 'assistant_done';
+    });
+    assert.ok(targetIndex > 0);
+    // Byte offset of the first byte of that line: the byte before the window
+    // is the LF closing the previous line, so the window starts exactly on a
+    // line boundary.
+    const cutOffset = lines.slice(0, targetIndex)
+      .reduce((offset, line) => offset + Buffer.byteLength(line) + 1, 0);
+    const fullText = `${lines.join('\n')}\n`;
+    const totalBytes = Buffer.byteLength(fullText);
+    const maxBytes = totalBytes - cutOffset;
+    assert.ok(maxBytes > 0 && maxBytes < totalBytes);
+    await writeFile(file, fullText);
+
+    const samples = await collectEngineStartupSamples(file, { maxBytes });
+    assert.equal(samples[0].total_ms, 3_008,
+      'the first complete record inside the window must be retained');
+    assert.equal(samples[0].send_to_ready_ms, null,
+      'retention still starts at the window: its user_start before it is not read');
+    const expectedTotals = lines.slice(targetIndex)
+      .map((line) => JSON.parse(line))
+      .filter((event) => event.event === 'assistant_done')
+      .map((event) => event.engine_startup.engine_acquire.total_ms);
+    assert.deepEqual(
+      samples.map((sample) => sample.total_ms),
+      expectedTotals,
+      'exactly the complete records from the boundary line on survive',
+    );
+    assert.ok(errors.some((line) => line.includes(`last ${maxBytes} bytes`)
+      && line.includes('complete lines only')),
+      `the over-cap notice must stay on stderr: ${JSON.stringify(errors)}`);
+
+    const whole = await collectEngineStartupSamples(file, { maxBytes: totalBytes });
+    assert.equal(whole.length, 10);
+    assert.equal(errors.length, 1, 'non-oversized file emits no truncation notice');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('sidecar ingestion uses a bounded worker pool and bounded peak RSS', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinvou-engine-pool-'));
   try {

@@ -21,6 +21,8 @@ npm run perf:engine-startup
 
 Use `--input <sessions directory or a single timing_events.jsonl>` to analyze specific data and `--json` for machine-readable output. `--min-samples`, `--cold-p95-ms` and `--min-improvement-percent` adjust the experiment thresholds; invalid or missing numeric values fail immediately instead of producing a verdict.
 
+The sidecar is append-only and never rotated, so a report reads each file only through its newest 32 MiB tail window and ingests the complete lines inside it: the line cut by the window's first byte, if any, is dropped through the first newline (Rust's own timeline reader rejects a sidecar over 32 MiB outright), and every over-cap file is announced on stderr. A very long-lived session can therefore show fewer samples than it has turns.
+
 ## Interpretation
 
 By default, cold start is only confirmed as worth a prewarming experiment when all of the following hold:

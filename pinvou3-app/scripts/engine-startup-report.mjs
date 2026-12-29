@@ -54,35 +54,53 @@ function optionalNumber(value) {
 // Rust's timeline reader rejects a sidecar larger than 32 MiB outright with
 // ErrorKind::InvalidData (timing.rs:1159-1163). This diagnostic report still
 // wants to inspect an append-only sidecar that long-lived installs never
-// rotate, but keeps only the newest turns for incident triage: it reads at
-// most the last maxBytes bytes and drops everything through the first LF in
-// that window, so a partial first line (and any UTF-8 sequence split at the
-// window's first byte) never reaches JSON.parse. Files at or below maxBytes
-// are read whole and byte-identically.
+// rotate, but keeps only the newest turns for incident triage: it reads the
+// last maxBytes bytes plus one lookahead byte before them and drops only the
+// line cut by the window's first byte, so a partial first line (and any
+// UTF-8 sequence split at the window's first byte) never reaches JSON.parse.
+// When the lookahead byte is itself an LF the window starts exactly on a
+// line boundary and every complete line inside it is kept. Files at or
+// below maxBytes are read whole and byte-identically.
 const SIDECAR_READ_CAP = 32 * 1024 * 1024;
 const SIDECAR_READ_CONCURRENCY = 8;
 
 async function readSidecar(file, maxBytes = SIDECAR_READ_CAP) {
   const info = await stat(file);
   const length = Math.min(info.size, maxBytes);
-  const buffer = Buffer.alloc(length);
   const position = info.size - length;
+  // One lookahead byte before the window tells a window that starts mid-line
+  // (drop its partial first line through the first LF) apart from one that
+  // starts exactly on a line boundary (nothing to drop: dropping through the
+  // first LF there would also discard a complete record inside the window).
+  const lookahead = position > 0 ? 1 : 0;
+  const buffer = Buffer.alloc(length + lookahead);
+  const firstPosition = position - lookahead;
   const handle = await open(file, 'r');
   try {
     let bytesRead = 0;
-    while (bytesRead < length) {
-      const { bytesRead: readNow } = await handle.read(buffer, bytesRead, length - bytesRead, position + bytesRead);
+    while (bytesRead < buffer.length) {
+      const { bytesRead: readNow } = await handle.read(buffer, bytesRead, buffer.length - bytesRead, firstPosition + bytesRead);
       if (readNow === 0) break;
       bytesRead += readNow;
     }
     const content = buffer.subarray(0, bytesRead);
     if (info.size <= maxBytes) return content.toString('utf8');
-    const firstNewline = content.indexOf(0x0a);
-    const tail = firstNewline === -1 ? Buffer.alloc(0) : content.subarray(firstNewline + 1);
+    // The decoded tail always begins immediately after an LF (or is empty),
+    // so no split UTF-8 sequence reaches JSON.parse. In the capped branch the
+    // lookahead is always 1 (position > 0), so content[0] is that peeked
+    // byte, not window data.
+    let tail;
+    if (content[0] === 0x0a) {
+      tail = content.subarray(1);
+    } else {
+      const firstNewline = content.indexOf(0x0a);
+      tail = firstNewline === -1 ? Buffer.alloc(0) : content.subarray(firstNewline + 1);
+    }
     console.error(
       `engine startup report: ${file} is ${info.size} bytes, over the`
         + ` ${maxBytes}-byte sidecar window; only the last ${maxBytes} bytes are read`
-        + ' (oldest lines dropped through the first newline; Rust rejects files over 32 MiB)',
+        + ' (complete lines only: the line cut by the window start, if any, is dropped'
+        + ' through the first newline; Rust rejects files over 32 MiB)',
     );
     return tail.toString('utf8');
   } finally {
