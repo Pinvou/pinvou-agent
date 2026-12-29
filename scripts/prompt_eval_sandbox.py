@@ -135,14 +135,63 @@ def safe_glob_names(path, pattern):
         return None
 
 
-def _read_trial_file(path, limit):
+# os.open with dir_fd + O_NOFOLLOW lets the read re-validate the whole
+# component chain at open time (closing the check-then-open TOCTOU window of
+# the earlier validate-then-open split). Unsupported platforms fall back to
+# the validated-path open.
+_OPEN_NOFOLLOW_SUPPORTED = (hasattr(os, "O_NOFOLLOW")
+                            and os.open in getattr(os, "supports_dir_fd", ()))
+
+
+def _read_trial_file(root, relative, limit):
     # Read cap: a single file in the model-writable workspace can be inflated
     # to GB scale (session restore, report/timing reads all pull it whole into
     # memory before the receipt is written); read one byte past the cap to
     # detect over-limit and treat it as missing (fail closed). A single binary
     # read also avoids the stat-to-read race growing the file.
+    #
+    # TOCTOU: _trial_file_path validated the component chain before this call,
+    # but a component swapped to a symlink between that validation and the
+    # open would still leak host bytes through the plain path open. Re-walk
+    # every component from the trusted root with O_NOFOLLOW/O_DIRECTORY
+    # dir_fd opens and require a regular file at open time, so the bytes that
+    # enter grading come from the same non-symlink chain that was validated.
+    relative_path = Path(relative)
+    if (relative_path.is_absolute() or ".." in relative_path.parts
+            or not relative_path.parts):
+        return None
+    if _OPEN_NOFOLLOW_SUPPORTED:
+        file_fd = None
+        try:
+            walk_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                for component in relative_path.parts[:-1]:
+                    parent_fd = os.open(component,
+                                        os.O_RDONLY | os.O_NOFOLLOW
+                                        | getattr(os, "O_DIRECTORY", 0),
+                                        dir_fd=walk_fd)
+                    os.close(walk_fd)
+                    walk_fd = parent_fd
+                file_fd = os.open(relative_path.name, os.O_RDONLY | os.O_NOFOLLOW,
+                                  dir_fd=walk_fd)
+            finally:
+                os.close(walk_fd)
+            if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+                return None
+            with os.fdopen(file_fd, "rb") as handle:
+                data = handle.read(limit + 1)
+            file_fd = None
+        except OSError:
+            return None
+        finally:
+            if file_fd is not None:
+                try:
+                    os.close(file_fd)
+                except OSError:
+                    pass
+        return None if len(data) > limit else data
     try:
-        with path.open("rb") as handle:
+        with (Path(root) / relative_path).open("rb") as handle:
             data = handle.read(limit + 1)
     except OSError:
         return None
@@ -156,14 +205,18 @@ def trial_file_text(root, relative, limit=None):
     symlink planted inside the model-modifiable workspace against the host
     filesystem and leak host content into artifacts or scoring text (round-2
     review P2). Any symlinked component (including the file itself) changes
-    the realpath and is rejected; a genuinely absent or unreadable file (or
-    an I/O failure during open/read) reads as None. The root is anchored
-    through its own realpath, so non-canonical ancestor mounts like macOS
-    /var -> /private/var do not disqualify honest files."""
+    the realpath and is rejected; the open itself re-walks the component
+    chain with O_NOFOLLOW dir_fd opens, so a component swapped to a symlink
+    between validation and open is rejected at open time too (platforms
+    without dir_fd/O_NOFOLLOW fall back to the validated-path open); a
+    genuinely absent or unreadable file (or an I/O failure during
+    open/read) reads as None. The root is anchored through its own realpath,
+    so non-canonical ancestor mounts like macOS /var -> /private/var do not
+    disqualify honest files."""
     path = _trial_file_path(root, relative)
     if path is None:
         return None
-    data = _read_trial_file(path, MAX_TRIAL_FILE_BYTES if limit is None else limit)
+    data = _read_trial_file(root, relative, MAX_TRIAL_FILE_BYTES if limit is None else limit)
     if data is None:
         return None
     # 模型可写判分文件的父端读取固定 UTF-8 并容忍坏字节（round-g 复审
@@ -180,7 +233,7 @@ def trial_file_bytes(root, relative, limit=None):
     path = _trial_file_path(root, relative)
     if path is None:
         return None
-    return _read_trial_file(path, MAX_TRIAL_FILE_BYTES if limit is None else limit)
+    return _read_trial_file(root, relative, MAX_TRIAL_FILE_BYTES if limit is None else limit)
 
 
 def _force_remove_tree(path):
@@ -258,7 +311,12 @@ def _clean_child_env():
 
 _UNITTEST_PROGRAM = r'''import sys
 sys.pycache_prefix = None
-import io, json, unittest
+import io, json, os, unittest
+# The cwd is re-admitted only AFTER the harness's stdlib names are prebound:
+# -P (see verifier_child_flags) keeps the model-owned workspace off sys.path
+# during the imports above, so a planted json.py can no longer shadow the
+# stdlib module that reads the salt line below.
+sys.path.insert(0, os.getcwd())
 _dumps = json.dumps
 _loads = json.loads
 _stdout = sys.stdout
@@ -275,6 +333,25 @@ _stdout.flush()
 '''
 
 
+def verifier_child_flags():
+    """Interpreter flags for every verifier child (unittest/oracle/diagnostic).
+
+    -P (do-not-prepend-unsafe-path, Python >= 3.11) keeps the model-owned
+    cwd off sys.path while the child program prebinds its stdlib names,
+    closing the shadow-import channel: with plain ``-c`` the child starts
+    with sys.path[0]='' pointing at the workspace, so a planted json.py
+    executed before the salt was read could capture the real salt line and
+    forge one PINVOU_UNITTEST report. Each child program re-inserts its cwd
+    (sys.path.insert(0, os.getcwd())) only after its stdlib imports, so
+    graded-module imports keep working. -B keeps bytecode caches out of the
+    model-writable workspace."""
+    return ["-B"] + (["-P"] if sys.version_info >= (3, 11) else [])
+
+
+def verifier_child_argv(program, *arguments):
+    return [sys.executable, *verifier_child_flags(), "-c", program, *arguments]
+
+
 def run_unittest_bounded(root, runner=None, timeout=15):
     """Run the workspace unittest suite with a parent-verified report line.
 
@@ -286,8 +363,12 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     one genuinely executed (non-skipped) test, zero unexpected successes, and
     zero failures/errors. An import-time os._exit(0)/sys.exit(0)
     produces no report and fails. Same-interpreter code can still introspect
-    the running frame (the irreducible trust boundary already documented for
-    visible_tests_pass); independent functional oracles stay parent-reconciled.
+    the running frame to recover the salt (the irreducible trust boundary
+    already documented for visible_tests_pass); the separate shadow-import
+    channel — a planted workspace module executed before the stdlib salt
+    reader was bound — is closed by verifier_child_flags() plus the child
+    program's stdlib-first prebinding. Independent functional oracles stay
+    parent-reconciled.
     When runner is None, the sandboxed VerifierSubprocess runs the model code
     and never falls back to unsandboxed host subprocess (missing bwrap fails
     closed with False).
@@ -297,7 +378,7 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     runner = VerifierSubprocess if runner is None else runner
     salt = secrets.token_hex(16)
     try:
-        result = runner.run([sys.executable, "-B", "-c", _UNITTEST_PROGRAM], cwd=root,
+        result = runner.run(verifier_child_argv(_UNITTEST_PROGRAM), cwd=root,
                             input=json.dumps({"salt": salt}) + "\n",
                             capture_output=True, text=True, errors="replace",
                             timeout=timeout, env=_clean_child_env())
@@ -317,13 +398,21 @@ def run_unittest_bounded(root, runner=None, timeout=15):
         return False
     if not isinstance(summary, dict) or summary.get("salt") != salt:
         return False
+
+    def _plain_count(value):
+        # A JSON `false` equals 0 and would otherwise pass `failed == 0`;
+        # counts must be plain integers like the ran/unexpected_successes
+        # predicates above.
+        return isinstance(value, int) and not isinstance(value, bool)
+
     ran = summary.get("ran")
     unexpected_successes = summary.get("unexpected_successes", 0)
     failed = summary.get("failed")
     errors = summary.get("errors")
-    return (isinstance(ran, int) and not isinstance(ran, bool) and ran >= 1
-            and isinstance(unexpected_successes, int) and not isinstance(unexpected_successes, bool)
-            and unexpected_successes == 0 and failed == 0 and errors == 0)
+    return (_plain_count(ran) and ran >= 1
+            and _plain_count(unexpected_successes) and unexpected_successes == 0
+            and _plain_count(failed) and failed == 0
+            and _plain_count(errors) and errors == 0)
 
 
 def _oracle_values_match(actual, expected):
@@ -367,7 +456,10 @@ def run_randomized_oracle(root, runner, module, function, sample, reference,
     expected = [reference(arguments) for arguments in calls]
     program = r'''import sys
 sys.pycache_prefix = None
-import importlib, json
+import importlib, json, os
+# Stdlib-first prebinding (see verifier_child_flags): the model-owned cwd
+# enters sys.path only after importlib/json are bound to the real stdlib.
+sys.path.insert(0, os.getcwd())
 _dumps = json.dumps
 _loads = json.loads
 _stdout = sys.stdout
@@ -386,7 +478,7 @@ _stdout.flush()
 '''
     try:
         result = runner.run(
-            [sys.executable, "-B", "-c", program, module, function, json.dumps(calls)],
+            verifier_child_argv(program, module, function, json.dumps(calls)),
             cwd=root, capture_output=True, text=True, errors="replace", timeout=timeout,
             env=_clean_child_env())
     except BaseException as error:

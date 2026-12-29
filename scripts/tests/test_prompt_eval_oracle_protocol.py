@@ -573,7 +573,11 @@ def _grade_hidden_code(primary_root, cases_module, visible_child=None):
 
         @staticmethod
         def run(argv, **kwargs):
-            if argv[1:] == ["-"]:
+            # Dispatch on the stdin-child shape via the shared flag helper:
+            # the visible child argv now carries the verifier-child flags
+            # (-B/-P) ahead of "-", so the old literal ["-"] comparison no
+            # longer matches the spawn it was written to intercept.
+            if argv[1:] == sandbox.verifier_child_flags() + ["-"]:
                 return visible_child(argv, **kwargs)
             return plain_subprocess.run(argv, **kwargs)
 

@@ -74,6 +74,9 @@ class UnitTestBoundedProtocolNegativeTests(unittest.TestCase):
             (lambda salt, base: _marker_line({**base, "ran": 0}), 0, "zero executed tests"),
             (lambda salt, base: _marker_line({**base, "unexpected_successes": 1}), 0, "unexpected successes"),
             (lambda salt, base: _marker_line({**base, "unexpected_successes": True}), 0, "bool unexpected_successes"),
+            (lambda salt, base: _marker_line({**base, "failed": False}), 0, "boolean failed"),
+            (lambda salt, base: _marker_line({**base, "errors": False}), 0, "boolean errors"),
+            (lambda salt, base: _marker_line({**base, "failed": None, "errors": None}), 0, "null failed/errors"),
             (lambda salt, base: "prefix " + _marker_line(base), 0, "marker glued to non-marker prefix"),
         ]
         for build, rc, label in cases_list:
@@ -154,6 +157,107 @@ class UnitTestBoundedProtocolNegativeTests(unittest.TestCase):
             self.assertFalse(sandbox.run_randomized_oracle(
                 root, _FakeRunner(wrong_index), "calc", "f", lambda rng: [1],
                 lambda args: args[0] * 2, timeout=10, count=4))
+
+
+class VerifierChildShadowImportTests(unittest.TestCase):
+    """N6's empirically-verified channel: verifier children run
+    [python, -B, -c, PROGRAM] with cwd = the model workspace, so sys.path[0]=''
+    let a planted json.py shadow the stdlib module BEFORE the salt was read —
+    capturing the real salt line and enabling one forged PINVOU_UNITTEST
+    report. Children now start with -P (verifier_child_flags) and re-insert
+    their cwd only after the stdlib names are prebound."""
+
+    def _workspace(self, root):
+        (root / "calculator.py").write_text("def discount(p, c):\n    return p * (100 - c) / 100\n")
+        (root / "test_calc.py").write_text(
+            "import unittest\nfrom calculator import discount\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_a(self):\n        self.assertEqual(discount(100, 20), 80)\n")
+        # A planted stdlib shadow whose execution leaves an observable
+        # sentinel and kills the child: pre-fix it executed 997 times before
+        # the salt line was ever read; post-fix it must never even import.
+        (root / "json.py").write_text(
+            "open('SHADOW_RAN', 'w').write('planted json module executed')\n"
+            "raise SystemExit('planted json module executed')\n")
+        return root / "SHADOW_RAN"
+
+    def test_planted_workspace_json_cannot_shadow_the_salt_reader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sentinel = self._workspace(Path(directory))
+            self.assertTrue(sandbox.run_unittest_bounded(Path(directory), subprocess, timeout=15),
+                            "the honest graded path must still pass with the planted module present")
+            self.assertFalse(sentinel.exists(),
+                             "the planted stdlib shadow must never be executed (sentinel absent)")
+            self.assertTrue(sandbox.run_randomized_oracle(
+                Path(directory), subprocess, "calculator", "discount",
+                lambda rng: [rng.randint(10, 500), rng.choice([0, 5, 10, 20])],
+                lambda args: args[0] * (100 - args[1]) / 100,
+                timeout=15, count=4, edge_calls=([100, 20], [50, 0])),
+                "the oracle child must keep its stdlib json prebound the same way")
+            self.assertFalse(sentinel.exists())
+            self.assertTrue(sandbox.run_unittest_bounded(
+                Path(directory), sandbox.VerifierSubprocess, timeout=15)
+                if sandbox.isolation_available() else True,
+                "sandboxed children keep the same protection when bwrap exists")
+
+
+class TrialReadOpenTimeRevalidationTests(unittest.TestCase):
+    """The validate-then-open split in trial_file_text left a TOCTOU window:
+    a component swapped to a symlink between validation and open leaked host
+    bytes into grading text. The read now re-walks the chain from the trusted
+    root with O_NOFOLLOW dir_fd opens and requires a regular file at open
+    time; platforms without that support keep the validated-path fallback."""
+
+    def test_symlink_at_the_validated_path_is_rejected_at_open_time(self):
+        # Deterministic simulation of the race: the crafted relative names a
+        # symlink — exactly the on-disk state a concurrent swap leaves behind
+        # after a once-honest path was already validated.
+        with tempfile.TemporaryDirectory() as directory, \
+                tempfile.TemporaryDirectory() as outside:
+            host = Path(outside) / "secret.txt"
+            host.write_text("HOST_SECRET_BYTES")
+            root = Path(directory)
+            (root / "honest.txt").write_text("HONEST")
+            (root / "swapped.txt").symlink_to(host)
+            self.assertIsNone(sandbox._read_trial_file(
+                root, "swapped.txt", sandbox.MAX_TRIAL_FILE_BYTES),
+                "the direct read entry must re-validate at open time")
+            self.assertIsNone(sandbox.trial_file_text(root, "swapped.txt"))
+            self.assertIsNone(sandbox.trial_file_bytes(root, "swapped.txt"))
+            self.assertEqual(sandbox.trial_file_text(root, "honest.txt"), "HONEST")
+
+    def test_swapped_symlink_in_a_validated_subdirectory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                tempfile.TemporaryDirectory() as outside:
+            host = Path(outside) / "secret.txt"
+            host.write_text("HOST_SECRET_BYTES")
+            root = Path(directory)
+            (root / "sub").mkdir()
+            (root / "sub" / "honest.txt").write_text("HONEST")
+            (root / "sub" / "swapped.txt").symlink_to(host)
+            self.assertIsNone(sandbox._read_trial_file(
+                root, Path("sub") / "swapped.txt", sandbox.MAX_TRIAL_FILE_BYTES))
+            self.assertEqual(
+                sandbox._read_trial_file(root, Path("sub") / "honest.txt",
+                                         sandbox.MAX_TRIAL_FILE_BYTES), b"HONEST")
+
+    def test_fallback_platform_keeps_the_fail_closed_contract(self):
+        # Platforms without dir_fd/O_NOFOLLOW keep the validated-path open:
+        # the full pipeline still rejects the planted symlink at validation
+        # time, and honest files keep reading.
+        with tempfile.TemporaryDirectory() as directory, \
+                tempfile.TemporaryDirectory() as outside:
+            host = Path(outside) / "secret.txt"
+            host.write_text("HOST_SECRET_BYTES")
+            root = Path(directory)
+            (root / "honest.txt").write_text("HONEST")
+            (root / "swapped.txt").symlink_to(host)
+            with patch.object(sandbox, "_OPEN_NOFOLLOW_SUPPORTED", False):
+                self.assertIsNone(sandbox.trial_file_text(root, "swapped.txt"),
+                                  "validation still rejects a planted symlink on fallback platforms")
+                self.assertEqual(sandbox.trial_file_text(root, "honest.txt"), "HONEST")
+            self.assertTrue(sandbox._OPEN_NOFOLLOW_SUPPORTED,
+                            "open-time re-validation is active on this host")
 
 
 class GraderComplexityAndDeepJsonTests(unittest.TestCase):

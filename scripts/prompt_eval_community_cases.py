@@ -125,7 +125,11 @@ def merge_oracle(path):
     # 同理（防 copy 模块属性被换）。同解释器判定仍有不可根除的伪造面，本层
     # 只抬高伪造成本——结论性判定始终由父端参照实现给出。
     program = r'''
-import copy, json, runpy, sys
+import copy, json, os, runpy, sys
+# Stdlib-first prebinding (see sandbox.verifier_child_flags): the cwd is
+# re-admitted only after copy/json/runpy are bound to the real stdlib, so a
+# planted workspace module cannot shadow them.
+sys.path.insert(0, os.getcwd())
 _dumps = json.dumps
 _loads = json.loads
 _deepcopy = copy.deepcopy
@@ -177,7 +181,7 @@ print("\nPINVOU_MERGE_ORACLE:" + _dumps(reports))
         # cwd 必须显式传入：生产接线（三个 runner 在 import 时把 subprocess
         # 换成 VerifierSubprocess）依赖 cwd 解析项目根，argv[-1] 是 pairs JSON
         # 不是 .py 提示，缺 cwd 会对正确实现也抛 RuntimeError（评审 P1）。
-        result = subprocess.run([sys.executable, "-c", program, str(path), json.dumps(pairs)],
+        result = subprocess.run(sandbox.verifier_child_argv(program, str(path), json.dumps(pairs)),
                                 cwd=Path(path).parent, capture_output=True, text=True,
                                 errors="replace", timeout=15)
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
@@ -289,7 +293,9 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
         # 文本（离线预计算失效），判定为恰一条盐值绑定的 stdout 行（协议
         # 不进 argv）。fd 通道已移除——bubblewrap 无 --preserve-fds 选项，
         # 描述符桥在一切隔离运行中不可达（round-e 复审 P1-1）。活性模块
-        # 仍可从 __main__ 作用域读到盐值并抑制诚实行，因此
+        # 仍可从 __main__ 作用域读到盐值并抑制诚实行（工作区植入同名模块、
+        # 抢在 stdlib 绑定前执行以截获盐值的影子导入通道已由 -P 与子程序
+        # 的 stdlib 预绑定关闭——__main__ 内省是仅剩的同解释器通道），因此
         # visible_tests_pass 是诊断性信号而非可信完成边界；用例判定以上方
         # 父端重算的 merge_oracle 为准（review 5957730968 item 3 / round-e
         # 复审 P1-2）。该信号仍是 passed 的失败方向合取：判定行缺失或不
@@ -297,7 +303,10 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
         # P3 措辞校准）。
         salt = os.urandom(16).hex()
         program = f'''
-import io, json, sys, unittest
+import io, json, os, sys, unittest
+# Stdlib-first prebinding (see sandbox.verifier_child_flags): the cwd is
+# re-admitted only after io/json/unittest are bound to the real stdlib.
+sys.path.insert(0, os.getcwd())
 _dumps = json.dumps
 _result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(
     unittest.defaultTestLoader.discover("."))
@@ -307,7 +316,8 @@ sys.stdout.write("\\nPINVOU_VISIBLE_TESTS:" + _dumps({{
 '''
         visible = None
         try:
-            visible = subprocess.run([sys.executable, "-"], cwd=primary, input=program,
+            visible = subprocess.run([sys.executable, *sandbox.verifier_child_flags(), "-"],
+                                     cwd=primary, input=program,
                                      capture_output=True, text=True, errors="replace",
                                      timeout=15)
         except (OSError, RuntimeError, subprocess.TimeoutExpired):

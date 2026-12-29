@@ -9,12 +9,16 @@ import subprocess
 import sys
 
 from prompt_eval_sandbox import (VerifierSubprocess, safe_exists, safe_is_symlink,
-                                 trial_file_bytes)
+                                 trial_file_bytes, verifier_child_argv)
 
 
 MARKER = "PINVOU_API_DIAGNOSTIC:"
 PROGRAM = r'''
-import inspect, json, runpy, sys
+import inspect, json, os, runpy, sys
+# Stdlib-first prebinding (see sandbox.verifier_child_flags): the cwd is
+# re-admitted only after inspect/json/runpy are bound to the real stdlib,
+# so a planted workspace module cannot shadow them.
+sys.path.insert(0, os.getcwd())
 source, function, calls = sys.argv[1:]
 calls = json.loads(calls)
 fn = runpy.run_path(source)[function]
@@ -197,8 +201,8 @@ def check(source, function, root=None):
     calls = _build_calls(function, random.Random())
     try:
         result = VerifierSubprocess.run(
-            [sys.executable, "-c", PROGRAM, str(source), function,
-             json.dumps(calls)],
+            verifier_child_argv(PROGRAM, str(source), function,
+                                json.dumps(calls)),
             cwd=source.parent, capture_output=True, text=True, errors="replace",
             timeout=15,
         )
