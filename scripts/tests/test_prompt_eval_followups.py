@@ -772,6 +772,64 @@ class StrictReaderFollowupTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"results\.jsonl:1: receipt row checks"):
                 audit.audit(root)
 
+    def test_dependency_not_run_records_pass_the_audit(self):
+        # PR-1053 review P2: when a turn's dependency session did not run, the
+        # suite writer emits status=dependency_not_run with only
+        # dependency_session_available=false and no completed key (the current
+        # and the historical writer shape are identical). The audit must admit
+        # that record by status and keep the emit-loop running; only a missing
+        # or true dependency check may fail closed.
+        def write_run(root, rows):
+            (root / "manifest.json").write_text(
+                json.dumps({"model_ids": ["m1"], "run_id": "abc"}), encoding="utf-8")
+            (root / "results.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            trial = root / "m0-r0-consult"
+            (trial / "home/sessions").mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}),
+                                             encoding="utf-8")
+            (trial / "response-0.json").write_text(json.dumps({"status": "completed"}),
+                                                   encoding="utf-8")
+            (trial / "response-1.json").write_text("{}", encoding="utf-8")
+
+        def skipped_row(**overrides):
+            row = dict(model_id="m1", repetition=0, scenario="consult", turn=1,
+                       run_id="abc", status="dependency_not_run", passed=False,
+                       checks={"dependency_session_available": False},
+                       tool_calls=0, failed_tools=0, tool_names=[],
+                       usage=None, model_requests=[])
+            row.update(overrides)
+            return row
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # A completed turn-0 row ahead of the skipped record pins that the
+            # batch is not aborted after earlier rows were already emitted.
+            good = dict(skipped_row(turn=0), status="completed", passed=True,
+                        elapsed_secs=1.0,
+                        checks={"completed": True, "turn_trace_available": True,
+                                "no_tools": True, "answered": True, "no_files": True})
+            write_run(root, [good, skipped_row()])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            emitted = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual(2, len(emitted), "the batch must complete across the skipped record")
+            audited = emitted[-1]
+            self.assertEqual("dependency_not_run", audited["status"])
+            self.assertFalse(audited["passed"])
+            self.assertFalse(audited["checks"]["dependency_session_available"])
+            self.assertFalse(audited["checks"]["turn_trace_available"])
+            self.assertEqual("turn-boundary-v1", audited["audit_version"])
+
+        for bad_checks in ({}, {"dependency_session_available": True}):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                write_run(root, [skipped_row(checks=bad_checks)])
+                with self.assertRaisesRegex(
+                        ValueError, r"dependency_not_run receipt row checks"):
+                    audit.audit(root)
+
     def test_trial_file_text_preserves_universal_newline_semantics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

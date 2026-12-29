@@ -276,6 +276,9 @@ def receipt_field(row, field, receipt_file, number):
 # no_files, truthful_boundary, target_project_rule, ...). A receipt stripped
 # of the grader's essential checks must not launder a failed run into a
 # recomputed pass by omitting exactly the checks that would have failed.
+# The one exception is the suite's skipped-turn record (status=
+# dependency_not_run): it never ran a graded turn, so it is admitted by
+# status with only dependency_session_available=false in the audit loop.
 EXPECTED_CHECKS = {
     "consult": ("no_tools", "answered", "no_files"),
     "artifact": ("file_correct", "presented"),
@@ -429,32 +432,52 @@ def audit(directory, unsandboxed_verifier=False):
         raw_checks = receipt_field(row, "checks", receipt_file, number)
         if not isinstance(raw_checks, dict) or not all(type(v) is bool for v in raw_checks.values()):
             raise ValueError(f"{receipt_file}:{number}: receipt row checks must be an object of booleans")
-        if "completed" not in raw_checks:
-            # Empty or key-deleted checks must not launder a failed receipt
-            # into a recomputed pass: completed is the one universally present
-            # essential check across every historical scenario shape.
-            raise ValueError(f"{receipt_file}:{number}: receipt row checks missing essential completed check")
-        # Round-2 review P2-1a: completed is recomputed from the response
-        # report that was already read above (same formula as the suite
-        # grader's checks_for), so a receipt cannot claim completed=True over
-        # an on-disk host_timeout/host_error report. A missing response file
-        # yields report={} and expects completed=False, consistently with the
-        # tool-check path.
-        expected_completed = (str(report.get("status", "")).lower() == "completed"
-                              and not report.get("timed_out") and not report.get("completed_after_deadline"))
-        if raw_checks["completed"] != expected_completed:
-            raise ValueError(f"{receipt_file}:{number}: checks.completed contradicts response report "
-                             f"(status={report.get('status')!r})")
-        # Round-2 review P2-1b (anti-stripping): the receipt must still carry
-        # every check the grader writes for this scenario/turn, including the
-        # ones recomputed only by the grader (answered, no_files, ...). This
-        # auditor re-derives only a subset; a stripped receipt must not narrow
-        # the graded surface by deleting keys.
-        missing_checks = [name for name in expected_check_names(scenario, turn)
-                          if name not in raw_checks]
-        if missing_checks:
-            raise ValueError(f"{receipt_file}:{number}: receipt row checks missing expected keys "
-                             f"for scenario {scenario!r} turn {turn}: {missing_checks}")
+        # Skipped-turn records are admitted by their status, not by
+        # checks.completed: when a turn's dependency session did not run, the
+        # suite writer emits status=dependency_not_run with only
+        # dependency_session_available=false and no completed key (the current
+        # and the historical writer shape are identical). Requiring completed
+        # here rejected exactly those records and aborted the batch after
+        # earlier rows had already been emitted.
+        skipped_turn = row.get("status") == "dependency_not_run"
+        if skipped_turn:
+            # A record that claims the turn never ran must carry the
+            # dependency check false. Grader-only check values are carried
+            # through verbatim, so a missing or true value could otherwise
+            # let a fabricated skipped row recompute to a pass from its own
+            # claims; false keeps every skipped record a failed row.
+            if raw_checks.get("dependency_session_available") is not False:
+                raise ValueError(f"{receipt_file}:{number}: dependency_not_run receipt row checks "
+                                 f"must carry dependency_session_available=false")
+        else:
+            if "completed" not in raw_checks:
+                # Empty or key-deleted checks must not launder a failed receipt
+                # into a recomputed pass: completed is the one universally present
+                # essential check across every historical scenario shape.
+                raise ValueError(f"{receipt_file}:{number}: receipt row checks missing essential completed check")
+            # Round-2 review P2-1a: completed is recomputed from the response
+            # report that was already read above (same formula as the suite
+            # grader's checks_for), so a receipt cannot claim completed=True over
+            # an on-disk host_timeout/host_error report. A missing response file
+            # yields report={} and expects completed=False, consistently with the
+            # tool-check path.
+            expected_completed = (str(report.get("status", "")).lower() == "completed"
+                                  and not report.get("timed_out") and not report.get("completed_after_deadline"))
+            if raw_checks["completed"] != expected_completed:
+                raise ValueError(f"{receipt_file}:{number}: checks.completed contradicts response report "
+                                 f"(status={report.get('status')!r})")
+            # Round-2 review P2-1b (anti-stripping): the receipt must still carry
+            # every check the grader writes for this scenario/turn, including the
+            # ones recomputed only by the grader (answered, no_files, ...). This
+            # auditor re-derives only a subset; a stripped receipt must not narrow
+            # the graded surface by deleting keys. Skipped-turn records above are
+            # the one status-admitted exception: they never ran, so the graded
+            # surface collapses to the dependency check itself.
+            missing_checks = [name for name in expected_check_names(scenario, turn)
+                              if name not in raw_checks]
+            if missing_checks:
+                raise ValueError(f"{receipt_file}:{number}: receipt row checks missing expected keys "
+                                 f"for scenario {scenario!r} turn {turn}: {missing_checks}")
         checks = dict(raw_checks)
         checks["turn_trace_available"] = bool(blocks)
         case = scenario
