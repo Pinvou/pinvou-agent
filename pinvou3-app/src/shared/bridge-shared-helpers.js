@@ -6936,6 +6936,35 @@
     return (Number(right.attempt) || 0) >= (Number(left.attempt) || 0);
   }
 
+  // Retry-deadline reader mirroring numericRetryAt in model-recovery.js:
+  // null for missing/empty/non-numeric deadlines. A missing deadline carries
+  // no ordering evidence (pinned fixtures legitimately have receipts without
+  // next_retry_at_ms), so callers must not fail closed on it.
+  function numericRetryAt(receipt) {
+    if (!receipt || receipt.next_retry_at_ms == null || receipt.next_retry_at_ms === '') return null;
+    const value = Number(receipt.next_retry_at_ms);
+    return Number.isFinite(value) ? value : null;
+  }
+
+  // Same-wait guard for the op-less cached-wins collapse in the dedupe below:
+  // attempt progression WITHIN one wait moves the retry deadline monotonically
+  // forward, so the persisted row can only be an earlier attempt of the
+  // cached card's wait when its deadline is not later than the cached one.
+  // Without the gate a stale cached card at an old wait's ceiling (attempt
+  // 5/5, expired deadline) absorbs a NEW distinct wait's attempt-1 row
+  // (future deadline), grafts the new turn id onto itself, and freezes at
+  // 5/5 for the entire new wait — the new wait's later upserts are rejected
+  // as regressive. Missing/degenerate deadlines on either side keep
+  // continuity (see numericRetryAt above). Applies ONLY where cached wins:
+  // a persisted-newer collapse already keeps the authoritative timeline row,
+  // and strict-identity pairs prove the same lineage outright.
+  function hasRetryDeadlineContinuity(cached, persisted) {
+    const cachedRetryAt = numericRetryAt(cached);
+    const persistedRetryAt = numericRetryAt(persisted);
+    if (cachedRetryAt == null || persistedRetryAt == null) return true;
+    return persistedRetryAt <= cachedRetryAt;
+  }
+
   // Shared by web+tauriSessions: cached-live vs persisted-reconstruction
   // recovery-notice dedupe for the cold-reopen/cached-restore path. ONE body
   // in the shared base prevents the drift that let attempt progression render
@@ -6957,9 +6986,16 @@
         if (!existing || !left || !right) continue;
         // Same-wait pair (strict identity, or the op-less foreground fallback
         // when no identity matches — see isOpLessForegroundPair): select by
-        // freshness with the shared policy above.
-        if (isStrictDuplicateRecoveryPair(existing, item, helper)
-            || isOpLessForegroundPair(left, right)) {
+        // freshness with the shared policy above. The op-less fallback must
+        // also pass the deadline-continuity gate when cached would win
+        // (hasRetryDeadlineContinuity): the ceiling-only op-less identity
+        // cannot tell a same-wait lag from a NEW wait restarting at attempt 1.
+        // Strict pairs keep the plain freshness policy — their shared
+        // identity already proves the same lineage.
+        const opLessPair = isOpLessForegroundPair(left, right)
+          && (isNewerPersistedRecoveryReceipt(left, right)
+              || hasRetryDeadlineContinuity(left, right));
+        if (isStrictDuplicateRecoveryPair(existing, item, helper) || opLessPair) {
           duplicateAt = index;
           keepPersisted = isNewerPersistedRecoveryReceipt(left, right);
           if (!keepPersisted && item.recoveryTurnId) {
