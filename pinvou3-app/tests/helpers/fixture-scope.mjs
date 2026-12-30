@@ -44,10 +44,18 @@ function acquireClaim(ledger, id, idKey, owner) {
   const directory = path.join(CLAIMS_ROOT, createHash('sha256').update(ledger).digest('hex'));
   const claim = path.join(directory, `${createHash('sha256').update(idKey).digest('hex')}.claim`);
   // Retrying ENOENT covers a concurrent last-claim release removing the empty
-  // per-ledger directory between mkdirSync and openSync.
+  // per-ledger directory between mkdirSync and openSync — including between
+  // mkdirSync and the lstatSync below, where the same interleaving used to
+  // escape the retry and fail the registration outright (review P2).
   for (let attempt = 0; attempt < 4; attempt += 1) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const info = fs.lstatSync(directory);
+    let info;
+    try {
+      info = fs.lstatSync(directory);
+    } catch (error) {
+      if (error?.code === 'ENOENT' && attempt < 3) continue;
+      throw error;
+    }
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`fixture claim directory is not a plain directory: ${directory}`);
     let descriptor;
     try {

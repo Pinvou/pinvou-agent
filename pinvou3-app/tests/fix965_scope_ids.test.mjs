@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { FixtureScope, ownedDirectory } from './helpers/fixture-scope.mjs';
 
@@ -262,4 +263,98 @@ test('ownedDirectory rejects traversal labels, wraps lstat errors with the varia
     if (previous === undefined) delete process.env.PINVOU_CI_FIXTURE_ROOT;
     else process.env.PINVOU_CI_FIXTURE_ROOT = previous;
   }
+});
+
+// Round-6 review P2: one worker's releaseId() can remove the empty per-ledger
+// claims directory between another worker's mkdirSync and lstatSync. The
+// bounded ENOENT retry used to cover only openSync, so that interleaving
+// failed the whole registration. The tests below reproduce the interleaving
+// deterministically and pin that the other claim-directory guards survive.
+function claimsDirectoryFor(ledger) {
+  const canonical = fs.realpathSync(ledger);
+  return path.join(os.tmpdir(), 'pinvou-fixture-claims', createHash('sha256').update(canonical).digest('hex'));
+}
+
+function enoent(syscall, target) {
+  const error = new Error(`${syscall}: no such file or directory, ${syscall} '${target}'`);
+  error.code = 'ENOENT';
+  error.errno = -2;
+  error.syscall = syscall;
+  error.path = target;
+  return error;
+}
+
+test('a concurrent last-claim release between mkdirSync and the directory check retries instead of failing registration', t => {
+  const root = makeRoot(t);
+  const ledger = path.join(root, 'ledger');
+  fs.mkdirSync(ledger);
+  const scope = new FixtureScope({ ledger });
+  const claimsDirectory = claimsDirectoryFor(ledger);
+
+  const realLstatSync = fs.lstatSync;
+  let injected = 0;
+  try {
+    fs.lstatSync = (target, options) => {
+      if (injected === 0 && target === claimsDirectory) {
+        // Simulate the other worker's rmdirSync landing exactly here.
+        injected += 1;
+        throw enoent('lstat', target);
+      }
+      return realLstatSync(target, options);
+    };
+    const release = scope.register({ kind: 'probe', id: 'race-winner', close() {}, remove() {} });
+    assert.equal(injected, 1, 'the controlled interleaving must have been exercised exactly once');
+    fs.lstatSync = realLstatSync;
+    return release().then(() => {
+      const receipt = JSON.parse(fs.readFileSync(path.join(ledger, 'race-winner.json'), 'utf8'));
+      assert.equal(receipt.state, 'released',
+        'the registration must survive the interleaving and release cleanly');
+    });
+  } finally {
+    fs.lstatSync = realLstatSync;
+  }
+});
+
+test('persistent claim-directory disappearance still fails after the bounded retries', t => {
+  const root = makeRoot(t);
+  const ledger = path.join(root, 'ledger');
+  fs.mkdirSync(ledger);
+  const scope = new FixtureScope({ ledger });
+  const claimsDirectory = claimsDirectoryFor(ledger);
+
+  const realLstatSync = fs.lstatSync;
+  let injected = 0;
+  try {
+    fs.lstatSync = (target, options) => {
+      if (target === claimsDirectory) {
+        injected += 1;
+        throw enoent('lstat', target);
+      }
+      return realLstatSync(target, options);
+    };
+    assert.throws(() => scope.register({ kind: 'probe', id: 'race-loser', close() {} }),
+      error => error?.code === 'ENOENT',
+      'an unresolvable claim directory must surface its ENOENT, not a masked success');
+    assert.ok(injected >= 2 && injected <= 4, `the directory check must stay inside the bounded retry loop (saw ${injected} attempts)`);
+  } finally {
+    fs.lstatSync = realLstatSync;
+  }
+});
+
+test('a symbolic-link claim directory is still rejected while the retry covers ENOENT', t => {
+  const root = makeRoot(t);
+  const ledger = path.join(root, 'ledger');
+  fs.mkdirSync(ledger);
+  const scope = new FixtureScope({ ledger });
+  const claimsDirectory = claimsDirectoryFor(ledger);
+  const outside = path.join(root, 'outside-claims');
+  fs.mkdirSync(outside);
+  fs.mkdirSync(path.dirname(claimsDirectory), { recursive: true });
+  fs.symlinkSync(outside, claimsDirectory, process.platform === 'win32' ? 'junction' : 'dir');
+  t.after(() => fs.rmSync(path.dirname(claimsDirectory), { recursive: true, force: true }));
+
+  assert.throws(() => scope.register({ kind: 'probe', id: 'symlinked-claims', close() {} }),
+    /fixture claim directory is not a plain directory/u,
+    'the identity guard must keep rejecting non-plain claim directories');
+  assert.equal(fs.readdirSync(outside).length, 0, 'no claim file escaped into the symlink target');
 });

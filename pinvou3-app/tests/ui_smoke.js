@@ -2840,4 +2840,19 @@ async function expand(page) {
   await fixtureScope.close();
   process.exit(failed ? 1 : 0);
 // eslint-disable-next-line unicorn/prefer-top-level-await -- existing async main() structure of the smoke script
-})().catch(e => { console.error('FATAL', e.message); process.exit(1); });
+})().catch(async e => {
+  console.error('FATAL', e.message);
+  // startUiTestServer has already filed a registered http receipt into the CI
+  // ledger before the browser launch could fail. Exiting without close() used
+  // to leave that receipt registered, so the ledger gate failed the job even
+  // when the runner's one retry released only its own receipts. Await the
+  // teardown on the error path; a teardown that cannot confirm its resources
+  // keeps them blocking on purpose.
+  try {
+    const { fixtureScope } = await import('./helpers/fixture-scope.mjs');
+    await fixtureScope.close();
+  } catch (teardownError) {
+    console.error('fixture teardown after the failure failed; unconfirmed receipts stay blocking', teardownError);
+  }
+  process.exit(1);
+});
