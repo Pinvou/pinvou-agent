@@ -517,15 +517,20 @@ def run_randomized_oracle(root, runner, module, function, sample, reference,
     results with its own reference implementation and reconciles every entry.
     Each run carries a fresh capability secret on the child's stdin FIRST
     LINE (never argv or /proc/self/cmdline); the child program reads it
-    before the graded module is imported — so an import-time forgery can no
-    longer read it back — and binds it into every marker line; the parent
-    rejects markers whose secret differs. A pre-written import-time
-    os._exit(0)/forged report therefore fails reconciliation without
-    implementing the contract; the residual is the documented
-    same-interpreter class (the module sees the raw calls in its own argv
-    and can introspect the running __main__ frame to recover the secret) —
-    the salt protocol raises the bar from trivial forgery to that residual
-    class, not to perfection. When runner is None, the sandboxed
+    before the graded module is imported and binds it into every marker
+    line; the parent rejects markers whose secret differs. The stdin
+    channel protects the marker format — a forgery that never sees the
+    stdin line cannot emit a salt-valid marker — but it does NOT keep the
+    secret unreadable at import time: any module executed in this same
+    interpreter can read it then via sys.modules['__main__']._salt (or a
+    frame walk), so a pre-written import-time forgery CAN recover the
+    secret. A salt-ignorant import-time os._exit(0)/forged report
+    therefore fails reconciliation without implementing the contract; the
+    residual is the documented same-interpreter trust boundary (the
+    module sees the raw calls in its own argv and can read the secret at
+    any execution point, import included) — the salt protocol raises the
+    bar from trivial forgery to that residual class, not to perfection.
+    When runner is None, the sandboxed
     VerifierSubprocess runs the model code and never falls back to
     unsandboxed host subprocess (missing bwrap fails closed with False).
     """
@@ -553,8 +558,11 @@ _dumps = json.dumps
 _loads = json.loads
 _stdout = sys.stdout
 # Per-run capability secret: consumed from stdin BEFORE the graded module is
-# imported, so an import-time forgery cannot read it back, and bound into
-# every marker line (same protocol as the unittest verifier child).
+# imported and bound into every marker line (same protocol as the unittest
+# verifier child). The stdin channel defeats salt-ignorant forgeries only:
+# code executed in this interpreter — at import time too — can still read
+# the secret via sys.modules['__main__']._salt or a frame walk; that
+# same-interpreter trust boundary is disclosed in run_randomized_oracle.
 _salt = _loads(sys.stdin.readline())["salt"]
 module_name, function_name, raw_calls = sys.argv[1:]
 calls = _loads(raw_calls)
