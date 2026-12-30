@@ -35,6 +35,13 @@ OVERLOAD_RESPONSE = (b"HTTP/1.1 503 Service Unavailable\r\n"
 MAX_OVERLOAD_DRAIN_WORKERS = 4
 HEADER_READ_DEADLINE_SECONDS = 15
 IDLE_KEEPALIVE_TIMEOUT_SECONDS = 120
+# Header-block caps enforced while parsing, pre-auth: the 15s header deadline
+# bounds read time, not the memory already retained for lines read into the
+# email parser (a flood of header lines within the window accumulates it all
+# before the deadline closes the connection). The request line itself stays
+# stdlib-capped (a 414 above 64 KiB).
+MAX_HEADER_BYTES = 64 * 1024
+MAX_HEADER_LINES = 100
 PUBLIC_PARAMETERS = frozenset({
     "model", "stream", "temperature", "top_p", "top_k", "max_tokens",
     "max_completion_tokens", "reasoning_effort", "thinking", "enable_thinking",
@@ -151,6 +158,13 @@ class BoundedThreadingMixIn:
             self._handler_slots.release()
 
 
+class _HeaderLimitExceeded(Exception):
+    """Raised while parsing request headers past MAX_HEADER_BYTES/LINES.
+
+    Handler.handle_one_request converts this into a fast 431 before auth,
+    forwarding, or the wall-clock header deadline can spend more memory."""
+
+
 class _HeaderDeadlineStream:
     """File-like wrapper enforcing a wall-clock deadline across header reads.
 
@@ -166,12 +180,16 @@ class _HeaderDeadlineStream:
         self._raw = raw
         self._buffer = bytearray()
         self._deadline = None
+        self._header_lines = 0
+        self._header_bytes = 0
 
     def has_buffered_data(self):
         return bool(self._buffer)
 
     def begin_headers(self, budget_seconds):
         self._deadline = time.monotonic() + budget_seconds
+        self._header_lines = 0
+        self._header_bytes = 0
 
     def end_headers(self):
         self._deadline = None
@@ -218,7 +236,30 @@ class _HeaderDeadlineStream:
             self._buffer.extend(chunk)
         data = bytes(self._buffer[:end])
         del self._buffer[:end]
+        if self._deadline is not None:
+            self._account_header_line(data)
         return data
+
+    def _account_header_line(self, data):
+        """Count header-block lines/bytes and fail fast past the caps.
+
+        The monotonic deadline bounds read time, not the memory the parser
+        retains for lines already read, so every header-phase line is
+        accounted here. The first line is the request line: the stdlib
+        already caps its length (414 above 64 KiB) and that mapping must
+        stay a 414, not a header-cap 431. The terminating blank line ends
+        parsing and is not a flood line; its two bytes stay uncounted."""
+        if data in (b"\r\n", b"\n", b""):
+            return
+        if not self._header_lines:
+            self._header_lines = 1
+            return
+        self._header_lines += 1
+        self._header_bytes += len(data)
+        if self._header_lines > MAX_HEADER_LINES:
+            raise _HeaderLimitExceeded("request header line count exceeded")
+        if self._header_bytes > MAX_HEADER_BYTES:
+            raise _HeaderLimitExceeded("request header size exceeded")
 
     def read1(self, size=-1):
         if self._buffer:
@@ -411,6 +452,12 @@ class ModelProxy:
                 try:
                     super().handle_one_request()
                     self._served_requests += 1
+                except _HeaderLimitExceeded:
+                    # Parsing-stage flood rejection, pre-auth: stdlib
+                    # parse_request only maps http.client exceptions, so the
+                    # wrapper's own caps are converted here. reject() drains
+                    # the unread flood bytes before the close.
+                    self.reject(431)
                 finally:
                     self._header_stream.end_headers()
                     try:
