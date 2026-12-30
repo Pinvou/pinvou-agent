@@ -357,11 +357,15 @@ class ExtraApiCompletionTests(unittest.TestCase):
                              {"signature_preserved": False, "keyword_calls_correct": False})
 
     def test_forged_markers_cannot_know_secret_expected_outputs(self):
-        # Two independent gates reject this pre-written import-time forgery:
-        # its marker lines carry no salt binding (the child program consumes
-        # the per-run stdin secret BEFORE the module executes, so a forged
-        # report cannot know it), and the expected outputs stay in the parent
-        # (this fixture guesses them, proving the guess is what was required).
+        # The child program consumes the per-run stdin secret BEFORE the
+        # module executes, so this pre-written import-time forgery cannot
+        # bind its marker lines to the salt: the parent rejects the first
+        # salt-less line during parsing, before any value reconciliation runs.
+        # (Pre-salt this same fixture was rejected by marker-count pollution —
+        # its forged lines inflated the entry list beyond 1 + len(calls) —
+        # not by its guessed `actual: 0` values; the fixture that actually
+        # discriminates the secret-expected-outputs channel, by recomputing
+        # correct values from argv, lives in test_prompt_eval_extra_api.)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "calculator.py"
             path.write_text(FORGING_API)
