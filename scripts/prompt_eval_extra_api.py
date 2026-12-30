@@ -137,13 +137,21 @@ def _ast_signature_ok(source, function, parameters, root=None):
     Round-r2 P2-4 binding check: beyond the plain-signature comparison, the
     check rejects any module-level REBINDING of the graded name after its
     final def (assignment/annotated/augmented targets, import-as and
-    with-as/for/except bindings, nested def/class of the name) and requires
-    that final def to also be the FINAL module-level statement that mentions
-    the name — except for an inert `if __name__ == "__main__":` guard, which
-    never executes in the verifier child (runpy.run_path runs the module
-    under '<run_path>') and never on import, so an honest self-test guard
-    keeps passing while a stub def followed by a name-touching import-time
-    forgery fails the check.
+    with-as/for/except bindings, nested def/class of the name — at any
+    statement depth, so a class attribute or a nested def of the name is
+    still caught). The tail scan additionally rejects IMPORT-TIME-
+    EXECUTABLE mentions: a module-level statement after the final def that
+    uses/calls the graded name is exactly the stub-def import-time forgery
+    shape — except for an inert `if __name__ == "__main__":` guard, whose
+    body is unreached at import and in the verifier child (runpy.run_path
+    runs the module under '<run_path>') unless the module rebinds
+    `__name__` first (the disclosed same-interpreter residual class, where
+    forged entries still need the stdin salt or the __main__ frame). Names
+    merely referenced inside helper def/class bodies defined after the
+    graded def are honest: their loads cannot rebind the vouched binding
+    and call only the def this check just inspected (round-r6 P2-2 — the
+    previous final-mention rule false-failed helper/class layouts, feeding
+    passed=False into graded receipts).
 
     When root is supplied (the graded production path), the source is read
     through the same trusted-size capped reader as every other model-writable
@@ -194,11 +202,14 @@ def _ast_signature_ok(source, function, parameters, root=None):
         return False
 
     def _inert_main_guard(node):
-        # Exactly `if __name__ == "__main__": <body>` with no else clause:
-        # the body cannot execute in the verifier child (runpy.run_path uses
-        # '<run_path>') nor on import, so references inside it are inert.
-        # Anything else (an inequality test, a non-"__main__" constant, or a
-        # non-empty else that DOES run in the child) is not exempt.
+        # Exactly `if __name__ == "__main__": <body>` with no else clause.
+        # The body is unreached at import and in the verifier child
+        # (runpy.run_path uses '<run_path>') UNLESS the module rebinds
+        # `__name__` first — a rebinding module is the disclosed
+        # same-interpreter residual class, and even then its forged entries
+        # still need the stdin salt or the __main__ frame. Anything else
+        # (an inequality test, a non-"__main__" constant, or a non-empty
+        # else that DOES run in the child) is not exempt.
         if not isinstance(node, ast.If) or node.orelse or not isinstance(node.test, ast.Compare):
             return False
         compare = node.test
@@ -233,10 +244,17 @@ def _ast_signature_ok(source, function, parameters, root=None):
             # signature the child reports no longer belongs to the plain def
             # this check just vouched for.
             return False
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                  ast.ClassDef)):
+            # Helper def/class layouts: loads merely nested in their bodies
+            # cannot rebind the vouched binding and only call the graded def
+            # itself, so they are honest mentions (round-r6 P2-2); any
+            # rebinding inside them was caught by the scan above.
+            continue
         if _mentions_name(statement) and not _inert_main_guard(statement):
-            # The graded def must be the final module-level statement that
-            # mentions the name; an unguarded import-time block that touches
-            # the name after the def is exactly the stub-def forgery shape.
+            # Import-time-executable tail statement mentioning the graded
+            # name: an unguarded module-level use/call of the name after
+            # the def is exactly the stub-def import-time forgery shape.
             return False
     return True
 
@@ -283,8 +301,9 @@ def check(source, function, root=None):
     own reference values. A module that exits early or omits calls fails
     both flags regardless. The runtime signature claim is additionally
     cross-checked against the source AST, which the module process cannot
-    rewrite: post-def rebinding of the graded name and a final def that is
-    not the final name-mentioning statement both fail the check. Per-key
+    rewrite: post-def rebinding of the graded name, and import-time-
+    executable post-def mentions of it (references merely nested in helper
+    def/class bodies stay honest), both fail the check. Per-key
     verdicts survive a complete but failing report so diagnostics keep
     their old granularity."""
     if function not in CONTRACTS:

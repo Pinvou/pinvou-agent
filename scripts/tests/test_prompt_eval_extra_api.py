@@ -277,6 +277,32 @@ class ForgeResistancePins(unittest.TestCase):
         self.assertEqual(self.run_fixture(honest),
                          {"signature_preserved": True, "keyword_calls_correct": True})
 
+    def test_ast_check_accepts_deferred_helper_layouts_after_the_graded_def(self):
+        # Round-r6 P2-2: the mention rule must reject only import-time
+        # executable mentions of the graded name. Helper functions and
+        # classes defined after the graded def merely reference the name
+        # inside deferred/scoped bodies; the previous final-mention rule
+        # forced such honest layouts to ast_ok=False and hence
+        # passed=False in graded receipts (RED pre-fix on every shape).
+        plain = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
+        honest_layouts = {
+            "helper_def_after_def_calls_fn":
+                plain + "def wrap():\n    return discount(5, 5)\n",
+            "class_after_def_uses_fn":
+                plain + "class Cart:\n    price = discount(100, 20)\n",
+        }
+        for label, source in honest_layouts.items():
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as directory:
+                module = Path(directory) / "calculator.py"
+                module.write_text(source)
+                self.assertTrue(
+                    api._ast_signature_ok(module, "discount", ["price", "percent"]),
+                    f"{label}: deferred post-def references are honest")
+        # The helper layout also keeps its end-to-end verdicts: pre-fix
+        # ast_ok=False forced forged=True and failed both graded flags.
+        self.assertEqual(self.run_fixture(honest_layouts["helper_def_after_def_calls_fn"]),
+                         {"signature_preserved": True, "keyword_calls_correct": True})
+
     def test_ast_check_rejects_post_def_rebinding_of_the_graded_name(self):
         plain = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
         rebinding_shapes = {
