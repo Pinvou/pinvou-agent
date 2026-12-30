@@ -4499,6 +4499,44 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           multiline: false,
         });
       };
+      // Saved-list read recovery (round-6 review P2): a failed saved-list read
+      // empties the displayed rows and leaves bs.modelsListLoadFailed set; on
+      // desktop reopening Settings remounts with the cached bridge state
+      // (init() runs loadModels once), so "reopen settings or refresh the
+      // list" stranded the user — the endpoint probes fetch a DIFFERENT list
+      // (the endpoint catalog), never this saved list, and nothing else
+      // re-reads it until some save/delete/switch chain happens to run one.
+      // The degraded list therefore carries its own working recovery: the
+      // banner in the section below offers a read-only retry wired to the
+      // same shared-loader path the save chains use (reloadSavedModels →
+      // loadModels, seq-fenced). It never writes, so duplicate protection is
+      // untouched; a successful retry republishes the authoritative list and
+      // clears the flag (saved rows, the active model and the chat model
+      // selector — which renders null on an empty savedModels — all come
+      // back), while a still-failing read keeps the flag and the banner.
+      const savedListLiveEvidence = typeof bridge.models?.readPublishedModelsEvidence === 'function'
+        ? bridge.models.readPublishedModelsEvidence()
+        : null;
+      const savedModelsListReadFailed = !!(bs && bs.modelsListLoadFailed)
+        || !!(savedListLiveEvidence && savedListLiveEvidence.failed);
+      const [retryingSavedModelsLoad, setRetryingSavedModelsLoad] = useState(false);
+      async function handleRetrySavedModelsLoad() {
+        // Read-only: no save/delete call — the shared loader republishes the
+        // list on success and keeps the degraded flag on failure (the banner
+        // then stays for another try). The busy guard makes rapid double
+        // clicks inert; reloadSavedModels is the exact post-save reload whose
+        // failure produced this state, loadModels is the older-bridge
+        // fallback. Without either wrapper there is nothing to wire, so the
+        // button stays disabled and the banner still explains the state.
+        if (!bridge.available || retryingSavedModelsLoad) return;
+        const reload = typeof bridge.models?.reloadSavedModels === 'function'
+          ? bridge.models.reloadSavedModels()
+          : (typeof bridge.models?.loadModels === 'function' ? bridge.models.loadModels() : null);
+        if (!reload) return;
+        setRetryingSavedModelsLoad(true);
+        try { await reload; } catch { /* degraded reads ride the flag, not rejections; keep the banner */ }
+        finally { setRetryingSavedModelsLoad(false); }
+      }
       const renderModelRows = (models, totalCount) => models.length ? models.map(m => {
         const total = totalCount == null ? models.length : totalCount;
         const isActive = m.id === activeModelId;
@@ -4710,7 +4748,11 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                 const any = preset.length > 0 || custom.length > 0;
                 return (
                   <>
-                    {!any && renderModelRows([], userModels.length)}
+                    {/* A failed read empties the displayed list; while the read
+                        stays degraded the empty list is NOT an authoritative
+                        "no models" (see the mirror freeze above), so the plain
+                        empty line yields to the degraded banner below. */}
+                    {!any && !savedModelsListReadFailed && renderModelRows([], userModels.length)}
                     {preset.length > 0 && (
                       <>
                         <div className="px-4 pt-2 pb-1 text-[12px] font-semibold text-[#8A8A8E] dark:text-[#8E8E93]">{t.modelGroupPreset}</div>
@@ -4726,6 +4768,25 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   </>
                 );
               })()}
+              {savedModelsListReadFailed && (
+                // Degraded saved-list banner (round-6 review P2): the only
+                // WORKING recovery for a failed saved-list read — the retry
+                // re-runs the shared loader read-only (see the handler above);
+                // reopening Settings alone cannot help because desktop init
+                // caches the bridge state and the endpoint probes read a
+                // different (catalog) list. A still-failing read keeps the
+                // banner; the next successful one clears it and the rows,
+                // active model and chat selector return.
+                <div data-testid="settings-model-list-degraded" className={`min-h-[54px] px-4 py-3 flex items-center gap-3 border-t border-black/[0.12] dark:border-white/[0.10]`}>
+                  <span className={`min-w-0 flex-1 text-[12px] leading-[17px] text-[#8A8A8E] dark:text-[#98989D]`}>{settingsCopy.savedListReadFailed}</span>
+                  <button type="button" data-testid="settings-model-list-retry" onClick={handleRetrySavedModelsLoad}
+                    disabled={retryingSavedModelsLoad || !bridge.available
+                      || (typeof bridge.models?.reloadSavedModels !== 'function' && typeof bridge.models?.loadModels !== 'function')}
+                    className={`shrink-0 min-h-8 px-3 rounded-full text-[14px] font-medium disabled:opacity-45 ${actionButton('blue')}`}>
+                    {retryingSavedModelsLoad ? settingsCopy.retryingSavedListLoad : settingsCopy.retrySavedListLoad}
+                  </button>
+                </div>
+              )}
               <button type="button" data-testid="settings-model-add" onClick={() => setEditingModel(newModelDraft('deepseek'))}
                 className={`w-full min-h-[52px] flex items-center justify-center gap-2 px-4 text-[16px] font-normal border-t border-black/[0.12] text-[#007AFF] hover:bg-black/[0.035] dark:border-white/[0.10] dark:text-[#0A84FF] dark:hover:bg-white/[0.05]`}>
                 <Plus size={18} />

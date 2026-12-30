@@ -951,6 +951,61 @@ assert.match(
   /grantBatchClosingFloor\(closing\.seq\);[\s\S]{0,1800}if \(rowFailures\.length > 0\) \{[\s\S]{0,1800}setEndpointAddResult\(\{[\s\S]{0,300}addedCountPartial\(added,[\s\S]{0,300}\}\);\s*return;\s*\}\s*if \(reloadFailure != null\) \{[\s\S]{0,800}addedCountReloadFailed\(\s*added,[\s\S]{0,300}\}\);\s*setEndpointPickerOpen\(false\);\s*return;\s*\}\s*(?:\/\/[^\n]*\n\s*)*setEndpointAddResult\(\{ ok: true, text: settingsCopy\.addedCount\(added\), addedCount: added \}\);/,
   'the batch closing reload grants the absence floor ONLY through the accepted-read evidence gate (round-35 review P2 / round-36 J P3), and a per-row refusal must surface a PARTIAL result (landed prefix kept, picker kept open) instead of aborting the batch or reporting full success; a closing-reload failure folds into the partial reasons rather than losing the landed count, and a RELOAD-ONLY failure (every row landed, closing refresh failed) must NOT rethrow into the generic catch — it keeps the landed count and reports the refresh problem as its own distinct message (round-38 finding 9)',
 );
+// Round-6 review P2 (saved-list recovery): the reload-failed notice routes to
+// the retry action, and the degraded saved list carries a WORKING read-only
+// retry wired to the shared loader path (⑦.10 executes the full flow).
+assert.match(
+  settingsViewSource,
+  /const savedModelsListReadFailed = !!\(bs && bs\.modelsListLoadFailed\)\s*\|\| !!\(savedListLiveEvidence && savedListLiveEvidence\.failed\);/,
+  'the models section must derive the degraded state from the same failed-read scope as the notice and the mirror freeze (props flag OR live published evidence, ⑦.10)',
+);
+assert.match(
+  settingsViewSource,
+  /!any && !savedModelsListReadFailed && renderModelRows\(\[\], userModels\.length\)/,
+  'the misleading plain "no models" empty line must yield to the degraded banner while the saved-list read is failed (round-6 review P2: the empty list is not an authoritative result)',
+);
+assert.match(
+  settingsViewSource,
+  /savedModelsListReadFailed && \(\s*(?:\/\/[^\n]*\n\s*)*<div data-testid="settings-model-list-degraded"/,
+  'the degraded saved list must carry its own banner row (round-6 review P2: reopening Settings cannot recover it — desktop init caches the bridge state and the endpoint probes read a different list)',
+);
+assert.match(
+  settingsViewSource,
+  /data-testid="settings-model-list-retry"[\s\S]{0,400}onClick=\{handleRetrySavedModelsLoad\}/,
+  'the degraded banner must offer the retry action (the displayed action the notice copy routes to; ⑦.10 follows it)',
+);
+assert.match(
+  settingsViewSource,
+  /const reload = typeof bridge\.models\?\.reloadSavedModels === 'function'\s*\?\s*bridge\.models\.reloadSavedModels\(\)\s*:\s*\(typeof bridge\.models\?\.loadModels === 'function' \? bridge\.models\.loadModels\(\) : null\);[\s\S]{0,600}await reload;/,
+  'the retry must reuse the shared loader path (reloadSavedModels → loadModels, the exact reload whose failure produced the state) and stay READ-ONLY — no save/delete call, so duplicate protection is untouched; a busy guard makes rapid clicks inert',
+);
+{
+  const retryNeedles = ['重试', 'Retry', '再試行'];
+  const staleNeedles = ['重新打开设置', 'Reopen settings', '設定を開き直す'];
+  settingsI18nSources.forEach((settingsI18nSource, localeIndex) => {
+    const noticeLine = settingsI18nSource.split('\n').find(row => row.includes('addedCountReloadFailed:'));
+    assert.ok(noticeLine, 'each locale must define addedCountReloadFailed');
+    assert.ok(
+      noticeLine.includes(retryNeedles[localeIndex]),
+      'the reload-failed copy must route to the WORKING retry action in every locale (round-6 review P2; zh/en/ja)',
+    );
+    assert.ok(
+      !staleNeedles.some(needle => noticeLine.includes(needle)),
+      'the reload-failed copy must not send the user back to the ineffective reopen-or-refresh advice',
+    );
+    for (const copyKey of ['savedListReadFailed:', 'retrySavedListLoad:', 'retryingSavedListLoad:']) {
+      assert.ok(
+        settingsI18nSource.includes(copyKey),
+        `each locale must define ${copyKey.replace(':', '')} (the degraded-banner text and retry action copy)`,
+      );
+    }
+  });
+}
+assert.match(
+  readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'composer-shared.jsx'), 'utf8'),
+  /if \(!savedModels\.length\) return null;[\s\S]{0,1200}data-testid="composer-model-selector"/,
+  'the chat model selector must carry a stable testid so the smoke can pin its empty-list null gate (⑦.10: it hides while the saved list is empty and returns with the rows after the retry)',
+);
 assert.match(
   settingsViewSource,
   /const evidenceNow = readPublishedEvidence\(\);\s*\n\s*if \(evidenceNow && evidenceNow\.seq != null\) closing\.seq = evidenceNow\.seq;/,
@@ -2197,6 +2252,18 @@ function injectSource() {
                 status: 'ready',
                 model: 'stale-twin-b',
                 models: ['stale-twin-b'],
+                max_model_len: 8192,
+              },
+            ],
+            // ⑦.10 已保存列表恢复场景的隔离名册:仅在 ⑦.10 使用(单行唯一模型)。
+            8300: [
+              {
+                provider: 'vllm',
+                label: 'vLLM',
+                base_url: 'http://127.0.0.1:8300/v1',
+                status: 'ready',
+                model: 'reload-twin-9',
+                models: ['reload-twin-9'],
                 max_model_len: 8192,
               },
             ],
@@ -5472,6 +5539,118 @@ async function modalWidth(page, headingText) {
   await sleep(200);
   await page.evaluate(() => document.querySelector('[data-testid="model-form-cancel"]')?.click());
   await sleep(200);
+
+  // ===== ⑦.10 round-6 review P2 (saved-list recovery): the reload-failed
+  // notice after a successful add must route to a WORKING action. Reopening
+  // Settings cannot help (desktop init caches the bridge state) and the
+  // endpoint probes read a different (catalog) list — so the degraded saved
+  // list itself carries a read-only retry wired to the shared loader path.
+  // The scenario: add the only model an endpoint returns, let the closing
+  // saved-list read fail once, follow the displayed action (the section's
+  // Retry button), and verify the saved row and the chat model selector come
+  // back without another save. Isolated roster 8300.=====
+  await clickExact(page, '添加模型');
+  await sleep(300);
+  await clickExact(page, '云端模型');
+  await sleep(150);
+  await clickExact(page, 'OpenAI Compatible');
+  await sleep(300);
+  await page.evaluate(() => {
+    const root = document.querySelector('[data-testid="model-form-dialog"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    const input = [...root.querySelectorAll('label')].find(node => (node.textContent || '').trim() === 'API 地址').nextElementSibling;
+    setter.call(input, 'http://127.0.0.1:8300/v1');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await page.evaluate(() => window.__SETTINGS_TEST__.setProbeEndpointListing({
+    status: 'listed',
+    models: [{ id: 'reload-twin-9' }],
+  }));
+  await clickModalExact(page, '获取模型列表');
+  await sleep(700);
+  await page.evaluate(() => window.__SETTINGS_TEST__.armListModelsFailure());
+  const retrySavesBefore = await callCount(page, 'save_model');
+  await page.evaluate(() => {
+    const dialog = document.querySelector('[data-testid="endpoint-model-picker-dialog"]');
+    const row = [...dialog.querySelectorAll('[data-testid="endpoint-model-row"]')].find(node => (node.textContent || '').includes('reload-twin-9'));
+    const button = row && row.querySelector('[data-testid="endpoint-model-row-add"]');
+    if (button && !button.disabled) button.click();
+  });
+  await sleep(1000);
+  const reloadFailLanded = await page.evaluate(() =>
+    window.__SETTINGS_TEST__.models().some(item => item.model === 'reload-twin-9' && item.base_url === 'http://127.0.0.1:8300/v1'));
+  const reloadFailNotice = await page.evaluate(() => {
+    const line = document.querySelector('[data-testid="model-form-fetch-lists-status"]');
+    const pickerNotice = document.querySelector('[data-testid="endpoint-model-add-notice"]');
+    const text = (line && line.textContent || '') + ' ' + (pickerNotice && pickerNotice.textContent || '');
+    return { shown: text.includes('刷新失败'), routesToRetry: text.includes('重试'), text };
+  });
+  await page.evaluate(() => document.querySelector('[data-testid="endpoint-model-picker-close"]')?.click());
+  await sleep(200);
+  await page.evaluate(() => document.querySelector('[data-testid="model-form-cancel"]')?.click());
+  await sleep(300);
+  // Reopened degraded list (the old advice's destination): the saved row must
+  // be MISSING from the section, the degraded banner must offer the retry,
+  // and the chat model selector (which renders null on an empty saved list)
+  // must be hidden on the chat surface.
+  const degradedSection = await page.evaluate(() => {
+    const banner = document.querySelector('[data-testid="settings-model-list-degraded"]');
+    const retry = document.querySelector('[data-testid="settings-model-list-retry"]');
+    const sectionText = banner ? banner.parentElement.textContent || '' : '';
+    return {
+      bannerShown: !!banner,
+      retryShown: !!retry,
+      retryEnabled: !!retry && retry.disabled === false,
+      rowMissing: !sectionText.includes('reload-twin-9'),
+    };
+  });
+  await page.evaluate(() => document.querySelector('[data-testid="settings-close"]').click());
+  await page.waitForFunction(() => document.querySelector('[data-testid="app-root"]')?.getAttribute('data-current-view') === 'chat', { timeout: 8000 });
+  await sleep(400);
+  const selectorHiddenWhileDegraded = await page.evaluate(() =>
+    !document.querySelector('[data-testid="composer-model-selector"]'));
+  // Follow the displayed action: back into Settings, model section, Retry.
+  await page.evaluate(() => {
+    const button = [...document.querySelectorAll('button[title="设置"]')].pop();
+    if (button) button.click();
+  });
+  await page.waitForFunction(() => document.querySelector('[data-testid="app-root"]')?.getAttribute('data-current-view') === 'settings', { timeout: 8000 });
+  await page.click('[data-testid="settings-section-model"]');
+  await sleep(400);
+  await page.evaluate(() => document.querySelector('[data-testid="settings-model-list-retry"]')?.click());
+  // The retry runs loadModels + loadSettings + loadEffectiveModelConfig (the
+  // exact reload the save chain failed to run); give the chain room to land.
+  await sleep(1200);
+  const recoveredSection = await page.evaluate(() => {
+    const banner = document.querySelector('[data-testid="settings-model-list-degraded"]');
+    const retry = document.querySelector('[data-testid="settings-model-list-retry"]');
+    const sectionText = (retry || banner) ? (retry || banner).parentElement.textContent || '' : document.body.innerText;
+    return {
+      bannerGone: !banner,
+      rowBack: sectionText.includes('reload-twin-9'),
+    };
+  });
+  await page.evaluate(() => document.querySelector('[data-testid="settings-close"]').click());
+  await page.waitForFunction(() => document.querySelector('[data-testid="app-root"]')?.getAttribute('data-current-view') === 'chat', { timeout: 8000 });
+  await sleep(400);
+  const selectorBackAfterRetry = await page.evaluate(() =>
+    !!document.querySelector('[data-testid="composer-model-selector"]'));
+  const retrySavesAfter = await callCount(page, 'save_model');
+  await page.evaluate(() => {
+    const button = [...document.querySelectorAll('button[title="设置"]')].pop();
+    if (button) button.click();
+  });
+  await page.waitForFunction(() => document.querySelector('[data-testid="app-root"]')?.getAttribute('data-current-view') === 'settings', { timeout: 8000 });
+  await page.click('[data-testid="settings-section-model"]');
+  await sleep(300);
+  rec('⑦.10 保存后列表刷新失败可经所示操作恢复:重开列表显示降级横幅+重试、行缺席、聊天选择器隐藏;点重试后行与选择器恢复且零新增保存',
+    reloadFailLanded && reloadFailNotice.shown && reloadFailNotice.routesToRetry
+      && degradedSection.bannerShown && degradedSection.retryShown && degradedSection.retryEnabled && degradedSection.rowMissing
+      && selectorHiddenWhileDegraded
+      && recoveredSection.bannerGone && recoveredSection.rowBack
+      && selectorBackAfterRetry
+      && retrySavesAfter === retrySavesBefore + 1,
+    JSON.stringify({ landed: reloadFailLanded, notice: reloadFailNotice, degraded: degradedSection, selectorHidden: selectorHiddenWhileDegraded, recovered: recoveredSection, selectorBack: selectorBackAfterRetry, savesBefore: retrySavesBefore, savesAfter: retrySavesAfter }));
 
   // ===== ⑦.9e review P2 (pre-mount boundary; two independent reviewer
   // reproductions): the failed refresh must land BEFORE Settings has ever
