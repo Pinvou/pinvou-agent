@@ -1164,5 +1164,31 @@ class ResumeResponseReaderTests(unittest.TestCase):
                         module.resume_response(prior)
 
 
+class GradeContainedCatchTupleTests(unittest.TestCase):
+    """P3-14: the community runner's grade_contained downgrade wraps
+    cases.grade, which reads model-owned shapes (receipt report fields,
+    hand-editable case.json snapshot/before). A shape-wrong value — a list
+    or scalar where a mapping is required — surfaces as TypeError
+    (subscript/iteration) or AttributeError (.get/.items() on a list);
+    those used to escape the downgrade and lose the receipt after model
+    spend, re-billing the turn on every later resume — exactly the
+    crash class the downgrade exists to contain."""
+
+    def test_grade_contained_downgrade_catches_shape_error_classes(self):
+        import ast
+        source = ast.parse((Path(__file__).resolve().parents[1]
+                            / "eval-prompt-community.py").read_text())
+        contained = [node for node in ast.walk(source)
+                     if isinstance(node, ast.ExceptHandler)
+                     and any("grade_contained" in ast.dump(statement)
+                             for statement in node.body)]
+        self.assertEqual(len(contained), 1,
+                         "exactly one grade_contained downgrade site is expected")
+        caught = {getattr(item, "id", getattr(item, "attr", None))
+                  for item in contained[0].type.elts}
+        self.assertTrue({"RecursionError", "OSError", "ValueError", "KeyError",
+                         "TypeError", "AttributeError"} <= caught, caught)
+
+
 if __name__ == "__main__":
     unittest.main()

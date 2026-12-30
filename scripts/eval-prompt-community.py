@@ -450,11 +450,15 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     try:
                         checks, dimensions = cases.grade(case, turn, root, home, grade_report,
                                                          before, snapshot, events, legacy, audit)
-                    except (RecursionError, OSError, ValueError, KeyError):
+                    except (RecursionError, OSError, ValueError, KeyError,
+                            TypeError, AttributeError):
                         # ValueError/KeyError 收纳 torn/corrupt 的 wrapper 快照
                         # 文件（repair-root-snapshots.json /
                         # retest-secondary-snapshot.json 的 JSONDecodeError ⊂
                         # ValueError、saved["secondary"] 缺键 KeyError）：
+                        # TypeError/AttributeError 收纳异形值（评审 P3-14）：
+                        # 模型回执字段或可手改的 case.json snapshot/before 顶
+                        # 层/字段为 list、标量时的 .get/.items()/下标/迭代。
                         # 判分读取位于模型花费之后，此处崩溃会丢掉本回合回执、
                         # resume 时同一损坏快照在同一个 grade 调用上再炸——
                         # 每次续跑都重耗真实模型调用。降级为 grade_contained
