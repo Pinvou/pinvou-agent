@@ -1476,9 +1476,11 @@ export async function resolveNativeHydrationSnapshot(lane, laneEpochAtReadStart,
  * lane.hydrated is never latched false for the session lifetime. Combines a
  * bounded delayed-reload chain after an exhausted skip with event-driven
  * retries on chat:done (a turn terminal is followed by a quiet window, so its
- * reload can accept an epoch-consistent snapshot). Recovery reloads never
- * overlap each other; once lane.hydrated becomes true (or the lane is no
- * longer active/owned), all timers and chat:done triggers become no-ops.
+ * reload can accept an epoch-consistent snapshot). A REJECTED reload (e.g.
+ * the superseding load_session from a chat:done trigger failing) settles
+ * through the same bounded chain instead of being swallowed. Recovery reloads
+ * never overlap each other; once lane.hydrated becomes true (or the lane is
+ * no longer active/owned), all timers and chat:done triggers become no-ops.
  * @param {(sessionId: string) => Promise<unknown>} reload - Guarded session reload (e.g. guardedReload).
  * @param {object} options - Ownership predicate and optional timer/delay overrides for tests.
  * @param {(sessionId: string, lane: object) => boolean} options.isActive - Whether lane is still the mounted active lane for sessionId.
@@ -1507,12 +1509,42 @@ export function createNativeColdHydrationRecovery(reload, {
     }
   };
 
-  const runReload = (sessionId) => {
+  // Shared settle arm (bounded chain): called by onHydrationSettled and by a
+  // rejected recovery reload — both are "settled but not hydrated" outcomes.
+  const settleAndArm = (sessionId, lane) => {
+    if (lane.hydrated || !isActive(sessionId, lane)) {
+      nextDelayedStep = 0;
+      generation += 1;
+      clearTimer();
+      return;
+    }
+    if (nextDelayedStep >= delays.length) {
+      clearTimer();
+      return;
+    }
+    armDelayed(sessionId, lane, nextDelayedStep);
+  };
+
+  const runReload = (sessionId, lane) => {
     inFlight = true;
+    let rejected = false;
     Promise.resolve()
       .then(() => reload(sessionId))
-      .catch(() => null)
-      .finally(() => { inFlight = false; });
+      .catch(() => { rejected = true; return null; })
+      .then(() => {
+        inFlight = false;
+        // A rejected reload (PR #940 round-6 review P2: the second
+        // load_session issued from a chat:done trigger while the initial
+        // hydration read is still awaiting its timeline) used to be swallowed
+        // here with no timer re-armed — lane.hydrated stayed false with no
+        // further trigger, sessionReady never flipped, and the native session
+        // could not send. Settle a failed attempt through the same bounded
+        // chain as a settled hydration: retry while the lane is still the
+        // active mounted owner, stop once hydrated or exhausted.
+        if (rejected && lane && !lane.hydrated && isActive(sessionId, lane)) {
+          settleAndArm(sessionId, lane);
+        }
+      });
   };
 
   const armDelayed = (sessionId, lane, step) => {
@@ -1527,7 +1559,7 @@ export function createNativeColdHydrationRecovery(reload, {
         return;
       }
       nextDelayedStep = step + 1;
-      runReload(sessionId);
+      runReload(sessionId, lane);
     }, delays[step]);
   };
 
@@ -1535,17 +1567,7 @@ export function createNativeColdHydrationRecovery(reload, {
     // Call after loadSession has applied (or skipped) the hydration snapshot
     // for a non-aborted hydration result.
     onHydrationSettled(sessionId, lane) {
-      if (lane.hydrated || !isActive(sessionId, lane)) {
-        nextDelayedStep = 0;
-        generation += 1;
-        clearTimer();
-        return;
-      }
-      if (nextDelayedStep >= delays.length) {
-        clearTimer();
-        return;
-      }
-      armDelayed(sessionId, lane, nextDelayedStep);
+      settleAndArm(sessionId, lane);
     },
     // Call on native chat:done after applyNativeChatEvent has processed it.
     onChatDone(sessionId, lane) {
@@ -1559,7 +1581,7 @@ export function createNativeColdHydrationRecovery(reload, {
       nextDelayedStep = 0;
       generation += 1;
       clearTimer();
-      runReload(sessionId);
+      runReload(sessionId, lane);
     },
     cancel() {
       nextDelayedStep = 0;
