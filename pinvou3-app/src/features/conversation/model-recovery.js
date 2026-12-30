@@ -859,6 +859,37 @@ function shouldSkipExistingUpsert(existing, receipt) {
   return false;
 }
 
+function isUnmatchedOpLessChildTerminal(receipt, agentId, operationId) {
+  // Unmatched op-less child non-waiting receipt (no matching no-op card and no
+  // single-lineage closure target): ignore consistently with the analyzer so
+  // no phantom stopped/interrupted bubble appears beside open op waits.
+  return Boolean(agentId && !operationId);
+}
+
+function isUnmatchedAnonymousTerminalPassthrough(list, receipt, agentId, scopeTurn, lastUserIndex) {
+  // Anonymous op-less foreground terminal: when an op-bearing foreground wait
+  // is open in scope, this is an unmatched passthrough (not a second visible
+  // interrupted card); ignore it consistently with hydration/analyzer.
+  if (agentId || recoveryOperationId(receipt)) return false;
+  const innerTurn = recoveryTurnId(receipt);
+  return list.some((item, index) => (
+    isActiveRecoveryNotice(item)
+      && recoveryAgentId(item.modelRecovery) === null
+      && Boolean(recoveryOperationId(item.modelRecovery))
+      && inClosureFallbackScope(index, nonEmptyStringOrNull(item.recoveryTurnId), agentId, scopeTurn, lastUserIndex + 1, innerTurn)
+  ));
+}
+
+function isClosedLineageReopen(receipt, operationId, closureTimelineOrAnalysis, scopeTurn) {
+  // Waiting receipts only: a non-waiting receipt is itself closure evidence
+  // (the live lane appends its own row to the same timeline before this call),
+  // and op-less verdicts (turn-terminated / agent tombstone) are unreliable
+  // for live receipts in the disk-lag window, so both stay fail-open here.
+  return receipt.state === 'waiting' && Boolean(operationId)
+    && Boolean(closureTimelineOrAnalysis)
+    && isRecoveryNoticeClosedInTimeline(receipt, closureTimelineOrAnalysis, scopeTurn);
+}
+
 export function upsertRecoveryNotice(receipt, items, addItem, language, owningTurnId = null, closureTimelineOrAnalysis = null) {
   const text = recoveryNotice(receipt, language);
   if (text === null) return false;
@@ -870,24 +901,9 @@ export function upsertRecoveryNotice(receipt, items, addItem, language, owningTu
   const context = { receipt, agentId, operationId, scopeTurn, segmentStart: lastUserIndex + 1 };
   const existingIndex = findUpsertTargetIndex(list, context);
   const existing = existingIndex >= 0 ? list[existingIndex] : null;
-  if (!existing && receipt.state !== 'waiting' && agentId && !operationId) {
-    // Unmatched op-less child non-waiting receipt (no matching no-op card and no
-    // single-lineage closure target): ignore consistently with the analyzer so
-    // no phantom stopped/interrupted bubble appears beside open op waits.
-    return true;
-  }
-  if (!existing && receipt.state !== 'waiting' && !agentId && !operationId) {
-    // Anonymous op-less foreground terminal: when an op-bearing foreground wait
-    // is open in scope, this is an unmatched passthrough (not a second visible
-    // interrupted card); ignore it consistently with hydration/analyzer.
-    const innerTurn = recoveryTurnId(receipt);
-    const hasOpenOpCard = list.some((item, index) => (
-      isActiveRecoveryNotice(item)
-        && recoveryAgentId(item.modelRecovery) === null
-        && Boolean(recoveryOperationId(item.modelRecovery))
-        && inClosureFallbackScope(index, nonEmptyStringOrNull(item.recoveryTurnId), agentId, scopeTurn, lastUserIndex + 1, innerTurn)
-    ));
-    if (hasOpenOpCard) return true;
+  if (!existing && receipt.state !== 'waiting') {
+    if (isUnmatchedOpLessChildTerminal(receipt, agentId, operationId)) return true;
+    if (isUnmatchedAnonymousTerminalPassthrough(list, receipt, agentId, scopeTurn, lastUserIndex)) return true;
   }
   if (!text) {
     if (existing) {
@@ -909,15 +925,9 @@ export function upsertRecoveryNotice(receipt, items, addItem, language, owningTu
     // episode's finality (hidden recovered/interrupted items are not
     // preserved), so a stale/replayed op-bearing waiting receipt for a
     // lineage the authoritative timeline already settled would re-open as a
-    // visible card the timeline contradicts. When the caller supplies the
-    // merged timeline (or a precomputed analysis), consult the shared closure
-    // analyzer before creating a brand-new card. Waiting receipts only: a
-    // non-waiting receipt is itself closure evidence (the live lane appends
-    // its own row to the same timeline before this call), and op-less
-    // verdicts (turn-terminated / agent tombstone) are unreliable for live
-    // receipts in the disk-lag window, so both stay fail-open here.
-    if (receipt.state === 'waiting' && operationId && closureTimelineOrAnalysis
-        && isRecoveryNoticeClosedInTimeline(receipt, closureTimelineOrAnalysis, scopeTurn)) {
+    // visible card the timeline contradicts. Consult the shared closure
+    // analyzer first (isClosedLineageReopen).
+    if (isClosedLineageReopen(receipt, operationId, closureTimelineOrAnalysis, scopeTurn)) {
       return true;
     }
     const meta = { modelRecovery: receipt, turnErrorNotice: true };

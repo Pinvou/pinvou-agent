@@ -6424,8 +6424,8 @@
         // Foreground/child split resolves through the shared recoveryAgentId
         // predicate directly (agent_id 0 is a real child id; null/undefined/''
         // are foreground) — no inline duplicate to drift from it.
-        const isChildReceipt = Boolean(typeof recoveryHelper?.recoveryAgentId === "function"
-          && recoveryHelper.recoveryAgentId(receipt) !== null);
+        const isChildReceipt = typeof recoveryHelper?.recoveryAgentId === "function"
+          && recoveryHelper.recoveryAgentId(receipt) !== null;
         if (!isChildReceipt) return false;
         if (!recoveryTimeline) recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(reconcileTimeline);
         return !(recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(receipt, recoveryTimeline, item.recoveryTurnId || null));
