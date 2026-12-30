@@ -1689,23 +1689,33 @@ function deriveHydrationRecoveryPlacements(priorItems, rebuiltItems, priorTimeli
   // rebuilt user bubbles align 1:1 with ALL user_starts (including the ghost
   // start); otherwise they align with non-send_error user_starts.
   const alignmentStarts = rebuiltUserCount === visibleUserStarts.length ? visibleUserStarts : userStarts;
+  // turn_id → first alignmentStarts position, prebuilt once per hydrate:
+  // sliceForTurnId used to rescan the whole start list (findIndex) for every
+  // candidate resolution. First occurrence wins so duplicate turn ids keep
+  // the findIndex semantics byte-identically.
+  const sliceIndexByTurnId = new Map();
+  alignmentStarts.forEach((event, index) => {
+    const key = String(event.turn_id);
+    if (!sliceIndexByTurnId.has(key)) sliceIndexByTurnId.set(key, index);
+  });
   const sliceForTurnId = outerTurnId => {
     if (!outerTurnId) return null;
-    const index = alignmentStarts.findIndex(event => String(event.turn_id) === String(outerTurnId));
-    return index >= 0 && index < rebuiltUserCount ? index : null;
+    const index = sliceIndexByTurnId.get(String(outerTurnId));
+    return index != null && index < rebuiltUserCount ? index : null;
   };
   const priorSendErrorIds = new Set(priorTimeline
     .filter(event => event?.event === 'assistant_done' && String(event.status || '').toLowerCase() === 'send_error' && event.turn_id)
     .map(event => String(event.turn_id)));
-  const priorOuterTurnIds = [];
+  // Insertion-ordered dedupe (Set iteration order matches the former
+  // array+includes push order byte-identically).
+  const priorOuterTurnIds = new Set();
   for (const event of priorTimeline) {
     if (!event || event.event !== 'user_start' || !event.turn_id) continue;
     const localId = String(event.turn_id);
     if (priorSendErrorIds.has(localId)) continue;
-    const mapped = String(localToFetchedTurnId.get(localId) || localId);
-    if (!priorOuterTurnIds.includes(mapped)) priorOuterTurnIds.push(mapped);
+    priorOuterTurnIds.add(String(localToFetchedTurnId.get(localId) || localId));
   }
-  const priorUserSlices = priorOuterTurnIds.map(outerTurnId => sliceForTurnId(outerTurnId));
+  const priorUserSlices = [...priorOuterTurnIds].map(outerTurnId => sliceForTurnId(outerTurnId));
   const priorUserCount = priorItems.filter(item => item && item.type === 'user').length;
   const context = {
     userStarts,

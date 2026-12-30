@@ -662,6 +662,31 @@ test('send_error ghost turn never shifts recovery slice placement', () => {
     'turn 2 recovery placed inside turn 2 slice after its user bubble');
 });
 
+test('placements slice map keeps findIndex first-occurrence semantics on duplicate turn ids', () => {
+  // The slice lookup is a prebuilt turn_id → position Map built once per
+  // hydrate (perf: the old findIndex rescanned every alignment start for each
+  // candidate resolution). Duplicate turn ids in the alignment starts are the
+  // semantic edge the Map must preserve: FIRST occurrence wins (findIndex
+  // semantics), so a naive last-write Map build would shift the notice into
+  // the duplicate occurrence's slice.
+  const t0 = Date.now() - 60_000;
+  const lane = createNativeLane();
+  hydrateNativeLane(lane, { messages: [userMsg('first prompt'), userMsg('second prompt')] }, [
+    { turn_id: 'turn_dup', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_dup', event: 'user_start', timestamp: t0 + 1000 },
+    // The open wait must sit on the LAST start's turn (the analyzer closes
+    // foreground waits on superseded start turns), so the duplicate id's
+    // second occurrence is the live turn while slice resolution must still
+    // bind to the FIRST occurrence.
+    { turn_id: 'turn_dup', event: 'model_recovery', timestamp: t0 + 2000, model_recovery: { operation_id: 'op-dup', state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: deadline } },
+  ], { language: 'en', busy: true });
+  assert.equal(visibleWaits(lane.items).length, 1, 'one open foreground wait materializes');
+  const perTurn = projectNativeLane(lane, 'dup', { language: 'en' }).turns
+    .map(turn => turn.presentation.filter(item => item.legacyItem?.modelRecovery).length);
+  assert.deepEqual(perTurn, [1, 0],
+    'the wait lands in the FIRST turn_dup slice (findIndex semantics), not the duplicate occurrence');
+});
+
 test('chat:done hides non-waiting foreground recovery notices consistently with hydration for all statuses', () => {
   for (const [status, error] of [['Interrupted', 'Rate limit exceeded: int'], ['Failed', 'Rate limit exceeded: fatal']]) {
     const lane = createNativeLane();
