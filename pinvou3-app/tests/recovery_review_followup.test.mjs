@@ -2968,3 +2968,33 @@ test('P2-2 localOnly projection preference attaches the hydrated record, not the
     'the trailing fallback attaches the hydrated record status, not the stale local Interrupted');
   assert.equal(projection.turns[0].error, null, 'no stale local error card lands on the hydrated turn');
 });
+
+test('P2-3 same-text transient warnings from different turns both survive a switch-back', () => {
+  // The re-append channel's dedupe must mirror the creation-time turn scoping
+  // (currentTurnStart): a lane legitimately holds two byte-identical bare
+  // ⚠️ bubbles from two different turns, and the re-append loop used to dedupe
+  // by GLOBAL exact text — so copy B matched copy A pushed earlier in the same
+  // batch and the earlier turn's warning evidence silently vanished on every
+  // switch-back (2 → 1).
+  const now = Date.now();
+  const lane = createNativeLane();
+  applyNativeChatEvent(lane, 'chat:user_message', { session_id: 's', content: 't1' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:transient_error', { error: 'gateway 502' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:user_message', { session_id: 's', content: 't2' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:transient_error', { error: 'gateway 502' }, { language: 'en' });
+  const sameTextWarnings = item => item.type === 'system' && typeof item.text === 'string'
+    && item.text.startsWith('⚠️') && item.text.includes('gateway 502');
+  assert.equal(lane.items.filter(sameTextWarnings).length, 2, 'pre: turn-scoped creation dedup keeps both');
+  hydrateNativeLane(lane, { messages: [userMsg('t1'), userMsg('t2')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: now },
+    { turn_id: 'T2', event: 'user_start', timestamp: now + 1000 },
+  ], { language: 'en', busy: false });
+  assert.equal(lane.items.filter(sameTextWarnings).length, 2,
+    'both warnings survive the switch-back — batch siblings never dedupe each other');
+  // Stability: a second switch-back must not grow or shrink the pair.
+  hydrateNativeLane(lane, { messages: [userMsg('t1'), userMsg('t2')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: now },
+    { turn_id: 'T2', event: 'user_start', timestamp: now + 1000 },
+  ], { language: 'en', busy: false });
+  assert.equal(lane.items.filter(sameTextWarnings).length, 2, 'stable across a second switch-back');
+});

@@ -2173,11 +2173,17 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     });
     if (!duplicate) lane.items.push({ ...notice, id: nextId(lane) });
   }
+  const transientBatchStart = lane.items.length;
   for (const notice of priorTransientItems) {
-    // Hydration never restores these kinds, so the dedup is defensive only:
-    // a bare warning re-matches by its exact text (creation-time dedup is
-    // text-scoped too), a careful_blocked card by its blocked metadata.
-    const duplicate = lane.items.some(item => {
+    // Dedupe ONLY against rows hydration itself restored (it never restores
+    // these live-only kinds, so the scan is purely defensive), never against
+    // batch siblings: the creation-time dedup is turn-scoped
+    // (currentTurnStart), so two byte-identical warnings from different turns
+    // legitimately coexist, and the former global exact-text scan matched an
+    // earlier sibling of the same batch and silently dropped the prior turn's
+    // warning on every switch-back.
+    const duplicate = lane.items.some((item, index) => {
+      if (index >= transientBatchStart) return false;
       if (!item || item.type !== notice.type) return false;
       if (notice.type === 'careful_blocked') return item.metadata === notice.metadata;
       return item.type === 'system' && item.text === notice.text;
