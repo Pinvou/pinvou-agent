@@ -3183,3 +3183,95 @@ test('P2-2 native op-less collapse refuses a stale expired ceiling over a fresh 
   assert.equal(progression.length, 1, 'deadline-consistent attempt progression still renders one card');
   assert.equal(progression[0].modelRecovery.attempt, 2, 'the newer persisted attempt wins the collapse');
 });
+
+test('P3 placements Set-dedupe keeps a duplicate prior local start from shifting child slices', () => {
+  // d80acdb55's second half: priorOuterTurnIds is an insertion-ordered SET.
+  // A duplicated prior start row (same turn id — the verbatim write-back a
+  // previous non-authoritative hydration leaves behind) must collapse to ONE
+  // prior slice entry; without the dedupe the slice list gains an extra entry
+  // and every later prior user's child placement shifts onto the earlier
+  // turn's slice.
+  const t0 = Date.now() - 60_000;
+  const lane = createNativeLane();
+  lane.items.push(
+    { id: 1, type: 'user', text: 'turn 1' },
+    { id: 2, type: 'user', text: 'turn 2' },
+    { id: 3, type: 'system', turnErrorNotice: true, recoveryTurnId: 'agent:child-set',
+      modelRecovery: { agent_id: 'child-set', operation_id: 'child-set-op', state: 'waiting', attempt: 1, max_attempts: 10, next_retry_at_ms: deadline },
+      text: 'child waiting' },
+  );
+  lane.timeline.push(
+    { turn_id: 'turn_1', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_1', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_2', event: 'user_start', timestamp: t0 + 1000 },
+  );
+  hydrateNativeLane(lane, { messages: [userMsg('turn 1'), userMsg('turn 2')] }, [
+    { turn_id: 'turn_1', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_1', event: 'assistant_done', timestamp: t0 + 500, status: 'Completed' },
+    { turn_id: 'turn_2', event: 'user_start', timestamp: t0 + 1000 },
+    { turn_id: 'turn_2', event: 'assistant_done', timestamp: t0 + 1500, status: 'Completed' },
+  ], { language: 'en', busy: true });
+  const order = lane.items.map(item => (
+    item.type === 'user' ? `user:${item.text}` : (item.modelRecovery ? 'child' : item.type)));
+  assert.deepEqual(order, ['user:turn 1', 'user:turn 2', 'child'],
+    'the child card stays in the second turn slice — the duplicate prior start row must not shift priorUserSlices');
+});
+
+test('P3-4 non-authoritative failed timeline fetch consciously skips the pending replay', async () => {
+  // 159eb62a4 prefixed shouldReplayPending with !timelineFetchFailed; the
+  // commit message documents only the authoritative arm, but the skip also
+  // applies to non-authoritative loads: a switch-back whose
+  // get_session_timeline failed loses the question-card restoration until the
+  // next successful load, while busy resynthesis is unaffected. Pin the
+  // conscious conservative behavior (review round-6 lane A3 A3-2).
+  const loadOnce = async timelineOk => {
+    const lane = createNativeLane();
+    const invoke = cmd => {
+      if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('q')] });
+      if (cmd === 'get_session_timeline') {
+        return timelineOk
+          ? Promise.resolve([{ turn_id: 'T1', event: 'user_start', timestamp: Date.now() - 1000 }])
+          : Promise.reject(new Error('timeline down'));
+      }
+      if (cmd === 'get_pending_user_inputs') {
+        return Promise.resolve({ busy: true, pending: [{ id: 'req-replay-skip', questions: [{ id: 'q1', label: 'Proceed?', options: [] }] }] });
+      }
+      return Promise.resolve([]);
+    };
+    const result = await loadNativeSessionLaneSnapshot({ lane, sessionId: 'replay-skip-pin', language: 'en', invoke });
+    return {
+      busy: result.lane.busy,
+      cards: result.lane.items.filter(item => item.type === 'user_input' && item.toolCallId === 'req-replay-skip').length,
+    };
+  };
+  const control = await loadOnce(true);
+  assert.equal(control.busy, true, 'control: healthy load resynthesizes busy');
+  assert.equal(control.cards, 1, 'control: a healthy timeline load replays the pending question card');
+  const skipped = await loadOnce(false);
+  assert.equal(skipped.busy, true, 'busy resynthesis still runs on the failed-timeline load');
+  assert.equal(skipped.cards, 0, 'conscious: the pending replay is skipped with the failed timeline fetch');
+});
+
+test('P4-2b control: the unaligned deficit branch consciously keeps the ghost-landed Interrupted card', () => {
+  // 6889bb865 fixed only the ALIGNED ghost-stamp branch; the unaligned/deficit
+  // branch (saved bubble count disagrees with the merged start count) keeps
+  // the existing trailing-slot fallback, so a recordless later turn's
+  // Interrupted record still lands on the send_error ghost bubble. Pre-
+  // existing residual, consciously kept by the fix commit (review round-6
+  // lane A11 F3); this pin documents the current behavior so a future fix
+  // flips it deliberately.
+  const t0 = Date.now() - 60_000;
+  const lane = createNativeLane();
+  hydrateNativeLane(lane, { messages: [userMsg('A'), userMsg('ghost-send')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: t0 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: t0 + 100, status: 'Completed' },
+    { turn_id: 'G1', event: 'user_start', timestamp: t0 + 200 },
+    { turn_id: 'G1', event: 'assistant_done', timestamp: t0 + 210, status: 'send_error' },
+    { turn_id: 'T3', event: 'user_start', timestamp: t0 + 300 },
+    { turn_id: 'T3', event: 'assistant_done', timestamp: t0 + 400, status: 'Interrupted', error: 'Rate limit exceeded: later' },
+  ], { language: 'en', busy: false });
+  const projection = projectNativeLane(lane, 'ghost-deficit-pin', { language: 'en' });
+  assert.deepEqual(projection.turns.map(turn => turn.status), ['Completed', 'Interrupted'],
+    'conscious residual: the recordless T3 Interrupted record lands on the ghost bubble (A11 F3)');
+  assert.equal(projection.turns[0].error, null, 'turn A keeps its clean Completed record');
+});
