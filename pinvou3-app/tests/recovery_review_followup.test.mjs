@@ -3123,3 +3123,63 @@ test('P2-4 prior-hydration clones never count as local termination evidence on a
     ['continue', 'continue', 'continue'],
     'the in-flight repeat stays a separate trailing turn — stale fetch clones are not local evidence');
 });
+
+test('P2-2 native op-less collapse refuses a stale expired ceiling over a fresh lower-attempt wait', () => {
+  // The native placements channel grouped ALL op-less foreground candidates on
+  // one owning turn under turn:<turnId> and collapsed them by attempt ceiling
+  // alone, while the bridge dedupe gate (hasOpLessDeadlineContinuity,
+  // 970b6dbc0) refuses exactly this pair: a stale crashed OPEN wait (attempt 5,
+  // expired deadline) absorbed a NEW wait's attempt-1 row (live future
+  // deadline) and froze the card at the stale ceiling. Mirror the bridge's
+  // direction-aware contract: collapse only deadline-consistent same-wait
+  // shapes, render both when the directions disagree.
+  const stale = Date.now() - 60_000;
+  const fresh = Date.now() + 60_000;
+  const staleReceipt = { state: 'waiting', attempt: 5, max_attempts: 5, next_retry_at_ms: stale };
+  const freshReceipt = { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: fresh };
+  const lane = createNativeLane();
+  lane.items = [
+    { id: 1, type: 'user', text: 'q' },
+    { id: 2, type: 'system', turnErrorNotice: true, recoveryTurnId: 'ui_1',
+      modelRecovery: { ...freshReceipt, turn_id: 'ui_inner' }, text: 'waiting (1/5) fresh' },
+  ];
+  lane.timeline = [
+    { turn_id: 'ui_1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'ui_1', event: 'model_recovery', timestamp: 2000, model_recovery: { ...staleReceipt, turn_id: 'ui_inner' } },
+    { turn_id: 'ui_1', event: 'model_recovery', timestamp: 9000, model_recovery: { ...freshReceipt, turn_id: 'ui_inner2' } },
+  ];
+  const fetched = [
+    { turn_id: 'turn_1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn_1', event: 'model_recovery', timestamp: 2000, model_recovery: { ...staleReceipt, turn_id: 'turn_inner' } },
+    { turn_id: 'turn_1', event: 'model_recovery', timestamp: 9000, model_recovery: { ...freshReceipt, turn_id: 'turn_inner2' } },
+  ];
+  hydrateNativeLane(lane, { messages: [userMsg('q')] }, fetched, { busy: true, language: 'zh' });
+  const cards = visibleWaits(lane.items);
+  assert.equal(cards.length, 2, 'stale expired ceiling and fresh wait render both (bridge parity)');
+  assert.ok(cards.some(card => card.modelRecovery.next_retry_at_ms === fresh && card.modelRecovery.attempt === 1),
+    'the fresh attempt-1 wait survives with its live deadline');
+  assert.ok(cards.some(card => card.modelRecovery.next_retry_at_ms === stale && card.modelRecovery.attempt === 5),
+    'the stale ceiling card stays beside it until closure');
+
+  // Control: a deadline-consistent same-wait progression still collapses to
+  // one card (the gate must not over-refuse the ordinary retry heartbeat).
+  const d1 = Date.now() + 30_000;
+  const d2 = Date.now() + 120_000;
+  const lane2 = createNativeLane();
+  lane2.items = [
+    { id: 1, type: 'user', text: 'q' },
+    { id: 2, type: 'system', turnErrorNotice: true, recoveryTurnId: 'ui_1',
+      modelRecovery: { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: d1 }, text: 'waiting (1/5)' },
+  ];
+  lane2.timeline = [
+    { turn_id: 'ui_1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'ui_1', event: 'model_recovery', timestamp: 2000, model_recovery: { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: d1 } },
+  ];
+  hydrateNativeLane(lane2, { messages: [userMsg('q')] }, [
+    { turn_id: 'turn_1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn_1', event: 'model_recovery', timestamp: 2000, model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: d2 } },
+  ], { busy: true, language: 'en' });
+  const progression = visibleWaits(lane2.items);
+  assert.equal(progression.length, 1, 'deadline-consistent attempt progression still renders one card');
+  assert.equal(progression[0].modelRecovery.attempt, 2, 'the newer persisted attempt wins the collapse');
+});

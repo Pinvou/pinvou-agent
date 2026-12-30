@@ -1658,6 +1658,42 @@ function collectPersistedRecoveryCandidates(priorItems, context) {
   return candidates;
 }
 
+// Direction-aware same-wait gate for the op-less collapse below — a local port
+// of hasOpLessDeadlineContinuity (bridge-shared-helpers.js), kept byte-faithful
+// to the bridge contract so the native hydration collapse cannot resolve the
+// ambiguity the bridge refuses: ceiling-only op-less identity cannot tell a
+// same-wait lag/progression from two DISTINCT waits at different attempts.
+// - cached-wins (persisted attempt < cached attempt): attempt progression
+//   within one wait moves the retry deadline monotonically forward, so the
+//   persisted row can only be an earlier attempt of the cached card's wait
+//   when its deadline is not later than the cached one; a 2+ attempt gap
+//   proves distinct waits.
+// - persisted-wins (persisted attempt > cached attempt): replacing the cached
+//   card additionally requires a strictly later deadline (monotone
+//   progression) — without it the stale OPEN row of a crashed wait replaced a
+//   NEW wait's live card on attempt ordering alone.
+// - Equal attempts collapse only on equal deadlines; missing/degenerate
+//   deadlines on either side carry no ordering evidence and render both.
+function numericRetryAt(receipt) {
+  if (!receipt || receipt.next_retry_at_ms == null || receipt.next_retry_at_ms === '') return null;
+  const value = Number(receipt.next_retry_at_ms);
+  return Number.isFinite(value) ? value : null;
+}
+
+function hasOpLessDeadlineContinuity(cached, persisted) {
+  const cachedRetryAt = numericRetryAt(cached);
+  const persistedRetryAt = numericRetryAt(persisted);
+  if (cachedRetryAt == null || persistedRetryAt == null) return false;
+  const cachedAttempt = Number(cached.attempt) || 0;
+  const persistedAttempt = Number(persisted.attempt) || 0;
+  if (persistedAttempt >= cachedAttempt) {
+    if (persistedAttempt === cachedAttempt) return persistedRetryAt === cachedRetryAt;
+    return persistedRetryAt > cachedRetryAt;
+  }
+  if (cachedAttempt - persistedAttempt >= 2) return false;
+  return persistedRetryAt <= cachedRetryAt;
+}
+
 function preferCandidateReceipt(left, right) {
   const leftAttempt = Number(left.attempt) || 0;
   const rightAttempt = Number(right.attempt) || 0;
@@ -1728,6 +1764,28 @@ function mergeReducedForegroundGroups(reduced) {
   return result;
 }
 
+function reduceOpLessTurnGroup(group) {
+  // Op-less foreground candidates under one owning turn carry only the attempt
+  // ceiling as identity — collapse a pair ONLY when the deadline direction is
+  // consistent with one retry lineage (hasOpLessDeadlineContinuity above,
+  // mirroring the bridge dedupe gate); otherwise render both cards and let
+  // closure heal the stale row. Candidates arrive live-first, persisted-last,
+  // so the first-seen side plays the cached role like the bridge scan.
+  const output = [];
+  for (const candidate of group) {
+    let targetIndex = -1;
+    for (let index = 0; index < output.length; index += 1) {
+      if (hasOpLessDeadlineContinuity(output[index].receipt, candidate.receipt)) {
+        targetIndex = index;
+        break;
+      }
+    }
+    if (targetIndex < 0) output.push(candidate);
+    else output[targetIndex] = reduceCandidateGroup([output[targetIndex], candidate]);
+  }
+  return output;
+}
+
 function mergeRecoveryCandidatesByTurnIdentity(candidates) {
   const groups = new Map();
   for (const candidate of candidates) {
@@ -1739,7 +1797,13 @@ function mergeRecoveryCandidatesByTurnIdentity(candidates) {
   // (one bubble per retry lineage), then merge a foreground no-op group into
   // the single op group on the same owning turn (mixed op/no-op wire forms of
   // one foreground retry loop) — never merging two distinct op lineages.
-  const reduced = [...groups.values()].map(reduceCandidateGroup);
+  // The ceiling-only turn: groups of op-less foreground candidates collapse
+  // through the direction-aware deadline gate instead of attempt order alone.
+  const reduced = [];
+  for (const [groupKey, group] of groups) {
+    if (groupKey.startsWith('turn:')) reduced.push(...reduceOpLessTurnGroup(group));
+    else reduced.push(reduceCandidateGroup(group));
+  }
   return mergeReducedForegroundGroups(reduced);
 }
 
