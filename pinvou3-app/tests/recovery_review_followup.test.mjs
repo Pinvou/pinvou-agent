@@ -687,6 +687,42 @@ test('placements slice map keeps findIndex first-occurrence semantics on duplica
     'the wait lands in the FIRST turn_dup slice (findIndex semantics), not the duplicate occurrence');
 });
 
+test('bare transient warnings and careful_blocked cards survive a switch-back hydration', () => {
+  // Live lane: a bare-string error bubble (not model-service classified) and
+  // a dangerous-tool careful_blocked card render pre-switch. Both are
+  // live-only (saved transcripts never restore them) and predate the
+  // switch-away baseline, so the changed-since-baseline arm never covered
+  // them and the switch back used to wipe them silently.
+  const now = Date.now();
+  const lane = createNativeLane();
+  applyNativeChatEvent(lane, 'chat:user_message', { session_id: 's', content: 'do it' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:transient_error', { error: 'upstream socket reset' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:tool_end', {
+    id: 'tool-1', output: 'denied', success: false,
+    metadata: { safety_level: 'dangerous', blocked: true, reason: 'destructive' },
+  }, { language: 'en' });
+  const bareWarning = item => item.type === 'system' && typeof item.text === 'string'
+    && item.text.startsWith('⚠️') && item.text.includes('upstream socket reset');
+  assert.ok(lane.items.some(bareWarning), 'pre: bare transient warning rendered');
+  assert.equal(lane.items.filter(item => item.type === 'careful_blocked').length, 1, 'pre: careful_blocked card rendered');
+  // Switch back: non-authoritative hydration rebuilds from the saved transcript.
+  hydrateNativeLane(lane, { messages: [userMsg('do it')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: now },
+  ], { language: 'en', busy: true });
+  assert.ok(lane.items.some(bareWarning), 'bare transient warning survives the switch-back');
+  assert.equal(lane.items.filter(item => item.type === 'careful_blocked').length, 1,
+    'careful_blocked card survives the switch-back');
+
+  // An authoritative reload (rewind/undo) intentionally drops prior live state.
+  applyNativeChatEvent(lane, 'chat:transient_error', { error: 'second bare failure' }, { language: 'en' });
+  hydrateNativeLane(lane, { messages: [userMsg('do it')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: now },
+  ], { language: 'en', busy: true, authoritative: true });
+  assert.equal(lane.items.some(bareWarning), false, 'authoritative reload drops the surviving transient warning');
+  assert.equal(lane.items.some(item => item.type === 'system' && String(item.text || '').includes('second bare failure')), false,
+    'authoritative reload drops the newly rendered transient too');
+});
+
 test('chat:done hides non-waiting foreground recovery notices consistently with hydration for all statuses', () => {
   for (const [status, error] of [['Interrupted', 'Rate limit exceeded: int'], ['Failed', 'Rate limit exceeded: fatal']]) {
     const lane = createNativeLane();

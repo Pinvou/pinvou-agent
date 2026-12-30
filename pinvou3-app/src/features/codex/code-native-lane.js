@@ -1940,6 +1940,24 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     .filter(item => item && item.type === 'system'
       && (item.toolGateDecision || item.guardrailDenied || item.durabilityNotice))
     .map(item => ({ ...item }));
+  // Bare ⚠️ transient error bubbles (chat:transient_error fallback, chat:done
+  // error fallback, model-service notices) and careful_blocked cards are
+  // live-only — saved transcripts never restore them — and carry no stable id
+  // the changed-since-baseline arm could re-find, so one rendered before the
+  // switch-away baseline used to vanish on the next switch-back. Capture and
+  // re-append them like audit notices, but ONLY across non-authoritative
+  // hydrations: a rewind/undo authoritative reload intentionally drops prior
+  // live state. Rows another preserve channel owns (model recovery/placements,
+  // audit notices) and rows hidden by a timeline takeover
+  // (legacyConversationOnly) stay excluded.
+  const priorTransientItems = authoritative ? [] : lane.items
+    .filter(item => item && (
+      item.type === 'careful_blocked'
+      || (item.type === 'system' && !item.legacyConversationOnly && !item.modelRecovery
+        && !item.turnErrorNotice && !item.toolGateDecision && !item.guardrailDenied
+        && !item.durabilityNotice
+        && typeof item.text === 'string' && item.text.startsWith('⚠️'))))
+    .map(item => ({ ...item }));
   const priorItems = lane.items;
   // 单个三目避免嵌套 ternary（unicorn/no-unnecessary-nested-ternary）。
   const priorTimeline = (!authoritative && Array.isArray(lane.timeline)) ? [...lane.timeline] : [];
@@ -2126,6 +2144,17 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       }
       return item.guardrailDenied
         && item.toolName === notice.toolName && item.reason === notice.reason;
+    });
+    if (!duplicate) lane.items.push({ ...notice, id: nextId(lane) });
+  }
+  for (const notice of priorTransientItems) {
+    // Hydration never restores these kinds, so the dedup is defensive only:
+    // a bare warning re-matches by its exact text (creation-time dedup is
+    // text-scoped too), a careful_blocked card by its blocked metadata.
+    const duplicate = lane.items.some(item => {
+      if (!item || item.type !== notice.type) return false;
+      if (notice.type === 'careful_blocked') return item.metadata === notice.metadata;
+      return item.type === 'system' && item.text === notice.text;
     });
     if (!duplicate) lane.items.push({ ...notice, id: nextId(lane) });
   }
