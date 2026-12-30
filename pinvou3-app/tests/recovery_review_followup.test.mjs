@@ -3046,3 +3046,46 @@ test('P2-1 a transient card created during the load await renders exactly once a
   assert.equal(directBlocked.items.filter(item => item.type === 'careful_blocked').length, 1,
     'direct hydrate keeps a single careful_blocked copy');
 });
+
+test('P2-5 a benign chat:usage during a failed pending fetch keeps the conservative busy', async () => {
+  // The conservative pending-fetch-failure arm fires only when the lane looks
+  // quiet, but eventEpoch used to bump on EVERY event: one non-visual
+  // broadcast (chat:usage / chat:mode_changed / chat:memory) landing in the
+  // await window set liveChanged=true while the lane had no real activity,
+  // so busyOption became false and the persisted open foreground wait was
+  // dropped (idle + no card) even though the registry read failed twice.
+  // Only liveness-relevant events may count as lane activity.
+  const loadOnce = async withBump => {
+    const lane = createNativeLane();
+    const timeline = [
+      { event: 'user_start', turn_id: 't1', timestamp: 1000 },
+      { event: 'assistant_done', turn_id: 't1', timestamp: 2000, status: 'Completed' },
+      { event: 'user_start', turn_id: 't2', timestamp: 3000 },
+      { event: 'model_recovery', turn_id: 't2', timestamp: 3100, model_recovery: { state: 'waiting', attempt: 1, max_attempts: 3 } },
+    ];
+    const saved = { messages: [userMsg('q1'), asstMsg('a1'), userMsg('q2')] };
+    let pendingCalls = 0;
+    const invoke = cmd => {
+      if (cmd === 'load_session') return Promise.resolve(saved);
+      if (cmd === 'get_session_timeline') return Promise.resolve(timeline);
+      if (cmd === 'get_pending_user_inputs') {
+        pendingCalls += 1;
+        if (withBump && pendingCalls === 1) {
+          applyNativeChatEvent(lane, 'chat:usage', { input_tokens: 42, context_window: 1000 });
+        }
+        return Promise.reject(new Error('registry down'));
+      }
+      return Promise.resolve([]);
+    };
+    const result = await loadNativeSessionLaneSnapshot({ lane, sessionId: 's1', language: 'en', invoke });
+    return {
+      busy: result.lane.busy,
+      waits: result.lane.items.filter(item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly).length,
+      thinking: Boolean(result.lane.thinking && result.lane.thinking.active),
+    };
+  };
+  assert.deepEqual(await loadOnce(false), { busy: true, waits: 1, thinking: true },
+    'control (no event): conservative materialization unchanged');
+  assert.deepEqual(await loadOnce(true), { busy: true, waits: 1, thinking: true },
+    'one benign usage broadcast during the await must not defeat the conservative busy');
+});

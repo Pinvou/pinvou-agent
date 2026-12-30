@@ -422,10 +422,41 @@ export function removeLocalUserMessage(lane, id) {
 
 /// chat:* 事件 → lane 状态。payload 一律带 session_id（后端 forwarder 打 tag）。
 /// 返回是否有可视变化；无变化时 React 侧不必 bump 渲染。
+// Events that indicate real lane activity for the hydration liveness
+// reconciliation (loadNativeSessionLaneSnapshot liveChanged). The broadcasts
+// outside this set carry no turn/liveness state — chat:usage is per-request
+// telemetry, chat:mode_changed changes nothing in the lane (its own branch
+// returns false), chat:memory only refreshes the memory popover — and must
+// not count as activity: one usage broadcast in the load-await window used to
+// defeat the conservative pending-fetch-failure busy and drop the persisted
+// open wait (busyOption flipped false on a quiet lane).
+const LIVENESS_CHAT_EVENTS = new Set([
+  'chat:user_message',
+  'chat:turn_started',
+  'chat:reasoning_start',
+  'chat:reasoning_delta',
+  'chat:reasoning_done',
+  'chat:delta',
+  'chat:tool_start',
+  'chat:tool_delta',
+  'chat:tool_end',
+  'chat:shell_task_status',
+  'chat:compaction',
+  'chat:tool_gate_decision',
+  'chat:user_input_required',
+  'chat:plan_snapshot',
+  'chat:plan_ready',
+  'chat:plan_resolved',
+  'chat:approval_required',
+  'chat:approval_resolved',
+  'chat:guardrail_denied',
+  'chat:transient_error',
+  'chat:done',
+]);
 // eslint-disable-next-line sonarjs/cognitive-complexity -- chat:* event dispatch: each event maps to one lane state transition; the switch branches are the event contract
 export function applyNativeChatEvent(lane, name, payload, options = {}) {
   const p = payload || {};
-  lane.eventEpoch = (lane.eventEpoch || 0) + 1;
+  if (LIVENESS_CHAT_EVENTS.has(name)) lane.eventEpoch = (lane.eventEpoch || 0) + 1;
   switch (name) {
     case 'chat:user_message': {
       const content = String(p.content || '');
