@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import random
 import re
 import tempfile
 import time
@@ -888,6 +889,117 @@ class ToolEventPairingTests(unittest.TestCase):
                             for event in events))
         self.assertLess(elapsed, 5.0,
                         f"pairing {count} calls took {elapsed:.2f}s; the loop went quadratic")
+
+    def test_duplicate_id_uses_with_one_result_stay_unsettled(self):
+        # Behavior pin for the constant-time ambiguous marking: three same-id
+        # uses followed by ONE result. Exact pairing report — the result
+        # settles nothing (the newest unsettled event is ambiguous), and
+        # every use of the bucket (including the first) is reported
+        # ambiguous once a second use joins it.
+        blocks = [
+            {"type": "tool_use", "id": "dup", "name": "bash", "input": {"n": 1}},
+            {"type": "tool_use", "id": "dup", "name": "bash", "input": {"n": 2}},
+            {"type": "tool_use", "id": "dup", "name": "bash", "input": {"n": 3}},
+            {"type": "tool_result", "tool_use_id": "dup", "is_error": False, "content": "ok"},
+        ]
+        self.assertEqual(audit.tool_events(blocks), [
+            {"id": "dup", "name": "bash", "input": {"n": 1},
+             "failed": None, "ambiguous_id": True},
+            {"id": "dup", "name": "bash", "input": {"n": 2},
+             "failed": None, "ambiguous_id": True},
+            {"id": "dup", "name": "bash", "input": {"n": 3},
+             "failed": None, "ambiguous_id": True},
+        ])
+
+    def test_duplicate_id_uses_with_multiple_results_settle_nothing(self):
+        # Same-id uses plus several results: once the bucket is ambiguous
+        # every result is a no-op — the second result carries a classifiable
+        # error text that must not surface as a failure_kind on any event.
+        blocks = [
+            {"type": "tool_use", "id": "dup", "name": "bash", "input": {"n": 1}},
+            {"type": "tool_use", "id": "dup", "name": "bash", "input": {"n": 2}},
+            {"type": "tool_result", "tool_use_id": "dup", "is_error": False, "content": "ok"},
+            {"type": "tool_result", "tool_use_id": "dup", "is_error": True,
+             "content": "missing required field: path"},
+        ]
+        self.assertEqual(audit.tool_events(blocks), [
+            {"id": "dup", "name": "bash", "input": {"n": 1},
+             "failed": None, "ambiguous_id": True},
+            {"id": "dup", "name": "bash", "input": {"n": 2},
+             "failed": None, "ambiguous_id": True},
+        ])
+
+    def test_settled_pairs_leave_the_pending_bucket(self):
+        # A settled use/result pair frees the id: the following same-id pairs
+        # pair in sequence instead of inheriting the earlier use's ambiguity
+        # (the text-tool compatibility path reuses ids exactly this way), and
+        # the surplus result after the last settle is a no-op.
+        blocks = [
+            {"type": "tool_use", "id": "dup", "name": "bash", "input": {"n": 1}},
+            {"type": "tool_result", "tool_use_id": "dup", "is_error": False, "content": "ok"},
+            {"type": "tool_use", "id": "dup", "name": "bash", "input": {"n": 2}},
+            {"type": "tool_result", "tool_use_id": "dup", "is_error": False, "content": "ok"},
+            {"type": "tool_use", "id": "dup", "name": "bash", "input": {"n": 3}},
+            {"type": "tool_result", "tool_use_id": "dup", "is_error": False, "content": "ok"},
+            {"type": "tool_result", "tool_use_id": "dup", "is_error": False, "content": "late"},
+        ]
+        self.assertEqual(audit.tool_events(blocks), [
+            {"id": "dup", "name": "bash", "input": {"n": 1},
+             "failed": False, "ambiguous_id": False},
+            {"id": "dup", "name": "bash", "input": {"n": 2},
+             "failed": False, "ambiguous_id": False},
+            {"id": "dup", "name": "bash", "input": {"n": 3},
+             "failed": False, "ambiguous_id": False},
+        ])
+
+    def test_interleaved_distinct_ids_pair_independently(self):
+        # Distinct ids interleave freely: b's pending call does not disturb
+        # a's pairing, an id reused after its settle starts unambiguous
+        # again, and the reused call pairs with its own (later) result.
+        blocks = [
+            {"type": "tool_use", "id": "a", "name": "bash", "input": {"n": 1}},
+            {"type": "tool_use", "id": "b", "name": "bash", "input": {"n": 1}},
+            {"type": "tool_result", "tool_use_id": "a", "is_error": False, "content": "ok"},
+            {"type": "tool_use", "id": "a", "name": "bash", "input": {"n": 1}},
+            {"type": "tool_result", "tool_use_id": "b", "is_error": False, "content": "ok"},
+            {"type": "tool_result", "tool_use_id": "a", "is_error": True,
+             "content": "not found: report.md"},
+        ]
+        self.assertEqual(audit.tool_events(blocks), [
+            {"id": "a", "name": "bash", "input": {"n": 1},
+             "failed": False, "ambiguous_id": False},
+            {"id": "b", "name": "bash", "input": {"n": 1},
+             "failed": False, "ambiguous_id": False},
+            {"id": "a", "name": "bash", "input": {"n": 1},
+             "failed": True, "failure_kind": "not_found", "ambiguous_id": False},
+        ])
+
+    def test_duplicate_id_heavy_random_streams_match_the_reference(self):
+        # Differential pin against the verbatim pre-bucket transcription:
+        # seeded same-id-heavy streams (duplicate ids dominate, results
+        # outnumber uses, junk blocks mixed in) must produce identical
+        # events before and after the whole-bucket re-marking loop is
+        # replaced by constant-time marking.
+        rng = random.Random(1037)
+        needles = ("ok", "not found: x", "plan mode", "missing required field: p",
+                   "tool not executed: y", "not in the allowed-tools list")
+        for trial in range(24):
+            blocks = []
+            for _ in range(80):
+                tool_id = (rng.choice(("a", "b", "c")) if rng.random() < 0.7
+                           else f"id-{rng.randrange(8)}")
+                roll = rng.random()
+                if roll < 0.5:
+                    blocks.append({"type": "tool_use", "id": tool_id,
+                                   "name": "bash", "input": {"n": rng.randrange(9)}})
+                elif roll < 0.92:
+                    blocks.append({"type": "tool_result", "tool_use_id": tool_id,
+                                   "is_error": rng.random() < 0.3,
+                                   "content": rng.choice(needles)})
+                else:
+                    blocks.append({"type": "text", "text": "skip"})
+            self.assertEqual(audit.tool_events(blocks), self._reference_pairing(blocks),
+                             f"pairing diverged from the reference on stream {trial}")
 
 
 class SkippedDependencyReceiptTests(unittest.TestCase):

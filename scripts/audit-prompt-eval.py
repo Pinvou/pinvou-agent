@@ -137,7 +137,13 @@ def tool_events(blocks):
     # row). The unsettled buckets keep the exact pairing semantics — the
     # newest unsettled event per id settles a result, overlapping duplicate
     # ids keep every affected call unsettled, and settled events leave their
-    # bucket — at amortized O(1) per block.
+    # bucket — at amortized O(1) per block. Ambiguity marking is O(1) too:
+    # ambiguous buckets never shrink (results settle nothing once the
+    # newest event is ambiguous), so a bucket either holds a single
+    # unmarked event or is already fully ambiguous, and the previous
+    # whole-bucket re-marking loop reduced to marking that single event
+    # exactly when a second use joins it (B7 round-3: re-marking the whole
+    # bucket per use was O(k^2) for k same-id events).
     events = []
     unsettled = {}
     for block in blocks:
@@ -153,9 +159,11 @@ def tool_events(blocks):
                 tool_input = {}
             bucket = unsettled.setdefault(tool_id, [])
             # Overlapping duplicate IDs cannot identify which call a result
-            # settles. Keep every affected call unsettled for this turn.
-            for event in bucket:
-                event["ambiguous_id"] = True
+            # settles. Keep every affected call unsettled for this turn: the
+            # one unmarked pending call is marked exactly when a second use
+            # joins it (later joins land on an already-ambiguous bucket).
+            if len(bucket) == 1:
+                bucket[0]["ambiguous_id"] = True
             event = {"id": tool_id, "name": name,
                      "input": tool_input, "failed": None,
                      "ambiguous_id": bool(bucket)}
