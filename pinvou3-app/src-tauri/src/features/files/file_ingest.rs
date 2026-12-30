@@ -156,23 +156,31 @@ impl AttachmentLimitViolation {
     }
 }
 
-/// 电子表格抽取生产者对转换产物的范围声明（round-6 review）。仅由电子表格
-/// 抽取生产者写入 [`IngestResult`]，附件/CLI 消费方据此选择完整性宣称的措辞；
-/// **不得**从 markdown 文本反推——注记文本可能被任何文档引用（P3：全文
-/// 字符串匹配会让普通文本文档误触发电子表格专属引导），而「公式注记里没有
-/// 已存储数值」这一事实只有生产者知道（P2：公式未经求值，文本不是数值集）。
+/// Scope attestation the spreadsheet extraction producer attaches to its
+/// converted output (round-6 review). Written only by the spreadsheet
+/// extraction producer into [`IngestResult`]; attachment/CLI consumers pick
+/// the wording of their completeness claims from it. It must **not** be
+/// inferred back from the markdown text — the note can be quoted by any
+/// document (P3: full-text string matching would make an ordinary text
+/// document wrongly trigger spreadsheet-specific guidance), and the fact that
+/// the formula annotations carry no stored values is known only to the
+/// producer (P2: formulas are not evaluated, the text is not a value set).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AnnotationOmissionScope {
-    /// 非电子表格抽取，或抽取未出现注记缺漏（无省略披露）。
+    /// Non-spreadsheet extraction, or an extraction whose annotations are
+    /// complete (no omission disclosure).
     #[default]
     None,
-    /// 带省略披露注记，且抽取产物**包含**已存储的单元格数值（至少一个
-    /// 工作表的值被读取）。公式/结构注记部分缺失；未缓存计算结果的公式
-    /// 未经求值。
+    /// The omission disclosure note is present and the extracted output
+    /// **contains** stored cell values (at least one sheet's values were
+    /// read). Formula/structure annotations are partially missing; formulas
+    /// without cached results were not evaluated.
     ValuesWithOmittedAnnotations,
-    /// 带省略披露注记，且抽取产物**不含**任何已存储的单元格数值——只有
-    /// 未缓存公式的注记文本。公式未经求值；该文本不是数值数据集。
+    /// The omission disclosure note is present and the extracted output
+    /// **contains no** stored cell values at all — only the annotation text
+    /// of uncached formulas. Formulas were not evaluated; the text is not a
+    /// numeric dataset.
     AnnotationsOnly,
 }
 
@@ -192,8 +200,10 @@ pub struct IngestResult {
     pub byte_size: u64,
     /// 警告或错误消息：超大、缺工具、不支持视觉等。前端 chip 上 ⚠️ 显示。
     pub warning: Option<String>,
-    /// 电子表格抽取的范围声明。`serde(default)`：前端携带的旧附件 JSON 与
-    /// 非电子表格生产者不带该字段，缺省为 [`AnnotationOmissionScope::None`]。
+    /// Scope attestation of the spreadsheet extraction. `serde(default)`:
+    /// older attachment JSON carried by the frontend and non-spreadsheet
+    /// producers omit this field, defaulting to
+    /// [`AnnotationOmissionScope::None`].
     #[serde(default)]
     pub annotation_omission_scope: AnnotationOmissionScope,
 }

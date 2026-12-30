@@ -206,7 +206,8 @@ fn spreadsheet_ingest_result(
                     // 回退产物只是首个工作表的导出，未必含全部工作表——
                     // 正文里的注记不足以让附件消费者撤下「完整内容」宣称。
                     Some("表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into()),
-                    // 回退正文是重新构造的 CSV 导出，不再携带省略披露注记。
+                    // The fallback body is a rebuilt CSV export and no
+                    // longer carries the omission disclosure note.
                     AnnotationOmissionScope::None,
                 ),
                 Err(e) => match other {
@@ -227,7 +228,7 @@ fn spreadsheet_ingest_result(
 /// calamine 读电子表格全部工作表 → 逐行文本。每个工作表加 `## 工作表：名` 小标题，
 /// 每行用 ` | ` 连接非空尾部单元格（去掉行尾连续空单元格），整行空则跳过。
 /// 单元格内换行折成空格，避免破坏「一行 = 一条记录」的语义（利于切块/检索）。
-/// 返回元组见 [`spreadsheet_text_from_bytes_impl`]。
+/// For the returned tuple see [`spreadsheet_text_from_bytes_impl`].
 fn spreadsheet_all_sheets_text(
     path: &Path,
 ) -> Result<(String, bool, usize, AnnotationOmissionScope), String> {
@@ -259,14 +260,19 @@ fn spreadsheet_text_from_bytes_with_budget(
     (result, scan_budget.started_scans.get())
 }
 
-/// 抽取核心（接收字节，便于单测喂 fixture）。返回
-/// `(body, 是否至少一个工作表有内容, 值不可用的工作表数, 生产者范围声明)`：
-/// bool = 回退资格（纯诊断注记不算「内容」；但仅含未缓存公式的工作表，
-/// 公式注记本身就是被抽取的内容，算可返回内容）；usize = 混合工作簿的
-/// 「有值但不完整」信号（复审 workbook-completeness P2 要求与「有值」
-/// 分开携带，附件消费者据此不得把部分证据当完整内容）；scope = 省略披露
-/// 注记存在时的内容范围声明（round-6 review：消费方据此措辞，不得从
-/// markdown 文本反推），无披露时为 [`AnnotationOmissionScope::None`]。
+/// Extraction core (takes bytes so unit tests can feed fixtures). Returns
+/// `(body, whether at least one sheet has content, count of sheets with
+/// unavailable-value annotations, producer scope attestation)`: bool =
+/// fallback eligibility (diagnostic annotations alone do not count as
+/// "content"; but for sheets containing only uncached formulas, their formula
+/// annotations are the actual extracted content and count as returnable
+/// content); usize = the mixed-workbook "has values but incomplete" signal
+/// (the workbook-completeness P2 re-review required carrying it separately
+/// from "has values", so attachment consumers cannot treat partial evidence
+/// as complete content); scope = the content-scope attestation for when the
+/// omission disclosure note exists (round-6 review: consumers pick their
+/// wording from it and must not infer it back from the markdown text),
+/// [`AnnotationOmissionScope::None`] when there is no disclosure.
 fn spreadsheet_text_from_bytes_impl(
     bytes: &[u8],
     scan_budget: &FormulaScanBudget,

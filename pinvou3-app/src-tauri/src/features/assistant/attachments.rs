@@ -497,9 +497,10 @@ fn push_large_attachment_section(
     } else if a.annotation_omission_scope
         == crate::features::files::file_ingest::AnnotationOmissionScope::AnnotationsOnly
     {
-        // 公式注记落盘产物不含任何计算结果（round-6 review P2），撤下
-        // 「统计/筛选/聚合」引导——对公式字符串聚合没有任何数值可算；
-        // 分页通读注记本身仍然合法。
+        // The persisted formula-annotation output carries no calculated
+        // results (round-6 review P2), so drop the stats/filter/aggregate
+        // guidance — aggregating formula strings has no numbers to compute
+        // over; paging through the annotations themselves remains fine.
         if read_only_tools {
             out.push_str(
                 "- 通读/定位:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n\
