@@ -10,6 +10,7 @@
 
 use std::path::Path;
 
+use super::AnnotationOmissionScope;
 use super::IngestResult;
 use super::estimate_tokens;
 use super::ingest_deps::{pandoc_tool_command, pdftotext_extract, read_capped_text, system_tools};
@@ -157,9 +158,10 @@ pub(super) fn ingest_spreadsheet(
     // sheet's annotations can fall outside the attachment preview window, so
     // the structured signal must reach both the inline and persisted
     // consumers).
-    let (markdown, warning) = spreadsheet_ingest_result(spreadsheet_all_sheets_text(path), || {
-        libreoffice_convert_text(path, "csv:Text - txt - csv (StarCalc)", "csv")
-    });
+    let (markdown, warning, scope) =
+        spreadsheet_ingest_result(spreadsheet_all_sheets_text(path), || {
+            libreoffice_convert_text(path, "csv:Text - txt - csv (StarCalc)", "csv")
+        });
     let token_estimate = markdown.as_deref().map(estimate_tokens).unwrap_or(0);
     IngestResult {
         kind: kind.into(),
@@ -169,21 +171,28 @@ pub(super) fn ingest_spreadsheet(
         token_estimate,
         byte_size,
         warning,
+        annotation_omission_scope: scope,
     }
 }
 
-/// Spreadsheet ingest verdict over `(body, has_values, unavailable_sheet_count)`.
+/// Spreadsheet ingest verdict over `(body, has_values, unavailable_sheet_count,
+/// annotation_omission_scope)`. The scope is the producer's own attestation
+/// (round-6 review): consumers must select their completeness wording from it
+/// instead of string-matching the markdown — the disclosure note can be quoted
+/// by any document, and only the producer knows whether stored cell values
+/// exist at all (formula-only workbooks render no values).
 fn spreadsheet_ingest_result(
-    calamine: Result<(String, bool, usize), String>,
+    calamine: Result<(String, bool, usize, AnnotationOmissionScope), String>,
     csv_fallback: impl FnOnce() -> Result<String, String>,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, AnnotationOmissionScope) {
     match calamine {
-        Ok((body, true, 0)) if !body.trim().is_empty() => (Some(body), None),
-        Ok((body, true, unavailable)) if !body.trim().is_empty() => (
+        Ok((body, true, 0, scope)) if !body.trim().is_empty() => (Some(body), None, scope),
+        Ok((body, true, unavailable, scope)) if !body.trim().is_empty() => (
             Some(body),
             Some(format!(
                 "部分工作表的值读取失败，{unavailable} 个工作表仅余注记；正文不是文件完整内容"
             )),
+            scope,
         ),
         other => {
             // Clone the original error instead of consuming `other` — the
@@ -197,12 +206,18 @@ fn spreadsheet_ingest_result(
                     // 回退产物只是首个工作表的导出，未必含全部工作表——
                     // 正文里的注记不足以让附件消费者撤下「完整内容」宣称。
                     Some("表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into()),
+                    // 回退正文是重新构造的 CSV 导出，不再携带省略披露注记。
+                    AnnotationOmissionScope::None,
                 ),
                 Err(e) => match other {
-                    Ok((diagnostics, _, _)) if !diagnostics.trim().is_empty() => {
-                        (Some(diagnostics), Some(fb_err.unwrap_or(e)))
+                    Ok((diagnostics, _, _, scope)) if !diagnostics.trim().is_empty() => {
+                        (Some(diagnostics), Some(fb_err.unwrap_or(e)), scope)
                     }
-                    _ => (None, Some(fb_err.unwrap_or(e))),
+                    _ => (
+                        None,
+                        Some(fb_err.unwrap_or(e)),
+                        AnnotationOmissionScope::None,
+                    ),
                 },
             }
         }
@@ -212,22 +227,21 @@ fn spreadsheet_ingest_result(
 /// calamine 读电子表格全部工作表 → 逐行文本。每个工作表加 `## 工作表：名` 小标题，
 /// 每行用 ` | ` 连接非空尾部单元格（去掉行尾连续空单元格），整行空则跳过。
 /// 单元格内换行折成空格，避免破坏「一行 = 一条记录」的语义（利于切块/检索）。
-fn spreadsheet_all_sheets_text(path: &Path) -> Result<(String, bool, usize), String> {
+/// 返回元组见 [`spreadsheet_text_from_bytes_impl`]。
+fn spreadsheet_all_sheets_text(
+    path: &Path,
+) -> Result<(String, bool, usize, AnnotationOmissionScope), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
-    spreadsheet_text_from_bytes(&bytes)
+    spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
 }
 
-/// 抽取核心（接收字节，便于单测喂 fixture）。见 [`spreadsheet_all_sheets_text`]。
-/// Returns `(body, whether at least one sheet has content, count of sheets
-/// with unavailable-value annotations)`: bool = fallback eligibility
-/// (diagnostic annotations alone do not count as "content"; but for sheets
-/// containing only uncached formulas, their formula annotations are the
-/// actual extracted content and count as returnable content); usize = the
-/// mixed-workbook
-/// 「有值但不完整」信号（复审 workbook-completeness P2 要求与「有值」
-/// 分开携带，附件消费者据此不得把部分证据当完整内容）。
+/// Test convenience wrapper keeping the historical 3-tuple shape: tests that
+/// assert on the extraction body rarely care about the producer scope; the
+/// scope flows through [`spreadsheet_all_sheets_text`] into [`IngestResult`].
+#[cfg(test)]
 fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize), String> {
     spreadsheet_text_from_bytes_impl(bytes, &FormulaScanBudget::new())
+        .map(|(body, has_content, unavailable, _scope)| (body, has_content, unavailable))
 }
 
 /// Test-only entry running the extraction core with explicit scan budgets and
@@ -237,15 +251,26 @@ fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize), St
 fn spreadsheet_text_from_bytes_with_budget(
     bytes: &[u8],
     scan_budget: &FormulaScanBudget,
-) -> (Result<(String, bool, usize), String>, usize) {
+) -> (
+    Result<(String, bool, usize, AnnotationOmissionScope), String>,
+    usize,
+) {
     let result = spreadsheet_text_from_bytes_impl(bytes, scan_budget);
     (result, scan_budget.started_scans.get())
 }
 
+/// 抽取核心（接收字节，便于单测喂 fixture）。返回
+/// `(body, 是否至少一个工作表有内容, 值不可用的工作表数, 生产者范围声明)`：
+/// bool = 回退资格（纯诊断注记不算「内容」；但仅含未缓存公式的工作表，
+/// 公式注记本身就是被抽取的内容，算可返回内容）；usize = 混合工作簿的
+/// 「有值但不完整」信号（复审 workbook-completeness P2 要求与「有值」
+/// 分开携带，附件消费者据此不得把部分证据当完整内容）；scope = 省略披露
+/// 注记存在时的内容范围声明（round-6 review：消费方据此措辞，不得从
+/// markdown 文本反推），无披露时为 [`AnnotationOmissionScope::None`]。
 fn spreadsheet_text_from_bytes_impl(
     bytes: &[u8],
     scan_budget: &FormulaScanBudget,
-) -> Result<(String, bool, usize), String> {
+) -> Result<(String, bool, usize, AnnotationOmissionScope), String> {
     // DataType trait provides Data::is_empty() (method on calamine types).
     use calamine::{Data, DataType, Reader, Sheets, open_workbook_auto_from_rs};
 
@@ -375,25 +400,46 @@ fn spreadsheet_text_from_bytes_impl(
     if annotations_incomplete {
         out.insert_str(0, FORMULA_STRUCTURE_OMISSION_NOTE);
     }
+    // Producer-attested scope (round-6 review): the disclosure exists exactly
+    // when the note above is inserted, and only the producer knows whether the
+    // body holds stored cell values at all. A formula-only workbook (openpyxl
+    // output: formulas without cached <v> results) renders annotations but no
+    // values — attachment consumers must not claim completeness for calculated
+    // results there, which string-matching the note cannot distinguish.
+    let scope = if !annotations_incomplete {
+        AnnotationOmissionScope::None
+    } else if values_sheets > 0 {
+        AnnotationOmissionScope::ValuesWithOmittedAnnotations
+    } else {
+        AnnotationOmissionScope::AnnotationsOnly
+    };
     Ok((
         out,
         values_sheets > 0 || formula_content_sheets > 0,
         unavailable_sheets,
+        scope,
     ))
 }
 
 const FORMULA_STRUCTURE_OMISSION_NOTE: &str =
     "> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\n";
 
-/// Whether the given attachment markdown carries the spreadsheet
-/// annotation-omission disclosure: complete cell values with partially
-/// omitted formula/structure annotations. Attachment consumers use it to
-/// scope their "complete content" claims to the cell values instead of
-/// claiming unqualified completeness next to the omission note, and the CLI
-/// export receipt uses it to repeat the disclosure in terminal output (the
-/// written file always retains the note itself).
-pub fn markdown_discloses_annotation_omission(markdown: &str) -> bool {
-    markdown.contains(FORMULA_STRUCTURE_OMISSION_NOTE)
+/// Test-only fixture shared with sibling modules (assistant attachment
+/// construction tests, round-6 P2): a single-sheet XLSX workbook holding
+/// `rows` uncached formula cells without cached `<v>` results (openpyxl
+/// output shape). With `rows` above [`MAX_FORMULAS_PER_SHEET`] the rendered
+/// formula note list truncates, the extraction discloses the annotation-
+/// omission note, and the body carries zero stored cell values — the exact
+/// case where a "complete values" claim would be unsupported.
+#[cfg(test)]
+pub(crate) fn uncached_formula_only_workbook_bytes(rows: usize) -> Vec<u8> {
+    let rows_xml: String = (1..=rows)
+        .map(|n| format!(r#"<row r="{n}"><c r="A{n}"><f>SUM({n})</f></c></row>"#))
+        .collect();
+    let worksheet = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:A1"/><sheetData>{rows_xml}</sheetData></worksheet>"#
+    );
+    super::spreadsheet_structure::single_sheet_workbook_fixture(&worksheet)
 }
 
 /// Wall-clock budget for one streaming formula scan. Calamine's
@@ -865,10 +911,15 @@ mod tests {
         assert!(values_sheets, "{txt}");
         assert_eq!(unavailable, 1, "{txt}");
         assert!(txt.contains("cpu-a | 83.6"), "{txt}");
-        let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok((txt.clone(), true, unavailable)), || {
-                panic!("值路径成功时绝不允许发起 CSV 回退")
-            });
+        let (markdown, warning, _scope) = super::spreadsheet_ingest_result(
+            Ok((
+                txt.clone(),
+                true,
+                unavailable,
+                AnnotationOmissionScope::None,
+            )),
+            || panic!("值路径成功时绝不允许发起 CSV 回退"),
+        );
         assert_eq!(markdown.as_deref(), Some(txt.as_str()));
         let warning = warning.expect("混合工作簿必须携带不完整 warning");
         assert!(warning.contains("1 个工作表仅余注记"), "{warning}");
@@ -877,29 +928,57 @@ mod tests {
 
     #[test]
     fn spreadsheet_ingest_result_verdicts() {
-        let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok(("body".into(), true, 0)), || {
-                panic!("完整成功路径不允许触发回退")
-            });
+        let (markdown, warning, scope) = super::spreadsheet_ingest_result(
+            Ok(("body".into(), true, 0, AnnotationOmissionScope::None)),
+            || panic!("完整成功路径不允许触发回退"),
+        );
         assert_eq!(markdown.as_deref(), Some("body"));
         assert!(warning.is_none());
-        let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok((String::new(), false, 2)), || {
-                Ok("host,temp\ncpu-a,83.6".into())
-            });
+        assert_eq!(scope, AnnotationOmissionScope::None);
+        // The producer scope passes through the success arms untouched, so a
+        // formula-only attestation survives the verdict unchanged.
+        let (markdown, warning, scope) = super::spreadsheet_ingest_result(
+            Ok((
+                "body".into(),
+                true,
+                0,
+                AnnotationOmissionScope::AnnotationsOnly,
+            )),
+            || panic!("完整成功路径不允许触发回退"),
+        );
+        assert_eq!(markdown.as_deref(), Some("body"));
+        assert!(warning.is_none());
+        assert_eq!(scope, AnnotationOmissionScope::AnnotationsOnly);
+        let (markdown, warning, scope) = super::spreadsheet_ingest_result(
+            Ok((String::new(), false, 2, AnnotationOmissionScope::None)),
+            || Ok("host,temp\ncpu-a,83.6".into()),
+        );
         assert!(markdown.unwrap().contains("> 注：表格解析回退到 CSV"));
         assert!(warning.unwrap().contains("仅含首个工作表"));
-        let (markdown, warning) = super::spreadsheet_ingest_result(
-            Ok(("(values unavailable: boom)".into(), false, 1)),
+        // The rebuilt CSV fallback body never carries the disclosure note, so
+        // the scope must reset even when the extraction attempt had one.
+        assert_eq!(scope, AnnotationOmissionScope::None);
+        let (markdown, warning, scope) = super::spreadsheet_ingest_result(
+            Ok((
+                "(values unavailable: boom)".into(),
+                false,
+                1,
+                AnnotationOmissionScope::AnnotationsOnly,
+            )),
             || Err("soffice 不可用".into()),
         );
         assert_eq!(markdown.as_deref(), Some("(values unavailable: boom)"));
         assert_eq!(warning.as_deref(), Some("soffice 不可用"));
+        assert_eq!(
+            scope,
+            AnnotationOmissionScope::AnnotationsOnly,
+            "retained diagnostics still carry the disclosure the producer inserted"
+        );
         // Calamine Err + fallback Err (production branch: extraction body
         // empty / absent): no markdown at all, and the ORIGINAL calamine
         // error surfaces as the warning — the fallback error only wins when
         // there is no original to report.
-        let (markdown, warning) =
+        let (markdown, warning, scope) =
             super::spreadsheet_ingest_result(Err("calamine 解析失败: boom".into()), || {
                 Err("soffice 不可用".into())
             });
@@ -909,6 +988,7 @@ mod tests {
             Some("calamine 解析失败: boom"),
             "original calamine error must be the warning"
         );
+        assert_eq!(scope, AnnotationOmissionScope::None);
     }
 
     #[test]
@@ -1355,8 +1435,13 @@ mod tests {
                 std::time::Duration::from_secs(MAX_FORMULA_SCAN_WORKBOOK_SECONDS),
             ),
         );
-        let (txt, has_content, _unavailable) = result.expect("ingest must not fail");
+        let (txt, has_content, _unavailable, scope) = result.expect("ingest must not fail");
         assert_eq!(scans, 1, "the scan must start and then breach mid-stream");
+        assert_eq!(
+            scope,
+            AnnotationOmissionScope::ValuesWithOmittedAnnotations,
+            "breached annotations with stored values attest the values scope: {scope:?}"
+        );
         assert!(!txt.contains("### 工作表公式"), "no formula notes: {txt}");
         assert!(
             txt.contains("公式或结构注记未全部提取"),
@@ -1369,10 +1454,15 @@ mod tests {
         assert!(has_content, "values still count as content");
         // End-to-end verdict: values are complete, so no CSV fallback and no
         // value-incomplete warning — the omission stays inline only.
-        let (markdown, warning) =
-            super::spreadsheet_ingest_result(Ok((txt.clone(), has_content, 0)), || {
-                panic!("值路径成功时绝不允许发起 CSV 回退")
-            });
+        let (markdown, warning, _scope) = super::spreadsheet_ingest_result(
+            Ok((
+                txt.clone(),
+                has_content,
+                0,
+                AnnotationOmissionScope::ValuesWithOmittedAnnotations,
+            )),
+            || panic!("值路径成功时绝不允许发起 CSV 回退"),
+        );
         assert_eq!(markdown.as_deref(), Some(txt.as_str()));
         assert!(
             markdown.unwrap().contains("公式或结构注记未全部提取"),
@@ -1427,7 +1517,7 @@ mod tests {
                 std::time::Duration::from_micros(10),
             ),
         );
-        let (txt, _has_content, _unavailable) = result.expect("ingest must not fail");
+        let (txt, _has_content, _unavailable, _scope) = result.expect("ingest must not fail");
         assert_eq!(
             scans, 1,
             "exactly the first sheet's scan may start; later sheets skip"
@@ -1470,7 +1560,7 @@ mod tests {
                 std::time::Duration::from_secs(MAX_FORMULA_SCAN_WORKBOOK_SECONDS),
             ),
         );
-        let (txt, has_content, _unavailable) = result.expect("ingest must not fail");
+        let (txt, has_content, _unavailable, _scope) = result.expect("ingest must not fail");
         assert_eq!(scans, 0, "junk-only sheet must not start a scan");
         assert!(!has_content, "junk sheet contributes no content: {txt}");
         assert!(!txt.contains("### 工作表公式"), "{txt}");
@@ -1496,7 +1586,7 @@ mod tests {
                 std::time::Duration::from_secs(MAX_FORMULA_SCAN_WORKBOOK_SECONDS),
             ),
         );
-        let (txt, has_content, _unavailable) = result.expect("ingest must not fail");
+        let (txt, has_content, _unavailable, _scope) = result.expect("ingest must not fail");
         assert_eq!(scans, 1, "only the Data sheet starts a scan");
         assert!(has_content, "{txt}");
         assert!(txt.contains("7"), "{txt}");
@@ -1509,11 +1599,9 @@ mod tests {
         // 2049 uncached formula cells: MAX_FORMULAS_PER_SHEET truncates the
         // note list, and `append_formula_entries`' `!truncated` return must
         // reach annotations_incomplete (reverting that return value would
-        // otherwise pass the whole suite — round-2 P2-2).
-        let rows: String = (1..=2049)
-            .map(|n| format!(r#"<row r="{n}"><c r="A{n}"><f>SUM({n})</f></c></row>"#))
-            .collect();
-        let bytes = single_sheet_body(&rows);
+        // otherwise pass the whole suite — round-2 P2-2). Same fixture as the
+        // assistant attachment tests carry through message construction.
+        let bytes = uncached_formula_only_workbook_bytes(2049);
         let (txt, has_content, _unavailable) =
             spreadsheet_text_from_bytes(&bytes).expect("ingest must not fail");
         assert!(has_content, "formula notes are real content: {txt}");

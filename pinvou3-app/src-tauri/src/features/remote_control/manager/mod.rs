@@ -4306,6 +4306,8 @@ mod tests {
                 token_estimate: 2,
                 byte_size: 3,
                 warning: None,
+                annotation_omission_scope:
+                    crate::features::files::file_ingest::AnnotationOmissionScope::None,
             },
             bytes: 64,
             reservation_id: reservation_id.map(str::to_string),

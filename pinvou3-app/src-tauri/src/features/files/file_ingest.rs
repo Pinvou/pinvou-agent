@@ -42,7 +42,8 @@ mod text_decode;
 mod visual_preview;
 
 pub use ingest_deps::{DependencyCheckItem, check_dependencies, install_dependencies};
-pub use ingest_office::markdown_discloses_annotation_omission;
+#[cfg(test)]
+pub(crate) use ingest_office::uncached_formula_only_workbook_bytes;
 pub use visual_preview::{
     MAX_PREVIEW_TOTAL_BYTES, image_file_to_data_uri, libreoffice_to_inline_html, ocr_image_for_kb,
     office_to_png_data_uris, pdf_to_png_data_uris, preview_error_is_too_large,
@@ -155,6 +156,26 @@ impl AttachmentLimitViolation {
     }
 }
 
+/// 电子表格抽取生产者对转换产物的范围声明（round-6 review）。仅由电子表格
+/// 抽取生产者写入 [`IngestResult`]，附件/CLI 消费方据此选择完整性宣称的措辞；
+/// **不得**从 markdown 文本反推——注记文本可能被任何文档引用（P3：全文
+/// 字符串匹配会让普通文本文档误触发电子表格专属引导），而「公式注记里没有
+/// 已存储数值」这一事实只有生产者知道（P2：公式未经求值，文本不是数值集）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationOmissionScope {
+    /// 非电子表格抽取，或抽取未出现注记缺漏（无省略披露）。
+    #[default]
+    None,
+    /// 带省略披露注记，且抽取产物**包含**已存储的单元格数值（至少一个
+    /// 工作表的值被读取）。公式/结构注记部分缺失；未缓存计算结果的公式
+    /// 未经求值。
+    ValuesWithOmittedAnnotations,
+    /// 带省略披露注记，且抽取产物**不含**任何已存储的单元格数值——只有
+    /// 未缓存公式的注记文本。公式未经求值；该文本不是数值数据集。
+    AnnotationsOnly,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestResult {
     /// 类型分类：text / pdf / docx / xlsx / image / binary
@@ -171,6 +192,10 @@ pub struct IngestResult {
     pub byte_size: u64,
     /// 警告或错误消息：超大、缺工具、不支持视觉等。前端 chip 上 ⚠️ 显示。
     pub warning: Option<String>,
+    /// 电子表格抽取的范围声明。`serde(default)`：前端携带的旧附件 JSON 与
+    /// 非电子表格生产者不带该字段，缺省为 [`AnnotationOmissionScope::None`]。
+    #[serde(default)]
+    pub annotation_omission_scope: AnnotationOmissionScope,
 }
 
 impl IngestResult {
@@ -194,6 +219,7 @@ impl IngestResult {
             token_estimate: 0,
             byte_size,
             warning: Some(warning.into()),
+            annotation_omission_scope: AnnotationOmissionScope::None,
         }
     }
 
@@ -218,6 +244,7 @@ impl IngestResult {
             token_estimate,
             byte_size,
             warning: None,
+            annotation_omission_scope: AnnotationOmissionScope::None,
         }
     }
 
@@ -232,6 +259,7 @@ impl IngestResult {
             token_estimate: 0,
             byte_size,
             warning: None,
+            annotation_omission_scope: AnnotationOmissionScope::None,
         }
     }
 }
@@ -619,6 +647,7 @@ mod tests {
             token_estimate: 0,
             byte_size: 5,
             warning: Some("缺工具".into()),
+            annotation_omission_scope: AnnotationOmissionScope::None,
         };
         assert_eq!(via_ctor.kind, literal.kind);
         assert_eq!(via_ctor.basename, literal.basename);
@@ -630,6 +659,10 @@ mod tests {
         assert_eq!(via_ctor.token_estimate, literal.token_estimate);
         assert_eq!(via_ctor.byte_size, literal.byte_size);
         assert_eq!(via_ctor.warning, literal.warning);
+        assert_eq!(
+            via_ctor.annotation_omission_scope,
+            literal.annotation_omission_scope
+        );
 
         // with_markdown()：markdown Some、token_estimate=estimate_tokens、warning None。
         let md = "# 标题\n正文内容".to_string();
@@ -642,6 +675,7 @@ mod tests {
             token_estimate: estimate_tokens(&md),
             byte_size: 5,
             warning: None,
+            annotation_omission_scope: AnnotationOmissionScope::None,
         };
         assert_eq!(via_ctor.kind, literal.kind);
         assert_eq!(via_ctor.path, literal.path);
@@ -649,6 +683,10 @@ mod tests {
         assert_eq!(via_ctor.token_estimate, literal.token_estimate);
         assert_eq!(via_ctor.byte_size, literal.byte_size);
         assert_eq!(via_ctor.warning, literal.warning);
+        assert_eq!(
+            via_ctor.annotation_omission_scope,
+            literal.annotation_omission_scope
+        );
 
         // placeholder()：markdown None、token_estimate 0、warning None。
         let via_ctor = IngestResult::placeholder("image", &basename, &tmp, 5);

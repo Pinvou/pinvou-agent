@@ -48,6 +48,7 @@ pub(super) fn ingest_text(
         token_estimate: tokens,
         byte_size,
         warning,
+        annotation_omission_scope: super::AnnotationOmissionScope::None,
     }
 }
 
@@ -94,6 +95,7 @@ pub(super) fn sniff_text_or_binary(
         token_estimate: tokens,
         byte_size,
         warning: encoding_warning,
+        annotation_omission_scope: super::AnnotationOmissionScope::None,
     }
 }
 
