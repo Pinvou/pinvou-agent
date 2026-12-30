@@ -2076,11 +2076,15 @@ pub fn restore_checkpoint(
         // 「清不掉才写位置」设计意图在此落地——清理成功仍写路径，等于把
         // 私有树布局无谓地交给 UI 气泡/日志）。checkout-index -f -a 不是
         // 原子操作（实测会在部分文件已写回后才失败），错误措辞必须如实
-        // 说明「可能已部分写回」并指路撤销恢复，而不是声称「回退已中止」。
+        // 说明「可能已部分写回」。指路必须可用（PR #940 round-6 评审 P2）：
+        // 编排命令在此错误上提前返回，截断侧的恢复点记录尚未落账，首次回退
+        // 失败时「撤销回退」没有可解析的记录——此处不得再许诺撤销；可用
+        // 的自救是直接重试本操作（写回幂等，重试会重做未完成的写回；回退
+        // 与反悔的重试同义），与截断失败路径的既有措辞同一契约。
         let cleanup = fs::remove_dir_all(&keep_dir);
         let stranded = cleanup.is_err().then(|| keep_dir.display().to_string());
         bail!(
-            "写回 checkpoint 文件失败（回退未完成，工作区可能已部分写回，可用撤销恢复回退前状态；敏感文件副本{}{}）: {checkout_error:#}{}",
+            "写回 checkpoint 文件失败（操作未完成，工作区可能已部分写回；请直接重试，写回幂等会重做未完成的写回；应用内没有单独恢复代码的入口；敏感文件副本{}{}）: {checkout_error:#}{}",
             if cleanup.is_ok() {
                 "已清理"
             } else {
@@ -3043,6 +3047,38 @@ mod tests {
         assert!(
             purge > add,
             "the snapshot-path purge must run after the add -A to re-close the gitignore-negation hole"
+        );
+    }
+
+    /// PR #940 round-6 review (P2): checkout-index -f -a is not atomic and the
+    /// rewind command returns before any recovery point is recorded, so a
+    /// first rewind that fails here has NO undo record to resolve — the
+    /// failure guidance must not advertise the in-app Undo. Pin the bail copy
+    /// to the working self-rescue (retry the operation; the rewrite is
+    /// idempotent), the same contract as the truncate-failure guidance.
+    #[test]
+    fn failed_checkout_guidance_offers_retry_not_undo() {
+        let source = include_str!("mod.rs");
+        let branch = source
+            .split("if let Err(checkout_error) = git_ok(&repo, &execution_root, &[\"checkout-index\", \"-f\", \"-a\"])")
+            .nth(1)
+            .expect("checkout-index failure branch must exist");
+        let message = branch
+            .split("bail!(")
+            .nth(1)
+            .and_then(|rest| rest.split('"').nth(1))
+            .expect("the failure branch must bail with a literal message");
+        assert!(
+            !message.contains("撤销"),
+            "the guidance must not offer the in-app Undo: no recovery point is recorded on this path"
+        );
+        assert!(
+            message.contains("请直接重试"),
+            "the guidance must point at the idempotent retry"
+        );
+        assert!(
+            message.contains("工作区可能已部分写回"),
+            "the partial-write disclosure must stay"
         );
     }
 

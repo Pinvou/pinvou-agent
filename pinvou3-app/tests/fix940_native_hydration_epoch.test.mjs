@@ -528,6 +528,87 @@ try {
     assert.equal(timers.count, 0);
   });
 
+  // PR #940 round-6 review (P2): when chat:done arrives while the initial
+  // hydration read is still awaiting its timeline, the recovery scheduler
+  // starts a second load that supersedes the first. If that second
+  // load_session rejects, the swallowed rejection used to leave the cold lane
+  // with no timer, no further trigger and lane.hydrated false forever —
+  // sessionReady never flipped and the session could not send. A rejected
+  // reload must hand control back to the bounded chain.
+  await test('F7: a rejected recovery reload re-arms the bounded chain so the active session self-heals', async () => {
+    const lane = createNativeLane();
+    const timers = createFakeTimers();
+    let reloadCalls = 0;
+    const failReloads = 1;
+    const reload = () => {
+      reloadCalls += 1;
+      if (reloadCalls <= failReloads) return Promise.reject(new Error('load_session failed'));
+      lane.hydrated = true;
+      return Promise.resolve();
+    };
+    const recovery = createNativeColdHydrationRecovery(reload, {
+      isActive: () => true,
+      delaysMs: [10, 20],
+      setTimeout: (cb, ms) => timers.setTimeout(cb, ms),
+      clearTimeout: id => timers.clearTimeout(id),
+    });
+    recovery.onChatDone(SESSION_ID, lane);
+    await flushMicrotasks();
+    assert.equal(reloadCalls, 1);
+    assert.equal(lane.hydrated, false);
+
+    // THE PIN: the rejection must not swallow the recovery — a bounded retry
+    // is armed for the still-active, still-cold lane.
+    assert.equal(timers.count, 1, 'a rejected reload re-arms the bounded delayed chain');
+    assert.deepEqual(timers.delays(), [10]);
+    timers.runNext();
+    await flushMicrotasks();
+    assert.equal(reloadCalls, 2, 'the re-armed retry reloads again');
+    assert.equal(lane.hydrated, true, 'the retry heals the lane');
+    assert.equal(timers.count, 0, 'a successful settle stops the chain');
+
+    // Bounded: a persistently failing reload exhausts the chain and stops
+    // (initial chat:done load + one retry per delay entry).
+    const lane2 = createNativeLane();
+    const timers2 = createFakeTimers();
+    let failingCalls = 0;
+    const failingRecovery = createNativeColdHydrationRecovery(() => {
+      failingCalls += 1;
+      return Promise.reject(new Error('down'));
+    }, {
+      isActive: () => true,
+      delaysMs: [10, 20],
+      setTimeout: (cb, ms) => timers2.setTimeout(cb, ms),
+      clearTimeout: id => timers2.clearTimeout(id),
+    });
+    failingRecovery.onChatDone(SESSION_ID, lane2);
+    await flushMicrotasks();
+    timers2.runNext();
+    await flushMicrotasks();
+    timers2.runNext();
+    await flushMicrotasks();
+    assert.equal(failingCalls, 3, 'bounded chain: initial load plus one retry per delay entry');
+    assert.equal(timers2.count, 0, 'the exhausted chain leaves no timer');
+
+    // An inactive lane (user switched away) must not re-arm on rejection.
+    const lane3 = createNativeLane();
+    const timers3 = createFakeTimers();
+    let inactiveCalls = 0;
+    const inactiveRecovery = createNativeColdHydrationRecovery(() => {
+      inactiveCalls += 1;
+      return Promise.reject(new Error('down'));
+    }, {
+      isActive: () => false,
+      delaysMs: [10],
+      setTimeout: (cb, ms) => timers3.setTimeout(cb, ms),
+      clearTimeout: id => timers3.clearTimeout(id),
+    });
+    inactiveRecovery.onChatDone(SESSION_ID, lane3);
+    await flushMicrotasks();
+    assert.equal(inactiveCalls, 0, 'inactive lanes never reload');
+    assert.equal(timers3.count, 0, 'inactive lanes arm no retry on rejection');
+  });
+
   await test('CodexAcpView wires recovery into loadSession, guardedReload, chat:done, and unmount cleanup', () => {
     const viewSource = readFileSync(path.join(root, 'src', 'features', 'codex', 'CodexAcpView.jsx'), 'utf8');
     assert.ok(viewSource.includes('createNativeColdHydrationRecovery('), 'CodexAcpView constructs the recovery scheduler');
