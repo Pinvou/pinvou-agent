@@ -2447,12 +2447,30 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
         && !fetchedCloneEventKeys.has(`${event.event}:${String(event.turn_id)}:${Number(event.timestamp) || 0}`))
       .map(event => Number(event.timestamp) || 0);
     const locallyTerminatedEcho = echoTs => priorDoneTsList.some(doneTs => doneTs >= echoTs);
+    // Hydrated-user candidates indexed by normalized bubble text (indices in
+    // ascending cursor order, built once per hydrate). The absorb gate's
+    // per-candidate refusals never advance hydratedCursor, so the former
+    // cursor rescan compared every prior user against every remaining
+    // hydrated user — O(priorUsers × hydratedUsers) sameUserBubbleText calls
+    // on echo-marked re-hydrates (a ~230ms main-thread stall @2000 turns).
+    // Walking only the same-text candidate list keeps the scan order and the
+    // gate evaluation sequence byte-identical (sameUserBubbleText(left, right)
+    // ⇔ normalized equality; raw-equal strings normalize equal too).
+    const hydratedUserTextIndex = new Map();
+    hydratedUserIndices.forEach((itemIndex, cursor) => {
+      const key = normalizeUserBubbleText(lane.items[itemIndex].text);
+      if (!hydratedUserTextIndex.has(key)) hydratedUserTextIndex.set(key, []);
+      hydratedUserTextIndex.get(key).push(cursor);
+    });
     for (let priorIndex = 0; priorIndex < priorItems.length; priorIndex += 1) {
       const priorUser = priorItems[priorIndex];
       if (!priorUser || priorUser.type !== 'user') continue;
-      for (let cursor = hydratedCursor; cursor < hydratedUserIndices.length; cursor += 1) {
+      const textCandidates = hydratedUserTextIndex.get(normalizeUserBubbleText(priorUser.text));
+      if (!textCandidates) continue;
+      for (const cursor of textCandidates) {
+        if (cursor < hydratedCursor || matchedHydratedUsers.has(cursor)) continue;
         const hydratedItem = lane.items[hydratedUserIndices[cursor]];
-        if (matchedHydratedUsers.has(cursor) || !sameUserBubbleText(hydratedItem.text, priorUser.text)) continue;
+        if (!sameUserBubbleText(hydratedItem.text, priorUser.text)) continue;
         // A repeated prompt (e.g. "continue") sent after an older turn that
         // already terminated before this optimistic send is a new turn, not
         // the same bubble: keep it as a trailing live user instead of merging
