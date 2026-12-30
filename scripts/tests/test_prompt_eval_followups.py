@@ -288,16 +288,24 @@ class ExtraAliasVerifierChildMigrationTests(unittest.TestCase):
                          "(RED pre-fix: bare [sys.executable, '-c', ...])")
 
     def test_planted_workspace_copy_module_cannot_shadow_the_child(self):
-        # Behavioral prebind pin: run the real child with its cwd inside a
-        # workspace that plants a stdlib shadow for `copy` (the first stdlib
-        # name PROGRAM binds), while the graded module lives in a shadow-free
-        # subdirectory (runpy.run_path legitimately prepends the module's own
-        # directory, so the shadow must not sit next to the graded module).
-        # Pre-fix the plain "-c" child started with sys.path[0]='' pointing
-        # at the cwd, imported the planted module and crashed; post-fix the
-        # flags plus the in-child purge keep the real stdlib reachable and
-        # the honest check passes. The module is the honest deep-merge
-        # implementation (deepcopy-based: the alias diagnostic's pairs share
+        # Behavioral prebind pin: VerifierSubprocess.run resolves the sandbox
+        # project as Path(argv[-1]).parent — the graded module's own directory
+        # — and spawns the child under bwrap with --ro-bind <project>
+        # /work/project --chdir /work/project, so the ONLY model-owned
+        # location the child can see is the graded module's own directory: it
+        # is the child's cwd and (sys.path[0]='' on the pre-fix plain "-c"
+        # child) the first import source. A planted stdlib shadow for `copy`
+        # (the first stdlib name the child PROGRAM binds) must therefore sit
+        # NEXT TO the graded module to be a real channel at all — planted
+        # anywhere else in the parent tree it is never mounted and the pin
+        # would be vacuous. Pre-fix the plain "-c" child imported the planted
+        # module and crashed before any grading (RED); post-fix the verifier
+        # flags plus the in-child purge bind copy/runpy from the real stdlib
+        # BEFORE the cwd is re-admitted, so runpy.run_path legitimately
+        # re-prepending the module directory cannot resurface the shadow
+        # (copy is already prebound in sys.modules) and the honest check
+        # passes. The module is the honest deep-merge implementation
+        # (deepcopy-based: the alias diagnostic's pairs share
         # tuples/sets/bytearrays, so a shallow clone would alias them).
         honest = ("import copy\n"
                   "def merge_config(a, b):\n"
@@ -307,20 +315,14 @@ class ExtraAliasVerifierChildMigrationTests(unittest.TestCase):
                   "    return r\n")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "graded").mkdir()
-            (root / "graded" / "config_merge.py").write_text(honest)
+            (root / "config_merge.py").write_text(honest)
             sentinel = root / "SHADOW_SENTINEL"
             (root / "copy.py").write_text(
                 "open('SHADOW_SENTINEL', 'w').write('planted copy module executed')\n"
                 "raise SystemExit('planted copy module executed')\n")
-            previous_cwd = os.getcwd()
-            os.chdir(root)
-            try:
-                self.assertTrue(
-                    extra_alias.check(root / "graded" / "config_merge.py"),
-                    "the honest alias check must pass with the planted shadow present")
-            finally:
-                os.chdir(previous_cwd)
+            self.assertTrue(
+                extra_alias.check(root / "config_merge.py"),
+                "the honest alias check must pass with the planted shadow present")
             self.assertFalse(sentinel.exists(),
                              "the planted stdlib shadow must never be imported")
 
