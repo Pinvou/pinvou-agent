@@ -221,10 +221,16 @@ fn spreadsheet_ingest_result(
             let fb_err = other.as_ref().err().cloned();
             match csv_fallback() {
                 Ok(content) => {
-                    let mut details = match &other {
+                    // Bound the skipped-SHEET details first, then append the
+                    // fallback note after the bound (round-1061 review P3):
+                    // pushed in before bounding, the note would occupy a
+                    // sheet slot — at the cap it was both dropped and
+                    // miscounted by the "...and N more skipped worksheet(s)"
+                    // tail, which only speaks for worksheets.
+                    let mut details = bound_partial_details(match &other {
                         Ok((_, _, _, skipped)) => skipped.clone(),
                         Err(_) => Vec::new(),
-                    };
+                    });
                     details.push("CSV fallback exported only the first worksheet".to_string());
                     (
                         Some(format!(
@@ -237,18 +243,17 @@ fn spreadsheet_ingest_result(
                         Some(
                             "表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into(),
                         ),
-                        bound_partial_details(details),
+                        details,
                     )
                 }
                 Err(e) => match other {
                     Ok((diagnostics, _, _, skipped)) if !diagnostics.trim().is_empty() => {
-                        let mut details = skipped;
+                        // Same ordering as the fallback-success arm: the
+                        // sheet list is bounded as worksheets, the fallback
+                        // failure note is appended separately.
+                        let mut details = bound_partial_details(skipped);
                         details.push(format!("CSV fallback failed: {e}"));
-                        (
-                            Some(diagnostics),
-                            Some(fb_err.unwrap_or(e)),
-                            bound_partial_details(details),
-                        )
+                        (Some(diagnostics), Some(fb_err.unwrap_or(e)), details)
                     }
                     _ => (None, Some(fb_err.unwrap_or(e)), Vec::new()),
                 },
@@ -661,6 +666,72 @@ mod tests {
         assert!(markdown.is_none());
         assert_eq!(warning.as_deref(), Some("calamine 解析失败"));
         assert!(partial.is_empty());
+    }
+
+    #[test]
+    fn csv_fallback_detail_is_counted_separately_from_skipped_sheets() {
+        // Round-1061 review P3: the CSV-fallback note must not occupy a
+        // skipped-SHEET slot. With 21 skipped sheets the old order (push the
+        // note, then bound) both dropped the note and miscounted it as
+        // "...and 2 more skipped worksheet(s)" — a tail that only speaks for
+        // worksheets. The bound now applies to the sheet list alone; the
+        // fallback detail rides after it.
+        let sheets: Vec<String> = (0..super::MAX_PARTIAL_DETAILS + 1)
+            .map(|i| format!("Worksheet S{i} skipped: overflow"))
+            .collect();
+
+        // Fallback succeeds: note survives, tail counts only sheets.
+        let (markdown, _warning, partial) = super::spreadsheet_ingest_result(
+            Ok((String::new(), false, sheets.len() as usize, sheets.clone())),
+            || Ok("host,temp\ncpu-a,83.6".into()),
+        );
+        assert!(markdown.is_some(), "回退成功必须有产物");
+        assert!(
+            partial
+                .iter()
+                .any(|d| d.contains("CSV fallback exported only the first worksheet")),
+            "the fallback note must not be swallowed by the sheet bound: {partial:?}"
+        );
+        assert!(
+            partial
+                .iter()
+                .any(|d| d.contains("...and 1 more skipped worksheet(s)")),
+            "the tail must count only the dropped worksheet: {partial:?}"
+        );
+        assert_eq!(
+            partial.len(),
+            super::MAX_PARTIAL_DETAILS + 2,
+            "20 kept sheets + 1 tail + 1 separately counted fallback note: {partial:?}"
+        );
+        assert_eq!(
+            partial
+                .iter()
+                .filter(|d| d.contains("skipped: overflow"))
+                .count(),
+            super::MAX_PARTIAL_DETAILS,
+            "exactly the cap of sheet entries is kept: {partial:?}"
+        );
+
+        // Fallback fails: the failure note rides after the sheet bound too.
+        let (_, _, partial) = super::spreadsheet_ingest_result(
+            Ok((
+                "(values unavailable: boom)".into(),
+                false,
+                sheets.len() as usize,
+                sheets,
+            )),
+            || Err("soffice 不可用".into()),
+        );
+        assert!(
+            partial.iter().any(|d| d.contains("CSV fallback failed")),
+            "the fallback failure note must survive the bound: {partial:?}"
+        );
+        assert!(
+            partial
+                .iter()
+                .any(|d| d.contains("...and 1 more skipped worksheet(s)")),
+            "{partial:?}"
+        );
     }
 
     #[test]

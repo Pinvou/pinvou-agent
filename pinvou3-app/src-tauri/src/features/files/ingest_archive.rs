@@ -138,6 +138,20 @@ pub(super) fn ingest_archive(
             // must stay traceable which member is incomplete.
             member_partial_warnings.push(format!("{rel}: {w}"));
         }
+        // Round-1061 review P2: a body-less extraction of a supported member
+        // is a FAILED extraction, not a mere accuracy hint — its content is
+        // absent from the aggregated body, so the archive itself must be
+        // classified partial. Without this, a same-path reimport whose
+        // member regressed (e.g. a scanned PDF whose OCR now yields nothing)
+        // reads as complete, the partial-over-complete downgrade guard lets
+        // it through, and the new chunks silently replace a known-complete
+        // index with the member's text gone. Ordinary accuracy hints (a
+        // `warning` carried alongside a real body, e.g. the OCR-accuracy
+        // caveat) stay separate: only the body-less classification lands
+        // here, on top of the member's own partial hints above.
+        if member_extraction_failed(&r) {
+            member_partial_warnings.push(member_failure_entry(&rel, &r));
+        }
         let body = match (&r.markdown, &r.warning) {
             (Some(md), _) => md.clone(),
             (None, Some(w)) => format!("⚠️ {w}"),
@@ -162,6 +176,36 @@ pub(super) fn ingest_archive(
     let mut result = IngestResult::with_markdown("archive", &basename, path, byte_size, content);
     result.partial_warnings = aggregate_member_warnings(member_partial_warnings);
     Ok(result)
+}
+
+/// Kinds whose archive-member extraction is expected to produce a body. The
+/// complementary kinds carry no archive-level body by design — `image`
+/// members are handled by vision, `media` by an explicit unsupported
+/// placeholder, `binary`/`secret` by a deliberate refusal — so their empty
+/// body must not classify the archive partial.
+fn member_body_expected(kind: &str) -> bool {
+    !matches!(kind, "image" | "media" | "binary")
+}
+
+/// Round-1061 review P2 classification (pure function): a member result with
+/// no markdown and a failure warning on a body-expected kind is a failed
+/// extraction of a supported member.
+fn member_extraction_failed(r: &IngestResult) -> bool {
+    r.markdown.is_none() && r.warning.is_some() && member_body_expected(&r.kind)
+}
+
+/// Aggregated entry for a failed member: member-prefixed and single-line, so
+/// it stays traceable and compact inside the archive document's
+/// `parse_warnings` (member warnings may embed multi-line subprocess output).
+/// Bounded to the same per-entry budget as the office skipped-sheet details.
+fn member_failure_entry(rel: &str, r: &IngestResult) -> String {
+    let warning = r.warning.as_deref().unwrap_or_default();
+    let collapsed: String = warning
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(300)
+        .collect();
+    format!("{rel}: member extraction failed: {collapsed}")
 }
 
 /// Cap on member warnings aggregated into the archive document's
@@ -440,6 +484,105 @@ mod tests {
     #[test]
     fn archive_member_warning_cap_holds_shipped_value() {
         assert_eq!(ARCHIVE_MEMBER_WARNING_CAP, 20);
+    }
+
+    /// Round-1061 review P2: a body-less extraction of a supported member is
+    /// a failed extraction, while the by-design no-body kinds (image/media/
+    /// binary — vision, unsupported placeholder, deliberate refusal) and any
+    /// result that produced a body stay out of the classification.
+    #[test]
+    fn member_failure_classification_keeps_by_design_kinds_out() {
+        fn result(kind: &str, markdown: Option<&str>, warning: Option<&str>) -> IngestResult {
+            IngestResult {
+                kind: kind.into(),
+                basename: "m".into(),
+                path: "/tmp/m".into(),
+                markdown: markdown.map(str::to_string),
+                token_estimate: 0,
+                byte_size: 1,
+                warning: warning.map(str::to_string),
+                partial_warnings: Vec::new(),
+            }
+        }
+
+        // The reviewer's shape: a scanned PDF whose OCR yields nothing.
+        let zero_text_pdf = result("pdf", None, Some("扫描件 OCR 未识别到文字"));
+        assert!(
+            member_extraction_failed(&zero_text_pdf),
+            "{zero_text_pdf:?}"
+        );
+        // Other supported extraction lanes fail the same way when their tool
+        // is missing or the payload is unreadable.
+        for kind in [
+            "text", "pdf", "docx", "odt", "doc", "pptx", "xlsx", "eml", "missing", "oversize",
+        ] {
+            assert!(
+                member_body_expected(kind),
+                "a {kind} member must be body-expected"
+            );
+            assert!(
+                member_extraction_failed(&result(kind, None, Some("boom"))),
+                "a body-less {kind} member with a warning is a failed extraction"
+            );
+        }
+
+        // Accuracy hints ride alongside a real body: never a failure.
+        assert!(!member_extraction_failed(&result(
+            "pdf",
+            Some("正文"),
+            Some("扫描件 PDF，内容由 OCR 提取，可能有识别误差")
+        )));
+        // Success without warnings is not a failure either.
+        assert!(!member_extraction_failed(&result(
+            "text",
+            Some("正文"),
+            None
+        )));
+
+        // By-design no-body kinds must not classify the archive partial.
+        for kind in ["image", "media", "binary"] {
+            assert!(
+                !member_body_expected(kind),
+                "a {kind} member has no archive-level body by design"
+            );
+            assert!(
+                !member_extraction_failed(&result(kind, None, Some("占位"))),
+                "a {kind} member placeholder must not be a failed extraction"
+            );
+        }
+        // A missing warning (placeholder shape) is not a failure on any kind.
+        assert!(!member_extraction_failed(&result("pdf", None, None)));
+    }
+
+    /// The failed-member entry stays traceable (member-prefixed), single-line
+    /// (control characters collapsed) and bounded (300 chars), so a member
+    /// warning that embeds subprocess output cannot blow up the aggregated
+    /// parse_warnings row.
+    #[test]
+    fn member_failure_entry_is_prefixed_single_line_and_bounded() {
+        let r = IngestResult::warning(
+            "pdf",
+            "m.pdf",
+            Path::new("/tmp/m.pdf"),
+            1,
+            "pdftotext 退出码 Some(1):\n语法错误: 多行\n输出",
+        );
+        let entry = member_failure_entry("doc/broken.pdf", &r);
+        assert!(
+            entry.starts_with("doc/broken.pdf: member extraction failed: "),
+            "{entry}"
+        );
+        assert!(!entry.contains('\n') && !entry.contains('\r'), "{entry}");
+        assert!(entry.contains("语法错误: 多行 输出"), "{entry}");
+
+        let long = "x".repeat(400);
+        let r = IngestResult::warning("pdf", "m.pdf", Path::new("/tmp/m.pdf"), 1, long);
+        let entry = member_failure_entry("broken.pdf", &r);
+        assert_eq!(
+            entry.chars().count(),
+            "broken.pdf: member extraction failed: ".chars().count() + 300,
+            "the embedded warning must be truncated to 300 chars"
+        );
     }
 
     /// Round-1061 review P2: member partial-extraction warnings aggregated on

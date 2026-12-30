@@ -1716,6 +1716,63 @@ async function chooseRemoteUploadSource(page, testId) {
   rec('⑬ 本视图启动的任务按 ID 钉住到拒绝回执展示再交还全局状态(旧失败任务不得遮蔽新拒绝)',
     oldFailureBaseline && namedPolled && refusalShown && oldFailureBack && namedSettled,
     JSON.stringify({ oldFailureBaseline, namedPolled, refusalShown, oldFailureBack, namedSettled, namedCallsAtReturn }));
+  // Review P2 (zhuowp @ 9ab0ca5e): the same receipt must also survive the
+  // user leaving the KB tab mid-import. The poll keeps running while the
+  // skipped-files notice is unmounted (sub === 'files'), so before this fix
+  // B's terminal tick pinned the receipt, the next tick handed back to the
+  // global selector (older failed job A wins), and returning to the KB
+  // reloaded A again — the refusal was consumed without ever being
+  // displayed. Regression shape: switch to Files BEFORE B lands, flip B's
+  // refusal while away, then return: the retained receipt must become
+  // visible first, and A (with its retry entries) must resurface after the
+  // usual hand-back.
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-refusal'] = {
+      jobId:'kb-import-refusal',running:true,resumable:false,collectionId:2,
+      done:1,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[],failedFiles:[],
+    };
+  });
+  await page.evaluate(() => { const b = [...document.querySelectorAll('button')].find(b => (b.textContent || '').includes('添加') && !b.disabled); if (b) b.click(); });
+  await sleep(300);
+  await page.evaluate(() => { const item = document.querySelector('[data-testid="kb-add-files"]'); if (item) item.click(); });
+  await sleep(500);
+  const awayNamedPolled = await page.waitForFunction(() => window.__KB_CALLS__.some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-refusal'), { timeout: 5000 }).then(() => true).catch(() => false);
+  // Leave the KB panel while B is still running: the skipped-files notice
+  // (and every other named receipt surface) unmounts here.
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地文件管理')?.click());
+  await sleep(1300);
+  const callsBeforeLanding = await page.evaluate(() => window.__KB_CALLS__.filter(c => c.cmd === 'kb_index_status').length);
+  // B lands with the refusal while the panel cannot display it.
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-refusal'] = {
+      jobId:'kb-import-refusal',running:false,resumable:false,collectionId:2,
+      done:2,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[{itemId:9,name:'拒绝.md',path:'/tmp/拒绝.md',error:'Refused to overwrite a complete index with a partial parse: sheet 2'}],
+      failedFiles:[],
+    };
+  });
+  await sleep(2600);
+  // While away, the pending receipt must be held: after B's terminal tick
+  // no global (args-less) status call may override it with A.
+  const awayReceiptHeld = await page.evaluate((before) => window.__KB_CALLS__
+    .filter(c => c.cmd === 'kb_index_status').slice(before)
+    .every(c => c.args && c.args.jobId), callsBeforeLanding);
+  // Returning to the KB displays the retained receipt (B's reason visible).
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地知识库')?.click());
+  const awayRefusalShown = await page.waitForFunction(() => {
+    const notice = document.querySelector('[data-testid="kb-import-skipped-files"]');
+    return !!notice && (notice.innerText || '').includes('拒绝.md');
+  }, { timeout: 5000 }).then(() => true).catch(() => false);
+  // After the one-visible-tick hand-back, A resurfaces and stays retryable.
+  const awayOldFailureBack = await page.waitForFunction(() => document.body.innerText.includes('旧失败-1.md'), { timeout: 5000 }).then(() => true).catch(() => false);
+  const awayRetryEnabled = await page.waitForFunction(() => [...document.querySelectorAll('button')]
+    .some(b => (b.textContent || '').trim() === '重试' && !b.disabled), { timeout: 5000 }).then(() => true).catch(() => false);
+  rec('⑭ 页签外到达的拒绝回执保留到知识库页可展示(全局旧失败不得吞掉回执,回库先见原因再交还)',
+    awayNamedPolled && awayReceiptHeld && awayRefusalShown && awayOldFailureBack && awayRetryEnabled,
+    JSON.stringify({ awayNamedPolled, awayReceiptHeld, awayRefusalShown, awayOldFailureBack, awayRetryEnabled }));
   // Cleanup: remove the named/startup mocks and restore the global state
   // left by step ⑫ so later cases are unaffected.
   await page.evaluate(() => {

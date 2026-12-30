@@ -981,6 +981,15 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           if (generation === docsGenerationRef.current) setDocsPaging((p) => ({ ...p, loading: false }));
         }
       };
+      // State mirror of pinnedReturningRef ("terminal receipt pinned but not
+      // yet displayed" — declared before loadColls, which consumes it):
+      // loadColls' useCallback must consult the pending flag to hold the
+      // receipt against its global status mirror, and reading the ref inside
+      // that early hook would make every later mutation of it illegal for the
+      // React Compiler lint (react-hooks/immutability). The ref stays the
+      // poll's internal flag; this state makes the flip visible to earlier
+      // closures. See the pin declarations below.
+      const [receiptPending, setReceiptPending] = useState(false);
       const loadColls = useCallback(async () => {
         try {
           const c = await invokeTauri('kb_collection_list') || [];
@@ -1016,8 +1025,17 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         }
         try { const ei = await invokeTauri('kb_embed_info'); setEmbedInfo(ei); kbCache.embedInfo = ei; } catch { /* silently degrade */ }
         try { const m = await invokeTauri('kb_model_status'); setKbModel(m); kbCache.model = m; } catch { /* silently degrade */ }
-        try { replaceIndexState(await invokeTauri('kb_index_status')); } catch { /* silently degrade */ }
-      }, [replaceIndexState]);
+        // Round-6 review P2: while a terminal import receipt is pinned but
+        // not yet displayed (receiptPending), the global status read here
+        // would override it with an older failed job before the user ever
+        // sees why the reimport was refused — e.g. returning to the KB tab
+        // after the job finished away from the panel (this path also runs on
+        // sub switches). Skip the display mirror while pending; the pin's
+        // hand-back tick re-establishes the global display afterwards.
+        if (!receiptPending) {
+          try { replaceIndexState(await invokeTauri('kb_index_status')); } catch { /* silently degrade */ }
+        }
+      }, [replaceIndexState, receiptPending]);
       // 跨库总表「加载更多」:追加下一页并同步镜像进 kbCache(与 removeDocument
       // 的缓存写法一致),翻页后缓存始终对应当前已加载的行。loadColls 的整表重置
       // 先自增代际,重置后才落地的续页整体丢弃。
@@ -1120,14 +1138,20 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       // done terminal state — e.g. refusing a partial replace — override B's
       // receipt and stop the poll, leaving the refusal reason invisible; only
       // reading B's terminal receipt by ID preserves it, and A's failure panel
-      // then resurfaces as usual, keeping older failures reachable).
+      // then resurfaces as usual, keeping older failures reachable). If B's
+      // terminal state lands while the KB panel is unmounted (user switched
+      // to Files mid-import), the receipt is held instead of handed back
+      // until the panel can actually display it — the hand-back would
+      // otherwise override it with A before it was ever shown (round-6
+      // review P2).
       const [pinnedJobId, setPinnedJobId] = useState(null);
       const pinnedReturningRef = useRef(false);
       const pinImportJob = useCallback((jobId) => {
         if (!jobId) return;
         pinnedReturningRef.current = false;
+        setReceiptPending(false);
         setPinnedJobId(jobId);
-      }, []);
+      }, [setReceiptPending]);
       const indexing = !!(idx && idx.running) || pinnedJobId != null;
       // 索引进度 1s 轮询(#817 B3 起走共享的 useIntervalWhen;回调 latest-ref
       // 取最新 replaceIndexState/loadColls/loadDocs/activeColl)。
@@ -1143,6 +1167,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               // The pinned job is no longer readable (e.g. cleaned up): drop
               // the pin and fall back to the global state on the next tick.
               pinnedReturningRef.current = false;
+              setReceiptPending(false);
               setPinnedJobId(null);
               return;
             }
@@ -1154,6 +1179,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               // of an in-flight failed page), and later ticks naturally fall
               // back to the global poll.
               pinnedReturningRef.current = false;
+              setReceiptPending(false);
               setPinnedJobId(null);
               return;
             }
@@ -1166,14 +1192,27 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               // the hand-back tick, by which time the receipt has been fully
               // displayed for one tick.
               pinnedReturningRef.current = true;
+              setReceiptPending(true);
             }
             return;
           }
+          // Round-6 review P2: the terminal receipt may have landed while the
+          // KB panel was unmounted (the user switched to Files while the
+          // import ran), so the skipped-files notice could not display it.
+          // Handing back now would let the global selector override the
+          // receipt with an older failed job before the user ever saw why the
+          // reimport was refused. Hold the pending receipt — no global fetch,
+          // pin stays — until the panel can actually display it (this exact
+          // notice's mount condition); the hand-back then runs as usual: one
+          // visible tick, then the global state and the completion refresh.
+          const receiptHidden = pinnedId != null && !(sub === 'kb' && modelUsable);
+          if (receiptHidden) return;
           const s = await invokeTauri('kb_index_status'); replaceIndexState(s);
           if (pinnedId) {
             // Hand-back tick: the global state takes over the display, and the
             // poll gate resets as the pin is cleared.
             pinnedReturningRef.current = false;
+            setReceiptPending(false);
             setPinnedJobId(null);
           }
           if (!s.running) {
