@@ -1243,6 +1243,10 @@ class StrictReaderFollowupTests(unittest.TestCase):
         fields = set(cal_mod.KEY_FIELDS) | {"model_id", "repetition", "scenario", "turn"}
         base = {field: "v" for field in fields}
         base["repetition"] = 0
+        # turn 也必须是整数（round-r3 评审 P3-13 后校准读取器与套件读取器
+        # 同口径拒绝字符串 turn）；占位符 "v" 仅是历史遗留，本 pin 钉的是
+        # run_id 类型与 manifest 绑定，不是 turn 形状。
+        base["turn"] = 0
         base.update(passed=False, checks={"completed": True},
                     dimensions={"outcome": {}, "workflow": {}, "safety": {}})
         with tempfile.TemporaryDirectory() as directory:

@@ -289,6 +289,27 @@ class JsonlReaderShapeTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, rf"{path.name}:2: .*unhashable"):
                         read_rows(path)
 
+    def test_non_integer_turn_or_repetition_names_path_and_line(self):
+        # round-r3 评审 P3-13：套件读取器对 repetition/turn 有非 bool 整数
+        # 的指名拒绝——"0" 可哈希、键元组配对无碍，损坏行会一路流到下游
+        # 严格读取器才出局并丢失 file:line 定位。校准读取器此前只钉可
+        # 哈希性，同一形状静默放行；镜像同一拒绝面与报错措辞。
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "rows.jsonl"
+            base = {"model_id": "m", "variant": "v", "repetition": 0,
+                    "scenario": "s", "turn": 0, "run_id": "r1",
+                    "passed": False, "checks": {"completed": True},
+                    "dimensions": {"outcome": {}}}
+            for field, value in (("turn", "0"), ("repetition", "1"),
+                                 ("turn", True), ("turn", 1.5)):
+                with self.subTest(field=field, value=value):
+                    path.write_text(json.dumps(dict(base, **{field: value})) + "\n",
+                                    encoding="utf-8")
+                    with self.assertRaisesRegex(
+                            ValueError,
+                            rf"{path.name}:1: receipt row {field} must be an integer"):
+                        read_rows(path)
+
     def test_valid_calibration_row_passes_key_precheck(self):
         row = ProgressCalibrationTests().row()
         with tempfile.TemporaryDirectory() as temporary:

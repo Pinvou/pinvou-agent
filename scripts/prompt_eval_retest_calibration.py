@@ -269,6 +269,15 @@ def read_rows(path, kind="receipt"):
         except TypeError as error:
             raise ValueError(f"{path}:{number}: receipt row has unhashable key/run_id field") from error
         location = f"{path}:{number}"
+        for field in ("repetition", "turn"):
+            if field in row:
+                value = row[field]
+                # 可哈希性检查放行 "0"：字符串键在键元组配对里无碍，损坏行
+                # 会流到下游严格读取器才出局并丢失 file:line 定位（round-r3
+                # 评审 P3-13）。镜像套件读取器的非 bool 整数指名拒绝。
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError(
+                        f"{location}: receipt row {field} must be an integer (got {value!r})")
         if kind == "receipt":
             validate_receipt_payload(row, location)
         elif row.get("scenario") in CALIBRATED_SCENARIOS:
