@@ -1262,6 +1262,21 @@ function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, done
   }
 }
 
+// Byte-match keys of fetched rows: a prior row matching one of these is a
+// verbatim hydration clone, not local pairing/termination evidence (see the
+// clock-offset self-pair exclusion and the clone exclusion of the
+// repeated-prompt gate). ONE builder for both call sites
+// (mapLocalTurnIdsToFetched and the preserve-live echo gate) prevents the
+// key-format drift that would silently un-exclude clones.
+function fetchedCloneEventKeySet(events) {
+  const keys = new Set();
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || !event.turn_id) continue;
+    keys.add(`${event.event}:${String(event.turn_id)}:${Number(event.timestamp) || 0}`);
+  }
+  return keys;
+}
+
 function mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior) {
   // Never pair local and fetched starts by raw array ordinal: a partial local
   // lane (only turn 3 observed) or a rolled-back send_error ghost turn shifts
@@ -1273,14 +1288,7 @@ function mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior) {
   const fetchedStartIds = new Set(fetchedUserStarts.map(event => String(event.turn_id)));
   const ghostTurnIds = sendErrorTurnIds(merged);
   const doneTimesByTurn = earliestDoneTimestampsByTurn(merged);
-  // Byte-match keys of fetched rows: a prior row matching one of these is a
-  // verbatim hydration clone (see the self-pair exclusion below and the
-  // clone exclusion of the repeated-prompt gate).
-  const fetchedCloneEventKeys = new Set();
-  for (const event of merged) {
-    if (!event || !event.turn_id) continue;
-    fetchedCloneEventKeys.add(`${event.event}:${String(event.turn_id)}:${Number(event.timestamp) || 0}`);
-  }
+  const fetchedCloneEventKeys = fetchedCloneEventKeySet(merged);
   const context = {
     usedFetchedIds: new Set(),
     localToFetchedTurnId: new Map(),
@@ -2267,11 +2275,7 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     // an in-flight echo as locally terminated under a server-ahead clock.
     // Re-keyed genuine local terminals (mapped onto a fetched turn id but
     // carrying their own client timestamp) never byte-match and stay.
-    const fetchedCloneEventKeys = new Set();
-    for (const event of fetchedTimeline) {
-      if (!event || !event.turn_id) continue;
-      fetchedCloneEventKeys.add(`${event.event}:${String(event.turn_id)}:${Number(event.timestamp) || 0}`);
-    }
+    const fetchedCloneEventKeys = fetchedCloneEventKeySet(fetchedTimeline);
     // Local terminal evidence mirrors the fetchedUserTurnTerminalTs predicate
     // above: a non-waiting model_recovery row is a terminal too (a
     // recovery-failed turn never writes an assistant_done), so its timestamp
