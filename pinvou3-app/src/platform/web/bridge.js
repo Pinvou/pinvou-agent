@@ -2979,6 +2979,7 @@ function isBusyFor(sid) { return pinvouSharedweb().isBusyFor(sid); }
 function formatAttachmentDisplayText(text, attachments) { return pinvouSharedweb().formatAttachmentDisplayText(text, attachments); }
 
 function makeQueuedMessage(id, userText, payloadText, displayText, attachments, meta, restrictTools) { return pinvouSharedweb().makeQueuedMessage(id, userText, payloadText, displayText, attachments, meta, restrictTools); }
+function queuedPayloadEnvelope(userText, payloadText, meta) { return pinvouSharedweb().queuedPayloadEnvelope(userText, payloadText, meta); }
 function rebuiltQueuedPayload(item, userText) { return pinvouSharedweb().rebuiltQueuedPayload(item, userText); }
 function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().rebuiltQueuedMetaPayload(item, userText); }
   // 桌宠窗口靠全局事件感知回合起止,但 Web 端没有宠物窗口(capabilities.pet=false),
@@ -4272,6 +4273,13 @@ function prefillComposer(text, append) { return pinvouSharedweb().prefillCompose
     if (!item) return false;
     const text = String(nextText == null ? "" : nextText).trim();
     if (!text && !(item.attachments || []).length) return false;
+    // PR #940 round-6 review P2: an automatic (attachment-only) entry carries
+    // an empty composer text — a typed edit switches it to a composer-marked
+    // payload, so the message and metadata envelopes must be rebuilt around
+    // the new shape (the stale whole-payload automatic envelope would keep
+    // appending after the auto-attachment-prompt mark and replay would hide
+    // the typed text).
+    const switchedFromAutomatic = !String(item.text || "") && !!text;
     const payloadText = rebuiltQueuedPayload(item, text);
     if (payloadText === null) return false;
     let metaPayloadText = null;
@@ -4287,6 +4295,12 @@ function prefillComposer(text, append) { return pinvouSharedweb().prefillCompose
     item.displayText = formatAttachmentDisplayText(text, item.attachments || []);
     if (hasMetaPayload) {
       item.meta = Object.assign({}, item.meta, { pinvouPayloadText: metaPayloadText });
+    }
+    if (switchedFromAutomatic) {
+      item.payloadEnvelope = queuedPayloadEnvelope(text, payloadText, item.meta);
+      if (hasMetaPayload) {
+        item.metaPayloadEnvelope = queuedPayloadEnvelope(text, metaPayloadText, item.meta);
+      }
     }
     notify();
     // Parity with the desktop bridge: both mutations drain an idle queue.
@@ -4418,21 +4432,34 @@ function rebaseArtifactPathsForRebind(sid, paths) { return pinvouSharedweb().reb
   // 拼在场景包装之外、引导文案外拼在提及块之外，引导先剥、标记剥在块之后）。
   // 未剥则气泡渲染出内部引导或机器标记，用户编辑该气泡会逐字重发进引擎。
   // features 未装载发布器时按未剥处理（与重放一致）。
-  function remoteSceneBubbleText(sceneText) {
+  function remoteSceneBubbleText(sceneText, attachmentTail) {
     const scenePayload = window.__PINVOU_SCENE_PAYLOAD__;
     const stripGuide = scenePayload && scenePayload.stripScheduledTaskGuidePrefix;
     const unguided = stripGuide ? stripGuide(String(sceneText || "")) : String(sceneText || "");
     const trimmed = unguided.trim();
+    const tail = typeof attachmentTail === "string" ? attachmentTail : "";
     if (!trimmed) return trimmed;
     const stripMark = scenePayload && scenePayload.stripSceneProvenanceMark;
+    // 正文投影与历史重放同一规则（sceneDisplayBody）：空正文场景发送的自动
+    // 提示句映射为 ''（气泡只留附件行），composer 标记剥离出原文；附件尾行
+    // 原位接回，实时准入与重放的气泡逐字节一致（PR #940 round-6 评审 P2）。
+    const sceneDisplayBody = scenePayload && scenePayload.sceneDisplayBody;
     const stripMentionBlock = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock || null;
     const mentionSplit = stripMentionBlock ? stripMentionBlock(trimmed) : null;
     if (mentionSplit && mentionSplit.matched) {
       const rest = mentionSplit.text.trim();
-      const strippedRest = stripMark ? stripMark(rest) : rest;
-      return trimmed.slice(0, trimmed.length - mentionSplit.text.length) + strippedRest;
+      const strippedRest = typeof sceneDisplayBody === "function"
+        ? sceneDisplayBody(rest)
+        : (stripMark ? stripMark(rest) : rest);
+      const blockPrefix = trimmed.slice(0, trimmed.length - mentionSplit.text.length);
+      return (strippedRest || !tail)
+        ? blockPrefix + strippedRest + tail
+        : blockPrefix.trimEnd() + tail;
     }
-    return stripMark ? stripMark(trimmed) : trimmed;
+    const strippedBody = typeof sceneDisplayBody === "function"
+      ? sceneDisplayBody(trimmed)
+      : (stripMark ? stripMark(trimmed) : trimmed);
+    return (strippedBody || !tail) ? strippedBody + tail : tail.slice(2);
   }
   function applyRemoteUserMessageEvent(e, force) {
     const payload = e && e.payload || {};
@@ -4456,8 +4483,16 @@ function rebaseArtifactPathsForRebind(sid, paths) { return pinvouSharedweb().reb
     const scenePayload = window.__PINVOU_SCENE_PAYLOAD__;
     const stripGuidePrefix = scenePayload && scenePayload.stripScheduledTaskGuidePrefix;
     const splitScenePayload = scenePayload && scenePayload.splitScenePayload;
-    const sceneSplit = !hideInternalRuntimeMessage && splitScenePayload
-      ? splitScenePayload(content, "") : null;
+    // 持久化场景发送把附件展示行拼在场景包装之后（重放同一形状，见
+    // bridge-shared-helpers 的重放投影）：先剥这一行尾缀再做逐字节后缀匹配，
+    // 否则带附件的场景消息解包失败，别的视图把整段路由提示词连同内部标记
+    // 一起上屏（PR #940 round-6 评审 P2）。content 本身仍用于快照比对与
+    // 准入去重，不受投影影响。
+    const attachmentTailMatch = content ? /\n\n📎 [^\n]+$/.exec(content) : null;
+    const attachmentTail = attachmentTailMatch ? attachmentTailMatch[0] : "";
+    const sceneInput = attachmentTail ? content.slice(0, content.length - attachmentTail.length) : content;
+    const sceneSplit = !hideInternalRuntimeMessage && splitScenePayload && sceneInput
+      ? splitScenePayload(sceneInput, "") : null;
     const operation = String(payload.operation || "append");
     const action = String(payload.action || "");
     const actionPlanId = String(payload.plan_id || payload.planId || "").trim();
@@ -4517,7 +4552,7 @@ function rebaseArtifactPathsForRebind(sid, paths) { return pinvouSharedweb().reb
           flushPendingStreamRender();
           resetPendingAssistant();
         }
-        const userItem = { type: "user", text: sceneSplit ? remoteSceneBubbleText(sceneSplit.text) : (stripGuidePrefix ? stripGuidePrefix(content) : content), time: timeStr() };
+        const userItem = { type: "user", text: sceneSplit ? remoteSceneBubbleText(sceneSplit.text, attachmentTail) : (stripGuidePrefix ? stripGuidePrefix(content) : content), time: timeStr() };
         // 仅展示层，不进 messages/LLM（与本地发送的 uitem.pinvouScene 同一约定）。
         if (sceneSplit) userItem.pinvouScene = sceneSplit.scene;
         addChatItem(userItem);

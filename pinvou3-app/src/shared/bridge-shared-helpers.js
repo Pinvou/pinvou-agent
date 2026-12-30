@@ -2539,17 +2539,49 @@
   }
 
   // web+tauriChat 共享
+  // PR #940 round-6 review P2: an attachment-only queued scene send carries an
+  // empty composer body, so its envelope is the whole payload as prefix
+  // ({before: payload, after: ""}). Concatenating a typed edit after it keeps
+  // the auto-attachment-prompt mark at the head and replay maps the body to ''
+  // — the typed instruction is hidden. When the queued text WAS empty and the
+  // edit carries typed content, rebuild the payload around a composer-marked
+  // typed body instead (features publisher; unavailable or unrecognized shape
+  // → the legacy concat fallback).
+  function rebuiltQueuedFromEnvelopeWithAutoPromptSwitch(envelope, originalPayload, originalText, userText) {
+    const raw = String(userText == null ? "" : userText);
+    const isWholePayloadPrefix = !envelope.blockAware
+      && envelope.after === ""
+      && typeof originalPayload === "string"
+      && envelope.before === originalPayload
+      && String(originalText == null ? "" : originalText) === "";
+    if (isWholePayloadPrefix && raw) {
+      const scenePayload = (typeof window !== "undefined") && window.__PINVOU_SCENE_PAYLOAD__;
+      const rebuild = scenePayload && scenePayload.rebuildAutomaticPromptBody;
+      if (typeof rebuild === "function") {
+        const switched = rebuild(originalPayload, raw);
+        if (typeof switched === "string") return switched;
+      }
+    }
+    return rebuiltQueuedFromEnvelope(envelope, userText);
+  }
+
+  // web+tauriChat 共享
   function rebuiltQueuedPayload(item, userText) {
     const envelope = item && item.payloadEnvelope;
     if (!envelope || typeof envelope.before !== "string" || typeof envelope.after !== "string") return null;
-    return rebuiltQueuedFromEnvelope(envelope, userText);
+    return rebuiltQueuedFromEnvelopeWithAutoPromptSwitch(envelope, item ? item.payloadText : null, item && item.text, userText);
   }
 
   // web+tauriChat 共享
   function rebuiltQueuedMetaPayload(item, userText) {
     const envelope = item && item.metaPayloadEnvelope;
     if (!envelope || typeof envelope.before !== "string" || typeof envelope.after !== "string") return null;
-    return rebuiltQueuedFromEnvelope(envelope, userText);
+    return rebuiltQueuedFromEnvelopeWithAutoPromptSwitch(
+      envelope,
+      item && item.meta && item.meta.pinvouPayloadText,
+      item && item.text,
+      userText,
+    );
   }
 
   // web+tauriChat 共享

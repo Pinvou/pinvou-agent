@@ -16,7 +16,12 @@ import vm from 'node:vm';
 import test from 'node:test';
 
 import { buildSessionMentionBlock, splitSessionMentionBlock } from '../src/features/chat/session-mention.js';
-import { stripSceneProvenanceMark } from '../src/features/chat/scene-payload.js';
+import {
+  stripSceneProvenanceMark,
+  splitScenePayload,
+  sceneDisplayBody,
+  rebuildAutomaticPromptBody,
+} from '../src/features/chat/scene-payload.js';
 import {
   SCENE_ATTACHMENT_PROMPT_COPY,
   SCENE_COMPOSER_MARK,
@@ -41,7 +46,7 @@ function loadSharedHelpers() {
     ctx,
   );
   ctx.window.__PINVOU_SESSION_MENTION__ = { splitSessionMentionBlock, buildSessionMentionBlock };
-  ctx.window.__PINVOU_SCENE_PAYLOAD__ = { stripSceneProvenanceMark };
+  ctx.window.__PINVOU_SCENE_PAYLOAD__ = { stripSceneProvenanceMark, sceneDisplayBody, rebuildAutomaticPromptBody };
   return { ctx, shared: ctx.window.PinvouBridgeShared.create('tauriChat', {}) };
 }
 
@@ -325,5 +330,68 @@ test('body that also matches the suffix tail prefers the mark-first offset', () 
   assert.equal(
     shared.rebuiltQueuedMetaPayload(item, newBlock + '新正文'),
     newBlock + SCENE_COMPOSER_MARK + '新正文' + suffix,
+  );
+});
+
+// PR #940 round-6 review (P2): an attachment-only queued scene send stores the
+// whole automatic prompt as the payload with an empty composer body, so its
+// envelope retains the payload verbatim as the rebuild prefix. Rebuilding a
+// typed edit by concatenation kept the auto-attachment-prompt mark at the head,
+// and replay (sceneDisplayBody) mapped the body to '' — the typed instruction
+// never showed after the queued message sent. The switch must rebuild the
+// message and metadata envelopes around a composer-marked typed body.
+test('F4: editing an attachment-only queued scene entry rebuilds as a typed composer payload', () => {
+  const { shared } = loadSharedHelpers();
+  const autoMeta = createPersonalWorkbenchMessageMeta(markSceneComposerBody('', SCENE_ATTACHMENT_PROMPT_COPY.zh));
+  const payloadText = String(autoMeta.pinvouPayloadText).trim();
+  const item = shared.makeQueuedMessage(1, '', payloadText, '📎 报告.md', ['报告.md'], { ...autoMeta }, false);
+
+  // Precondition: the automatic entry's envelope is the whole payload.
+  assert.equal(item.text, '');
+  assert.equal(item.payloadEnvelope.before, payloadText);
+  assert.equal(item.payloadEnvelope.after, '');
+  assert.equal(item.metaPayloadEnvelope.before, payloadText);
+  assert.equal(item.metaPayloadEnvelope.after, '');
+
+  // Boss adds typed text to the queued entry and lets it send.
+  const typed = '请按附件整理成周报';
+  const rebuilt = shared.rebuiltQueuedPayload(item, typed);
+  assert.ok(rebuilt && rebuilt.includes(SCENE_COMPOSER_MARK + typed), 'the typed text becomes the composer-marked body');
+  assert.ok(!rebuilt.includes('⟦pinvu:auto-attachment-prompt⟧'), 'the automatic prompt mark must not survive the switch');
+  const split = splitScenePayload(rebuilt, '');
+  assert.ok(split, 'the rebuilt payload still parses as a scene payload');
+  assert.equal(sceneDisplayBody(split.text), typed, 'the typed instruction must be visible on replay');
+
+  const rebuiltMeta = shared.rebuiltQueuedMetaPayload(item, typed);
+  assert.ok(rebuiltMeta && rebuiltMeta.includes(SCENE_COMPOSER_MARK + typed), 'the meta payload rebuilds the same way');
+  assert.equal(sceneDisplayBody(splitScenePayload(rebuiltMeta, '').text), typed, 'the meta payload keeps the typed body visible on replay');
+
+  // Second edit after the switch, with the envelopes recomputed the way
+  // editQueued persists them: the rebuild must anchor on the composer mark
+  // (new shape) instead of the stale whole-payload automatic envelope.
+  const typed2 = '改成日报格式';
+  item.text = typed;
+  item.payloadText = rebuilt;
+  item.meta = { ...item.meta, pinvouPayloadText: rebuiltMeta };
+  item.payloadEnvelope = shared.queuedPayloadEnvelope(typed, rebuilt, item.meta);
+  item.metaPayloadEnvelope = shared.queuedPayloadEnvelope(typed, rebuiltMeta, item.meta);
+  assert.ok(item.payloadEnvelope, 'the switched shape still gets an envelope');
+  const rebuilt2 = shared.rebuiltQueuedPayload(item, typed2);
+  assert.ok(rebuilt2 && rebuilt2.includes(SCENE_COMPOSER_MARK + typed2), 'second edit keeps the typed composer shape');
+  assert.ok(!rebuilt2.includes(typed + typed2), 'the previous text is replaced, not concatenated');
+  assert.equal(sceneDisplayBody(splitScenePayload(rebuilt2, '').text), typed2);
+});
+
+test('F4: without the features publisher the legacy concat fallback stays available', () => {
+  const { ctx, shared } = loadSharedHelpers();
+  delete ctx.window.__PINVOU_SCENE_PAYLOAD__.rebuildAutomaticPromptBody;
+  const autoMeta = createPersonalWorkbenchMessageMeta(markSceneComposerBody('', SCENE_ATTACHMENT_PROMPT_COPY.zh));
+  const payloadText = String(autoMeta.pinvouPayloadText).trim();
+  const item = shared.makeQueuedMessage(1, '', payloadText, '📎 报告.md', ['报告.md'], { ...autoMeta }, false);
+  const typed = '请按附件整理成周报';
+  assert.equal(
+    shared.rebuiltQueuedPayload(item, typed),
+    payloadText + typed,
+    'no publisher means the legacy whole-prefix concat (documented fallback)',
   );
 });

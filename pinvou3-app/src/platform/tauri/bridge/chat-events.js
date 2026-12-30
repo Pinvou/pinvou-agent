@@ -317,21 +317,34 @@ function pinvouSharedtauriChatEvents() {
   // 拼在场景包装之外、引导文案外拼在提及块之外，引导先剥、标记剥在块之后）。
   // 未剥则气泡渲染出内部引导或机器标记，用户编辑该气泡会逐字重发进引擎。
   // features 未装载发布器时按未剥处理（与重放一致）。
-  function remoteSceneBubbleText(sceneText) {
+  function remoteSceneBubbleText(sceneText, attachmentTail) {
     const scenePayload = window.__PINVOU_SCENE_PAYLOAD__;
     const stripGuide = scenePayload && scenePayload.stripScheduledTaskGuidePrefix;
     const unguided = stripGuide ? stripGuide(String(sceneText || "")) : String(sceneText || "");
     const trimmed = unguided.trim();
+    const tail = typeof attachmentTail === "string" ? attachmentTail : "";
     if (!trimmed) return trimmed;
     const stripMark = scenePayload && scenePayload.stripSceneProvenanceMark;
+    // 正文投影与历史重放同一规则（sceneDisplayBody）：空正文场景发送的自动
+    // 提示句映射为 ''（气泡只留附件行），composer 标记剥离出原文；附件尾行
+    // 原位接回，实时准入与重放的气泡逐字节一致（PR #940 round-6 评审 P2）。
+    const sceneDisplayBody = scenePayload && scenePayload.sceneDisplayBody;
     const stripMentionBlock = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock || null;
     const mentionSplit = stripMentionBlock ? stripMentionBlock(trimmed) : null;
     if (mentionSplit && mentionSplit.matched) {
       const rest = mentionSplit.text.trim();
-      const strippedRest = stripMark ? stripMark(rest) : rest;
-      return trimmed.slice(0, trimmed.length - mentionSplit.text.length) + strippedRest;
+      const strippedRest = typeof sceneDisplayBody === "function"
+        ? sceneDisplayBody(rest)
+        : (stripMark ? stripMark(rest) : rest);
+      const blockPrefix = trimmed.slice(0, trimmed.length - mentionSplit.text.length);
+      return (strippedRest || !tail)
+        ? blockPrefix + strippedRest + tail
+        : blockPrefix.trimEnd() + tail;
     }
-    return stripMark ? stripMark(trimmed) : trimmed;
+    const strippedBody = typeof sceneDisplayBody === "function"
+      ? sceneDisplayBody(trimmed)
+      : (stripMark ? stripMark(trimmed) : trimmed);
+    return (strippedBody || !tail) ? strippedBody + tail : tail.slice(2);
   }
   function applyRemoteUserMessageEvent(e, force) {
     const payload = e && e.payload || {};
@@ -352,8 +365,16 @@ function pinvouSharedtauriChatEvents() {
     const scenePayload = window.__PINVOU_SCENE_PAYLOAD__;
     const stripGuidePrefix = scenePayload && scenePayload.stripScheduledTaskGuidePrefix;
     const splitScenePayload = scenePayload && scenePayload.splitScenePayload;
-    const sceneSplit = !hideInternalRuntimeMessage && splitScenePayload
-      ? splitScenePayload(content, "") : null;
+    // 持久化场景发送把附件展示行拼在场景包装之后（重放同一形状，见
+    // bridge-shared-helpers 的重放投影）：先剥这一行尾缀再做逐字节后缀匹配，
+    // 否则带附件的场景消息解包失败，别的视图把整段路由提示词连同内部标记
+    // 一起上屏（PR #940 round-6 评审 P2）。content 本身仍用于快照比对与
+    // 准入去重，不受投影影响。
+    const attachmentTailMatch = content ? /\n\n📎 [^\n]+$/.exec(content) : null;
+    const attachmentTail = attachmentTailMatch ? attachmentTailMatch[0] : "";
+    const sceneInput = attachmentTail ? content.slice(0, content.length - attachmentTail.length) : content;
+    const sceneSplit = !hideInternalRuntimeMessage && splitScenePayload && sceneInput
+      ? splitScenePayload(sceneInput, "") : null;
     const operation = String(payload.operation || "append");
     const action = String(payload.action || "");
     const actionPlanId = String(payload.plan_id || payload.planId || "").trim();
@@ -424,7 +445,7 @@ function pinvouSharedtauriChatEvents() {
         }
         const userItem = {
           type: "user",
-          text: sceneSplit ? remoteSceneBubbleText(sceneSplit.text) : (stripGuidePrefix ? stripGuidePrefix(content) : content),
+          text: sceneSplit ? remoteSceneBubbleText(sceneSplit.text, attachmentTail) : (stripGuidePrefix ? stripGuidePrefix(content) : content),
           time: timeStr(),
           runtimeContextUpdatesBefore: userBuffer.runtimeContextUpdatesPending || 0,
         };
