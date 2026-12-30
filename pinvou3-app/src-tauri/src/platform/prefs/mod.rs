@@ -8722,6 +8722,7 @@ mod tests {
         });
     }
 
+    #[test]
     fn normalize_credential_pointers_rewrites_sibling_claims_and_keeps_unclaimed() {
         let model_service = CredentialReference::for_model("m").service;
         let custom_ptr = |account: &str| CredentialReference {
