@@ -153,6 +153,7 @@ function createEditorRuntime({ bridgeMock, turndownFactory }) {
     if (spec.includes('artifact-utils.js')) {
       return { artifactErrorCode: () => null, artifactErrorText: (e) => String((e && e.message) || e) };
     }
+    if (spec.includes('platform.js')) return { isWeb: false };
     if (spec.endsWith('markdown-draft-cache.mjs')) return draftCacheForEditor;
     if (spec.endsWith('markdown-save-confirmation.mjs')) return confirmMod;
     if (spec.endsWith('markdown-reload-controller.mjs')) return reloadMod;
@@ -214,6 +215,7 @@ function createEditorRuntime({ bridgeMock, turndownFactory }) {
       return ce && ce.ref ? ce.ref.current : null;
     };
     inst.hasDirtyBadge = () => JSON.stringify(inst.tree, (key, value) => (key === 'ref' ? undefined : value)).includes('DIRTY_BADGE');
+    inst.hasErrorBadge = () => JSON.stringify(inst.tree, (key, value) => (key === 'ref' ? undefined : value)).includes('ERROR_BADGE');
     inst.flushRafs = () => {
       inst.renderStable();
       for (let round = 0; round < 10; round += 1) {
@@ -676,6 +678,244 @@ test('P3: turndown throw followed by successful undo-to-baseline clears dirty ba
     inst.unmount();
   } finally {
     for (const id of activeAutosaveTimers) realClearTimeout(id);
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    restoreGlobals();
+  }
+});
+
+// ===================== round-6 review (PR #940) =====================
+
+// F2 (P1): web artifact paths are workspace-relative, so two sessions can
+// hold the same relative Markdown path. The cache used the bare path as key,
+// so the second session's peek could delete the first session's only rescue
+// draft (baseline mismatch) or restore it into the wrong file (baseline
+// match). Relative keys must be scoped to the owning session; desktop
+// absolute paths stay globally unique and keep the legacy path-only keys
+// (the tracker's rel→abs rekey contract stays intact).
+test('F2: relative draft keys are scoped to the owning session; absolute keys stay global', () => {
+  const rel = 'notes.md';
+  draftCacheMod.rememberMarkdownDraft(rel, 'draft A', 'B0', null, 'session-a');
+  assert.equal(
+    draftCacheMod.peekRestorableMarkdownDraft(rel, 'B0', 'session-b'),
+    undefined,
+    'another session must not see the record under the same relative path',
+  );
+  assert.equal(
+    draftCacheMod.peekRestorableMarkdownDraft(rel, 'B0', 'session-a'),
+    'draft A',
+    'a foreign-session peek must not evict the owning session record',
+  );
+  draftCacheMod.rememberMarkdownDraft(rel, 'draft B', 'B0', null, 'session-b');
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft(rel, 'B0', 'session-a'), 'draft A', 'same-path records of two sessions coexist');
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft(rel, 'B0', 'session-b'), 'draft B');
+  draftCacheMod.discardMarkdownDraft(rel, 'session-b');
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft(rel, 'B0', 'session-a'), 'draft A', 'scoped discard must not delete another session record');
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft(rel, 'B0', 'session-b'), undefined);
+  draftCacheMod.discardMarkdownDraft(rel, 'session-a');
+
+  const abs = '/Users/demo/workspaces/a/notes.md';
+  draftCacheMod.rememberMarkdownDraft(abs, 'desktop draft', 'B0', null, 'session-a');
+  assert.equal(
+    draftCacheMod.peekRestorableMarkdownDraft(abs, 'B0', 'session-zzz'),
+    'desktop draft',
+    'absolute paths keep the legacy global key regardless of scope',
+  );
+  draftCacheMod.discardMarkdownDraft(abs);
+
+  draftCacheMod.rememberMarkdownDraft('rel-old.md', 'web draft', 'B0', null, 'session-a');
+  draftCacheMod.rememberMarkdownDraft('rel-old.md', 'other draft', 'B0', null, 'session-b');
+  draftCacheMod.migrateMarkdownDraftKey('rel-old.md', 'rel-new.md', 'session-a');
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft('rel-new.md', 'B0', 'session-a'), 'web draft', 'scoped rekey moves only the owning session record');
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft('rel-old.md', 'B0', 'session-a'), undefined);
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft('rel-old.md', 'B0', 'session-b'), 'other draft', 'foreign-session record stays at the old key');
+  draftCacheMod.discardMarkdownDraft('rel-old.md', 'session-b');
+  draftCacheMod.discardMarkdownDraft('rel-new.md', 'session-a');
+});
+
+// F1 (P1): the owner-checked handoff. A late stale settlement from an
+// unmounted editor may only advance the cached record it produced itself —
+// never a newer instance's record registered under the same path.
+test('F1: the unmounted handoff rebases only its own successor record (owner CAS)', () => {
+  const p = '/fix940/owner-handoff.md';
+  const mine = { id: 1 };
+  const theirs = { id: 2 };
+  draftCacheMod.rememberMarkdownDraft(p, 'successor draft', 'B0', mine);
+  assert.equal(
+    draftCacheMod.rebaseMarkdownDraftBaseline(p, 'B0', 'D1', theirs),
+    false,
+    'a foreign owner token must not rebase the record',
+  );
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'B0'), 'successor draft');
+  assert.equal(draftCacheMod.rebaseMarkdownDraftBaseline(p, 'B0', 'D1', mine), true);
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'), 'successor draft');
+  // A newer instance replaced the record under the same path: the old
+  // instance's late handoff (still expecting B0) must stay a no-op.
+  draftCacheMod.rememberMarkdownDraft(p, 'newer instance draft', 'D1', theirs);
+  assert.equal(draftCacheMod.rebaseMarkdownDraftBaseline(p, 'B0', 'D2', mine), false);
+  assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'), 'newer instance draft');
+  // Untagged records (panel-side registrations) are also out of bounds.
+  draftCacheMod.rememberMarkdownDraft(p, 'untagged draft', 'D1');
+  assert.equal(draftCacheMod.rebaseMarkdownDraftBaseline(p, 'D1', 'D2', mine), false);
+  draftCacheMod.discardMarkdownDraft(p);
+});
+
+// F1 (P1): D1 saving, type D2, navigate away before the write returns — D1
+// reaches disk but the unmounted editor could not advance the cached D2
+// baseline (the rebase branch required editorMounted). Reopening reconciled
+// the record against the UPDATED disk text (D1), saw a baseline mismatch and
+// deleted D2 — the typed successor draft was lost. The settlement must hand
+// the successor draft a fresh baseline via an owner-checked CAS.
+test('F1: late save after navigation keeps the successor draft restorable at the updated disk text', async () => {
+  const p = '/fix940/late-save-handoff.md';
+  let disk = 'B0';
+  const writeStarted = deferredPromise();
+  let releaseWrite = null;
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async (path, content) => {
+        if (!releaseWrite) {
+          writeStarted.resolve();
+          await new Promise((resolve) => { releaseWrite = resolve; });
+        }
+        disk = content;
+      },
+      artifactInfo: async () => ({}),
+      readArtifactText: async () => disk,
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const turndown = { turndown: (html) => simpleHtmlToMarkdown(html) };
+  const runtime = createEditorRuntime({ bridgeMock, turndownFactory: () => Promise.resolve(turndown) });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    const ref = { current: null };
+    const inst = runtime.mountEditor({ artifact: { path: p }, initialText: 'B0', initialSavedText: 'B0', t: T }, ref);
+    await tickMicrotasks(20);
+    inst.flushRafs();
+
+    // Type D1 and let the autosave fire into the gated write.
+    inst.ceEl().innerHTML = '<p>D1</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    const flushPromise = ref.current.flush();
+    await writeStarted.promise;
+    await tickMicrotasks(5);
+    assert.equal(disk, 'B0', 'precondition: the gated write has not reached disk yet');
+
+    // Type D2 inside the write window: the cache now holds (D2, B0).
+    inst.ceEl().innerHTML = '<p>D2</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'B0'), 'D2', 'precondition: successor draft cached at the old baseline');
+
+    // Navigate away: the editor unmounts before the write returns.
+    inst.unmount();
+    releaseWrite();
+    await flushPromise;
+    await tickMicrotasks(20);
+    assert.equal(disk, 'D1', 'the gated write landed D1 after navigation');
+
+    // THE PIN: reopen reconciles against the actual updated disk text — D2
+    // must survive with its baseline advanced to D1, not be deleted.
+    assert.equal(
+      draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'),
+      'D2',
+      'successor draft must be restorable against the updated disk text after navigation',
+    );
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'B0'), undefined, 'no stale record may survive at the outdated baseline');
+  } finally {
+    restoreGlobals();
+  }
+});
+
+// F3 (P2): a persistently rejected write (e.g. the desktop Markdown size
+// limit) settles with the baseline unchanged and saveState 'error'; the
+// autosave effect watching saveState flipped straight back to 'dirty' and
+// scheduled one write per tick, with the timer still armed afterwards. The
+// error must stay until a new edit; a settled undo ('dirty') must keep
+// re-arming (the round-4 undo fix).
+test('F3: persistent write rejection keeps the error and does not re-arm autosave without a new edit', async () => {
+  const p = '/fix940/rejected-write-no-rearm.md';
+  const disk = 'B0';
+  let attempts = 0;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const autosaveTimers = new Map();
+  let nextTimerId = 1;
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    if (ms === 1000) {
+      const id = nextTimerId++;
+      autosaveTimers.set(id, () => fn(...rest));
+      return id;
+    }
+    return realSetTimeout(fn, ms, ...rest);
+  };
+  globalThis.clearTimeout = (id) => {
+    if (autosaveTimers.delete(id)) return;
+    return realClearTimeout(id);
+  };
+  const fireAutosaves = async () => {
+    const callbacks = [...autosaveTimers.values()];
+    autosaveTimers.clear();
+    for (const cb of callbacks) cb();
+    await tickMicrotasks(20);
+  };
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async () => { attempts += 1; throw new Error('markdown_size_limit'); },
+      artifactInfo: async () => ({}),
+      readArtifactText: async () => disk,
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const turndown = { turndown: (html) => simpleHtmlToMarkdown(html) };
+  const runtime = createEditorRuntime({ bridgeMock, turndownFactory: () => Promise.resolve(turndown) });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    const ref = { current: null };
+    const inst = runtime.mountEditor({ artifact: { path: p }, initialText: 'B0', initialSavedText: 'B0', t: T }, ref);
+    await tickMicrotasks(20);
+    inst.flushRafs();
+
+    inst.ceEl().innerHTML = '<p>D1</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    assert.equal(autosaveTimers.size, 1, 'precondition: first edit arms one autosave');
+    await fireAutosaves();
+    inst.renderStable();
+    assert.equal(attempts, 1, 'exactly one write attempt for one edit');
+    assert.ok(inst.hasErrorBadge(), 'the rejection is presented as an error');
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'B0'), 'D1', 'the failed draft stays cached for recovery');
+
+    // THE PIN: no re-arm without another edit — the old version re-scheduled
+    // here (saveState flip → dirty → timer) and kept one timer pending.
+    assert.equal(autosaveTimers.size, 0, 'no autosave timer may survive a persistent rejection');
+    await tickMicrotasks(50);
+    inst.renderStable();
+    assert.equal(autosaveTimers.size, 0, 'timer stays disarmed without another edit');
+    assert.equal(attempts, 1, 'no repeated attempts without another edit');
+
+    // A new edit re-arms exactly once; the next rejection lands the same way.
+    inst.ceEl().innerHTML = '<p>D2</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    assert.equal(autosaveTimers.size, 1, 'a new edit re-arms the autosave');
+    await fireAutosaves();
+    inst.renderStable();
+    assert.equal(attempts, 2, 'the new edit attempted exactly one write');
+    assert.equal(autosaveTimers.size, 0, 'the repeated rejection leaves no timer');
+
+    // The explicit retry entry (flush) still attempts the write.
+    const ok = await ref.current.flush();
+    assert.equal(ok, false, 'flush reports the persistent failure');
+    assert.equal(attempts, 3, 'flush attempts the write');
+    assert.equal(autosaveTimers.size, 0, 'flush rejection leaves no timer');
+    inst.unmount();
+  } finally {
+    autosaveTimers.clear();
     globalThis.setTimeout = realSetTimeout;
     globalThis.clearTimeout = realClearTimeout;
     restoreGlobals();

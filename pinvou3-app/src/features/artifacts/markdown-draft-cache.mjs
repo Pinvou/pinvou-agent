@@ -27,25 +27,54 @@
 // remember/discard/peek 三方回到同一逐字键。归属判定仍归
 // markdown-callback-ownership（逐字等值契约注释不变）。
 //
-// 上限只防极端堆积（逐 path 覆盖，正常至多几个 Markdown 产物在编辑）。
+// 会话维度（PR #940 round-6 评审 P1）：Web 产物的 path 是工作区相对形，
+// 两个会话可持有同名相对路径——仅按 path 做键会让第二个会话的 peek 删掉
+// 第一个会话唯一的救援草稿（基线不符）或把它恢复进错误文件（基线巧合）。
+// 相对形键一律加会话作用域（scope 前缀进键，两个会话的同名记录并存互不
+// 可见）；桌面绝对路径全局唯一，保持旧 path-only 键不动（tracker 的
+// rel→abs 换形契约与既有回归不受影响）。
+//
+// 归属令牌（PR #940 round-6 评审 P1）：编辑器实例登记草稿时携带 owner
+// 令牌；卸载后的迟到结算只允许对自己登记的后继草稿做基线 CAS 交接
+// （见 rebaseMarkdownDraftBaseline 的 owner 校验），绝不触碰新实例按同
+// path 重写的记录。
+//
+// 上限只防极端堆积（逐键覆盖，正常至多几个 Markdown 产物在编辑）。
 const MARKDOWN_DRAFT_CACHE_LIMIT = 8;
 const markdownDraftCache = new Map();
 
-const rememberMarkdownDraft = (path, text, baseline) => {
-  if (!path || typeof text !== 'string') return;
-  markdownDraftCache.delete(path);
-  markdownDraftCache.set(path, {
-    text,
-    baseline: typeof baseline === 'string' ? baseline : text,
-  });
+// 桌面绝对路径（POSIX `/`、Windows 盘符/UNC）全局唯一；其余（Web 工作区
+// 相对形）只有在所属会话内有意义，键必须带会话作用域。
+const isAbsoluteArtifactPath = (path) =>
+  /^[/\\]/.test(path) || /^[a-zA-Z]:[/\\]/.test(path) || /^\\\\/.test(path);
+
+const markdownDraftCacheKey = (path, scope) => (
+  scope && !isAbsoluteArtifactPath(String(path))
+    ? `${scope}\u0000${path}`
+    : path
+);
+
+const trimCacheOverflow = () => {
   while (markdownDraftCache.size > MARKDOWN_DRAFT_CACHE_LIMIT) {
     markdownDraftCache.delete(markdownDraftCache.keys().next().value);
   }
 };
 
-const discardMarkdownDraft = (path) => {
+const rememberMarkdownDraft = (path, text, baseline, owner, scope) => {
+  if (!path || typeof text !== 'string') return;
+  const key = markdownDraftCacheKey(path, scope);
+  markdownDraftCache.delete(key);
+  markdownDraftCache.set(key, {
+    text,
+    baseline: typeof baseline === 'string' ? baseline : text,
+    owner: owner || undefined,
+  });
+  trimCacheOverflow();
+};
+
+const discardMarkdownDraft = (path, scope) => {
   if (!path) return;
-  markdownDraftCache.delete(path);
+  markdownDraftCache.delete(markdownDraftCacheKey(path, scope));
 };
 
 // 未投影 DOM 编辑缓存（审阅 P2 @3c0a43d01 跟进）：懒转换器超时/不可用时，
@@ -53,17 +82,17 @@ const discardMarkdownDraft = (path) => {
 // ——登记编辑器的原始 DOM 状态，重挂实例按 pendingHtml 还原并置未投影
 // 标记，转换器就绪后由既有投影回调补投影并升级为普通草稿记录。
 // baseline 对账与普通记录同一纪律：磁盘被外部更新即作废。
-const rememberPendingHtmlDraft = (path, html, baseline) => {
+const rememberPendingHtmlDraft = (path, html, baseline, owner, scope) => {
   if (!path || typeof html !== 'string') return;
-  markdownDraftCache.delete(path);
-  markdownDraftCache.set(path, {
+  const key = markdownDraftCacheKey(path, scope);
+  markdownDraftCache.delete(key);
+  markdownDraftCache.set(key, {
     text: typeof baseline === 'string' ? baseline : '',
     baseline: typeof baseline === 'string' ? baseline : '',
     pendingHtml: html,
+    owner: owner || undefined,
   });
-  while (markdownDraftCache.size > MARKDOWN_DRAFT_CACHE_LIMIT) {
-    markdownDraftCache.delete(markdownDraftCache.keys().next().value);
-  }
+  trimCacheOverflow();
 };
 
 // Baseline CAS for save-confirmation settlement: after an in-flight save lands
@@ -75,26 +104,35 @@ const rememberPendingHtmlDraft = (path, html, baseline) => {
 // plain markdown record keeps its text unchanged and updates only baseline.
 // Do nothing if a newer instance has already rewritten or deleted the record,
 // so a late stale settlement cannot overwrite a concurrent newer draft.
-const rebaseMarkdownDraftBaseline = (path, expectedBaseline, newBaseline) => {
+//
+// Owner-checked handoff (PR #940 round-6 review P1): a settlement running
+// after the editor unmounted passes the instance token; the CAS then also
+// requires record.owner === owner, so the late settlement may only advance
+// the successor draft its own instance registered — never a newer record
+// another instance wrote under the same path.
+const rebaseMarkdownDraftBaseline = (path, expectedBaseline, newBaseline, owner, scope) => {
   if (!path || typeof expectedBaseline !== 'string' || typeof newBaseline !== 'string') return false;
-  const record = markdownDraftCache.get(path);
+  const key = markdownDraftCacheKey(path, scope);
+  const record = markdownDraftCache.get(key);
   if (!record || record.baseline !== expectedBaseline) return false;
-  markdownDraftCache.set(path, record.pendingHtml === undefined
+  if (owner && record.owner !== owner) return false;
+  markdownDraftCache.set(key, record.pendingHtml === undefined
     ? { ...record, baseline: newBaseline }
     : { ...record, text: newBaseline, baseline: newBaseline });
   return true;
 };
 
-const peekMarkdownDraftRecord = (path) => {
+const peekMarkdownDraftRecord = (path, scope) => {
   if (!path) return;
-  const record = markdownDraftCache.get(path);
-  return record ? { key: path, record } : undefined;
+  const key = markdownDraftCacheKey(path, scope);
+  const record = markdownDraftCache.get(key);
+  return record ? { key, record } : undefined;
 };
 
 // 仅当登记时的磁盘基线仍与当前磁盘一致才可恢复；不一致说明面板关闭期间
 // 发生过外部更新，作废并清除过期记录，返回 undefined（区分于空草稿 ''）。
-const peekRestorableMarkdownDraft = (path, diskText) => {
-  const found = peekMarkdownDraftRecord(path);
+const peekRestorableMarkdownDraft = (path, diskText, scope) => {
+  const found = peekMarkdownDraftRecord(path, scope);
   if (!found) return;
   if (found.record.baseline !== diskText) {
     markdownDraftCache.delete(found.key);
@@ -105,8 +143,8 @@ const peekRestorableMarkdownDraft = (path, diskText) => {
 
 // pendingHtml 半边（与 peekRestorableMarkdownDraft 同一基线对账；先调用
 // text 半边时过期记录已删，这里自然返回 undefined）。
-const peekRestorableMarkdownDraftHtml = (path, diskText) => {
-  const found = peekMarkdownDraftRecord(path);
+const peekRestorableMarkdownDraftHtml = (path, diskText, scope) => {
+  const found = peekMarkdownDraftRecord(path, scope);
   if (!found) return;
   if (found.record.baseline !== diskText) {
     markdownDraftCache.delete(found.key);
@@ -118,16 +156,18 @@ const peekRestorableMarkdownDraftHtml = (path, diskText) => {
 // round-13 F-12：路径形迁移（rel→abs 替换的换形发生点调用）。旧形键下
 // 的记录整体搬到新形键；新形键已有记录时以新形为准（重挂后的编辑器在
 // 新形下登记的是当前会话的最新草稿）。任一端缺省或两端相同则不动。
-const migrateMarkdownDraftKey = (fromPath, toPath) => {
+// scope（PR #940 round-6）只影响相对形的键计算；桌面换形发生点（绝对
+// 目标形）保持逐字不动。
+const migrateMarkdownDraftKey = (fromPath, toPath, scope) => {
   if (!fromPath || !toPath || fromPath === toPath) return;
-  const record = markdownDraftCache.get(fromPath);
+  const fromKey = markdownDraftCacheKey(fromPath, scope);
+  const toKey = markdownDraftCacheKey(toPath, scope);
+  const record = markdownDraftCache.get(fromKey);
   if (!record) return;
-  markdownDraftCache.delete(fromPath);
-  if (!markdownDraftCache.has(toPath)) {
-    markdownDraftCache.set(toPath, record);
-    while (markdownDraftCache.size > MARKDOWN_DRAFT_CACHE_LIMIT) {
-      markdownDraftCache.delete(markdownDraftCache.keys().next().value);
-    }
+  markdownDraftCache.delete(fromKey);
+  if (!markdownDraftCache.has(toKey)) {
+    markdownDraftCache.set(toKey, record);
+    trimCacheOverflow();
   }
 };
 
