@@ -1975,8 +1975,8 @@ test('P2-1 op-less cached/persisted dedupe fallback is symmetric and op-id scope
   });
   vm.runInContext(readSrc('src/shared/bridge-shared-helpers.js'), context);
   const dedupe = context.window.PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices;
-  const notice = (receipt, turnId) => ({
-    type: 'system', turnErrorNotice: true, modelRecovery: receipt, recoveryTurnId: turnId,
+  const notice = (receipt, turnId, text) => ({
+    type: 'system', turnErrorNotice: true, modelRecovery: receipt, recoveryTurnId: turnId, text,
   });
   const wait = attempt => ({ state: 'waiting', attempt, max_attempts: 5, next_retry_at_ms: deadline });
 
@@ -2011,15 +2011,22 @@ test('P2-1 op-less cached/persisted dedupe fallback is symmetric and op-id scope
   assert.equal(persistedNewer[0].modelRecovery.attempt, 2);
   assert.equal(persistedNewer[0].recoveryTurnId, 'turn_backend_new');
   const tiedAttempts = dedupe(
-    [notice(wait(1), 'ui_local_tie')],
+    [notice(wait(1), 'ui_local_tie', 'cached tie')],
     // The persisted receipt's inner turn_id defeats the strict identity
     // predicate (the cached receipt carries none), so the tie is decided by
     // the op-less fallback itself: persisted wins on equal attempts.
-    [notice({ ...wait(1), turn_id: 'turn_inner_tie' }, 'turn_backend_tie')],
+    [notice({ ...wait(1), turn_id: 'turn_inner_tie' }, 'turn_backend_tie', 'persisted tie')],
     modelRecovery,
   );
   assert.equal(tiedAttempts.length, 1, 'attempt tie dedupes to one notice');
   assert.equal(tiedAttempts[0].recoveryTurnId, 'turn_backend_tie', 'attempt tie keeps the persisted reconstruction');
+  // The count and turn-id assertions above would also pass if a tie
+  // regression let the cached copy win and merely graft the persisted turn
+  // id (the graft arm covers the loser). The texts differ on purpose, so
+  // assert the persisted text to pin the winner identity itself — the same
+  // completion the strict-pair tie pin below carries.
+  assert.equal(tiedAttempts[0].text, 'persisted tie',
+    'op-less attempt tie keeps the persisted text, not the cached copy');
 
   // Op-scope: two foreground receipts with distinct explicit operation ids
   // are distinct receipts (recoveryReceiptKey semantics) — the op-less
