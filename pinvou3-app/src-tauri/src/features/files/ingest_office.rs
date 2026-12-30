@@ -1062,11 +1062,14 @@ mod tests {
 
     #[test]
     fn offset_single_value_sheet_stays_extracted_in_a_mixed_workbook() {
-        // round-6 复审 P2：`Offset` 表仅在 E1000000 一颗值格，按 A1 原点计
-        // 跨度 = 1_000_000 行 × 5 列 = 5,000,000 格 > 4 MiB 帽 → 整表值被
-        // 拦、混作工作簿里仅余注记的不完整缺口（另一张有值的表让部分结果
-        // 绕过 CSV 回退）。外接矩形计法下实际物化 1×1：两张表都照常抽取，
-        // 结果保持完整、无 CSV 回退。
+        // Round-6 review P2: the `Offset` sheet holds a single value cell at
+        // E1000000; counting the span from the A1 origin gives 1_000_000 rows
+        // x 5 cols = 5,000,000 cells, over the 4 MiB cap, so the whole
+        // sheet's values get blocked and misread as an incomplete gap whose
+        // only survivor is the annotation (the other sheet with values lets
+        // that partial result bypass the CSV fallback). Under bounding-box
+        // accounting it actually materializes as 1x1: both sheets extract as
+        // usual and the result stays complete with no CSV fallback.
         let bytes = super::super::spreadsheet_structure::mixed_a1_and_offset_single_value_fixture();
         let (txt, has_values, unavailable, gaps, formula_only) =
             spreadsheet_text_from_bytes(&bytes, true).expect("混合工作簿应能解析");
@@ -1078,7 +1081,8 @@ mod tests {
         assert!(txt.contains("offset value"), "偏移值必须照常抽取: {txt}");
         assert!(!txt.contains("cell span too large"), "{txt}");
 
-        // 端到端：完整裁决（无 warning、不完整标志为 false、无 CSV 回退）。
+        // End to end: complete verdict (no warning, incomplete flag false,
+        // no CSV fallback).
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("offset.xlsx");
         std::fs::write(&path, &bytes).unwrap();

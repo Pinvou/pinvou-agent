@@ -247,8 +247,9 @@ fn workbook_base_folder<R: Read + Seek>(
 fn cell_spans(xml: &str) -> ((u64, u64), (u64, u64)) {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
-    // `(min_row, min_col, max_row, max_col)`；无携带格时保持 None（跨度按
-    // 空表占位 `(1, 1)` 计，绝不超过上限）。
+    // `(min_row, min_col, max_row, max_col)`; stays `None` while no cell
+    // carries content (the span then counts as the empty-sheet placeholder
+    // `(1, 1)` and never trips the cap).
     let mut formula_bounds: Option<(u64, u64, u64, u64)> = None;
     let mut cell_bounds: Option<(u64, u64, u64, u64)> = None;
     let mut current_cell: Option<(u64, u64)> = None;
@@ -304,8 +305,9 @@ fn extend_bounds(
     })
 }
 
-/// calamine 将要物化的稠密网格张成：`from_sparse` 的外接矩形
-/// `(max - min + 1)²`。空表占位 `(1, 1)`，绝不触发上限。
+/// Span of the dense grid calamine is about to materialize: the
+/// `from_sparse` bounding rectangle `(max - min + 1)²`. An empty sheet uses
+/// the `(1, 1)` placeholder and never trips the cap.
 fn bounding_span(bounds: Option<(u64, u64, u64, u64)>) -> (u64, u64) {
     match bounds {
         Some((min_row, min_col, max_row, max_col)) => (
@@ -1047,10 +1049,12 @@ pub(super) fn mixed_healthy_and_oversized_value_span_fixture() -> Vec<u8> {
     ])
 }
 
-/// 混合工作簿：`Data` 表仅 A1 一颗值格，`Offset` 表仅在远端偏移位置
-/// （E1000000）一颗值格。按 A1 原点计跨度会把后者报成 1_000_000 行 × 5 列
-/// = 5,000,000 格、越过 4 MiB 值跨度帽（round-6 复审 P2）；外接矩形计法下
-/// 两张表都只物化 1×1，值照常抽取。
+/// Mixed workbook: the `Data` sheet has a single value cell at A1 and the
+/// `Offset` sheet a single value cell at the far offset position E1000000.
+/// Counting the span from the A1 origin would report the latter as
+/// 1_000_000 rows x 5 cols = 5,000,000 cells, over the 4 MiB value span cap
+/// (round-6 review P2); under bounding-box accounting both sheets
+/// materialize as 1x1 and their values extract as usual.
 #[cfg(test)]
 pub(super) fn mixed_a1_and_offset_single_value_fixture() -> Vec<u8> {
     xlsx_fixture(&[
@@ -1186,9 +1190,9 @@ mod tests {
         assert_eq!(
             limits.get("Base"),
             Some(&SheetSpans {
-                // 唯一公式格 B2 的外接矩形 1×1。
+                // Bounding rectangle of the only formula cell B2: 1x1.
                 formula: (1, 1),
-                // 值格 A1+B2 张成 2×2。
+                // Value cells A1+B2 span 2x2.
                 cells: (2, 2),
             })
         );
@@ -1296,7 +1300,7 @@ mod tests {
         assert_eq!(
             limits.get("Base"),
             Some(&SheetSpans {
-                // 唯一公式格 B2 的外接矩形 1×1。
+                // Bounding rectangle of the only formula cell B2: 1x1.
                 formula: (1, 1),
                 // B2 只有公式没有缓存值：值路径张成只剩占位 (1,1)。
                 cells: (1, 1),
@@ -1359,10 +1363,13 @@ mod tests {
         assert!(spans.cells.0.saturating_mul(spans.cells.1) > MAX_VALUE_SPAN_CELLS);
     }
 
-    /// 预扫跨度必须与 calamine 的 `from_sparse` 物化张成同源（外接矩形，
-    /// `sparse_bounds` 取 min/max 两角）：仅一颗远端偏移值格的表实际只物化
-    /// 1×1，按 `max+1` 原点计会把前导空行/空列错误计入跨度，越过 4 MiB 值
-    /// 跨度帽、把合法表整表拦下（round-6 复审 P2）。
+    /// The prescan span must share its origin with the span calamine's
+    /// `from_sparse` materializes (bounding rectangle, `sparse_bounds`
+    /// taking the min/max corners): a sheet whose only value cell sits at a
+    /// far offset actually materializes 1x1, while `max+1` origin counting
+    /// wrongly folds the leading empty rows/columns into the span, crosses
+    /// the 4 MiB value span cap and blocks the whole legitimate sheet
+    /// (round-6 review P2).
     #[test]
     fn value_span_uses_value_cell_bounds_not_the_origin() {
         let bytes = mixed_a1_and_offset_single_value_fixture();
@@ -1378,7 +1385,8 @@ mod tests {
             limits.get("Offset"),
             Some(&SheetSpans {
                 formula: (1, 1),
-                // 旧的原点计法在这里报 (1_000_000, 5) = 5,000,000 格。
+                // The old origin counting would report (1_000_000, 5) =
+                // 5,000,000 cells here.
                 cells: (1, 1),
             })
         );
