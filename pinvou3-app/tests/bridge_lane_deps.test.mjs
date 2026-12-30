@@ -264,7 +264,13 @@ const EXPECTED_SURFACE = {
   // and compactNow join the base while persistMessagesFor returns to the lanes;
   // #940 also adds loadMemoryOverview to FORWARDER_DEP_NAMES and drops persistMessagesFor
   // from the web / tauriMain cluster surfaces.
-  sharedFnCount: 346,
+  // PR #940 round-6 review (+1 vs 346): rebuiltQueuedFromEnvelopeWithAutoPromptSwitch
+  // (the queued automatic→typed rebuild) is base-local: it reads only
+  // window.__PINVOU_SCENE_PAYLOAD__ (classic global, like scenePayloadSplitter)
+  // and calls rebuiltQueuedFromEnvelope; rebuiltQueuedPayload /
+  // rebuiltQueuedMetaPayload keep their exported keys on web + tauriChat, so
+  // no cluster literal gains a dep — count only.
+  sharedFnCount: 347,
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement

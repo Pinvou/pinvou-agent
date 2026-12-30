@@ -334,12 +334,36 @@ export function stripSceneProvenanceMark(text) {
 }
 
 /**
+ * Queued-edit automatic→typed switch (PR #940 round-6 review P2). An
+ * attachment-only queued scene send stores the whole automatic prompt payload
+ * with no composer body, so its rebuild envelope retains the payload verbatim
+ * as the prefix; concatenating typed text after it keeps the
+ * auto-attachment-prompt mark first, and replay (sceneDisplayBody) maps the
+ * body to '' — the typed instruction never shows after the queued message
+ * sends. Rebuild the payload as the typed send would have produced it: swap
+ * the marked automatic prompt body for a composer-marked typed body inside
+ * the same wrapper. Returns null when the payload is not a recognizable
+ * marked auto-prompt shape (older copy, hand-forged payloads) — the caller
+ * keeps its legacy rebuild.
+ * @param {string} payload stored queued payload (message or metadata envelope)
+ * @param {string} userText the typed replacement body (non-empty)
+ * @returns {string | null} the rebuilt typed payload, or null when the payload
+ *   is not a recognizable marked auto-prompt shape
+ */
+export function rebuildAutomaticPromptBody(payload, userText) {
+  const raw = payload || '';
+  const typed = userText || '';
+  const markAt = raw.indexOf(SCENE_ATTACHMENT_PROMPT_MARK);
+  if (markAt < 0 || !typed) return null;
+  const rest = raw.slice(markAt + SCENE_ATTACHMENT_PROMPT_MARK.length);
+  const copy = Object.values(SCENE_ATTACHMENT_PROMPT_COPY).find(value => rest.startsWith(value));
+  if (!copy) return null;
+  return raw.slice(0, markAt) + SCENE_COMPOSER_MARK + typed + rest.slice(copy.length);
+}
+
+/**
  * User bubble body restored from an unwrapped scene fragment (the caller has
  * already stripped the canonical mention block). Shares one body rule with
- * sceneTitleSource: an auto-attachment-prompt mark, or the full prompt copy
- * fingerprint without a mark, maps to the empty string (the composer had no
- * hand-typed text); a composer mark or ordinary body keeps the original text
- * with the mark stripped.
  * @param {string} text fragment unwrapped by splitScenePayload with the
  *   mention block stripped
  * @returns {string} the user's original text ('' for empty-composer scene
@@ -444,6 +468,14 @@ if (typeof window !== 'undefined') {
   });
   Object.defineProperty(publisher, 'sceneDisplayBody', {
     value: sceneDisplayBody,
+    enumerable: false,
+  });
+  // Queued-edit automatic→typed switch (PR #940 round-6 review P2): the
+  // classic shared helper (rebuiltQueuedPayload) consumes this through the
+  // window global; the mark/copy knowledge stays in this module beside the
+  // single producer (markSceneComposerBody).
+  Object.defineProperty(publisher, 'rebuildAutomaticPromptBody', {
+    value: rebuildAutomaticPromptBody,
     enumerable: false,
   });
   window.__PINVOU_SCENE_PAYLOAD__ = publisher;

@@ -14,10 +14,11 @@ import {
   SCHEDULED_TASK_CHAT_GUIDE,
   sceneTitleSource,
   splitScenePayload,
+  sceneDisplayBody,
   stripSceneProvenanceMark,
   stripScheduledTaskGuidePrefix,
 } from '../src/features/chat/scene-payload.js';
-import { markSceneComposerBody } from '../src/shared/scene-attachment-prompt-copy.js';
+import { SCENE_ATTACHMENT_PROMPT_COPY, markSceneComposerBody } from '../src/shared/scene-attachment-prompt-copy.js';
 import {
   SUFFIX_SCENE_ROUTES,
   createDataVisualizationMessageMeta,
@@ -48,6 +49,7 @@ function loadAdmission(runtime, { publisher = false } = {}) {
       splitScenePayload,
       sceneTitleSource,
       stripSceneProvenanceMark,
+      sceneDisplayBody,
       stripScheduledTaskGuidePrefix,
     };
     window.__PINVOU_SESSION_MENTION__ = { buildSessionMentionBlock, splitSessionMentionBlock };
@@ -89,8 +91,10 @@ function loadAdmission(runtime, { publisher = false } = {}) {
   });
   // The provenance-mark stripper is a standalone function right above the
   // admission handler; lift its real source too — it is part of the shipped
-  // admission path (the bubble text must never carry the machine mark).
-  const helperSignature = '  function remoteSceneBubbleText(sceneText) {';
+  // admission path (the bubble text must never carry the machine mark). The
+  // second parameter is the peeled attachment tail (PR #940 round-6 review:
+  // the live projection re-appends it exactly like the replay).
+  const helperSignature = '  function remoteSceneBubbleText(sceneText, attachmentTail) {';
   const helperStart = source.indexOf(helperSignature);
   const helperEnd = source.indexOf('\n  function ', helperStart + helperSignature.length);
   assert.ok(
@@ -102,17 +106,23 @@ function loadAdmission(runtime, { publisher = false } = {}) {
     context,
   );
   const apply = vm.runInContext(`(${source.slice(start, end).trim()})`, context);
+  const eventOf = content => ({ id: 'event-1', payload: { session_id: 's1', content, operation: 'append', base_transcript_revision: 'rev-1' } });
   return {
     // Each admission resets the lane, so none is dropped as a duplicate.
     admit(content) {
       state.chatItems.length = 0;
       buffer.remoteAdmissionKeys.length = 0;
-      return apply({ id: 'event-1', payload: { session_id: 's1', content, operation: 'append', base_transcript_revision: 'rev-1' } }, false);
+      return apply(eventOf(content), false);
+    },
+    // Dedup probes: keys and items stay in place between deliveries.
+    admitRaw(content) {
+      return apply(eventOf(content), false);
     },
     lastBubble: () => {
       const users = state.chatItems.filter(item => item.type === 'user');
       return users.length ? plain(users.at(-1)) : null;
     },
+    userBubbleCount: () => state.chatItems.filter(item => item.type === 'user').length,
   };
 }
 
@@ -275,5 +285,40 @@ for (const runtime of ['tauri', 'web']) {
       '</context_update>',
     ].join('\n'));
     assert.equal(h.lastBubble(), null);
+  });
+}
+
+// PR #940 round-6 review (P2): persisted scene sends append the attachment
+// display line AFTER the scene suffix. The live admission fed the raw content
+// to the byte-exact suffix matcher, the match failed, and the other view
+// rendered the whole routing copy plus the internal marker. Apply the same
+// projection the replay uses (peel the tail, unwrap, sceneDisplayBody,
+// re-append the tail) while keeping the raw payload for deduplication.
+for (const runtime of ['tauri', 'web']) {
+  test(`${runtime}: an attachment trailer behind the scene suffix still unwraps like the replay`, () => {
+    const meta = createDocumentWritingMessageMeta(markSceneComposerBody('写一份通知', SCENE_ATTACHMENT_PROMPT_COPY.zh));
+    const content = meta.pinvouPayloadText + '\n\n📎 ["报告.pdf"]';
+    const h = loadAdmission(runtime, { publisher: true });
+    assert.equal(h.admitRaw(content), true, 'the admission is accepted');
+    const bubble = h.lastBubble();
+    assert.equal(
+      bubble.text,
+      '写一份通知\n\n📎 ["报告.pdf"]',
+      'the trailer rides after the unwrapped body exactly like the replay projection',
+    );
+    assert.equal(bubble.pinvouScene, meta.pinvouScene, 'the wrapper still carries the scene identity');
+
+    // Deduplication keeps comparing the RAW payload.
+    assert.equal(h.admitRaw(content), false, 'a repeat delivery of the same raw payload is deduplicated');
+    assert.equal(h.userBubbleCount(), 1, 'no duplicate bubble from the repeat delivery');
+
+    // Empty-composer scene sends carry the auto-attachment-prompt body that
+    // never appeared in the live bubble: replay maps it to '' and keeps only
+    // the attachment line — the live admission must match byte-for-byte.
+    const autoMeta = createDocumentWritingMessageMeta(markSceneComposerBody('', SCENE_ATTACHMENT_PROMPT_COPY.zh));
+    const auto = loadAdmission(runtime, { publisher: true });
+    assert.equal(auto.admitRaw(autoMeta.pinvouPayloadText + '\n\n📎 ["报告.pdf"]'), true);
+    assert.equal(auto.lastBubble().text, '📎 ["报告.pdf"]', 'the auto prompt stays invisible; the attachment line is the bubble');
+    assert.equal(auto.lastBubble().pinvouScene, autoMeta.pinvouScene);
   });
 }
