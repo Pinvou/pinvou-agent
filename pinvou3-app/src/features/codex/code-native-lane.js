@@ -1923,6 +1923,16 @@ function sameUserBubbleText(left, right) {
 // eslint-disable-next-line sonarjs/cognitive-complexity -- session message hydration: restore each persisted shape by category; splitting would lose paired-state semantics
 export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}) {
   const authoritative = Boolean(options && options.authoritative);
+  // Authoritative reload whose timeline fetch failed (the loadNativeSessionLaneSnapshot
+  // failure sentinel): reconstructing from the disk snapshot alone would wipe
+  // lane.timeline and the placements evidence with NO new evidence — the reload
+  // never actually happened. Keep prior content untouched (a rendered recovery
+  // notice must not vanish) and leave needsAuthoritativeReload armed so a later
+  // load retries the authoritative reconstruction.
+  if (authoritative && options && options.timelineFetchFailed) {
+    lane.needsAuthoritativeReload = true;
+    return;
+  }
   const priorUndo = lane.optimisticRecoveryUndo || null;
   // 同窗口切回正在跑的会话时，lane 已被 chat:* 事件推进过：磁盘快照（只落已提交
   // 内容）会滞后于实时状态，hydration 后保留 busy，由后续事件继续推进；冷启动
@@ -2817,6 +2827,12 @@ function replayPendingNativeQuestions(lane, pendingState, sessionId) {
   }
 }
 
+// get_session_timeline failure sentinel: an empty array is a VALID timeline
+// (a session may genuinely have no rows), so a failed fetch must stay
+// distinguishable — an authoritative reload that swallowed the failure as []
+// wiped lane.timeline on no evidence.
+const TIMELINE_FETCH_FAILED = Symbol('timeline-fetch-failed');
+
 export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language, invoke, isStale, authoritative = false }) {
   if (authoritative === true) markNativeLaneAuthoritativeReload(lane);
   const effectiveAuthoritative = lane.needsAuthoritativeReload === true;
@@ -2827,8 +2843,9 @@ export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language,
   const liveBaseline = captureNativeLaneLiveBaseline(lane);
   const [saved, sessionTimeline] = await Promise.all([
     invoke('load_session', { id: sessionId, setActive: false }),
-    invoke('get_session_timeline', { sessionId }).catch(() => []),
+    invoke('get_session_timeline', { sessionId }).catch(() => TIMELINE_FETCH_FAILED),
   ]);
+  const timelineFetchFailed = sessionTimeline === TIMELINE_FETCH_FAILED;
   if (typeof isStale === 'function' && isStale()) return { stale: true };
   const terminalFence = lane.approvalReplayTerminalSeq || 0;
   let effectivePendingState = await readPendingUserInputs(invoke, sessionId);
@@ -2855,15 +2872,20 @@ export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language,
   const busyOption = reconcileNativeSnapshotBusy({
     pendingState: effectivePendingState, liveChanged, liveTerminalObserved, liveAfterTerminal, liveStateActive, liveBusyNow,
   });
-  hydrateNativeLane(lane, saved, sessionTimeline || [], {
+  hydrateNativeLane(lane, saved, timelineFetchFailed ? [] : (sessionTimeline || []), {
     language,
     busy: busyOption,
     authoritative: effectiveAuthoritative,
     pendingUnavailable,
     liveBaseline,
+    timelineFetchFailed,
   });
-  lane.needsAuthoritativeReload = false;
-  const shouldReplayPending = Boolean(effectivePendingState) && (!fenceChanged || lane.busy);
+  // A failed-fetch authoritative reload skipped the reconstruction (see
+  // hydrateNativeLane): keep the authority armed so the next load retries.
+  // Non-authoritative loads never had it armed.
+  if (!timelineFetchFailed) lane.needsAuthoritativeReload = false;
+  const shouldReplayPending = !timelineFetchFailed
+    && Boolean(effectivePendingState) && (!fenceChanged || lane.busy);
   if (shouldReplayPending) replayPendingNativeQuestions(lane, effectivePendingState, sessionId);
   return {
     stale: false,

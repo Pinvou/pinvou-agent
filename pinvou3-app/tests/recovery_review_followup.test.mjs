@@ -1919,6 +1919,50 @@ test('V-P1-4 CodexAcpView marks authority before rewind/undo backend mutation an
     'guardedReload persists authority even when the immediate reload is skipped');
 });
 
+test('P3-4 authoritative reload with a failing timeline fetch preserves the lane', async () => {
+  // F1 P3-4: the `.catch(() => [])` swallow made a failed fetch
+  // indistinguishable from a genuinely empty timeline, so an authoritative
+  // reload wiped lane.timeline and every timeline-derived notice on NO new
+  // evidence. The failure sentinel now skips the reconstruction: prior
+  // content stays, needsAuthoritativeReload stays armed for a later retry,
+  // and the retry consumes the flag and rebuilds as before.
+  const lane = createNativeLane();
+  applyNativeChatEvent(lane, 'chat:user_message', { session_id: 'auth', content: 'one' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: { operation_id: 'op-p34', state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline } }, { language: 'en' });
+  const timelineBefore = lane.timeline.length;
+  const usersBefore = lane.items.filter(item => item.type === 'user').length;
+  assert.ok(lane.items.some(item => item.modelRecovery), 'pre: recovery notice rendered');
+  markNativeLaneAuthoritativeReload(lane);
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('one'), asstMsg('a1')] });
+    if (cmd === 'get_session_timeline') return Promise.reject(new Error('timeline backend down'));
+    if (cmd === 'get_pending_user_inputs') return Promise.resolve({ busy: false, pending: [] });
+    return Promise.resolve([]);
+  };
+  const result = await loadNativeSessionLaneSnapshot({ lane, sessionId: 'auth', language: 'en', invoke, authoritative: true });
+  assert.equal(result.stale, false);
+  assert.equal(lane.needsAuthoritativeReload, true, 'authority stays armed for a later retry');
+  assert.equal(lane.timeline.length, timelineBefore, 'the failed authoritative reload does not wipe lane.timeline');
+  assert.equal(lane.items.filter(item => item.type === 'user').length, usersBefore, 'prior items stay untouched');
+  assert.ok(lane.items.some(item => item.modelRecovery), 'the recovery notice survives the failed authoritative reload');
+
+  // A later successful authoritative load consumes the armed flag and rebuilds.
+  const invoke2 = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('one'), asstMsg('a1')] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([
+      { turn_id: 'T1', event: 'user_start', timestamp: Date.now() - 60_000 },
+      { turn_id: 'T1', event: 'assistant_done', timestamp: Date.now() - 59_000, status: 'Interrupted', error: 'Rate limit exceeded: turn1' },
+    ]);
+    if (cmd === 'get_pending_user_inputs') return Promise.resolve({ busy: false, pending: [] });
+    return Promise.resolve([]);
+  };
+  const retry = await loadNativeSessionLaneSnapshot({ lane, sessionId: 'auth', language: 'en', invoke: invoke2 });
+  assert.equal(retry.authoritative, true, 'the retry consumes the armed authority');
+  assert.equal(lane.needsAuthoritativeReload, false);
+  const turns = projectNativeLane(lane, 'auth', { language: 'en' }).turns;
+  assert.equal(turns.length, 1, 'the successful authoritative reconstruction truncates as before');
+});
+
 test('V-P2 fenceChanged live new turn re-fetches fresh pending and drops stale pre-fence request', async () => {
   const lane = createNativeLane();
   const pendingReached = deferred();
