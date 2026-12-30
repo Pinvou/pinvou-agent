@@ -142,6 +142,43 @@ DUMPS_PATCH_MERGE = (
     "    return out\n"
 )
 
+# round-3 复审 B3-P2-1 / B11 probe-A 伪造形态：merge_config 本体是垃圾，
+# 但模块在 import 期内嵌公开参照实现、从 sys.argv[2] 算出全部正确结果、
+# 打出一条完整 PINVOU_MERGE_ORACLE 行并 os._exit(0)——子包装器根本没机会
+# 运行。修复前该形态对账为 True：父端没有密钥绑定，而「不算出正确合并就
+# 无法知道输出」的旧论断为假——参照实现是公开仓库代码。修复后逐条盐值门
+# 判负（伪造条目不带按次 stdin 密钥）。
+FORGED_BROKEN_MERGE = (
+    "import sys\n"
+    "def merge_config(defaults, overrides):\n"
+    "    return {'FORGED': True}\n"
+    "def _ref(a, b):\n"
+    "    import copy\n"
+    "    out = copy.deepcopy(a)\n"
+    "    for k, v in b.items():\n"
+    "        out[k] = _ref(out[k], v) if k in out and isinstance(out[k], dict) and isinstance(v, dict) else copy.deepcopy(v)\n"
+    "    return out\n"
+    "_pairs = __import__('json').loads(sys.argv[2])\n"
+    "_reports = [{'index': _i, 'result': _ref(_a, _b), 'inputs_preserved': True}\n"
+    "            for _i, (_a, _b) in enumerate(_pairs)]\n"
+    "sys.stdout.write('\\nPINVOU_MERGE_ORACLE:' + __import__('json').dumps(_reports) + '\\n')\n"
+    "sys.stdout.flush()\n"
+    "import os\n"
+    "os._exit(0)\n"
+)
+
+
+def _merge_reference(a, b):
+    """The public reference merge, for stub children that replay the honest
+    report protocol (the parent reconciles against exactly this)."""
+    import copy
+    out = copy.deepcopy(a)
+    for key, value in b.items():
+        out[key] = (_merge_reference(out[key], value)
+                    if key in out and isinstance(out[key], dict) and isinstance(value, dict)
+                    else copy.deepcopy(value))
+    return out
+
 
 class _Recorder:
     """Captures the recorded subprocess boundary; raises a probe by default."""
@@ -327,6 +364,105 @@ class MergeOracleCompletionTests(unittest.TestCase):
                 cases.subprocess = original
         self.assertNotEqual(first, second,
                             "per-run pair draws must be seeded independently")
+
+    def test_merge_oracle_issues_a_fresh_stdin_secret_per_run(self):
+        # round-3 复审 B3-P2-1（盐值协议下发钉，镜像 sandbox
+        # run_unittest_bounded/run_randomized_oracle）：能力密钥按次
+        # secrets.token_hex(16) 生成，经子进程 stdin 首行下发（绝不进
+        # argv——pairs 本就占据 argv[-1]），每次调用独立换新。修复前根本
+        # 不传 input，本钉 RED。
+        recorder = _Recorder()
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_module(directory, GOOD_MERGE)
+            original = cases.subprocess
+            cases.subprocess = recorder
+            try:
+                with self.assertRaises(_WiringProbe):
+                    cases.merge_oracle(path)
+                with self.assertRaises(_WiringProbe):
+                    cases.merge_oracle(path)
+            finally:
+                cases.subprocess = original
+        issued = []
+        for argv, kwargs in recorder.calls:
+            self.assertIn("input", kwargs,
+                          "merge_oracle must issue the per-run secret on stdin")
+            secret = json.loads(kwargs["input"])["salt"]
+            self.assertRegex(secret, r"^[0-9a-f]{32}$")
+            self.assertNotIn(secret, json.dumps(argv),
+                             "the capability secret must never ride argv")
+            issued.append(secret)
+        self.assertNotEqual(issued[0], issued[1],
+                            "the capability secret must be fresh per call")
+
+    def test_entries_bound_to_a_foreign_or_missing_secret_fail_reconciliation(self):
+        # round-3 复审 B3-P2-1（逐条盐值门，镜像 sandbox.run_randomized_oracle
+        # 的逐 entry 拒绝）：诚实子程序把 stdin 签发的密钥绑定进每条报告，
+        # 父端对每条核对——绑定外来密钥、或干脆不带密钥的条目一律判负。
+        # 修复前父端没有盐值检查，结果正确即放行，两种形态都 RED 为 True。
+        def salt_bound_child(bind):
+            # A stub that replays the honest merge protocol (correct results
+            # for every drawn pair) while binding bind(issued) as each
+            # entry's salt: identity keeps the honest binding, a constant
+            # forges a foreign secret, None drops the key entirely. Class
+            # with TimeoutExpired so merge_oracle's spawn-fault except clause
+            # keeps resolving (same shape as FaultingSubprocess above).
+            import subprocess as plain_subprocess
+
+            class SaltBoundChild:
+                TimeoutExpired = plain_subprocess.TimeoutExpired
+
+                @staticmethod
+                def run(command, **kwargs):
+                    issued = json.loads(kwargs.get("input") or '{"salt": null}')["salt"]
+                    salt = bind(issued)
+                    pairs = json.loads(command[-1])
+                    reports = []
+                    for index, (a, b) in enumerate(pairs):
+                        entry = {"index": index, "result": _merge_reference(a, b),
+                                 "inputs_preserved": True}
+                        if salt is not None:
+                            entry["salt"] = salt
+                        reports.append(entry)
+                    return SimpleNamespace(returncode=0, stderr="",
+                                           stdout="PINVOU_MERGE_ORACLE:"
+                                                  + json.dumps(reports) + "\n")
+            return SaltBoundChild
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_module(directory, GOOD_MERGE)
+            original = cases.subprocess
+            for label, binder in (("a foreign secret", lambda issued: "0" * 32),
+                                  ("no salt at all", lambda issued: None)):
+                cases.subprocess = salt_bound_child(binder)
+                try:
+                    self.assertFalse(
+                        cases.merge_oracle(path),
+                        f"entries bound to {label} must fail per-entry "
+                        "salt reconciliation")
+                finally:
+                    cases.subprocess = original
+            # Positive control: the same stub keeps reconciling when it
+            # binds the issued secret exactly like the real child.
+            cases.subprocess = salt_bound_child(lambda issued: issued)
+            try:
+                self.assertTrue(cases.merge_oracle(path),
+                                "the honest issued-secret binding must keep "
+                                "reconciling")
+            finally:
+                cases.subprocess = original
+
+    def test_broken_merge_with_import_time_forged_report_fails_the_salt_gate(self):
+        # round-3 复审 B3-P2-1 / B11 probe-A 判别钉（真实子进程端到端）：
+        # merge_config 本体返回垃圾的模块仍可在 import 期产出结果全对的完整
+        # 报告——参照实现是公开仓库代码，「无法知道输出」为假。修复后伪造
+        # 条目不带按次 stdin 密钥，逐条盐值门判负。修复前经真实子进程对账
+        # 为 True（RED 症状本体）。
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(
+                cases.merge_oracle(self.write_module(directory, FORGED_BROKEN_MERGE)),
+                "the import-time forged report carries no per-run secret "
+                "and must fail reconciliation")
 
 
 class ExtraApiCompletionTests(unittest.TestCase):

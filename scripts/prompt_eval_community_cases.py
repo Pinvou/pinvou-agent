@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -95,9 +96,19 @@ def merge_oracle(path):
     generates the seeded pairs, computes the expected outputs itself, and only
     hands the raw pair arguments to the child. The child reports one entry per
     pair and the parent reconciles — a module that exits early during import
-    or mid-run produces a truncated report, and a module that forges a passing
-    verdict line must still emit every pair's actual output, which it cannot
-    know without implementing the correct merge (round-2 review P2)."""
+    or mid-run produces a truncated report. Each run carries a fresh
+    capability secret on the child's stdin FIRST LINE (never argv or
+    /proc/self/cmdline); the child program reads it before the graded module
+    executes and binds it into every entry, and the parent rejects entries
+    whose secret differs. The previous claim that a forged verdict line
+    "cannot know" every pair's actual output was false: the reference
+    implementation is public repo code, so an import-time forgery can embed
+    it (round-3 review B11-1). What the salt protocol actually buys is that
+    salt-ignorant forgeries — pre-written lines, argv-derived reports, stub
+    defs — fail per-entry reconciliation; the residual is the documented
+    same-interpreter class (the module can read the secret back via
+    __main__/frame introspection and forge salted entries with a broken
+    callable), and the final judgment stays parent-reconciled."""
     import copy
     import random
     # 每次运行独立播种（urandom）：固定种子让「离线预计算查表」成为可行
@@ -122,8 +133,12 @@ def merge_oracle(path):
     # 函数对象在导入被测模块之前预绑定：模块在 import 期把 json.dumps 换成
     # 翻转 inputs_preserved 的伪实现（round-e 复审 P2-1 实验实证）时，捕获的
     # 函数对象不受模块属性重绑影响，最终序列化仍走真实 dumps；copy.deepcopy
-    # 同理（防 copy 模块属性被换）。同解释器判定仍有不可根除的伪造面，本层
-    # 只抬高伪造成本——结论性判定始终由父端参照实现给出。
+    # 同理（防 copy 模块属性被换）。判定行现绑定按次 stdin 密钥（round-3
+    # 复审 B3-P2-1，与 sandbox 的 oracle/unittest 子程序同一协议）：盐值
+    # 不可知的 import 期伪造（预写判定行、读 argv 自算、桩 def）在父端
+    # 逐条对账判负。同解释器判定仍有不可根除的伪造面——模块可在 import/
+    # 运行期经 __main__ 作用域或帧内省读回密钥并伪造带盐报告——本层只把
+    # 伪造成本抬到该披露等级，结论性判定始终由父端参照实现给出。
     program = r'''
 import sys
 # Shadow-import closure (see sandbox.verifier_child_flags): purge the
@@ -140,6 +155,11 @@ sys.path.insert(0, os.getcwd())
 _dumps = json.dumps
 _loads = json.loads
 _deepcopy = copy.deepcopy
+# Per-run capability secret: consumed from stdin BEFORE the graded module
+# executes and bound into every report entry (same protocol as the sandbox
+# oracle/unittest verifier children); the parent rejects entries whose
+# secret differs.
+_salt = _loads(sys.stdin.readline())["salt"]
 fn = runpy.run_path(sys.argv[1])['merge_config']
 pairs = _loads(sys.argv[2])
 reports = []
@@ -173,24 +193,25 @@ for index, (a, b) in enumerate(pairs):
     try:
         result = fn(a, b)
     except Exception as error:
-        reports.append({"index": index, "error": type(error).__name__})
+        reports.append({"salt": _salt, "index": index, "error": type(error).__name__})
         continue
     # Report the pristine result first, then run the aliasing probe: a
     # shallow or reference-sharing merge lets mutations of the result reach
     # the inputs, which a structural result comparison alone cannot see.
     reported = _deepcopy(result)
     mutate(result)
-    reports.append({"index": index, "result": reported,
+    reports.append({"salt": _salt, "index": index, "result": reported,
                     "inputs_preserved": _canon(a) == _canon(old_a) and _canon(b) == _canon(old_b)})
 print("\nPINVOU_MERGE_ORACLE:" + _dumps(reports))
 '''
+    salt = secrets.token_hex(16)
     try:
         # cwd 必须显式传入：生产接线（三个 runner 在 import 时把 subprocess
         # 换成 VerifierSubprocess）依赖 cwd 解析项目根，argv[-1] 是 pairs JSON
         # 不是 .py 提示，缺 cwd 会对正确实现也抛 RuntimeError（评审 P1）。
         result = subprocess.run(sandbox.verifier_child_argv(program, str(path), json.dumps(pairs)),
-                                cwd=Path(path).parent, capture_output=True, text=True,
-                                errors="replace", timeout=15)
+                                cwd=Path(path).parent, input=json.dumps({"salt": salt}) + "\n",
+                                capture_output=True, text=True, errors="replace", timeout=15)
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         # 生产接线把 subprocess 换成 VerifierSubprocess：沙箱分支在 bwrap
         # 缺席时自 base_args 抛 RuntimeError，run_isolated 抛 OSError——
@@ -209,7 +230,8 @@ print("\nPINVOU_MERGE_ORACLE:" + _dumps(reports))
     if not isinstance(reports, list) or len(reports) != len(pairs):
         return False
     for index, (report, (a, b), want) in enumerate(zip(reports, pairs, expected)):
-        if not isinstance(report, dict) or report.get("index") != index:
+        if (not isinstance(report, dict) or report.get("salt") != salt
+                or report.get("index") != index):
             return False
         if report.get("error") is not None or "result" not in report:
             return False
