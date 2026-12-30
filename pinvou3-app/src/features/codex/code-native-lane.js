@@ -1831,24 +1831,57 @@ function stripUserAttachmentDecoration(text) {
   return raw.slice(0, start);
 }
 
+function isWorkspaceMentionLine(line) {
+  // Producer mention line: `@${path}` mentions joined by single spaces
+  // (CodexAcpView sendBody join). workspace.rs never quotes or sanitizes
+  // paths, so a reference path may itself contain spaces — parse RUNS
+  // between "space-before-@" separators instead of whitespace tokens: each
+  // run is one mention ("@my notes.md" is a single mention of path
+  // "my notes.md"), and the line is producer prefix only when EVERY run
+  // starts with "@" and carries at least one path character (an empty
+  // "@ " run is not a producer form).
+  // Residual ambiguity (inherent at the string layer, honestly disclosed):
+  // a prose line that merely STARTS with "@word" and carries spaces parses
+  // as a single space-path mention — "@alice please review" is
+  // indistinguishable from "@my notes.md" — so it strips too. The
+  // normalization is symmetric on both compared sides, so self-matching is
+  // unaffected; the only residual harm is a cross-turn collapse onto a
+  // distinct turn whose text byte-equals the stripped remainder. Closing
+  // that class requires producer-side quoting/encoding of mentions.
+  if (!line.startsWith('@')) return false;
+  let runStart = 0;
+  for (let index = 1; index < line.length; index += 1) {
+    if (!(line[index] === ' ' && line[index + 1] === '@')) continue;
+    if (index - runStart < 2) return false;
+    runStart = index + 1;
+    index += 1;
+  }
+  return line.length - runStart >= 2;
+}
+
 function stripWorkspaceReferencePrefix(text) {
   // The optimistic bubble carries the bare display text, while the persisted
   // transcript and the chat:user_message echo keep the workspace-reference
-  // mentions as a dedicated leading line ("@docs/a.md @docs/b.md" + blank
+  // mentions as dedicated leading lines ("@docs/a.md @docs/b.md" + blank
   // line — prepended to the wire message in CodexAcpView sendBody and wrapped
-  // verbatim by chat.rs display_chat_message). A first line consisting only
-  // of @-mention tokens is producer prefix rather than message body: drop it
-  // (and the newline run after it) from the compared text so a reference
-  // turn matches its optimistic bubble. A line carrying any non-mention
-  // token, or a @token inside the body, is left untouched.
-  if (!text.startsWith('@')) return text;
-  const lineEnd = text.indexOf('\n');
-  const firstLine = lineEnd < 0 ? text : text.slice(0, lineEnd);
-  const tokens = firstLine.split(/\s+/).filter(Boolean);
-  if (!tokens.length || tokens.some(token => !token.startsWith('@') || token.length < 2)) return text;
-  let start = lineEnd < 0 ? text.length : lineEnd + 1;
-  while (start < text.length && (text[start] === '\n' || text[start] === '\r')) start += 1;
-  return text.slice(start);
+  // verbatim by chat.rs display_chat_message). Leading lines that parse as
+  // producer mentions (isWorkspaceMentionLine above) are dropped — with the
+  // newline run after each — from the compared text so a reference turn
+  // matches its optimistic bubble. The strip loops: refs prefixed before a
+  // message whose own first line is also all-mentions (typing "@alice @bob"
+  // as the first line while attaching a reference) used to consume
+  // DIFFERENT lines on the two compared sides and never meet. A body line
+  // that does not start with "@" is left untouched.
+  let rest = text;
+  while (rest.startsWith('@')) {
+    const lineEnd = rest.indexOf('\n');
+    const firstLine = lineEnd < 0 ? rest : rest.slice(0, lineEnd);
+    if (!isWorkspaceMentionLine(firstLine)) break;
+    let start = lineEnd < 0 ? rest.length : lineEnd + 1;
+    while (start < rest.length && (rest[start] === '\n' || rest[start] === '\r')) start += 1;
+    rest = rest.slice(start);
+  }
+  return rest;
 }
 
 function normalizeUserBubbleText(text) {

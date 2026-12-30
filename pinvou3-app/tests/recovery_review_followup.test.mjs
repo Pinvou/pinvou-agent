@@ -2416,6 +2416,41 @@ test('P4-5 workspace-reference prefix turns match their optimistic bubbles', () 
   assert.equal(crlf.length, 1, 'CRLF mention form matches the optimistic bubble');
 });
 
+test('P2-5 run-based mention parsing strips space-path refs and the double-@ shape', () => {
+  // Round-5 P2-5: the all-whitespace-token-@ gate missed two producer
+  // shapes (CodexAcpView joins bare unquoted @${path} mentions with spaces;
+  // workspace.rs does not sanitize paths). Run-based parsing treats
+  // space-before-@ as the mention separator and every space otherwise as
+  // part of the preceding mention's path, then strips mention lines
+  // greedily from the head (the double-@ shape carries TWO of them).
+
+  // Shape A: a space inside a reference path used to leave the prefix line
+  // in place and re-append the optimistic bubble on every reload.
+  const shapeA = hydrateOptimisticAgainstSaved('@my notes.md\n\nplease summarize', 'please summarize');
+  assert.equal(shapeA.length, 1, 'space-in-path reference line strips (Shape A)');
+  assert.equal(shapeA[0].text, '@my notes.md\n\nplease summarize', 'Shape A row keeps the persisted text');
+
+  // Shape B: refs prefix + a message whose own first line is all-@ mentions.
+  // The persisted form carries two mention lines, the optimistic form one;
+  // the old single pass consumed different lines on the two sides and the
+  // comparison never met.
+  const shapeB = hydrateOptimisticAgainstSaved('@p1\n\n@alice @bob\nplease review', '@alice @bob\nplease review');
+  assert.equal(shapeB.length, 1, 'double-@ shape strips greedily (Shape B)');
+
+  // Negative: a non-mention first line stays untouched (position-0
+  // anchoring), even with an @ token inside the body — and it must not
+  // collapse into a distinct plain-text turn.
+  const lane = createNativeLane();
+  const echoTs = Date.now();
+  lane.items.push({ id: 1, type: 'user', text: 'meet @alice at noon', localEchoTs: echoTs });
+  lane.timeline.push({ turn_id: 'ui_native_mention', event: 'assistant_done', timestamp: echoTs + 500, status: 'Completed' });
+  hydrateNativeLane(lane, { messages: [userMsg('see the plan'), userMsg('meet @alice at noon')] }, [], { language: 'en', busy: true });
+  const mentionUsers = lane.items.filter(item => item.type === 'user');
+  assert.equal(mentionUsers.length, 2, 'mid-line @ prose rows stay matched row for row');
+  assert.equal(mentionUsers.find(item => item.localEchoTs != null)?.text, 'meet @alice at noon',
+    'the echo marker lands on its own mid-line-@ row');
+});
+
 test('P4-7 attachment marker edge matrix keeps the strip narrow', () => {
   // Marker at string index 0: an attachment-only message still matches.
   assert.equal(hydrateOptimisticAgainstSaved('📎 ["a.png"]', '📎 a.png').length, 1,
