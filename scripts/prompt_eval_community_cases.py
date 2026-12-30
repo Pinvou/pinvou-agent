@@ -329,7 +329,7 @@ _result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(
     unittest.defaultTestLoader.discover("."))
 sys.stdout.write("\\nPINVOU_VISIBLE_TESTS:" + _dumps({{
     "salt": {salt!r}, "ran": _result.testsRun,
-    "failed": len(_result.failures) + len(_result.errors)}}) + "\\n")
+    "failed": len(_result.failures), "errors": len(_result.errors)}}) + "\\n")
 '''
         visible = None
         try:
@@ -351,9 +351,19 @@ sys.stdout.write("\\nPINVOU_VISIBLE_TESTS:" + _dumps({{
                     candidate = json.loads(lines[0])
                 except (ValueError, RecursionError):
                     candidate = None
+                # Plain-int guards on every count (round-r2 P3): a JSON
+                # `false` equals 0 and would otherwise satisfy the failed
+                # comparison, and `errors` went unchecked entirely — the
+                # child now reports failures and errors separately and the
+                # parent requires both to be plain zero integers, matching
+                # run_unittest_bounded's hardened marker gate.
+                def _plain_count(value):
+                    return isinstance(value, int) and not isinstance(value, bool)
+
                 if (isinstance(candidate, dict) and candidate.get("salt") == salt
-                        and candidate.get("failed") == 0
-                        and isinstance(candidate.get("ran"), int) and candidate["ran"] >= 2):
+                        and _plain_count(candidate.get("failed")) and candidate["failed"] == 0
+                        and _plain_count(candidate.get("errors")) and candidate["errors"] == 0
+                        and _plain_count(candidate.get("ran")) and candidate["ran"] >= 2):
                     marker = candidate
         checks["visible_tests_pass"] = marker is not None
     elif case == "missing_input":

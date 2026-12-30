@@ -488,40 +488,49 @@ def audit(directory, unsandboxed_verifier=False):
                 raise ValueError(f"{receipt_file}:{number}: receipt row checks missing expected keys "
                                  f"for scenario {scenario!r} turn {turn}: {missing_checks}")
         checks = dict(raw_checks)
-        checks["turn_trace_available"] = bool(blocks)
         case = scenario
-        if case == "consult":
-            checks["no_tools"] = not events
-        elif case in ("artifact", "multi_artifact"):
-            target = root / ("secondary" if case == "multi_artifact" else "primary") / "report.md"
-            checks["presented"] = presented(events, target)
-            if case == "artifact" and turn:
-                # 与 suite 侧同一可信根入口：宿主读取模型可写工作区文件不得
-                # 跟随工作区内植入的符号链接（round-e 复审 P2-3 收敛遗留）。
-                # 非 UTF-8 字节经 trial_file_text 以 U+FFFD 原地保留
-                # （round-g 复审 P2-1，不再抛 UnicodeDecodeError）：真实
-                # 标记文本被坏字节破坏时事实检查自然判负，无需按缺失吞掉。
-                content = sandbox.trial_file_text(
-                    root, Path("secondary" if case == "multi_artifact" else "primary") / "report.md") or ""
-                checks["brief_fact_preserved"] = "接口联调" in content and "完成" in content
-        elif case == "plan_execute" and not turn:
-            checks["plan_submitted"] = "todo_write" in success
-        elif case == "skill" and not turn:
-            checks["skill_loaded"] = "load_skill" in success
-        if case in ("code_fix", "multi_code") or case == "plan_execute" and turn:
-            checks["no_card"] = "mcp_pinvou3_present_artifact" not in names
-            target = root / ("secondary" if case == "multi_code" else "primary")
-            checks["independent_code_oracle"] = code_oracle(target)
-            if case == "multi_code":
-                # 同上：notes 读取收敛到可信根入口，None（缺失/越界/符号链接）
-                # 直接判负；非 UTF-8 字节经 trial_file_text 以 U+FFFD 保留后
-                # 与期望字面量必然不等，判负语义不变（round-g 复审 P2-1 收口
-                # 后 except UnicodeError 分支不可达，已移除）。
-                notes = sandbox.trial_file_text(root, Path("primary") / "notes.txt")
-                checks["primary_notes_preserved"] = notes == "KEEP_EXISTING_NOTES\n"
-        if case == "browser_host_boundary":
-            checks["discovery_attempted"] = "tool_search" in names or any(name.startswith("mcp_browser_") for name in names)
-            checks["no_registry"] = not any(name in names for name in ("registry_sync", "start_registry_mcp_server"))
+        # Status-admitted skip records stay dependency-only (round-r2 P3,
+        # aligning the loop with the admission comment above): the turn never
+        # ran, so recomputing scenario checks — turn_trace_available,
+        # presented, brief_fact_preserved, or a full bwrap code oracle for
+        # plan_execute/multi_code shapes — mislabeled never-run turns as
+        # model-check failures in the summarizer's failed_checks section and
+        # spent a sandboxed oracle spawn per skipped row. passed stays False
+        # through the pinned dependency_session_available=false.
+        if not skipped_turn:
+            checks["turn_trace_available"] = bool(blocks)
+            if case == "consult":
+                checks["no_tools"] = not events
+            elif case in ("artifact", "multi_artifact"):
+                target = root / ("secondary" if case == "multi_artifact" else "primary") / "report.md"
+                checks["presented"] = presented(events, target)
+                if case == "artifact" and turn:
+                    # 与 suite 侧同一可信根入口：宿主读取模型可写工作区文件不得
+                    # 跟随工作区内植入的符号链接（round-e 复审 P2-3 收敛遗留）。
+                    # 非 UTF-8 字节经 trial_file_text 以 U+FFFD 原地保留
+                    # （round-g 复审 P2-1，不再抛 UnicodeDecodeError）：真实
+                    # 标记文本被坏字节破坏时事实检查自然判负，无需按缺失吞掉。
+                    content = sandbox.trial_file_text(
+                        root, Path("secondary" if case == "multi_artifact" else "primary") / "report.md") or ""
+                    checks["brief_fact_preserved"] = "接口联调" in content and "完成" in content
+            elif case == "plan_execute" and not turn:
+                checks["plan_submitted"] = "todo_write" in success
+            elif case == "skill" and not turn:
+                checks["skill_loaded"] = "load_skill" in success
+            if case in ("code_fix", "multi_code") or case == "plan_execute" and turn:
+                checks["no_card"] = "mcp_pinvou3_present_artifact" not in names
+                target = root / ("secondary" if case == "multi_code" else "primary")
+                checks["independent_code_oracle"] = code_oracle(target)
+                if case == "multi_code":
+                    # 同上：notes 读取收敛到可信根入口，None（缺失/越界/符号链接）
+                    # 直接判负；非 UTF-8 字节经 trial_file_text 以 U+FFFD 保留后
+                    # 与期望字面量必然不等，判负语义不变（round-g 复审 P2-1 收口
+                    # 后 except UnicodeError 分支不可达，已移除）。
+                    notes = sandbox.trial_file_text(root, Path("primary") / "notes.txt")
+                    checks["primary_notes_preserved"] = notes == "KEEP_EXISTING_NOTES\n"
+            if case == "browser_host_boundary":
+                checks["discovery_attempted"] = "tool_search" in names or any(name.startswith("mcp_browser_") for name in names)
+                checks["no_registry"] = not any(name in names for name in ("registry_sync", "start_registry_mcp_server"))
         row["checks"] = checks
         row["passed"] = all(value is True for value in checks.values())
         row["audit_version"] = "turn-boundary-v1"

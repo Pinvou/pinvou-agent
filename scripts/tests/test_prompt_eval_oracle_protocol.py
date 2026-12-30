@@ -647,6 +647,71 @@ class VisibleTestsCompletionProtocolTests(unittest.TestCase):
                 checks = _grade_hidden_code(primary, cases, visible_child=visible_child)
         self.assertFalse(checks["visible_tests_pass"])
 
+    def _salt_bound_marker_child(self, override):
+        # A stub that replays the marker protocol the way a forger would:
+        # the per-run salt is interpolated into the PROGRAM text the parent
+        # pipes on stdin, so a marker bound to the issued salt can be
+        # fabricated by anyone who reads the program; the count guards are
+        # what must reject the forgery shapes below.
+        import re as re_module
+
+        def visible_child(argv, **kwargs):
+            salt = re_module.search(r'"salt": \'([0-9a-f]{32})\'', kwargs["input"]).group(1)
+            payload = {"salt": salt, "ran": 2, "failed": 0, "errors": 0}
+            payload.update(override)
+            return SimpleNamespace(returncode=0, stderr="",
+                                   stdout="PINVOU_VISIBLE_TESTS:" + json.dumps(payload) + "\n")
+        return visible_child
+
+    def test_boolean_failed_marker_is_rejected_not_zero_coerced(self):
+        # Round-r2 P3 (1053-R2 item 3): `candidate.get("failed") == 0`
+        # accepted a JSON `false` (False == 0) and `errors` went unchecked
+        # entirely — the exact False==0 equivalence the fix wave hardened in
+        # run_unittest_bounded, left open in this sibling gate.
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(directory, GOOD_MERGE)
+            checks = _grade_hidden_code(
+                primary, cases,
+                visible_child=self._salt_bound_marker_child({"failed": False}))
+        self.assertFalse(checks["visible_tests_pass"],
+                         "a boolean failed count must fail the marker gate (RED pre-fix: True)")
+
+    def test_missing_or_nonzero_errors_marker_is_rejected(self):
+        for override in ({"errors": 1}, {"errors": False}):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as directory:
+                primary = self._prepare(directory, GOOD_MERGE)
+                checks = _grade_hidden_code(
+                    primary, cases, visible_child=self._salt_bound_marker_child(override))
+                self.assertFalse(checks["visible_tests_pass"],
+                                 "an unchecked/failed errors count must fail the marker gate")
+
+    def test_marker_without_an_errors_key_is_rejected(self):
+        # The child protocol reports failures and errors separately; a
+        # marker shaped like the pre-fix protocol (no errors key at all)
+        # must not satisfy the gate.
+        import re as re_module
+
+        def legacy_shape_child(argv, **kwargs):
+            salt = re_module.search(r'"salt": \'([0-9a-f]{32})\'', kwargs["input"]).group(1)
+            payload = {"salt": salt, "ran": 2, "failed": 0}
+            return SimpleNamespace(returncode=0, stderr="",
+                                   stdout="PINVOU_VISIBLE_TESTS:" + json.dumps(payload) + "\n")
+
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(directory, GOOD_MERGE)
+            checks = _grade_hidden_code(primary, cases, visible_child=legacy_shape_child)
+        self.assertFalse(checks["visible_tests_pass"],
+                         "a marker without the errors count must fail the gate")
+
+    def test_honest_salt_bound_marker_with_separate_counts_still_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(directory, GOOD_MERGE)
+            checks = _grade_hidden_code(
+                primary, cases, visible_child=self._salt_bound_marker_child({}))
+        self.assertTrue(checks["visible_tests_pass"],
+                        "the salt-bound honest marker shape must keep passing")
+
+
     def test_visible_spawn_fault_yields_unavailable_diagnostic(self):
         # round-9 评审：与 merge_oracle 同口径——VerifierSubprocess 的
         # spawn 故障（OSError/RuntimeError）必须退化为「诊断不可用」

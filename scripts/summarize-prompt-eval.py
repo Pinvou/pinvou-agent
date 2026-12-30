@@ -460,13 +460,27 @@ def main():
             # reader: a wrong-typed identity field (scenario 5 vs "consult")
             # would otherwise crash family_groups/input_plan_gaps with a bare
             # pathless TypeError (sorted(set(...)) mixing int/str keys).
+            # Explicit nulls are rejected too (round-r2 P3): the 17a041a5f
+            # typing mirror copied validate_row_identity's run_id None
+            # exemption, so a hand-edited row with scenario=null still
+            # crashed aggregation with a bare pathless TypeError
+            # (sorted(groups.items()) at the group loop). Only run_id keeps
+            # the null legacy allowance; writers never emit null identity
+            # fields.
             for field in ("variant", "model_id", "model", "scenario"):
-                if field in row and row[field] is not None and not isinstance(row[field], str):
+                if field in row and not isinstance(row[field], str):
                     raise ValueError(f"{path}:{number}: receipt row {field} must be a string")
             for field in ("repetition", "turn"):
                 value = row[field]
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise ValueError(f"{path}:{number}: receipt row {field} must be an integer")
+            # Absurd turn values are rejected instead of flowing into the
+            # gap classification (round-r2 P3 cardinality caps; same named
+            # convention as the community reader and manifest_repetitions).
+            if row["turn"] > family_stats.MAX_RECEIPT_TURN:
+                raise ValueError(f"{path}:{number}: receipt row turn {row['turn']} "
+                                 f"exceeds the sanity cap of {family_stats.MAX_RECEIPT_TURN} "
+                                 f"(corrupt or hand-edited receipt)")
             key = (variant, model, repetition, scenario, turn)
             try:
                 hash(key)

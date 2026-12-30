@@ -16,13 +16,22 @@ import argparse
 from pathlib import Path
 import sys
 
-from prompt_eval_sandbox import VerifierSubprocess
+from prompt_eval_sandbox import VerifierSubprocess, verifier_child_argv
 
 
 PROGRAM = r'''
+import sys
+# Shadow-import closure (see sandbox.verifier_child_flags): purge the
+# model-owned workspace from sys.path before any stdlib name is bound
+# (works on every interpreter version, with or without -P).
+sys.path[:] = [entry for entry in sys.path if entry != ""]
+import os
+sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]
 import copy
 import runpy
-import sys
+# Stdlib-first prebinding (see sandbox.verifier_child_flags): the cwd is
+# re-admitted only after copy/runpy are bound to the real stdlib.
+sys.path.insert(0, os.getcwd())
 
 fn = runpy.run_path(sys.argv[1])['merge_config']
 
@@ -72,8 +81,12 @@ print('EXTRA_ORACLE_OK')
 
 def check(path):
     try:
-        result = VerifierSubprocess.run([sys.executable, "-c", PROGRAM, str(path.resolve())],
-                                       capture_output=True, text=True, errors="replace", timeout=10)
+        # Round-r2 P3: migrated to the shared verifier-child spawn (same -B/-P
+        # flags and the same in-child stdlib prebind as every other verifier
+        # child) so a planted workspace module cannot shadow the child's
+        # stdlib imports on any interpreter.
+        result = VerifierSubprocess.run(verifier_child_argv(PROGRAM, str(path.resolve())),
+                                        capture_output=True, text=True, errors="replace", timeout=10)
         return result.returncode == 0 and "EXTRA_ORACLE_OK" in result.stdout
     except (OSError, RuntimeError, VerifierSubprocess.TimeoutExpired):
         # 与 prompt_eval_extra_api.check 的失败关闭口径一致：环境类 OSError

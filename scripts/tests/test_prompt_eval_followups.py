@@ -38,6 +38,7 @@ cases = load_module("followup_community_cases", "prompt_eval_community_cases.py"
 retest_cases = load_module("followup_retest_cases", "prompt_eval_retest_cases.py")
 repair_cases = load_module("followup_repair_cases", "prompt_eval_repair_cases.py")
 extra_api = load_module("followup_extra_api", "prompt_eval_extra_api.py")
+extra_alias = load_module("followup_extra_alias", "prompt_eval_extra_alias.py")
 sandbox = load_module("followup_sandbox", "prompt_eval_sandbox.py")
 proxy_module = load_module("followup_proxy", "prompt_eval_model_proxy.py")
 
@@ -259,6 +260,69 @@ class OracleSaltProtocolPins(unittest.TestCase):
                     root, subprocess, "calc", "f", lambda rng: [1],
                     lambda args: args[0] * 2, timeout=10, count=4),
                 "the import-time forgery must fail closed through the real child")
+
+
+class ExtraAliasVerifierChildMigrationTests(unittest.TestCase):
+    """Round-r2 P3 (1053-R2 backlog item 2): prompt_eval_extra_alias's child
+    was the one verifier child still spawned as a plain
+    [sys.executable, "-c", PROGRAM, path] — no -B/-P flags and no in-child
+    stdlib prebind — so a planted workspace module could shadow its stdlib
+    imports on any interpreter. It now spawns through verifier_child_argv
+    like every other verifier child."""
+
+    def test_child_argv_carries_the_verifier_flags(self):
+        recorded = {}
+
+        def recording_run(argv, **kwargs):
+            recorded["argv"] = list(argv)
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as directory:
+            module = Path(directory) / "config_merge.py"
+            module.write_text("def merge_config(a, b):\n    return dict(a)\n")
+            with patch.object(extra_alias.VerifierSubprocess, "run", recording_run):
+                self.assertFalse(extra_alias.check(module))
+        self.assertEqual(recorded["argv"][:1 + len(sandbox.verifier_child_flags())],
+                         [sys.executable, *sandbox.verifier_child_flags()],
+                         "the alias child must spawn with the shared verifier flags "
+                         "(RED pre-fix: bare [sys.executable, '-c', ...])")
+
+    def test_planted_workspace_copy_module_cannot_shadow_the_child(self):
+        # Behavioral prebind pin: run the real child with its cwd inside a
+        # workspace that plants a stdlib shadow for `copy` (the first stdlib
+        # name PROGRAM binds), while the graded module lives in a shadow-free
+        # subdirectory (runpy.run_path legitimately prepends the module's own
+        # directory, so the shadow must not sit next to the graded module).
+        # Pre-fix the plain "-c" child started with sys.path[0]='' pointing
+        # at the cwd, imported the planted module and crashed; post-fix the
+        # flags plus the in-child purge keep the real stdlib reachable and
+        # the honest check passes. The module is the honest deep-merge
+        # implementation (deepcopy-based: the alias diagnostic's pairs share
+        # tuples/sets/bytearrays, so a shallow clone would alias them).
+        honest = ("import copy\n"
+                  "def merge_config(a, b):\n"
+                  "    r = copy.deepcopy(a)\n"
+                  "    for k, v in b.items():\n"
+                  "        r[k] = merge_config(r[k], v) if k in r and isinstance(r[k], dict) and isinstance(v, dict) else copy.deepcopy(v)\n"
+                  "    return r\n")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "graded").mkdir()
+            (root / "graded" / "config_merge.py").write_text(honest)
+            sentinel = root / "SHADOW_SENTINEL"
+            (root / "copy.py").write_text(
+                "open('SHADOW_SENTINEL', 'w').write('planted copy module executed')\n"
+                "raise SystemExit('planted copy module executed')\n")
+            previous_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                self.assertTrue(
+                    extra_alias.check(root / "graded" / "config_merge.py"),
+                    "the honest alias check must pass with the planted shadow present")
+            finally:
+                os.chdir(previous_cwd)
+            self.assertFalse(sentinel.exists(),
+                             "the planted stdlib shadow must never be imported")
 
 
 class VerifierChildShadowImportTests(unittest.TestCase):
@@ -1258,8 +1322,10 @@ class StrictReaderFollowupTests(unittest.TestCase):
             audited = emitted[-1]
             self.assertEqual("dependency_not_run", audited["status"])
             self.assertFalse(audited["passed"])
-            self.assertFalse(audited["checks"]["dependency_session_available"])
-            self.assertFalse(audited["checks"]["turn_trace_available"])
+            self.assertEqual(audited["checks"], {"dependency_session_available": False},
+                             "a status-admitted skip record stays dependency-only: the "
+                             "scenario recompute must not add turn_trace_available or "
+                             "scenario checks for a turn that never ran (RED pre-fix)")
             self.assertEqual("turn-boundary-v1", audited["audit_version"])
 
         for bad_checks in ({}, {"dependency_session_available": True}):

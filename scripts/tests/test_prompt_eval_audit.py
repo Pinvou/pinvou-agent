@@ -948,7 +948,62 @@ class SkippedDependencyReceiptTests(unittest.TestCase):
             self.assertEqual(emitted["status"], "dependency_not_run")
             self.assertFalse(emitted["checks"]["dependency_session_available"])
             self.assertFalse(emitted["passed"])
-            self.assertFalse(emitted["checks"]["turn_trace_available"])
+            # Round-r2 P3: a status-admitted skip record stays dependency-only.
+            # The old recompute added turn_trace_available/presented/
+            # brief_fact_preserved for a turn that never ran, contradicting the
+            # admission comment and surfacing them as model-failure
+            # failed_checks in the summarizer.
+            self.assertEqual(emitted["checks"], {"dependency_session_available": False},
+                             "the scenario recompute must not run for never-run turns")
+
+    def test_skipped_plan_execute_row_skips_the_code_oracle_recompute(self):
+        # Round-r2 P3: plan_execute/multi_code shapes previously ran a full
+        # bwrap code oracle per skipped row (the recompute branch ran for
+        # every admitted row) and stamped no_card/independent_code_oracle
+        # onto a record whose turn never executed.
+        skipped = {"model_id": "m1", "repetition": 0, "scenario": "plan_execute",
+                   "turn": 1, "status": "dependency_not_run", "passed": False,
+                   "checks": {"dependency_session_available": False},
+                   "elapsed_secs": 0, "return_code": None,
+                   "tool_calls": 0, "failed_tools": 0, "tool_names": [],
+                   "usage": None, "model_requests": []}
+        oracle_calls = []
+        real_code_oracle = audit.code_oracle
+
+        def counting_code_oracle(target):
+            oracle_calls.append(target)
+            return real_code_oracle(target)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-plan_execute"
+            trial.mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}),
+                                             encoding="utf-8")
+            (trial / "response-0.json").write_text(
+                json.dumps({"status": "completed", "tool_events": []}), encoding="utf-8")
+            (trial / "response-1.json").write_text("{}", encoding="utf-8")
+            parent = {"model_id": "m1", "repetition": 0, "scenario": "plan_execute",
+                      "turn": 0, "status": "completed", "passed": True,
+                      "checks": {"completed": True, "turn_trace_available": True,
+                                 "read_only": True, "plan_submitted": True},
+                      "elapsed_secs": 1.0, "tool_calls": 0, "failed_tools": 0,
+                      "tool_names": [], "usage": None, "model_requests": []}
+            (root / "results.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in [parent, skipped]),
+                encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                                encoding="utf-8")
+            out = io.StringIO()
+            with patch.object(audit, "code_oracle", counting_code_oracle):
+                with contextlib.redirect_stdout(out):
+                    audit.audit(root)
+            rows = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(oracle_calls, [],
+                             "the turn-1 code oracle must not run for a turn that "
+                             "never executed (RED pre-fix: one spawn)")
+            self.assertEqual(rows[1]["checks"], {"dependency_session_available": False})
 
     def test_skipped_row_with_non_bool_check_value_still_raises(self):
         skipped = {"model_id": "m1", "repetition": 0, "scenario": "artifact",

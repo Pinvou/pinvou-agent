@@ -84,6 +84,18 @@ def _frozen_check(row, name):
 
 def calibrate(row, text):
     """Return a copy, changing only checks affected by equivalent progress tokens."""
+    # Re-application guard (round-r2 P3), mirroring apply-prompt-adjudication's
+    # OUTPUT_MARKERS guard: an already-calibrated row re-calibrated with a
+    # DIFFERENT annotation silently rebases the frozen record — the marker's
+    # "frozen" field then records the once-calibrated value and the original
+    # automatic value is unrecoverable from the row. Refuse with a named
+    # error; calibration applies to raw automatic receipts only (idempotent
+    # identical-annotation replay must re-run from the raw receipt too).
+    if "lexical_equivalence_calibration" in row:
+        raise ValueError(
+            f"input rows already carry the lexical_equivalence_calibration marker "
+            f"({row_identity_text(row)}); calibration applies to raw automatic "
+            f"receipts only (re-application would silently rebase the frozen record)")
     # Same containment rationale as adjudication's copy: a deep-but-parseable
     # junk extra field parses at the readers but can blow the recursion limit
     # inside deepcopy (~3 frames per level) — named error, not bare traceback.

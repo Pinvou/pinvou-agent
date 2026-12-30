@@ -541,5 +541,24 @@ class CalibrationHardeningFollowupTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "shared-guard-fired-apply"):
                     apply([empty_checks], [])
 
+    def test_already_calibrated_rows_are_refused_with_a_named_error(self):
+        # Round-r2 P3, mirroring apply-prompt-adjudication's OUTPUT_MARKERS
+        # guard: calibrate() previously accepted a row already carrying the
+        # lexical_equivalence_calibration marker, so re-calibrating it with a
+        # DIFFERENT annotation silently rebased the frozen record — the
+        # marker's "frozen" field then recorded the once-calibrated value
+        # and the original automatic value was unrecoverable from the row.
+        calibrated = self.row()
+        calibrated["lexical_equivalence_calibration"] = {
+            "method": "closed-progress-expression-equivalence-v3",
+            "checks": {"facts_preserved": {"frozen": False, "calibrated": True}}}
+        calibrated["checks"]["facts_preserved"] = True
+        with self.assertRaisesRegex(
+                ValueError, r"already carry the lexical_equivalence_calibration marker"):
+            calibrate(calibrated, "接口联调还没开始，计划下周一完成。")
+        with self.assertRaisesRegex(
+                ValueError, r"already carry the lexical_equivalence_calibration marker"):
+            apply([calibrated], [self.annotation_for(calibrated)])
+
 if __name__ == "__main__":
     unittest.main()

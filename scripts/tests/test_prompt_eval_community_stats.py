@@ -1473,6 +1473,97 @@ class IdentityTypingAndStatsHygieneTests(unittest.TestCase):
                                  "wrong-typed identity must be named at read time")
                 self.assertIn("receipt row scenario must be a string", result.stderr)
 
+    def test_explicit_null_identity_fields_are_named_at_read_time(self):
+        # Round-r2 P3 (1053-F4 FIXED-INCOMPLETE): the 17a041a5f typing mirror
+        # copied validate_row_identity's run_id None exemption, so an
+        # explicit null identity field (hand-edited/foreign receipts only —
+        # writers never emit nulls) still crashed aggregation with a bare
+        # pathless TypeError: sorted(groups.items()) in the eval summarizer
+        # and sorted(set(PAIRED_VARIANTS) | {row["variant"] ...}) in the
+        # community gap reconciliation.
+        for script in ("summarize-prompt-eval.py", "summarize-prompt-community.py"):
+            with self.subTest(summarizer=script), tempfile.TemporaryDirectory() as directory:
+                rows = [self._receipt_row(turn=0, variant=None),
+                        self._receipt_row(turn=0, variant=None, model_id="m2", model="m2")]
+                self._write_run(directory, rows)
+                command = [sys.executable, str(SCRIPTS_STATS / script),
+                           str(Path(directory) / "results.jsonl")]
+                if script.endswith("community.py"):
+                    command += ["--repetitions", "1"]
+                result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("TypeError", result.stdout + result.stderr,
+                                 "explicit null identity must be named at read time "
+                                 "(RED pre-fix: bare sorted() TypeError)")
+                self.assertIn("receipt row variant must be a string", result.stderr)
+
+    def test_manifest_repetitions_above_the_sanity_cap_are_named(self):
+        # Round-r2 P3 cardinality cap (1053-F4 P3-1): repetitions=1e9 hung
+        # the plan-reconciliation loops and the expected-set build. Direct
+        # unit pin (RED pre-fix: the value is returned unvalidated).
+        with self.assertRaisesRegex(ValueError, r"sanity cap of 1000000"):
+            stats.manifest_repetitions({"repetitions": 1_000_001}, shown_as="cap-pin")
+        self.assertEqual(stats.manifest_repetitions({"repetitions": 1_000_000},
+                                                    shown_as="cap-boundary"), 1_000_000,
+                         "the cap admits the boundary value")
+
+    def test_absurd_turn_value_is_named_instead_of_materialized(self):
+        # Round-r2 P3 cardinality cap: turn=5e6 with an absent case.json
+        # previously pulled +221 MiB into the weak partial check's
+        # list(range(max(turn)+1)); the reader now names it before any
+        # reconciliation. Eval CLI (RED pre-fix: exit 0).
+        with tempfile.TemporaryDirectory() as directory:
+            rows = [self._receipt_row(turn=1_000_001)]
+            (Path(directory) / "results.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS_STATS / "summarize-prompt-eval.py"),
+                 str(Path(directory) / "results.jsonl")],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("exceeds the sanity cap", result.stderr)
+            self.assertIn("receipt row turn", result.stderr)
+        # Community reader carries the same named cap.
+        with tempfile.TemporaryDirectory() as directory:
+            rows = [self._receipt_row(turn=1_000_001, variant="baseline"),
+                    self._receipt_row(turn=1_000_001, variant="candidate")]
+            (Path(directory) / "results.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS_STATS / "summarize-prompt-community.py"),
+                 str(Path(directory) / "results.jsonl"), "--repetitions", "1"],
+                capture_output=True, text=True, timeout=60)
+            self.assertIn("exceeds the sanity cap", result.stderr)
+
+    def test_partial_turn_gaps_compare_cardinality_without_materializing(self):
+        # The partial classifier must keep detecting gapped families
+        # ({0, 2} against a declared 3-turn plan) via the cardinality
+        # comparison, and a huge present turn must classify without
+        # materializing list(range(n)) (probed pre-fix: +221 MiB at 5e6).
+
+        def rows_for_key(turns, key):
+            variant, model, repetition, scenario = key
+            return [self._receipt_row(turn=turn, variant=variant, model_id=model,
+                                      repetition=repetition, scenario=scenario)
+                    for turn in turns]
+
+        key = ("candidate", "m1", 0, "consult")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            (Path(directory) / "manifest.json").write_text(json.dumps({
+                "variant": "candidate", "scenarios": ["consult"],
+                "model_ids": ["m1"], "repetitions": 1, "run_id": self.RUN_ID}),
+                encoding="utf-8")
+            gaps = stats.input_plan_gaps(path, rows_for_key([0, 2], key), turn_counts={key: 3})
+            self.assertIn(key, [tuple(entry) for entry in gaps["partial"]],
+                         "a gapped family must stay partial under the cardinality compare")
+            huge = [self._receipt_row(turn=0),
+                    self._receipt_row(turn=5_000_000)]
+            gaps = stats.input_plan_gaps(path, rows_for_key([0, 5_000_000], key))
+            self.assertIn(key, [tuple(entry) for entry in gaps["partial"]],
+                         "the non-contiguous huge turn must classify without "
+                         "materializing the expected sequence")
+
     def test_tool_failure_kinds_non_integer_counts_are_named(self):
         with tempfile.TemporaryDirectory() as directory:
             rows = [self._receipt_row(turn=0, tool_failure_kinds={"tool_error": "s"})]

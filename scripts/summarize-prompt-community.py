@@ -44,6 +44,14 @@ PAIRED_VARIANTS = ("baseline", "candidate")
 
 MAX_SAFE_METRIC_INT = 2 ** 53
 
+# Persisted cardinality caps (round-r2 P3): a hand-edited manifest or receipt
+# with an absurd repetition/turn count previously materialized range()/list()
+# of that size (probed: repetitions=1e9 hangs/OOMs; turn=5e6 with an absent
+# case.json pulled +221 MiB into the weak-phrase partial check). Honest
+# corpora run a handful of repetitions and at most a few turns per trial.
+MAX_DECLARED_REPETITIONS = 1_000_000
+MAX_RECEIPT_TURN = 1_000_000
+
 
 def finite_number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -204,14 +212,22 @@ def family_groups(rows, repetitions=None, require_complete_families=True):
 
 
 def manifest_repetitions(manifest, shown_as="run manifest"):
-    """Declared repetitions as a plain non-negative int, named on misshape.
+    """Declared repetitions as a plain non-negative int within the sane
+    cardinality cap, named on misshape.
 
     A string "3" reaches range() and dies with a bare pathless TypeError
-    (same named-error convention as the other persisted-shape guards)."""
+    (same named-error convention as the other persisted-shape guards). An
+    absurd count (1e9 was probed to hang/OOM the plan reconciliation loops
+    and the expected-set build) is rejected outright instead of being
+    materialized."""
     value = manifest.get("repetitions") or 0
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{shown_as}: run manifest repetitions must be a "
                          f"non-negative integer (got {value!r})")
+    if value > MAX_DECLARED_REPETITIONS:
+        raise ValueError(f"{shown_as}: run manifest repetitions {value} exceeds "
+                         f"the sanity cap of {MAX_DECLARED_REPETITIONS}; refusing to "
+                         f"materialize a plan this size (corrupt or hand-edited manifest)")
     return value
 
 
@@ -293,12 +309,21 @@ def input_plan_gaps(path, rows, turn_counts=None):
     for row in rows:
         present[(row["variant"], model_key(row), row["repetition"], row["scenario"])].append(row["turn"])
     missing = sorted(expected - set(present))
-    # 轮次口径按去重后的 turn 集合对账：同一变体同一计划项重复写入的
-    # turn0 行不去重会把 [0, 0] 误判成不连续。弱口径的期望集取
-    # max(turn)+1（从 0 连续），注入轮数时取声明轮数。
+
+    def _is_complete_turn_sequence(turns, expected_turns):
+        # 轮次口径按去重后的 turn 集合对账：同一变体同一计划项重复写入的
+        # turn0 行不去重会把 [0, 0] 误判成不连续。弱口径的期望集取
+        # max(turn)+1（从 0 连续），注入轮数时取声明轮数。基数比较代替
+        # list(range(n)) 物化（round-r2 P3）：turn=5e6 的回执行曾在弱口径
+        # 下物化出 +221 MiB 的期望列表，1e9 直接 OOM——「去重集合恰为
+        # {0..n-1}」等价于「基数相等且 min=0 且 max=n-1」，无需物化。
+        distinct = set(turns)
+        return (len(distinct) == expected_turns
+                and min(distinct) == 0 and max(distinct) == expected_turns - 1)
+
     partial = sorted(
         key for key, turns in present.items() if key in expected
-        and sorted(set(turns)) != list(range((turn_counts or {}).get(key, max(turns) + 1))))
+        and not _is_complete_turn_sequence(turns, (turn_counts or {}).get(key, max(turns) + 1)))
     unplanned = sorted(set(present) - expected)
     gaps = {"missing": missing, "partial": partial, "unplanned": unplanned}
     declared_run = manifest.get("run_id")
@@ -577,12 +602,27 @@ if __name__ == "__main__":
                 value = row[field]
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise ValueError(f"{path}:{number}: receipt row {field} must be an integer")
+            # Absurd turn values are rejected instead of driving the weak
+            # partial check's expected cardinality (round-r2 P3; the
+            # cardinality compare no longer materializes a list, but a
+            # turn far beyond any real plan is corrupt input and named
+            # here rather than flowing into the gap classification).
+            if row["turn"] > MAX_RECEIPT_TURN:
+                raise ValueError(f"{path}:{number}: receipt row turn {row['turn']} "
+                                 f"exceeds the sanity cap of {MAX_RECEIPT_TURN} "
+                                 f"(corrupt or hand-edited receipt)")
             # String typing for the remaining identity fields (mirrors
             # validate_row_identity, which runs only inside family_groups
             # after plan reconciliation): a wrong-typed variant/scenario
             # would crash the gap reconciliation with a bare TypeError.
+            # Explicit nulls are rejected too (round-r2 P3): the typing
+            # mirror inherited validate_row_identity's run_id None
+            # exemption, so a hand-edited row with variant=null still
+            # crashed the sorted() gap reconciliation with a bare pathless
+            # TypeError. Only run_id keeps the null legacy allowance;
+            # writers never emit null identity fields.
             for field in ("variant", "model_id", "model", "scenario"):
-                if field in row and row[field] is not None and not isinstance(row[field], str):
+                if field in row and not isinstance(row[field], str):
                     raise ValueError(f"{path}:{number}: receipt row {field} must be a string")
             # Counter.update sums the values: a non-integer (or boolean)
             # kind count would raise a bare TypeError inside summarize().
