@@ -2272,9 +2272,20 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       if (!event || !event.turn_id) continue;
       fetchedCloneEventKeys.add(`${event.event}:${String(event.turn_id)}:${Number(event.timestamp) || 0}`);
     }
+    // Local terminal evidence mirrors the fetchedUserTurnTerminalTs predicate
+    // above: a non-waiting model_recovery row is a terminal too (a
+    // recovery-failed turn never writes an assistant_done), so its timestamp
+    // counts as local termination evidence. Without the mirror a
+    // recovery-failed echo looked in-flight forever and the misaligned /
+    // unanchored absorb arms refused the pure-dedupe fold, trailing the
+    // already-closed turn as a transient duplicate. Hydration clones
+    // (byte-matching fetched rows under their own event name) stay excluded.
     const priorDoneTsList = priorTimeline
-      .filter(event => event && event.event === 'assistant_done'
-        && !fetchedCloneEventKeys.has(`assistant_done:${String(event.turn_id)}:${Number(event.timestamp) || 0}`))
+      .filter(event => event && (event.event === 'assistant_done'
+        || event.event === 'model_recovery_terminal'
+        || (event.event === 'model_recovery' && event.model_recovery
+          && event.model_recovery.state && event.model_recovery.state !== 'waiting'))
+        && !fetchedCloneEventKeys.has(`${event.event}:${String(event.turn_id)}:${Number(event.timestamp) || 0}`))
       .map(event => Number(event.timestamp) || 0);
     const locallyTerminatedEcho = echoTs => priorDoneTsList.some(doneTs => doneTs >= echoTs);
     for (let priorIndex = 0; priorIndex < priorItems.length; priorIndex += 1) {

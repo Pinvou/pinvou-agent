@@ -2460,6 +2460,39 @@ test('P2-3 misaligned refusal covers zero-evidence lanes, completed rows, and an
     'locally-terminated pure-dedupe absorb stays green');
 });
 
+test('P3-2 recovery-failed echo counts as locally terminated on the misaligned arm', () => {
+  // F1 P3-2 asymmetry: fetchedUserTurnTerminalTs counts a non-waiting
+  // model_recovery row as terminal evidence, but the local terminal list only
+  // ever collected assistant_done rows. A turn whose ONLY local terminal is a
+  // recovery failure therefore looked in-flight forever: the misaligned arm
+  // refused the pure-dedupe absorb and the already-closed echo trailed as a
+  // transient duplicate next to its own saved row.
+  const lane = createNativeLane();
+  appendLocalUserMessage(lane, 'continue');
+  const echo = lane.items.find(item => item.type === 'user');
+  lane.timeline.push({
+    turn_id: 'ui_native_rec', event: 'model_recovery', timestamp: echo.localEchoTs + 500,
+    model_recovery: { state: 'failed', attempt: 3, max_attempts: 5 },
+  });
+  hydrateNativeLane(lane, { messages: [userMsg('continue')] }, [], { language: 'en', busy: true });
+  assert.equal(lane.items.filter(item => item.type === 'user').length, 1,
+    'recovery-failed echo absorbs into its saved row (pure dedupe), no transient duplicate trails');
+
+  // A still-waiting recovery row is NOT terminal evidence: the in-flight echo
+  // keeps trailing (refusal unchanged for genuinely open turns).
+  const openLane = createNativeLane();
+  appendLocalUserMessage(openLane, 'continue');
+  const openEcho = openLane.items.find(item => item.type === 'user');
+  openLane.timeline.push({
+    turn_id: 'ui_native_open', event: 'model_recovery', timestamp: openEcho.localEchoTs + 500,
+    model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline },
+  });
+  hydrateNativeLane(openLane, { messages: [userMsg('continue')] }, [], { language: 'en', busy: true });
+  assert.deepEqual(openLane.items.filter(item => item.type === 'user').map(item => item.text),
+    ['continue', 'continue'],
+    'waiting-only recovery evidence keeps the in-flight echo trailing');
+});
+
 test('P4-5 workspace-reference prefix turns match their optimistic bubbles', () => {
   // CodexAcpView prepends the reference mentions to the wire message while the
   // optimistic bubble carries the bare display text, and chat.rs persists the
