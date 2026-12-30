@@ -1915,6 +1915,72 @@ try {
     'mixed-form heartbeats reload one waiting card');
 }
 
+
+  // ── P2-7 wiring: the live chat:transient_error upsert passes lane.timeline ──
+  // so the no-match creation path can consult the shared closure analyzer
+  // (optional trailing parameter added by model-recovery 5c72d3d93; the wired
+  // argument is inert until that commit cherry-picks). Scenario: A11 probe 5-D
+  // — an episode-final lineage (waiting card, recovered terminal live, plus
+  // the fetched interrupted row) loses its item-level finality across
+  // hydration because hidden terminal items are dropped, so a late replayed
+  // same-operation_id waiting receipt re-created a VISIBLE 'retrying' card
+  // the merged timeline already marks closed.
+  {
+    const { upsertRecoveryNotice: upsertForProbe } = await import(
+      `${pathToFileURL(path.join(temp, 'features', 'conversation', 'model-recovery.js')).href}?t=${Date.now()}`
+    );
+    // Capability probe: does the installed upsert consult the 6th closure
+    // argument (fail-open otherwise)? Until the model-recovery commit lands,
+    // the wired argument is ignored and the legacy fail-open shape — pinned at
+    // the model-recovery level by 5c72d3d93 itself — applies consciously here.
+    const closureCapable = (() => {
+      const created = [];
+      upsertForProbe(
+        { operation_id: 'op-wiring-cap', state: 'waiting', attempt: 2, max_attempts: 5 },
+        [],
+        (text, meta) => created.push({ text, ...meta }),
+        'en', null,
+        [
+          { turn_id: 'T-cap', event: 'user_start', timestamp: 1 },
+          { turn_id: 'T-cap', event: 'model_recovery', timestamp: 2, model_recovery: { operation_id: 'op-wiring-cap', state: 'recovered', attempt: 1, max_attempts: 5 } },
+        ],
+      );
+      return created.length === 0;
+    })();
+    const t0 = Date.now() - 120_000;
+    const waitDeadline = Date.now() + 120_000;
+    const wiringUserMsg = text => ({ role: 'user', content: [{ type: 'text', text }] });
+    const receipt5D = (state, attempt, retryAt) => ({
+      operation_id: 'op5D-wiring', state, attempt, max_attempts: 10, next_retry_at_ms: retryAt,
+    });
+    const lane = createNativeLane();
+    appendLocalUserMessage(lane, 'q');
+    applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: receipt5D('waiting', 1, waitDeadline) }, { language: 'en' });
+    applyNativeChatEvent(lane, 'chat:done', { status: 'Completed' }, { language: 'en' }); // recovered, hidden
+    hydrateNativeLane(lane, { messages: [wiringUserMsg('q')] }, [
+      { turn_id: 'T5D-wiring', event: 'user_start', timestamp: t0 },
+      { turn_id: 'T5D-wiring', event: 'model_recovery', timestamp: t0 + 9000, model_recovery: receipt5D('interrupted', 4, waitDeadline) },
+    ], { language: 'en', busy: true });
+    // Late replayed same-op waiting receipt arriving live through the wired
+    // chat:transient_error upsert.
+    applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: receipt5D('waiting', 4, waitDeadline + 1000) }, { language: 'en' });
+    const reopenedWaits = lane.items.filter(item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly);
+    if (!closureCapable) {
+      assert.equal(reopenedWaits.length, 1,
+        'pre-cherry-pick tree: the legacy fail-open upsert still creates the card (wiring inert, consciously pinned)');
+    } else {
+      assert.equal(reopenedWaits.length, 0,
+        'the wired upsert consults lane.timeline closure: a closed lineage never reopens as a visible card');
+    }
+    // Control: a brand-new lineage without closure evidence must still create
+    // its card through the same wired call site (fail-open preserved).
+    const freshLane = createNativeLane();
+    appendLocalUserMessage(freshLane, 'q2');
+    applyNativeChatEvent(freshLane, 'chat:transient_error', { model_recovery: { operation_id: 'op5D-fresh', state: 'waiting', attempt: 1, max_attempts: 10, next_retry_at_ms: waitDeadline } }, { language: 'en' });
+    assert.equal(freshLane.items.filter(item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly).length, 1,
+      'control: a new lineage still creates its waiting card through the wired upsert');
+  }
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });

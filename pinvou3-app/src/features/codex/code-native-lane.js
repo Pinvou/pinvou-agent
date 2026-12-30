@@ -686,8 +686,16 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         const owningTurnId = childReceipt
           ? `agent:${agentId}`
           : (openTurn ? String(openTurn.turn_id) : null);
+        // Pass the merged lane timeline so the upsert's no-match creation path
+        // can consult the shared closure analyzer: a settled/recovered lineage
+        // loses its item-level finality across hydration (hidden terminal
+        // items are dropped), and a late replayed same-op waiting receipt used
+        // to re-open as a visible 'retrying' card the timeline contradicts.
+        // The parameter is optional and fail-open (upsertRecoveryNotice), so
+        // the non-waiting terminal-card flow and the disk-lag window keep
+        // their exact prior behavior.
         return upsertRecoveryNotice(p.model_recovery, lane.items,
-          (text, extra) => { lane.items.push({ id: nextId(lane), type: 'system', text, ...extra }); }, options.language, owningTurnId);
+          (text, extra) => { lane.items.push({ id: nextId(lane), type: 'system', text, ...extra }); }, options.language, owningTurnId, lane.timeline);
       }
       if (!p.error) return false;
       // Bare-string fallbacks are redacted too (gateway/provider bodies
