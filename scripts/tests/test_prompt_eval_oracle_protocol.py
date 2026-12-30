@@ -851,7 +851,6 @@ class VisibleTestsCompletionProtocolTests(unittest.TestCase):
         self.assertTrue(checks["visible_tests_pass"],
                         "the salt-bound honest marker shape must keep passing")
 
-
     def test_visible_spawn_fault_yields_unavailable_diagnostic(self):
         # round-9 评审：与 merge_oracle 同口径——VerifierSubprocess 的
         # spawn 故障（OSError/RuntimeError）必须退化为「诊断不可用」
