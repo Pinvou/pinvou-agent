@@ -2255,7 +2255,7 @@ function injectSource() {
                 max_model_len: 8192,
               },
             ],
-            // ⑦.10 已保存列表恢复场景的隔离名册:仅在 ⑦.10 使用(单行唯一模型)。
+            // ⑦.10 Isolated roster for the saved-list recovery scenario: used only by ⑦.10 (a single unique model).
             8300: [
               {
                 provider: 'vllm',
