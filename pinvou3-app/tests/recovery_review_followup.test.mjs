@@ -1826,6 +1826,42 @@ test('P2-2 anchored skew calibrates gate and pairing via a nonzero offset', () =
     'old turn keeps its Interrupted terminal');
 });
 
+test('P3 multi-anchor clock calibration takes the median offset, not the first', () => {
+  // Three exact-id anchor pairs with disagreeing deltas (noisy anchors, one
+  // outlier per side): the calibration must land on the MIDDLE delta
+  // (+60s). Taking the first-recorded delta (+20s) would mis-calibrate the
+  // gate by 40s and fold a genuinely older completed turn into the echo.
+  const now = Date.now();
+  const lane = createNativeLane();
+  lane.items.push(
+    { id: 1, type: 'user', text: 'anchor A' },
+    { id: 2, type: 'user', text: 'anchor B' },
+    { id: 3, type: 'user', text: 'anchor C' },
+  );
+  // Prior anchor starts in an order whose FIRST delta is the +20s outlier.
+  lane.timeline.push(
+    { turn_id: 'turn_a', event: 'user_start', timestamp: now - 120_000 },
+    { turn_id: 'turn_b', event: 'user_start', timestamp: now - 110_000 },
+    { turn_id: 'turn_c', event: 'user_start', timestamp: now - 100_000 },
+  );
+  appendLocalUserMessage(lane, 'continue'); // in-flight repeat echo at ~now (client clock)
+  hydrateNativeLane(lane, { messages: [userMsg('anchor A'), userMsg('anchor B'), userMsg('anchor C'), userMsg('continue'), asstMsg('older reply')] }, [
+    // Fetched stamps carry the true +60s skew; the anchors disagree around it.
+    { turn_id: 'turn_a', event: 'user_start', timestamp: now - 100_000 }, // delta +20s (outlier)
+    { turn_id: 'turn_b', event: 'user_start', timestamp: now - 50_000 },  // delta +60s (median)
+    { turn_id: 'turn_c', event: 'user_start', timestamp: now },           // delta +100s (outlier)
+    // The older saved 'continue' turn completed at client-domain now-20s
+    // (server stamp now+40s). Calibrated at the median +60s the gate sees
+    // now-20s < now-1s and refuses; mis-calibrated at +20s it sees now+20s
+    // and would absorb.
+    { turn_id: 'T_old', event: 'user_start', timestamp: now - 19_000 },
+    { turn_id: 'T_old', event: 'assistant_done', timestamp: now + 40_000, status: 'Completed' },
+  ], { language: 'en', busy: true });
+  assert.deepEqual(lane.items.filter(item => item.type === 'user').map(item => item.text),
+    ['anchor A', 'anchor B', 'anchor C', 'continue', 'continue'],
+    'median-calibrated gate keeps the in-flight repeat trailing behind the older completed turn');
+});
+
 test('P2-2 control: running fetched turn (no done) still absorbs the optimistic echo', () => {
   // terminalTs == null keeps current merge behavior: the hydrated row IS the
   // echo's own in-flight turn, so the optimistic bubble folds into it.
@@ -2537,6 +2573,48 @@ test('P3-2 recovery-failed echo counts as locally terminated on the misaligned a
     'waiting-only recovery evidence keeps the in-flight echo trailing');
 });
 
+test('P3 count-skew non-empty partial transcript keeps the in-flight echo trailing', () => {
+  // The P2-3/P4-4 refusals were pinned on a FAILED (empty) fetch; this shape
+  // keeps the timeline fetch healthy but count-skewed: three fetched starts
+  // against two saved user bubbles (a partial transcript — one start's
+  // messages have not landed). The lane stays misaligned, so the in-flight
+  // echo must still refuse the fold into the older same-text row instead of
+  // being swallowed by a row the per-row calibrated comparison cannot vouch
+  // for.
+  const now = Date.now();
+  const lane = createNativeLane();
+  appendLocalUserMessage(lane, 'continue');
+  hydrateNativeLane(lane, { messages: [userMsg('continue'), asstMsg('older reply'), userMsg('continue')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: now - 30_000 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: now - 29_000, status: 'Completed' },
+    { turn_id: 'T2', event: 'user_start', timestamp: now - 20_000 },
+    { turn_id: 'T3', event: 'user_start', timestamp: now - 10_000 },
+  ], { language: 'en', busy: true });
+  assert.deepEqual(lane.items.filter(item => item.type === 'user').map(item => item.text),
+    ['continue', 'continue', 'continue'],
+    'count-skew misalignment: the in-flight repeat trails instead of folding into an older saved row');
+});
+
+test('P3 same-millisecond timeline rows sort in causal order', () => {
+  // timelineSortRank orders equal-timestamp rows user_start (0) <
+  // model_recovery rows (1) < assistant_done (2), so the analyzer's
+  // turn-supersede and terminal scans see the causal order regardless of
+  // producer arrival order.
+  const lane = createNativeLane();
+  hydrateNativeLane(lane, { messages: [userMsg('q'), asstMsg('a')] }, [
+    // Deliberately scrambled arrival order within ONE millisecond.
+    { turn_id: 'T1', event: 'assistant_done', timestamp: 5000, status: 'Completed' },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 5000, model_recovery: { operation_id: 'op-rank', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline } },
+    { turn_id: 'T1', event: 'user_start', timestamp: 5000 },
+    { turn_id: 'T0', event: 'user_start', timestamp: 4000 },
+  ], { language: 'en', busy: true });
+  const sameMs = lane.timeline
+    .filter(event => Number(event.timestamp) === 5000)
+    .map(event => event.event);
+  assert.deepEqual(sameMs, ['user_start', 'model_recovery', 'assistant_done'],
+    'equal-timestamp rows come out in the user_start -> model_recovery -> assistant_done causal order');
+});
+
 test('P4-5 workspace-reference prefix turns match their optimistic bubbles', () => {
   // CodexAcpView prepends the reference mentions to the wire message while the
   // optimistic bubble carries the bare display text, and chat.rs persists the
@@ -2548,6 +2626,15 @@ test('P4-5 workspace-reference prefix turns match their optimistic bubbles', () 
 
   const refsOnly = hydrateOptimisticAgainstSaved('@docs/a.md @docs/b.md\n\nsummarize this', 'summarize this');
   assert.equal(refsOnly.length, 1, 'refs-only turn does not duplicate its optimistic bubble');
+
+  // R4-4 shape: the persisted message carries ONLY reference mentions (the
+  // body is empty) plus the attachment lines. The strip must still match the
+  // attachment-only optimistic bubble and never re-append it.
+  const refsEmptyBody = hydrateOptimisticAgainstSaved('@p1\n\n📎 ["a.png"]', '📎 a.png');
+  assert.equal(refsEmptyBody.length, 1, 'refs-only body + attachments matches the attachment-only bubble');
+  assert.equal(refsEmptyBody[0].text, '@p1\n\n📎 ["a.png"]', 'the persisted refs+attachments text is kept');
+  const refsMultiLineEmpty = hydrateOptimisticAgainstSaved('@p1\n\n@p2\n\n📎 ["a.png"]', '📎 a.png');
+  assert.equal(refsMultiLineEmpty.length, 1, 'multi-line mention-only body + attachments stays matched');
 
   // Control: the no-reference shape stays matched (the pinned P2-2 direction).
   const noRefs = hydrateOptimisticAgainstSaved('see a.png\n\n📎 ["file.png"]', 'see a.png\n📎 file.png');

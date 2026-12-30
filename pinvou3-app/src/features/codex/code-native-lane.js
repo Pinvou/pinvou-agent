@@ -1371,10 +1371,22 @@ function rebindForegroundRecoveryTurnIds(combined, localToFetchedTurnId) {
   }
 }
 
+// Same-millisecond events sort in the user_start → model_recovery →
+// assistant_done causal order so analyzeRecoveryTimeline and
+// pairDeepSeekTimeline (timestamp sort) agree. Shared by the cold-open path
+// (no prior live rows) and the merge path — the cold path used to skip it
+// entirely, leaving scrambled producer arrival order on equal stamps.
+function sortTimelineCausally(events) {
+  return [...events].sort((left, right) => (
+    (Number(left.timestamp) || 0) - (Number(right.timestamp) || 0)
+      || timelineSortRank(left) - timelineSortRank(right)
+  ));
+}
+
 function mergeRecoveryTimeline(fetched, live) {
   const merged = (Array.isArray(fetched) ? fetched : []).filter(Boolean).map(event => ({ ...event }));
   const prior = (Array.isArray(live) ? live : []).filter(Boolean);
-  if (!prior.length) return { timeline: merged, localToFetchedTurnId: new Map(), clockOffsetMs: 0, hasClockAnchors: false };
+  if (!prior.length) return { timeline: sortTimelineCausally(merged), localToFetchedTurnId: new Map(), clockOffsetMs: 0, hasClockAnchors: false };
 
   const fetchedUserStarts = merged.filter(event => event.event === 'user_start' && event.turn_id);
   const { localToFetchedTurnId, replacedLocalStartIds, clockOffsetMs, hasClockAnchors } = mapLocalTurnIdsToFetched(merged, fetchedUserStarts, prior);
@@ -1395,12 +1407,8 @@ function mergeRecoveryTimeline(fetched, live) {
     }
   }
   // Same-millisecond events sort in the user_start → model_recovery →
-  // assistant_done causal order so analyzeRecoveryTimeline and
-  // pairDeepSeekTimeline (timestamp sort) agree.
-  const combined = [...merged, ...extra].sort((left, right) => (
-    (Number(left.timestamp) || 0) - (Number(right.timestamp) || 0)
-      || timelineSortRank(left) - timelineSortRank(right)
-  ));
+  // assistant_done causal order (see sortTimelineCausally).
+  const combined = sortTimelineCausally([...merged, ...extra]);
   rebindForegroundRecoveryTurnIds(combined, localToFetchedTurnId);
   // Dedupe AFTER rebinding turn_id: rebinding can make a local row collide with
   // an existing fetched row on the same owning turn.
