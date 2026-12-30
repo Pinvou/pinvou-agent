@@ -1054,6 +1054,57 @@ class CorruptPlanFixtureDegradationTests(PlanFixturesMixin, unittest.TestCase):
                       default.stderr.decode("utf-8", "replace"))
 
 
+class PlanCrossProductCapTests(PlanFixturesMixin, unittest.TestCase):
+    """round-r3 评审 P2-4（B7 实测）：基数上限只钉住单一维度——
+    repetitions ≤ MAX_DECLARED_REPETITIONS 的清单恒合法，而 model_ids /
+    scenarios 是清单可控且无长度上限的数组，cap 合法形状（1e6 reps ×
+    10 models × 10 scenarios）会在期望集推导里物化 2e8 元组（实测
+    ~41 GiB），suite 逐格 stat 循环 ~10 分钟/份。修复口径：任何物化之前
+    按各维长度计算交叉积，超过 MAX_EXPECTED_CELLS 即与
+    MAX_DECLARED_REPETITIONS 同口径指名拒绝。夹具取各维均 cap 合法、
+    交叉积刚过上限的最小形状（~1.2e6 格；pre-fix 秒级物化完成，不放大
+    成 41 GiB 夹具）。"""
+
+    MODELS = tuple(f"profile-{index}" for index in range(200))
+
+    def over_cap_suite_manifest(self):
+        return self.suite_manifest(
+            ["case-1", "case-2", "case-3", "case-4", "case-5", "case-6"],
+            repetitions=1000, models=self.MODELS)
+
+    def test_input_plan_gaps_rejects_cross_product_over_cap(self):
+        # 1 variant × 200 model_ids × 1000 repetitions × 6 scenarios =
+        # 1.2e6 > MAX_EXPECTED_CELLS：期望集推导前指名拒绝。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_run(root, self.over_cap_suite_manifest(), [])
+            with self.assertRaisesRegex(
+                    ValueError,
+                    r"results\.jsonl: declared plan cross-product .* "
+                    r"exceeds the sanity cap"):
+                stats.input_plan_gaps(root / "results.jsonl", [])
+
+    def test_suite_planned_turn_counts_rejects_cross_product_over_cap(self):
+        # suite 布局同口径：逐格 stat 循环开始前拒绝，不进入 1.2e6 格
+        # 的目录对账。
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "declared plan cross-product"):
+                legacy.planned_turn_counts(Path(directory), self.over_cap_suite_manifest())
+
+    def test_community_trial_counts_rejects_cross_product_over_cap(self):
+        # community 布局：keys_by_trial 反解表按 PAIRED_VARIANTS(2) ×
+        # repetitions(1000) × scenarios(501) × 单模型 = 1.002e6 键物化，
+        # 同样在推导前拒绝。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "trials").mkdir()
+            manifest = self.community_manifest(
+                [f"case-{index}" for index in range(501)])
+            manifest["repetitions"] = 1000
+            with self.assertRaisesRegex(ValueError, "declared plan cross-product"):
+                legacy.planned_turn_counts(root, manifest)
+
+
 class SummaryReadPathNamingTests(unittest.TestCase):
     """round-6 评审 m-4 族：汇总侧裸读取失败点名路径/行号；manifest 目录
     不得落进 legacy 分支伪装成历史档案；community CLI 守卫干净退出。"""

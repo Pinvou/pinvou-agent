@@ -194,11 +194,18 @@ def planned_turn_counts(directory, manifest, manifest_path=None):
         return community_trial_counts(directory, manifest, manifest_path)
     counts = {}
     degraded = []
-    repetitions = family_stats.manifest_repetitions(
-        manifest, shown_as=str(manifest_path) if manifest_path is not None else "run manifest")
-    for index, model in enumerate(manifest.get("model_ids") or []):
+    shown = str(manifest_path) if manifest_path is not None else "run manifest"
+    repetitions = family_stats.manifest_repetitions(manifest, shown_as=shown)
+    models = manifest.get("model_ids") or []
+    scenarios = manifest.get("scenarios") or []
+    # 交叉积上限（round-r3 评审 P2-4）：repetitions 上限只钉住单一维度，
+    # model_ids/scenarios 无长度上限——cap 合法的 1e6 × 10 × 10 形状会在
+    # 下面的逐格 stat 循环里走 ~1e8 格（实测 ~10 分钟/份）。按各维长度
+    # 计积（不构建列表），超 MAX_EXPECTED_CELLS 指名拒绝后再进入循环。
+    family_stats.checked_plan_cells(shown, [variant], models, repetitions, scenarios)
+    for index, model in enumerate(models):
         for repetition in range(repetitions):
-            for case in manifest.get("scenarios") or []:
+            for case in scenarios:
                 key = (variant, model, repetition, case)
                 trial_dir = directory / f"m{index}-r{repetition}-{case}"
                 fixture = trial_dir / "case.json"
@@ -273,8 +280,14 @@ def community_trial_counts(directory, manifest, manifest_path=None):
     if not trials.is_dir():
         return {}, []
     keys_by_trial = {}
-    repetitions = family_stats.manifest_repetitions(
-        manifest, shown_as=str(manifest_path) if manifest_path is not None else "community manifest")
+    shown = str(manifest_path) if manifest_path is not None else "community manifest"
+    repetitions = family_stats.manifest_repetitions(manifest, shown_as=shown)
+    # 交叉积上限（round-r3 评审 P2-4）：keys_by_trial 反解表按
+    # PAIRED_VARIANTS × repetitions × scenarios 物化，model_ids/scenarios
+    # 无长度上限时 cap 合法的声明会物化 1e8+ 哈希键。按各维长度计积，
+    # 超 MAX_EXPECTED_CELLS 指名拒绝后再进入反解循环。
+    family_stats.checked_plan_cells(shown, family_stats.PAIRED_VARIANTS, models,
+                                    repetitions, scenarios)
     for variant in family_stats.PAIRED_VARIANTS:
         for repetition in range(repetitions):
             for case in scenarios:

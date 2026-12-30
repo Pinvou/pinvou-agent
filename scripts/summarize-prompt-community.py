@@ -51,6 +51,12 @@ MAX_SAFE_METRIC_INT = 2 ** 53
 # corpora run a handful of repetitions and at most a few turns per trial.
 MAX_DECLARED_REPETITIONS = 1_000_000
 MAX_RECEIPT_TURN = 1_000_000
+# 计划交叉积本身的上限（round-r3 评审 P2）：上面的上限只钉住单一维度，
+# model_ids/scenarios 是清单可控且无长度上限的数组——cap 合法的
+# repetitions=1e6 × 10 models × 10 scenarios 仍会物化 2e8 个期望格
+# （实测 ~41 GiB，suite 逐格 stat 循环 ~10 分钟/份）。诚实语料的各维
+# 乘积离这个上限差几个数量级。
+MAX_EXPECTED_CELLS = 1_000_000
 
 
 def finite_number(value):
@@ -231,6 +237,22 @@ def manifest_repetitions(manifest, shown_as="run manifest"):
     return value
 
 
+def checked_plan_cells(shown_as, variants, models, repetitions, scenarios):
+    """计划交叉积上限（round-r3 评审 P2-4）：按各维长度计
+    variants × model_ids × repetitions × scenarios（不构建任何列表），
+    超过 MAX_EXPECTED_CELLS 时以与 manifest_repetitions 同一条命名拒绝
+    口径出局——任何期望集/逐格循环物化开始之前调用。"""
+    cells = len(variants) * len(models) * repetitions * len(scenarios)
+    if cells > MAX_EXPECTED_CELLS:
+        raise ValueError(
+            f"{shown_as}: declared plan cross-product variants ({len(variants)}) x "
+            f"model_ids ({len(models)}) x repetitions ({repetitions}) x "
+            f"scenarios ({len(scenarios)}) = {cells} exceeds the sanity cap of "
+            f"{MAX_EXPECTED_CELLS}; refusing to materialize a plan this size "
+            f"(corrupt or hand-edited manifest)")
+    return cells
+
+
 def manifest_of(path):
     manifest = path.parent / "manifest.json"
     if not manifest.exists():
@@ -300,6 +322,10 @@ def input_plan_gaps(path, rows, turn_counts=None):
         # 只完成一半的配对误报成 complete（round-101 评审 zhuowp P2）。并集
         # 保留在场自定义变体的原有对账。
         variants = sorted(set(PAIRED_VARIANTS) | {row["variant"] for row in rows}) or [None]
+    # 交叉积上限（round-r3 评审 P2-4）：repetitions 上限只钉住单一维度，
+    # cap 合法的 1e6 × 10 × 10 形状会在下面的期望集推导里物化 2e8 元组。
+    # 按各维长度计积（不构建列表），超 MAX_EXPECTED_CELLS 指名拒绝。
+    checked_plan_cells(str(path), variants, model_ids, repetitions, scenarios)
     expected = {(variant, model, repetition, scenario)
                 for variant in variants
                 for model in model_ids
