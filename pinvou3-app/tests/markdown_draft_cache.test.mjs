@@ -235,6 +235,7 @@ function createEditorRuntime({ bridgeMock, turndownFactory }) {
     if (spec.includes('artifact-utils.js')) {
       return { artifactErrorCode: () => null, artifactErrorText: (e) => String((e && e.message) || e) };
     }
+    if (spec.includes('platform.js')) return { isWeb: false };
     if (spec.endsWith('markdown-draft-cache.mjs')) return draftCacheMod;
     if (spec.endsWith('markdown-save-confirmation.mjs')) return confirmMod;
     if (spec.endsWith('markdown-reload-controller.mjs')) return reloadMod;

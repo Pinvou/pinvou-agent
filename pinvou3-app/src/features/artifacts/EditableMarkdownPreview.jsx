@@ -5,6 +5,7 @@ import { isImeComposing } from '../../shared/ime-guard.mjs';
 import { createTurndownService } from '../../shared/turndown-factory.js';
 import { getSyntaxHighlightVersion, subscribeSyntaxHighlight } from '../../shared/syntax-highlighter.js';
 import { artifactErrorCode, artifactErrorText } from '../../shared/artifact-utils.js';
+import { isWeb } from '../../shared/platform.js';
 import { discardMarkdownDraft, rebaseMarkdownDraftBaseline, rememberMarkdownDraft, rememberPendingHtmlDraft } from './markdown-draft-cache.mjs';
 import { waitTurndownReady } from './markdown-turndown-wait.mjs';
 import { createMarkdownReload } from './markdown-reload-controller.mjs';
@@ -70,6 +71,18 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   // check uses it so stale content is not applied after a file switch inside
   // an async wait window (review 2026-11-27 P2-4).
   const artifactPathRef = useRef(artifact?.path || null);
+  // Draft-cache identity (PR #940 round-6 review): `draftScopeRef` scopes the
+  // cache key to the owning session for workspace-relative WEB paths (two web
+  // sessions can hold the same relative path; the desktop keys stay path-only
+  // so the tracker's rel→abs rekey contract keeps working); `draftOwnerRef`
+  // is a per-instance token so the settlement's cache handoff can prove a
+  // cached successor record was produced by THIS instance (owner-checked CAS).
+  const draftScopeRef = useRef(isWeb && artifact?.sessionId ? artifact.sessionId : null);
+  const draftOwnerRef = useRef({});
+  // Draft text at the moment a write was rejected (F3): the autosave effect
+  // must not re-arm from the saveState flip alone — the error stays until the
+  // draft actually changes again.
+  const saveErrorDraftRef = useRef(null);
   // Reload generation slot + save version (review 2026-11-28 P2-①②, second
   // round): both live as long as the editor instance — the panel creates a
   // new reload callback on every render and the editor rebuilds its
@@ -172,10 +185,10 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // and the fallback save fails, a remounted panel can still recover this
     // input that exists only in the DOM.
     if (projected === lastSavedRef.current) {
-      discardMarkdownDraft(artifactPathRef.current);
+      discardMarkdownDraft(artifactPathRef.current, draftScopeRef.current);
       setSaveState('idle');
     } else {
-      rememberMarkdownDraft(artifactPathRef.current, projected, lastSavedRef.current);
+      rememberMarkdownDraft(artifactPathRef.current, projected, lastSavedRef.current, draftOwnerRef.current, draftScopeRef.current);
     }
     return true;
   }, []);
@@ -234,6 +247,8 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     latestDraftRef.current = text;
     lastSavedRef.current = saved;
     artifactPathRef.current = artifact?.path || null;
+    draftScopeRef.current = isWeb && artifact?.sessionId ? artifact.sessionId : null;
+    saveErrorDraftRef.current = null;
     // Switching files switches the "current selection" (P2-① second round):
     // advancing the generation invalidates in-flight reads under the old
     // selection; rebuilding the save baseline also advances the save version
@@ -250,7 +265,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // no ordinary draft is registered — that would overwrite the existing
     // pendingHtml half and turn the unprojected DOM into stale text.
     if (text !== saved && typeof initialPendingHtml !== 'string') {
-      rememberMarkdownDraft(artifact?.path, text, saved);
+      rememberMarkdownDraft(artifact?.path, text, saved, draftOwnerRef.current, draftScopeRef.current);
     }
     setSaveState(text === saved ? 'idle' : 'dirty');
     setErrorText('');
@@ -313,7 +328,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       }
     }
     if (projected == null) {
-      rememberPendingHtmlDraft(artifactPathRef.current, el.innerHTML, lastSavedRef.current);
+      rememberPendingHtmlDraft(artifactPathRef.current, el.innerHTML, lastSavedRef.current, draftOwnerRef.current, draftScopeRef.current);
       return null;
     }
     return projected;
@@ -367,7 +382,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         latestDraftRef.current = content;
         setDraft(content);
         if (content === lastSavedRef.current) {
-          discardMarkdownDraft(artifact.path);
+          discardMarkdownDraft(artifact.path, draftScopeRef.current);
           setSaveState('idle');
           return true;
         }
@@ -380,7 +395,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       // if the write fails (e.g. size rejection), the remounted panel can
       // still recover the real draft; on success the cache is cleared under
       // the "current draft was indeed saved" rule.
-      rememberMarkdownDraft(artifact?.path, content, lastSavedRef.current);
+      rememberMarkdownDraft(artifact?.path, content, lastSavedRef.current, draftOwnerRef.current, draftScopeRef.current);
 
       setSaveState('saving');
       setErrorText('');
@@ -454,21 +469,36 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         // old record we left behind is stale, peek's baseline reconciliation
         // evicts it on its own).
         if (mayDiscardMarkdownDraft({ draftSettled: plan.draftSettled, editorMounted: editorMountedRef.current })) {
-          discardMarkdownDraft(artifact?.path);
+          discardMarkdownDraft(artifact?.path, draftScopeRef.current);
         } else if (plan.rebaseDraft && editorMountedRef.current) {
           // New input arrived during the write window: advance the cache baseline
           // to the content just persisted, so reopen reconciliation does not
           // misjudge it as an external disk update and discard the draft
-          // (plan.rebaseDraft already implies no newer reload, and an unmounted
-          // instance must not write to the cache). Unprojected DOM input is held
-          // as pendingHtml in the cache while latestDraftRef is still the old
-          // draft — do only an expected-baseline CAS baseline-only update; never
-          // call rememberMarkdownDraft to overwrite text/pendingHtml.
+          // (plan.rebaseDraft already implies no newer reload). Unprojected DOM
+          // input is held as pendingHtml in the cache while latestDraftRef is
+          // still the old draft — do only an expected-baseline CAS baseline-only
+          // update; never call rememberMarkdownDraft to overwrite
+          // text/pendingHtml.
           if (domPending) {
-            rebaseMarkdownDraftBaseline(artifact?.path, expectedBaseline, content);
+            rebaseMarkdownDraftBaseline(artifact?.path, expectedBaseline, content, draftOwnerRef.current, draftScopeRef.current);
           } else {
-            rememberMarkdownDraft(artifact?.path, latestDraftRef.current, content);
+            rememberMarkdownDraft(artifact?.path, latestDraftRef.current, content, draftOwnerRef.current, draftScopeRef.current);
           }
+        } else if (plan.rebaseDraft && !editorMountedRef.current) {
+          // Late-save handoff (PR #940 round-6 review P1): the write confirmed
+          // after this instance unmounted (navigate away inside the write
+          // window). The disk advanced to `content`, but nothing else can
+          // advance the cached successor draft — this instance typed it before
+          // unmounting (or registered it in the unmount fallback), and its
+          // baseline still points at the outdated disk text, so the next
+          // reopen reconciliation would delete the newer edits as "external
+          // disk update". Hand the successor draft a fresh baseline with the
+          // owner-checked CAS: only the record this instance registered is
+          // touched, and only while its baseline still matches — a newer
+          // instance's record under the same path is never rewritten by this
+          // stale settlement (it carries a different owner token; the CAS
+          // refuses).
+          rebaseMarkdownDraftBaseline(artifact?.path, expectedBaseline, content, draftOwnerRef.current, draftScopeRef.current);
         }
         setSaveState(plan.saveState);
         if (plan.redraw) {
@@ -502,6 +532,11 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         // setting it back to false is a no-op).
         writeInFlightRef.current = false;
         setSaveState('error');
+        // F3 (PR #940 round-6 review): remember the failing snapshot so the
+        // autosave effect can tell a saveState flip (this rejection) from a
+        // real new edit — the error must stay until the draft changes again,
+        // not re-arm one write per tick.
+        saveErrorDraftRef.current = latestDraftRef.current;
         // Round-14 review: keep the error classification — Web bridge
         // rejections are standard Error objects; normalize to the message
         // before stringifying, since an `Error: ` prefix breaks stable-code
@@ -584,6 +619,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       setDraft(text);
       setSaveState('saved');
       setErrorText('');
+      saveErrorDraftRef.current = null;
       applyMarkdownToDom(text);
       onReloaded?.(text, info);
     },
@@ -620,6 +656,13 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // re-arms the timer when that settlement lands (the clean early-return
     // and the in-flight saveNow branch keep redundant reruns harmless).
     if (draft === lastSavedRef.current) return;
+    // F3 (PR #940 round-6 review): a rejected write settles with the baseline
+    // unchanged and saveState 'error' — rerunning the schedule from that flip
+    // alone would re-arm autosave forever (one write per tick, timer still
+    // armed afterwards). Keep the error until the draft actually changes
+    // again (a new edit re-runs this effect through setDraft and re-arms);
+    // the undo settlement lands saveState 'dirty' and still re-arms here.
+    if (saveState === 'error' && draft === saveErrorDraftRef.current) return;
     setSaveState('dirty');
     // Call via saveNowRef (round-4 m-24): onSaved is an inline arrow the
     // parent rebuilds on every render, so saveNow gets a new identity each
@@ -638,7 +681,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // reachable, register only the raw HTML for recovery, without
     // overwriting an existing ordinary draft or writing to disk.
     if (pendingDomEditRef.current && editableRef.current) {
-      rememberPendingHtmlDraft(artifactPathRef.current, editableRef.current.innerHTML, lastSavedRef.current);
+      rememberPendingHtmlDraft(artifactPathRef.current, editableRef.current.innerHTML, lastSavedRef.current, draftOwnerRef.current, draftScopeRef.current);
     }
   }, []);
 
@@ -666,7 +709,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       // cleanup runs — this input cannot wait for saveNow to be preserved
       // for the first time.
       const pendingEl = editableRef.current;
-      if (pendingEl) rememberPendingHtmlDraft(artifact?.path, pendingEl.innerHTML, lastSavedRef.current);
+      if (pendingEl) rememberPendingHtmlDraft(artifact?.path, pendingEl.innerHTML, lastSavedRef.current, draftOwnerRef.current, draftScopeRef.current);
       try {
         loadTurndown();
       } catch { /* load failure settles internally; pendingHtml/unprojected mark already kept below */ }
@@ -686,7 +729,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       const el = editableRef.current;
       if (el) {
         pendingDomEditRef.current = true;
-        rememberPendingHtmlDraft(artifact?.path, el.innerHTML, lastSavedRef.current);
+        rememberPendingHtmlDraft(artifact?.path, el.innerHTML, lastSavedRef.current, draftOwnerRef.current, draftScopeRef.current);
         setDraft((prev) => (prev === lastSavedRef.current ? `${prev}\u200B` : prev));
       }
       return;
@@ -702,10 +745,10 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // the pre-undo content as a recoverable draft, silently swallowing the
     // user's undo on remount.
     if (next === lastSavedRef.current) {
-      discardMarkdownDraft(artifact?.path);
+      discardMarkdownDraft(artifact?.path, draftScopeRef.current);
       setSaveState('idle');
     } else {
-      rememberMarkdownDraft(artifact?.path, next, lastSavedRef.current);
+      rememberMarkdownDraft(artifact?.path, next, lastSavedRef.current, draftOwnerRef.current, draftScopeRef.current);
     }
     setDraft(next);
     if (!aiInputOpen) setSelectionUi(null);
