@@ -13,19 +13,15 @@ function makeSandbox(t) {
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const ledger = path.join(root, 'ledger');
   const fixtureRoot = path.join(root, 'fixtures');
-  const binDir = path.join(root, 'bin');
   fs.mkdirSync(ledger);
   fs.mkdirSync(fixtureRoot);
-  fs.mkdirSync(binDir);
   const diffFile = path.join(root, 'diff-paths.txt');
   fs.writeFileSync(diffFile, 'pinvou3-app/src/features/knowledge/panel.js\n');
-  fs.writeFileSync(path.join(binDir, 'git'), `#!/bin/sh\ncat "${diffFile}"\n`, { mode: 0o755 });
-  return { root, ledger, fixtureRoot, binDir, diffFile };
+  return { root, ledger, fixtureRoot, diffFile };
 }
 
 function runGate(sandbox, mode, overrides = {}) {
   const env = {
-    PATH: `${sandbox.binDir}${path.delimiter}${process.env.PATH || ''}`,
     PINVOU_CI_RESOURCE_LEDGER: sandbox.ledger,
     PINVOU_CI_FIXTURE_ROOT: sandbox.fixtureRoot,
     EXPECTED_PINVOU_CI_RESOURCE_LEDGER: sandbox.ledger,
@@ -37,6 +33,14 @@ function runGate(sandbox, mode, overrides = {}) {
   for (const key of Object.keys(env)) {
     if (env[key] === undefined || env[key] === null) delete env[key];
   }
+  // Windows regression guard (round-6 review): the diff selection must not
+  // depend on an extensionless `git` shim on PATH — native Windows Node
+  // skips it and runs the real Git, which cannot resolve the synthetic
+  // BASE_SHA/HEAD_SHA revisions. The gate accepts injected diff paths so
+  // every platform reaches the same selection deterministically; production
+  // CI never sets the injection variable and keeps computing the real
+  // base..head diff.
+  env.PINVOU_CI_GATE_DIFF_PATHS = fs.readFileSync(sandbox.diffFile, 'utf8');
   return spawnSync(process.execPath, [gateScript, mode], { env, encoding: 'utf8', timeout: 15_000 });
 }
 
@@ -270,4 +274,66 @@ test('after-smoke allows zero browser-* dirs only when selected smokes are raw-o
   assert.equal(missingBase.status, 1, 'missing BASE_SHA must fail closed');
   const missingHead = runGate(rawOnly, 'after-smoke', { HEAD_SHA: undefined });
   assert.equal(missingHead.status, 1, 'missing HEAD_SHA must fail closed');
+});
+
+test('after-test records the smoke phase boundary snapshot for the after-smoke gate', (t) => {
+  const sandbox = makeSandbox(t);
+  writeReceipt(sandbox, 'a');
+  writeBrowserEvidence(sandbox, 1);
+  writeBrowserEvidence(sandbox, 2);
+  assert.equal(runGate(sandbox, 'after-test').status, 0);
+  const snapshotPath = path.join(sandbox.ledger, 'browser-diagnostics', 'phase-after-test.json');
+  const snapshot = JSON.parse(fs.readFileSync(snapshotPath, 'utf8'));
+  assert.equal(snapshot.schema, 1);
+  assert.equal(snapshot.phase, 'after-test');
+  assert.deepEqual(snapshot.directories, ['browser-1', 'browser-2'],
+    'the snapshot must name exactly the unit-test phase bundles');
+});
+
+test('complete unit bundle plus partial-only smoke evidence still fails the after-smoke gate', (t) => {
+  // Round-6 review P2: validDirs used to count every accumulated directory,
+  // so the earlier unit-test bundle alone converted partial-only smoke
+  // evidence into warnings and contradicted the workflow requirement for
+  // real smoke browser diagnostics.
+  const sandbox = makeSandbox(t);
+  writeReceipt(sandbox, 'a');
+  writeBrowserEvidence(sandbox, 1);
+  assert.equal(runGate(sandbox, 'after-test').status, 0, 'the unit phase itself must be green');
+
+  writeBrowserEvidence(sandbox, 2, { events: 0, ndjson: '' });
+  writeBrowserEvidence(sandbox, 3, { summaryRaw: 'x' });
+  const result = runGate(sandbox, 'after-smoke');
+  assert.equal(result.status, 1, 'unit-phase evidence must not satisfy the smoke phase');
+  assert.match(result.stderr, /no valid browser-\* evidence/u);
+  assert.match(result.stderr, /browser diagnostic directory browser-2/u);
+  assert.match(result.stderr, /browser diagnostic directory browser-3/u);
+});
+
+test('a successful smoke retry passes beside a unit bundle and warns only for its own partial attempt', (t) => {
+  const sandbox = makeSandbox(t);
+  writeReceipt(sandbox, 'a');
+  writeBrowserEvidence(sandbox, 1);
+  assert.equal(runGate(sandbox, 'after-test').status, 0);
+
+  writeBrowserEvidence(sandbox, 2, { events: 0, ndjson: '' });
+  writeBrowserEvidence(sandbox, 3, { events: 5, ndjson: '{"type":"console"}\n{"type":"pageerror"}\n', dom: '<h1>retry</h1>' });
+  const result = runGate(sandbox, 'after-smoke');
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stderr.includes('::warning::') && result.stderr.includes('browser-2'),
+    'the partial smoke attempt must stay visible as a warning for investigation');
+  assert.ok(!result.stderr.includes('browser-1'),
+    'the unit-phase bundle must not be reported as a partial smoke bundle');
+});
+
+test('a corrupt after-test phase snapshot fails the after-smoke gate closed', (t) => {
+  const sandbox = makeSandbox(t);
+  writeReceipt(sandbox, 'a');
+  writeBrowserEvidence(sandbox, 1);
+  assert.equal(runGate(sandbox, 'after-test').status, 0);
+
+  fs.writeFileSync(path.join(sandbox.ledger, 'browser-diagnostics', 'phase-after-test.json'), '{"broken":');
+  writeBrowserEvidence(sandbox, 2);
+  const result = runGate(sandbox, 'after-smoke');
+  assert.equal(result.status, 1, 'a lost phase boundary must fail closed instead of trusting every bundle');
+  assert.match(result.stderr, /phase boundary/u);
 });

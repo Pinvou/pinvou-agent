@@ -210,21 +210,77 @@ function selectedSmokeCoverage() {
   if (!baseSha || !headSha) {
     return { error: 'BASE_SHA and HEAD_SHA must be set after browser smokes to compute the selected smoke set' };
   }
-  let diffOutput;
-  try {
-    diffOutput = execFileSync('git', ['diff', '--name-only', baseSha, headSha], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-  } catch (error) {
-    return { error: `failed to compute diff ${baseSha}..${headSha} for smoke selection: ${error.message}` };
+  let paths;
+  const injectedDiff = process.env.PINVOU_CI_GATE_DIFF_PATHS;
+  if (typeof injectedDiff === 'string' && injectedDiff.trim() !== '') {
+    // Test injection: consume the diff paths directly instead of shelling out
+    // to git. CI never sets this variable, so production always computes the
+    // real base..head diff below. Without it, a native Windows test process
+    // cannot use an extensionless POSIX `git` shim placed on PATH (Node skips
+    // it and runs the installed Git, which cannot resolve the synthetic
+    // revisions a sandbox would pass as BASE_SHA/HEAD_SHA).
+    paths = injectedDiff.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  } else {
+    let diffOutput;
+    try {
+      diffOutput = execFileSync('git', ['diff', '--name-only', baseSha, headSha], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      return { error: `failed to compute diff ${baseSha}..${headSha} for smoke selection: ${error.message}` };
+    }
+    paths = diffOutput.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
   }
-  const paths = diffOutput.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
   const selected = selectFrontendSmokes(paths);
   const packageJson = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8'));
   const wrappedCount = selected.filter((item) => isWrappedSmoke(item, packageJson)).length;
   return { selectedCount: selected.length, wrappedCount };
+}
+
+const PHASE_SNAPSHOT_NAME = 'phase-after-test.json';
+
+// Records the phase boundary between the unit-test job phase and the browser
+// smoke phase: the after-test gate run (which always precedes the smoke steps
+// in the workflow) writes the browser-* directory names that existed at that
+// moment. Without this boundary the after-smoke gate cannot tell which bundles
+// the smoke phase produced, and one complete unit-test bundle alone converts
+// partial-only smoke evidence into warnings — contradicting the workflow
+// requirement for real smoke browser diagnostics.
+function writeAfterTestPhaseSnapshot(ledger) {
+  const diagnosticsRoot = path.join(ledger, 'browser-diagnostics');
+  const snapshotPath = path.join(diagnosticsRoot, PHASE_SNAPSHOT_NAME);
+  try {
+    fs.mkdirSync(diagnosticsRoot, { recursive: true });
+    const directories = fs.readdirSync(diagnosticsRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink() && entry.name.startsWith('browser-'))
+      .map((entry) => entry.name)
+      .sort();
+    fs.writeFileSync(snapshotPath, `${JSON.stringify({ schema: 1, phase: 'after-test', directories }, null, 2)}\n`);
+  } catch (error) {
+    fail(`failed to record the after-test phase snapshot at ${snapshotPath}: ${error.message}`);
+  }
+}
+
+function readAfterTestPhaseSnapshot(diagnosticsRoot) {
+  const snapshotPath = path.join(diagnosticsRoot, PHASE_SNAPSHOT_NAME);
+  const info = lstatOrNull(snapshotPath);
+  if (!info) return { present: false };
+  if (!info.isFile() || info.isSymbolicLink()) {
+    return { present: true, error: `${PHASE_SNAPSHOT_NAME} is not a regular file` };
+  }
+  try {
+    const snapshot = JSON.parse(fs.readFileSync(snapshotPath, 'utf8'));
+    if (!isPlainObject(snapshot) || snapshot.schema !== 1 || snapshot.phase !== 'after-test'
+      || !Array.isArray(snapshot.directories)
+      || snapshot.directories.some((name) => typeof name !== 'string')) {
+      return { present: true, error: `${PHASE_SNAPSHOT_NAME} does not match the expected schema` };
+    }
+    return { present: true, directories: snapshot.directories };
+  } catch (error) {
+    return { present: true, error: `${PHASE_SNAPSHOT_NAME} is not valid JSON: ${error.message}` };
+  }
 }
 
 function checkBrowserDiagnostics(ledger, currentMode, requireSmokeEvidence) {
@@ -249,26 +305,56 @@ function checkBrowserDiagnostics(ledger, currentMode, requireSmokeEvidence) {
     name,
     errors: evaluateBrowserDirectory(path.join(diagnosticsRoot, name)),
   }));
-  const validDirs = results.filter((result) => result.errors.length === 0);
   const postSmokeEvidenceRequired = currentMode === 'after-smoke' && requireSmokeEvidence;
 
-  if (postSmokeEvidenceRequired && browserDirs.length === 0) {
-    fail(`browser-diagnostics at ${diagnosticsRoot} contains no browser-* directory after wrapped browser smokes`);
+  // Split the accumulated bundles at the recorded after-test phase boundary:
+  // only bundles the smoke phase produced can satisfy the smoke evidence
+  // requirement. Without a recorded boundary (direct gate invocation, or a
+  // runner that skipped the after-test gate) every bundle is judged as
+  // smoke-phase, which is the conservative pre-boundary behavior.
+  let smokePhaseResults = results;
+  if (postSmokeEvidenceRequired) {
+    const phase = readAfterTestPhaseSnapshot(diagnosticsRoot);
+    if (phase.present && phase.error) {
+      fail(`cannot verify the smoke phase boundary at ${diagnosticsRoot}: ${phase.error}`);
+      return { browserDirs: browserDirs.length, validDirs: 0 };
+    }
+    if (phase.present) {
+      const unitNames = new Set(phase.directories);
+      for (const result of results) {
+        if (!unitNames.has(result.name)) continue;
+        // Unit-phase bundles were already strictly validated by the after-test
+        // gate run that recorded the snapshot. A bundle that has degraded
+        // since then is evidence loss or tampering, never a retry artifact.
+        for (const error of result.errors) {
+          fail(`browser diagnostic directory ${result.name}: ${error}`);
+        }
+      }
+      smokePhaseResults = results.filter((result) => !unitNames.has(result.name));
+    }
+  }
+
+  const validDirs = smokePhaseResults.filter((result) => result.errors.length === 0);
+
+  if (postSmokeEvidenceRequired && smokePhaseResults.length === 0) {
+    fail(`browser-diagnostics at ${diagnosticsRoot} contains no browser-* directory from the smoke phase after wrapped browser smokes`);
   }
   for (const result of results) {
+    if (postSmokeEvidenceRequired && !smokePhaseResults.includes(result)) continue;
     for (const error of result.errors) {
       if (postSmokeEvidenceRequired && validDirs.length > 0) {
         // Completeness is required for the attempt that satisfied the smoke
-        // check (>=1 complete bundle), not for every accumulated bundle: the
-        // smoke runner retries each failing smoke once, and the first attempt
-        // can legitimately stop before any diagnostic event was captured
-        // (e.g. a browser disconnect takes the skip-capture close path and
-        // finish() still files a summary-only directory that is never
-        // removed). A successful retry must not be failed by that earlier
-        // partial bundle; it stays on disk, in the uploaded artifact, and
-        // visible here for investigation. With zero valid bundles every
-        // per-directory error stays a hard failure so the missing evidence
-        // is explained, and receipt/fixture-root failures are unaffected.
+        // check (>=1 complete smoke-phase bundle), not for every accumulated
+        // bundle: the smoke runner retries each failing smoke once, and the
+        // first attempt can legitimately stop before any diagnostic event was
+        // captured (e.g. a browser disconnect takes the skip-capture close
+        // path and finish() still files a summary-only directory that is
+        // never removed). A successful retry must not be failed by that
+        // earlier partial bundle; it stays on disk, in the uploaded artifact,
+        // and visible here for investigation. With zero valid smoke-phase
+        // bundles every per-directory error stays a hard failure so the
+        // missing evidence is explained, and receipt/fixture-root failures
+        // are unaffected.
         console.warn(`::warning::partial earlier browser diagnostic directory kept for investigation (a later complete bundle satisfied the smoke evidence gate): ${result.name}: ${error}`);
       } else {
         fail(`browser diagnostic directory ${result.name}: ${error}`);
@@ -278,7 +364,7 @@ function checkBrowserDiagnostics(ledger, currentMode, requireSmokeEvidence) {
   if (postSmokeEvidenceRequired && validDirs.length === 0) {
     fail(`post-smoke browser diagnostics at ${diagnosticsRoot} contain no valid browser-* evidence`);
   }
-  return { browserDirs: browserDirs.length, validDirs: validDirs.length };
+  return { browserDirs: browserDirs.length, validDirs: validDirs.length, smokePhaseDirs: smokePhaseResults.length };
 }
 
 function main() {
@@ -300,8 +386,10 @@ function main() {
         }
       }
       const diagnostics = checkBrowserDiagnostics(paths.ledger, mode, requireSmokeEvidence);
+      if (mode === 'after-test') writeAfterTestPhaseSnapshot(paths.ledger);
       if (failures.length === 0) {
-        console.log(`fixture ledger gate (${mode}) OK: ${receipts} released receipts, empty fixture root, browser diagnostic dirs=${diagnostics.browserDirs} (valid=${diagnostics.validDirs})`);
+        const smokePhase = diagnostics.smokePhaseDirs === undefined ? '' : ` of ${diagnostics.smokePhaseDirs} smoke-phase`;
+        console.log(`fixture ledger gate (${mode}) OK: ${receipts} released receipts, empty fixture root, browser diagnostic dirs=${diagnostics.browserDirs} (valid=${diagnostics.validDirs}${smokePhase})`);
       }
     }
   }
