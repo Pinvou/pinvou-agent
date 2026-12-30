@@ -97,6 +97,20 @@ class ApiDiagnosticTests(unittest.TestCase):
                 self.assertEqual(api.check(source, "shipping_fee"),
                                  {"signature_preserved": False, "keyword_calls_correct": False})
 
+    def test_generic_subprocess_error_from_verifier_fails_closed(self):
+        # Round-r6 P3-7: any subprocess.SubprocessError subclass escaping
+        # VerifierSubprocess.run must fail the diagnostic closed (aligned
+        # with sandbox._spawn_failed), not escape check() before a receipt
+        # is written. Pre-fix only (OSError, RuntimeError, TimeoutExpired)
+        # were caught, so e.g. CalledProcessError escaped.
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "fixture.py"
+            source.write_text("def shipping_fee(items):\n    return items * 100\n")
+            with patch.object(api.VerifierSubprocess, "run",
+                              side_effect=subprocess.CalledProcessError(1, "fixture")):
+                self.assertEqual(api.check(source, "shipping_fee"),
+                                 {"signature_preserved": False, "keyword_calls_correct": False})
+
     def test_marker_recursion_error_fails_closed_without_raising(self):
         payload = "deep-api-marker" + "x" * 4
         marker_line = f"{api.MARKER}{{\"tag\": \"{payload}\"}}\n"

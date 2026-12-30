@@ -336,7 +336,11 @@ def check(source, function, root=None):
             capture_output=True, text=True, errors="replace",
             timeout=15,
         )
-    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        # subprocess.SubprocessError covers TimeoutExpired and every other
+        # spawn-fault subclass (aligned with sandbox._spawn_failed), so a
+        # runner-level spawn fault fails the diagnostic closed instead of
+        # escaping check() before a receipt is written.
         return failed
     if result.returncode:
         return failed
