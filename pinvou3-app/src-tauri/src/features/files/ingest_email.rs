@@ -684,11 +684,23 @@ if atts:
         attachment_errors.append('attachment list write failed: ' + detail(e))
 errors = body_errors + attachment_errors
 if errors:
+    diagnostics_recorded = False
     try:
         with open(sys.argv[4], 'w', encoding='utf-8', errors='replace') as err_out:
             err_out.write('; '.join(errors))
+        diagnostics_recorded = True
     except Exception:
         pass
+    if not diagnostics_recorded:
+        # argv[4] lives in the same temporary directory as the outputs it
+        # reports on: when that directory cannot host new files at all, the
+        # body/tail write failures recorded here would vanish and the caller
+        # would see headers with no error file — certifying a headers-only
+        # mail complete. The exit code is the independent channel that still
+        # works when every file creation fails.
+        sys.stderr.write('parse diagnostics could not be recorded: '
+                         + '; '.join(errors) + '\n')
+        sys.exit(3)
 "#;
 
 /// 用 python 标准库 email 模块把 .eml 解析成可读文本（收发件人/主题/日期/正文/
@@ -703,7 +715,11 @@ if errors:
 /// stdout would put the attachment list before the body (Jensen P3 review).
 /// A body decode failure does not block returning headers and the attachment
 /// list, but the detail must be propagated explicitly via argv[4] so callers
-/// can mark warning and extraction_incomplete.
+/// can mark warning and extraction_incomplete. argv[4] shares the failure
+/// domain with the outputs it reports on, so when the script cannot record
+/// its diagnostics there it exits with code 3 and a stderr detail instead —
+/// the [`run_eml_script_with_output_paths`] error branch then fails the whole
+/// parse rather than letting a headers-only mail pass as complete.
 fn parse_eml_via_python(path: &Path) -> Result<(String, Option<String>), String> {
     let body_dir = tempfile::tempdir().map_err(|e| format!("创建临时目录失败: {e}"))?;
     let body_path = body_dir.path().join("body.txt");
@@ -716,7 +732,9 @@ fn parse_eml_via_python(path: &Path) -> Result<(String, Option<String>), String>
 /// argv[2..4] output paths: production wraps all three in one fresh tempdir,
 /// while the body-write-failure test points argv[2] into a read-only
 /// directory and keeps argv[3]/argv[4] writable to exercise the real OSError
-/// propagation through the argv[4] channel.
+/// propagation through the argv[4] channel, and the double-failure test puts
+/// argv[2]/argv[4] under a regular-file path component to exercise the
+/// exit-code channel when every file creation fails.
 fn run_eml_script_with_output_paths(
     path: &Path,
     body_path: &Path,
@@ -1697,6 +1715,54 @@ mod tests {
         assert!(
             markdown.contains("Body Write Failure"),
             "headers survive a body write failure: {markdown}"
+        );
+    }
+
+    /// P2 regression (round-6 review): the body-write failure detail is
+    /// recorded in argv[4], a second file in the same temporary directory as
+    /// the body file. When that directory cannot host new files at all, the
+    /// second write fails too and the old script still exited 0 — the Rust
+    /// caller saw headers with no error file and certified a headers-only
+    /// mail complete after silently losing its body. The diagnostic failure
+    /// must surface through the independent exit-code channel instead.
+    #[test]
+    fn eml_double_output_write_failure_fails_the_parse_instead_of_reporting_complete() {
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file used as a path component: argv[2]/argv[4] beneath it
+        // cannot be created on any platform (ENOTDIR), breaking both the body
+        // file and the diagnostics file with one move while argv[3] stays
+        // writable.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let eml = dir.path().join("double-fail.eml");
+        std::fs::write(
+            &eml,
+            concat!(
+                "From: alice@example.com\r\n",
+                "Subject: Double Write Failure\r\n",
+                "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+                "BODY_MUST_NOT_PASS_AS_COMPLETE\r\n",
+            ),
+        )
+        .unwrap();
+        let parsed = run_eml_script_with_output_paths(
+            &eml,
+            &blocker.join("body.txt"),
+            &dir.path().join("tail.txt"),
+            &blocker.join("body_error.txt"),
+        );
+        let error = parsed.expect_err(
+            "a broken diagnostics channel must fail the parse, not report a headers-only mail \
+             as complete",
+        );
+        assert!(error.contains("邮件解析失败"), "{error}");
+        assert!(
+            error.contains("body write failed"),
+            "the independent channel must carry the body-write failure detail: {error}"
         );
     }
 }

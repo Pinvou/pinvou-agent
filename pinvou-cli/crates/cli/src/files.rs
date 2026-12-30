@@ -352,10 +352,12 @@ fn translate_ingest_warning(warning: &str) -> String {
 /// (`prefix: …` or fixed copy) or an archive member line (`member: inner`).
 ///
 /// Known top-level prefixes are matched on the full line FIRST; only lines
-/// that are not a known prefix are split into `member: inner`. The last-resort
-/// needle table runs only on the inner warning, never on the member prefix —
-/// otherwise a member named `budget_7z.xlsx` or `scan_OCR.xlsx` would produce a
-/// tool-install hint.
+/// that are not a known prefix are split into `member: inner`. The anchored
+/// fixed-copy gate defers to the member splitter when the line is shaped like
+/// a member line (see [`translate_anchored_fixed_copy_warning`]), and the
+/// last-resort needle table runs only on the inner warning, never on the
+/// member prefix — otherwise a member named `budget_7z.xlsx`, `scan_OCR.xlsx`
+/// or `缺少 资料.zip` would produce a tool-install hint or lose its name.
 fn translate_ingest_warning_line(line: &str) -> String {
     if let Some(translated) = translate_structured_warning(line) {
         return translated;
@@ -483,6 +485,9 @@ fn translate_structured_warning(warning: &str) -> Option<String> {
     if let Some(translated) = translate_text_decode_warning(warning) {
         return Some(translated);
     }
+    if let Some(translated) = translate_ocr_warning(warning) {
+        return Some(translated);
+    }
     translate_anchored_fixed_copy_warning(warning)
 }
 
@@ -491,6 +496,14 @@ fn translate_structured_warning(warning: &str) -> Option<String> {
 /// `"请运行: sudo apt install …"`). Matching them anchored at the start keeps
 /// the whole sentence intact, while a member line prefixed by its filename
 /// still reaches the member splitter.
+///
+/// A member filename can itself open with anchored copy (`缺少 资料.zip: …`);
+/// such a line must keep its member prefix. Every real anchored sentence that
+/// contains `": "` carries `sudo apt install …` as the tail of every `": "`
+/// segment (audit of the `*_missing_message` producers), so any other tail
+/// marks a member line: this gate returns None and the caller falls to the
+/// member splitter (translate the inner, keep the prefix) or the verbatim
+/// pass-through for an unknown inner.
 fn translate_anchored_fixed_copy_warning(warning: &str) -> Option<String> {
     const ANCHORED: &[&str] = &[
         "文档解析需要 ",
@@ -520,10 +533,72 @@ fn translate_anchored_fixed_copy_warning(warning: &str) -> Option<String> {
         "扫描件 OCR 未识别到文字",
         "pdftoppm 未产出可识别页",
     ];
-    if ANCHORED.iter().any(|prefix| warning.starts_with(*prefix)) {
-        return translate_fixed_copy_warning(warning);
+    if !ANCHORED.iter().any(|prefix| warning.starts_with(*prefix)) {
+        return None;
     }
-    None
+    if warning.match_indices(": ").any(|(index, _)| {
+        !warning[index + 2..]
+            .trim_start()
+            .starts_with("sudo apt install")
+    }) {
+        // Member-shaped line (see the doc comment): the member prefix wins.
+        return None;
+    }
+    translate_fixed_copy_warning(warning)
+}
+
+/// The OCR producer strings append structured detail after their fixed base
+/// (`；有 {n} 页 OCR 处理失败（可能超时）`, `；页数较多，仅处理前 {m} 页`),
+/// and the needle-table arms replace the whole line, dropping those counts.
+/// Parsed segment-wise like the sibling structured translators: any segment
+/// that does not parse (producer drift) returns None so the needle fallback
+/// keeps today's whole-line behavior instead of fabricating numbers.
+fn translate_ocr_warning(warning: &str) -> Option<String> {
+    let (base, rest) = if let Some(rest) =
+        warning.strip_prefix("扫描件 PDF，内容由 OCR 提取，可能有识别误差")
+    {
+        (
+            "scanned PDF: the text was recovered by OCR and may contain recognition errors",
+            rest,
+        )
+    } else if let Some(rest) = warning.strip_prefix("扫描件 OCR 未识别到文字") {
+        ("OCR found no text in this scanned document", rest)
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return Some(base.to_owned());
+    }
+    let segments = rest.strip_prefix('；')?;
+    let mut parts = vec![base.to_owned()];
+    for segment in segments.split('；') {
+        if let Some(count) = segment
+            .strip_prefix("页数较多，仅处理前 ")
+            .and_then(|value| value.strip_suffix(" 页"))
+        {
+            if !is_ascii_count(count) {
+                return None;
+            }
+            parts.push(format!(
+                "only the first {count} pages were processed (page limit)"
+            ));
+        } else if let Some(count) = segment
+            .strip_prefix("有 ")
+            .and_then(|value| value.strip_suffix(" 页 OCR 处理失败（可能超时）"))
+        {
+            if !is_ascii_count(count) {
+                return None;
+            }
+            parts.push(format!("{count} page(s) failed OCR (possibly timed out)"));
+        } else {
+            return None;
+        }
+    }
+    Some(parts.join("; "))
+}
+
+fn is_ascii_count(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit())
 }
 
 fn translate_count_mismatch_warning(warning: &str) -> Option<String> {
@@ -1072,6 +1147,97 @@ mod tests {
         assert_eq!(
             translate_ingest_warning("PDF 预览需要 poppler-utils: sudo apt install poppler-utils"),
             "rendering this PDF needs pdftoppm (poppler); install it and retry"
+        );
+    }
+
+    /// Round-6 review P3: an archive member NAMED `缺少 资料.zip` produces
+    /// `缺少 资料.zip: <inner>`; the anchored `缺少 ` gate must not swallow
+    /// the member prefix into a whole-line fixed-copy translation. Real
+    /// anchored copy with `": "` always ends in a `sudo apt install` hint, so
+    /// any other tail defers to the member splitter (or verbatim).
+    #[test]
+    fn ingest_warning_translation_keeps_member_prefix_on_anchored_copy_member_names() {
+        assert_eq!(
+            translate_ingest_warning("缺少 资料.zip: 不支持的文件类型(二进制)"),
+            "缺少 资料.zip: unsupported file type (binary)"
+        );
+        // Unknown inner: verbatim, member name preserved (no tool hint from
+        // a needle that happens to sit in the filename).
+        let unknown = "缺少 pandoc 备份.zip: something unexpected happened";
+        assert_eq!(translate_ingest_warning(unknown), unknown);
+
+        // Real macOS missing-tool copy (no `": "`) still translates whole.
+        let macos_copy = "缺少 pandoc。可通过 Homebrew 安装（brew install pandoc），或从 https://pandoc.org/installing.html 下载。";
+        assert_eq!(
+            translate_ingest_warning(macos_copy),
+            "converting this document needs pandoc; install it and retry"
+        );
+
+        // Real Linux missing-tool copy (`": "` + install hint) still
+        // translates whole.
+        assert_eq!(
+            translate_ingest_warning("压缩包解析需要 7z: sudo apt install p7zip-full"),
+            "reading this archive needs 7z; install it and retry"
+        );
+
+        // A nested member whose inner warning is itself the install copy:
+        // prefix preserved, inner translated.
+        assert_eq!(
+            translate_ingest_warning(
+                "缺少 资料.zip: 压缩包解析需要 7z: sudo apt install p7zip-full"
+            ),
+            "缺少 资料.zip: reading this archive needs 7z; install it and retry"
+        );
+
+        // An adversarial filename embedding an install hint still keeps the
+        // member prefix: the non-hint tail after the last `": "` defers.
+        let trap = "缺少 X: sudo apt install trap.zip: 不支持的文件类型(二进制)";
+        assert_eq!(
+            translate_ingest_warning(trap),
+            "缺少 X: sudo apt install trap.zip: unsupported file type (binary)"
+        );
+    }
+
+    /// Round-6 review P3: the OCR warnings carry page counts and failure
+    /// detail after the fixed base; the needle arms replaced the whole line
+    /// and dropped them.
+    #[test]
+    fn ingest_warning_translates_ocr_warnings_with_page_and_failure_details() {
+        assert_eq!(
+            translate_ingest_warning(
+                "扫描件 PDF，内容由 OCR 提取，可能有识别误差；页数较多，仅处理前 6 页；有 2 页 OCR 处理失败（可能超时）"
+            ),
+            "scanned PDF: the text was recovered by OCR and may contain recognition errors; \
+             only the first 6 pages were processed (page limit); 2 page(s) failed OCR \
+             (possibly timed out)"
+        );
+        assert_eq!(
+            translate_ingest_warning("扫描件 PDF，内容由 OCR 提取，可能有识别误差"),
+            "scanned PDF: the text was recovered by OCR and may contain recognition errors"
+        );
+        assert_eq!(
+            translate_ingest_warning("扫描件 OCR 未识别到文字；有 3 页 OCR 处理失败（可能超时）"),
+            "OCR found no text in this scanned document; 3 page(s) failed OCR (possibly timed \
+             out)"
+        );
+        assert_eq!(
+            translate_ingest_warning("扫描件 OCR 未识别到文字"),
+            "OCR found no text in this scanned document"
+        );
+        // Member-prefixed shape keeps the prefix and the detail.
+        assert_eq!(
+            translate_ingest_warning(
+                "scan.pdf: 扫描件 OCR 未识别到文字；有 1 页 OCR 处理失败（可能超时）"
+            ),
+            "scan.pdf: OCR found no text in this scanned document; 1 page(s) failed OCR \
+             (possibly timed out)"
+        );
+        // A count that is not ASCII digits must not be fabricated into the
+        // structured sentence; producer drift falls back to the needle arm.
+        let non_digit = "扫描件 OCR 未识别到文字；有 三 页 OCR 处理失败（可能超时）";
+        assert_eq!(
+            translate_ingest_warning(non_digit),
+            "OCR found no text in this scanned document"
         );
     }
 

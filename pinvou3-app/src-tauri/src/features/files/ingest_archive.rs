@@ -6,7 +6,7 @@
 //!
 //! [`ingest`]: super::ingest
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE;
@@ -145,13 +145,17 @@ pub(super) fn ingest_archive(
     // before `ingest` avoids spawning pandoc/LibreOffice on AppleDouble stubs.
     // Other unsupported binary members still go through `ingest` and remain
     // incomplete when their content cannot be represented. Classification is
-    // evidence-checked against the listing so only genuine `-aou` rename
-    // products are dropped, never stored numbered members.
+    // path-associated: the listed member order is replayed through the `-aou`
+    // collision model so each extracted file is judged by the stored member
+    // that actually produced it — a generated copy of directory A's metadata
+    // stays droppable even when directory B independently stores a numbered
+    // name, and a stored numbered member survives its own collision rename.
+    let extracted_metadata = predict_extracted_metadata(&listing.file_members);
     let files: Vec<PathBuf> = files
         .into_iter()
         .filter(|file| {
             let rel = file.strip_prefix(&canonical_tmpdir).unwrap_or(file);
-            !is_archive_metadata_path(rel, &listing.file_leaf_names)
+            !is_extracted_metadata_copy(rel, &extracted_metadata)
         })
         .collect();
 
@@ -407,32 +411,69 @@ fn apply_archive_collection_limits(
     }
 }
 
-fn is_archive_metadata_path(path: &Path, listing_leaf_names: &BTreeSet<String>) -> bool {
-    let text = path.to_string_lossy();
-    is_archive_metadata_member_name(&text, listing_leaf_names)
+/// Whether an extracted file's associated stored member is desktop metadata.
+/// Association comes from replaying the listing through the `-aou` collision
+/// model ([`predict_extracted_metadata`]); a file whose path is missing from
+/// the map (extraction reality diverging from the listing model, e.g. a
+/// filesystem-sanitized name) is kept — a kept junk member only trips the
+/// count cross-check warning, while a wrongly dropped stored member would
+/// silently lose content.
+fn is_extracted_metadata_copy(file: &Path, association: &BTreeMap<String, bool>) -> bool {
+    let rel = file.to_string_lossy().replace('\\', "/");
+    association
+        .get(&rel.to_ascii_lowercase())
+        .copied()
+        .unwrap_or(false)
 }
 
-/// Classify an extracted member as desktop metadata. Plain known-leaf names
-/// (`desktop.ini`, `Thumbs.db`, `.DS_Store`, AppleDouble `._*`) always match.
-/// A `_<digits>` suffix matches only as a genuine `-aou` rename product: the
-/// derived original must be a listed member while the numbered name itself is
-/// not (rename products exist only on disk, never in the listing). Archives
-/// legitimately store numbered members such as `desktop_2026.ini`, and
-/// dropping them here would silently lose ordinary content.
-fn is_archive_metadata_member_name(path: &str, listing_leaf_names: &BTreeSet<String>) -> bool {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    if is_archive_metadata_leaf_name(name) {
-        return true;
+/// Replay the listed stored members in archive order through the `-aou`
+/// collision rules and map each predicted extracted path to whether its
+/// stored member is desktop metadata. `-aou` renames a member only when its
+/// target path already exists in the fresh extraction directory at that
+/// member's turn, so the collision order is fully determined by the listing:
+/// the candidates are `{stem}_{n}{ext}` for n = 1, 2, … with the stem/extension
+/// split at the target's last dot unless it is a leading dot (`desktop.ini` →
+/// `desktop_1.ini`, `.DS_Store` → `.DS_Store_1`), compared case-insensitively
+/// because `-aou` also treats case-differing names as collisions. This models
+/// cross-directory shapes a leaf-name heuristic cannot: `A/desktop.ini` ×2
+/// generates `A/desktop_1.ini` (still metadata) while a stored `B/desktop_1.ini`
+/// keeps its own name (ordinary), and a stored `desktop_1.ini` after the
+/// generated copy is itself renamed to `desktop_1_1.ini` (ordinary content
+/// that must survive).
+fn predict_extracted_metadata(stored_members: &[ArchiveStoredMember]) -> BTreeMap<String, bool> {
+    let mut occupied: HashSet<String> = HashSet::with_capacity(stored_members.len());
+    let mut association = BTreeMap::new();
+    for member in stored_members {
+        let mut target = member.path.clone();
+        if occupied.contains(&target.to_ascii_lowercase()) {
+            let (stem, extension) = split_stem_extension(&target);
+            let (stem, extension) = (stem.to_string(), extension.to_string());
+            let mut n = 1u64;
+            loop {
+                let candidate = format!("{stem}_{n}{extension}");
+                if !occupied.contains(&candidate.to_ascii_lowercase()) {
+                    target = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        let key = target.to_ascii_lowercase();
+        occupied.insert(key.clone());
+        association.insert(key, member.is_metadata);
     }
-    if listing_leaf_names.contains(&name.to_ascii_lowercase()) {
-        // The archive really stores this numbered name, so it was not
-        // manufactured by `-aou` and must keep its content.
-        return false;
+    association
+}
+
+/// Split a file name into stem and extension (extension keeps its leading
+/// dot) the way `-aou` inserts its `_<n>` rename counter: the last dot wins
+/// unless it is a leading dot, so `.DS_Store` has no extension while
+/// `report.bak.txt` splits at the last dot.
+fn split_stem_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(index) if index > 0 => (&name[..index], &name[index..]),
+        _ => (name, ""),
     }
-    numeric_duplicate_original_names(name).any(|candidate| {
-        is_archive_metadata_leaf_name(&candidate)
-            && listing_leaf_names.contains(&candidate.to_ascii_lowercase())
-    })
 }
 
 fn is_archive_metadata_leaf_name(name: &str) -> bool {
@@ -440,36 +481,6 @@ fn is_archive_metadata_leaf_name(name: &str) -> bool {
         || [".ds_store", "thumbs.db", "desktop.ini"]
             .iter()
             .any(|known| name.eq_ignore_ascii_case(known))
-}
-
-/// Derive the pre-`-aou` names for a member auto-renamed with a `_<digits>`
-/// suffix. `7z x -aou` renames a duplicate `Thumbs.db` to `Thumbs_1.db` and a
-/// duplicate dotfile `.DS_Store` to `.DS_Store_1`; recognize both shapes.
-/// Callers must confirm a candidate against the listing before treating a
-/// member as renamed: a suffix alone also occurs on ordinary stored members
-/// (`desktop_2026.ini`, a copy of `report_1.txt`).
-fn numeric_duplicate_original_names(name: &str) -> impl Iterator<Item = String> {
-    let mut candidates = Vec::with_capacity(2);
-    if let Some(stripped) = strip_numeric_duplicate_suffix(name) {
-        candidates.push(stripped.to_string());
-    }
-    let path = Path::new(name);
-    if let (Some(stem), Some(extension)) = (
-        path.file_stem().and_then(|stem| stem.to_str()),
-        path.extension().and_then(|extension| extension.to_str()),
-    ) && let Some(original_stem) = strip_numeric_duplicate_suffix(stem)
-    {
-        candidates.push(format!("{original_stem}.{extension}"));
-    }
-    candidates.into_iter()
-}
-
-fn strip_numeric_duplicate_suffix(name: &str) -> Option<&str> {
-    let (head, suffix) = name.rsplit_once('_')?;
-    if head.is_empty() || suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some(head)
 }
 
 fn check_archive_limits(
@@ -510,16 +521,25 @@ struct ArchiveListStats {
     total_bytes: u64,
 }
 
-/// A parsed `7z l -slt -ba` listing: the statistics plus the rename-evidence
-/// context for the post-extraction filter. Listing members are stored names,
-/// so the lowercased leaf names collected here are exactly the evidence that
-/// distinguishes a manufactured `-aou` rename product (original listed,
-/// numbered name not listed) from an ordinary stored numbered member.
+/// A stored (listing) file member in archive order: its full stored path with
+/// separators normalized to `/`, and whether its plain leaf name is desktop
+/// metadata. The order plus the paths are exactly what the `-aou` collision
+/// simulation ([`predict_extracted_metadata`]) needs to associate every
+/// extracted file with the member that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveStoredMember {
+    path: String,
+    is_metadata: bool,
+}
+
+/// A parsed `7z l -slt -ba` listing: the statistics plus the ordered stored
+/// file members that drive the `-aou` extraction simulation for the
+/// post-extraction filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ArchiveListing {
     stats: ArchiveListStats,
-    /// Lowercased leaf names of all non-directory file members.
-    file_leaf_names: BTreeSet<String>,
+    /// Non-directory file members in archive order (stored paths).
+    file_members: Vec<ArchiveStoredMember>,
 }
 
 /// Entry statistics from `7z l -slt -ba`, used for the pre-extraction bomb
@@ -594,23 +614,11 @@ fn parse_archive_listing(text: &str) -> Result<ArchiveListing, String> {
         blocks.push(current);
     }
 
-    // Rename evidence first: `-aou` renames only on collision with a member
-    // this same archive already extracted into the fresh temp dir, so the
-    // derived original of a manufactured copy must itself be listed. Listing
-    // members are stored names, and rename products never appear among them.
-    let mut file_leaf_names = BTreeSet::new();
-    for block in &blocks {
-        if let Some(member_path) = block.first().and_then(|line| line.strip_prefix("Path = "))
-            && !archive_list_block_is_dir(block)
-        {
-            let leaf = member_path
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(member_path);
-            file_leaf_names.insert(leaf.to_ascii_lowercase());
-        }
-    }
-
+    // Members are collected in archive order: the `-aou` collision simulation
+    // replays exactly this sequence (rename products never appear in a
+    // listing, and a rename target is decided by what earlier members already
+    // extracted into the fresh temp dir).
+    let mut file_members = Vec::new();
     let mut entries = 0_usize;
     let mut file_entries = 0_usize;
     let mut metadata_file_entries = 0_usize;
@@ -635,9 +643,14 @@ fn parse_archive_listing(text: &str) -> Result<ArchiveListing, String> {
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or(member_path);
-        if is_archive_metadata_leaf_name(member_leaf) {
+        let is_metadata = is_archive_metadata_leaf_name(member_leaf);
+        if is_metadata {
             metadata_file_entries += 1;
         }
+        file_members.push(ArchiveStoredMember {
+            path: member_path.replace('\\', "/"),
+            is_metadata,
+        });
         if let Some(value) = block
             .iter()
             .rev()
@@ -673,7 +686,7 @@ fn parse_archive_listing(text: &str) -> Result<ArchiveListing, String> {
             metadata_file_entries,
             total_bytes,
         },
-        file_leaf_names,
+        file_members,
     })
 }
 
@@ -1051,92 +1064,179 @@ mod tests {
         assert_eq!(stats.file_entries, 6, "{stats:?}");
         assert_eq!(stats.metadata_file_entries, 1, "{stats:?}");
         assert_eq!(stats.total_bytes, 26, "{stats:?}");
-        for leaf in [
-            "report.txt",
-            ".ds_store",
-            ".ds_store_1",
-            "thumbs_1.db",
-            "desktop_2026.ini",
-            "real.txt",
-        ] {
-            assert!(
-                parsed.file_leaf_names.contains(leaf),
-                "rename evidence must cover {leaf}: {parsed:?}"
-            );
+        let members = &parsed.file_members;
+        assert_eq!(members.len(), 6, "{parsed:?}");
+        let expected_order = [
+            ("report.txt", false),
+            (".DS_Store", true),
+            (".DS_Store_1", false),
+            ("Thumbs_1.db", false),
+            ("desktop_2026.ini", false),
+            ("__MACOSX/real.txt", false),
+        ];
+        for (member, (path, is_metadata)) in members.iter().zip(expected_order) {
+            assert_eq!(member.path, path, "{parsed:?}");
+            assert_eq!(member.is_metadata, is_metadata, "{parsed:?}");
         }
     }
 
-    #[test]
-    fn archive_metadata_member_names_are_recognized() {
-        // Plain metadata leaves need no listing evidence.
-        let no_listing = BTreeSet::new();
-        for path in [
-            ".DS_Store",
-            "sub/.DS_Store",
-            "__MACOSX/._doc.docx",
-            "sub/._notes.txt",
-            "Thumbs.db",
-            "sub/DESKTOP.INI",
-            "__MACOSX/._report_1.txt",
-        ] {
-            assert!(is_archive_metadata_member_name(path, &no_listing), "{path}");
-        }
-        // A `_<digits>` name is a manufactured `-aou` rename product only
-        // when the derived original is a listed member and the numbered name
-        // itself is not: stored numbered members are ordinary files and must
-        // never be dropped as metadata (P2 regression pin).
-        let listed = BTreeSet::from([
-            ".ds_store".to_string(),
-            "thumbs.db".to_string(),
-            "desktop.ini".to_string(),
-        ]);
-        for path in [
-            ".DS_Store_1",
-            "sub/.DS_Store_2",
-            "Thumbs_1.db",
-            "sub/Thumbs_12.db",
-            "desktop_1.ini",
-            "sub/DESKTOP_2.INI",
-        ] {
-            assert!(is_archive_metadata_member_name(path, &listed), "{path}");
-            assert!(
-                !is_archive_metadata_member_name(path, &no_listing),
-                "without the original member in the listing, {path} is an ordinary file"
-            );
-        }
-        // Even with the original metadata name listed alongside, a numbered
-        // member that the archive itself stores keeps its content; only the
-        // unlisted on-disk copy shape (duplicate `desktop.ini` renamed by
-        // `-aou`) is dropped.
-        let listed_with_stored_numbered =
-            BTreeSet::from(["desktop.ini".to_string(), "desktop_2026.ini".to_string()]);
-        assert!(!is_archive_metadata_member_name(
-            "desktop_2026.ini",
-            &listed_with_stored_numbered
-        ));
-        assert!(is_archive_metadata_member_name(
-            "desktop_1.ini",
-            &listed_with_stored_numbered
-        ));
+    fn stored_members(paths: &[(&str, bool)]) -> Vec<ArchiveStoredMember> {
+        paths
+            .iter()
+            .map(|(path, is_metadata)| ArchiveStoredMember {
+                path: (*path).to_string(),
+                is_metadata: *is_metadata,
+            })
+            .collect()
+    }
 
-        for path in [
-            "__MACOSX",
-            "__MACOSX/real.txt",
-            "__MACOSX/notes/readme.md",
-            "report.txt",
-            "sub/.._notes.txt",
-            "sub/doc.docx",
-            ".DS_Store.txt",
-            "Thumbs_1.db.txt",
-            "desktop_1.txt",
-            "report_1.txt",
-        ] {
-            assert!(!is_archive_metadata_member_name(path, &listed), "{path}");
-            assert!(
-                !is_archive_metadata_member_name(path, &no_listing),
-                "{path}"
-            );
-        }
+    /// The `-aou` association model keeps ordinary stored members' content
+    /// and drops only the extracted copies of stored metadata members —
+    /// including the cross-directory and re-rename shapes a leaf-name
+    /// heuristic cannot resolve (P2 regression pins).
+    #[test]
+    fn archive_extraction_association_tracks_directory_and_collision_order() {
+        // Cross-directory: duplicate `A/desktop.ini` generates `A/desktop_1.ini`
+        // (still metadata), while the independently stored `B/desktop_1.ini`
+        // keeps its own name and its ordinary content.
+        let cross_directory = predict_extracted_metadata(&stored_members(&[
+            ("A/desktop.ini", true),
+            ("A/desktop.ini", true),
+            ("B/desktop_1.ini", false),
+        ]));
+        assert_eq!(
+            cross_directory
+                .get("a/desktop.ini")
+                .copied()
+                .unwrap_or(false),
+            true
+        );
+        assert_eq!(
+            cross_directory
+                .get("a/desktop_1.ini")
+                .copied()
+                .unwrap_or(false),
+            true,
+            "the generated copy of A's metadata must stay associated with metadata"
+        );
+        assert_eq!(
+            cross_directory
+                .get("b/desktop_1.ini")
+                .copied()
+                .unwrap_or(true),
+            false,
+            "B's stored numbered member must keep its ordinary association"
+        );
+        assert_eq!(cross_directory.len(), 3, "{cross_directory:?}");
+
+        // Same directory: a stored `desktop_1.ini` that collides with the
+        // generated copy is itself renamed to `desktop_1_1.ini` — its
+        // ordinary content must survive under the renamed path, and the
+        // generated `desktop_1.ini` stays droppable metadata.
+        let re_renamed = predict_extracted_metadata(&stored_members(&[
+            ("desktop.ini", true),
+            ("desktop.ini", true),
+            ("desktop_1.ini", false),
+        ]));
+        assert_eq!(re_renamed.get("desktop.ini").copied(), Some(true));
+        assert_eq!(
+            re_renamed.get("desktop_1.ini").copied(),
+            Some(true),
+            "the second stored desktop.ini extracts as the generated desktop_1.ini"
+        );
+        assert_eq!(
+            re_renamed.get("desktop_1_1.ini").copied(),
+            Some(false),
+            "the stored desktop_1.ini is collision-renamed to desktop_1_1.ini"
+        );
+        assert_eq!(re_renamed.len(), 3, "{re_renamed:?}");
+
+        // Repeated same-name collisions increment the counter on the
+        // original stem: third `X.txt` extracts as `X_2.txt`.
+        let incremented = predict_extracted_metadata(&stored_members(&[
+            ("X.txt", false),
+            ("X.txt", false),
+            ("X.txt", false),
+        ]));
+        assert_eq!(incremented.len(), 3, "{incremented:?}");
+        assert!(!incremented.contains_key("x_1_1.txt"), "{incremented:?}");
+        assert_eq!(incremented.get("x_2.txt").copied(), Some(false));
+
+        // Collision evidence is order-dependent: a stored `X_1.txt` extracted
+        // BEFORE the `X.txt` duplicates keeps its own name, and the second
+        // duplicate takes `X_2.txt`.
+        let order_inverted = predict_extracted_metadata(&stored_members(&[
+            ("X_1.txt", false),
+            ("X.txt", false),
+            ("X.txt", false),
+        ]));
+        assert_eq!(order_inverted.get("x_1.txt").copied(), Some(false));
+        assert_eq!(order_inverted.get("x_2.txt").copied(), Some(false));
+        assert_eq!(order_inverted.len(), 3, "{order_inverted:?}");
+
+        // Extension-less (leading-dot) names append the counter at the end;
+        // case-differing names collide like identical ones, and the rename
+        // keeps the colliding member's own case.
+        let dotfile = predict_extracted_metadata(&stored_members(&[
+            (".DS_Store", true),
+            (".DS_Store", true),
+        ]));
+        assert_eq!(dotfile.get(".ds_store").copied(), Some(true));
+        assert_eq!(dotfile.get(".ds_store_1").copied(), Some(true));
+
+        let case_collision = predict_extracted_metadata(&stored_members(&[
+            ("A/desktop.ini", true),
+            ("A/DESKTOP.INI", false),
+        ]));
+        assert_eq!(case_collision.get("a/desktop.ini").copied(), Some(true));
+        assert_eq!(
+            case_collision.get("a/desktop_1.ini").copied(),
+            Some(false),
+            "the case-differing member is renamed like an identical one"
+        );
+
+        // Multi-dot names split at the last dot: `report.bak.txt` renames to
+        // `report.bak_1.txt`.
+        let multi_dot = predict_extracted_metadata(&stored_members(&[
+            ("report.bak.txt", false),
+            ("report.bak.txt", false),
+        ]));
+        assert_eq!(multi_dot.get("report.bak_1.txt").copied(), Some(false));
+        assert!(!multi_dot.contains_key("report_1.bak.txt"), "{multi_dot:?}");
+    }
+
+    /// The extracted-file lookup receives the tmpdir-relative path (same as
+    /// the production call site) and is separator/case-insensitive; anything
+    /// the association map does not cover is kept (conservative direction: a
+    /// kept junk member only trips the count cross-check, a wrongly dropped
+    /// member would silently lose content).
+    #[test]
+    fn extracted_metadata_copy_lookup_is_normalized_and_conservative() {
+        let association = predict_extracted_metadata(&stored_members(&[
+            ("A/desktop.ini", true),
+            ("A/desktop.ini", true),
+            ("B/desktop_1.ini", false),
+        ]));
+        assert!(is_extracted_metadata_copy(
+            Path::new("A/desktop.ini"),
+            &association
+        ));
+        assert!(is_extracted_metadata_copy(
+            Path::new("a/DESKTOP.INI"),
+            &association
+        ));
+        assert!(
+            is_extracted_metadata_copy(Path::new("A\\desktop.ini"), &association),
+            "Windows separators must normalize to the listing's slash form"
+        );
+        assert!(!is_extracted_metadata_copy(
+            Path::new("B/desktop_1.ini"),
+            &association
+        ));
+        assert!(
+            !is_extracted_metadata_copy(Path::new("unlisted/extra.txt"), &association),
+            "a path outside the association model must never be dropped"
+        );
     }
 
     #[test]
@@ -2110,6 +2210,118 @@ mod tests {
             assert!(
                 !markdown.contains(junk),
                 "duplicate metadata must stay skipped: {junk}\n{markdown}"
+            );
+        }
+    }
+
+    /// P2 regression (round-6 review): duplicate `A/desktop.ini` entries make
+    /// 7z generate `A/desktop_1.ini`, while directory B independently stores
+    /// an ordinary `B/desktop_1.ini`. A leaf-name-only filter keeps A's
+    /// generated copy because B's name is listed, leaking metadata and
+    /// flagging two collected files against one expected. The extracted-path
+    /// association must drop A's copy and deliver exactly B's stored member.
+    #[test]
+    fn cross_directory_numbered_member_is_not_masked_by_metadata_copy_end_to_end() {
+        if skip_unless_sevenzip() {
+            return;
+        }
+        let python = crate::platform::paths::python_command();
+        if !crate::platform::os::command_exists(&python) {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-cross-dir-numbered-test");
+        let zip = sandbox.0.join("cross-dir.zip");
+        let script = concat!(
+            "import sys, zipfile\n",
+            "with zipfile.ZipFile(sys.argv[1], 'w') as z:\n",
+            "    z.writestr('A/desktop.ini', 'junk ini one')\n",
+            "    z.writestr('A/desktop.ini', 'junk ini two')\n",
+            "    z.writestr('B/desktop_1.ini', 'stored B numbered body')\n"
+        );
+        let out = std::process::Command::new(&python)
+            .arg("-c")
+            .arg(script)
+            .arg(&zip)
+            .output()
+            .expect("start Python to create cross-directory numbered zip");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let result = ingest_test_archive(&zip);
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.unwrap();
+        assert!(
+            markdown.contains("stored B numbered body"),
+            "the stored B member must keep its content: {markdown}"
+        );
+        assert!(markdown.contains("含 1 个文件"), "{markdown}");
+        for junk in ["junk ini one", "junk ini two", "A/desktop_1.ini"] {
+            assert!(
+                !markdown.contains(junk),
+                "A's generated metadata copy must stay dropped: {junk}\n{markdown}"
+            );
+        }
+    }
+
+    /// P2 regression (round-6 review): a stored `desktop_1.ini` that collides
+    /// with the generated copy of duplicate `desktop.ini` entries is itself
+    /// renamed to `desktop_1_1.ini`. The old leaf-name filter dropped it
+    /// (its name derived to listed metadata) while keeping the generated
+    /// junk copy — counts agreed and the ordinary content was silently lost.
+    /// The association model must keep the stored member's content and drop
+    /// the metadata copies.
+    #[test]
+    fn stored_numbered_member_survives_collision_re_rename_end_to_end() {
+        if skip_unless_sevenzip() {
+            return;
+        }
+        let python = crate::platform::paths::python_command();
+        if !crate::platform::os::command_exists(&python) {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-re-rename-numbered-test");
+        let zip = sandbox.0.join("re-rename.zip");
+        let script = concat!(
+            "import sys, zipfile\n",
+            "with zipfile.ZipFile(sys.argv[1], 'w') as z:\n",
+            "    z.writestr('desktop.ini', 'junk ini one')\n",
+            "    z.writestr('desktop.ini', 'junk ini two')\n",
+            "    z.writestr('desktop_1.ini', 'stored numbered body')\n"
+        );
+        let out = std::process::Command::new(&python)
+            .arg("-c")
+            .arg(script)
+            .arg(&zip)
+            .output()
+            .expect("start Python to create re-rename zip");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let result = ingest_test_archive(&zip);
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.unwrap();
+        assert!(
+            markdown.contains("stored numbered body"),
+            "the collision-renamed stored member must keep its content: {markdown}"
+        );
+        assert!(markdown.contains("含 1 个文件"), "{markdown}");
+        for junk in [
+            "junk ini one",
+            "junk ini two",
+            "desktop_1.ini",
+            "desktop.ini",
+        ] {
+            assert!(
+                !markdown.contains(junk),
+                "metadata copies must stay dropped: {junk}\n{markdown}"
             );
         }
     }

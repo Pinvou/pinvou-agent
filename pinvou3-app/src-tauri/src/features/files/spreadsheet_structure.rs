@@ -21,13 +21,14 @@ const MAX_XML_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 pub(super) const MAX_FORMULA_SPAN_CELLS: u64 = 4 * 1024 * 1024;
 
 /// 上限单个工作表值格张成面积（携带值的最小外接矩形，不只是公式格）。
-/// calamine 的 `worksheet_range` 按**非空**值格 `r` 属性极值把 `Range<Data>`
-/// 物化成稠密网格（Empty 格在 `from_sparse` 前被丢弃）：两个携带值/内联字符串
-/// 的对角值格即可触发远超需求的一次性分配。4 MiB 格 ≈ Data 枚举 24-32 字节
-/// × 4M ≈ 96-128 MiB 的稠密 Range 内存上界，与 MAX_FORMULA_SPAN_CELLS 同阶；
-/// calamine 自带的 MAX_CELLS(1e8) 上界 ≈ 2.4-3.2 GiB，先行预扫把窗口收紧到
-/// 与公式守卫同阶。残余：XLS/ODS 在 calamine 打开时即构建稠密网格（且 ODS
-/// 去重进 BTreeMap），预扫触不到它们，只能依赖 calamine 自带的打开期上限。
+/// calamine 的 `worksheet_range` 把**非空**值格 `r` 属性的最小外接矩形
+/// 物化成稠密网格（Empty 格在 `from_sparse` 前被丢弃，`sparse_bounds` 取
+/// min/max 两角）：两个携带值/内联字符串的对角值格即可触发远超需求的一次性
+/// 分配。4 MiB 格 ≈ Data 枚举 24-32 字节 × 4M ≈ 96-128 MiB 的稠密 Range
+/// 内存上界，与 MAX_FORMULA_SPAN_CELLS 同阶；calamine 自带的
+/// MAX_CELLS(1e8) 上界 ≈ 2.4-3.2 GiB，先行预扫把窗口收紧到与公式守卫同阶。
+/// 残余：XLS/ODS 在 calamine 打开时即构建稠密网格（且 ODS 去重进
+/// BTreeMap），预扫触不到它们，只能依赖 calamine 自带的打开期上限。
 pub(super) const MAX_VALUE_SPAN_CELLS: u64 = 4 * 1024 * 1024;
 
 /// 单个工作表预扫出的两套跨度 `(rows, cols)`：`formula` 是公式格张成（守卫
@@ -232,20 +233,24 @@ fn workbook_base_folder<R: Read + Seek>(
 }
 
 /// 工作表内两套单元格跨度：`(公式格跨度, 值格跨度)`，均为 `(rows, cols)`。
-/// 公式格跨度取自带 `r` 属性且含 `<f>` 子元素的单元格极值；值格跨度取所有
-/// **携带值**（`<v>` 缓存值或 `<is>` 内联字符串）单元格的极值——与 calamine
-/// 值路径的稠密物化张成同源：`worksheet_range` 在 `from_sparse` 前丢弃
-/// `DataRef::Empty` 单元格（自闭合纯样式格 `<c r="C2" s="1"/>`、只有公式
-/// 没有缓存值的格），它们不参与张成，预扫也必须同样排除，否则合法的宽表
-/// 会被误拦。无 `r` 属性的单元格在 calamine 中按顺序递推定位，跨度受 XML
-/// 条目体积约束，无需纳入守卫。
+/// 两套跨度都取**最小外接矩形**（携带格 min/max 两角张成）：公式格取自带
+/// `r` 属性且含 `<f>` 子元素的单元格；值格取所有**携带值**（`<v>` 缓存值或
+/// `<is>` 内联字符串）单元格——与 calamine 稠密物化张成同源：`from_sparse`
+/// 经 `sparse_bounds` 取 min/max 两角，`fill_sparse` 分配
+/// `(max-min+1)²` 的网格（`worksheet_range` 还会在 `from_sparse` 前丢弃
+/// `DataRef::Empty` 单元格——自闭合纯样式格 `<c r="C2" s="1"/>`、只有公式
+/// 没有缓存值的格，它们不参与张成，预扫也必须同样排除，否则合法的宽表
+/// 会被误拦）。按 `max+1`（从 A1 原点起算）计会把前导空行/空列错误计入
+/// 跨度：A1 之外仅一格值的表（如 AZ85000）实际只物化 1×1，原点计法却报出
+/// 数百万格、把合法表整表拦下。无 `r` 属性的单元格在 calamine 中按顺序
+/// 递推定位，跨度受 XML 条目体积约束，无需纳入守卫。
 fn cell_spans(xml: &str) -> ((u64, u64), (u64, u64)) {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
-    let mut formula_max_row = 0u64;
-    let mut formula_max_col = 0u64;
-    let mut cell_max_row = 0u64;
-    let mut cell_max_col = 0u64;
+    // `(min_row, min_col, max_row, max_col)`；无携带格时保持 None（跨度按
+    // 空表占位 `(1, 1)` 计，绝不超过上限）。
+    let mut formula_bounds: Option<(u64, u64, u64, u64)> = None;
+    let mut cell_bounds: Option<(u64, u64, u64, u64)> = None;
     let mut current_cell: Option<(u64, u64)> = None;
     let mut current_cell_has_value = false;
     let mut formula_cell: Option<(u64, u64)> = None;
@@ -268,12 +273,10 @@ fn cell_spans(xml: &str) -> ((u64, u64), (u64, u64)) {
             },
             Ok(Event::End(element)) if element.local_name().as_ref() == "c" => {
                 if current_cell_has_value && let Some((row, col)) = current_cell {
-                    cell_max_row = cell_max_row.max(row);
-                    cell_max_col = cell_max_col.max(col);
+                    cell_bounds = extend_bounds(cell_bounds, row, col);
                 }
                 if let Some((row, col)) = formula_cell.take() {
-                    formula_max_row = formula_max_row.max(row);
-                    formula_max_col = formula_max_col.max(col);
+                    formula_bounds = extend_bounds(formula_bounds, row, col);
                 }
                 current_cell = None;
             }
@@ -282,16 +285,35 @@ fn cell_spans(xml: &str) -> ((u64, u64), (u64, u64)) {
             _ => {}
         }
     }
-    (
-        (
-            formula_max_row.saturating_add(1),
-            formula_max_col.saturating_add(1),
+    (bounding_span(formula_bounds), bounding_span(cell_bounds))
+}
+
+fn extend_bounds(
+    bounds: Option<(u64, u64, u64, u64)>,
+    row: u64,
+    col: u64,
+) -> Option<(u64, u64, u64, u64)> {
+    Some(match bounds {
+        None => (row, col, row, col),
+        Some((min_row, min_col, max_row, max_col)) => (
+            min_row.min(row),
+            min_col.min(col),
+            max_row.max(row),
+            max_col.max(col),
         ),
-        (
-            cell_max_row.saturating_add(1),
-            cell_max_col.saturating_add(1),
+    })
+}
+
+/// calamine 将要物化的稠密网格张成：`from_sparse` 的外接矩形
+/// `(max - min + 1)²`。空表占位 `(1, 1)`，绝不触发上限。
+fn bounding_span(bounds: Option<(u64, u64, u64, u64)>) -> (u64, u64) {
+    match bounds {
+        Some((min_row, min_col, max_row, max_col)) => (
+            max_row.saturating_sub(min_row).saturating_add(1),
+            max_col.saturating_sub(min_col).saturating_add(1),
         ),
-    )
+        None => (1, 1),
+    }
 }
 
 /// A1 风格引用 → 零基 `(row, col)`；畸形输入返回 `None`。
@@ -1025,6 +1047,37 @@ pub(super) fn mixed_healthy_and_oversized_value_span_fixture() -> Vec<u8> {
     ])
 }
 
+/// 混合工作簿：`Data` 表仅 A1 一颗值格，`Offset` 表仅在远端偏移位置
+/// （E1000000）一颗值格。按 A1 原点计跨度会把后者报成 1_000_000 行 × 5 列
+/// = 5,000,000 格、越过 4 MiB 值跨度帽（round-6 复审 P2）；外接矩形计法下
+/// 两张表都只物化 1×1，值照常抽取。
+#[cfg(test)]
+pub(super) fn mixed_a1_and_offset_single_value_fixture() -> Vec<u8> {
+    xlsx_fixture(&[
+        ("[Content_Types].xml", TEST_CONTENT_TYPES),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Offset" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>anchor value</t></is></c></row></sheetData></worksheet>"#,
+        ),
+        (
+            "xl/worksheets/sheet2.xml",
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1000000"><c r="E1000000" t="inlineStr"><is><t>offset value</t></is></c></row></sheetData></worksheet>"#,
+        ),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1087,12 +1140,13 @@ mod tests {
     #[test]
     fn formula_span_limits_track_formula_cells_only() {
         let limits = xlsx_sheet_span_limits(&synthetic_xlsx_fixture()).unwrap();
-        // 只有 D3/D4 带公式；值格 A1/C2 不参与公式张成。
+        // 只有 D3/D4 带公式，外接矩形 2 行 × 1 列；值格 A1/D3/D4 的张成
+        // 覆盖 A1..D4。
         assert_eq!(
             limits.get("Map"),
             Some(&SheetSpans {
-                formula: (4, 4),
-                // 全部单元格（含自闭合的 C2）的最小外接矩形。
+                formula: (2, 1),
+                // 携带值格（A1/D3/D4）的最小外接矩形。
                 cells: (4, 4),
             })
         );
@@ -1132,7 +1186,9 @@ mod tests {
         assert_eq!(
             limits.get("Base"),
             Some(&SheetSpans {
-                formula: (2, 2),
+                // 唯一公式格 B2 的外接矩形 1×1。
+                formula: (1, 1),
+                // 值格 A1+B2 张成 2×2。
                 cells: (2, 2),
             })
         );
@@ -1240,7 +1296,8 @@ mod tests {
         assert_eq!(
             limits.get("Base"),
             Some(&SheetSpans {
-                formula: (2, 2),
+                // 唯一公式格 B2 的外接矩形 1×1。
+                formula: (1, 1),
                 // B2 只有公式没有缓存值：值路径张成只剩占位 (1,1)。
                 cells: (1, 1),
             })
@@ -1300,6 +1357,38 @@ mod tests {
         let limits = xlsx_sheet_span_limits(&over_cap).unwrap();
         let spans = limits.get("Wide").expect("over-cap sheet resolved");
         assert!(spans.cells.0.saturating_mul(spans.cells.1) > MAX_VALUE_SPAN_CELLS);
+    }
+
+    /// 预扫跨度必须与 calamine 的 `from_sparse` 物化张成同源（外接矩形，
+    /// `sparse_bounds` 取 min/max 两角）：仅一颗远端偏移值格的表实际只物化
+    /// 1×1，按 `max+1` 原点计会把前导空行/空列错误计入跨度，越过 4 MiB 值
+    /// 跨度帽、把合法表整表拦下（round-6 复审 P2）。
+    #[test]
+    fn value_span_uses_value_cell_bounds_not_the_origin() {
+        let bytes = mixed_a1_and_offset_single_value_fixture();
+        let limits = xlsx_sheet_span_limits(&bytes).unwrap();
+        assert_eq!(
+            limits.get("Data"),
+            Some(&SheetSpans {
+                formula: (1, 1),
+                cells: (1, 1),
+            })
+        );
+        assert_eq!(
+            limits.get("Offset"),
+            Some(&SheetSpans {
+                formula: (1, 1),
+                // 旧的原点计法在这里报 (1_000_000, 5) = 5,000,000 格。
+                cells: (1, 1),
+            })
+        );
+        for name in ["Data", "Offset"] {
+            let spans = &limits[name];
+            assert!(
+                spans.cells.0.saturating_mul(spans.cells.1) <= MAX_VALUE_SPAN_CELLS,
+                "{name} must stay inside the allocation cap: {spans:?}"
+            );
+        }
     }
 
     /// 重复工作表名：calamine 对 `worksheet_range/worksheet_formula` 按名字

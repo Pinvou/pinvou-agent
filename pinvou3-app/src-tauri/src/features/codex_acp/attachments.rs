@@ -574,9 +574,13 @@ mod tests {
         let clean = attachment(&path, "text", Some("# clean"), 10);
 
         // No embedded_context capability.
-        let prepared =
-            prepare_codex_prompt("", &[clean.clone()], &[], &PromptCapabilities::default())
-                .unwrap();
+        let prepared = prepare_codex_prompt(
+            "",
+            std::slice::from_ref(&clean),
+            &[],
+            &PromptCapabilities::default(),
+        )
+        .unwrap();
         assert_eq!(prepared.blocks.len(), 1, "{:?}", prepared.blocks);
         assert!(matches!(prepared.blocks[0], ContentBlock::ResourceLink(_)));
 
