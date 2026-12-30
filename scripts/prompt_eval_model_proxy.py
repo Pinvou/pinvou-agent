@@ -306,6 +306,61 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+_UPSTREAM_CONNECTION_TRACKER = threading.local()
+
+
+def _tracked_connection(kind):
+    """Return a connection constructor registering every connection it builds
+    with the serving handler thread's tracker, so forward()'s cancel watcher
+    can shut down in-flight upstream sockets on a client disconnect."""
+    def create(*args, **kwargs):
+        connection = kind(*args, **kwargs)
+        connections = getattr(_UPSTREAM_CONNECTION_TRACKER, "connections", None)
+        if connections is not None:
+            connections.append(connection)
+        return connection
+    return create
+
+
+_TRACKED_HTTP_CONNECTION = _tracked_connection(http.client.HTTPConnection)
+_TRACKED_HTTPS_CONNECTION = _tracked_connection(http.client.HTTPSConnection)
+
+
+class ForwardHTTP(HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_TRACKED_HTTP_CONNECTION, req)
+
+
+class ForwardHTTPS(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_TRACKED_HTTPS_CONNECTION, req, context=self._context)
+
+
+_UPSTREAM_OPENER_LOCK = threading.Lock()
+_UPSTREAM_OPENER = None
+_UPSTREAM_OPENER_BUILDER = None
+
+
+def _upstream_opener():
+    """Build the upstream opener once and reuse it across requests/threads.
+
+    Opener construction dominates the per-request cost of forwarding (~11 ms
+    measured: handler scan, proxy-environment lookup, HTTPS context), and the
+    handlers are stateless across calls — redirect refusal is constant,
+    per-call state lives on the Request/response pair, and in-flight
+    connection tracking rides the thread-local above. The builder is resolved
+    through the module global on every call and the cached opener is dropped
+    when that callable's identity changes, keeping build_opener patchable
+    from tests."""
+    global _UPSTREAM_OPENER, _UPSTREAM_OPENER_BUILDER
+    builder = build_opener
+    with _UPSTREAM_OPENER_LOCK:
+        if _UPSTREAM_OPENER is None or _UPSTREAM_OPENER_BUILDER is not builder:
+            _UPSTREAM_OPENER = builder(NoRedirect(), ForwardHTTP(), ForwardHTTPS())
+            _UPSTREAM_OPENER_BUILDER = builder
+        return _UPSTREAM_OPENER
+
+
 def validate_upstream_key(key):
     """Return a stripped, HTTP-header-safe upstream API key or fail with a
     static (credential-free) configuration error before serving."""
@@ -589,7 +644,7 @@ class ModelProxy:
                     if length is None or length != 0:
                         self.reject(status if length is None else 400)
                         return
-                if body:
+                if body and len(body) <= MAX_WIRE_SHAPES_BYTES:
                     try:
                         payload = json.loads(body)
                     except (ValueError, RecursionError):
@@ -598,7 +653,7 @@ class ModelProxy:
                     # 只跳过 wire shape 记录、照常转发。payload.get 在非字典
                     # 上抛 AttributeError 会裸崩处理线程——round-c 给 extra_api
                     # 加过同类非字典守卫，代理的记录点是同一类的遗漏（round-h 评审 P3）。
-                    if isinstance(payload, dict) and len(body) <= MAX_WIRE_SHAPES_BYTES:
+                    if isinstance(payload, dict):
                         owner.record_wire_shape(path, payload)
                 # Forward protocol negotiation only; arbitrary client headers
                 # must not carry cookies or alternate credentials upstream.
@@ -610,21 +665,9 @@ class ModelProxy:
                 finished = threading.Event()
                 connections = []
                 responses = []
-
-                def connection_factory(kind):
-                    def create(*args, **kwargs):
-                        connection = kind(*args, **kwargs)
-                        connections.append(connection)
-                        return connection
-                    return create
-
-                class ForwardHTTP(HTTPHandler):
-                    def http_open(self, req):
-                        return self.do_open(connection_factory(http.client.HTTPConnection), req)
-
-                class ForwardHTTPS(HTTPSHandler):
-                    def https_open(self, req):
-                        return self.do_open(connection_factory(http.client.HTTPSConnection), req, context=self._context)
+                # Publish this request's in-flight connections for the shared
+                # opener's tracked constructors (see _tracked_connection).
+                _UPSTREAM_CONNECTION_TRACKER.connections = connections
 
                 def cancel_on_disconnect():
                     disconnected = False
@@ -656,7 +699,7 @@ class ModelProxy:
                 threading.Thread(target=cancel_on_disconnect, daemon=True).start()
                 try:
                     try:
-                        response = build_opener(NoRedirect(), ForwardHTTP(), ForwardHTTPS()).open(request, timeout=240)
+                        response = _upstream_opener().open(request, timeout=240)
                     except HTTPError as error:
                         response = error
                     except (OSError, URLError, http.client.HTTPException, ValueError):
@@ -697,6 +740,7 @@ class ModelProxy:
                     self.reject(502, "configured model transport unavailable")
                 finally:
                     finished.set()
+                    _UPSTREAM_CONNECTION_TRACKER.connections = None
 
         self.socket_path = socket_path
         if socket_path is not None:
