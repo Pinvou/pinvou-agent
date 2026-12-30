@@ -275,3 +275,45 @@ for (const lane of ['web', 'tauriMain']) {
       `${cluster} reconcile retains child wait still open in timeline`);
   }
 }
+
+// Closed-notice reopen guard (live upsert no-match path): across hydration the
+// item layer loses an episode's finality (hidden recovered/interrupted items are
+// not preserved), so a stale/replayed op-bearing waiting receipt for a lineage
+// the authoritative timeline already settled must not re-open as a visible card
+// when the caller supplies the merged timeline (or a precomputed analysis).
+// Mirrors the hydrate-boundary ordering probe: waiting op a1 -> Completed ->
+// fetched interrupted a4 -> late live waiting a4.
+{
+  const tReopen = Date.now() - 120_000;
+  const reopenReceipt = (state, attempt) => ({
+    state, attempt, max_attempts: 10, next_retry_at_ms: tReopen + 120_000, operation_id: 'reopen-op',
+  });
+  const closedLineage = [
+    { event: 'user_start', turn_id: 'turn-reopen', timestamp: tReopen },
+    { event: 'model_recovery', turn_id: 'turn-reopen', timestamp: tReopen + 1, model_recovery: reopenReceipt('waiting', 1) },
+    { event: 'assistant_done', turn_id: 'turn-reopen', timestamp: tReopen + 2, status: 'Completed' },
+    { event: 'model_recovery', turn_id: 'turn-reopen', timestamp: tReopen + 3, model_recovery: reopenReceipt('interrupted', 4) },
+  ];
+  const lateWait = reopenReceipt('waiting', 4);
+  assert.equal(isRecoveryNoticeClosedInTimeline(lateWait, closedLineage, null), true,
+    'precondition: the analyzer already marks the late same-op wait closed');
+  const upsert = (receipt, timeline) => {
+    const created = [];
+    upsertRecoveryNotice(receipt, [], (text, meta) => created.push({ text, ...meta }), 'en', null, timeline);
+    return created;
+  };
+  const reopened = upsert(lateWait, closedLineage);
+  assert.equal(reopened.length, 0, 'a closed lineage must not re-open as a visible card');
+
+  // Fail-open controls: a brand-new lineage and a precomputed analysis must
+  // keep creating; the historical 5-argument call shape (closure timeline not
+  // supplied) stays byte-for-byte compatible with the current callers.
+  const freshOp = { ...lateWait, operation_id: 'fresh-open-op' };
+  assert.equal(upsert(freshOp, closedLineage).length, 1, 'new lineages stay fail-open under the closure consult');
+  assert.equal(upsert(lateWait, analyzeRecoveryTimeline(closedLineage)).length, 0,
+    'a precomputed analysis works the same as the raw timeline');
+  const noClosureCreated = [];
+  upsertRecoveryNotice(lateWait, [], (text, meta) => noClosureCreated.push({ text, ...meta }), 'en');
+  assert.equal(noClosureCreated.length, 1,
+    'without closure info the upsert keeps its legacy create behavior (current caller shape)');
+}

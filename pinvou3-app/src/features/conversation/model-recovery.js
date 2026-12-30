@@ -855,7 +855,7 @@ function shouldSkipExistingUpsert(existing, receipt) {
   return false;
 }
 
-export function upsertRecoveryNotice(receipt, items, addItem, language, owningTurnId = null) {
+export function upsertRecoveryNotice(receipt, items, addItem, language, owningTurnId = null, closureTimelineOrAnalysis = null) {
   const text = recoveryNotice(receipt, language);
   if (text === null) return false;
   const list = Array.isArray(items) ? items : [];
@@ -901,6 +901,21 @@ export function upsertRecoveryNotice(receipt, items, addItem, language, owningTu
       existing.recoveryTurnId = scopeTurn;
     }
   } else {
+    // Closed-lineage reopen guard: across hydration the item layer loses an
+    // episode's finality (hidden recovered/interrupted items are not
+    // preserved), so a stale/replayed op-bearing waiting receipt for a
+    // lineage the authoritative timeline already settled would re-open as a
+    // visible card the timeline contradicts. When the caller supplies the
+    // merged timeline (or a precomputed analysis), consult the shared closure
+    // analyzer before creating a brand-new card. Waiting receipts only: a
+    // non-waiting receipt is itself closure evidence (the live lane appends
+    // its own row to the same timeline before this call), and op-less
+    // verdicts (turn-terminated / agent tombstone) are unreliable for live
+    // receipts in the disk-lag window, so both stay fail-open here.
+    if (receipt.state === 'waiting' && operationId && closureTimelineOrAnalysis
+        && isRecoveryNoticeClosedInTimeline(receipt, closureTimelineOrAnalysis, scopeTurn)) {
+      return true;
+    }
     const meta = { modelRecovery: receipt, turnErrorNotice: true };
     if (scopeTurn) meta.recoveryTurnId = scopeTurn;
     addItem(text, meta);
