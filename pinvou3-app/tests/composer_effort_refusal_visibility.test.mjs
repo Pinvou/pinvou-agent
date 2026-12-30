@@ -42,11 +42,17 @@ const codexViewPath = path.join(appRoot, 'src', 'features', 'codex', 'CodexAcpVi
 
 // The refusal copy the composer catch stores comes straight from the shipped
 // dictionaries (the [refusal:<code>] token selects modelSaveRefusals copy;
-// the quarantine code is the one whose recovery refresh mutates the list,
-// so it is the code that can delete the banner's old render home).
+// the quarantine and removed-record codes are the two whose recovery refresh
+// mutates the list, so they are the codes that can delete the banner's old
+// render home).
 const t = dict.en;
 const REFUSAL_COPY = t.uiSettingsDetail.modelSaveRefusals.settings_read_quarantined;
 assert.ok(typeof REFUSAL_COPY === 'string' && REFUSAL_COPY.length > 40, 'the shipped quarantine refusal copy must be reachable for the fixture assertions');
+// Round-6 review P2: the removed-record refusal now rides the same bridge
+// recovery refresh (both host lanes reload the list on that token too), so
+// its copy must survive the same list mutations this suite pins.
+const REMOVED_REFUSAL_COPY = t.uiSettingsDetail.modelSaveRefusals.record_removed_during_edit;
+assert.ok(typeof REMOVED_REFUSAL_COPY === 'string' && REMOVED_REFUSAL_COPY.length > 40, 'the shipped removed-record refusal copy must be reachable for the fixture assertions');
 
 // Static i18n imports must run BEFORE globalThis.window exists: the
 // memory-refusal UMD attaches to `window` when present and the .mjs surface
@@ -265,6 +271,20 @@ test('the effort-save refusal banner stays visible across the model-list refresh
   assert.ok(emptyList.includes('data-testid="composer-effort-save-error"'), 'the banner must survive a refresh that empties the list');
   assert.ok(emptyList.includes(REFUSAL_COPY), 'the localized refusal copy must still render when the refreshed list is empty');
   assert.ok(emptyList.includes(t.modelNonePick), 'the empty-list render keeps the selector trigger so the popover stays anchored');
+
+  // Round-6 review P2: the removed-record refusal now triggers the same
+  // bridge recovery refresh on both host lanes, so its copy rides the same
+  // list mutation (an edit-intent save whose selected id vanished reloads a
+  // list that omits the removed row). The standalone branch must carry the
+  // removed-record guidance through the emptied list identically.
+  const removedEmptyList = renderPostFailure({
+    savedModels: [],
+    selectedId: SELECTED.id,
+    effortSaveError: REMOVED_REFUSAL_COPY,
+  });
+  assert.ok(removedEmptyList.includes('data-testid="composer-effort-save-error"'), 'the removed-record banner must survive the recovery refresh that empties the list');
+  assert.ok(removedEmptyList.includes(REMOVED_REFUSAL_COPY), 'the removed-record refusal copy must still render when the refreshed list is empty');
+  assert.ok(removedEmptyList.includes(t.modelNonePick), 'the empty-list render keeps the selector trigger for the removed-record refusal too');
 });
 
 test('an empty list without a pending refusal keeps hiding the selector', () => {
@@ -287,6 +307,12 @@ function renderNativeMount({ savedModels, selectedId, effortSaveError, open = tr
     [false, noop], // multiAgentRevealing
     [effortSaveError, noop], // set by the localized catch before this render
   ];
+  // The child fixture's stubbed hook reads this global (the shipped slice
+  // destructures the hook result, so an unset global throws on an isolated
+  // run). Initialize it here too — round-6 review P3: relying on an earlier
+  // test's renderPostFailure call to have set it left the native-parent test
+  // unrunnable on its own (a --test-name-pattern run over just that test).
+  globalThis.__PINVOU_FIXTURE_TIER_STATE__ = TIER_STATE;
   globalThis.__PINVOU_FIXTURE_NATIVE_STATE__ = {
     activeId: 'session-1',
     selectedId,
@@ -326,6 +352,20 @@ test('the native Code parent keeps the refusal visible across a degraded recover
   });
   assert.ok(degraded.includes('data-testid="composer-effort-save-error"'), 'the refusal banner must survive the degraded empty recovery list at the parent boundary');
   assert.ok(degraded.includes(REFUSAL_COPY), 'the localized refusal copy must render through the shipped native parent mount');
+
+  // Round-6 review P2: the removed-record refusal rides the same recovery
+  // refresh (both host lanes reload the list on that token), and the
+  // composer's own effort save is an edit-intent save that receives exactly
+  // that refusal when the selected model was removed mid-edit. The refreshed
+  // list omits the removed row, so the parent boundary must carry the
+  // removed-record banner identically.
+  const removedDegraded = renderNativeMount({
+    savedModels: [],
+    selectedId: SELECTED.id,
+    effortSaveError: REMOVED_REFUSAL_COPY,
+  });
+  assert.ok(removedDegraded.includes('data-testid="composer-effort-save-error"'), 'the removed-record banner must survive the removed-refusal recovery refresh at the parent boundary');
+  assert.ok(removedDegraded.includes(REMOVED_REFUSAL_COPY), 'the removed-record refusal copy must render through the shipped native parent mount');
 
   // Unchanged behavior: an empty list without a pending refusal keeps the
   // native parent rendering nothing (the child's own guard hides it).

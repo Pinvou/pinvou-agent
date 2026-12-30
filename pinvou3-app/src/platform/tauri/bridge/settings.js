@@ -122,12 +122,25 @@ function readModelsReadGeneration() { return pinvouSharedtauriSettings().readMod
      // record. Best-effort refresh the model list and settings before
      // rethrowing so the recovery instructions actually work; a failed
      // refresh must never mask the original save refusal.
-     if (String((saveError && saveError.message) || saveError).includes("[refusal:settings_read_quarantined]")) {
+     // Removed-record recovery (PR #1014 round-6 review): the
+     // record_removed_during_edit refusal has the same stale-list shape —
+     // another writer removed the selected record while this editor was
+     // open, the native writer refused the edit, and the display list
+     // still shows the removed row. Reopening the list would then reuse
+     // the stale row (the same edit refuses again) and the duplicate
+     // check would block re-adding the same identity. Refresh models +
+     // settings on that token too, so the authoritative list (which no
+     // longer contains the removed record) backs the copy's edit/re-add
+     // instructions; duplicate protection itself stays untouched.
+     if (
+       String((saveError && saveError.message) || saveError).includes("[refusal:settings_read_quarantined]")
+       || String((saveError && saveError.message) || saveError).includes("[refusal:record_removed_during_edit]")
+     ) {
        try {
          await loadModels();
          await loadSettings();
        } catch (reloadError) {
-         console.warn("[settings] model list refresh after quarantine refusal failed", reloadError);
+         console.warn("[settings] model list refresh after a quarantine or removed-record refusal failed", reloadError);
        }
      }
      throw saveError;

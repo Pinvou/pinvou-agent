@@ -88,6 +88,55 @@ test('saveModel refreshes models and settings after a quarantine refusal, then r
   );
 });
 
+// Removed-record recovery (PR #1014 round-6 review P2): the
+// record_removed_during_edit refusal has the same stale-list shape — another
+// writer removed the selected record mid-edit, the display list still shows
+// the removed row, so the copy's "reopen the model list / edit the current
+// record" instruction would offer the same failing edit and the duplicate
+// check would block re-adding the same identity. The bridge must refresh on
+// that token too, so the authoritative list (which omits the removed record)
+// backs the copy's edit/re-add instructions — and the successful
+// authoritative read must actually publish that list (the stale row leaves
+// the display and the duplicate protection mirror) so re-adding works.
+test('saveModel refreshes models and settings after a removed-record refusal, then rethrows', async () => {
+  const rt = loadSettingsFeature();
+  const rejection = new Error('save_model: [refusal:record_removed_during_edit] the selected model was removed while this editor was open; reopen the model list and edit the current record');
+  // The stale pre-removal world: the display list still shows the record a
+  // concurrent writer already removed.
+  const removedRow = { id: 'm1', model: 'm1', base_url: 'http://127.0.0.1:8000/v1' };
+  const survivorRow = { id: 'm2', model: 'm2', base_url: 'http://127.0.0.1:8001/v1' };
+  rt.state.savedModels = [removedRow, survivorRow];
+  rt.state.lastConfirmedModels = [removedRow, survivorRow];
+  const dSave = rt.defer('save_model');
+  const dList = rt.defer('list_models');
+  const dSettings = rt.defer('get_settings');
+  const pending = rt.api.saveModel({ id: 'm1', model: 'm1', base_url: 'http://127.0.0.1:8000/v1' }, { editIntent: true });
+  dSave.reject(rejection);
+  // The authoritative read (started by the refusal-triggered refresh) omits
+  // the removed record — the same world a later re-add of the identity sees.
+  dList.resolve({ models: [survivorRow], active_model_id: 'm2' });
+  dSettings.resolve({ settings: {} });
+  await assert.rejects(pending, (error) => {
+    assert.equal(error, rejection, 'the original refusal must be rethrown unchanged');
+    return true;
+  });
+  assert.deepEqual(
+    [...rt.calls.invoke],
+    ['save_model', 'list_models', 'get_settings'],
+    'a record_removed_during_edit refusal must refresh the model list and settings before rethrowing so the copy edit/re-add instructions actually work',
+  );
+  assert.deepEqual(
+    rt.state.savedModels,
+    [survivorRow],
+    'the successful authoritative read must publish the current list — the removed row must leave the display list so re-adding its identity is not blocked by the duplicate check',
+  );
+  assert.deepEqual(
+    [...rt.state.lastConfirmedModels],
+    [survivorRow],
+    'the confirmed mirror must be replaced by the authoritative list too (a stale retained row would keep the identity frozen for the form guard)',
+  );
+});
+
 test('saveModel does not refresh the model list on a non-quarantine refusal', async () => {
   const rt = loadSettingsFeature();
   const rejection = new Error('[refusal:duplicate_identity] duplicate model identity');
@@ -101,7 +150,7 @@ test('saveModel does not refresh the model list on a non-quarantine refusal', as
   assert.deepEqual(
     [...rt.calls.invoke],
     ['save_model'],
-    'only the quarantine refusal triggers the recovery refresh; other refusals leave the list alone',
+    'only the quarantine and removed-record refusals trigger the recovery refresh; other refusals leave the list alone',
   );
 });
 
@@ -1678,6 +1727,113 @@ this.result = p;
   });
   assert.equal(freshMirror.introducedMirror, false, 'fresh Add frozen mirror collision with stock row stays exempt');
   assert.equal(freshMirror.duplicateSaved, false, 'fresh Add mirror-only stock collision keeps Save enabled');
+});
+
+test('a successful authoritative read re-opens a removed identity for re-add (round-6 review P2)', () => {
+  // The round-6 review scenario through the shipped SettingsView paths:
+  // a record removed mid-edit keeps its identity reserved by the frozen
+  // mirror (a failed read walks lastConfirmedModels, the display list is
+  // empty — the row is hidden but re-adding stays blocked), and ONLY a
+  // successful authoritative read that omits the removed record refreshes
+  // the mirror so the same identity can be added again. Duplicate
+  // protection itself must stay intact across both passes.
+  const body = extractMirrorEffectBody();
+  const removedRow = { id: 'm1', model: 'demo', base_url: 'http://127.0.0.1:8000/v1', preset: 'openai_compatible' };
+  const survivorRow = { id: 'm2', model: 'survivor', base_url: 'http://127.0.0.1:8001/v1', preset: 'openai_compatible' };
+  const mirrorPasses = runWithPickerLogic(`
+${REGISTRY_SRC}
+const effect = new Function(${JSON.stringify(MIRROR_EFFECT_PARAMS.join(','))}, ${JSON.stringify(body)});
+const removedRow = ${JSON.stringify(removedRow)};
+const survivorRow = ${JSON.stringify(survivorRow)};
+function runMirrorPass(bs, evidence) {
+  const registry = makeRegistry();
+  effect(
+    bs,
+    evidence.models,
+    savedModelKeys,
+    savedIdentityPairs,
+    registry,
+    { models: { readPublishedModelsEvidence: () => evidence } },
+    () => false,
+    () => {},
+    () => {},
+    evidence,
+  );
+  return registry.listedPairs;
+}
+// Pass 1 — the failed recovery read: the display list is empty (the removed
+// row is hidden) while lastConfirmedModels still retains the pre-removal
+// list, so the frozen mirror keeps the identity reserved.
+const frozenPairs = runMirrorPass(
+  { modelsListLoadFailed: true, lastConfirmedModels: [removedRow, survivorRow] },
+  { seq: 2, models: [], failed: true },
+);
+// Pass 2 — the successful authoritative read (the refusal-triggered
+// refresh retried / a later read succeeded) omits the removed record.
+const refreshedPairs = runMirrorPass(
+  { modelsListLoadFailed: false },
+  { seq: 3, models: [survivorRow], failed: false },
+);
+this.result = {
+  frozenIds: frozenPairs.map((pair) => pair.id),
+  frozenPairs,
+  refreshedIds: refreshedPairs.map((pair) => pair.id),
+  refreshedPairs,
+};
+`);
+  assert.deepEqual(
+    [...mirrorPasses.frozenIds].sort((left, right) => left.localeCompare(right)),
+    ['m1', 'm2'],
+    'the failed read must keep the frozen mirror from retracting confirmed identities (duplicate protection stays; the hidden row is still reserved)',
+  );
+  assert.deepEqual(
+    [...mirrorPasses.refreshedIds],
+    ['m2'],
+    'the successful authoritative read must refresh the mirror — the removed identity must leave it so a re-add can proceed',
+  );
+
+  // The form guard over the SAME mirror states: fresh-adding the removed
+  // identity is blocked while the stale identity is frozen, and enabled
+  // again once the authoritative read has refreshed the mirror (the
+  // survivor's pair stays in it and must not collide).
+  const guardStart = settingsViewSource.indexOf('\n      const formKeys = modelDuplicationKeys(');
+  const guardEndMarker = '      const saveBlockedInFlight = inFlightHits(formKeys)';
+  const guardEnd = settingsViewSource.indexOf(guardEndMarker, guardStart);
+  assert.ok(guardStart > 0 && guardEnd > guardStart, 'form identity guard block must stay extractable');
+  const guardSlice = settingsViewSource.slice(guardStart + 1, guardEnd);
+  const runGuard = (opts) => runWithPickerLogic(`
+${REGISTRY_SRC}
+const inFlightModelCreates = makeRegistry();
+inFlightModelCreates.committed = new Set();
+inFlightModelCreates.committedExact = new Set();
+inFlightModelCreates.listedPairs = ${JSON.stringify(opts.mirrorListedPairs || [])};
+const {
+  model, baseUrl, endpointMode, preset, vendor, initial, models, pendingSavedKeys,
+} = ${JSON.stringify(opts)};
+${guardSlice}
+this.result = { duplicateSaved, introducedSaved, introducedMirror };
+`);
+  const formOpts = {
+    model: removedRow.model,
+    baseUrl: removedRow.base_url,
+    endpointMode: '',
+    preset: 'openai_compatible',
+    vendor: '',
+    initial: { model: removedRow.model, base_url: removedRow.base_url, preset: 'openai_compatible' },
+    pendingSavedKeys: [],
+  };
+  const blockedWhileFrozen = runGuard({
+    ...formOpts,
+    models: [],
+    mirrorListedPairs: mirrorPasses.frozenPairs,
+  });
+  assert.equal(blockedWhileFrozen.duplicateSaved, true, 'while the failed read freezes the stale identity the fresh add of the same identity stays blocked (duplicate protection kept)');
+  const reAddAfterRead = runGuard({
+    ...formOpts,
+    models: [survivorRow],
+    mirrorListedPairs: mirrorPasses.refreshedPairs,
+  });
+  assert.equal(reAddAfterRead.duplicateSaved, false, 'after the successful authoritative read refreshed the mirror the same identity can be added again');
 });
 
 test('save refusal helpers: the full renderer localizes and falls back correctly', () => {

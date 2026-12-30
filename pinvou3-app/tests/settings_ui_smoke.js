@@ -80,10 +80,13 @@ for (const source of saveModelBridgeSources) {
   );
   // Round-2 review (item 2): a settings_read_quarantined refusal moves the
   // unparseable settings aside into fresh defaults while the in-memory list
-  // still shows the removed record. Both bridge lanes must recognize exactly
-  // that wire token and best-effort refresh models + settings before
-  // rethrowing the original rejection so the localized reopen/re-add copy
-  // actually works.
+  // still shows the removed record. Round-6 review (P2): the
+  // record_removed_during_edit refusal has the same stale-list shape — the
+  // removed row stays in the display list, the same edit refuses again, and
+  // the duplicate check blocks re-adding the identity. Both bridge lanes
+  // must recognize exactly those two wire tokens and best-effort refresh
+  // models + settings before rethrowing the original rejection so the
+  // localized reopen/re-add copy actually works.
   assert.match(
     source,
     /String\(\(saveError && saveError\.message\) \|\| saveError\)\.includes\("\[refusal:settings_read_quarantined\]"\)/,
@@ -91,8 +94,13 @@ for (const source of saveModelBridgeSources) {
   );
   assert.match(
     source,
+    /String\(\(saveError && saveError\.message\) \|\| saveError\)\.includes\("\[refusal:record_removed_during_edit\]"\)/,
+    'the save_model bridge must also detect the record_removed_during_edit refusal token (round-6 review P2: the stale display row must not block the copy edit/re-add recovery)',
+  );
+  assert.match(
+    source,
     /await loadModels\(\);\s*\n\s*await loadSettings\(\);\s*\n\s*\} catch \(reloadError\) \{[\s\S]{0,300}throw saveError;/,
-    'a quarantine refusal must refresh models and settings best-effort before rethrowing the original save error (a failed refresh must not mask the refusal)',
+    'a quarantine or removed-record refusal must refresh models and settings best-effort before rethrowing the original save error (a failed refresh must not mask the refusal)',
   );
 }
 // Edit-intent migration pins (review P2): every saveModel caller that

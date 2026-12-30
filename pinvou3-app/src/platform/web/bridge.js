@@ -5546,12 +5546,20 @@ function readModelsReadGeneration() { return pinvouSharedweb().readModelsReadGen
      // tauri lane — the localized quarantine copy asks the user to reopen
      // Settings and re-add from the model list, so refresh the models and
      // settings best-effort before rethrowing the original refusal.
-     if (String((saveError && saveError.message) || saveError).includes("[refusal:settings_read_quarantined]")) {
+     // Removed-record recovery (PR #1014 round-6 review): same trigger as
+     // the tauri lane — the record_removed_during_edit refusal leaves the
+     // display list showing the removed row (the same edit refuses again,
+     // and the duplicate check blocks re-adding the identity), so the
+     // authoritative list must be reloaded before the refusal rethrows.
+     if (
+       String((saveError && saveError.message) || saveError).includes("[refusal:settings_read_quarantined]")
+       || String((saveError && saveError.message) || saveError).includes("[refusal:record_removed_during_edit]")
+     ) {
        try {
          await loadModels();
          await loadSettings();
        } catch (reloadError) {
-         console.warn("[settings] model list refresh after quarantine refusal failed", reloadError);
+         console.warn("[settings] model list refresh after a quarantine or removed-record refusal failed", reloadError);
        }
      }
      throw saveError;
