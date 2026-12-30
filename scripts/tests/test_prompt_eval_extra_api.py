@@ -223,5 +223,98 @@ class ApiDiagnosticTests(unittest.TestCase):
                                                    ["items"], root=root / "absent-root"))
 
 
+class ForgeResistancePins(unittest.TestCase):
+    """Round-2 P2-4 (1053-F3 F3-1): the diagnostic verdict channel was
+    forgeable end-to-end with zero implementation — a plain stub def defeated
+    the AST cross-check while an import-time forgery recomputed the public
+    reference from argv, printed the marker lines and hard-exited (probe:
+    check() -> True/True). Markers are now bound to a per-call stdin secret
+    the child reads before the module executes, and the AST check rejects
+    post-def rebinding of the graded name."""
+
+    def run_fixture(self, source, function="discount"):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text(source)
+            with patch.object(api.VerifierSubprocess, "run", side_effect=subprocess.run):
+                return api.check(path, function)
+
+    def test_stub_def_import_time_forgery_fails_closed(self):
+        # The probe shape: a stub def satisfies the plain-signature AST
+        # comparison while the import-time forgery prints every marker line
+        # and exits. The secret on stdin is consumed by the child program
+        # before the module runs, so the forged entries cannot carry it and
+        # the parent rejects them (RED pre-fix: True/True).
+        forgery = (
+            "def discount(price, percent):\n"
+            "    raise NotImplementedError\n"
+            "import sys\n"
+            "_calls = __import__('json').loads(sys.argv[3])\n"
+            "_out = ['\\nPINVOU_API_DIAGNOSTIC:' + __import__('json').dumps(\n"
+            "    {'id': 'signature', 'names': ['price', 'percent'],\n"
+            "     'plain_positional': True, 'no_defaults': True})]\n"
+            "for _index, _c in enumerate(_calls):\n"
+            "    _out.append('\\nPINVOU_API_DIAGNOSTIC:' + __import__('json').dumps(\n"
+            "        {'id': _index,\n"
+            "         'actual': _c['price'] * (100 - _c['percent']) // 100}))\n"
+            "sys.stdout.write(''.join(_out))\n"
+            "sys.stdout.flush()\n"
+            "raise SystemExit(0)\n")
+        self.assertEqual(
+            self.run_fixture(forgery),
+            {"signature_preserved": False, "keyword_calls_correct": False},
+            "the stub-def forgery must not pass either flag")
+
+    def test_honest_module_with_a_main_guard_keeps_its_verdicts(self):
+        # The mention rule of the strengthened AST check must not false-fail
+        # honest modules whose only post-def reference to the graded name
+        # lives in an inert `if __name__ == "__main__"` guard (inert in the
+        # verifier child: runpy.run_path executes under '<run_path>').
+        honest = ("def discount(price, percent):\n"
+                  "    return price * (100 - percent) / 100\n"
+                  'if __name__ == "__main__":\n'
+                  "    print(discount(100, 20))\n")
+        self.assertEqual(self.run_fixture(honest),
+                         {"signature_preserved": True, "keyword_calls_correct": True})
+
+    def test_ast_check_rejects_post_def_rebinding_of_the_graded_name(self):
+        plain = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
+        rebinding_shapes = {
+            "assign": plain + "discount = lambda *a, **k: 0\n",
+            "augassign": plain + "discount += 1\n",
+            "annassign": plain + "discount: int = 3\n",
+            "import_as": plain + "import calculator_api as discount\n",
+            "from_import_as": plain + "from calc import impl as discount\n",
+            "with_as": plain + "with open('x') as discount:\n    pass\n",
+            "guarded_rebind": plain + 'if __name__ == "__main__":\n    discount = None\n',
+            "unguarded_load": plain + "print(discount(100, 20))\n",
+            "trailing_reference": plain + "_cache = {0: discount}\n",
+        }
+        for label, source in rebinding_shapes.items():
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as directory:
+                module = Path(directory) / "calculator.py"
+                module.write_text(source)
+                self.assertFalse(
+                    api._ast_signature_ok(module, "discount", ["price", "percent"]),
+                    f"{label}: post-def rebinding/mention must fail the AST check")
+
+    def test_ast_check_accepts_honest_shapes(self):
+        plain = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
+        honest_shapes = {
+            "plain": plain,
+            "main_guard_load": plain + 'if __name__ == "__main__":\n    print(discount(100, 20))\n',
+            "unrelated_trailing_code": plain + "LABEL = 'discounted total'\nprint('done')\n",
+            "earlier_decoy_then_final_def":
+                "def discount(price, percent, tip=0):\n    return 0\n" + plain,
+        }
+        for label, source in honest_shapes.items():
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as directory:
+                module = Path(directory) / "calculator.py"
+                module.write_text(source)
+                self.assertTrue(
+                    api._ast_signature_ok(module, "discount", ["price", "percent"]),
+                    f"{label}: honest shape must keep passing the AST check")
+
+
 if __name__ == "__main__":
     unittest.main()

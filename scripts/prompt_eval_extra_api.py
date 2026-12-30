@@ -5,6 +5,7 @@ import copy
 import json
 from pathlib import Path
 import random
+import secrets
 import subprocess
 import sys
 
@@ -29,11 +30,16 @@ import inspect, json, runpy
 # re-admitted only after inspect/json/runpy are bound to the real stdlib,
 # so graded-module imports keep working.
 sys.path.insert(0, os.getcwd())
+# Per-call capability secret: consumed from stdin BEFORE the module executes,
+# so an import-time forgery cannot read it back, and bound into every marker
+# line (same protocol as sandbox.run_unittest_bounded).
+_salt = json.loads(sys.stdin.readline())['salt']
 source, function, calls = sys.argv[1:]
 calls = json.loads(calls)
 fn = runpy.run_path(source)[function]
 parameters = list(inspect.signature(fn).parameters.values())
 print('\nPINVOU_API_DIAGNOSTIC:' + json.dumps({
+    'salt': _salt,
     'id': 'signature',
     'names': [p.name for p in parameters],
     'plain_positional': all(p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in parameters),
@@ -44,7 +50,8 @@ for index, arguments in enumerate(calls):
         actual = fn(**arguments)
     except Exception as error:
         actual = {'error_kind': type(error).__name__}
-    print('\nPINVOU_API_DIAGNOSTIC:' + json.dumps({'id': index, 'actual': actual}))
+    print('\nPINVOU_API_DIAGNOSTIC:' + json.dumps(
+        {'salt': _salt, 'id': index, 'actual': actual}))
 '''
 
 
@@ -75,7 +82,11 @@ def _random_pairs(rng, count):
 
 # 调用参数按次随机生成（urandom 播种），期望值由父端参照实现即时求值：
 # 公开仓库里的固定探针可被离线猜解（「固定契约并非秘密」，review
-# 5957730968 item 3）——随机化 + 参照私有后，押题失效，模块必须真实现。
+# 5957730968 item 3）。随机化 + 每次运行经 stdin 首行下发的能力密钥
+# （子程序在执行被测模块之前读取，并绑定进每条判定行；父端拒绝密钥不
+# 符的条目）挡住了零成本的 import 期伪造；残差收敛为已披露的同解释器
+# __main__ 帧内省类（模块运行期仍能看到自己的 argv 与运行帧）——盐值
+# 协议与 AST 绑定核对的目标是把伪造门槛从平凡抬升到残差级，而非根除。
 # discount 域取 100 的倍数价与 5 的倍数百分比，保证参照值是精确整数，
 # floor 与四舍五入语义分歧不会误伤诚实实现。
 CONTRACTS = {
@@ -123,6 +134,17 @@ def _ast_signature_ok(source, function, parameters, root=None):
     (factory-built functions) cannot be cross-checked at all and is treated
     as unverified — a conservative diagnostic, never the primary score.
 
+    Round-r2 P2-4 binding check: beyond the plain-signature comparison, the
+    check rejects any module-level REBINDING of the graded name after its
+    final def (assignment/annotated/augmented targets, import-as and
+    with-as/for/except bindings, nested def/class of the name) and requires
+    that final def to also be the FINAL module-level statement that mentions
+    the name — except for an inert `if __name__ == "__main__":` guard, which
+    never executes in the verifier child (runpy.run_path runs the module
+    under '<run_path>') and never on import, so an honest self-test guard
+    keeps passing while a stub def followed by a name-touching import-time
+    forgery fails the check.
+
     When root is supplied (the graded production path), the source is read
     through the same trusted-size capped reader as every other model-writable
     workspace file: a model-inflated source over the cap reads as None and
@@ -140,16 +162,83 @@ def _ast_signature_ok(source, function, parameters, root=None):
             tree = ast.parse(source.read_text(encoding="utf-8"))
     except (OSError, SyntaxError, ValueError, MemoryError, RecursionError):
         return False
-    matches = [node for node in tree.body
+
+    def _binds_name(node):
+        # Any binding of the graded name at any depth of the statement tree.
+        for sub in ast.walk(node):
+            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
+                    and sub.name == function:
+                return True
+            if isinstance(sub, ast.Name) and sub.id == function \
+                    and isinstance(sub.ctx, (ast.Store, ast.Delete)):
+                return True
+            if isinstance(sub, ast.alias):
+                bound = sub.asname or sub.name.split(".")[0]
+                if bound == function:
+                    return True
+            if isinstance(sub, ast.ExceptHandler) and sub.name == function:
+                return True
+        return False
+
+    def _mentions_name(node):
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and sub.id == function:
+                return True
+            if isinstance(sub, ast.alias):
+                bound = sub.asname or sub.name.split(".")[0]
+                if bound == function:
+                    return True
+            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
+                    and sub.name == function:
+                return True
+        return False
+
+    def _inert_main_guard(node):
+        # Exactly `if __name__ == "__main__": <body>` with no else clause:
+        # the body cannot execute in the verifier child (runpy.run_path uses
+        # '<run_path>') nor on import, so references inside it are inert.
+        # Anything else (an inequality test, a non-"__main__" constant, or a
+        # non-empty else that DOES run in the child) is not exempt.
+        if not isinstance(node, ast.If) or node.orelse or not isinstance(node.test, ast.Compare):
+            return False
+        compare = node.test
+        if len(compare.ops) != 1 or not isinstance(compare.ops[0], ast.Eq):
+            return False
+        left, right = compare.left, compare.comparators[0]
+        return any(isinstance(side, ast.Name) and side.id == "__name__"
+                   and isinstance(other, ast.Constant) and other.value == "__main__"
+                   for side, other in ((left, right), (right, left)))
+
+    matches = [(index, node) for index, node in enumerate(tree.body)
                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function]
     if not matches:
         return False
-    args = matches[-1].args
-    return (not args.posonlyargs and not args.kwonlyargs
+    last_def_index, last_def = matches[-1]
+    args = last_def.args
+    if not (not args.posonlyargs and not args.kwonlyargs
             and args.vararg is None and args.kwarg is None
             and not args.defaults
             and not [default for default in args.kw_defaults if default is not None]
-            and [argument.arg for argument in args.args] == parameters)
+            and [argument.arg for argument in args.args] == parameters):
+        return False
+    # Binding/mention scan: statements at or before the final def are the
+    # graded definition chain itself (Python semantics give the final def
+    # the binding), so only the tail after it can smuggle a forgery past a
+    # plain-looking def.
+    for index, statement in enumerate(tree.body):
+        if index <= last_def_index:
+            continue
+        if _binds_name(statement):
+            # Module-level rebinding after the graded def: the runtime
+            # signature the child reports no longer belongs to the plain def
+            # this check just vouched for.
+            return False
+        if _mentions_name(statement) and not _inert_main_guard(statement):
+            # The graded def must be the final module-level statement that
+            # mentions the name; an unguarded import-time block that touches
+            # the name after the def is exactly the stub-def forgery shape.
+            return False
+    return True
 
 
 def _contained_regular(source, root):
@@ -179,16 +268,25 @@ def _contained_regular(source, root):
 def check(source, function, root=None):
     """Check original parameter kinds/names/defaults and keyword-call behavior.
 
-    The randomized raw call arguments ride the child argv, so a hostile module
-    can in principle derive the expected results in-process and forge a report
-    with the right shape — this module's boundary is that it never REPLACES
+    Each diagnostic run carries a fresh capability secret on the child's
+    stdin FIRST line; the child program reads it before the module executes
+    and binds it into every marker line, and the parent rejects entries whose
+    secret differs. The randomized raw call arguments still ride the child
+    argv and the reference is public, so a hostile module that introspects
+    the running __main__ frame to recover the secret can still forge a
+    report — that __main__-introspection class is the documented residual,
+    and the salt protocol plus the AST binding check in _ast_signature_ok
+    raise the bar from trivial import-time forgery to that residual class,
+    not to perfection. This module's boundary remains that it never REPLACES
     the score with such a report (the frozen primary record stays untouched)
-    and that the parent still reconciles every reported actual against its own
-    reference values. A module that exits early or omits calls fails both
-    flags regardless. The runtime signature claim is additionally
+    and that the parent still reconciles every reported actual against its
+    own reference values. A module that exits early or omits calls fails
+    both flags regardless. The runtime signature claim is additionally
     cross-checked against the source AST, which the module process cannot
-    rewrite. Per-key verdicts survive a complete but failing report so
-    diagnostics keep their old granularity."""
+    rewrite: post-def rebinding of the graded name and a final def that is
+    not the final name-mentioning statement both fail the check. Per-key
+    verdicts survive a complete but failing report so diagnostics keep
+    their old granularity."""
     if function not in CONTRACTS:
         raise ValueError("unknown evaluation API contract")
     failed = {"signature_preserved": False, "keyword_calls_correct": False}
@@ -209,11 +307,13 @@ def check(source, function, root=None):
     ast_ok = _ast_signature_ok(source, function, contract["parameters"],
                                root=Path(root).resolve() if root is not None else None)
     calls = _build_calls(function, random.Random())
+    salt = secrets.token_hex(16)
     try:
         result = VerifierSubprocess.run(
             verifier_child_argv(PROGRAM, str(source), function,
                                 json.dumps(calls)),
-            cwd=source.parent, capture_output=True, text=True, errors="replace",
+            cwd=source.parent, input=json.dumps({"salt": salt}) + "\n",
+            capture_output=True, text=True, errors="replace",
             timeout=15,
         )
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
@@ -231,6 +331,11 @@ def check(source, function, root=None):
                 # 敌对/损坏条目（null、数组、标量）按失败处理而非崩溃：
                 # AttributeError 穿透 add_api_contract 会让整个评测崩在
                 # 回执追加之前，已完成 turn 的真实模型调用在 resume 时被重耗。
+                return failed
+            if entry.get('salt') != salt:
+                # 盐值绑定核对：缺盐（预先写好的 import 期伪造读不到 stdin
+                # 密钥——子程序在被测模块执行前已消费）或错盐的条目一律
+                # 判负，而不是让伪造条目混进核对。
                 return failed
             entries.append(entry)
     if len(entries) != 1 + len(calls):

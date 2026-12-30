@@ -515,15 +515,24 @@ def run_randomized_oracle(root, runner, module, function, sample, reference,
     Inputs are drawn per run in the parent; only those raw arguments enter the
     child, which reports each observed result. The parent computes expected
     results with its own reference implementation and reconciles every entry.
-    No sentinel secret is placed in argv or /proc/self/cmdline, and an
-    import-time os._exit(0)/forged report cannot supply the randomized results
-    without actually implementing the contract. When runner is None, the
-    sandboxed VerifierSubprocess runs the model code and never falls back to
+    Each run carries a fresh capability secret on the child's stdin FIRST
+    LINE (never argv or /proc/self/cmdline); the child program reads it
+    before the graded module is imported — so an import-time forgery can no
+    longer read it back — and binds it into every marker line; the parent
+    rejects markers whose secret differs. A pre-written import-time
+    os._exit(0)/forged report therefore fails reconciliation without
+    implementing the contract; the residual is the documented
+    same-interpreter class (the module sees the raw calls in its own argv
+    and can introspect the running __main__ frame to recover the secret) —
+    the salt protocol raises the bar from trivial forgery to that residual
+    class, not to perfection. When runner is None, the sandboxed
+    VerifierSubprocess runs the model code and never falls back to
     unsandboxed host subprocess (missing bwrap fails closed with False).
     """
     if not force_remove_pycache(root):
         return False
     runner = VerifierSubprocess if runner is None else runner
+    salt = secrets.token_hex(16)
     rng = random.Random()
     calls = [list(arguments) for arguments in edge_calls]
     calls.extend(list(sample(rng)) for _ in range(max(0, count - len(calls))))
@@ -543,6 +552,10 @@ sys.path.insert(0, os.getcwd())
 _dumps = json.dumps
 _loads = json.loads
 _stdout = sys.stdout
+# Per-run capability secret: consumed from stdin BEFORE the graded module is
+# imported, so an import-time forgery cannot read it back, and bound into
+# every marker line (same protocol as the unittest verifier child).
+_salt = _loads(sys.stdin.readline())["salt"]
 module_name, function_name, raw_calls = sys.argv[1:]
 calls = _loads(raw_calls)
 fn = getattr(importlib.import_module(module_name), function_name)
@@ -551,15 +564,18 @@ for index, arguments in enumerate(calls):
         actual = fn(*arguments)
     except Exception as error:
         actual = {"__prompt_eval_oracle_error__": type(error).__name__}
-        _stdout.write("\nPINVOU_ORACLE:" + _dumps({"index": index, "error": actual}) + "\n")
+        _stdout.write("\nPINVOU_ORACLE:" + _dumps(
+            {"salt": _salt, "index": index, "error": actual}) + "\n")
         continue
-    _stdout.write("\nPINVOU_ORACLE:" + _dumps({"index": index, "actual": actual}) + "\n")
+    _stdout.write("\nPINVOU_ORACLE:" + _dumps(
+        {"salt": _salt, "index": index, "actual": actual}) + "\n")
 _stdout.flush()
 '''
     try:
         result = runner.run(
             verifier_child_argv(program, module, function, json.dumps(calls)),
-            cwd=root, capture_output=True, text=True, errors="replace", timeout=timeout,
+            cwd=root, input=json.dumps({"salt": salt}) + "\n",
+            capture_output=True, text=True, errors="replace", timeout=timeout,
             env=_clean_child_env())
     except BaseException as error:
         if _spawn_failed(runner, error):
@@ -576,7 +592,8 @@ _stdout.flush()
             entry = json.loads(line)
         except (ValueError, RecursionError):
             return False
-        if not isinstance(entry, dict) or entry.get("index") != index or "error" in entry:
+        if (not isinstance(entry, dict) or entry.get("salt") != salt
+                or entry.get("index") != index or "error" in entry):
             return False
         if "actual" not in entry:
             return False

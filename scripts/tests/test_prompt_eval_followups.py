@@ -159,6 +159,108 @@ class UnitTestBoundedProtocolNegativeTests(unittest.TestCase):
                 lambda args: args[0] * 2, timeout=10, count=4))
 
 
+class OracleSaltProtocolPins(unittest.TestCase):
+    """Round-2 P2-4 (1053-F3 F3-1): the randomized-oracle child carried no
+    capability secret, so a module that defines no graded callable at all —
+    or a fake runner replaying argv — could emit fully correct markers and
+    pass parent reconciliation (probe: run_randomized_oracle -> True for a
+    module with no `total_fee`/`f` at all). Every run now carries a fresh
+    stdin secret the child binds into every marker line; the parent rejects
+    markers whose secret differs."""
+
+    @staticmethod
+    def _workspace(root):
+        (root / "calc.py").write_text("def f(x):\n    return x * 2\n")
+
+    def test_forged_markers_without_the_salt_fail_closed(self):
+        def forging_runner(args, _kwargs):
+            calls = json.loads(args[-1])
+            lines = "".join(
+                "PINVOU_ORACLE:" + json.dumps({"index": index, "actual": call[0] * 2}) + "\n"
+                for index, call in enumerate(calls))
+            return SimpleNamespace(returncode=0, stdout=lines, stderr="")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._workspace(root)
+            self.assertFalse(
+                sandbox.run_randomized_oracle(
+                    root, _FakeRunner(forging_runner), "calc", "f", lambda rng: [1],
+                    lambda args: args[0] * 2, timeout=10, count=4),
+                "salt-less forged markers must fail reconciliation (RED pre-fix: True)")
+
+    def test_markers_bound_to_a_wrong_secret_fail_closed(self):
+        def wrong_salt_runner(args, kwargs):
+            calls = json.loads(args[-1])
+            lines = "".join(
+                "PINVOU_ORACLE:" + json.dumps(
+                    {"salt": "0" * 32, "index": index, "actual": call[0] * 2}) + "\n"
+                for index, call in enumerate(calls))
+            return SimpleNamespace(returncode=0, stdout=lines, stderr="")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._workspace(root)
+            self.assertFalse(
+                sandbox.run_randomized_oracle(
+                    root, _FakeRunner(wrong_salt_runner), "calc", "f", lambda rng: [1],
+                    lambda args: args[0] * 2, timeout=10, count=4),
+                "markers bound to a foreign secret must fail reconciliation")
+
+    def test_honest_child_binds_the_issued_secret_and_passes(self):
+        def echoing_runner(args, kwargs):
+            # A runner that transparently forwards stdin proves the honest
+            # child reads the issued secret from the input channel and binds
+            # it into every marker line.
+            result = subprocess.run(args, input=kwargs["input"], cwd=kwargs["cwd"],
+                                    capture_output=True, text=True, errors="replace",
+                                    timeout=kwargs["timeout"], env=kwargs["env"])
+            marker = [line for line in result.stdout.splitlines()
+                      if line.startswith("PINVOU_ORACLE:")]
+            self.assertTrue(marker)
+            for line in marker:
+                self.assertEqual(json.loads(line[len("PINVOU_ORACLE:"):])["salt"],
+                                 json.loads(kwargs["input"])["salt"],
+                                 "the honest child must bind the issued secret")
+            return result
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._workspace(root)
+            self.assertTrue(
+                sandbox.run_randomized_oracle(
+                    root, _FakeRunner(echoing_runner), "calc", "f", lambda rng: [1],
+                    lambda args: args[0] * 2, timeout=10, count=4),
+                "the honest salt-bound child must keep passing")
+
+    def test_import_time_oracle_forgery_fails_closed_through_the_real_child(self):
+        # The end-to-end forgery shape: the module computes the public
+        # reference from its own argv at import time, prints every marker
+        # line and hard-exits — no graded callable involved. Pre-fix this
+        # passed on both runners; the stdin secret it cannot read (consumed
+        # by the child program before the import) now fails reconciliation.
+        # Run through the real plain child spawn; the sandboxed variant is
+        # covered by the shadow-import pins.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "calc.py").write_text(
+                "def f(x):\n    return x * 2\n"
+                "import sys\n"
+                "_calls = __import__('json').loads(sys.argv[3])\n"
+                "_out = []\n"
+                "for _i, _c in enumerate(_calls):\n"
+                "    _out.append('\\nPINVOU_ORACLE:' + __import__('json').dumps(\n"
+                "        {'index': _i, 'actual': _c[0] * 2}))\n"
+                "sys.stdout.write(''.join(_out))\n"
+                "sys.stdout.flush()\n"
+                "raise SystemExit(0)\n")
+            self.assertFalse(
+                sandbox.run_randomized_oracle(
+                    root, subprocess, "calc", "f", lambda rng: [1],
+                    lambda args: args[0] * 2, timeout=10, count=4),
+                "the import-time forgery must fail closed through the real child")
+
+
 class VerifierChildShadowImportTests(unittest.TestCase):
     """N6's empirically-verified channel: verifier children run
     [python, -B, -c, PROGRAM] with cwd = the model workspace, so sys.path[0]=''

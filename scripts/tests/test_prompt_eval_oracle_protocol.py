@@ -357,8 +357,10 @@ class ExtraApiCompletionTests(unittest.TestCase):
                              {"signature_preserved": False, "keyword_calls_correct": False})
 
     def test_forged_markers_cannot_know_secret_expected_outputs(self):
-        # The child only receives the raw call arguments; the expected outputs
-        # 80/50 stay in the parent, so the forged lines fail reconciliation
+        # Two independent gates reject this pre-written import-time forgery:
+        # its marker lines carry no salt binding (the child program consumes
+        # the per-run stdin secret BEFORE the module executes, so a forged
+        # report cannot know it), and the expected outputs stay in the parent
         # (this fixture guesses them, proving the guess is what was required).
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "calculator.py"
@@ -393,20 +395,27 @@ class ExtraApiCompletionTests(unittest.TestCase):
     def test_runtime_signature_claim_is_cross_checked_against_source_ast(self):
         # 子进程自报的签名产生于模块自己的进程内，模块可在 import 时补丁
         # inspect 谎报 plain/no_defaults（review 5957730968 item 3）。父端以
-        # AST 交叉核对：带默认值的源码 + 谎报 plain 的自报 → 两个判定都 False。
+        # AST 交叉核对：带默认值的源码 + 谎报 plain 的自报 → 两个判定都
+        # False。条目携带本run签发的盐值绑定（与诚实子程序同一协议），
+        # 让 AST 交叉核对本身——而不是盐值缺失——成为判别机制。
         calls = [{"price": 100, "percent": 20}, {"price": 300, "percent": 0}]
-        entries = [{"id": "signature", "names": ["price", "percent"],
-                    "plain_positional": True, "no_defaults": True}]
-        entries += [{"id": i, "actual": a["price"] * (100 - a["percent"]) // 100}
-                    for i, a in enumerate(calls)]
-        payload = "".join("PINVOU_API_DIAGNOSTIC:" + json.dumps(e) + "\n" for e in entries)
-        stub = SimpleNamespace(returncode=0, stdout=payload, stderr="")
+
+        def salted_stub(command, **kwargs):
+            salt = json.loads(kwargs["input"])["salt"]
+            entries = [{"salt": salt, "id": "signature", "names": ["price", "percent"],
+                        "plain_positional": True, "no_defaults": True}]
+            entries += [{"salt": salt, "id": i,
+                         "actual": a["price"] * (100 - a["percent"]) // 100}
+                        for i, a in enumerate(calls)]
+            payload = "".join("PINVOU_API_DIAGNOSTIC:" + json.dumps(e) + "\n" for e in entries)
+            return SimpleNamespace(returncode=0, stdout=payload, stderr="")
+
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "calculator.py"
             path.write_text("def discount(price=100, percent=0):\n"
                             "    return price - price * percent // 100\n")
             original = api.VerifierSubprocess.run
-            api.VerifierSubprocess.run = staticmethod(lambda command, **kwargs: stub)
+            api.VerifierSubprocess.run = staticmethod(salted_stub)
             try:
                 self.assertEqual(api.check(path, "discount"),
                                  {"signature_preserved": False, "keyword_calls_correct": False})
@@ -441,17 +450,21 @@ class ExtraApiCompletionTests(unittest.TestCase):
 
     def test_honest_module_with_randomized_calls_still_passes(self):
         # 随机化后诚实实现必须仍然通过：桩子进程按收到的随机调用参数即时
-        # 计算正确结果（等价于真实现），父端参照对账应放行。
+        # 计算正确结果（等价于真实现），父端参照对账应放行。round-2 P2-4
+        # 之后诚实子程序还必须先从 stdin 首行读取每次运行的能力密钥并绑定
+        # 进每条判定行（与真实子程序同一协议）。
         import subprocess as plain_subprocess
 
         def honest_child(command, **kwargs):
+            salt = json.loads(kwargs["input"])["salt"]
             calls = json.loads(command[-1])
             lines = ["PINVOU_API_DIAGNOSTIC:" + json.dumps(
-                {"id": "signature", "names": ["price", "percent"],
+                {"salt": salt, "id": "signature", "names": ["price", "percent"],
                  "plain_positional": True, "no_defaults": True})]
             for index, arguments in enumerate(calls):
                 actual = arguments["price"] - arguments["price"] * arguments["percent"] // 100
-                lines.append("PINVOU_API_DIAGNOSTIC:" + json.dumps({"id": index, "actual": actual}))
+                lines.append("PINVOU_API_DIAGNOSTIC:" + json.dumps(
+                    {"salt": salt, "id": index, "actual": actual}))
             return SimpleNamespace(returncode=0, stdout="".join(line + "\n" for line in lines), stderr="")
 
         with tempfile.TemporaryDirectory() as directory:
