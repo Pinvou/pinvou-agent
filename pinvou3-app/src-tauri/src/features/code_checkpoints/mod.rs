@@ -2076,11 +2076,16 @@ pub fn restore_checkpoint(
         // 「清不掉才写位置」设计意图在此落地——清理成功仍写路径，等于把
         // 私有树布局无谓地交给 UI 气泡/日志）。checkout-index -f -a 不是
         // 原子操作（实测会在部分文件已写回后才失败），错误措辞必须如实
-        // 说明「可能已部分写回」。指路必须可用（PR #940 round-6 评审 P2）：
-        // 编排命令在此错误上提前返回，截断侧的恢复点记录尚未落账，首次回退
-        // 失败时「撤销回退」没有可解析的记录——此处不得再许诺撤销；可用
-        // 的自救是直接重试本操作（写回幂等，重试会重做未完成的写回；回退
-        // 与反悔的重试同义），与截断失败路径的既有措辞同一契约。
+        // state that the workspace may have been partially written back. The
+        // guidance must be actionable (PR #940 round-6 review P2): the
+        // orchestration command returns early on this error and the
+        // truncate-side recovery-point record is not yet committed, so a first
+        // rewind failure has no resolvable record for "undo the rewind" — this
+        // must not promise Undo again; the working self-rescue is to retry the
+        // operation directly (the write-back is idempotent, a retry redoes the
+        // unfinished write-back, and the same retry serves the rewind and the
+        // undo paths alike), the same contract as the existing truncate-failure
+        // guidance.
         let cleanup = fs::remove_dir_all(&keep_dir);
         let stranded = cleanup.is_err().then(|| keep_dir.display().to_string());
         bail!(
