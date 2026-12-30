@@ -3274,11 +3274,21 @@ const App = () => {
         if (activeCodexId && Array.isArray(nextCodexSessions) && nextCodexSessions.every(session => session.id !== activeCodexId)) {
           updateActiveCodexSession(null);
         }
+        // Archived/View stays scoped to retained archives: the batch lights
+        // it only when at least one archive survived retention.
         if (result.succeeded > 0) setArchiveToast(true);
-        // PR #1025 review P2: when only eviction results remain, do not
-        // send the Archived toast (the row no longer exists) — same
-        // semantics as the single-session archive retention notice.
-        else if (result.evicted > 0) setSettingsToast(t.archiveRetentionRemoved);
+        // PR #1025 review P2 (round 6): the eviction notice is independent
+        // of the Archived toast — the previous else-if suppressed it
+        // whenever any session archived successfully, so a mixed batch
+        // silently dropped its retention-removed results. A multi-eviction
+        // batch reports the count; the singular leg keeps the round-1
+        // eviction-only copy identical to the single-session archive
+        // retention notice.
+        if (result.evicted > 0) {
+          setSettingsToast(result.evicted === 1
+            ? t.archiveRetentionRemoved
+            : t.archiveRetentionBatchRemoved(result.evicted));
+        }
         reportBatchFailures(result);
         return result;
       }
