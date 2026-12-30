@@ -350,7 +350,7 @@ _dumps = json.dumps
 _result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(
     unittest.defaultTestLoader.discover("."))
 sys.stdout.write("\\nPINVOU_VISIBLE_TESTS:" + _dumps({{
-    "salt": {salt!r}, "ran": _result.testsRun,
+    "salt": {salt!r}, "ran": _result.testsRun - len(_result.skipped),
     "failed": len(_result.failures), "errors": len(_result.errors)}}) + "\\n")
 '''
         visible = None
@@ -378,7 +378,10 @@ sys.stdout.write("\\nPINVOU_VISIBLE_TESTS:" + _dumps({{
                 # comparison, and `errors` went unchecked entirely — the
                 # child now reports failures and errors separately and the
                 # parent requires both to be plain zero integers, matching
-                # run_unittest_bounded's hardened marker gate.
+                # run_unittest_bounded's hardened marker gate. ran follows
+                # the same accounting (testsRun minus skipped), so an
+                # all-skipped suite cannot meet the two-executed-test
+                # floor (round-3 review B3-P3-2).
                 def _plain_count(value):
                     return isinstance(value, int) and not isinstance(value, bool)
 

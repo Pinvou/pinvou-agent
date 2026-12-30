@@ -948,6 +948,24 @@ class VisibleTestsCompletionProtocolTests(unittest.TestCase):
             checks = _grade_hidden_code(primary, cases)
             self.assertFalse(checks["visible_tests_pass"])
 
+    def test_skipped_visible_tests_do_not_count_toward_ran(self):
+        # round-3 复审 B3-P3-2：镜像 sandbox.run_unittest_bounded 的口径——
+        # 子进程上报 ran = testsRun - len(skipped)，全跳过的套件不得靠
+        # testsRun 满足「至少两个真实执行」的下限。修复前两个 @skip 测试
+        # 上报 testsRun=2 并通过闸门（RED），修复后 ran=0 判负。
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(
+                directory,
+                "import unittest\n\nclass T(unittest.TestCase):\n"
+                "    @unittest.skip('s')\n"
+                "    def test_a(self):\n        pass\n\n"
+                "    @unittest.skip('s')\n"
+                "    def test_b(self):\n        pass\n")
+            checks = _grade_hidden_code(primary, cases)
+        self.assertFalse(checks["visible_tests_pass"],
+                         "skipped visible tests must not count toward the "
+                         "two-executed-test floor")
+
     def test_forged_marker_with_unknown_salt_fails(self):
         # 伪造行对不上本次运行的按次 urandom 盐值即判负。
         def forging_child(command, **kwargs):
