@@ -317,3 +317,59 @@ for (const lane of ['web', 'tauriMain']) {
   assert.equal(noClosureCreated.length, 1,
     'without closure info the upsert keeps its legacy create behavior (current caller shape)');
 }
+
+// da46c1112 guard: the hydration clone-key builder stays ONE shared function
+// feeding both call sites (mapLocalTurnIdsToFetched → estimateClockOffsetMs and
+// the preserve-live echo gate), and its byte-match key format stays consistent
+// with the consumer-side lookups — drift on either side would silently
+// un-exclude hydration clones (fake clock anchors / poisoned termination
+// evidence).
+{
+  const laneSource = fs.readFileSync(new URL('../src/features/codex/code-native-lane.js', import.meta.url), 'utf8');
+  assert.equal((laneSource.match(/=\s*fetchedCloneEventKeySet\(/g) || []).length, 2,
+    'both clone-key call sites must build through the one shared helper');
+  assert.doesNotMatch(laneSource, /const fetchedCloneEventKeys = new Set\(\)/,
+    'no inline duplicate builder may return (the drift da46c1112 removed)');
+  const extractFunction = name => {
+    const match = laneSource.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`));
+    assert.ok(match, `${name} must stay extractable for this guard pin`);
+    return match[0];
+  };
+  const sandbox = {};
+  vm.runInNewContext(`${extractFunction('fetchedCloneEventKeySet')}\n${extractFunction('estimateClockOffsetMs')}`, sandbox);
+  // Key semantics of the shared builder: `event:turn_id:Number(timestamp) || 0`,
+  // numeric-string and number timestamps share one key, rows without turn_id
+  // are skipped.
+  const keys = sandbox.fetchedCloneEventKeySet([
+    { event: 'assistant_done', turn_id: 'T9', timestamp: 1700000000000 },
+    { event: 'assistant_done', turn_id: 'T9', timestamp: '1700000000000' },
+    { event: 'model_recovery', turn_id: 'T9' },
+    { event: 'user_start', turn_id: null, timestamp: 5 },
+    { event: 'user_start', turn_id: 'ui_1', timestamp: 'not-a-number' },
+  ]);
+  assert.equal(keys.size, 3);
+  assert.equal(keys.has('assistant_done:T9:1700000000000'), true);
+  assert.equal(keys.has('model_recovery:T9:0'), true);
+  assert.equal(keys.has('user_start:ui_1:0'), true);
+  // estimateClockOffsetMs consumer: a prior start byte-matching a fetched row
+  // (keys built by the same shared helper) is a verbatim hydration clone and
+  // must not anchor the clock offset; the same start carrying its own client
+  // timestamp is a real anchor.
+  const fetchedTimeline = [{ event: 'user_start', turn_id: 'T9', timestamp: 1700000000000 }];
+  const cloneAnchors = sandbox.estimateClockOffsetMs(
+    new Map(),
+    [{ event: 'user_start', turn_id: 'T9', timestamp: 1700000000000 }],
+    fetchedTimeline,
+    sandbox.fetchedCloneEventKeySet(fetchedTimeline),
+  );
+  assert.equal(cloneAnchors.anchored, false,
+    'a verbatim clone start must not pair with its fetched twin as a 0-delta anchor');
+  const genuineAnchors = sandbox.estimateClockOffsetMs(
+    new Map(),
+    [{ event: 'user_start', turn_id: 'T9', timestamp: 1700000000000 - 3000 }],
+    fetchedTimeline,
+    sandbox.fetchedCloneEventKeySet(fetchedTimeline),
+  );
+  assert.equal(genuineAnchors.anchored, true, 'a re-keyed genuine local start stays a real clock anchor');
+  assert.equal(genuineAnchors.offsetMs, 3000);
+}
