@@ -464,6 +464,41 @@ class MergeOracleCompletionTests(unittest.TestCase):
                 "the import-time forged report carries no per-run secret "
                 "and must fail reconciliation")
 
+    def test_planted_workspace_json_module_cannot_shadow_the_merge_child(self):
+        # round-3 复审 P3-16：merge oracle 子程序的行为性 prebind 钉，镜像
+        # test_prompt_eval_followups 里 unittest/oracle 子程序的 shadow 钉。
+        # 子进程 cwd 就是被测模块所在目录，植入的 json.py 恰好落在
+        # sys.path[0]='' 指向的位置——子程序在绑定真实 stdlib json（读盐值
+        # 行的模块）之后才重新收编 cwd，故植入影子绝不该被导入，诚实判定
+        # 在影子在场时照常通过。纯行为钉：purge 自 36d33873d 起已闭合该
+        # 通道，修复前后都必须绿。
+        def plant(directory):
+            root = Path(directory)
+            (root / "config_merge.py").write_text(GOOD_MERGE)
+            (root / "json.py").write_text(
+                "open('SHADOW_RAN', 'w').write('planted json module executed')\n"
+                "raise SystemExit('planted json module executed')\n")
+            return root / "SHADOW_RAN"
+
+        runners = [cases.subprocess]
+        if sandbox.isolation_available():
+            runners.append(sandbox.VerifierSubprocess)
+        for runner in runners:
+            with self.subTest(runner=getattr(runner, "__name__", "runner")), \
+                    tempfile.TemporaryDirectory() as directory:
+                sentinel = plant(directory)
+                original = cases.subprocess
+                cases.subprocess = runner
+                try:
+                    self.assertTrue(
+                        cases.merge_oracle(Path(directory) / "config_merge.py"),
+                        "the honest merge check must pass with the planted "
+                        "shadow present")
+                finally:
+                    cases.subprocess = original
+                self.assertFalse(sentinel.exists(),
+                                 "the planted stdlib shadow must never be imported")
+
 
 class ExtraApiCompletionTests(unittest.TestCase):
     def setUp(self):
