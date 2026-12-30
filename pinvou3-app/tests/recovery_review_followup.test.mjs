@@ -2998,3 +2998,51 @@ test('P2-3 same-text transient warnings from different turns both survive a swit
   ], { language: 'en', busy: false });
   assert.equal(lane.items.filter(sameTextWarnings).length, 2, 'stable across a second switch-back');
 });
+
+test('P2-1 a transient card created during the load await renders exactly once after hydration', async () => {
+  // The two P1-1 fix-wave preservation channels overlap when the live item is
+  // created AFTER the loader baseline capture but BEFORE the hydrate runs:
+  // priorTransientItems re-appends a fresh-id copy AND the changed-since-
+  // baseline arm re-appends the original id (the id-match can never find the
+  // re-appended copy; careful_blocked falls through to the catch-all), so the
+  // card renders twice. The channels must stay disjoint.
+  const loadDone = deferred();
+  const timelineDone = deferred();
+  const lane = createNativeLane();
+  const invoke = cmd => {
+    if (cmd === 'load_session') return loadDone.promise;
+    if (cmd === 'get_session_timeline') return timelineDone.promise;
+    if (cmd === 'get_pending_user_inputs') return Promise.resolve({ busy: false, pending: [] });
+    return Promise.resolve([]);
+  };
+  const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 's1', language: 'en', invoke });
+  // Baseline captured; now the transient bubbles land live, before the disk
+  // snapshot resolves — the exact race window of a switch-back load.
+  applyNativeChatEvent(lane, 'chat:transient_error', { error: 'gateway 500' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:tool_end', {
+    id: 'tool-race', output: 'denied', success: false,
+    metadata: { safety_level: 'dangerous', blocked: true, reason: 'destructive' },
+  }, { language: 'en' });
+  loadDone.resolve({ messages: [userMsg('hi')] });
+  timelineDone.resolve([]);
+  const result = await run;
+  const warnings = result.lane.items.filter(item => item.type === 'system'
+    && typeof item.text === 'string' && item.text.startsWith('⚠️') && item.text.includes('gateway 500'));
+  assert.equal(warnings.length, 1, `during-await warning renders exactly once, got ${warnings.length}`);
+  const blocked = result.lane.items.filter(item => item.type === 'careful_blocked');
+  assert.equal(blocked.length, 1, `during-await careful_blocked renders exactly once, got ${blocked.length}`);
+
+  // Direct-hydrate variant of the same overlap (baseline Map without the
+  // items, both shapes): a warning that predates the baseline is untouched,
+  // a during-await one must not double up either.
+  const direct = createNativeLane();
+  direct.items.push({ id: 1, type: 'system', text: '⚠️ gateway 500' });
+  hydrateNativeLane(direct, { messages: [userMsg('hi')] }, [], { language: 'en', busy: false, liveBaseline: new Map() });
+  assert.equal(direct.items.filter(item => item.type === 'system' && item.text === '⚠️ gateway 500').length, 1,
+    'direct hydrate keeps a single warning copy');
+  const directBlocked = createNativeLane();
+  directBlocked.items.push({ id: 1, type: 'careful_blocked', metadata: { tool: 'shell' } });
+  hydrateNativeLane(directBlocked, { messages: [userMsg('hi')] }, [], { language: 'en', busy: false, liveBaseline: new Map() });
+  assert.equal(directBlocked.items.filter(item => item.type === 'careful_blocked').length, 1,
+    'direct hydrate keeps a single careful_blocked copy');
+});

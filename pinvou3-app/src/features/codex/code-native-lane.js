@@ -1975,15 +1975,21 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
   // hydrations: a rewind/undo authoritative reload intentionally drops prior
   // live state. Rows another preserve channel owns (model recovery/placements,
   // audit notices) and rows hidden by a timeline takeover
-  // (legacyConversationOnly) stay excluded.
-  const priorTransientItems = authoritative ? [] : lane.items
+  // (legacyConversationOnly) stay excluded. The re-append channel OWNS these
+  // rows outright: their source ids are excluded from the changed-since-
+  // baseline arm below, because the two channels overlap when the item is
+  // created during the load await (missing from the baseline → "changed" →
+  // the id-match can never find the fresh-id re-appended copy) and the card
+  // used to render twice.
+  const transientSourceItems = authoritative ? [] : lane.items
     .filter(item => item && (
       item.type === 'careful_blocked'
       || (item.type === 'system' && !item.legacyConversationOnly && !item.modelRecovery
         && !item.turnErrorNotice && !item.toolGateDecision && !item.guardrailDenied
         && !item.durabilityNotice
-        && typeof item.text === 'string' && item.text.startsWith('⚠️'))))
-    .map(item => ({ ...item }));
+        && typeof item.text === 'string' && item.text.startsWith('⚠️'))));
+  const priorTransientItems = transientSourceItems.map(item => ({ ...item }));
+  const transientOwnedIds = new Set(transientSourceItems.map(item => item.id));
   const priorItems = lane.items;
   // 单个三目避免嵌套 ternary（unicorn/no-unnecessary-nested-ternary）。
   const priorTimeline = (!authoritative && Array.isArray(lane.timeline)) ? [...lane.timeline] : [];
@@ -2420,7 +2426,9 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     // Live items created or updated after the snapshot baseline (completed
     // assistant/tool, resolved question card, plan card, error/system items,
     // etc.) must also survive: merge updates into matching hydrated rows or
-    // append in prior order. Recovery items are owned by placement/closure.
+    // append in prior order. Recovery items are owned by placement/closure;
+    // transient ⚠️/careful_blocked rows are owned by the re-append channel
+    // above (the ownership split keeps a during-await item single-copy).
     const appendChangedIndices = new Set();
     if (liveBaseline) {
       const hydratedAssistantsAfterLastUser = [];
@@ -2432,6 +2440,7 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
         const item = priorItems[priorIndex];
         if (!item || item.id == null || item.modelRecovery) continue;
         if (item.type === 'user') continue;
+        if (transientOwnedIds.has(item.id)) continue;
         if (!liveItemChangedSinceBaseline(item, liveBaseline)) continue;
         const alreadyAppend = appendToolIndices.has(priorIndex) || appendInputIndices.has(priorIndex)
           || appendApprovalIndices.has(priorIndex) || appendPlanIndices.has(priorIndex)
