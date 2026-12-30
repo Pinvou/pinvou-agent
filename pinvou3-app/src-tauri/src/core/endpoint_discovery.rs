@@ -1973,7 +1973,7 @@ mod tests {
         // 探测,不是阶梯。阶梯若回落,/v1/models 会再 +1(裸 base 的
         // /v1 回退)。删掉失败复核接线时这里翻成 2。
         assert_eq!(mock.hits_for("/v1/models"), 1);
-        assert_eq!(mock.hits_for("/v1/models"), 1);
+        assert_eq!(mock.hits_for("/models"), 1);
     }
 
     /// m1-6 钉(round-4):kind 判别确认 Ollama 后列表探测吃一次瞬态 5xx,
@@ -2024,7 +2024,7 @@ mod tests {
         // 兼容阶梯绝不回落:裸 base 的判别探测自身打 /v1/models 与 /models
         // 各一次;回落会让两者再 +1。
         assert_eq!(mock.hits_for("/v1/models"), 1);
-        assert_eq!(mock.hits_for("/v1/models"), 1);
+        assert_eq!(mock.hits_for("/models"), 1);
     }
 
     #[tokio::test]
