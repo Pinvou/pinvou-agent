@@ -2487,10 +2487,14 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     });
   }
   const fetchedClaimedIndices = new Set();
+  const fetchedIndexByTurnId = new Map();
   const localIndexByTurnId = new Map();
   if (hydratedUserCount === orderedStarts.length) {
     orderedStarts.forEach((event, index) => {
-      if (fetchedStartIds.has(String(event.turn_id))) fetchedClaimedIndices.add(index);
+      if (fetchedStartIds.has(String(event.turn_id))) {
+        fetchedClaimedIndices.add(index);
+        fetchedIndexByTurnId.set(String(event.turn_id), index);
+      }
     });
     localStartsInOrder.forEach(event => {
       const position = orderedStarts.indexOf(event);
@@ -2533,8 +2537,21 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     }
   }
   for (const event of mergedUserStarts) {
-    if (fetchedStartIds.has(String(event.turn_id))) continue;
     const turnKey = String(event.turn_id);
+    if (fetchedStartIds.has(turnKey)) {
+      // When the alignment branch holds, a fetched start owns its ordered
+      // hydrated slot: stamping the index lets projection primary pairing
+      // attach the fetched turn's own record. Skipping fetched starts
+      // unconditionally sent every fetched record to the tail-biased
+      // trailing fallback, where a send_error ghost (an admitted turn with
+      // no record of its own) shifted each record one row forward and
+      // misattributed the older turn's terminal onto the ghost bubble. The
+      // unaligned/deficit case keeps the existing trailing-slot fallback
+      // (fetched starts claim a consumed prefix there and stay index-less).
+      if (fetchedIndexByTurnId.has(turnKey)) event.ui_turn_index = fetchedIndexByTurnId.get(turnKey);
+      else delete event.ui_turn_index;
+      continue;
+    }
     if (localIndexByTurnId.has(turnKey)) event.ui_turn_index = localIndexByTurnId.get(turnKey);
     else delete event.ui_turn_index;
   }

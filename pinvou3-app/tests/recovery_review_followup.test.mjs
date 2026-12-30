@@ -2219,6 +2219,20 @@ test('P4-2 send_error ghost with a persisted bubble keeps the repeated-prompt ga
   const result = await harness.run;
   assert.deepEqual(result.lane.items.filter(item => item.type === 'user').map(item => item.text),
     ['continue', 'rejected send', 'continue'], 'persisted ghost bubble keeps the gate on: the repeat stays trailing');
+  // Round-5 P2-4 per-turn status assertions: the ghost row is an admitted
+  // turn with NO record of its own (send_error records are filtered from the
+  // projection), so the tail-biased trailing fallback used to shift every
+  // fetched record one row forward — turn 1 wearing turn 0's Interrupted
+  // error card while turn 0 went generic. Stamping aligned fetched starts
+  // with their ui_turn_index lets primary pairing attach each record to its
+  // own row.
+  const dualTurns = projectNativeLane(result.lane, 'V1', { language: 'en' }).turns;
+  assert.equal(dualTurns[0].status, 'Interrupted', 'turn 0 keeps its own Interrupted terminal');
+  assert.ok(String(dualTurns[0].error || '').includes('Rate limit exceeded: old'),
+    'turn 0 keeps its own error card');
+  assert.notEqual(dualTurns[1].status, 'Interrupted', 'the ghost row never wears turn 0\'s Interrupted card');
+  assert.equal(dualTurns[1].error, null, 'the ghost row carries no error of its own');
+  assert.equal(dualTurns[2].status, 'Completed', 'the live repeat carries its own Completed terminal');
 
   // Control (the pinned ghost-WITHOUT-bubble shape): the gate stays on via the
   // visible-start case and the repeat still trails.
@@ -2289,6 +2303,36 @@ test('P4-4 failed timeline fetch falls back to the anchorless prior-terminal ref
   assert.deepEqual(control.items.filter(item => item.type === 'user').map(item => item.text),
     ['continue', 'continue'],
     'control: zero-evidence in-flight echo refuses on the misaligned arm (round-5 flip)');
+});
+
+test('P2-4 persisted ghost bubble never wears an older fetched turn terminal (pure cold open)', () => {
+  // Round-5 P2-4 (F2-1d): a session that ever had a rejected send whose
+  // bubble persisted misattributed every fetched turn's terminal on EVERY
+  // open — no live tail required. The ghost is an admitted turn (its
+  // user_start persists and its bubble is in the transcript) but send_error
+  // records are filtered from the projection, so the tail-biased trailing
+  // fallback shifted the records forward: turn 0 went generic (its
+  // Interrupted card lost) and the ghost row wore T1's error card. Stamping
+  // aligned fetched starts with their ui_turn_index lets primary pairing
+  // attach each record to its own row.
+  const lane = createNativeLane();
+  hydrateNativeLane(lane, { messages: [userMsg('first prompt'), userMsg('rejected send'), userMsg('second prompt')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'T1', event: 'assistant_done', timestamp: 1100, status: 'Interrupted', error: 'Rate limit exceeded: old' },
+    { turn_id: 'T_ghost', event: 'user_start', timestamp: 1200 },
+    { turn_id: 'T_ghost', event: 'assistant_done', timestamp: 1210, status: 'send_error' },
+    { turn_id: 'T2', event: 'user_start', timestamp: 2000 },
+    { turn_id: 'T2', event: 'assistant_done', timestamp: 2100, status: 'Completed' },
+  ], { language: 'en', busy: false });
+  const turns = projectNativeLane(lane, 'ghost-cold', { language: 'en' }).turns;
+  assert.deepEqual(turns.map(turn => turn.userText), ['first prompt', 'rejected send', 'second prompt'],
+    'all three admitted turns project in transcript order');
+  assert.equal(turns[0].status, 'Interrupted', 'turn 0 keeps its own Interrupted terminal (card not lost)');
+  assert.ok(String(turns[0].error || '').includes('Rate limit exceeded: old'), 'turn 0 keeps its own error card');
+  assert.equal(turns[1].status, 'completed', 'the ghost row stays generic (the emptyTurn default, no record of its own)');
+  assert.equal(turns[1].error, null, 'the ghost row never wears T1\'s error card');
+  assert.equal(turns[1].lifecycleKnown, false, 'the ghost row carries no lifecycle at all');
+  assert.equal(turns[2].status, 'Completed', 'turn 2 keeps its own Completed terminal');
 });
 
 test('P2-3 misaligned refusal covers zero-evidence lanes, completed rows, and anchored lanes', async () => {
