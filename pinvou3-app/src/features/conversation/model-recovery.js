@@ -596,8 +596,12 @@ export function persistedForegroundRecoveryItems(timelineOrAnalysis, language) {
 // isReceiptClosed handles foreground (assistant_done / next user_start / terminal
 // receipt) and child (model_recovery_terminal / non-waiting receipt, never root
 // assistant_done) closure rules, so classic bridges and hydration share one gate.
-// outerTurnId, when supplied, is an OUTER timeline turn id; inner receipt.turn_id
-// (engine/origin turn namespace) is never used as an outer timeline filter.
+// outerTurnId, when supplied, is an OUTER timeline turn id. When it is not
+// supplied, the foreground no-entry path falls back to the receipt's INNER
+// turn_id as a proxy filter (isTurnTerminated below): a local/inner id is
+// normally absent from the outer-namespace terminal/superseded sets so the
+// proxy fails open, and backend foreground receipts embed the owning turn id
+// so the fallback usually matches — it is not a namespace-accurate filter.
 export function isRecoveryNoticeClosedInTimeline(receipt, timelineOrAnalysis, outerTurnId = null) {
   if (!receipt) return false;
   const analysis = Array.isArray(timelineOrAnalysis)
