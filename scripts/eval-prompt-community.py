@@ -152,6 +152,7 @@ def resume_done_set(rows, receipt):
     return done
 
 
+
 def resume_response(prior_path):
     """续跑已收轮次的 response-{turn}.json 读取端（评审 P3-12）：合法
     JSON 但顶层不是对象（null/[]/42）时 prior.get 原先以裸 AttributeError
@@ -165,6 +166,14 @@ def resume_response(prior_path):
         raise ValueError(f"{prior_path}: unreadable trial response JSON (not a JSON object)")
     return prior
 
+# recover_session_id scans the model-writable sessions dir; its file count is
+# attacker-controlled, so the scan is capped (round-3 review P3-18). Honest
+# trials write one session per model turn (a handful per trial home), so 64
+# leaves wide headroom; an over-cap directory skips recovery entirely instead
+# of paying N x 32 MiB capped parses per pass.
+MAX_RECOVERY_SESSION_FILES = 64
+
+
 
 def recover_session_id(root, home, prompt):
     """Recover a single matching session id from model-influenced JSON files.
@@ -173,9 +182,18 @@ def recover_session_id(root, home, prompt):
     malformed entries (non-object JSON, non-list messages, non-dict messages/
     blocks, deep recursion, errors) are skipped individually so one valid
     match can coexist with broken neighbors without aborting before receipt.
+    At most MAX_RECOVERY_SESSION_FILES entries are examined: the sessions
+    directory is model-writable, so an over-cap directory recovers nothing
+    (None, before any file is read) rather than paying an unbounded
+    file-count x 32 MiB parse cost or guessing uniqueness from a partial
+    scan. The caller treats None as "no session recovered" and still writes
+    the receipt, so the skip stays inside recovery's best-effort contract.
     """
+    names = sorted(sandbox.safe_glob_names(home / "sessions", "*.json") or ())
+    if len(names) > MAX_RECOVERY_SESSION_FILES:
+        return None
     matching = []
-    for name in sorted(sandbox.safe_glob_names(home / "sessions", "*.json") or ()):
+    for name in names:
         try:
             raw = sandbox.trial_file_text(root, Path("home") / "sessions" / name)
             if raw is None:
