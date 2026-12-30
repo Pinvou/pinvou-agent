@@ -112,6 +112,39 @@ try {
   assert.equal(tieRecoveryRecord.userError.recoveryOperationId, 'tie-operation');
   assert.equal(tieRecoveryRecord.userError.message, historicalRecovery[0].userError.message);
 
+  // Terminal-over-waiting preference on one outer turn: a lagging/replayed
+  // waiting row (same-timestamp tie or late local recorder append) must never
+  // clobber the Interrupted terminal receipt, or the turn loses its rate_limit
+  // recoveryOperationId and attempt wording and the projection re-surfaces the
+  // op-less legacy interrupted card beside the generic error.
+  const staleWaitRecovery = {
+    ...interruptedRecovery, state: 'waiting', operation_id: 'stale-wait-operation',
+  };
+  const terminalOverWaitingEvents = [
+    { event: 'user_start', turn_id: 'terminal-over-waiting', timestamp: 1000 },
+    { event: 'model_recovery', turn_id: 'terminal-over-waiting', timestamp: 1001, model_recovery: interruptedRecovery },
+    { ...recoveryEvents[2], turn_id: 'terminal-over-waiting' },
+    { event: 'model_recovery', turn_id: 'terminal-over-waiting', timestamp: 1002, model_recovery: staleWaitRecovery },
+  ];
+  const terminalOverWaiting = pairDeepSeekTimeline(terminalOverWaitingEvents, { language: 'en' })[0];
+  assert.equal(terminalOverWaiting.modelRecovery, interruptedRecovery);
+  assert.equal(terminalOverWaiting.status, 'Interrupted');
+  assert.equal(terminalOverWaiting.userError.kind, 'rate_limit');
+  assert.equal(terminalOverWaiting.userError.recoveryOperationId, 'foreground-operation');
+  assert.ok(terminalOverWaiting.userError.message.includes('3/20'));
+  // Projection parity: with the terminal receipt kept, the turn's typed
+  // rate_limit error replaces the matching foreground interrupted notice (no
+  // duplicate legacy card beside the generic error).
+  const terminalOverWaitingProjection = projectDeepSeekConversation({
+    chatItems: [
+      { id: 130, type: 'user', text: 'Request' },
+      { id: 131, type: 'system', text: 'Legacy interrupted card', modelRecovery: interruptedRecovery },
+    ],
+    timelineEvents: terminalOverWaitingEvents,
+    language: 'en',
+  }).turns[0];
+  assert.ok(!terminalOverWaitingProjection.presentation.some(item => item.legacyItem.id === 131));
+
   const recoveryItems = [
     { id: 101, type: 'user', text: 'Request' },
     { id: 102, type: 'system', text: 'Foreground recovery', modelRecovery: interruptedRecovery },
