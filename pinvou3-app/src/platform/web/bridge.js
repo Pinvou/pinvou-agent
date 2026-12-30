@@ -4440,9 +4440,12 @@ function rebaseArtifactPathsForRebind(sid, paths) { return pinvouSharedweb().reb
     const tail = typeof attachmentTail === "string" ? attachmentTail : "";
     if (!trimmed) return trimmed;
     const stripMark = scenePayload && scenePayload.stripSceneProvenanceMark;
-    // 正文投影与历史重放同一规则（sceneDisplayBody）：空正文场景发送的自动
-    // 提示句映射为 ''（气泡只留附件行），composer 标记剥离出原文；附件尾行
-    // 原位接回，实时准入与重放的气泡逐字节一致（PR #940 round-6 评审 P2）。
+    // The body projection follows the same rule as history replay
+    // (sceneDisplayBody): an empty-body scene send's automatic prompt sentence
+    // maps to '' (the bubble keeps only the attachment line) and the composer
+    // mark is stripped from the original text; the attachment tail line is
+    // re-attached in place, so live admission and replay produce byte-identical
+    // bubbles (PR #940 round-6 review P2).
     const sceneDisplayBody = scenePayload && scenePayload.sceneDisplayBody;
     const stripMentionBlock = window.__PINVOU_SESSION_MENTION__ && window.__PINVOU_SESSION_MENTION__.splitSessionMentionBlock || null;
     const mentionSplit = stripMentionBlock ? stripMentionBlock(trimmed) : null;
@@ -4483,11 +4486,14 @@ function rebaseArtifactPathsForRebind(sid, paths) { return pinvouSharedweb().reb
     const scenePayload = window.__PINVOU_SCENE_PAYLOAD__;
     const stripGuidePrefix = scenePayload && scenePayload.stripScheduledTaskGuidePrefix;
     const splitScenePayload = scenePayload && scenePayload.splitScenePayload;
-    // 持久化场景发送把附件展示行拼在场景包装之后（重放同一形状，见
-    // bridge-shared-helpers 的重放投影）：先剥这一行尾缀再做逐字节后缀匹配，
-    // 否则带附件的场景消息解包失败，别的视图把整段路由提示词连同内部标记
-    // 一起上屏（PR #940 round-6 评审 P2）。content 本身仍用于快照比对与
-    // 准入去重，不受投影影响。
+    // Persisted scene sends append the attachment display line after the scene
+    // wrapper (replay uses the same shape, see the replay projection in
+    // bridge-shared-helpers): peel this trailing line first, then run the
+    // byte-exact suffix match, otherwise the scene message with attachments
+    // fails to unpack and another view renders the whole routing prompt
+    // together with the internal mark (PR #940 round-6 review P2). The content
+    // itself still drives snapshot comparison and admission dedup and is not
+    // affected by the projection.
     const attachmentTailMatch = content ? /\n\n📎 [^\n]+$/.exec(content) : null;
     const attachmentTail = attachmentTailMatch ? attachmentTailMatch[0] : "";
     const sceneInput = attachmentTail ? content.slice(0, content.length - attachmentTail.length) : content;

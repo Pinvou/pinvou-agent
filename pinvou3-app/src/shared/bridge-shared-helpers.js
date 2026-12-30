@@ -2538,7 +2538,7 @@
     };
   }
 
-  // web+tauriChat 共享
+  // shared by web+tauriChat
   // PR #940 round-6 review P2: an attachment-only queued scene send carries an
   // empty composer body, so its envelope is the whole payload as prefix
   // ({before: payload, after: ""}). Concatenating a typed edit after it keeps

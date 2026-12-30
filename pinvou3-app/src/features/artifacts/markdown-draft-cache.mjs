@@ -27,24 +27,30 @@
 // remember/discard/peek 三方回到同一逐字键。归属判定仍归
 // markdown-callback-ownership（逐字等值契约注释不变）。
 //
-// 会话维度（PR #940 round-6 评审 P1）：Web 产物的 path 是工作区相对形，
-// 两个会话可持有同名相对路径——仅按 path 做键会让第二个会话的 peek 删掉
-// 第一个会话唯一的救援草稿（基线不符）或把它恢复进错误文件（基线巧合）。
-// 相对形键一律加会话作用域（scope 前缀进键，两个会话的同名记录并存互不
-// 可见）；桌面绝对路径全局唯一，保持旧 path-only 键不动（tracker 的
-// rel→abs 换形契约与既有回归不受影响）。
+// Session dimension (PR #940 round-6 review P1): a web artifact's path is
+// workspace-relative, so two sessions can hold the same relative path —
+// keying by path alone would let the second session's peek delete the first
+// session's only rescue draft (baseline mismatch) or restore it into the
+// wrong file (baseline coincidence). Relative-form keys are always scoped to
+// the owning session (the scope prefix goes into the key, so same-named
+// records of two sessions coexist without seeing each other); desktop
+// absolute paths are globally unique and keep the legacy path-only keys (the
+// tracker's rel→abs rekey contract and existing regressions are unaffected).
 //
-// 归属令牌（PR #940 round-6 评审 P1）：编辑器实例登记草稿时携带 owner
-// 令牌；卸载后的迟到结算只允许对自己登记的后继草稿做基线 CAS 交接
-// （见 rebaseMarkdownDraftBaseline 的 owner 校验），绝不触碰新实例按同
-// path 重写的记录。
+// Owner token (PR #940 round-6 review P1): an editor instance registers its
+// draft with an owner token; a late settlement after unmount may only hand a
+// fresh baseline to the successor draft it registered itself (see the owner
+// check in rebaseMarkdownDraftBaseline) and never touches a record a newer
+// instance rewrote under the same path.
 //
-// 上限只防极端堆积（逐键覆盖，正常至多几个 Markdown 产物在编辑）。
+// The limit only guards against extreme accumulation (per-key overwrite; in
+// normal use at most a few Markdown artifacts are being edited at once).
 const MARKDOWN_DRAFT_CACHE_LIMIT = 8;
 const markdownDraftCache = new Map();
 
-// 桌面绝对路径（POSIX `/`、Windows 盘符/UNC）全局唯一；其余（Web 工作区
-// 相对形）只有在所属会话内有意义，键必须带会话作用域。
+// Desktop absolute paths (POSIX `/`, Windows drive/UNC) are globally unique;
+// the rest (web workspace-relative forms) are only meaningful within their
+// owning session, so the key must carry the session scope.
 const isAbsoluteArtifactPath = (path) =>
   /^[/\\]/.test(path) || /^[a-zA-Z]:[/\\]/.test(path) || /^\\\\/.test(path);
 
@@ -156,8 +162,9 @@ const peekRestorableMarkdownDraftHtml = (path, diskText, scope) => {
 // round-13 F-12：路径形迁移（rel→abs 替换的换形发生点调用）。旧形键下
 // 的记录整体搬到新形键；新形键已有记录时以新形为准（重挂后的编辑器在
 // 新形下登记的是当前会话的最新草稿）。任一端缺省或两端相同则不动。
-// scope（PR #940 round-6）只影响相对形的键计算；桌面换形发生点（绝对
-// 目标形）保持逐字不动。
+// scope (PR #940 round-6) only affects the key computation for relative
+// forms; the desktop rekey site (absolute target form) stays verbatim
+// untouched.
 const migrateMarkdownDraftKey = (fromPath, toPath, scope) => {
   if (!fromPath || !toPath || fromPath === toPath) return;
   const fromKey = markdownDraftCacheKey(fromPath, scope);

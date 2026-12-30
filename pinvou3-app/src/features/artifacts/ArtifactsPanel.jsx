@@ -708,10 +708,12 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
           // 编辑器;持续保存失败(如大小拒绝)时卸载兜底保存救不回草稿。
           // 优先采用编辑器登记的未落盘草稿(markdown-draft-cache 模块缓存,
           // 基线与当前磁盘一致才可恢复),没有或已落盘时回落磁盘读取结果。
-          // 会话作用域(PR #940 round-6 评审 P1):Web 产物是工作区相对路径,
-          // 查找必须限定在本会话,否则同名相对路径会跨会话删除/恢复草稿。
-          // 桌面路径全局唯一(含相对形,由 tracker 的 rel→abs 换形契约统一),
-          // 保持无作用域键与编辑器/tracker 三方一致。
+          // Session scope (PR #940 round-6 review P1): web artifact paths are
+          // workspace-relative, so the lookup must be limited to this session,
+          // or same-named relative paths would delete/restore drafts across
+          // sessions. Desktop paths are globally unique (relative forms
+          // included, unified by the tracker's rel→abs rekey contract), so the
+          // unscoped key stays consistent across editor/tracker/peek.
           const draftScope = sel && isWeb ? (sel.sessionId || activeSessionId) : undefined;
           const unsavedDraft = sel ? peekRestorableMarkdownDraft(sel.path, pv.text || '', draftScope) : undefined;
           // 转换器超时/不可用时上一实例登记的未投影 DOM 状态(与草稿同一基线
