@@ -23,6 +23,7 @@ import sys
 # shadow inspect/json/runpy, on every interpreter version and with or
 # without -P.
 sys.path[:] = [entry for entry in sys.path if entry != ""]
+sys.pycache_prefix = None
 import os
 sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]
 import inspect, json, runpy

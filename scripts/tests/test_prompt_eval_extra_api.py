@@ -116,6 +116,31 @@ class ApiDiagnosticTests(unittest.TestCase):
                 self.assertEqual(api.check(source, "shipping_fee"),
                                  {"signature_preserved": False, "keyword_calls_correct": False})
 
+    def test_child_program_disables_bytecode_cache_in_purge_order(self):
+        # Round-r6 P3-6: sibling consistency with the sandbox unittest/oracle
+        # verifier children — the diagnostic child also disables the bytecode
+        # cache, preserving the purge order: sys builtin -> purge '' ->
+        # pycache prefix -> import os -> purge cwd -> stdlib prebind ->
+        # re-admit cwd.
+        self.assertIn("sys.pycache_prefix = None", api.PROGRAM)
+        lines = [line.strip() for line in api.PROGRAM.splitlines()]
+
+        def position(prefix):
+            return next(index for index, line in enumerate(lines)
+                        if line.startswith(prefix))
+
+        order = ['sys.path[:] = [entry for entry in sys.path if entry != ""]',
+                 "sys.pycache_prefix = None",
+                 "import os",
+                 "sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]",
+                 "import inspect, json, runpy",
+                 "sys.path.insert(0, os.getcwd())"]
+        positions = [position(prefix) for prefix in order]
+        self.assertEqual(positions, sorted(positions),
+                         "the child purge order must stay: purge '' -> "
+                         "pycache prefix -> import os -> purge cwd -> "
+                         "stdlib prebind -> re-admit cwd")
+
     def test_workspace_symlinks_fail_closed_against_trusted_root(self):
         """workspace 内指向宿主的 symlink 必须判负，宿主代码不得被绑定执行。
 
