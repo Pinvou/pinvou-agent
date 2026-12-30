@@ -676,6 +676,20 @@ def stored_run_manifest(manifest_file):
     return old
 
 
+def resume_response(prior_path):
+    """续跑已收轮次的 response-{turn}.json 读取端（评审 P3-12）：合法
+    JSON 但顶层不是对象（null/[]/42）时 previous.get 原先以裸
+    AttributeError 出局且不带路径——与上方 case.json / run manifest 读取
+    端同口径点名文件。"""
+    try:
+        previous = json.loads(prior_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError(f"{prior_path}: unreadable trial response JSON: {error}") from error
+    if not isinstance(previous, dict):
+        raise ValueError(f"{prior_path}: unreadable trial response JSON (not a JSON object)")
+    return previous
+
+
 def run(args):
     # 守卫前置：先于 manifest 落盘。否则 --repetitions 0 的中止运行会留下
     # manifest，其 scenarios 成为下次 resume 的 previous_cases，静默扩大范围。
@@ -837,11 +851,7 @@ def _run_locked(args, output):
                     continue
                 for turn, prompt in enumerate(prompts):
                     if (model_id, repetition, case, turn) in done:
-                        prior_path = root / f"response-{turn}.json"
-                        try:
-                            previous = json.loads(prior_path.read_text(encoding="utf-8"))
-                        except (OSError, ValueError, RecursionError) as exc:
-                            raise ValueError(f"{prior_path}: unreadable trial response JSON: {exc}") from exc
+                        previous = resume_response(root / f"response-{turn}.json")
                         if previous.get("session_id"):
                             request["session_id"] = previous["session_id"]
                         continue

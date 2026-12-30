@@ -152,6 +152,20 @@ def resume_done_set(rows, receipt):
     return done
 
 
+def resume_response(prior_path):
+    """续跑已收轮次的 response-{turn}.json 读取端（评审 P3-12）：合法
+    JSON 但顶层不是对象（null/[]/42）时 prior.get 原先以裸 AttributeError
+    出局且不带路径——与 stored_resume_manifest / runner 侧同口径点名
+    文件，续跑前就能定位坏 trial。"""
+    try:
+        prior = json.loads(prior_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError(f"{prior_path}: unreadable trial response JSON: {error}") from error
+    if not isinstance(prior, dict):
+        raise ValueError(f"{prior_path}: unreadable trial response JSON (not a JSON object)")
+    return prior
+
+
 def recover_session_id(root, home, prompt):
     """Recover a single matching session id from model-influenced JSON files.
 
@@ -362,11 +376,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                 for turn, prompt in enumerate(prompts):
                     key = (variant, repetition, case, turn)
                     if key in done:
-                        prior_path = root / f"response-{turn}.json"
-                        try:
-                            prior = json.loads(prior_path.read_text(encoding="utf-8"))
-                        except (OSError, ValueError, RecursionError) as exc:
-                            raise ValueError(f"{prior_path}: unreadable trial response JSON: {exc}") from exc
+                        prior = resume_response(root / f"response-{turn}.json")
                         if prior.get("session_id"):
                             request["session_id"] = prior["session_id"]
                         continue

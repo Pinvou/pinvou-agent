@@ -1131,5 +1131,38 @@ class SkippedDependencyReceiptTests(unittest.TestCase):
                 audit.audit(root)
 
 
+class ResumeResponseReaderTests(unittest.TestCase):
+    """P3-12: the drivers' resume path re-reads response-{turn}.json for
+    turns already recorded in the receipt. JSON that parses but is not an
+    object (null/[]/42) used to escape the named unreadable-response
+    contract as a bare AttributeError from previous.get — no file path in
+    the message, so a hand-edited trial could not be located on resume.
+    Both readers share one named helper per driver, the same shape as the
+    neighboring unreadable trial case / run manifest errors."""
+
+    @staticmethod
+    def _load_driver(name, filename):
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).resolve().parents[1] / filename)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_resume_readers_reject_non_object_response_json_by_path(self):
+        for driver, filename in (("audit_suite_resume_reader", "eval-prompt-suite.py"),
+                                 ("audit_community_resume_reader", "eval-prompt-community.py")):
+            module = self._load_driver(driver, filename)
+            for text in ("null", "[]", "42", '"quoted"'):
+                with self.subTest(driver=filename, text=text), \
+                        tempfile.TemporaryDirectory() as directory:
+                    prior = Path(directory) / "response-0.json"
+                    prior.write_text(text, encoding="utf-8")
+                    with self.assertRaisesRegex(
+                            ValueError,
+                            r"response-0\.json: unreadable trial response JSON "
+                            r"\(not a JSON object\)"):
+                        module.resume_response(prior)
+
+
 if __name__ == "__main__":
     unittest.main()
