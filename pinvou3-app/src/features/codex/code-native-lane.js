@@ -1361,13 +1361,20 @@ function collectExtraTimelineEvents(merged, prior, localToFetchedTurnId, replace
       if (doneTurnIds.has(mappedTurnId) || keys.has(key)) continue;
       keys.add(key);
       doneTurnIds.add(mappedTurnId);
-      extra.push({ ...event, turn_id: mappedTurnId });
+      const copy = { ...event, turn_id: mappedTurnId };
+      // A surviving prior row that is itself an old fetch clone keeps the
+      // marker: the clone origin must survive consecutive refetches that omit
+      // the row.
+      if (event.hydrationClone) markHydrationClone(copy);
+      extra.push(copy);
       continue;
     }
     const key = timelineEventKey(event, localToFetchedTurnId);
     if (key && keys.has(key)) continue;
     if (key) keys.add(key);
-    extra.push({ ...event });
+    const copy = { ...event };
+    if (event.hydrationClone) markHydrationClone(copy);
+    extra.push(copy);
   }
   return extra;
 }
@@ -1414,8 +1421,24 @@ function sortTimelineCausally(events) {
   ));
 }
 
+// Non-enumerable origin marker for rows that came verbatim from a server
+// fetch (mergeRecoveryTimeline clones them into lane.timeline). Non-enumerable
+// keeps it invisible to spread/JSON/deep-equal consumers, while surviving on
+// the exact objects a later hydrate reads back from lane.timeline. The marker
+// is what lets local-evidence predicates tell a genuine local row from a
+// stale server-stamped clone even when the current fetch no longer carries
+// the row (failed/omitting refetch), which the byte-match exclusion alone
+// cannot do.
+function markHydrationClone(event) {
+  Object.defineProperty(event, 'hydrationClone', { value: true, enumerable: false, configurable: true });
+}
+
 function mergeRecoveryTimeline(fetched, live) {
-  const merged = (Array.isArray(fetched) ? fetched : []).filter(Boolean).map(event => ({ ...event }));
+  const merged = (Array.isArray(fetched) ? fetched : []).filter(Boolean).map(event => {
+    const clone = { ...event };
+    markHydrationClone(clone);
+    return clone;
+  });
   const prior = (Array.isArray(live) ? live : []).filter(Boolean);
   if (!prior.length) return { timeline: sortTimelineCausally(merged), localToFetchedTurnId: new Map(), clockOffsetMs: 0, hasClockAnchors: false };
 
@@ -2343,13 +2366,20 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     // counts as local termination evidence. Without the mirror a
     // recovery-failed echo looked in-flight forever and the misaligned /
     // unanchored absorb arms refused the pure-dedupe fold, trailing the
-    // already-closed turn as a transient duplicate. Hydration clones
-    // (byte-matching fetched rows under their own event name) stay excluded.
+    // already-closed turn as a transient duplicate. Server-stamped hydration
+    // clones stay excluded — rows the CURRENT fetch byte-matches AND rows a
+    // PRIOR hydration wrote back (tagged at merge time): their server stamps
+    // say nothing about the local lane, and when a later refetch fails or
+    // omits the row the untagged byte-match check alone used to let a stale
+    // clone falsely terminate an in-flight echo under server-ahead skew.
+    // Genuinely local rows (live recorder client stamps, or re-keyed
+    // terminals that carry their own client timestamp) are never tagged.
     const priorDoneTsList = priorTimeline
-      .filter(event => event && (event.event === 'assistant_done'
-        || event.event === 'model_recovery_terminal'
-        || (event.event === 'model_recovery' && event.model_recovery
-          && event.model_recovery.state && event.model_recovery.state !== 'waiting'))
+      .filter(event => event && !event.hydrationClone
+        && (event.event === 'assistant_done'
+          || event.event === 'model_recovery_terminal'
+          || (event.event === 'model_recovery' && event.model_recovery
+            && event.model_recovery.state && event.model_recovery.state !== 'waiting'))
         && !fetchedCloneEventKeys.has(`${event.event}:${String(event.turn_id)}:${Number(event.timestamp) || 0}`))
       .map(event => Number(event.timestamp) || 0);
     const locallyTerminatedEcho = echoTs => priorDoneTsList.some(doneTs => doneTs >= echoTs);

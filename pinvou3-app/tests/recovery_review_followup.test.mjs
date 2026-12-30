@@ -3089,3 +3089,37 @@ test('P2-5 a benign chat:usage during a failed pending fetch keeps the conservat
   assert.deepEqual(await loadOnce(true), { busy: true, waits: 1, thinking: true },
     'one benign usage broadcast during the await must not defeat the conservative busy');
 });
+
+test('P2-4 prior-hydration clones never count as local termination evidence on an empty refetch', () => {
+  // The clone exclusion for the absorb gate used to be built ONLY from the
+  // current fetch (fetchedCloneEventKeySet). A prior non-authoritative
+  // hydration writes its fetched rows back into lane.timeline; when a LATER
+  // hydration's timeline fetch fails or omits those rows, a server-stamped
+  // non-waiting model_recovery clone from the earlier fetch sat in
+  // priorDoneTsList — under server-ahead skew its timestamp is at/after the
+  // in-flight echo's local time, so the misaligned arm treated the in-flight
+  // repeat as "locally terminated" and folded it into the older same-text
+  // saved row (3 users -> 2). Clones are now tagged at merge time and excluded
+  // from local-termination evidence regardless of the current fetch; only
+  // genuinely locally recorded terminals count.
+  const skew = 60_000;
+  const now = Date.now();
+  const lane = createNativeLane();
+  // Hydration #1 (cold open): the server-stamped rows land verbatim in
+  // lane.timeline, stamped on the server clock which runs 60s ahead.
+  hydrateNativeLane(lane, { messages: [] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: now - 16_000 + skew },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: now - 11_000 + skew,
+      model_recovery: { state: 'failed', attempt: 3, max_attempts: 5 } },
+  ], { language: 'en', busy: false });
+  // In-flight repeated prompt on the client clock (optimistic send).
+  appendLocalUserMessage(lane, 'continue');
+  // Hydration #2: switch-back whose timeline fetch fails (empty timeline —
+  // valid non-authoritative empty semantics), saved transcript already holds
+  // the older 'continue' turns.
+  hydrateNativeLane(lane, { messages: [userMsg('continue'), userMsg('continue')] }, [],
+    { language: 'en', busy: true });
+  assert.deepEqual(lane.items.filter(item => item.type === 'user').map(item => item.text),
+    ['continue', 'continue', 'continue'],
+    'the in-flight repeat stays a separate trailing turn — stale fetch clones are not local evidence');
+});
