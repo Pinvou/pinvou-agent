@@ -104,5 +104,15 @@ class ProxyHardeningCapsTests(unittest.TestCase):
             proxy.close()
 
 
+    def test_accept_backlog_raised_from_socketserver_default(self):
+        # socketserver's default request_queue_size of 5 drops SYNs once the
+        # accept queue is full, so connection bursts see ~1s retransmit
+        # delays before the promised instant 503. Both server classes must
+        # listen with the raised named backlog.
+        self.assertEqual(proxy_module.REQUEST_QUEUE_SIZE, 64)
+        self.assertEqual(proxy_module.UnixHTTPServer.request_queue_size, proxy_module.REQUEST_QUEUE_SIZE)
+        self.assertEqual(proxy_module.LocalHTTPServer.request_queue_size, proxy_module.REQUEST_QUEUE_SIZE)
+
+
 if __name__ == "__main__":
     unittest.main()

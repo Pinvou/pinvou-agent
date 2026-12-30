@@ -42,6 +42,9 @@ IDLE_KEEPALIVE_TIMEOUT_SECONDS = 120
 # stdlib-capped (a 414 above 64 KiB).
 MAX_HEADER_BYTES = 64 * 1024
 MAX_HEADER_LINES = 100
+# socketserver's default backlog of 5 drops SYNs on connection bursts before
+# the overload path can deliver its instant 503.
+REQUEST_QUEUE_SIZE = 64
 PUBLIC_PARAMETERS = frozenset({
     "model", "stream", "temperature", "top_p", "top_k", "max_tokens",
     "max_completion_tokens", "reasoning_effort", "thinking", "enable_thinking",
@@ -290,10 +293,12 @@ class _HeaderDeadlineStream:
 
 class UnixHTTPServer(BoundedThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
+    request_queue_size = REQUEST_QUEUE_SIZE
 
 
 class LocalHTTPServer(BoundedThreadingMixIn, ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = REQUEST_QUEUE_SIZE
 
 
 class NoRedirect(HTTPRedirectHandler):
