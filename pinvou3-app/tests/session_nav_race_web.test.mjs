@@ -463,6 +463,13 @@ test('Web recovery slow disk hydration drops stale cached foreground waiting clo
     'stale cached foreground waiting must not survive when disk timeline already closed it');
 });
 
+// Behavior-neutrality control (round-10 fix wave): the shared
+// dedupeCachedAndPersistedRecoveryNotices gained a totality guard that skips
+// null/non-object persisted entries before the scan and pushes truthy items
+// only (they used to fall through the duplicateAt<0 push into the combined
+// list). Today's callers cannot produce such entries, so no observable edge
+// changed: the dedupe fixtures below keep their exact inputs and expectations
+// and must stay green unchanged.
 test('Web cold reopen dedupe keeps the newer persisted attempt of an op-less wait', async () => {
   // Attempt progression mirror of the tauri sessions fixture: the cached
   // attempt-1 card and the persisted attempt-2 reconstruction share no
@@ -563,6 +570,104 @@ test('Web cold reopen renders a deadline-inverted stale ceiling beside the new w
   assert.equal(staleWaits.length, 2, 'the stale ceiling card and the new wait render side by side');
   assert.equal(staleWaits[0].recoveryTurnId, 'ui_local_stale_ceiling', 'stale ceiling card stays un-grafted');
   assert.equal(staleWaits[1].recoveryTurnId, 'turn-web-new-wait', 'the new wait keeps its own card');
+});
+
+// ── Round-10 orphan activeTurnTimelineId window (fetch-wins switch-back) ──
+
+test('web fetch-wins switch-back clears an orphan activeTurnTimelineId before the recovery consult', async () => {
+  // Round-10 P5b mirror of the desktop session_nav_race fixture: switching
+  // back to a live session whose cached buffer holds a local ui_* user_start
+  // row replaces the timeline fetch-wins with the backend log, which does not
+  // carry the ui_* row. loadWorkingSetFrom restored the ui_* id into
+  // state.activeTurnTimelineId, and foregroundRecoveryTurnId prefers that
+  // stale id over the fetched open start — a post-switch-back foreground
+  // transient_error was recorded under an orphan id the timeline cannot
+  // resolve. The switch must clear the id when the committed fetched timeline
+  // does not carry it, so the consult falls to the fetched open start. The
+  // web switch escalates hydrateLiveSession from the live buffer's
+  // remoteTurnActive flag (the desktop lane passes the option explicitly).
+  const t0 = Date.now() - 60_000;
+  const uiId = 'ui_switch_target_1_0';
+  const localTurnTimeline = [
+    { turn_id: uiId, event: 'user_start', timestamp: t0, ts: new Date(t0).toISOString(), ui_turn_index: 0 },
+  ];
+  const receipt = {
+    state: 'waiting', operation_id: 'orphan-consult', attempt: 1, max_attempts: 5,
+    next_retry_at_ms: t0 + 120_000,
+  };
+  const rt = bootWebBridge();
+  rt.testState.activeSessionId = 'other';
+  rt.sessionStates['switch-target'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false }, chatItems: [],
+    // Live-buffer flag: the web switch escalates hydrateLiveSession from it.
+    remoteTurnActive: true,
+    turnTimeline: localTurnTimeline,
+    activeTurnTimelineId: uiId,
+  };
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  // Backend timing log rebuilt in the turn_* namespace: the local ui_* row is
+  // gone. (Web harness invoke does not wrap sync handler returns; keep the
+  // handler async like the existing fixtures.)
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'turn_be_switch', event: 'user_start', timestamp: t0 + 5, ts: new Date(t0 + 5).toISOString() },
+  ]);
+  assert.equal(await rt.sessions.switchToSession('switch-target'), true);
+  assert.equal(rt.testState.turnTimeline.length, 1, 'precondition: fetch-wins committed the backend timeline');
+  assert.equal(rt.testState.turnTimeline[0].turn_id, 'turn_be_switch');
+  assert.equal(rt.testState.activeTurnTimelineId, null,
+    'a fetched timeline that lacks the restored id must clear it before any recovery consult');
+  rt.emit('chat:transient_error', {
+    session_id: 'switch-target', error: 'Provider timeout: orphan consult', model_recovery: receipt,
+  });
+  const recorded = rt.testState.turnTimeline.filter(row => row && row.event === 'model_recovery');
+  assert.equal(recorded.length, 1, 'the post-switch-back foreground receipt is recorded once');
+  assert.equal(recorded[0].turn_id, 'turn_be_switch',
+    'the owning turn id must be a fetched turn id, never the orphaned ui_* id');
+});
+
+test('web fetch-wins keeps a restored activeTurnTimelineId the fetched timeline still carries, and cached restore keeps it entirely', async () => {
+  // Keep-side controls for the orphan-id pin above: the clear must fire ONLY
+  // when the committed fetched timeline lacks the id. A fetched log that
+  // still carries the ui_* row keeps the pointer, and an empty fetched log
+  // is a cached restore where the pointer must survive untouched.
+  const t0 = Date.now() - 60_000;
+  const uiId = 'ui_switch_target_1_0';
+  const localTurnTimeline = [
+    { turn_id: uiId, event: 'user_start', timestamp: t0, ts: new Date(t0).toISOString(), ui_turn_index: 0 },
+  ];
+  const makeBuffer = () => ({
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false }, chatItems: [],
+    remoteTurnActive: true,
+    turnTimeline: localTurnTimeline,
+    activeTurnTimelineId: uiId,
+  });
+
+  // Fetched timeline still carries the ui_* row: the pointer is kept.
+  const kept = bootWebBridge();
+  kept.testState.activeSessionId = 'other';
+  kept.sessionStates['switch-target'] = makeBuffer();
+  kept.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  kept.setHandler('get_session_timeline', async () => [
+    localTurnTimeline[0],
+    { turn_id: 'turn_be_switch', event: 'user_start', timestamp: t0 + 5, ts: new Date(t0 + 5).toISOString() },
+  ]);
+  assert.equal(await kept.sessions.switchToSession('switch-target'), true);
+  assert.equal(kept.testState.activeTurnTimelineId, uiId,
+    'a fetched timeline that carries the restored id keeps the pointer');
+
+  // Fetched timeline empty: cached restore keeps pointer and local rows.
+  const cached = bootWebBridge();
+  cached.testState.activeSessionId = 'other';
+  cached.sessionStates['switch-target'] = makeBuffer();
+  cached.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  cached.setHandler('get_session_timeline', async () => []);
+  assert.equal(await cached.sessions.switchToSession('switch-target'), true);
+  assert.equal(cached.testState.activeTurnTimelineId, uiId,
+    'an empty fetched log is a cached restore; the pointer must survive untouched');
+  assert.equal(cached.testState.turnTimeline, cached.sessionStates['switch-target'].turnTimeline,
+    'cached restore commits the local timeline rows');
 });
 
 test('Web editLastTurn accepted edit drops old foreground waiting and rejected edit restores it', async () => {

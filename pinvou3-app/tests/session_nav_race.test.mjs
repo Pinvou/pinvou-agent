@@ -105,6 +105,9 @@ function loadSessionsFeature(overrides) {
   }, overrides || {}));
   return {
     api, state, sessionStates, calls,
+    // Static PinvouBridgeShared surface (vm root window), for pins that drive
+    // the shared record/consult primitives the event clusters delegate to.
+    shared: root.PinvouBridgeShared,
     defer(name) {
       // 每次创建全新对象：同一 invoke 名的第二次 defer 不得覆盖第一次的 resolve。
       const d = {};
@@ -249,6 +252,13 @@ test('desktop cold reopen materializes unclosed persisted foreground waiting row
   assert.equal(waits[0].recoveryTurnId, 'turn_tauri_cold');
 });
 
+// Behavior-neutrality control (round-10 fix wave): the shared
+// dedupeCachedAndPersistedRecoveryNotices gained a totality guard that skips
+// null/non-object persisted entries before the scan and pushes truthy items
+// only (they used to fall through the duplicateAt<0 push into the combined
+// list). Today's callers cannot produce such entries, so no observable edge
+// changed: the dedupe fixtures below keep their exact inputs and expectations
+// and must stay green unchanged.
 test('desktop cold reopen dedupe keeps the newer persisted attempt of an op-less wait', async () => {
   // Attempt progression: retry attempts 1..N collapse into ONE open analyzer
   // entry, so a cached attempt-1 card and the persisted attempt-2
@@ -377,6 +387,110 @@ test('desktop recovery slow disk hydration drops stale cached foreground waiting
   }, { id: 'task' }), true);
   assert.equal(rt.state.chatItems.filter(item => item.modelRecovery?.operation_id === 'tauri-fg-closed').length, 0,
     'Tauri cached restore must drop stale foreground waiting already closed on disk');
+});
+
+// ── Round-10 orphan activeTurnTimelineId window (fetch-wins switch-back) ──
+
+test('desktop fetch-wins switch-back clears an orphan activeTurnTimelineId before the recovery consult', async () => {
+  // Round-10 P5b: switching back to a live session whose cached buffer holds
+  // a local ui_* user_start row replaces the timeline fetch-wins with the
+  // backend log, which does not carry the ui_* row. loadWorkingSetFrom
+  // restored the ui_* id into state.activeTurnTimelineId, and
+  // foregroundRecoveryTurnId prefers that stale id over the fetched open
+  // start — a post-switch-back foreground transient_error was recorded under
+  // an orphan id the timeline cannot resolve. The switch must clear the id
+  // when the committed fetched timeline does not carry it, so the consult
+  // falls to the fetched open start.
+  const t0 = Date.now() - 60_000;
+  const uiId = 'ui_switch_target_1_0';
+  const localTurnTimeline = [
+    { turn_id: uiId, event: 'user_start', timestamp: t0, ts: new Date(t0).toISOString(), ui_turn_index: 0 },
+  ];
+  const receipt = {
+    state: 'waiting', operation_id: 'orphan-consult', attempt: 1, max_attempts: 5,
+    next_retry_at_ms: t0 + 120_000,
+  };
+  const rt = loadSessionsFeature({});
+  rt.state.activeSessionId = 'other';
+  rt.sessionStates['switch-target'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false }, chatItems: [],
+    // remoteTurnActive keeps the buffer live on the web lane (its switch
+    // escalates hydrateLiveSession from it); the desktop lane reaches the
+    // same branch through the explicit hydrateLiveSession option below.
+    remoteTurnActive: true,
+    turnTimeline: localTurnTimeline,
+    activeTurnTimelineId: uiId,
+  };
+  rt.setHandler('load_session', () => ({ metadata: { id: 'switch-target' }, messages: [], artifacts: [] }));
+  // Backend timing log rebuilt in the turn_* namespace: the local ui_* row is gone.
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn_be_switch', event: 'user_start', timestamp: t0 + 5, ts: new Date(t0 + 5).toISOString() },
+  ]);
+  assert.equal(await rt.api.switchToSessionInternal('switch-target', false, 'test', { hydrateLiveSession: true }), true);
+  assert.equal(rt.state.turnTimeline.length, 1, 'precondition: fetch-wins committed the backend timeline');
+  assert.equal(rt.state.turnTimeline[0].turn_id, 'turn_be_switch');
+  assert.equal(rt.state.activeTurnTimelineId, null,
+    'a fetched timeline that lacks the restored id must clear it before any recovery consult');
+  // chat-events passes latestOpenTimelineStart() over the committed state —
+  // the sessions harness does not mount that cluster, so mirror its exact
+  // selection (latest user_start without an assistant_done) here.
+  const events = rt.state.turnTimeline;
+  const completed = Object.create(null);
+  events.forEach(event => { if (event && event.event === 'assistant_done') completed[event.turn_id] = true; });
+  let openStart = null;
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event && event.event === 'user_start' && !completed[event.turn_id]) { openStart = event; break; }
+  }
+  const record = rt.shared.recordModelRecoveryTimeline(rt.state, openStart, receipt);
+  assert.ok(record, 'the post-switch-back foreground receipt is recorded');
+  assert.equal(record.turn_id, 'turn_be_switch',
+    'the owning turn id must be a fetched turn id, never the orphaned ui_* id');
+});
+
+test('desktop fetch-wins keeps a restored activeTurnTimelineId the fetched timeline still carries, and cached restore keeps it entirely', async () => {
+  // Keep-side controls for the orphan-id pin above: the clear must fire ONLY
+  // when the committed fetched timeline lacks the id. A fetched log that
+  // still carries the ui_* row keeps the pointer, and an empty fetched log
+  // is a cached restore where the pointer must survive untouched.
+  const t0 = Date.now() - 60_000;
+  const uiId = 'ui_switch_target_1_0';
+  const localTurnTimeline = [
+    { turn_id: uiId, event: 'user_start', timestamp: t0, ts: new Date(t0).toISOString(), ui_turn_index: 0 },
+  ];
+  const makeBuffer = () => ({
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false }, chatItems: [],
+    remoteTurnActive: true,
+    turnTimeline: localTurnTimeline,
+    activeTurnTimelineId: uiId,
+  });
+
+  // Fetched timeline still carries the ui_* row: the pointer is kept.
+  const kept = loadSessionsFeature({});
+  kept.state.activeSessionId = 'other';
+  kept.sessionStates['switch-target'] = makeBuffer();
+  kept.setHandler('load_session', () => ({ metadata: { id: 'switch-target' }, messages: [], artifacts: [] }));
+  kept.setHandler('get_session_timeline', () => [
+    localTurnTimeline[0],
+    { turn_id: 'turn_be_switch', event: 'user_start', timestamp: t0 + 5, ts: new Date(t0 + 5).toISOString() },
+  ]);
+  assert.equal(await kept.api.switchToSessionInternal('switch-target', false, 'test', { hydrateLiveSession: true }), true);
+  assert.equal(kept.state.activeTurnTimelineId, uiId,
+    'a fetched timeline that carries the restored id keeps the pointer');
+
+  // Fetched timeline empty: cached restore keeps pointer and local rows.
+  const cached = loadSessionsFeature({});
+  cached.state.activeSessionId = 'other';
+  cached.sessionStates['switch-target'] = makeBuffer();
+  cached.setHandler('load_session', () => ({ metadata: { id: 'switch-target' }, messages: [], artifacts: [] }));
+  cached.setHandler('get_session_timeline', () => []);
+  assert.equal(await cached.api.switchToSessionInternal('switch-target', false, 'test', { hydrateLiveSession: true }), true);
+  assert.equal(cached.state.activeTurnTimelineId, uiId,
+    'an empty fetched log is a cached restore; the pointer must survive untouched');
+  assert.equal(cached.state.turnTimeline, cached.sessionStates['switch-target'].turnTimeline,
+    'cached restore commits the local timeline rows');
 });
 
 for (const bufferBusy of [false, true]) {

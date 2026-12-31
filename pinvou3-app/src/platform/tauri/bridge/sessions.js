@@ -1167,6 +1167,19 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       state.pinvouSceneEvents = pinvouSceneEvents.length ? pinvouSceneEvents : (liveBuffer.pinvouSceneEvents || []);
       state.steeredMessages = steeredMessages.length ? steeredMessages : (liveBuffer.steeredMessages || []);
       state.turnTimeline = turnTimeline.length ? turnTimeline : (liveBuffer.turnTimeline || []);
+      // Fetch-wins may replace the cached timeline with a fetched log that no
+      // longer carries the local ui_* user_start row the restored
+      // activeTurnTimelineId points at; foregroundRecoveryTurnId prefers that
+      // id and would record a post-switch-back foreground recovery under an
+      // orphan id the committed timeline cannot resolve. Clear it when the
+      // committed fetched timeline lacks it — the consult then falls to the
+      // fetched open start. Cached restore (fetched empty) keeps the id.
+      const fetchedLacksActiveTurnId = turnTimeline.every(
+        row => !row || String(row.turn_id) !== String(state.activeTurnTimelineId),
+      );
+      if (turnTimeline.length && state.activeTurnTimelineId && fetchedLacksActiveTurnId) {
+        state.activeTurnTimelineId = null;
+      }
       state.artifacts = filterSessionArtifacts(
         mergeHydratedArtifacts(saved.artifacts, liveArtifacts),
         state.activeSessionId
