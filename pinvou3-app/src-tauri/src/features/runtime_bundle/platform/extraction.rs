@@ -1434,7 +1434,9 @@ impl Pinvou3Bundle {
     }
 
     /// Retry a global fallback at spawn time. Derive the path and failure
-    /// together, from the same snapshot that was used to prepare the profile.
+    /// together, from one fresh snapshot shared by path and failure: the
+    /// global configuration is re-read here, not the earlier snapshot that
+    /// prepared the profile.
     pub(crate) fn resolve_work_mode_mcp_fallback(
         &self,
         session_id: &str,
@@ -1443,8 +1445,9 @@ impl Pinvou3Bundle {
         if config_path != self.mcp_json.as_path() {
             return Ok(None);
         }
-        let (path, missing_artifact_scope) = self.write_work_mode_mcp_config(Some(session_id));
-        if let Some(error) = missing_artifact_scope {
+        let (path, global_fallback_missing_scope) =
+            self.write_work_mode_mcp_config(Some(session_id));
+        if let Some(error) = global_fallback_missing_scope {
             return Err(error);
         }
         Ok((path != self.mcp_json).then_some(path))
@@ -1478,7 +1481,11 @@ impl Pinvou3Bundle {
             .is_some_and(|servers| servers.contains_key("browser"));
         // Remote Chat inventories the actual controlled session's artifact directory.
         // Scope document writers even when Browser MCP is unavailable.
-        let mut missing_artifact_scope = None;
+        // Set once a bind SUCCEEDED in the in-memory copy: the profile write
+        // below is what carries that scope, so if the write fails and the
+        // caller falls back to the global mcp.json, that fallback would miss
+        // the session scope — hence the marker name.
+        let mut global_fallback_missing_scope = None;
         if let Some(id) = session_id {
             for (package, tool, unavailable) in [
                 ("pptx", "make_pptx", "pptx_session_profile_unavailable"),
@@ -1490,14 +1497,17 @@ impl Pinvou3Bundle {
             ] {
                 match bind_work_session_artifact_output(&mut mcp, id, package, tool) {
                     Ok(true) => {
-                        missing_artifact_scope.get_or_insert(unavailable);
+                        global_fallback_missing_scope.get_or_insert(unavailable);
                     }
                     Ok(false) => {}
                     Err(()) => return (base, Some(unavailable)),
                 }
             }
         }
-        if browser_entry.is_none() && !has_reserved_browser && missing_artifact_scope.is_none() {
+        if browser_entry.is_none()
+            && !has_reserved_browser
+            && global_fallback_missing_scope.is_none()
+        {
             return (base, None);
         }
         let work_path = session_id.map_or_else(paths::browser_work_mcp_json, |session_id| {
@@ -1561,11 +1571,11 @@ impl Pinvou3Bundle {
                 // On write failure, return the global configuration. Returning the
                 // session-specific path could make the Engine load stale or missing data;
                 // the global fallback degrades by omitting browser tools instead of failing.
-                (base, missing_artifact_scope)
+                (base, global_fallback_missing_scope)
             }
             // Serialization of a Value should not fail, but use the same global fallback
             // as a write failure if it does.
-            Err(_) => (base, missing_artifact_scope),
+            Err(_) => (base, global_fallback_missing_scope),
         }
     }
 
@@ -3218,29 +3228,53 @@ mod tests {
             std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
 
             let py_probe = r#"
-import ast, json, os, sys
+import ast, json, os, stat, sys
 
 payload = json.loads(sys.argv[1])
 path = payload["script"]
 with open(path, encoding="utf-8") as fh:
     source = fh.read()
 tree = ast.parse(source, filename=path)
+
+# Execute the script's own module-level helpers instead of pattern-matching
+# the AST, then resolve the artifacts directory through the exact call the
+# script's publish path makes. Any helper the call chain needs must exist at
+# module level, or the exec below fails loudly.
+HELPERS = {
+    "_prepare_session_artifacts_dir",
+    "_session_artifacts_root",
+    "_default_artifacts_dir",
+    "_artifacts_dir",
+    "_SessionArtifactsInvalidError",
+    "_SessionArtifactsRedirectError",
+}
+stmts = []
+for node in tree.body:
+    if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in HELPERS:
+        stmts.append(node)
+    elif (
+        isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "_session_artifacts_dir"
+    ):
+        stmts.append(node)
+ns = {"os": os, "stat": stat}
+exec(compile(ast.Module(body=stmts, type_ignores=[]), path, "exec"), ns)
+
 if payload["package"] == "pptx":
+    # make_pptx publishes through a single session-aware call; run that
+    # exact assign inside the helper namespace and read the result.
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "make_pptx")
-    stmts = [
-        n for n in fn.body
+    arts = [
+        n for n in ast.walk(fn)
         if isinstance(n, ast.Assign)
         and isinstance(n.targets[0], ast.Name)
-        and n.targets[0].id in ("_default_art", "art")
+        and n.targets[0].id == "art"
     ]
-    assert [n.targets[0].id for n in stmts] == ["_default_art", "art"], stmts
-    ns = {"os": os}
-    exec(compile(ast.Module(body=stmts, type_ignores=[]), path, "exec"), ns)
+    assert len(arts) == 1, arts
+    exec(compile(ast.Module(body=arts, type_ignores=[]), path, "exec"), ns)
     resolved = ns["art"]
 else:
-    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_artifacts_dir")
-    ns = {"os": os}
-    exec(compile(ast.Module(body=[fn], type_ignores=[]), path, "exec"), ns)
     resolved = ns["_artifacts_dir"]()
 print(json.dumps({"resolved": resolved}))
 "#;
