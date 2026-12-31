@@ -12,6 +12,7 @@ receipt).
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -41,6 +42,7 @@ def _session(name, prompt):
 class RecoverSessionIdCapTests(unittest.TestCase):
     def _sessions_dir(self, entries):
         root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         home = root / "home"
         sessions = home / "sessions"
         sessions.mkdir(parents=True)
@@ -55,7 +57,10 @@ class RecoverSessionIdCapTests(unittest.TestCase):
         # unique-match answer a full scan would have produced is exactly what
         # the pre-fix behavior returned here, so the None is a behavioral
         # change, not a restatement.
-        limit = getattr(community_driver, "MAX_RECOVERY_SESSION_FILES", 64)
+        # Reference the real module constant directly: a silent 64 fallback
+        # would keep the fixtures self-consistent if the constant were
+        # renamed or moved, re-testing nothing. Fail loud instead.
+        limit = community_driver.MAX_RECOVERY_SESSION_FILES
         entries = [_session(f"filler-{index:04d}.json", f"filler-{index}")
                    for index in range(limit + 1)]
         entries.append(_session("zz-real.json", "recover-me"))
@@ -68,7 +73,7 @@ class RecoverSessionIdCapTests(unittest.TestCase):
         # Boundary control: exactly MAX_RECOVERY_SESSION_FILES entries with
         # one match still recovers (the cap skips only `>` the cap, so honest
         # directories at the boundary keep today's semantics).
-        limit = getattr(community_driver, "MAX_RECOVERY_SESSION_FILES", 64)
+        limit = community_driver.MAX_RECOVERY_SESSION_FILES
         entries = [_session(f"filler-{index:04d}.json", f"filler-{index}")
                    for index in range(limit - 1)]
         entries.append(_session("zz-real.json", "recover-me"))
