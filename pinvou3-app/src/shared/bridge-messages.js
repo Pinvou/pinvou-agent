@@ -453,10 +453,14 @@
         // (2) a regressive foreground waiting receipt with NO existing card of
         // that lineage on screen must not create a phantom bubble — returning
         // false falls through to the pre-existing generic error-notice
-        // fallback in the listener, the same display semantics as the native
-        // lane. An existing card still reaches the upsert so it can be
-        // updated/hidden in place (the upsert refuses regressive updates on
-        // its own).
+        // fallback in the listener. Card and timeline behavior stay at parity
+        // with the native lane (both refuse the retrying card and the timeline
+        // push), but the error-text display intentionally differs: the native
+        // chat:transient_error arm consumes the event silently, while the
+        // classic lanes surface the generic ⚠️ notice — the error is shown to
+        // the user instead of swallowed. An existing card still reaches the
+        // upsert so it can be updated/hidden in place (the upsert refuses
+        // regressive updates on its own).
         const timeline = Array.isArray(state.turnTimeline) ? state.turnTimeline : [];
         const sharedApi = window.PinvouBridgeShared;
         const regressiveWaiting = Boolean(foregroundReceipt && owningTurnId
