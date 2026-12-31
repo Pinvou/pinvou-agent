@@ -453,11 +453,15 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         # 传进沙箱）。沙箱内环境由 command() 的 --setenv
                         # 全量提供；text + errors="replace" 解码口径已内建
                         # 于 bounded_run 契约，timeout 语义不变。
+                        # spawner=_spawn_plain：command() 的 bwrap argv 同样
+                        # 不属于受信验证器分支（非 sys.executable 会被拒），
+                        # 语义与引入上限前的裸 subprocess.run 完全一致。
                         result = sandbox.bounded_run(
                             sandbox.command(variants[variant], req, root, home,
                                             proxy_socket=proxy_socket, xvfb=args.xvfb),
                             env=sandbox.HOST_SPAWN_ENV,
-                            timeout=request["timeout_secs"] + 60)
+                            timeout=request["timeout_secs"] + 60,
+                            spawner=sandbox._spawn_plain)
                         stdout_text, stderr_text, cap_reason = legacy.capped_child_streams(result)
                         legacy.write(root / f"stdout-{turn}.log", stdout_text)
                         legacy.write(root / f"stderr-{turn}.log", stderr_text)

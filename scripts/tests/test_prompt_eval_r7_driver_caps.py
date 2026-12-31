@@ -480,5 +480,65 @@ class UnknownCasesTokenReprPins(unittest.TestCase):
                     community_driver.run(args)
 
 
+class ModelTurnSpawnRoutingPins(unittest.TestCase):
+    """The two model-run sites must spawn plain, never through the trusted gate.
+
+    bounded_run defaults to the VerifierSubprocess trusted gate, which
+    rejects any argv whose argv[0] is not sys.executable ("unsandboxed host
+    execution requires trusted_host_tool=True"). The suite site spawns the
+    model binary and the community site spawns sandbox.command()'s bwrap
+    argv — both would Runtime error mid-turn if the explicit
+    spawner=sandbox._spawn_plain routing were dropped. This pin fails loud
+    on exactly that regression: the gate raises for non-sys.executable argv
+    only, so legitimate verifier children in the same driver run still
+    exercise the real gate.
+    """
+
+    def test_suite_model_turn_bypasses_the_trusted_verifier_gate(self):
+        real_gate_run = sandbox_module.VerifierSubprocess.run
+
+        def gate_rejects_model_argv(argv, **kwargs):
+            if argv and argv[0] != sys.executable:
+                raise AssertionError("model turn routed into the trusted verifier gate")
+            return real_gate_run(argv, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = suite_args(root)
+            args.binary = flood_binary(root)
+            with patch.object(sandbox_module.VerifierSubprocess, "run",
+                              side_effect=gate_rejects_model_argv), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                suite_driver.run(args)
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual(len(rows), 1, "the turn still lands a receipt row")
+            self.assertEqual(rows[0]["status"], "host_error",
+                             "the flood must fail closed via the cap, not crash on routing")
+
+    def test_community_model_turn_bypasses_the_trusted_verifier_gate(self):
+        real_gate_run = sandbox_module.VerifierSubprocess.run
+
+        def gate_rejects_model_argv(argv, **kwargs):
+            if argv and argv[0] != sys.executable:
+                raise AssertionError("model turn routed into the trusted verifier gate")
+            return real_gate_run(argv, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = community_args(root)
+            binary = flood_binary(root)
+            with patch.object(sandbox_module.VerifierSubprocess, "run",
+                              side_effect=gate_rejects_model_argv), \
+                    community_runtime(community_driver) as _proxy, \
+                    patch.object(community_driver.sandbox, "command",
+                                 return_value=[str(binary)]):
+                community_driver.run(args)
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual(len(rows), 2, "the community protocol still pairs both rows")
+            for row in rows:
+                self.assertEqual(row["status"], "host_error",
+                                 "the flood must fail closed via the cap, not crash on routing")
+
+
 if __name__ == "__main__":
     unittest.main()

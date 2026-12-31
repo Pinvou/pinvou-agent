@@ -976,9 +976,13 @@ def _run_locked(args, output):
                         # （text + errors="replace" 已内建于该契约），env 仍
                         # 传组合后的隔离 home 环境，timeout 语义不变
                         # （TimeoutExpired 照旧由下方分支落账）。
+                        # spawner=_spawn_plain：模型二进制不是受信验证器分支
+                        # 的合法 argv（非 sys.executable 会被受信门拒绝），
+                        # 语义与引入上限前的裸 subprocess.run 完全一致。
                         result = sandbox.bounded_run(
                             [str(args.binary.resolve()), str(request_file)], env=env,
-                            timeout=request["timeout_secs"] + 60)
+                            timeout=request["timeout_secs"] + 60,
+                            spawner=sandbox._spawn_plain)
                         raw = root / f"response-{turn}.json"
                         stdout_text, stderr_text, cap_reason = capped_child_streams(result)
                         write(root / f"stdout-{turn}.log", stdout_text)
