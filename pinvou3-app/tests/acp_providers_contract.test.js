@@ -1116,8 +1116,8 @@ assert.ok(
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /if\s*\(\s*result\?\.keyringWarning\s*\)\s*\{[\s\S]{0,300}notify\(warning,\s*'warn'\)/,
-  'provider removal keyringWarning must render as a warning-styled toast'
+  /if\s*\(\s*result\?\.keyringWarning\s*\)\s*\{[\s\S]{0,500}deliverPendingDeleteWarning\(\)/,
+  'provider removal keyringWarning must be stashed in the retained owner and delivered'
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
@@ -1137,6 +1137,60 @@ assert.match(
   PROVIDERS_SECTION_CODE,
   /data-testid="acp-providers-keyring-warning"[\s\S]{0,120}role="status"/,
   'the cleanup warning must expose status semantics'
+);
+// Round-16 review P2-3: an uninstall response belongs to the initiating
+// agent. The response refreshes THAT agent's cache entry, and the visible
+// state (status, error, success toast) is guarded by the CURRENT selection —
+// the same guard loadAgent applies — so a late response after the user
+// switched tabs can no longer overwrite the selected tab's status, clear its
+// error, or toast A's success on B. Failures are guarded the same way.
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const uninstall = async \(\) => \{[\s\S]{0,400}const agent = activeAgent;/,
+  'uninstall must pin the initiating agent before awaiting the command'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /PROVIDER_SECTION_CACHE\.set\(agent, \{ view: cached\.view \|\| null, status: next \}\)/,
+  'the uninstall response must refresh the initiating agent cache entry'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /if \(agent === activeAgentRef\.current\) \{\s*setStatus\(next\);\s*setError\(''\);/,
+  'the uninstall response must guard the visible status with the current selection'
+);
+assert.strictEqual(
+  (PROVIDERS_SECTION_CODE.match(
+    /if \(agent === activeAgentRef\.current\) \{\s*setError\(String\(e\)\);/g
+  ) || []).length,
+  2,
+  'uninstall and remove failures must not write the initiating agent error into another tab'
+);
+// Round-16 review P2-4: the deletion keyring warning is a one-time result
+// that used to live only in component state — leaving the section while the
+// delete was pending unmounted its only owner and the result was
+// unrecoverable. It must be stashed in a module-level owner associated with
+// the initiating agent, delivered immediately only while that agent's tab is
+// selected and the section is mounted, and re-delivered on mount/tab switch.
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const PENDING_DELETE_WARNING = \{ agent: null, warning: '' \};/,
+  'the deletion warning must be retained in an owner that survives navigation'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /PENDING_DELETE_WARNING\.agent = agent;\s*PENDING_DELETE_WARNING\.warning = warning;\s*deliverPendingDeleteWarning\(\);/,
+  'the deletion warning must be stashed with the initiating agent, then delivered'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const deliverPendingDeleteWarning = \(\) => \{[\s\S]{0,400}sectionMountedRef\.current\) return;[\s\S]{0,300}notify\(warning,\s*'warn'\);/,
+  'immediate delivery must require the initiating tab still selected and the section still mounted, and render warn-styled'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /PENDING_DELETE_WARNING\.warning &&\s*PENDING_DELETE_WARNING\.agent === activeAgent/,
+  'a stashed deletion warning must be re-delivered when its agent tab is reopened'
 );
 const codexAcpModSource = fs.readFileSync(
   path.join(TAU, 'features', 'codex_acp', 'mod.rs'),
@@ -1192,5 +1246,31 @@ for (const [index, literal] of statusLiterals.entries()) {
     `CodexAcpStatus literal #${index + 1} in status_for must not hardcode keyring_cleanup_warning to None`
   );
 }
+
+// Round-16 review P2-5: the channel-flip uninstall warning ("another copy
+// remains; uninstall again") must retire when the LAST installation is
+// removed — the status readers fold runtime_errors into status.error, so the
+// persistent display would otherwise keep asking for an uninstall that no
+// longer has any target. The uninstall tail must call the retirement helper
+// on the not-installed branch, and the helper must strip warning clauses
+// separately from unrelated errors.
+const uninstallStart = codexAcpModSource.search(/fn\s+uninstall_acp_agent\s*\(/);
+assert.ok(uninstallStart >= 0, 'mod.rs must define uninstall_acp_agent');
+const uninstallTail = codexAcpModSource.slice(uninstallStart);
+const uninstallEnd = uninstallTail.search(/\n {2}(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w/);
+const uninstallCode = stripCodeComments(
+  uninstallTail.slice(0, uninstallEnd > 0 ? uninstallEnd : undefined),
+  { rust: true }
+);
+assert.match(
+  uninstallCode,
+  /if status\.installed \{[\s\S]*?CHANNEL_FLIP_WARNING_MARKER[\s\S]*?\} else \{\s*retire_channel_flip_warning\(&self\.runtime_errors, backend, &mut status\.error\);\s*\}/,
+  'uninstall must record the channel-flip warning only while an install remains and retire it on the final uninstall'
+);
+assert.match(
+  codexAcpModSource,
+  /fn strip_channel_flip_warning\(existing: &str\) -> Option<String>/,
+  'the channel-flip warning retirement must strip clauses without touching unrelated errors'
+);
 
 console.log('acp_providers_contract: OK (all invariants hold)');

@@ -112,6 +112,13 @@ const PROVIDER_SECTION_CACHE = new Map();
 // 缓存（结束态保留供重开查看，安装结束不再自动收起）。
 const INSTALL_LOG_CACHE = { log: null, phase: null };
 
+// 删除结果驻留缓存（round-16 review P2-4）：删除命令可能晚于用户离开设置区
+// 才返回，而一次性通知只存在于组件状态——卸载后无处安放，重开无法恢复。
+// 警告先驻留在这个跨导航存活的 owner，并与发起 Agent 绑定；发起标签页仍被
+// 选中且组件仍挂载时立即投递，否则由挂载/切回发起标签页的 effect 补投递
+// 一次。不在其他标签页上展示 A 的结果（与 loadAgent 的选中守卫同向）。
+const PENDING_DELETE_WARNING = { agent: null, warning: '' };
+
 function keyringCleanupWarningText(warning, copy) {
   if (!warning || !warning.count) return '';
   const details = String(warning.details || '');
@@ -165,6 +172,9 @@ export function ProvidersSection({ t }) {
   const [loginCode, setLoginCode] = useState('');
   const loginPollRef = useRef(null);
   const noticeTimer = useRef(null);
+  // 卸载即置 false：晚到的删除结果不得对已卸载的组件 setState（P2-4 驻留
+  // 投递的挂载守卫）。
+  const sectionMountedRef = useRef(true);
   // CLI 区「重新检测」局部 busy：recheck=true 会强制后端重新 spawn --version
   // 探测（最长 15s），期间必须给按钮转圈反馈，否则看起来「按了没反应」。
   // recheckingAgent 按标签页隔离：按一个只转当前标签页的按钮（后端本就只
@@ -330,6 +340,18 @@ export function ProvidersSection({ t }) {
     }
   };
 
+  // P2-4 驻留警告的一次性投递：发起 Agent 仍被选中且组件仍挂载时立即展示；
+  // 其余情形（已切页/已离开设置区）不动缓存，交由下方 effect 补投递。
+  const deliverPendingDeleteWarning = () => {
+    if (!PENDING_DELETE_WARNING.warning) return;
+    if (PENDING_DELETE_WARNING.agent !== activeAgentRef.current) return;
+    if (!sectionMountedRef.current) return;
+    const warning = PENDING_DELETE_WARNING.warning;
+    PENDING_DELETE_WARNING.agent = null;
+    PENDING_DELETE_WARNING.warning = '';
+    notify(warning, 'warn');
+  };
+
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronously hydrate from cache/clear on tab switch; instant open without flashing a loading state
     setError('');
@@ -356,6 +378,22 @@ export function ProvidersSection({ t }) {
       stopLoginPoll();
       setLoginWaiting(false);
     };
+  }, [activeAgent]);
+
+  // P2-4 补投递：删除完成时组件可能已卸载或停留在其他标签页，警告驻留在
+  // 模块级缓存里跨导航存活；重新进入设置区或切回发起 Agent 的标签页时，
+  // 在这里把仍驻留的警告展示出来（一次性，展示即清除）。只在发起 Agent
+  // 被选中时投递——A 的删除结果不会渲染到 B 的页面上。
+  useEffect(() => {
+    if (
+      PENDING_DELETE_WARNING.warning &&
+      PENDING_DELETE_WARNING.agent === activeAgent
+    ) {
+      const warning = PENDING_DELETE_WARNING.warning;
+      PENDING_DELETE_WARNING.agent = null;
+      PENDING_DELETE_WARNING.warning = '';
+      notify(warning, 'warn');
+    }
   }, [activeAgent]);
 
   // Poll every 2s while installing. The installing flag comes from the
@@ -481,6 +519,7 @@ export function ProvidersSection({ t }) {
 
   useEffect(() => {
     return () => {
+      sectionMountedRef.current = false;
       if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
     };
   }, []);
@@ -538,6 +577,9 @@ export function ProvidersSection({ t }) {
   };
 
   const remove = async () => {
+    // 发起删除的 Agent 与等待期间是否离开本设置区无关：结果驻留/投递都按
+    // 发起时的标签页判定（P2-4）。
+    const agent = activeAgent;
     runBusy('delete');
     const providerId = deleteConfirm?.id;
     // 点击确认即关闭弹窗：失败时不留滞，错误直接显示在红错区（与卸载一致）。
@@ -546,11 +588,11 @@ export function ProvidersSection({ t }) {
       // 删除当前 Provider 会触发后端自动恢复官方：官方默认模型无法预知，
       // 快照失效（传 null）；删非当前 Provider 不影响草稿快照
       const deletingCurrent = Boolean(view && view.currentProviderId === providerId);
-      const result = await invokeTauri('delete_acp_provider', { agent: activeAgent, providerId });
+      const result = await invokeTauri('delete_acp_provider', { agent, providerId });
       if (deletingCurrent) {
-        reseedDraftControlsAfterProviderSwitch(activeAgent, null);
+        reseedDraftControlsAfterProviderSwitch(agent, null);
         // 删除当前 Provider 即回到官方：同样探一次拿官方真实模型列表。
-        markAcpModelsProbePending(activeAgent);
+        markAcpModelsProbePending(agent);
       }
       notify(copy.deleted);
       // Deletion commits first: a keyring delete failure cannot fail the
@@ -559,16 +601,30 @@ export function ProvidersSection({ t }) {
       // delete while an unclaimed secret is still left in the system keychain
       // (the CLI renders the same warning). The frontend renders it through the
       // three-locale i18n template instead of pasting backend copy into a toast.
+      // The warning is one-time and previously lived only in component state:
+      // leaving the section while the delete was pending unmounted its only
+      // owner and the result was unrecoverable. Stash it in the module-level
+      // owner associated with the initiating agent FIRST, then deliver
+      // immediately when that agent's tab is still selected and mounted; the
+      // mount/tab-switch effect delivers any stashed warning otherwise.
       if (result?.keyringWarning) {
         const warning = String(copy.providerKeyringWarning || '').replace(
           '{provider}',
           () => providerId || '',
         );
-        if (warning) notify(warning, 'warn');
+        if (warning) {
+          PENDING_DELETE_WARNING.agent = agent;
+          PENDING_DELETE_WARNING.warning = warning;
+          deliverPendingDeleteWarning();
+        }
       }
       await refresh(true);
     } catch (e) {
-      setError(String(e));
+      // 失败同样属于发起时的 Agent：用户已切到其他标签页时，不得把 A 的
+      // 删除失败写进 B 的红错区（与卸载的选中守卫一致）。
+      if (agent === activeAgentRef.current) {
+        setError(String(e));
+      }
     } finally {
       clearBusy();
     }
@@ -635,13 +691,17 @@ export function ProvidersSection({ t }) {
   };
 
   const uninstall = async () => {
-    runBusy('uninstall:' + activeAgent);
+    // 发起卸载的 Agent 在等待期间是固定的：响应可能晚于用户切换标签页返回，
+    // 可见状态必须仍按发起时的标签页判定（与 loadAgent 的 current-selection
+    // 守卫一致），否则 A 的卸载结果会覆盖 B 的展示并清掉 B 的错误。
+    const agent = activeAgent;
+    runBusy('uninstall:' + agent);
     // 点击确认即关闭弹窗：后端失败（如运行中会话拦截/文件被占用）时弹窗
     // 不留滞，错误直接显示在红错区——否则弹窗盖住错误，看起来「点了没反应」。
     setUninstallConfirm(null);
     try {
       const next = await invokeTauri('uninstall_acp_agent', {
-        agent: activeAgent,
+        agent,
         cleanup: uninstallConfirm?.cleanup,
       });
       // When another channel still has an install, the backend reports it
@@ -652,15 +712,34 @@ export function ProvidersSection({ t }) {
       // at render time: a localized warning is never copied into the persisted
       // error state (otherwise stale copy lingers after a reinstall or a
       // language switch, and Retry cannot clear it).
-      if (next) setStatus(next);
-      setError('');
-      const cleanupWarning = keyringCleanupWarningText(next?.keyring_cleanup_warning, copy);
-      if (!next?.error && !cleanupWarning) {
-        notify(copy.uninstallDone);
+      // The result belongs to the initiating agent: refresh ITS cache entry
+      // (the payload a later tab switch hydrates from), then touch the
+      // visible state only while that agent is still the selected tab — a
+      // late response after the user switched away must not overwrite the
+      // selected tab's status, clear its error, or toast A's success on B
+      // (the same current-selection guard loadAgent applies). The trailing
+      // refresh refreshes the tab actually selected now, mirroring loadAgent.
+      if (next) {
+        const cached = PROVIDER_SECTION_CACHE.get(agent) || {};
+        PROVIDER_SECTION_CACHE.set(agent, { view: cached.view || null, status: next });
+        if (agent === activeAgentRef.current) {
+          setStatus(next);
+          setError('');
+          const cleanupWarning = keyringCleanupWarningText(next?.keyring_cleanup_warning, copy);
+          if (!next?.error && !cleanupWarning) {
+            notify(copy.uninstallDone);
+          }
+        }
+      } else if (agent === activeAgentRef.current) {
+        setError('');
       }
       await refresh(true);
     } catch (e) {
-      setError(String(e));
+      // 失败同样属于发起时的 Agent：用户已切到其他标签页时，不得把 A 的
+      // 卸载失败写进 B 的红错区（B 的状态由它自己的加载/刷新负责）。
+      if (agent === activeAgentRef.current) {
+        setError(String(e));
+      }
     } finally {
       clearBusy();
     }

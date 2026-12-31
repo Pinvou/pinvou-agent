@@ -2253,9 +2253,11 @@ fn persist_search_settings(search: SearchPrefs) -> Result<UserPrefs, String> {
 /// INSIDE the transaction immediately before the migration's keyring
 /// writes. The AUTHORITATIVE read fails closed — a read error refuses the
 /// save before any keyring effect, exactly like the model Replace arm —
-/// with the same fresh-id carve-out the CLI `settings search set` lane
-/// applies: only a Replace over a STORED pointer must verify what it
-/// overwrites; a first key has nothing to verify and proceeds.
+/// and on an unreachable OS keyring the save refuses whenever prior state
+/// is visible: an existing (fallback-answered) VALUE or an existing stored
+/// REFERENCE (round-16 review P2-2, the same rule the CLI `settings search
+/// set` lane applies). A genuinely fresh slot — no stored pointer AND an
+/// empty fallback — still bootstraps through the outage.
 /// The derivation must MATCH the migration's Replace arm — both go through
 /// `SearchCredential::replace_reference` — or the restore would target a
 /// different slot than the write.
@@ -2280,7 +2282,19 @@ fn capture_search_replace_restores(
         let has_stored_pointer = credential.stored_reference(*provider).is_some();
         let previous = match capture_previous_credential(store, &reference) {
             PreviousCredential::Present(value) => {
-                if store.os_keyring_unreachable(&reference) && has_stored_pointer {
+                // Existing-VALUE leg (round-16 review P2-2): the stored
+                // pointer is not the only evidence of prior state at this
+                // slot. After a clear commits but its keyring cleanup fails,
+                // the pointer is gone while the OS store still holds the old
+                // secret; during an outage the authoritative read answers
+                // the FILE FALLBACK, so a read that returns a value proves
+                // the slot is occupied. Overwriting it would land only in
+                // the fallback and the healed OS store's old value would
+                // silently take precedence again — the save must refuse
+                // during an outage regardless of the stored pointer, the
+                // same "existing value OR existing reference" rule the CLI
+                // `settings search set` lane applies.
+                if store.os_keyring_unreachable(&reference) {
                     return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
                 }
                 Some(value)

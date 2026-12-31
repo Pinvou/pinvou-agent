@@ -4367,6 +4367,130 @@ fn stored_pointer_search_replace_refuses_on_an_unreachable_keyring() {
     });
 }
 
+/// The existing-VALUE leg of the outage gate (round-16 review P2-2): a clear
+/// that commits but fails its keyring cleanup removes the stored pointer
+/// while the OS store still holds the old secret; during a later outage the
+/// authoritative capture reads the FILE FALLBACK, so an existing fallback
+/// value at the slot is proof of prior state even without a pointer. The
+/// Replace used to sail through (`previous.is_some()` was only refused when a
+/// pointer existed), overwriting only the fallback and reporting success —
+/// the healed OS store's old value would silently take precedence again. The
+/// subsequent read runs against a FRESH fake store modeling the recovered OS
+/// keyring: the old value is still the effective credential, and the refused
+/// save stranded nothing in the fallback to shadow it.
+#[test]
+fn fallback_backed_replace_without_pointer_refuses_and_survives_recovery() {
+    crate::platform::test_support::with_temp_home(
+        "search-replace-fallback-value-unreachable",
+        || {
+            // The state after a clear committed but its keyring cleanup
+            // failed: the provider record and its stored pointer are gone
+            // from settings, while the OS store still holds the old secret
+            // and the fallback still answers the slot during an outage.
+            UserPrefs::update_transaction(|prefs| {
+                prefs.migrate_models();
+                prefs.search = SearchPrefs {
+                    provider: SearchProvider::Tavily,
+                    enabled_providers: vec![SearchProvider::Bing, SearchProvider::Tavily],
+                    api_key: None,
+                    credentials: Default::default(),
+                };
+                Ok(())
+            })
+            .expect("seed the post-clear settings shape (no stored pointer)");
+            let mut search = search_deletion_payload(Some(CredentialEditAction::Replace));
+            let credential = search.credentials.get_mut(&SearchProvider::Tavily).unwrap();
+            credential.credential_ref = None;
+            credential.api_key = "sk-outage-replace".to_string();
+
+            let reference = SearchProvider::Tavily.credential_reference();
+            let label = format!("{}:{}", reference.service, reference.account);
+            let outage_store = crate::platform::credential_store::RecordingCredentialStore::new();
+            outage_store.set_keyring_unreachable();
+            outage_store.seed(&label, "sk-stale-fallback");
+
+            let error = super::settings::persist_search_settings_inner(search, &outage_store)
+                .expect_err("an outage replace over an existing fallback value must refuse");
+
+            assert!(
+                error.contains("could not be verified"),
+                "the refusal must be the shared unreachable-keyring sentence: {error}"
+            );
+            assert!(
+                outage_store.ops().iter().all(|op| !op.starts_with("set:")),
+                "the refusal must precede the keyring/fallback write: {:?}",
+                outage_store.ops()
+            );
+
+            // Subsequent read on a FRESH fake store modeling the healed OS
+            // keyring: recovery's precedence is intact, and the refused save
+            // left nothing behind that the recovery would shadow.
+            let healed = crate::platform::credential_store::RecordingCredentialStore::new();
+            healed.seed(&label, "sk-old-os");
+            assert_eq!(
+                healed
+                    .get_authoritative(&reference)
+                    .expect("the healed store reads"),
+                Some("sk-old-os".to_string()),
+                "after recovery the OS store's value takes precedence over the fallback"
+            );
+            assert_ne!(
+                outage_store.cached_value(&label).as_deref(),
+                Some("sk-outage-replace"),
+                "the refused save must not have stranded the new key in the fallback"
+            );
+        },
+    );
+}
+
+/// The web persist path funnels through the SAME shared capture (round-16
+/// review P2-2): a Replace payload over an existing fallback value with no
+/// stored pointer must refuse on an unreachable keyring there too, not only
+/// on the search settings save.
+#[test]
+fn fallback_backed_web_replace_without_pointer_refuses_too() {
+    crate::platform::test_support::with_temp_home(
+        "search-replace-fallback-value-web-unreachable",
+        || {
+            UserPrefs::update_transaction(|prefs| {
+                prefs.migrate_models();
+                prefs.search = SearchPrefs {
+                    provider: SearchProvider::Tavily,
+                    enabled_providers: vec![SearchProvider::Bing, SearchProvider::Tavily],
+                    api_key: None,
+                    credentials: Default::default(),
+                };
+                Ok(())
+            })
+            .expect("seed the post-clear settings shape (no stored pointer)");
+            let mut search = search_deletion_payload(Some(CredentialEditAction::Replace));
+            let credential = search.credentials.get_mut(&SearchProvider::Tavily).unwrap();
+            credential.credential_ref = None;
+            credential.api_key = "sk-outage-web-replace".to_string();
+
+            let reference = SearchProvider::Tavily.credential_reference();
+            let label = format!("{}:{}", reference.service, reference.account);
+            let outage_store = crate::platform::credential_store::RecordingCredentialStore::new();
+            outage_store.set_keyring_unreachable();
+            outage_store.seed(&label, "sk-stale-fallback");
+
+            let error =
+                super::settings::persist_web_settings_inner(web_patch(search), &outage_store)
+                    .expect_err("the web path must refuse the same fallback-backed replace");
+
+            assert!(
+                error.contains("could not be verified"),
+                "the refusal must be the shared unreachable-keyring sentence: {error}"
+            );
+            assert!(
+                outage_store.ops().iter().all(|op| !op.starts_with("set:")),
+                "the refusal must precede the keyring/fallback write: {:?}",
+                outage_store.ops()
+            );
+        },
+    );
+}
+
 /// The legacy top-level `search.api_key` payload is promoted into a Replace
 /// credential BEFORE the capture runs, so the stored pointer's previous
 /// secret is captured and restored on a failed prefs commit instead of being

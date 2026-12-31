@@ -1913,8 +1913,11 @@ fn edit<S: CredentialStore>(
     // What the Replace arm wrote and the verified previous value it
     // overwrote. A failed read refuses the replacement up front (review
     // P2), so the stored previous state is always authoritative: Some =
-    // a value that must come back on rollback, None = verified absent
-    // (the failed save's key may be deleted outright).
+    // a value that must come back on rollback, None = verified absent,
+    // or the first-use carve-out's ASSUMED absence on an unreachable
+    // miss for a record with no stored reference (the failed save's key
+    // may be deleted outright — the same first-key assumption the add
+    // and search lanes document).
     let written = std::cell::RefCell::new(Option::<CredentialRestore>::None);
     let transaction = UserPrefs::update_transaction_with_recovery(
         |prefs| {
@@ -2006,7 +2009,23 @@ fn edit<S: CredentialStore>(
                         }
                         PreviousCredential::Absent => None,
                         PreviousCredential::Unreachable => {
-                            return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
+                            // First-use carve-out (review P2, the same decision
+                            // the desktop save arm applies): an ambiguous miss
+                            // refuses only a REPLACEMENT — a record that still
+                            // holds a stored `credential_ref` names a secret in
+                            // the keyring this process cannot verify. A record
+                            // with no stored reference (the first
+                            // `edit --api-key` on a keyless declaration) has
+                            // nothing to verify: the write lands in the
+                            // writable fallback and the Absent-shape restore
+                            // below deletes only what this save writes, so
+                            // refusing would make the first credential
+                            // impossible to store during a keyring outage the
+                            // add and search lanes already ride through.
+                            if existing.credential_ref.is_some() {
+                                return Err(PREVIOUS_CREDENTIAL_UNVERIFIED_MESSAGE.to_string());
+                            }
+                            None
                         }
                         PreviousCredential::ReadFailed(message) => return Err(message),
                     };
@@ -14788,6 +14807,126 @@ mod tests {
                 .credential_state,
             CredentialState::Configured,
             "the working credential posture is untouched"
+        );
+    }
+
+    /// The first-use carve-out of the same gate (review P2, the desktop save
+    /// arm's decision shared with the CLI): a record with NO stored
+    /// `credential_ref` — the first `edit --api-key` on a keyless
+    /// declaration — has nothing to verify on an unreachable keyring, so the
+    /// save must proceed through the writable file fallback exactly like the
+    /// first-time search set and the fresh add do. The ambiguous-miss refusal
+    /// above deliberately fires only on the replacement lane; an
+    /// unconditional `Unreachable` refusal here would pass that pin while
+    /// blocking the first credential during a keyring outage headless
+    /// provisioning needs to ride through, so this pin walks the
+    /// reference-less lane on the same unreachable double.
+    #[test]
+    fn edit_first_credential_succeeds_on_unreachable_keyring_without_a_stored_reference() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("edit-first-credential-unreachable");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-first");
+        let healthy = RecordingStore::new();
+        let id = add_model(&healthy, "FirstKey", "M", "https://api.deepseek.com", None);
+        assert!(
+            UserPrefs::load()
+                .model_by_id(&id)
+                .expect("the record persists")
+                .credential_ref
+                .is_none(),
+            "fixture: the record holds no stored credential reference"
+        );
+        let unreachable = RecordingStore::unreachable_keyring();
+
+        let outcome = edit_credential(&unreachable, &id, Some("MODELS_UNIT_TEST_KEY"), false)
+            .expect("a first credential on a reference-less record must proceed");
+
+        assert_eq!(outcome.exit_code, ExitCode::Success);
+        assert_eq!(
+            unreachable.entries(),
+            vec!["sk-first".to_owned()],
+            "the secret is stored through the file fallback"
+        );
+        assert!(
+            unreachable
+                .operations()
+                .iter()
+                .any(|op| op.starts_with("set:")),
+            "the fallback write actually landed: {:?}",
+            unreachable.operations()
+        );
+        let prefs = UserPrefs::load();
+        let saved = prefs
+            .model_by_id(&id)
+            .expect("the record survives the save");
+        assert_eq!(
+            saved.credential_state,
+            CredentialState::Configured,
+            "the persisted posture is configured"
+        );
+        assert!(
+            saved.credential_ref.is_some(),
+            "the stored reference is persisted for the NEXT edit's replacement gate"
+        );
+    }
+
+    /// The carve-out's rollback: when the allowed first save gets past the
+    /// capture and the prefs commit then fails, the Absent-shape restore
+    /// deletes exactly the fallback write this save made — the prior absent
+    /// state is preserved, the same contract the add lane's fresh-key
+    /// carve-out runs. The `set:` op pin discriminates the carve-out path
+    /// from the refusal lane (a refused save never reaches the write).
+    #[cfg(unix)]
+    #[test]
+    fn edit_first_credential_rollback_deletes_the_fallback_write_on_commit_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("edit-first-credential-rollback");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-first");
+        let healthy = RecordingStore::new();
+        let id = add_model(
+            &healthy,
+            "FirstRollback",
+            "M",
+            "https://api.deepseek.com",
+            None,
+        );
+        let unreachable = RecordingStore::unreachable_keyring();
+        // The commit must fail while the load still succeeds: read-only on
+        // the product data dir blocks the atomic write's staging without
+        // touching settings.json's readability (the same staging the
+        // rotation-rollback pin uses).
+        std::fs::set_permissions(&*_home, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+
+        let result = edit_credential(&unreachable, &id, Some("MODELS_UNIT_TEST_KEY"), false);
+        // Restore write permission first so TempHome's cleanup can delete.
+        std::fs::set_permissions(&*_home, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+        let error = result.expect_err("must fail: the settings commit fails");
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+        assert!(
+            unreachable
+                .operations()
+                .iter()
+                .any(|op| op.starts_with("set:")),
+            "the carve-out let the write land before the commit failed: {:?}",
+            unreachable.operations()
+        );
+        assert!(
+            unreachable.entries().is_empty(),
+            "the rollback must delete the failed save's fallback write: {:?}",
+            unreachable.entries()
+        );
+        let prefs = UserPrefs::load();
+        let kept = prefs
+            .model_by_id(&id)
+            .expect("the record survives the failed save");
+        assert_eq!(
+            kept.credential_state,
+            CredentialState::Missing,
+            "the failed save must not leave a configured posture behind"
         );
     }
 

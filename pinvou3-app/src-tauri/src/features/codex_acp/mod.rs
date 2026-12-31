@@ -1431,11 +1431,75 @@ fn merge_uninstall_warning(existing: Option<String>, warning: &str) -> String {
     }
 }
 
+/// The stable suffix of the channel-flip uninstall warning (round-16 review
+/// P2-5): the interpolated display name and install source live in the
+/// prefix, so both recording and retirement match on the part that never
+/// changes.
+const CHANNEL_FLIP_WARNING_MARKER: &str = "检测到另一渠道的安装仍存在；如需一并移除请再次卸载";
+
+/// Removes every recorded channel-flip uninstall-warning clause from a merged
+/// error, leaving unrelated errors untouched (review P2-5: the warning's
+/// condition — another channel's install still detected — retires when the
+/// LAST installation is removed; the persistent status display would
+/// otherwise keep asking the user to uninstall again when no installation and
+/// therefore no uninstall action is left).
+///
+/// The clauses `merge_uninstall_warning` joins with ASCII "; " are split
+/// again; the warning text itself only contains the full-width "；", so the
+/// separator never cuts inside a warning clause. Returns `None` when no
+/// warning clause is present (the caller must leave the error untouched);
+/// `Some(remainder)` carries the unrelated text that survives — an EMPTY
+/// remainder means the error was only the warning and must be cleared
+/// outright.
+fn strip_channel_flip_warning(existing: &str) -> Option<String> {
+    if !existing.contains(CHANNEL_FLIP_WARNING_MARKER) {
+        return None;
+    }
+    Some(
+        existing
+            .split("; ")
+            .filter(|clause| !clause.contains(CHANNEL_FLIP_WARNING_MARKER))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+/// Retires a recorded channel-flip uninstall warning once the post-uninstall
+/// probe reports no installation left (review P2-5). The status readers
+/// (`status_for`/`status_for_async`) fold `runtime_errors` into
+/// `status.error`, so a warning recorded while another channel's install was
+/// still detected would otherwise persist in the display indefinitely —
+/// asking the user to uninstall again when no installation, and therefore no
+/// uninstall action, is left. Only the warning clauses leave: a coexisting
+/// login/runtime error survives in both the store and the status.
+fn retire_channel_flip_warning(
+    runtime_errors: &AgentRuntimeErrors,
+    backend: AgentBackend,
+    status_error: &mut Option<String>,
+) {
+    if let Some(stored) = runtime_errors.get(backend)
+        && let Some(remainder) = strip_channel_flip_warning(&stored)
+    {
+        if remainder.is_empty() {
+            runtime_errors.clear(backend);
+        } else {
+            runtime_errors.set(backend, remainder);
+        }
+    }
+    // Borrow, don't take: an error with no warning clause must survive
+    // untouched (a take-then-conditional-restore would DROP an unrelated
+    // error when the strip answers None).
+    if let Some(remainder) = status_error.as_deref().and_then(strip_channel_flip_warning) {
+        *status_error = (!remainder.is_empty()).then_some(remainder);
+    }
+}
+
 #[cfg(test)]
 mod uninstall_cleanup_aggregation_tests {
     use super::{
-        KeyringCleanupWarning, UnresolvedKeyringCleanup, cleanup_warning_for_unresolved,
-        merge_uninstall_warning,
+        AgentBackend, AgentRuntimeErrors, CHANNEL_FLIP_WARNING_MARKER, KeyringCleanupWarning,
+        UnresolvedKeyringCleanup, cleanup_warning_for_unresolved, merge_uninstall_warning,
+        retire_channel_flip_warning, strip_channel_flip_warning,
     };
     use crate::platform::credential_store::CredentialReference;
 
@@ -1485,6 +1549,88 @@ mod uninstall_cleanup_aggregation_tests {
             "cleanup warning",
             "an already-present warning must not be duplicated"
         );
+    }
+
+    /// Round-16 review P2-5: the channel-flip warning must retire SEPARATELY
+    /// from unrelated errors. The strip matches the stable marker (the
+    /// interpolated name/source prefix varies with the recorded install
+    /// source), removes every warning clause from a merged string, and
+    /// reports "untouched" for an error that carries no such clause.
+    #[test]
+    fn strip_removes_only_channel_flip_clauses() {
+        let warning_script = format!("Codex 已按 script 渠道卸载，但{CHANNEL_FLIP_WARNING_MARKER}");
+        let warning_npm = format!("Codex 已按 npm 渠道卸载，但{CHANNEL_FLIP_WARNING_MARKER}");
+
+        // Warning-only: the remainder is empty — the caller must CLEAR the
+        // stored error outright instead of keeping an empty string.
+        assert_eq!(
+            strip_channel_flip_warning(&warning_script),
+            Some(String::new())
+        );
+
+        // Merged with an unrelated error: only the warning clause leaves.
+        assert_eq!(
+            strip_channel_flip_warning(&format!("login failed; {warning_script}")),
+            Some("login failed".to_owned())
+        );
+
+        // Two warnings recorded under different install sources both retire.
+        assert_eq!(
+            strip_channel_flip_warning(&format!("{warning_script}; {warning_npm}")),
+            Some(String::new())
+        );
+        assert_eq!(
+            strip_channel_flip_warning(&format!("login failed; {warning_script}; {warning_npm}")),
+            Some("login failed".to_owned())
+        );
+
+        // No warning clause: untouched — the caller must leave the error
+        // alone (an unrelated error must not be rewritten by the retirement).
+        assert_eq!(strip_channel_flip_warning("login failed"), None);
+    }
+
+    /// The last uninstall must retire the previously recorded warning from
+    /// BOTH the persistent store (the status readers fold it into every
+    /// subsequent status) and the uninstall response's own error — otherwise
+    /// the persistent display keeps asking the user to uninstall again with
+    /// no installation left. Unrelated errors survive in both places.
+    #[test]
+    fn retire_clears_stored_and_status_warning_but_keeps_unrelated_errors() {
+        let backend = AgentBackend::CodexAcp;
+        let warning = format!("Codex 已按 script 渠道卸载，但{CHANNEL_FLIP_WARNING_MARKER}");
+
+        // Warning-only: store cleared, status error cleared.
+        let errors = AgentRuntimeErrors::default();
+        errors.set(backend, warning.clone());
+        let mut status_error = Some(warning.clone());
+        retire_channel_flip_warning(&errors, backend, &mut status_error);
+        assert_eq!(
+            errors.get(backend),
+            None,
+            "the obsolete instruction must not persist in the store"
+        );
+        assert_eq!(
+            status_error, None,
+            "the uninstall response must not echo the retired warning"
+        );
+
+        // Merged with an unrelated error: the unrelated part survives in
+        // both the store and the status.
+        let errors = AgentRuntimeErrors::default();
+        let merged = format!("login failed; {warning}");
+        errors.set(backend, merged.clone());
+        let mut status_error = Some(merged);
+        retire_channel_flip_warning(&errors, backend, &mut status_error);
+        assert_eq!(errors.get(backend).as_deref(), Some("login failed"));
+        assert_eq!(status_error.as_deref(), Some("login failed"));
+
+        // An unrelated error carries no warning clause: untouched everywhere.
+        let errors = AgentRuntimeErrors::default();
+        errors.set(backend, "other runtime error".to_owned());
+        let mut status_error = Some("other runtime error".to_owned());
+        retire_channel_flip_warning(&errors, backend, &mut status_error);
+        assert_eq!(errors.get(backend).as_deref(), Some("other runtime error"));
+        assert_eq!(status_error.as_deref(), Some("other runtime error"));
     }
 }
 
@@ -5133,13 +5279,21 @@ impl AcpPool {
         let mut status = self.status_for_async(backend).await;
         if status.installed {
             let warning = format!(
-                "{} 已按 {} 渠道卸载，但检测到另一渠道的安装仍存在；如需一并移除请再次卸载",
+                "{} 已按 {} 渠道卸载，但{}",
                 backend.display_name(),
                 install_source.as_deref().unwrap_or("script"),
+                CHANNEL_FLIP_WARNING_MARKER,
             );
             let merged_stored = merge_uninstall_warning(self.runtime_errors.get(backend), &warning);
             self.runtime_errors.set(backend, merged_stored);
             status.error = Some(merge_uninstall_warning(status.error.take(), &warning));
+        } else {
+            // 圆满收尾（round-16 review P2-5）：移除两份安装中的第一份时上方
+            // 会记录渠道翻转警告；移除最后一份时必须把它一并退场——3033/3207
+            // 的状态读取器会持续把 runtime_errors 带回 status.error，持久展示
+            // 区（前端 statusError）会永远要求用户「再次卸载」，而此时已无安
+            // 装、卸载入口也不再存在。
+            retire_channel_flip_warning(&self.runtime_errors, backend, &mut status.error);
         }
         Ok(status)
     }
