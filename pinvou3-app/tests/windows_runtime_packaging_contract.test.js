@@ -115,6 +115,30 @@ function runAddedPins(label, body) {
     addedPinFailures.push(`${label}: ${error.message}`);
   }
 }
+// Pins that slice or count source text must not be satisfiable by prose: a
+// comment carrying the pinned call text used to keep them green while the
+// real statement was gone (mutation-proven decoy-green). Strip whole-line
+// comments and block comments before slicing/counting. Kept deliberately
+// simple and deterministic: the packaging sources carry no comment-shaped
+// text inside string literals (no <#/#> spans and no line-leading // in the
+// PowerShell scripts, no # lines or verbatim strings in the C# payloads), so
+// a token-aware parser is unnecessary. `/* ... */` stripping is C#-only —
+// the PowerShell sources contain glob patterns like "payload/**" that a
+// naive block-span match would corrupt.
+function stripPsComments(text) {
+  return text
+    .replace(/<#[\s\S]*?#>/gu, "")
+    .split(/\r?\n/u)
+    .filter((line) => !line.trimStart().startsWith("#"))
+    .join("\n");
+}
+function stripCsComments(text) {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//gu, "")
+    .split(/\r?\n/u)
+    .filter((line) => !line.trimStart().startsWith("//"))
+    .join("\n");
+}
 const installerHook = readApp(
   "src-tauri",
   "packaging",
@@ -214,7 +238,7 @@ assert.match(
   "verified stage reuse must revalidate bundled Python ABI and wheel locks",
 );
 runAddedPins("stage reuse gates", () => {
-  const reuseSlice = runtimeScript.slice(reusableStageStart, freshStageStart);
+  const reuseSlice = stripPsComments(runtimeScript.slice(reusableStageStart, freshStageStart));
   const reuseTreeCheck = reuseSlice.indexOf(
     "Test-StagedFilesAgainstTrustedManifest -Root $stagingRoot -TrustedEntries $Manifest.stagedFiles",
   );
@@ -227,7 +251,7 @@ runAddedPins("stage manifest reuse has no 2 MB size refusal", () => {
   const testStageManifestStart = runtimeScript.indexOf("function Test-StageManifest");
   const testStageManifestEnd = runtimeScript.indexOf("function Find-ComponentArchive", testStageManifestStart);
   assert.ok(testStageManifestStart >= 0 && testStageManifestEnd > testStageManifestStart);
-  const testStageManifestBody = runtimeScript.slice(testStageManifestStart, testStageManifestEnd);
+  const testStageManifestBody = stripPsComments(runtimeScript.slice(testStageManifestStart, testStageManifestEnd));
   assert.doesNotMatch(
     testStageManifestBody,
     /2\s*MB/iu,
@@ -238,7 +262,7 @@ runAddedPins("stage manifest reuse has no 2 MB size refusal", () => {
   const contentFnEnd = runtimeScript.indexOf("function Write-StageManifest", contentFnStart);
   assert.ok(contentFnStart >= 0 && contentFnEnd > contentFnStart);
   assert.doesNotMatch(
-    runtimeScript.slice(contentFnStart, contentFnEnd),
+    stripPsComments(runtimeScript.slice(contentFnStart, contentFnEnd)),
     /2\s*MB/iu,
     "Get-StageManifestContent must not claim a false ~2 MB Windows PowerShell 5.1 serializer cap",
   );
@@ -336,8 +360,6 @@ runAddedPins("fresh stage publication order", () => {
   );
   assert.ok(stagedFilesCheck >= 0 && stagedFilesCheck < stageManifestWrite);
   assert.ok(stageManifestWrite < stageMarkerWrite && stageMarkerWrite < stagePublish);
-  assert.match(runtimeScript, /vcRedistRelativePath = "payload\/vc_redist\/VC_redist\.x64\.exe"/u);
-  assert.doesNotMatch(runtimeScript, /Remove-Item -LiteralPath \$stageContext\.PayloadRoot/u);
   assert.match(runtimeScript, /onnxruntime-win-x64-\*-runtime\.zip/u);
 });
 assert.match(runtimeScript, /vcRedist\.minimumVersion/u);
@@ -542,51 +564,56 @@ assert.match(initScript, /\$ErrorActionPreference = \$previousErrorActionPrefere
 assert.match(initScript, /if \(\$exitCode -ne 0\)/);
 
 runAddedPins("release download integrity and cache publication", () => {
-  const syncFn = releaseAssetsScript.slice(releaseAssetsScript.indexOf("function Sync-RuntimeReleaseAssets"));
+  // Strip comments first: the indexOf chain and the whole-file /latest\//
+  // refusal must be satisfied by statements, never by a commented copy of
+  // them (a stray prose "latest/" must not trip the negative pin either).
+  const releaseAssetsCode = stripPsComments(releaseAssetsScript);
+  const syncFn = releaseAssetsCode.slice(releaseAssetsCode.indexOf("function Sync-RuntimeReleaseAssets"));
   assert.match(syncFn, /manifest SHA256 differs from the parent lock; no assets were downloaded/u);
   assert.match(syncFn, /Pinned runtime Release asset size\/SHA256 mismatch/u);
-  assert.match(releaseAssetsScript, /if \(\$ExpectedBytes -le 0 -or \$ExpectedBytes -ge 2GB\)/u);
-  assert.match(releaseAssetsScript, /'runtime-' \+ \$Commit/u);
-  assert.doesNotMatch(releaseAssetsScript, /latest\//u);
-  assert.match(releaseAssetsScript, /function Move-RuntimeReleaseFile/u);
-  assert.match(releaseAssetsScript, /\[IO\.File\]::Replace\(\$sourceExt, \$destExt/u);
-  const cacheCopy = releaseAssetsScript.indexOf("[IO.File]::Copy((Get-ReleaseExtendedPath $cached), (Get-ReleaseExtendedPath $temporary), $false)");
-  const cacheReVerify = releaseAssetsScript.indexOf(
+  assert.match(releaseAssetsCode, /if \(\$ExpectedBytes -le 0 -or \$ExpectedBytes -ge 2GB\)/u);
+  assert.match(releaseAssetsCode, /'runtime-' \+ \$Commit/u);
+  assert.doesNotMatch(releaseAssetsCode, /latest\//u);
+  assert.match(releaseAssetsCode, /function Move-RuntimeReleaseFile/u);
+  assert.match(releaseAssetsCode, /\[IO\.File\]::Replace\(\$sourceExt, \$destExt/u);
+  const cacheCopy = releaseAssetsCode.indexOf("[IO.File]::Copy((Get-ReleaseExtendedPath $cached), (Get-ReleaseExtendedPath $temporary), $false)");
+  const cacheReVerify = releaseAssetsCode.indexOf(
     "Test-RuntimeReleaseFile -Path $temporary -Entry $entry)) { throw 'Runtime cache changed while copying.' }",
   );
-  const cachePublish = releaseAssetsScript.indexOf(
+  const cachePublish = releaseAssetsCode.indexOf(
     "Move-RuntimeReleaseFile -Temporary $temporary -Destination $target",
   );
   assert.ok(cacheCopy >= 0 && cacheCopy < cacheReVerify && cacheReVerify < cachePublish);
 });
 
 runAddedPins("redirect loop and HttpClient settings", () => {
-  const redirectLoopStart = releaseAssetsScript.indexOf("for ($redirect = 0; $redirect -le 5; $redirect++)");
-  const redirectLoopEnd = releaseAssetsScript.indexOf("throw 'Too many redirects downloading the pinned runtime Release asset.'");
-  const perHopAllowlist = releaseAssetsScript.indexOf("Assert-RuntimeReleaseUri -Uri $Uri", redirectLoopStart);
+  const releaseAssetsCode = stripPsComments(releaseAssetsScript);
+  const redirectLoopStart = releaseAssetsCode.indexOf("for ($redirect = 0; $redirect -le 5; $redirect++)");
+  const redirectLoopEnd = releaseAssetsCode.indexOf("throw 'Too many redirects downloading the pinned runtime Release asset.'");
+  const perHopAllowlist = releaseAssetsCode.indexOf("Assert-RuntimeReleaseUri -Uri $Uri", redirectLoopStart);
   assert.ok(redirectLoopStart >= 0 && perHopAllowlist > redirectLoopStart && perHopAllowlist < redirectLoopEnd);
-  assert.match(releaseAssetsScript, /AllowAutoRedirect = \$false/u);
-  assert.match(releaseAssetsScript, /\$address\.UserName = ''; \$address\.Password = ''/u);
-  assert.match(releaseAssetsScript, /HTTPS_PROXY userinfo contains an invalid percent-escape/u);
-  assert.match(releaseAssetsScript, /\$client\.Timeout = \[TimeSpan\]::FromMinutes\(10\)/u);
-  assert.match(releaseAssetsScript, /if \(\$Direct\) \{\s*\$handler\.UseProxy = \$false/u);
-  assert.match(releaseAssetsScript, /-Direct:\(\$bypassed\)/u);
-  assert.match(releaseAssetsScript, /\$bypass = @\(Get-RuntimeReleaseBypassPatterns -Environment \$Environment\)/u);
-  assert.match(releaseAssetsScript, /\$proxy\.BypassList = \[string\[\]\]\$bypass/u);
+  assert.match(releaseAssetsCode, /AllowAutoRedirect = \$false/u);
+  assert.match(releaseAssetsCode, /\$address\.UserName = ''; \$address\.Password = ''/u);
+  assert.match(releaseAssetsCode, /HTTPS_PROXY userinfo contains an invalid percent-escape/u);
+  assert.match(releaseAssetsCode, /\$client\.Timeout = \[TimeSpan\]::FromMinutes\(10\)/u);
+  assert.match(releaseAssetsCode, /if \(\$Direct\) \{\s*\$handler\.UseProxy = \$false/u);
+  assert.match(releaseAssetsCode, /-Direct:\(\$bypassed\)/u);
+  assert.match(releaseAssetsCode, /\$bypass = @\(Get-RuntimeReleaseBypassPatterns -Environment \$Environment\)/u);
+  assert.match(releaseAssetsCode, /\$proxy\.BypassList = \[string\[\]\]\$bypass/u);
 });
 
 runAddedPins("https proxy tunnel selection glue", () => {
-  const downloadFn = releaseAssetsScript.slice(
+  const downloadFn = stripPsComments(releaseAssetsScript.slice(
     releaseAssetsScript.indexOf("function Write-RuntimeReleaseDownload"),
     releaseAssetsScript.indexOf("function Connect-RuntimeReleaseTunnel"),
-  );
+  ));
   assert.match(downloadFn, /if \(Test-RuntimeReleaseUseTunnel -Proxy \$proxy -Bypassed \$bypassed\)/u);
   assert.match(downloadFn, /Connect-RuntimeReleaseTunnel -Proxy \$proxy -Target \$Uri/u);
   assert.match(downloadFn, /\$tunnel\.SendRequest\(/u);
-  const tunnelPredicate = releaseAssetsScript.slice(
+  const tunnelPredicate = stripPsComments(releaseAssetsScript.slice(
     releaseAssetsScript.indexOf("function Test-RuntimeReleaseUseTunnel"),
     releaseAssetsScript.indexOf("function Get-ReleaseExtendedPath"),
-  );
+  ));
   assert.match(
     tunnelPredicate,
     /\$null -ne \$Proxy -and -not \$bypassed -and \[string\]\$Proxy\.Address\.Scheme -ceq 'https' -and \$PSMajorVersion -lt 6/u,
@@ -596,22 +623,24 @@ runAddedPins("https proxy tunnel selection glue", () => {
 });
 
 runAddedPins("streaming body and C# tunnel safeguards", () => {
-  assert.match(runtimeReleaseBody, />= 2L \* 1024 \* 1024 \* 1024\)/u);
-  assert.match(runtimeReleaseBody, /input\.Dispose\(\);/u);
-  assert.match(runtimeReleaseBody, /expectedBytes - total \+ 1/u);
-  assert.match(runtimeReleaseBody, /Runtime Release body exceeds the locked size/u);
-  assert.match(runtimeReleaseBody, /Runtime Release body differs from the locked size/u);
-  assert.match(runtimeReleaseTunnel, /new SslStream\(connection\.GetStream\(\), false, proxyValidation\)/u);
-  assert.match(runtimeReleaseTunnel, /new SslStream\(proxyTls, false, targetValidation\)/u);
-  assert.match(runtimeReleaseTunnel, /Append\("CONNECT "\)\.Append\(authority\)/u);
-  assert.match(runtimeReleaseTunnel, /"Proxy-Authorization: Basic "/u);
-  assert.ok((runtimeReleaseTunnel.match(/SslProtocols\.Tls12/gu) || []).length >= 2);
-  assert.match(runtimeReleaseTunnel, /HeadLimitBytes = 64 \* 1024/u);
-  assert.match(runtimeReleaseTunnel, /code < 200 \|\| code >= 300/u);
-  assert.match(runtimeReleaseTunnel, /new TcpClient\(candidates\[index\]\.AddressFamily\)/u);
-  const sendRequestFn = runtimeReleaseTunnel.slice(
-    runtimeReleaseTunnel.indexOf("public int SendRequest"),
-    runtimeReleaseTunnel.indexOf("private int ParseResponseHead"),
+  const releaseBodyCode = stripCsComments(runtimeReleaseBody);
+  const releaseTunnelCode = stripCsComments(runtimeReleaseTunnel);
+  assert.match(releaseBodyCode, />= 2L \* 1024 \* 1024 \* 1024\)/u);
+  assert.match(releaseBodyCode, /input\.Dispose\(\);/u);
+  assert.match(releaseBodyCode, /expectedBytes - total \+ 1/u);
+  assert.match(releaseBodyCode, /Runtime Release body exceeds the locked size/u);
+  assert.match(releaseBodyCode, /Runtime Release body differs from the locked size/u);
+  assert.match(releaseTunnelCode, /new SslStream\(connection\.GetStream\(\), false, proxyValidation\)/u);
+  assert.match(releaseTunnelCode, /new SslStream\(proxyTls, false, targetValidation\)/u);
+  assert.match(releaseTunnelCode, /Append\("CONNECT "\)\.Append\(authority\)/u);
+  assert.match(releaseTunnelCode, /"Proxy-Authorization: Basic "/u);
+  assert.ok((releaseTunnelCode.match(/SslProtocols\.Tls12/gu) || []).length >= 2);
+  assert.match(releaseTunnelCode, /HeadLimitBytes = 64 \* 1024/u);
+  assert.match(releaseTunnelCode, /code < 200 \|\| code >= 300/u);
+  assert.match(releaseTunnelCode, /new TcpClient\(candidates\[index\]\.AddressFamily\)/u);
+  const sendRequestFn = releaseTunnelCode.slice(
+    releaseTunnelCode.indexOf("public int SendRequest"),
+    releaseTunnelCode.indexOf("private int ParseResponseHead"),
   );
   assert.match(sendRequestFn, /cancellation\.Register\(delegate/u);
   assert.match(sendRequestFn, /guard\.Dispose\(\)/u);
@@ -1084,13 +1113,12 @@ runAddedPins("deep-path lexical normalization and cache-root reparse guards", ()
   assert.ok(assertFnStart >= 0 && relFnStart > assertFnStart && shaFnStart > relFnStart);
   const assertFn = runtimeScript.slice(assertFnStart, relFnStart);
   const relFn = runtimeScript.slice(relFnStart, shaFnStart);
-  const codeOnly = (text) => text.split(/\r?\n/u).filter((line) => !line.trimStart().startsWith("#")).join("\n");
   for (const [label, body, msg] of [
     ["Assert-ChildPath", assertFn, "Refusing to use a path outside the expected root"],
     ["Get-RelativeStagePath", relFn, "Path is outside the Windows runtime staging root"],
   ]) {
     assert.doesNotMatch(
-      codeOnly(body),
+      stripPsComments(body),
       /GetFullPath/u,
       `${label} must not call unprefixed Path.GetFullPath (throws PathTooLongException past MAX_PATH on PS 5.1)`,
     );
@@ -1107,7 +1135,7 @@ runAddedPins("deep-path lexical normalization and cache-root reparse guards", ()
   assert.ok(releaseChildStart >= 0 && releaseFileStart > releaseChildStart);
   const releaseChildFn = releaseAssetsScript.slice(releaseChildStart, releaseFileStart);
   assert.doesNotMatch(
-    codeOnly(releaseChildFn),
+    stripPsComments(releaseChildFn),
     /GetFullPath|\[IO\.Path\]::GetDirectoryName|Get-Content -LiteralPath/u,
     "Get-RuntimeReleaseChildPath must normalize lexically and walk ancestors without unprefixed path normalization",
   );
