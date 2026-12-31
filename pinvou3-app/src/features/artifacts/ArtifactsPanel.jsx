@@ -364,7 +364,25 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
 
       // 切 session(artifacts 整批换了)→ 选中文件已不在新列表 → 清预览、退回列表。
       // 路径含 session id,故「不在列表」可靠区分换 session vs 同 session 内新增文件。
+      // Round-16 review P1: web relative paths do NOT embed the session, so a
+      // same relative path in the NEW session must not keep the old session's
+      // selection alive — the mounted editor would keep reading/writing the
+      // old file identity while the panel shows the other workspace. On web a
+      // selection only survives when it belongs to the active session; the
+      // flush below persists the draft through the owning session before the
+      // editor unmounts (same contract as the path-mismatch branch).
+      const selectedSessionStale = !!(sel && isWeb && sel.sessionId && activeSessionId
+        && sel.sessionId !== activeSessionId);
       useEffect(() => {
+        if (selectedSessionStale) {
+          let cancelled = false;
+          (async () => {
+            const ok = await flushMarkdownPreview();
+            if (cancelled || !ok) return;
+            setSel(null); setPv({}); setTab('list');
+          })();
+          return () => { cancelled = true; };
+        }
         if (sel && artifacts.every((a) => a.path !== sel.path)) {
           const change = bs && bs.artifactChange;
           if (
@@ -391,8 +409,8 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
           })();
           return () => { cancelled = true; };
         }
-        // eslint-disable-next-line react-hooks/exhaustive-deps -- trigger on the pathsKey digest; depending on closure functions like flush/hasDirty would change the trigger frequency
-      }, [pathsKey]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- trigger on the pathsKey + session digest; depending on closure functions like flush/hasDirty would change the trigger frequency
+      }, [pathsKey, activeSessionId]);
 
       async function preview(a, options = {}) {
         const ok = options.skipFlush ? true : await flushMarkdownPreview();
@@ -412,7 +430,11 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
         if (!sel || !sel.path || !pv.loading) return;
         let cancelled = false;
         (async () => {
-          const result = await loadArtifactPreview(sel.path, undefined, { includeInfo: true, includeJson: true, isCancelled: () => cancelled });
+          // Owning-session binding (round-16 review P1): read the selected
+          // file through the session it was selected from, so a same relative
+          // path in another session can never resolve this preview to the
+          // other workspace (bridge default: active session).
+          const result = await loadArtifactPreview(sel.path, isWeb ? (sel.sessionId || activeSessionId) : undefined, { includeInfo: true, includeJson: true, isCancelled: () => cancelled });
           if (!cancelled) setPv(result);
         })();
         return () => { cancelled = true; };

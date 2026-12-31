@@ -66,7 +66,7 @@ function installEditorDomGlobals(rafQueue) {
   };
 }
 
-function createEditorRuntime({ bridgeMock, turndownFactory }) {
+function createEditorRuntime({ bridgeMock, turndownFactory, isWebFlag = false }) {
   const rafQueue = [];
   let currentInst = null;
   let factoryImpl = turndownFactory;
@@ -153,7 +153,7 @@ function createEditorRuntime({ bridgeMock, turndownFactory }) {
     if (spec.includes('artifact-utils.js')) {
       return { artifactErrorCode: () => null, artifactErrorText: (e) => String((e && e.message) || e) };
     }
-    if (spec.includes('platform.js')) return { isWeb: false };
+    if (spec.includes('platform.js')) return { isWeb: isWebFlag };
     if (spec.endsWith('markdown-draft-cache.mjs')) return draftCacheForEditor;
     if (spec.endsWith('markdown-save-confirmation.mjs')) return confirmMod;
     if (spec.endsWith('markdown-reload-controller.mjs')) return reloadMod;
@@ -1032,6 +1032,396 @@ test('P3: undo to previous text during a pending autosave reschedules the save a
     autosaveTimers.clear();
     globalThis.setTimeout = realSetTimeout;
     globalThis.clearTimeout = realClearTimeout;
+    restoreGlobals();
+  }
+});
+
+// Round-16 review P1: undo to baseline (B0) while D1 is in flight, then
+// navigate away BEFORE the write returns. The net-zero input dropped the cache
+// record, so the unmounted confirmation handoff (owner CAS) found nothing to
+// rebase — the disk settled at D1 and reopening showed D1 over the user's
+// undo. Two pins in one flow: (a) the unmount cleanup tracks the pending
+// successor even when it equals the previous baseline, and (b) the write
+// confirmation rebases the cache BEFORE the metadata wait, so a panel remount
+// reading the cache inside the metadata window already sees (B0, D1).
+test('round-16 F3: undo during an in-flight save survives navigation, rebased before metadata', async () => {
+  const p = '/fix940/undo-navigation-handoff.md';
+  let disk = 'B0';
+  const writeStarted = deferredPromise();
+  const infoStarted = deferredPromise();
+  let releaseWrite = null;
+  let releaseInfo = null;
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async (path, content) => {
+        writeStarted.resolve();
+        await new Promise((resolve) => { releaseWrite = resolve; });
+        disk = content;
+      },
+      artifactInfo: async () => {
+        infoStarted.resolve();
+        await new Promise((resolve) => { releaseInfo = resolve; });
+        return {};
+      },
+      readArtifactText: async () => disk,
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const turndown = { turndown: (html) => simpleHtmlToMarkdown(html) };
+  const runtime = createEditorRuntime({ bridgeMock, turndownFactory: () => Promise.resolve(turndown) });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    const ref = { current: null };
+    const inst = runtime.mountEditor({ artifact: { path: p }, initialText: 'B0', initialSavedText: 'B0', t: T }, ref);
+    await tickMicrotasks(20);
+    inst.flushRafs();
+
+    // Type D1 and let the flush carry it into the gated write.
+    inst.ceEl().innerHTML = '<p>D1</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    const flushPromise = ref.current.flush();
+    await writeStarted.promise;
+    await tickMicrotasks(5);
+    assert.equal(disk, 'B0', 'precondition: the gated write has not reached disk yet');
+
+    // Undo back to the baseline inside the write window: the net-zero input
+    // drops the record (the pre-existing invariant).
+    inst.ceEl().innerHTML = '<p>B0</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'B0'), undefined);
+
+    // Navigate away before the write returns. THE FIRST PIN: the unmount
+    // cleanup tracks the pending successor (B0, B0) while the write is still
+    // in flight — the confirmation rebase needs a record to reconcile.
+    inst.unmount();
+    assert.equal(
+      draftCacheMod.peekRestorableMarkdownDraft(p, 'B0'),
+      'B0',
+      'navigation inside the write window must track the equal-to-baseline successor',
+    );
+
+    // The write settles at D1. THE SECOND PIN: the cache is rebased to
+    // (B0, D1) BEFORE the metadata wait — a panel remount reading the cache
+    // inside the metadata window must already see the reconciled record.
+    releaseWrite();
+    await tickMicrotasks(20);
+    assert.equal(disk, 'D1', 'the gated write landed D1');
+    assert.ok(infoStarted.promise, 'precondition: metadata read started');
+    assert.equal(
+      draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'),
+      'B0',
+      'the successor is rebased at write confirmation, before the metadata wait returns',
+    );
+
+    releaseInfo();
+    await flushPromise;
+    await tickMicrotasks(20);
+    assert.equal(
+      draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'),
+      'B0',
+      'the undo stays restorable at the settled disk text after the full settlement',
+    );
+    // A remounted panel restores B0 as an unsaved draft over disk D1.
+    const refN = { current: null };
+    const instN = runtime.mountEditor({
+      artifact: { path: p },
+      initialText: draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'),
+      initialSavedText: 'D1',
+      t: T,
+    }, refN);
+    await tickMicrotasks(20);
+    instN.flushRafs();
+    assert.equal(refN.current.hasDirty(), true, 'the reopened editor presents the surviving undo as unsaved');
+    instN.unmount();
+  } finally {
+    restoreGlobals();
+  }
+});
+
+// Round-16 review P2: a rejection taking longer than the debounce lets the
+// autosave timer recreated by the 'saving' transition queue another save
+// during the current one; the pending branch then resubmitted the identical
+// rejected snapshot even after failure. Retry state must stay tied to the
+// SUBMITTED snapshot: a queued timer with no fresh edit holds the error
+// (same contract as the autosave effect) instead of looping the failed write.
+test('round-16 F4: slow rejection does not resubmit an identical snapshot queued by the saving transition', async () => {
+  const p = '/fix940/slow-rejection-no-requeue.md';
+  let attempts = 0;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const autosaveTimers = new Map();
+  let nextTimerId = 1;
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    if (ms === 1000) {
+      const id = nextTimerId++;
+      autosaveTimers.set(id, () => fn(...rest));
+      return id;
+    }
+    return realSetTimeout(fn, ms, ...rest);
+  };
+  globalThis.clearTimeout = (id) => {
+    if (autosaveTimers.delete(id)) return;
+    return realClearTimeout(id);
+  };
+  const fireAutosaves = async () => {
+    const callbacks = [...autosaveTimers.values()];
+    autosaveTimers.clear();
+    for (const cb of callbacks) cb();
+    await tickMicrotasks(20);
+  };
+  const writeStarted = deferredPromise();
+  let releaseWrite = null;
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          writeStarted.resolve();
+          await new Promise((resolve) => { releaseWrite = resolve; });
+        }
+        throw new Error('markdown_size_limit');
+      },
+      artifactInfo: async () => ({}),
+      readArtifactText: async () => 'B0',
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const turndown = { turndown: (html) => simpleHtmlToMarkdown(html) };
+  const runtime = createEditorRuntime({ bridgeMock, turndownFactory: () => Promise.resolve(turndown) });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    const ref = { current: null };
+    const inst = runtime.mountEditor({ artifact: { path: p }, initialText: 'B0', initialSavedText: 'B0', t: T }, ref);
+    await tickMicrotasks(20);
+    inst.flushRafs();
+
+    inst.ceEl().innerHTML = '<p>D1</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    await fireAutosaves();
+    await writeStarted.promise;
+    await tickMicrotasks(5);
+    assert.equal(attempts, 1, 'precondition: the gated write is in flight');
+
+    // The 'saving' transition re-ran the autosave effect and armed a timer
+    // with NO new edit; it fires while the write is still in flight.
+    inst.renderStable();
+    assert.equal(autosaveTimers.size, 1, 'precondition: the saving transition queued one timer');
+    await fireAutosaves();
+    await tickMicrotasks(5);
+    assert.equal(attempts, 1, 'the queued call waits behind the in-flight save');
+
+    // The rejection lands after the debounce window elapsed.
+    releaseWrite();
+    await tickMicrotasks(30);
+    inst.renderStable();
+    assert.equal(attempts, 1, 'a queued timer with no fresh edit must not resubmit the rejected snapshot');
+    assert.ok(inst.hasErrorBadge(), 'the rejection is presented as an error');
+    assert.equal(autosaveTimers.size, 0, 'the held error arms no timer without a new edit');
+    inst.unmount();
+  } finally {
+    autosaveTimers.clear();
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    restoreGlobals();
+  }
+});
+
+// Round-16 review P2 (fast rejection): a rejection landing after newer input
+// (D2 typed while only D1 was submitted) must mark the SUBMITTED snapshot as
+// the rejected draft. Marking the live draft (D2) froze the hold: the autosave
+// effect treated the newer edit as already attempted and D2 was never sent
+// until yet another input.
+test('round-16 F4: a fast rejection holds the submitted snapshot, not a newer draft typed in the window', async () => {
+  const p = '/fix940/fast-rejection-submitted-snapshot.md';
+  const writes = [];
+  let rejectNext = true;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const autosaveTimers = new Map();
+  let nextTimerId = 1;
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    if (ms === 1000) {
+      const id = nextTimerId++;
+      autosaveTimers.set(id, () => fn(...rest));
+      return id;
+    }
+    return realSetTimeout(fn, ms, ...rest);
+  };
+  globalThis.clearTimeout = (id) => {
+    if (autosaveTimers.delete(id)) return;
+    return realClearTimeout(id);
+  };
+  const fireAutosaves = async () => {
+    const callbacks = [...autosaveTimers.values()];
+    autosaveTimers.clear();
+    for (const cb of callbacks) cb();
+    await tickMicrotasks(20);
+  };
+  const writeStarted = deferredPromise();
+  let releaseGatedWrite = null;
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async (path, content) => {
+        writes.push(content);
+        if (rejectNext) {
+          rejectNext = false;
+          throw new Error('markdown_size_limit');
+        }
+        // Only the second write (D2) is gated, so a newer draft can land
+        // inside its window; later writes succeed outright.
+        if (writes.length === 2) {
+          writeStarted.resolve();
+          await new Promise((resolve) => { releaseGatedWrite = resolve; });
+          throw new Error('markdown_size_limit');
+        }
+      },
+      artifactInfo: async () => ({}),
+      readArtifactText: async () => 'B0',
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const turndown = { turndown: (html) => simpleHtmlToMarkdown(html) };
+  const runtime = createEditorRuntime({ bridgeMock, turndownFactory: () => Promise.resolve(turndown) });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    const ref = { current: null };
+    const inst = runtime.mountEditor({ artifact: { path: p }, initialText: 'B0', initialSavedText: 'B0', t: T }, ref);
+    await tickMicrotasks(20);
+    inst.flushRafs();
+
+    // Type D1, autosave fires, D1 is submitted and rejects fast.
+    inst.ceEl().innerHTML = '<p>D1</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    await fireAutosaves();
+    await tickMicrotasks(20);
+    inst.renderStable();
+    assert.deepEqual(writes, ['D1'], 'precondition: only D1 was submitted');
+    assert.ok(inst.hasErrorBadge(), 'the rejection is presented as an error');
+
+    // THE PIN (mislabel leg): D2 is submitted into the gated write, D3 is
+    // typed INSIDE that write window, and the rejection lands after it. The
+    // hold must reference the SUBMITTED D2 — the newer draft typed in the
+    // window (D3) is a real new edit and must re-arm. Marking the live draft
+    // instead froze D3 behind the error until yet another input.
+    inst.ceEl().innerHTML = '<p>D2</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    assert.equal(autosaveTimers.size, 1, 'the edit arms one autosave timer');
+    await fireAutosaves();
+    await writeStarted.promise;
+    await tickMicrotasks(5);
+    assert.deepEqual(writes.slice(-1), ['D2'], 'precondition: D2 is submitted into the gated write');
+    inst.renderStable();
+
+    // D3 lands inside the write window (real new edit, arms its own timer).
+    inst.ceEl().innerHTML = '<p>D3</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    assert.equal(autosaveTimers.size, 1, 'the window edit arms its autosave timer');
+
+    // The gated write rejects after the window edit landed.
+    releaseGatedWrite();
+    await tickMicrotasks(30);
+    inst.renderStable();
+    // The rejection must not freeze the newer window draft behind the error:
+    // the hold references the SUBMITTED snapshot (D2), so D3 still re-arms
+    // (and the error badge yields to the dirty state of the newer edit).
+    assert.equal(
+      autosaveTimers.size,
+      1,
+      'the newer window draft must re-arm (the hold references the submitted snapshot, not the live draft)',
+    );
+    await fireAutosaves();
+    await tickMicrotasks(20);
+    inst.renderStable();
+    assert.deepEqual(writes, ['D1', 'D2', 'D3'], 'the newer draft is submitted again');
+    assert.equal(autosaveTimers.size, 0, 'settled save leaves no timer');
+    inst.unmount();
+  } finally {
+    autosaveTimers.clear();
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    restoreGlobals();
+  }
+});
+
+// Round-16 review P1 (F2): the web editor binds every file operation to the
+// OWNING session. Web workspace-relative paths resolve through the session
+// (bridge default: the ACTIVE session), so a save/reload issued after the user
+// switched sessions would read or write the same relative path in the OTHER
+// session's workspace.
+test('round-16 F2: web editor file ops carry the owning session', async () => {
+  const p = 'notes.md';
+  const calls = { write: [], info: [], read: [] };
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async (path, content, sessionId) => {
+        calls.write.push([path, content, sessionId]);
+      },
+      artifactInfo: async (path, sessionId) => {
+        calls.info.push([path, sessionId]);
+        return {};
+      },
+      readArtifactText: async (path, sessionId) => {
+        calls.read.push([path, sessionId]);
+        return 'B0';
+      },
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const turndown = { turndown: (html) => simpleHtmlToMarkdown(html) };
+  const runtime = createEditorRuntime({ bridgeMock, turndownFactory: () => Promise.resolve(turndown), isWebFlag: true });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    const ref = { current: null };
+    const inst = runtime.mountEditor({
+      artifact: { path: p, sessionId: 'sess-a' },
+      initialText: 'B0',
+      initialSavedText: 'B0',
+      t: T,
+    }, ref);
+    await tickMicrotasks(20);
+    inst.flushRafs();
+
+    inst.ceEl().innerHTML = '<p>D1</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    const ok = await ref.current.flush();
+    assert.equal(ok, true, 'the save settles');
+    assert.deepEqual(
+      calls.write,
+      [[p, 'D1', 'sess-a']],
+      'the write must carry the owning session, not the active one',
+    );
+    assert.deepEqual(
+      calls.info,
+      [[p, 'sess-a']],
+      'the save-side metadata read must carry the owning session',
+    );
+
+    calls.read.length = 0;
+    calls.info.length = 0;
+    await ref.current.reloadFromDisk({ force: true });
+    assert.deepEqual(
+      calls.read,
+      [[p, 'sess-a']],
+      'the reload read must carry the owning session',
+    );
+    assert.deepEqual(
+      calls.info,
+      [[p, 'sess-a']],
+      'the reload metadata read must carry the owning session',
+    );
+    inst.unmount();
+  } finally {
     restoreGlobals();
   }
 });

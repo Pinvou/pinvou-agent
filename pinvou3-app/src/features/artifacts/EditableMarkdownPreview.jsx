@@ -118,6 +118,14 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   // save settlement are defined by the save settlement's delivery check, not
   // by this mark.
   const writeInFlightRef = useRef(false);
+  // Submitted-snapshot slot (round-16 review P2): the content handed to the
+  // in-flight write. Both the queued-retry decision and the rejection's
+  // error-hold snapshot must reference THIS snapshot rather than the live
+  // draft — the draft can advance (or be undone back to the baseline) inside
+  // the write window while only the older snapshot was submitted. Overwritten
+  // by the next submission; reads are only meaningful while a queued retry
+  // settles against the promise that carried it.
+  const submittedSaveRef = useRef(null);
   /** @type {import('react').MutableRefObject<(() => Promise<boolean>) | null>} */
   const saveNowRef = useRef(null);
   const pendingSaveRef = useRef(false);
@@ -349,7 +357,15 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         if (!editorMountedRef.current) return false;
         if (pendingSaveRef.current) {
           pendingSaveRef.current = false;
-          return saveNow();
+          // Retry only content the settled write did not cover (round-16
+          // review P2): the autosave timer recreated by the 'saving'
+          // transition queues with no new snapshot, and after a rejection the
+          // old blind retry resubmitted the identical failed snapshot. A
+          // rejection with no fresh edit holds the error (same contract as
+          // the autosave effect); a fresh edit (draft differs from the
+          // submitted snapshot) still retries.
+          if (latestDraftRef.current !== submittedSaveRef.current) return saveNow();
+          return latestDraftRef.current === lastSavedRef.current && !pendingDomEditRef.current;
         }
         return latestDraftRef.current === lastSavedRef.current && !pendingDomEditRef.current;
       }
@@ -403,8 +419,17 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       // synchronous section as the write call in the IIFE below, so commit
       // points never see the intermediate state "write issued, mark not set").
       writeInFlightRef.current = true;
+      submittedSaveRef.current = content;
+      // Round-16 review P1: file operations are bound to the OWNING session,
+      // not the globally active one. Web workspace-relative paths resolve
+      // through the session (bridge default: active session), so a write
+      // issued here after the user switched sessions would land in the other
+      // session's workspace file. The web bridge ignores the argument on
+      // desktop (native commands take no session), so passing it unconditionally
+      // is inert there.
+      const artifactSession = draftScopeRef.current;
       const promise = (async () => {
-        await bridge.artifacts.writeArtifactText(artifact.path, content);
+        await bridge.artifacts.writeArtifactText(artifact.path, content, artifactSession);
         // Write confirmation: the in-flight window closes. In the same
         // synchronous section as the baseline/version advances right below —
         // reload commit points see either "in flight + old version" or
@@ -431,6 +456,16 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         // the controller verifies the save version before applying and
         // discards it.
         savedVersionRef.current += 1;
+        // Rebase the cached successor's baseline at write confirmation, BEFORE
+        // the metadata wait (round-16 review P1): from this instant the disk
+        // holds `content`, and a panel remount that reads the cache while this
+        // settlement still awaits artifactInfo would reconcile the successor's
+        // still-old baseline against the new disk body and evict the successor
+        // as an "external disk update". Owner-checked baseline-only CAS: only
+        // the record this instance registered is touched, and the settlement
+        // below still decides the final keep/discard plan (the same CAS there
+        // becomes an idempotent no-op).
+        rebaseMarkdownDraftBaseline(artifact?.path, expectedBaseline, content, draftOwnerRef.current, draftScopeRef.current);
         // Reload generation snapshot (review 2026-11-28, sixth round P2):
         // pinned at the same point as the version advance to record "the
         // reload progress this write is aware of". Every reload started after
@@ -441,7 +476,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         // started inside the wait window are recognized.
         const reloadGenAtWrite = reloadGenerationRef.current;
         let info = initialInfo || null;
-        try { info = await bridge.artifacts.artifactInfo(artifact.path); } catch { /* no-op by design; see surrounding context */ }
+        try { info = await bridge.artifacts.artifactInfo(artifact.path, artifactSession); } catch { /* no-op by design; see surrounding context */ }
         // Confirm the save outcome (review 2026-11-28 P2-③; sixth-round
         // tightening of the reference and delivery): what was persisted is
         // the snapshot taken when the save started; new input inside the
@@ -535,8 +570,12 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         // F3 (PR #940 round-6 review): remember the failing snapshot so the
         // autosave effect can tell a saveState flip (this rejection) from a
         // real new edit — the error must stay until the draft changes again,
-        // not re-arm one write per tick.
-        saveErrorDraftRef.current = latestDraftRef.current;
+        // not re-arm one write per tick. Round-16 review P2: the snapshot is
+        // the SUBMITTED content, not the live draft — a rejection landing
+        // after newer input (D2 typed while only D1 was submitted) must not
+        // mark D2 as the rejected draft, or the hold below would freeze the
+        // newer edit until yet another input.
+        saveErrorDraftRef.current = content;
         // Round-14 review: keep the error classification — Web bridge
         // rejections are standard Error objects; normalize to the message
         // before stringifying, since an `Error: ` prefix breaks stable-code
@@ -550,7 +589,11 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       savingPromiseRef.current = null;
       if (pendingSaveRef.current) {
         pendingSaveRef.current = false;
-        return saveNow();
+        // Same submitted-snapshot guard as the in-flight branch above
+        // (round-16 review P2): a queued timer with no fresh edit must not
+        // resubmit an identical rejected snapshot.
+        if (latestDraftRef.current !== submittedSaveRef.current) return saveNow();
+        return ok;
       }
       return ok;
     } catch {
@@ -589,8 +632,10 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   // etc.) and the factory already ran on every render, so deferring creation
   // to call time changes no observable behavior.
   const reloadFromDisk = useCallback((...args) => createMarkdownReload({
-    readText: (path) => bridge.artifacts.readArtifactText(path),
-    fetchInfo: (path) => bridge.artifacts.artifactInfo(path),
+    // Owning-session binding (round-16 review P1): the reload read must hit
+    // the same workspace the editor saves into, not the globally active one.
+    readText: (path) => bridge.artifacts.readArtifactText(path, draftScopeRef.current),
+    fetchInfo: (path) => bridge.artifacts.artifactInfo(path, draftScopeRef.current),
     snapshot: () => ({
       path: artifactPathRef.current,
       canRead: !!bridge.artifacts.readArtifactText,
@@ -682,6 +727,20 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
     // overwriting an existing ordinary draft or writing to disk.
     if (pendingDomEditRef.current && editableRef.current) {
       rememberPendingHtmlDraft(artifactPathRef.current, editableRef.current.innerHTML, lastSavedRef.current, draftOwnerRef.current, draftScopeRef.current);
+      return;
+    }
+    // Track the pending successor even when it equals the previous baseline
+    // (round-16 review P1): an in-flight write is about to advance the disk
+    // past lastSavedRef, and its confirmation-time rebase reconciles the
+    // cached successor it was registered against. The undo-to-baseline case
+    // DISCARDS the record at input time, so navigating away inside the write
+    // window left nothing for the handoff CAS to rebase — the settled disk
+    // body (D1) won over the user's undo (B0) on reopen. Register the
+    // equal-to-baseline text here while this instance's write is still
+    // unconfirmed; if the write fails, the record's baseline still equals the
+    // disk and peek's reconciliation treats it as clean (no phantom draft).
+    if (writeInFlightRef.current && latestDraftRef.current === lastSavedRef.current) {
+      rememberMarkdownDraft(artifactPathRef.current, latestDraftRef.current, lastSavedRef.current, draftOwnerRef.current, draftScopeRef.current);
     }
   }, []);
 

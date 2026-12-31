@@ -2938,6 +2938,16 @@ function isDeliverable(path) { return pinvouSharedweb().isDeliverable(path); }
         // 已有同名:write_file 跟踪的是相对路径、disk watcher 推的是绝对路径——同一文件
         // 两种 path 会重复。新 path 绝对而旧的相对则用绝对替换(open 可靠),否则忽略重复。
         if (isAbsPath(path) && !isAbsPath(state.artifacts[i].path)) {
+          // Round-16 review P2: 路径形迁移点(tauri artifact-tracker 同位)。
+          // Web 的相对形草稿键带 session 前缀,换形钩子必须带上归属 session,
+          // 否则旧形键查不到记录、重挂面板在绝对形键下找不到未保存草稿——
+          // 恰在草稿救援的目标场景丢草稿。无条件再迁一次无 scope 的旧形键
+          // (历史版本的无 scope 记录),两形各迁一次互不干扰。
+          if (typeof window !== "undefined" && typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__ === "function") {
+            const fromPath = state.artifacts[i].path;
+            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(fromPath, path); } catch { /* 草稿迁移失败不阻塞跟踪 */ }
+            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(fromPath, path, state.activeSessionId); } catch { /* 草稿迁移失败不阻塞跟踪 */ }
+          }
           state.artifacts[i] = { path, basename: bn };
           notify();
         }
