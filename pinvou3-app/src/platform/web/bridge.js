@@ -2415,7 +2415,12 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       rerenderFromMessages({ keepLiveToolMeta: true });
       if (hasLivePresentation) {
         const recoveryHelper = globalThis.PinvouModelRecovery;
-        const recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || []);
+        // The closure consult below only matters for items that carry a
+        // recovery notice, so skip the O(timeline) analysis entirely when the
+        // live buffer has none (the filter is then an identity pass).
+        const recoveryTimeline = liveChatItems.some(item => item?.modelRecovery)
+          ? recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || [])
+          : null;
         const unclosedLiveChatItems = liveChatItems.filter(function (item) {
           return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline, item.recoveryTurnId || null));
         });
