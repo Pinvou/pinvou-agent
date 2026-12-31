@@ -1,5 +1,6 @@
 """Protect reliability reporting from best-of-N and incomplete-run inflation."""
 
+import builtins
 import hashlib
 import importlib.util
 import json
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 spec = importlib.util.spec_from_file_location(
@@ -1722,6 +1724,13 @@ class IdentityTypingAndStatsHygieneTests(unittest.TestCase):
         # ({0, 2} against a declared 3-turn plan) via the cardinality
         # comparison, and a huge present turn must classify without
         # materializing list(range(n)) (probed pre-fix: +221 MiB at 5e6).
+        # The without-materializing claim is asserted, not just documented
+        # (round-r9 P3, B12 pin-strength note): a recording builtins.range
+        # wrapper must never observe the weak check's max(turn)+1 bound
+        # (the exact reinstated-materialization signature); the only
+        # Python-level range call in input_plan_gaps' transitive closure
+        # is the expected set's range(repetitions), which the recorder
+        # delegates untouched.
 
         def rows_for_key(turns, key):
             variant, model, repetition, scenario = key
@@ -1730,21 +1739,41 @@ class IdentityTypingAndStatsHygieneTests(unittest.TestCase):
                     for turn in turns]
 
         key = ("candidate", "m1", 0, "consult")
+        real_range = builtins.range
+        range_calls = []
+
+        def recording_range(*args):
+            range_calls.append(args)
+            return real_range(*args)
+
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.jsonl"
             (Path(directory) / "manifest.json").write_text(json.dumps({
                 "variant": "candidate", "scenarios": ["consult"],
                 "model_ids": ["m1"], "repetitions": 1, "run_id": self.RUN_ID}),
                 encoding="utf-8")
-            gaps = stats.input_plan_gaps(path, rows_for_key([0, 2], key), turn_counts={key: 3})
+            gapped_rows = rows_for_key([0, 2], key)
+            with mock.patch.object(builtins, "range", side_effect=recording_range):
+                gaps = stats.input_plan_gaps(path, gapped_rows, turn_counts={key: 3})
             self.assertIn(key, [tuple(entry) for entry in gaps["partial"]],
                          "a gapped family must stay partial under the cardinality compare")
-            huge = [self._receipt_row(turn=0),
-                    self._receipt_row(turn=5_000_000)]
-            gaps = stats.input_plan_gaps(path, rows_for_key([0, 5_000_000], key))
+            huge_rows = rows_for_key([0, 5_000_000], key)
+            with mock.patch.object(builtins, "range", side_effect=recording_range):
+                gaps = stats.input_plan_gaps(path, huge_rows)
             self.assertIn(key, [tuple(entry) for entry in gaps["partial"]],
                          "the non-contiguous huge turn must classify without "
                          "materializing the expected sequence")
+        # Recorder-liveness control: the expected-set build's range call
+        # proves the wrapper actually sat on builtins.range for both calls
+        # (a silently dead recorder would make the guard below vacuous).
+        self.assertTrue(range_calls,
+                        "the range recorder must observe input_plan_gaps' "
+                        "expected-set build")
+        self.assertFalse(
+            any(args and args[0] == 5_000_001 for args in range_calls),
+            "the weak partial check must compare cardinality without calling "
+            "range(max(turn)+1) (the reinstated list(range(...)) would "
+            "allocate +221 MiB at turn=5e6)")
 
     def test_tool_failure_kinds_non_integer_counts_are_named(self):
         with tempfile.TemporaryDirectory() as directory:
