@@ -16,11 +16,13 @@ import {
   recoveryAgentId,
 } from '../src/features/conversation/model-recovery.js';
 import { conversationItemsForMode } from '../src/features/conversation/deepseek-conversation.js';
+import * as nativeLaneModule from '../src/features/codex/code-native-lane.js';
 import {
   appendLocalUserMessage,
   applyNativeChatEvent,
   createNativeLane,
   hydrateNativeLane,
+  loadNativeSessionLaneSnapshot,
   removeLocalUserMessage,
 } from '../src/features/codex/code-native-lane.js';
 
@@ -620,4 +622,73 @@ for (const lane of ['web', 'tauriMain']) {
     'the disclosed space-path prose collision stays classified (symmetric strip)');
   assert.equal(sandbox.isWorkspaceMentionLine('plain prose'), false, 'prose without a leading @ stays untouched');
   assert.equal(sandbox.isWorkspaceMentionLine('@a @'), false, 'a trailing bare @ stays rejected');
+}
+
+// ── Round-10 A4 P3-1/P3-2: authoritative-reload arming ownership ──
+// needsAuthoritativeReload was a bare boolean with a mark-side-only export:
+// the view cleared it unconditionally on ANY rewind/undo rejection, so a
+// rejected rewind-2 wiped authority armed by rewind-1 whose authoritative
+// reload was still pending (timeline fetch failed, retry window) — the next
+// load hydrated non-authoritatively and merged stale pre-rewind lane extras
+// over the truncated disk. markNativeLaneAuthoritativeReload now mints an
+// arming token (only the arm that CREATED the current arming owns it) and
+// clearNativeLaneAuthoritativeReload compare-and-clears; the snapshot
+// loader's clear-on-success stays an unconditional consume.
+{
+  // Unit pin: rejection-of-newer-token preserves the older arming.
+  const lane = createNativeLane();
+  const firstToken = nativeLaneModule.markNativeLaneAuthoritativeReload(lane);
+  assert.equal(lane.needsAuthoritativeReload, true, 'rewind-1 arms the lane');
+  assert.equal(lane.authoritativeReloadArming, firstToken, 'the creating arm owns the arming');
+  const secondToken = nativeLaneModule.markNativeLaneAuthoritativeReload(lane);
+  assert.notEqual(secondToken, firstToken, 'a re-arm while armed mints its own token');
+  assert.equal(lane.authoritativeReloadArming, firstToken,
+    'the re-arm must not take ownership of the existing arming');
+  assert.equal(nativeLaneModule.clearNativeLaneAuthoritativeReload(lane, secondToken), false,
+    'rewind-2 rejected: its token does not own the current arming');
+  assert.equal(lane.needsAuthoritativeReload, true,
+    'rewind-1 pending authority survives the rejection of rewind-2');
+  assert.equal(nativeLaneModule.clearNativeLaneAuthoritativeReload(lane, firstToken), true,
+    'the arming owner may clear its own authority');
+  assert.equal(lane.needsAuthoritativeReload, false, 'the owner clear drops the flag');
+  assert.equal(lane.authoritativeReloadArming, null, 'the owner clear drops the ownership marker');
+  assert.equal(nativeLaneModule.clearNativeLaneAuthoritativeReload(lane, firstToken), false,
+    'clearing an unarmed lane is a no-op');
+  assert.equal(nativeLaneModule.markNativeLaneAuthoritativeReload(null), null,
+    'arming a missing lane stays a no-op');
+
+  // Loader pin: the failed-fetch authoritative reload keeps the arming, and
+  // the successful load consumes it unconditionally (both fields reset).
+  const lane2 = createNativeLane();
+  let timelineReply = Promise.resolve([]);
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userRow('one')] });
+    if (cmd === 'get_session_timeline') return timelineReply;
+    if (cmd === 'get_pending_user_inputs') return Promise.resolve({ busy: false, pending: [] });
+    return Promise.resolve([]);
+  };
+  const rewind1Token = nativeLaneModule.markNativeLaneAuthoritativeReload(lane2);
+  timelineReply = Promise.reject(new Error('timeline backend down'));
+  const failed = await loadNativeSessionLaneSnapshot({
+    lane: lane2, sessionId: 'auth', language: 'en', invoke, authoritative: true,
+  });
+  assert.equal(failed.stale, false);
+  assert.equal(lane2.needsAuthoritativeReload, true,
+    'the failed-fetch authoritative reload keeps the authority armed');
+  assert.equal(lane2.authoritativeReloadArming, rewind1Token,
+    'the failed reload keeps rewind-1 ownership intact');
+  const rewind2Token = nativeLaneModule.markNativeLaneAuthoritativeReload(lane2);
+  assert.equal(nativeLaneModule.clearNativeLaneAuthoritativeReload(lane2, rewind2Token), false,
+    'rejecting rewind-2 must not drop the still-pending rewind-1 authority');
+  assert.equal(lane2.needsAuthoritativeReload, true);
+  timelineReply = Promise.resolve([{ turn_id: 'T1', event: 'user_start', timestamp: Date.now() - 60_000 }]);
+  const consumed = await loadNativeSessionLaneSnapshot({
+    lane: lane2, sessionId: 'auth', language: 'en', invoke,
+  });
+  assert.equal(consumed.authoritative, true, 'the successful load consumes the pending authority');
+  assert.equal(lane2.needsAuthoritativeReload, false,
+    'the clear-on-success consume is unconditional');
+  assert.equal(lane2.authoritativeReloadArming, null, 'the consume resets the ownership marker');
+  assert.equal(nativeLaneModule.clearNativeLaneAuthoritativeReload(lane2, rewind1Token), false,
+    'a stale token clears nothing after the consume');
 }

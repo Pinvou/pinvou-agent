@@ -64,6 +64,10 @@ export function createNativeLane() {
     eventEpoch: 0,
     lastTerminalEpoch: 0,
     needsAuthoritativeReload: false,
+    // Arming ownership marker for needsAuthoritativeReload (see
+    // markNativeLaneAuthoritativeReload): null while unarmed, otherwise the
+    // token of the arm that created the current arming.
+    authoritativeReloadArming: null,
     optimisticRecoveryUndo: null,
     seq: 0,
   };
@@ -2104,8 +2108,38 @@ function deriveHydrationRecoveryPlacements(priorItems, rebuiltItems, priorTimeli
 // must force the next load of this lane (even after a session switch or a
 // superseded in-flight load) to hydrate authoritatively instead of merging the
 // truncated turns back from the prior lane timeline.
+//
+// Arming ownership (round-10 A4 P3-1): every arm mints a fresh monotonic
+// token, but only the arm that CREATED the current arming owns it. A later
+// rewind/undo that arms while the flag is already armed (an earlier rewind's
+// authoritative reload is still pending or failed awaiting retry) shares the
+// flag WITHOUT taking ownership, so its rejected invoke cannot drop the
+// still-outstanding authority (clearNativeLaneAuthoritativeReload). The
+// snapshot loader's clear-on-success is an unconditional consume that resets
+// both fields.
+let nativeLaneAuthoritativeReloadTokenSeq = 0;
+
 export function markNativeLaneAuthoritativeReload(lane) {
-  if (lane) lane.needsAuthoritativeReload = true;
+  if (!lane) return null;
+  nativeLaneAuthoritativeReloadTokenSeq += 1;
+  const token = nativeLaneAuthoritativeReloadTokenSeq;
+  if (lane.needsAuthoritativeReload !== true) {
+    lane.needsAuthoritativeReload = true;
+    lane.authoritativeReloadArming = token;
+  }
+  return token;
+}
+
+// Compare-and-clear (round-10 A4 P3-2): drops the authority flag ONLY when
+// `token` created the lane's current arming, so a rejected rewind/undo clears
+// its own authority while a prior rewind's pending authoritative reload stays
+// armed. Returns whether this call consumed the arming.
+export function clearNativeLaneAuthoritativeReload(lane, token) {
+  if (!lane || lane.needsAuthoritativeReload !== true) return false;
+  if (lane.authoritativeReloadArming !== token) return false;
+  lane.needsAuthoritativeReload = false;
+  lane.authoritativeReloadArming = null;
+  return true;
 }
 
 const LIVE_BASELINE_KEYS = [
@@ -2205,7 +2239,7 @@ function isWorkspaceMentionLine(line) {
   // this rule rejects).
   const runHasPathCharacter = (runStart, runEnd) => {
     for (let index = runStart + 1; index < runEnd; index += 1) {
-      if (line[index] !== ' ' && line[index] !== '\t' && line[index] !== '\r') return true;
+      if (!' \t\r'.includes(line[index])) return true;
     }
     return false;
   };
@@ -3308,7 +3342,13 @@ export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language,
   // A failed-fetch authoritative reload skipped the reconstruction (see
   // hydrateNativeLane): keep the authority armed so the next load retries.
   // Non-authoritative loads never had it armed.
-  if (!timelineFetchFailed) lane.needsAuthoritativeReload = false;
+  // The consume is unconditional regardless of which rewind/undo armed it: a
+  // successful authoritative hydration satisfies every outstanding arming,
+  // so both the flag and its ownership marker are dropped here.
+  if (!timelineFetchFailed) {
+    lane.needsAuthoritativeReload = false;
+    lane.authoritativeReloadArming = null;
+  }
   const shouldReplayPending = !timelineFetchFailed
     && Boolean(effectivePendingState) && (!fenceChanged || lane.busy);
   if (shouldReplayPending) replayPendingNativeQuestions(lane, effectivePendingState, sessionId);

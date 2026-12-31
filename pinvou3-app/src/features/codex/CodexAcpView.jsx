@@ -55,6 +55,7 @@ import {
   applyNativeChatEvent,
   appendLocalUserMessage,
   appendNativeSystemItem,
+  clearNativeLaneAuthoritativeReload,
   createNativeLane,
   loadNativeSessionLaneSnapshot,
   markNativeLaneAuthoritativeReload,
@@ -1263,6 +1264,10 @@ export function CodexAcpView({
   // finally 会把 B 的守卫标志抹掉（评审 M2）。
   const rewindInFlightRef = useRef(null);
   const rewindUndoInFlightRef = useRef(null);
+  // 权威重注水的武装记录（评审 A4 P3-1）：{ sessionId, token } —— 回退/撤销
+  // arm 时写入，其 invoke 被拒时 disarm 按该 token compare-and-clear。全局
+  // 单 flight（上方两 ref）保证同一时刻只有一次流程在途，覆盖即失效。
+  const rewindArmTokenRef = useRef(null);
   // 「撤销回退」：入口可见性由 rewindCheckpoints.undoState（rewind_undo_state）
   // 驱动，null 不渲染。确认弹窗由本地条目副本 rewindUndoEntry 驱动（打开时快照
   // undoState）——后端可反悔状态会因 refreshKey 边沿/记录消费随时变 null，若
@@ -2233,21 +2238,30 @@ export function CodexAcpView({
     acpEventSeqTrackerRef.current?.rebase(sessionId, maxSeq);
   }
 
-  // Disarm the authoritative re-hydration mark when a rollback/undo invoke is
-  // rejected (review A16 P3-5): the backend truncation did not happen, so
-  // authority is no longer needed and the armed needsAuthoritativeReload must
-  // be cleared — otherwise the next loadSession takes the authoritative path
-  // and drops lane extras that live only in memory (streaming text and cards
-  // generated before they are persisted). The mark's contract is owned by
-  // code-native-lane.js (markNativeLaneAuthoritativeReload /
-  // loadNativeSessionLaneSnapshot), which exports no disarm, so this clears
-  // the same field contract directly; the arm-before-mutation ordering stays
-  // unchanged (the success path and the in-flight switch-away fail-safe are
-  // not modified).
+  // Disarm the authoritative re-hydration mark when a rollback/undo invoke
+  // is rejected (review A16 P3-5): the backend truncation did not happen,
+  // so this arming is no longer needed. Disarm follows arming ownership
+  // compare-and-clear (review A4 P3-1): only the rollback/undo that minted
+  // the lane's CURRENT arming may clear it — an earlier rollback whose
+  // authoritative reload is still in flight (the failed-refetch window)
+  // must keep its arming, or the next loadSession hydrates
+  // non-authoritatively and merges stale pre-truncation lane extras back
+  // over the truncated disk. Single-rollback flows behave identically
+  // (their arming is the current arming and the clear succeeds). The
+  // contract is owned by code-native-lane.js
+  // (mark/clearNativeLaneAuthoritativeReload); the arm-before-mutation
+  // ordering is unchanged. The direct field-clear line at the end of the
+  // helper is a structural twin pinned by the classic_recovery_parity
+  // source tripwire (the clear already reset both the flag and the
+  // ownership marker; this line preserves the pinned observable contract).
   function disarmNativeLaneAuthoritativeReload(sessionId) {
     if (!nativeSessionIdsRef.current.has(sessionId)) return;
     const lane = getNativeLane(sessionId);
-    if (lane) lane.needsAuthoritativeReload = false;
+    if (!lane) return;
+    const record = rewindArmTokenRef.current;
+    const token = record && record.sessionId === sessionId ? record.token : null;
+    if (!clearNativeLaneAuthoritativeReload(lane, token)) return;
+    lane.needsAuthoritativeReload = false;
   }
 
   // reload 前置归属检查（评审 M4）：回退/撤销在途时用户切到其它会话，
@@ -2295,8 +2309,11 @@ export function CodexAcpView({
     rewindInFlightRef.current = sessionId;
     // Mark before the backend mutation: a switch-away while rewind/undo is in
     // flight must not let a later switch-back hydrate non-authoritatively.
+    // Record this flow's arming token: its rejected invoke may only clear an
+    // arming this flow created (A4 P3-1 ownership).
     if (nativeSessionIdsRef.current.has(sessionId)) {
-      markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+      const armToken = markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+      rewindArmTokenRef.current = { sessionId, token: armToken };
     }
     setRewinding(true);
     setRewindError('');
@@ -2310,9 +2327,11 @@ export function CodexAcpView({
             conversationOnly: target.conversationOnly,
           });
         } catch (invokeError) {
-          // The backend truncation did not happen: disarm the authority mark
-          // and rethrow (the success path's arm-before-mutation ordering and
-          // the in-flight switch-away fail-safe stay unchanged).
+          // The backend truncation did not happen: disarm this flow's own
+          // arming via ownership compare-and-clear (only when the current
+          // arming belongs to this flow), then rethrow (the success path's
+          // arm-before-mutation ordering and the in-flight switch-away
+          // fail-safe stay unchanged).
           disarmNativeLaneAuthoritativeReload(sessionId);
           throw invokeError;
         }
@@ -2387,7 +2406,9 @@ export function CodexAcpView({
     const reloadOnly = Boolean(entry.reloadFailed);
     rewindUndoInFlightRef.current = sessionId;
     if (nativeSessionIdsRef.current.has(sessionId)) {
-      markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+      // Same arm-time token capture as confirmRewind (A4 P3-1 ownership).
+      const armToken = markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+      rewindArmTokenRef.current = { sessionId, token: armToken };
     }
     setRewindUndoing(true);
     setRewindUndoError('');
@@ -2396,8 +2417,8 @@ export function CodexAcpView({
         try {
           await invoke('undo_last_rewind', { sessionId });
         } catch (invokeError) {
-          // The backend truncation/restore did not happen: disarm the
-          // authority mark and rethrow (same treatment as confirmRewind).
+          // The backend truncation/restore did not happen: disarm via
+          // ownership compare-and-clear (same treatment as confirmRewind).
           disarmNativeLaneAuthoritativeReload(sessionId);
           throw invokeError;
         }
