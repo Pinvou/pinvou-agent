@@ -560,7 +560,16 @@ class ModelProxy:
 
             def reject(self, code, message=None):
                 self.close_connection = True
-                self.send_error(code, message)
+                try:
+                    self.send_error(code, message)
+                except OSError:
+                    # The rejection write itself can hit an already-RST
+                    # client (BrokenPipeError through send_response/wfile):
+                    # restore the base driver's swallow so it cannot escape
+                    # through the generic handle_error path. The end state
+                    # is identical either way; only the handler-thread crash
+                    # differs. The drain logic keeps its own guards.
+                    pass
 
             def content_length(self):
                 values = self.headers.get_all("Content-Length")

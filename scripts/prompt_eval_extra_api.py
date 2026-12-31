@@ -136,11 +136,19 @@ def _ast_signature_ok(source, function, parameters, root=None):
     as unverified — a conservative diagnostic, never the primary score.
 
     Round-r2 P2-4 binding check: beyond the plain-signature comparison, the
-    check rejects any module-level REBINDING of the graded name after its
-    final def (assignment/annotated/augmented targets, import-as and
-    with-as/for/except bindings, nested def/class of the name — at any
-    statement depth, so a class attribute or a nested def of the name is
-    still caught). The tail scan additionally rejects IMPORT-TIME-
+    check rejects module-level REBINDING of the graded name after its final
+    def in the AST-visible binding forms: ast.Name Store/Delete targets
+    (plain/annotated/augmented assignment, with-as, for, and walrus
+    targets), import-as aliases, def/class statements of the name, and
+    except-as handlers — at any statement depth inside a scanned tail
+    statement, so a class attribute or a nested def of the name is still
+    caught. That coverage is not exhaustive: constant-keyed runtime
+    rebinding that produces no AST binding node (globals()["<name>"] =
+    decoy) and a decorator on the graded def itself are NOT AST-visible to
+    this diagnostic. Both remain caught by the behavioral output gate
+    (keyword_calls_correct), which fails the forged runtime on the
+    reference calls — this check is diagnostic-only and never promotes a
+    source past that gate. The tail scan additionally rejects IMPORT-TIME-
     EXECUTABLE mentions: a module-level statement after the final def that
     uses/calls the graded name is exactly the stub-def import-time forgery
     shape — except for an inert `if __name__ == "__main__":` guard, whose

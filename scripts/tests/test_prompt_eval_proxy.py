@@ -126,6 +126,126 @@ class ProxyHardeningCapsTests(unittest.TestCase):
         finally:
             proxy.close()
 
+    def test_header_line_cap_boundary_100th_passes_101st_431(self):
+        # ±1 fixture for MAX_HEADER_LINES = 100; the flood pins above use
+        # 150 and never touch the exact boundary. The wrapper counts the
+        # request line as header line 1, so a request line + 99 header
+        # lines (100 accounted) must pass the cap and fall through to the
+        # auth gate (403), while the 101st accounted line (request line +
+        # 100 header lines) must fail fast with 431 during parsing. Raw
+        # sockets keep the accounting exact: http.client would implicitly
+        # add Host (and Content-Length: 0 for a bodyless POST), shifting
+        # every count by one. No distro _MAXHEADERS backport can answer
+        # first at these counts: it raises only on the 101st non-blank
+        # line after the request line, by which time the proxy's own cap
+        # has already produced the 431. No timing asserts: statuses only.
+        proxy = self._proxy()
+        try:
+            for after_request, expected in ((99, 403), (100, 431)):
+                lines = [f"X-Edge-{i}: a\r\n".encode("ascii")
+                         for i in range(after_request)]
+                wire = (b"POST /v1/chat/completions HTTP/1.1\r\n"
+                        + b"".join(lines) + b"\r\n")
+                sock = socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=10)
+                try:
+                    sock.sendall(wire)
+                    sock.shutdown(socket.SHUT_WR)
+                    line = b""
+                    while b"\r\n" not in line:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        line += chunk
+                finally:
+                    sock.close()
+                self.assertTrue(line.startswith(b"HTTP/1.1 "),
+                                "the boundary request must receive a status line")
+                self.assertEqual(
+                    line.split(b" ", 2)[1], str(expected).encode(),
+                    f"request line + {after_request} header lines "
+                    f"({after_request + 1} accounted) must map to {expected}")
+        finally:
+            proxy.close()
+
+    def test_header_byte_cap_boundary_65536_passes_65537_431(self):
+        # ±1 fixture for MAX_HEADER_BYTES = 64 * 1024. The wrapper counts
+        # bytes only from the second accounted line onward and trips on a
+        # strict `>`, so a single header line of exactly 65536 bytes
+        # (including its CRLF) is accepted and the request falls through to
+        # the auth gate (403), while one more header byte on the next line
+        # trips the cap mid-parse with 431. The oversized REQUEST LINE is a
+        # different arm (stdlib 414, pinned in followups) so the request
+        # line here stays normal and the big line is the first header line.
+        # Raw sockets: http.client cannot emit a header block without Host,
+        # and Host's 17 bytes would break the exact-total accounting.
+        proxy = self._proxy()
+        try:
+            exact = b"X-Pad: " + b"a" * (proxy_module.MAX_HEADER_BYTES - 9) + b"\r\n"
+            self.assertEqual(len(exact), proxy_module.MAX_HEADER_BYTES)
+            for extra_lines, expected in (((), 403), ((b"X-B: 1\r\n",), 431)):
+                wire = (b"POST /v1/chat/completions HTTP/1.1\r\n"
+                        + exact + b"".join(extra_lines) + b"\r\n")
+                sock = socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=10)
+                try:
+                    sock.sendall(wire)
+                    sock.shutdown(socket.SHUT_WR)
+                    line = b""
+                    while b"\r\n" not in line:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        line += chunk
+                finally:
+                    sock.close()
+                self.assertTrue(line.startswith(b"HTTP/1.1 "),
+                                "the boundary request must receive a status line")
+                self.assertEqual(
+                    line.split(b" ", 2)[1], str(expected).encode(),
+                    f"{proxy_module.MAX_HEADER_BYTES + sum(map(len, extra_lines))} "
+                    f"accounted header bytes must map to {expected}")
+        finally:
+            proxy.close()
+
+    def test_malformed_urlsplit_target_yields_400_before_upstream(self):
+        # Coverage pin, GREEN at head: forward() already maps a urlsplit
+        # ValueError on the request target to a clean 400 (proxy.py claims
+        # it, but no test exercised the branch). The fixture passes the
+        # auth gate (valid capability), targets `http://[invalid-ipv6`
+        # (bracket without match -> "Invalid IPv6 URL"), and carries no
+        # Transfer-Encoding header and no Content-Length on a GET, so every
+        # other 400 arm (transfer-encoding, content_length) is bypassed and
+        # the exact status is the urlsplit branch marker. http.client
+        # refuses to send a malformed absolute URL itself, so the request
+        # line is written on a raw socket. The differential control sends a
+        # parseable but unrouted path with the same credential and gets the
+        # whitelist 404, proving the 400 came from the malformed-target arm
+        # and not from auth or a (never contacted) upstream.
+        proxy = self._proxy()
+        try:
+            capability = proxy.settings["advanced"]["saved_models"][0]["api_key"]
+            auth = b"Authorization: Bearer " + capability.encode("ascii") + b"\r\n"
+            for target, expected in ((b"http://[invalid-ipv6", 400),
+                                     (b"/v1/not-a-route", 404)):
+                sock = socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=10)
+                try:
+                    sock.sendall(b"GET " + target + b" HTTP/1.1\r\n" + auth + b"\r\n")
+                    line = b""
+                    while b"\r\n" not in line:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        line += chunk
+                finally:
+                    sock.close()
+                self.assertTrue(line.startswith(b"HTTP/1.1 "),
+                                "the target must receive a status line")
+                self.assertEqual(line.split(b" ", 2)[1], str(expected).encode(),
+                                 f"target {target!r} must map to {expected}")
+            self.assertEqual(proxy.wire_shapes, [],
+                             "neither request may reach forwarding/upstream")
+        finally:
+            proxy.close()
+
 
     def test_accept_backlog_raised_from_socketserver_default(self):
         # socketserver's default request_queue_size of 5 drops SYNs once the
