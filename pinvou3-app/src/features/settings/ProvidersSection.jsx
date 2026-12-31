@@ -112,11 +112,15 @@ const PROVIDER_SECTION_CACHE = new Map();
 // 缓存（结束态保留供重开查看，安装结束不再自动收起）。
 const INSTALL_LOG_CACHE = { log: null, phase: null };
 
-// 删除结果驻留缓存（round-16 review P2-4）：删除命令可能晚于用户离开设置区
-// 才返回，而一次性通知只存在于组件状态——卸载后无处安放，重开无法恢复。
-// 警告先驻留在这个跨导航存活的 owner，并与发起 Agent 绑定；发起标签页仍被
-// 选中且组件仍挂载时立即投递，否则由挂载/切回发起标签页的 effect 补投递
-// 一次。不在其他标签页上展示 A 的结果（与 loadAgent 的选中守卫同向）。
+// Delete-result parking cache (round-16 review P2-4): the delete command may
+// return only after the user has already left this settings section, and a
+// one-shot notice lives solely in component state — once unmounted there is
+// nowhere to put it and it cannot be restored when the section reopens.
+// The warning is first parked in this navigation-surviving owner bound to the
+// initiating agent; it is delivered immediately while the initiating tab is
+// still selected and the component still mounted, otherwise the remount/tab
+// switch effect below delivers it once. Agent A's result is never shown on
+// other agents' tabs (same direction as loadAgent's selection guard).
 const PENDING_DELETE_WARNING = { agent: null, warning: '' };
 
 function keyringCleanupWarningText(warning, copy) {
@@ -172,8 +176,8 @@ export function ProvidersSection({ t }) {
   const [loginCode, setLoginCode] = useState('');
   const loginPollRef = useRef(null);
   const noticeTimer = useRef(null);
-  // 卸载即置 false：晚到的删除结果不得对已卸载的组件 setState（P2-4 驻留
-  // 投递的挂载守卫）。
+  // Set false on unmount: late delete results must not setState on an
+  // unmounted component (mount guard for the P2-4 parked delivery).
   const sectionMountedRef = useRef(true);
   // CLI 区「重新检测」局部 busy：recheck=true 会强制后端重新 spawn --version
   // 探测（最长 15s），期间必须给按钮转圈反馈，否则看起来「按了没反应」。
@@ -340,8 +344,10 @@ export function ProvidersSection({ t }) {
     }
   };
 
-  // P2-4 驻留警告的一次性投递：发起 Agent 仍被选中且组件仍挂载时立即展示；
-  // 其余情形（已切页/已离开设置区）不动缓存，交由下方 effect 补投递。
+  // One-shot delivery of the P2-4 parked warning: show it immediately while
+  // the initiating agent is still selected and the component still mounted;
+  // in every other case (tab switched / left the settings section) leave the
+  // cache untouched and let the effect below deliver it later.
   const deliverPendingDeleteWarning = () => {
     if (!PENDING_DELETE_WARNING.warning) return;
     if (PENDING_DELETE_WARNING.agent !== activeAgentRef.current) return;
@@ -380,10 +386,13 @@ export function ProvidersSection({ t }) {
     };
   }, [activeAgent]);
 
-  // P2-4 补投递：删除完成时组件可能已卸载或停留在其他标签页，警告驻留在
-  // 模块级缓存里跨导航存活；重新进入设置区或切回发起 Agent 的标签页时，
-  // 在这里把仍驻留的警告展示出来（一次性，展示即清除）。只在发起 Agent
-  // 被选中时投递——A 的删除结果不会渲染到 B 的页面上。
+  // P2-4 catch-up delivery: when the delete completes the component may
+  // already be unmounted or parked on another tab, so the warning survives
+  // navigation in the module-level cache; when re-entering the settings
+  // section or switching back to the initiating agent's tab, deliver the
+  // still-parked warning here (one-shot, cleared on display). Deliver only
+  // while the initiating agent is selected — A's delete result never renders
+  // onto B's page.
   useEffect(() => {
     if (
       PENDING_DELETE_WARNING.warning &&
@@ -577,8 +586,9 @@ export function ProvidersSection({ t }) {
   };
 
   const remove = async () => {
-    // 发起删除的 Agent 与等待期间是否离开本设置区无关：结果驻留/投递都按
-    // 发起时的标签页判定（P2-4）。
+    // The agent that initiated the delete is independent of whether the user
+    // leaves this settings section while waiting: parking/delivery is decided
+    // by the tab at initiation time (P2-4).
     const agent = activeAgent;
     runBusy('delete');
     const providerId = deleteConfirm?.id;
@@ -620,8 +630,9 @@ export function ProvidersSection({ t }) {
       }
       await refresh(true);
     } catch (e) {
-      // 失败同样属于发起时的 Agent：用户已切到其他标签页时，不得把 A 的
-      // 删除失败写进 B 的红错区（与卸载的选中守卫一致）。
+      // Failure likewise belongs to the initiating agent: if the user has
+      // switched to another tab, A's delete failure must not be written into
+      // B's error area (same selection guard as uninstall).
       if (agent === activeAgentRef.current) {
         setError(String(e));
       }
@@ -691,9 +702,11 @@ export function ProvidersSection({ t }) {
   };
 
   const uninstall = async () => {
-    // 发起卸载的 Agent 在等待期间是固定的：响应可能晚于用户切换标签页返回，
-    // 可见状态必须仍按发起时的标签页判定（与 loadAgent 的 current-selection
-    // 守卫一致），否则 A 的卸载结果会覆盖 B 的展示并清掉 B 的错误。
+    // The agent that initiated the uninstall is fixed for the duration of
+    // the wait: the response may return after the user has switched tabs, so
+    // visible state must still be decided by the initiating tab (consistent
+    // with loadAgent's current-selection guard); otherwise A's uninstall
+    // result would overwrite B's display and clear B's error.
     const agent = activeAgent;
     runBusy('uninstall:' + agent);
     // 点击确认即关闭弹窗：后端失败（如运行中会话拦截/文件被占用）时弹窗
@@ -735,8 +748,9 @@ export function ProvidersSection({ t }) {
       }
       await refresh(true);
     } catch (e) {
-      // 失败同样属于发起时的 Agent：用户已切到其他标签页时，不得把 A 的
-      // 卸载失败写进 B 的红错区（B 的状态由它自己的加载/刷新负责）。
+      // Failure likewise belongs to the initiating agent: if the user has
+      // switched to another tab, A's uninstall failure must not be written
+      // into B's error area (B's state is managed by its own load/refresh).
       if (agent === activeAgentRef.current) {
         setError(String(e));
       }

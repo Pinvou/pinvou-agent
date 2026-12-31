@@ -5288,11 +5288,13 @@ impl AcpPool {
             self.runtime_errors.set(backend, merged_stored);
             status.error = Some(merge_uninstall_warning(status.error.take(), &warning));
         } else {
-            // 圆满收尾（round-16 review P2-5）：移除两份安装中的第一份时上方
-            // 会记录渠道翻转警告；移除最后一份时必须把它一并退场——3033/3207
-            // 的状态读取器会持续把 runtime_errors 带回 status.error，持久展示
-            // 区（前端 statusError）会永远要求用户「再次卸载」，而此时已无安
-            // 装、卸载入口也不再存在。
+            // Clean finish (round-16 review P2-5): removing the first of two
+            // installs records the channel-flip warning above; removing the
+            // last one must retire it as well — the status readers at
+            // 3033/3207 keep carrying runtime_errors back into status.error,
+            // so the persistent display area (frontend statusError) would
+            // forever ask the user to "uninstall again" while no install and
+            // no uninstall entry point remains.
             retire_channel_flip_warning(&self.runtime_errors, backend, &mut status.error);
         }
         Ok(status)
