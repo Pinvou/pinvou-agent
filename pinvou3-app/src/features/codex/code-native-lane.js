@@ -1784,11 +1784,25 @@ function hiddenPriorSettles(hiddenPrior, receipt, turnId, sliceIndex, allowOrdin
 }
 
 function persistedSlotPriority(sliceIndex, boundaryUserIndex) {
+  // The boundary tier (slotPriority 1) is defensively unreachable: an open
+  // persisted waiting entry either resolves its own slice (tier 2) or, being
+  // an orphan, has no later visible start for orphanBoundaryUserIndex to
+  // bind (see its comment). Kept as a guard, not an extension point.
   if (sliceIndex == null) return boundaryUserIndex == null ? 0 : 1;
   return 2;
 }
 
 function orphanBoundaryUserIndex(laneTimeline, visibleUserStarts, turnId, receipt) {
+  // Defensively unreachable channel (round-10 A1): this lookup can only
+  // matter when an OPEN persisted waiting entry's own turn has no visible
+  // user_start (sliceIndex == null) while a LATER visible user_start still
+  // exists in the fetched timeline. applyUserStart (model-recovery.js)
+  // closes every open foreground entry of another turn the moment any
+  // user_start row is applied, marks it turn_closed, and nothing reopens a
+  // closed entry — so a surviving orphan entry proves no later visible
+  // start exists and the findIndex below always misses. Kept as a guard
+  // against hand-edited timelines / analyzer drift; do not build new
+  // placement tiers on this channel.
   if (!turnId) return null;
   const opKey = stringOrNull(receipt.operation_id);
   const row = laneTimeline.find(event => event?.event === 'model_recovery' && String(event.turn_id) === String(turnId)
@@ -1885,6 +1899,10 @@ function preferCandidateReceipt(left, right) {
 }
 
 function candidateSlotScore(candidate) {
+  // The +5 boundary term is defensively unreachable: open persisted orphans
+  // never carry a boundaryUserIndex (see orphanBoundaryUserIndex). Kept so
+  // the tier ordering stays intact if the guard ever fires instead of
+  // silently outranking a slice-aligned candidate.
   return (Number.isSafeInteger(candidate.sliceIndex) ? 10 : 0)
     + (Number.isSafeInteger(candidate.boundaryUserIndex) ? 5 : 0)
     + (candidate.slotPriority || 0);
