@@ -2476,10 +2476,40 @@
     return null;
   }
 
+  // web+tauriChat 共享 (round-16 review P2): whether the queued text is a
+  // refs-only mention block. Refs-only messages are stored trimmed, so only
+  // the strict post-split emptiness counts; the block is machine contract,
+  // not body text, and the envelope choice must follow the actual body.
+  function isRefsOnlyMentionText(text) {
+    const splitMention = sessionMentionSplitter();
+    if (typeof splitMention !== "function") return false;
+    const split = splitMention(String(text || ""));
+    return !!(split && split.matched && split.text === "");
+  }
+
+  // web+tauriChat 共享 (round-16 review P2): a refs-only queue (block, empty
+  // body) whose payload is a MARKED EMPTY-BODY scene send (the automatic
+  // attachment prompt inside the wrapper) must take the empty-user envelope —
+  // the legacy exact-match split would anchor the block position and rebuild
+  // the typed edit OUTSIDE the wrapper's body slot, where replay maps the
+  // body to '' (the typed instruction never showed). A literal
+  // block-embedded message (plain scaffold text after the block, no
+  // provenance mark) keeps the legacy exact-match path. Missing publisher →
+  // not the marked shape.
+  function isRefsOnlyMarkedAutoPromptQueue(userText, payloadText) {
+    if (!isRefsOnlyMentionText(userText)) return false;
+    const rest = String(payloadText).slice(String(userText || "").length);
+    if (!rest) return false;
+    const stripMark = sceneProvenanceMarkStripper();
+    if (typeof stripMark !== "function") return false;
+    return stripMark(rest) !== rest;
+  }
+
   function queuedPayloadEnvelope(userText, payloadText, meta) {
     const user = String(userText || "");
     const payload = String(payloadText == null ? user : payloadText);
-    if (!user) return { before: payload, after: "" };
+    // Round-16 review P2: see isRefsOnlyMarkedAutoPromptQueue.
+    if (!user || isRefsOnlyMarkedAutoPromptQueue(user, payload)) return { before: payload, after: "" };
     const requested = meta && meta.pinvouPayloadText
       ? String(meta.pinvouPayloadText).trim()
       : "";
@@ -2547,20 +2577,55 @@
   // edit carries typed content, rebuild the payload around a composer-marked
   // typed body instead (features publisher; unavailable or unrecognized shape
   // → the legacy concat fallback).
+  //
+  // Round-16 review P2: split the mention FIRST and decide the switch on
+  // the actual body. A refs-only queue stores a NONEMPTY raw text (the
+  // block), so the verbatim emptiness check would keep the automatic-prompt
+  // payload and the legacy concat fallback would append the typed edit
+  // outside the body slot. Both sides go through the same splitter; the
+  // edited block is honored byte-for-byte at the payload head.
+  function splitQueuedMentionParts(text) {
+    const value = String(text == null ? "" : text);
+    const splitMention = sessionMentionSplitter();
+    const split = typeof splitMention === "function" ? splitMention(value) : null;
+    if (!split || !split.matched) return { blockPrefix: "", body: value };
+    if (split.text === value) return { blockPrefix: value, body: "" };
+    return { blockPrefix: value.slice(0, value.length - split.text.length), body: split.text };
+  }
+
+  // Swap the marked automatic-prompt body for a composer-marked typed body,
+  // honoring the edited mention block at the payload head (swap when it
+  // changed, drop when the edit removed the reference entirely). Returns null
+  // when no publisher is loaded or the payload is not a recognizable marked
+  // auto-prompt shape — the caller keeps its legacy rebuild.
+  function rebuiltTypedAutoPromptPayload(originalPayload, originalBlock, editedBlock, typedBody) {
+    const scenePayload = (typeof window !== "undefined") && window.__PINVOU_SCENE_PAYLOAD__;
+    const rebuild = scenePayload && scenePayload.rebuildAutomaticPromptBody;
+    if (typeof rebuild !== "function") return null;
+    const switched = rebuild(originalPayload, typedBody);
+    if (typeof switched !== "string") return null;
+    if (editedBlock && switched.startsWith(originalBlock)) {
+      return editedBlock + switched.slice(originalBlock.length);
+    }
+    if (!editedBlock && originalBlock && switched.startsWith(originalBlock)) {
+      return switched.slice(originalBlock.length);
+    }
+    return switched;
+  }
+
   function rebuiltQueuedFromEnvelopeWithAutoPromptSwitch(envelope, originalPayload, originalText, userText) {
     const raw = String(userText == null ? "" : userText);
+    const originalParts = splitQueuedMentionParts(originalText);
+    const editedParts = splitQueuedMentionParts(raw);
+    const originalBodyEmpty = originalParts.body === "" && !originalParts.body.trim();
     const isWholePayloadPrefix = !envelope.blockAware
       && envelope.after === ""
       && typeof originalPayload === "string"
       && envelope.before === originalPayload
-      && String(originalText == null ? "" : originalText) === "";
+      && originalBodyEmpty;
     if (isWholePayloadPrefix && raw) {
-      const scenePayload = (typeof window !== "undefined") && window.__PINVOU_SCENE_PAYLOAD__;
-      const rebuild = scenePayload && scenePayload.rebuildAutomaticPromptBody;
-      if (typeof rebuild === "function") {
-        const switched = rebuild(originalPayload, raw);
-        if (typeof switched === "string") return switched;
-      }
+      const rebuilt = rebuiltTypedAutoPromptPayload(originalPayload, originalParts.blockPrefix, editedParts.blockPrefix, editedParts.body);
+      if (typeof rebuilt === "string") return rebuilt;
     }
     return rebuiltQueuedFromEnvelope(envelope, userText);
   }
@@ -4190,6 +4255,25 @@
   //      落盘 transcript 是权威，保留显示只为「未被持久化的尾部」服务，锚点
   //      不可信时保留即重复，且绝不落到「追加到会话末尾」（旧进度文本出现
   //      在后续轮最终答复之后）。
+  // Round-16 review P2 (one shared display projection): scene sends persist
+  // the TRIMMED post-block body while the live bubble kept the raw interior
+  // spacing after the mention block, so the replay projection
+  // (rerenderFromMessagesCore) and the saved interrupted-reply anchor text
+  // disagree on the SAME user turn ("block\n\n   body" vs "block\n\nbody")
+  // and the identity comparison dropped the turn. Both sides of the
+  // comparison read this one projection: canonical block + trimmed body,
+  // plain text trimmed. Attachment lines ride through unchanged, so the
+  // different-attachment check keeps discriminating turns.
+  function userTurnAnchorProjection(text) {
+    const raw = String(text || "");
+    const splitMention = sessionMentionSplitter();
+    const split = typeof splitMention === "function" ? splitMention(raw) : null;
+    if (split && split.matched && split.text) {
+      return raw.slice(0, raw.length - split.text.length) + split.text.trim();
+    }
+    return raw.trim();
+  }
+
   // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
   function interruptedDisplayRange(item) {
       if (!item || item.interruptedDisplayOnly !== true) return null;
@@ -4197,7 +4281,7 @@
       let nextUserIndex = -1;
       const afterMessageIndex = Number(item.afterMessageIndex);
       const hasNumericAnchor = Number.isFinite(afterMessageIndex) && afterMessageIndex >= 0;
-      const anchorText = String(item.afterUserText || "").trim();
+      const anchorText = userTurnAnchorProjection(item.afterUserText);
       const afterUserOrdinal = Number(item.afterUserOrdinal);
       const hasTrustedOrdinal = Number.isSafeInteger(afterUserOrdinal) && afterUserOrdinal >= 0;
       if (hasNumericAnchor) {
@@ -4215,7 +4299,7 @@
             // 一致才算同一轮；被不同文本的气泡占用 = 轮次更替 → 丢弃，绝不
             // 回退到序号/文本腿。锚文本为空 = 未带锚文本字段的历史条目，
             // 沿用原数字锚语义（无文本证据可反驳下标命中）。
-            if (anchorText && String(candidate.text || candidate.html || "").trim() !== anchorText) {
+            if (anchorText && userTurnAnchorProjection(candidate.text || candidate.html) !== anchorText) {
               return { start: -1, end: -1 };
             }
             anchorIndex = index;
@@ -4245,7 +4329,7 @@
           for (let index = 0; index < state.chatItems.length; index++) {
             const candidate = state.chatItems[index];
             if (!candidate || candidate.type !== "user") continue;
-            userEntries.push({ index, text: String(candidate.text || candidate.html || "").trim() });
+            userEntries.push({ index, text: userTurnAnchorProjection(candidate.text || candidate.html) });
           }
           if (hasTrustedOrdinal && afterUserOrdinal < userEntries.length &&
               userEntries[afterUserOrdinal].text === anchorText) {
@@ -5297,6 +5381,18 @@
           // vanished root, and the relative→absolute escape hatch never
           // fires for an already-absolute stale entry, so the
           // freshness-windowed mark is what lets the reconcile heal it.
+          // Round-16 review P2: this is a path-form migration point too —
+          // migrate the unsaved Markdown draft from the old-form key (the
+          // desktop unscoped form and the web session-scoped relative form)
+          // to the absolute key, or a draft saved while the entry was
+          // relative becomes invisible to the absolute lookup after the
+          // panel reopens (the artifact-tracker replacement site carries the
+          // same migration). Each form migrates independently and no-ops
+          // when its key holds no record.
+          if (typeof window !== "undefined" && typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__ === "function") {
+            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(ex.path, p); } catch { /* 草稿迁移失败不阻塞对账 */ }
+            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(ex.path, p, sid); } catch { /* 草稿迁移失败不阻塞对账 */ }
+          }
           ex.path = p; added = true;
         }
       });

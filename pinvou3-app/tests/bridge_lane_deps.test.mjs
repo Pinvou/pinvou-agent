@@ -270,7 +270,16 @@ const EXPECTED_SURFACE = {
   // and calls rebuiltQueuedFromEnvelope; rebuiltQueuedPayload /
   // rebuiltQueuedMetaPayload keep their exported keys on web + tauriChat, so
   // no cluster literal gains a dep — count only.
-  sharedFnCount: 347,
+  // PR #940 round-16 review (+5 vs 347): userTurnAnchorProjection backs the
+  // exported interruptedDisplayRange (sessionMentionSplitter — already a
+  // bound dep); isRefsOnlyMentionText / isRefsOnlyMarkedAutoPromptQueue back
+  // the exported queuedPayloadEnvelope (sessionMentionSplitter +
+  // sceneProvenanceMarkStripper — both already bound);
+  // splitQueuedMentionParts / rebuiltTypedAutoPromptPayload back
+  // rebuiltQueuedFromEnvelopeWithAutoPromptSwitch (the same classic global as
+  // before). All five are base-local helpers behind existing exported keys,
+  // so no cluster literal gains a dep — count only.
+  sharedFnCount: 352,
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement

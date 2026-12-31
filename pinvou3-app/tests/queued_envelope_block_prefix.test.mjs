@@ -395,3 +395,73 @@ test('F4: without the features publisher the legacy concat fallback stays availa
     'no publisher means the legacy whole-prefix concat (documented fallback)',
   );
 });
+
+// Round-16 review P2 (F6): a queued SCENE send can carry a session-mention
+// block with an EMPTY body (refs-only queue). The block is machine contract,
+// not body text — the envelope choice and the automatic→typed switch must
+// split the mention FIRST and read the actual body. Treating the block as
+// nonempty text kept the whole automatic-prompt payload and appended the
+// typed edit outside the body slot; replay then mapped the body to '' and the
+// typed instruction never showed.
+test('round-16 F6: refs-only queued scene entry (block, empty body) switches to a typed body on edit', () => {
+  const { shared } = loadSharedHelpers();
+  const block = buildSessionMentionBlock([{ sessionId: 'sess-a', title: '项目纪要' }]);
+  const autoMeta = createPersonalWorkbenchMessageMeta(markSceneComposerBody('', SCENE_ATTACHMENT_PROMPT_COPY.zh));
+  const wrappedBody = String(autoMeta.pinvouPayloadText).trim();
+  const payloadText = block + wrappedBody;
+  const meta = { ...autoMeta, pinvouPayloadText: payloadText };
+  const item = shared.makeQueuedMessage(1, block, payloadText, block, [], meta, false);
+
+  // Precondition: the refs-only queue takes the empty-body envelope (the
+  // whole payload as prefix), like the attachment-only queue does.
+  assert.equal(item.text, block);
+  assert.ok(item.payloadEnvelope, 'the refs-only queue must still get an envelope');
+  assert.equal(item.payloadEnvelope.before, payloadText);
+  assert.equal(item.payloadEnvelope.after, '');
+
+  // Boss keeps the reference and adds typed text.
+  const typed = '请把纪要整理成周报';
+  const rebuilt = shared.rebuiltQueuedPayload(item, block + typed);
+  assert.ok(rebuilt, 'the edit must rebuild a payload instead of the concat fallback');
+  assert.equal((rebuilt.match(/## Referenced chats/g) || []).length, 1, 'exactly one injection block');
+  assert.ok(rebuilt.startsWith(block), 'the block stays at the payload head');
+  assert.ok(rebuilt.includes(SCENE_COMPOSER_MARK + typed), 'the typed text becomes the composer-marked body');
+  assert.ok(!rebuilt.includes('⟦pinvu:auto-attachment-prompt⟧'), 'the automatic prompt must not survive the switch');
+  const split = splitScenePayload(rebuilt, '');
+  assert.ok(split, 'the rebuilt payload still parses as a scene payload');
+  const postBlock = splitSessionMentionBlock(split.text.trim()).text.trim();
+  assert.equal(sceneDisplayBody(postBlock), typed, 'the typed instruction must be visible on replay');
+
+  assert.equal(
+    (shared.rebuiltQueuedMetaPayload(item, block + typed) || '').includes(SCENE_COMPOSER_MARK + typed),
+    true,
+    'the metadata payload rebuilds the same way',
+  );
+});
+
+// Round-16 review P2 (F6, reverse edit): editing a typed block+body queue
+// down to refs-only keeps the wrapper scaffold (request mark + composer mark)
+// — the rebuild must not lose the separator between the block and the body
+// slot, and replay must read the body as empty.
+test('round-16 F6: reverse edit to refs-only keeps the wrapper separator', () => {
+  const { shared } = loadSharedHelpers();
+  const block = buildSessionMentionBlock([{ sessionId: 'sess-a', title: '项目纪要' }]);
+  const body = '请把纪要整理成周报';
+  const typedMeta = createPersonalWorkbenchMessageMeta(markSceneComposerBody(body, ''));
+  const payloadText = block + String(typedMeta.pinvouPayloadText).trim();
+  const meta = { ...typedMeta, pinvouPayloadText: payloadText };
+  const item = shared.makeQueuedMessage(1, block + body, payloadText, body, [], meta, false);
+  assert.ok(item.payloadEnvelope, 'precondition: the typed block+body queue gets an envelope');
+  assert.equal(item.payloadEnvelope.blockAware, true, 'precondition: block-aware envelope');
+
+  const edited = shared.rebuiltQueuedPayload(item, block);
+  assert.ok(edited, 'the refs-only edit still rebuilds');
+  assert.ok(edited.startsWith(block), 'the block stays at the payload head');
+  assert.ok(edited.includes(PERSONAL_WORKBENCH_REQUEST_MARK), 'the wrapper separator survives the reverse edit');
+  assert.ok(edited.includes(SCENE_COMPOSER_MARK), 'the composer mark survives the reverse edit');
+  assert.ok(!edited.includes(body), 'the removed body is gone');
+  const split = splitScenePayload(edited, '');
+  assert.ok(split, 'the rebuilt payload parses as a scene payload');
+  const postBlock = splitSessionMentionBlock(split.text.trim()).text.trim();
+  assert.equal(sceneDisplayBody(postBlock), '', 'the body reads as empty after the reverse edit');
+});
