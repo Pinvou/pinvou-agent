@@ -273,6 +273,28 @@ class ReceiptReadNamingTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: .*unhashable"):
                         adjudication.read_jsonl_named(path)
 
+    def test_non_integer_turn_or_repetition_names_file_and_line(self):
+        # r9 评审 B6-P3：读取端此前只钉可哈希性，turn "0" / repetition true
+        # / 1.5 全部被放行——True 与 "0" 在键元组配对里与 0 同值同哈希，
+        # 注-回执照常配对裁决，损坏行要流到下游严格读取器才出局并丢失
+        # file:line 定位。镜像校准读取器与套件 load_receipts 的非 bool
+        # 整数指名拒绝（RED pre-fix: 三种形状全部被读取端接受）。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            base = {"model_id": "m", "variant": "v", "repetition": 0,
+                    "scenario": "s", "turn": 0, "run_id": "r1",
+                    "passed": False, "checks": {"completed": True},
+                    "dimensions": {"outcome": {}}}
+            for field, value in (("turn", "0"), ("repetition", True),
+                                 ("repetition", 1.5)):
+                with self.subTest(field=field, value=value):
+                    path.write_text(json.dumps(dict(base, **{field: value})) + "\n",
+                                    encoding="utf-8")
+                    with self.assertRaisesRegex(
+                            ValueError,
+                            rf"results\.jsonl:1: receipt row {field} must be an integer"):
+                        adjudication.read_jsonl_named(path)
+
 
 
 class ReceiptDimensionGapNamingTests(unittest.TestCase):

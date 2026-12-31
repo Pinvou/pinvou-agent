@@ -569,17 +569,58 @@ class CalibrationHardeningFollowupTests(unittest.TestCase):
         # DIFFERENT annotation silently rebased the frozen record — the
         # marker's "frozen" field then recorded the once-calibrated value
         # and the original automatic value was unrecoverable from the row.
+        # (r9 B16-P3 widened the guard to ALL sibling output markers; the
+        # own-marker shape is covered there too — this pin keeps the
+        # realistic calibrated-marker payload in play.)
         calibrated = self.row()
         calibrated["lexical_equivalence_calibration"] = {
             "method": "closed-progress-expression-equivalence-v3",
             "checks": {"facts_preserved": {"frozen": False, "calibrated": True}}}
         calibrated["checks"]["facts_preserved"] = True
         with self.assertRaisesRegex(
-                ValueError, r"already carry the lexical_equivalence_calibration marker"):
+                ValueError,
+                r"already carry derived-output markers.*'lexical_equivalence_calibration'"):
             calibrate(calibrated, "接口联调还没开始，计划下周一完成。")
         with self.assertRaisesRegex(
-                ValueError, r"already carry the lexical_equivalence_calibration marker"):
+                ValueError,
+                r"already carry derived-output markers.*'lexical_equivalence_calibration'"):
             apply([calibrated], [self.annotation_for(calibrated)])
+
+    def test_rows_carrying_sibling_output_markers_are_refused(self):
+        # r9 评审 B16-P3：校准此前只拒自己的 lexical_equivalence_calibration
+        # 标记——携带裁决/审计兄弟标记（automatic_passed、adjudication_version、
+        # audit_version…）的派生行被接受并在其上重算校准翻面，冻结记录被
+        # 重基线到派生值（B16 probe3 不对称复现：裁决输出直连校准被接受，
+        # passed 在组合派生行上重算为 True）。守卫集合必须覆盖裁决工具
+        # OUTPUT_MARKERS 的全部兄弟输出标记（RED pre-fix: 携带兄弟标记的
+        # 行被接受并校准）。
+        for marker in ("adjudication", "automatic_passed", "automatic_checks",
+                       "semantic_review", "semantic_checks_applied",
+                       "adjudication_version", "automated_passed",
+                       "audit_version", "tool_accounting_changed"):
+            tainted = self.row()
+            tainted[marker] = {"derived": True}
+            with self.subTest(marker=marker):
+                with self.assertRaisesRegex(
+                        ValueError,
+                        rf"already carry derived-output markers.*'{marker}'"):
+                    calibrate(tainted, "接口联调还没开始，计划下周一完成。")
+                with self.assertRaisesRegex(
+                        ValueError,
+                        rf"already carry derived-output markers.*'{marker}'"):
+                    apply([tainted], [self.annotation_for(tainted)])
+        # 对照腿：无任何输出标记的原始回执照常校准——守卫不收紧真实输入。
+        control = self.row(case="skill_fidelity")
+        self.assertTrue(apply([control], [self.annotation_for(control)])[0]["passed"])
+
+    def test_output_markers_are_live_bound_to_the_adjudication_module(self):
+        # r9 评审 B16-P3：守卫集合必须是裁决模块 OUTPUT_MARKERS 对象本身
+        # （同一导入机制，无第二张字面表）——裁决侧新增输出标记时校准侧
+        # 守卫自动跟进，两张表不可能漂移（与共享校验器的绑定钉同风格）。
+        import prompt_eval_retest_calibration as calibration_module
+        self.assertIs(calibration_module.OUTPUT_MARKERS,
+                      calibration_module._adjudication.OUTPUT_MARKERS)
+
 
 class CasePromptsValidationPins(unittest.TestCase):
     """r9 评审 B4-P3：两个评测驱动的 case.json prompts 值此前从未做形状

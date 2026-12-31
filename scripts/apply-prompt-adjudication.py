@@ -319,6 +319,16 @@ def read_jsonl_named(path, kind="receipt", include_semantic_dimensions=False):
             raise ValueError(f"{path}:{number}: receipt row missing field {error}") from error
         except TypeError as error:
             raise ValueError(f"{path}:{number}: receipt row has unhashable key/run_id field") from error
+        # 可哈希性检查放行 "0"/True/1.5：这些值在键元组配对里与 0 同值或可
+        # 哈希，损坏行会流到下游严格读取器才出局并丢失 file:line 定位（r9
+        # 评审 B6-P3）。镜像校准读取器与套件 load_receipts 的非 bool 整数
+        # 指名拒绝（回执与标注都携带 KEY_FIELDS，两种 kind 同样钉）。
+        for field in ("repetition", "turn"):
+            if field in row:
+                value = row[field]
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError(
+                        f"{path}:{number}: receipt row {field} must be an integer (got {value!r})")
         location = f"{path}:{number}"
         if kind == "receipt":
             validate_receipt_payload(row, location,
@@ -350,15 +360,22 @@ if __name__ == "__main__":
     parser.add_argument("--archive-run-id", metavar="IDENTITY", default=None,
                         help="bind legacy in-tree archives (rows without run_id) to a declared identity")
     args = parser.parse_args()
-    # 回执/标注为 UTF-8 写出物：读取端同钉 UTF-8，保证非 UTF-8 locale 下
-    # 判定输入不漂移（round-g P3，与 round-f「读取端钉 UTF-8」同一收口类）。
-    rows = [row for p in args.receipts
-            for row in read_jsonl_named(p,
-                                        include_semantic_dimensions=args.include_semantic_checks)]
-    annotations = read_jsonl_named(args.annotations, kind="annotation")
-    # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：裁决行含非 ASCII 备注，
-    # stdout 编码跟随 locale 时 C locale 下会 UnicodeEncodeError（或被环境
-    # 转写成替换符），下游汇总固定按 UTF-8 读回即漂移。交接两端同码。
-    sys.stdout.reconfigure(encoding="utf-8")
-    for row in apply(rows, annotations, args.include_semantic_checks, archive_run_id=args.archive_run_id):
-        print(json.dumps(row, ensure_ascii=True))
+    # 读取/校验/应用的 ValueError 在 CLI 边界统一转为命名 SystemExit（r9
+    # 评审 B6-P3，与校准工具及 community 驱动入口同口径）：损坏/异形输入
+    # 以一行命名错误收场（消息本身已带 path:line），不再以裸 traceback 退
+    # 出 1。两侧本就都 fail-closed，此处只是退出形状对齐。
+    try:
+        # 回执/标注为 UTF-8 写出物：读取端同钉 UTF-8，保证非 UTF-8 locale 下
+        # 判定输入不漂移（round-g P3，与 round-f「读取端钉 UTF-8」同一收口类）。
+        rows = [row for p in args.receipts
+                for row in read_jsonl_named(p,
+                                            include_semantic_dimensions=args.include_semantic_checks)]
+        annotations = read_jsonl_named(args.annotations, kind="annotation")
+        # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：裁决行含非 ASCII 备注，
+        # stdout 编码跟随 locale 时 C locale 下会 UnicodeEncodeError（或被环境
+        # 转写成替换符），下游汇总固定按 UTF-8 读回即漂移。交接两端同码。
+        sys.stdout.reconfigure(encoding="utf-8")
+        for row in apply(rows, annotations, args.include_semantic_checks, archive_run_id=args.archive_run_id):
+            print(json.dumps(row, ensure_ascii=True))
+    except ValueError as error:
+        raise SystemExit(f"apply-prompt-adjudication: {error}") from error

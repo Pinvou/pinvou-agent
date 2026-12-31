@@ -51,6 +51,12 @@ _validator_spec = importlib.util.spec_from_file_location(
 _adjudication = importlib.util.module_from_spec(_validator_spec)
 _validator_spec.loader.exec_module(_adjudication)
 validate_receipt_payload = _adjudication.validate_receipt_payload
+# 兄弟输出标记单一来源（r9 评审 B16-P3）：经同一导入机制取裁决工具的
+# OUTPUT_MARKERS（裁决 + 校准 + 审计的全部输出标记）作重应用守卫集合，
+# 不再另抄一张字面表——裁决侧新增输出标记时此守卫自动跟进，两表不可
+# 能漂移。校准此前只拒自己的标记，携带裁决/审计标记的派生行会被接受
+# 并在其上重算校准翻面，冻结记录被重基线到派生值。
+OUTPUT_MARKERS = _adjudication.OUTPUT_MARKERS
 
 
 WEEKDAY = re.compile(r"(?<![上下])下(?:一)?(?:周|星期|礼拜)(?:周|星期|礼拜)?([一二三四五六日天])")
@@ -84,16 +90,21 @@ def _frozen_check(row, name):
 
 def calibrate(row, text):
     """Return a copy, changing only checks affected by equivalent progress tokens."""
-    # Re-application guard (round-r2 P3), mirroring apply-prompt-adjudication's
-    # OUTPUT_MARKERS guard: an already-calibrated row re-calibrated with a
-    # DIFFERENT annotation silently rebases the frozen record — the marker's
-    # "frozen" field then records the once-calibrated value and the original
-    # automatic value is unrecoverable from the row. Refuse with a named
-    # error; calibration applies to raw automatic receipts only (idempotent
-    # identical-annotation replay must re-run from the raw receipt too).
-    if "lexical_equivalence_calibration" in row:
+    # Re-application guard (round-r2 P3, widened r9 B16-P3 to the adjudication
+    # module's full OUTPUT_MARKERS set — own + adjudication + audit sibling
+    # markers): a derived row re-calibrated re-baselines the frozen record —
+    # the marker's "frozen" field then records a derived value and the
+    # original automatic value is unrecoverable from the row. Adjudication
+    # refuses ALL sibling markers for the same reason; calibration previously
+    # refused only its own, so adjudication/audit-marked rows slipped through
+    # and got lexical flips recomputed on top. Refuse with a named error;
+    # calibration applies to raw automatic receipts only. Run-binding replay
+    # (--archive-run-id) of raw archive rows is unaffected: those rows carry
+    # no output markers.
+    carried = sorted(OUTPUT_MARKERS & set(row))
+    if carried:
         raise ValueError(
-            f"input rows already carry the lexical_equivalence_calibration marker "
+            f"input rows already carry derived-output markers {carried} "
             f"({row_identity_text(row)}); calibration applies to raw automatic "
             f"receipts only (re-application would silently rebase the frozen record)")
     # Same containment rationale as adjudication's copy: a deep-but-parseable
