@@ -52,7 +52,7 @@ vm.runInContext(
   { filename: srcPath },
 );
 
-const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers, isExactKimiCodeBaseUrl, moonshotK31ContractAttaches, isMoonshotK31ModelName, isExactMoonshotK3Route } = ctx;
+const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers, isExactKimiCodeBaseUrl, moonshotK31ContractAttaches, isMoonshotK31ModelName, isExactMoonshotK3Route, normalizeOpenAiBaseUrl } = ctx;
 
 // i18n 测试替身:复刻实际字典里会用到的字段
 const t = {
@@ -485,6 +485,59 @@ test('2026-11-03 catalog refresh lands in their provider groups (preset recognit
     assert.strictEqual(normalizeStoredReasoningEffort(m, 'low'), 'low', `${base}: stored low must survive`);
     assert.strictEqual(normalizeStoredReasoningEffort(m, 'off'), 'low');
   }
+  // Review round-16 P2: an equivalent endpoint edit must not change the K3.1
+  // effort. The settings form renormalizes the ladder on a base-URL edit,
+  // while persistence strips a `/chat/completions` suffix before storing —
+  // so pasting the suffixed spelling of a saved endpoint recomputed the
+  // ladder from a URL the backend would never store: K3.1 stopped matching
+  // and Low/Max fell back to the generic moonshot Off/High table with the
+  // selection jumping to High (choosing Off then stored Low via the Rust
+  // off→low canonicalization). The form must compute the ladder from the
+  // same effective endpoint as persistence: `normalizeOpenAiBaseUrl`, the
+  // JS mirror of Rust `strip_chat_completions_suffix`.
+  assert.strictEqual(normalizeOpenAiBaseUrl('https://api.moonshot.cn/v1/chat/completions'), 'https://api.moonshot.cn/v1', 'direct platform suffix strip mirrors persistence');
+  assert.strictEqual(normalizeOpenAiBaseUrl('https://api.kimi.com/coding/v1/chat/completions'), 'https://api.kimi.com/coding/v1', 'membership suffix strip mirrors persistence');
+  for (const [model, rawBase] of [
+    ['kimi-k3.1-pro', 'https://api.moonshot.cn/v1/chat/completions'],
+    ['kimi-k3.1-pro-highspeed', 'https://api.moonshot.ai/v1/chat/completions'],
+    ['k3.1-pro', 'https://api.kimi.com/coding/v1/chat/completions'],
+    ['k3.1-pro-highspeed', 'https://api.kimi.ai/coding/v1/chat/completions'],
+  ]) {
+    const edited = k31(model, normalizeOpenAiBaseUrl(rawBase));
+    assert.strictEqual(normalizeStoredReasoningEffort(edited, 'low'), 'low', `${model}: a suffix-only endpoint edit must round-trip stored low`);
+    assert.strictEqual(normalizeStoredReasoningEffort(edited, 'max'), 'max', `${model}: a suffix-only endpoint edit must round-trip stored max`);
+    assert.deepStrictEqual([...reasoningEffortTiersForModel(edited)], k31Ladder, `${model}: the suffixed edit keeps the K3.1 ladder`);
+  }
+  // The SettingsView edit handlers must renormalize from the
+  // persistence-effective endpoint, not the raw input: both call sites
+  // (model-ID change over the edited base URL, and the base-URL edit
+  // itself) strip the suffix before the ladder lookup.
+  const settingsViewSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'SettingsView.jsx'), 'utf8');
+  const renormalizeRegion = settingsViewSource.slice(
+    settingsViewSource.indexOf('function renormalizeReasoningEffort('),
+    settingsViewSource.indexOf('function handleBaseUrlChange('),
+  );
+  assert.ok(renormalizeRegion.includes('function handleModelIdChange('), 'renormalize region spans the model-ID handler');
+  assert.match(
+    renormalizeRegion,
+    /renormalizeReasoningEffort\(\{ preset, model: value, vendor, base_url: normalizeOpenAiBaseUrl\(baseUrl\) \}\);/,
+    'the model-ID edit must renormalize from the persistence-effective endpoint',
+  );
+  assert.doesNotMatch(renormalizeRegion, /renormalizeReasoningEffort\(\{[^}]*baseUrl \}\);/, 'no handler may renormalize from the raw base URL');
+  const baseUrlHandler = settingsViewSource.slice(
+    settingsViewSource.indexOf('function handleBaseUrlChange('),
+    settingsViewSource.indexOf('function handleBaseUrlChange(') + 1200,
+  );
+  assert.match(
+    baseUrlHandler,
+    /renormalizeReasoningEffort\(\{ preset, model, vendor, base_url: normalizeOpenAiBaseUrl\(value\) \}\);/,
+    'the base-URL edit must renormalize from the persistence-effective endpoint',
+  );
+  const catalogImport = settingsViewSource.slice(
+    settingsViewSource.indexOf('MODEL_PRESET_DEFS, PROVIDER_KIND_CODING_PLAN'),
+    settingsViewSource.indexOf("} from './model-catalog.js';"),
+  );
+  assert.ok(catalogImport.includes('normalizeOpenAiBaseUrl'), 'SettingsView must import the persistence-strip mirror from model-catalog.js');
   // Bare official Moonshot authorities classify into their regional provider
   // groups and labels (not just tier gating).
   const bareGlobal = mkCloud('kimi', 'kimi', 'https://api.moonshot.ai', 'kimi-k3');

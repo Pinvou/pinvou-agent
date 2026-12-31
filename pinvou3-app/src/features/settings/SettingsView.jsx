@@ -18,6 +18,7 @@ import {
   BRAND_ICON_BY_PRESET, BRAND_ICON_BY_VENDOR,
   presetProviderLabel,
   normalizedProviderBaseUrl, findCloudProviderForModel, providerLabelForModel, isCodingPlanModel, catalogItemMatchesModel,
+  normalizeOpenAiBaseUrl,
   catalogImageCapableForModel,
   groupModelsForSelector,
   selectorMainLabel,
@@ -878,12 +879,17 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // medium→high，或 openai_compatible 改到官方 deepseek 端点后档位从无到有 → 默认
       // high）。与目录选择（chooseModel / applyCatalogItem）的「重置到默认」区分：目录
       // 选择是显式换模型，手输是改字段，保留有效值更符合直觉且不会误清用户的旧选择。
+      // base_url 归一口径与落库一致（round-16 审 P2）：持久化会剥掉
+      // /chat/completions 后缀（Rust strip_chat_completions_suffix），档位判定
+      // 也必须走剥后缀的有效端点——否则给已保存的 K3.1 端点粘上等价的后缀拼写，
+      // 表单会按一条永不会落库的 URL 重算档位表（K3.1 失配 → Low/Max 落到通用
+      // Off/High 表并跳成 High），保存后端点不变而偏好被静默改写。
       function renormalizeReasoningEffort(modelDescriptor) {
         setReasoningEffort(normalizeStoredReasoningEffort(modelDescriptor, reasoningEffort));
       }
       function handleModelIdChange(value) {
         setModel(value);
-        renormalizeReasoningEffort({ preset, model: value, vendor, base_url: baseUrl });
+        renormalizeReasoningEffort({ preset, model: value, vendor, base_url: normalizeOpenAiBaseUrl(baseUrl) });
         // 手输模型 ID 是显式换模型(round-3 审 minor:此前只有目录项切换/
         // chooseModel 清除):上一次端点探测的自动填入提示已失效,一并清除,
         // 不让旧模型的「已从端点填入」小字挂在新模型下面误导。
@@ -896,7 +902,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // URL 已被直接编辑：旧端口校验错误针对的是改写前的地址，随编辑清除，
         // 避免红色提示挂在已修正的 URL 上（端口框下次输入会重新校验）。
         setBaseUrlPortError(null);
-        renormalizeReasoningEffort({ preset, model, vendor, base_url: value });
+        renormalizeReasoningEffort({ preset, model, vendor, base_url: normalizeOpenAiBaseUrl(value) });
         // base URL 变更即失效既有探测结果(复审 M5):URL A 上探到的列表绝不许
         // 在 URL B 的表单里打开或落库(picker 头部与保存 payload 都按当前输入
         // 的 URL 走),挂起的批量确认一并丢弃;旧 URL 下的添加提示与探测失败
