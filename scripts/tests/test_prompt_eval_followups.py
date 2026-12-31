@@ -2195,6 +2195,15 @@ class ProxyHardeningExtraTests(unittest.TestCase):
             with self.subTest(char=hex(ord(char))):
                 with self.assertRaises(ValueError):
                     proxy_module.validate_upstream_key("sk-ok" + char)
+        # The other rejected shapes the function's contract names, one
+        # branch each: non-string (isinstance guard), empty after strip,
+        # C0 control (invalid-character scan), non-latin-1 (encode probe).
+        # Deleting any single branch must turn exactly the matching
+        # subTests red, so each shape is pinned in its own subTest.
+        for bad in (None, 123, "", "\u20ac", "\x01"):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ValueError):
+                    proxy_module.validate_upstream_key(bad)
         self.assertEqual(proxy_module.validate_upstream_key(" sk-normal_key-1 \n"),
                          "sk-normal_key-1")
 
