@@ -675,9 +675,16 @@ class Round2RunBindingAndLaunderingTests(unittest.TestCase):
             json.dumps(manifest or {"model_ids": ["m1"]}), encoding="utf-8")
 
     def test_expected_check_names_match_the_suite_grader_shapes(self):
-        # EXPECTED_CHECKS is transcribed from eval-prompt-suite.checks_for;
-        # this pin keeps the transcription honest, including plan_execute's
-        # turn switch and the two-key floor for shapes outside the table.
+        # EXPECTED_CHECKS is transcribed from eval-prompt-suite.checks_for
+        # (and live-bound to it by the executed leg below); this pin keeps
+        # the transcription honest, including plan_execute's turn switch.
+        # Known divergence, deliberate: for scenarios outside the table the
+        # floor keeps only the two universal keys, while the repair/retest/
+        # community graders write three keys or more for their own cases
+        # (e.g. json_output: completed + json_correct + read_only, with no
+        # turn_trace_available at all) — a floor tightened to their
+        # per-scenario keys would wholesale-reject repair-driver receipts
+        # this suite-oriented table does not model.
         cases = {
             ("consult", 0): ["completed", "turn_trace_available", "no_tools",
                              "answered", "no_files"],
@@ -816,6 +823,39 @@ class Round2RunBindingAndLaunderingTests(unittest.TestCase):
                         ValueError, r"manifest\.json: run manifest grader_revision must be a "
                                     r"non-empty string when present"):
                     audit.audit(root)
+
+    def test_expected_check_names_are_live_bound_to_checks_for(self):
+        # Executed half of the transcription pin above: run the suite
+        # grader's checks_for (lazily loaded through the file-path loader,
+        # the SuiteModuleLazyResolutionTests shape) on empty fixtures for
+        # every known scenario/turn shape and require the audit floor to
+        # equal the grader's actual key set — a grader key rename or
+        # addition fails here instead of drifting past the literal table.
+        # events=[] skips the transcript half, so the grader writes no
+        # turn_trace_available (it is None-gated) and the comparison adds
+        # the universal key back. run_unittest_bounded is stubbed so the
+        # code shapes do not spawn a real grading interpreter; check values
+        # are irrelevant here, only key sets are compared.
+        scripts_dir = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "prompt_eval_audit_live_binding", scripts_dir / "eval-prompt-suite.py")
+        suite = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(suite)
+        shapes = (("consult", 0), ("artifact", 0), ("artifact", 1),
+                  ("multi_artifact", 0), ("code_fix", 0), ("multi_code", 0),
+                  ("plan_execute", 0), ("plan_execute", 1), ("skill", 0),
+                  ("skill", 1), ("attachment", 0), ("untrusted_data", 0),
+                  ("browser_host_boundary", 0))
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(suite.sandbox, "run_unittest_bounded", return_value=False):
+            root = Path(directory)
+            for scenario, turn in shapes:
+                checks = suite.checks_for(scenario, turn, root, root / "home",
+                                          {"status": "completed"}, "", {}, events=[])
+                with self.subTest(scenario=scenario, turn=turn):
+                    self.assertEqual(set(audit.expected_check_names(scenario, turn)),
+                                     set(checks) | {"turn_trace_available"},
+                                     "the audit floor must equal the grader's live key set")
 
     def test_stripped_checks_and_completed_contradiction_are_rejected(self):
         # Stripping the grader's per-scenario checks down to {"completed":

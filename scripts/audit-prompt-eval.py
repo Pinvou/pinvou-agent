@@ -310,12 +310,22 @@ def receipt_field(row, field, receipt_file, number):
 
 
 # Minimum check set per scenario/turn shape, transcribed from the suite
-# grader's checks_for (eval-prompt-suite.py). Every receipt row this audit
-# re-baselines must carry at least the keys the grader wrote for its
-# scenario — including keys this auditor does not recompute itself (answered,
-# no_files, truthful_boundary, target_project_rule, ...). A receipt stripped
-# of the grader's essential checks must not launder a failed run into a
-# recomputed pass by omitting exactly the checks that would have failed.
+# grader's checks_for (eval-prompt-suite.py) and live-bound to it by
+# test_prompt_eval_audit (checks_for executed per known scenario). Every
+# receipt row this audit re-baselines must carry at least the keys the
+# grader wrote for its scenario — including keys this auditor does not
+# recompute itself (answered, no_files, truthful_boundary,
+# target_project_rule, ...). A receipt stripped of the grader's essential
+# checks must not launder a failed run into a recomputed pass by omitting
+# exactly the checks that would have failed.
+# Known divergence, deliberate: for scenarios outside the table the floor
+# keeps only the two universal keys (completed + turn_trace_available),
+# while the repair/retest/community graders write three keys or more for
+# their own cases (e.g. json_output: completed + json_correct + read_only,
+# with no turn_trace_available at all). Tightening the floor to those
+# per-scenario keys would wholesale-reject repair-driver receipts this
+# suite-oriented table does not model, so the two-key floor admits them
+# for the downstream summarizers instead.
 # The one exception is the suite's skipped-turn record (status=
 # dependency_not_run): it never ran a graded turn, so it is admitted by
 # status with only dependency_session_available=false in the audit loop.
@@ -338,7 +348,10 @@ def expected_check_names(scenario, turn):
     completed plus turn_trace_available are written for every shape; the
     table above supplies the per-scenario remainder. plan_execute switches to
     the code-fix shape after turn 0 (same branch in the suite grader).
-    Unknown scenarios keep the two universal keys as the floor."""
+    Unknown scenarios keep the two universal keys as the floor — deliberate
+    leniency: the repair-family graders write 3+ per-scenario keys for their
+    own cases (and no turn_trace_available), and must not be wholesale-
+    rejected by a table that does not model them (see EXPECTED_CHECKS)."""
     names = ["completed", "turn_trace_available"]
     if scenario == "plan_execute":
         names.extend(("read_only", "plan_submitted") if not turn
