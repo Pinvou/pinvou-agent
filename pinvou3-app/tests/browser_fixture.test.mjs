@@ -1,10 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
 import { launchBrowser } from './helpers/browser-fixture.mjs';
 import { FixtureScope, ownedDirectory } from './helpers/fixture-scope.mjs';
+
+// Claims live outside the ledger root, keyed by the canonical ledger path
+// (helpers/fixture-scope.mjs); negative cases that keep an unconfirmed claim
+// reserved must retire their own claim file after the assertions.
+function claimsDirectoryFor(ledgerPath) {
+  return path.join(os.tmpdir(), 'pinvou-fixture-claims', createHash('sha256').update(fs.realpathSync(ledgerPath)).digest('hex'));
+}
 
 function fixture(t) {
   const ledger = ownedDirectory('browser-lease-test');
@@ -93,6 +102,18 @@ test('an exited child without an observed close remains unconfirmed', async t =>
   const browser = { connected: true, process: () => child,
     async close() { this.connected = false; } };
   await launchBrowser(async () => browser, {}, lease);
+  // The unconfirmed close keeps its ID claim reserved by design; retire this
+  // test's own claim file after the assertions so the shared claims root
+  // stays clean (round-16 review P3).
+  const claimsDirectory = claimsDirectoryFor(lease.scope.ledger);
+  t.after(() => {
+    let entries;
+    try { entries = fs.readdirSync(claimsDirectory); } catch { return; }
+    for (const entry of entries) {
+      if (entry.endsWith('.claim')) fs.rmSync(path.join(claimsDirectory, entry), { force: true });
+    }
+    try { fs.rmdirSync(claimsDirectory); } catch { /* a sibling claim may still be live */ }
+  });
   await assert.rejects(browser.close(), /owned browser wrapper close was not confirmed/);
   assert.equal(lease.removals(), 0);
   assert.deepEqual(lease.receipts().map(({ state }) => state), ['unconfirmed']);
@@ -100,6 +121,32 @@ test('an exited child without an observed close remains unconfirmed', async t =>
   await assert.rejects(lease.scope.close(), /did not become clean/);
   assert.equal(lease.removals(), 0);
   assert.deepEqual(lease.receipts().map(({ state }) => state), ['unconfirmed']);
+});
+
+test('teardown racing a pending launch waits for the late handle and stops it before reporting release', async t => {
+  const lease = fixture(t);
+  const child = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null });
+  let closeCalls = 0;
+  const browser = { connected: true, process: () => child,
+    async close() { this.connected = false; child.emit('close'); closeCalls++; } };
+  let releaseLaunch;
+  const launchGate = new Promise(resolve => { releaseLaunch = resolve; });
+  const launched = launchBrowser(async () => { await launchGate; return browser; }, {}, lease);
+  t.after(() => { releaseLaunch?.(); });
+  // Teardown starts while the launch is still parked on the barrier.
+  const closing = lease.scope.close();
+  let settled = false;
+  closing.then(() => { settled = true; }, () => { settled = true; });
+  // Drain every already-scheduled continuation: a correct close is still
+  // waiting for the launch settlement instead of finishing over it.
+  await new Promise(resolve => { setImmediate(resolve); });
+  assert.equal(settled, false, 'scope close must not release a browser whose launch is still pending');
+  releaseLaunch();
+  assert.equal(await launched, browser, 'the caller still receives the late-resolved browser');
+  await closing;
+  assert.equal(closeCalls, 1, 'the late handle must be stopped exactly once before release is reported');
+  assert.equal(lease.removals(), 1);
+  assert.deepEqual(lease.receipts().map(({ state }) => state), ['released']);
 });
 
 test('registration failure removes the unused private profile without launching', async t => {
