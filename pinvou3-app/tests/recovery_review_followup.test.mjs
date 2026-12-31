@@ -2134,6 +2134,7 @@ test('P2-1 op-less cached/persisted dedupe fallback is symmetric and op-id scope
   // the same open wait rendered twice; the symmetric rule keeps the newer
   // cached receipt and grafts the persisted backend turn id onto it so later
   // closure checks keep matching the backend timeline.
+  // Twin leg: the P4-6 "(b) Continuity boundary" pin below asserts the same cached-newer collapse shape — move both together under a dedupe-gate refactor.
   const cachedNewer = dedupe(
     [notice(wait(2), 'ui_local_newer')],
     [notice(wait(1), 'turn_backend_open')],
@@ -2151,6 +2152,7 @@ test('P2-1 op-less cached/persisted dedupe fallback is symmetric and op-id scope
   // timeline when the deadlines are equal (a true tie — same receipt
   // content); the equal-deadline NON-tie shape renders both instead (see
   // the round-5 direction-aware gate pin).
+  // Twin leg: the P4-6 "(d) Canonical same-wait progression" pin below asserts the same persisted-newer collapse shape — move both together under a dedupe-gate refactor.
   const persistedNewer = dedupe(
     [notice(wait(1), 'ui_local_old')],
     [notice({ ...wait(2), next_retry_at_ms: deadline + 60_000 }, 'turn_backend_new')],
