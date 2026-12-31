@@ -339,6 +339,12 @@ function finalizeReasoning(lane) {
 /// 发送前乐观插入用户气泡并记录 turn 起点；chat 命令同步失败时用
 /// removeLocalUserMessage 回滚。返回临时 item id。
 export function appendLocalUserMessage(lane, text) {
+  // Snapshot the liveness counters BEFORE bumping so the synchronous-rejection
+  // rollback (removeLocalUserMessage) can restore them: a rollback restores
+  // prior state and must not extend liveness — its epoch move alone used to
+  // set liveChanged=true inside a load-await window and drop the persisted
+  // open wait (round-8 P2-1 rollback leg).
+  const livenessCounters = { eventEpoch: lane.eventEpoch || 0, turnSeq: lane.turnSeq || 0 };
   lane.eventEpoch = (lane.eventEpoch || 0) + 1;
   // Snapshot prior foreground notices before recordTurnStarted settles them so
   // a synchronous send rejection (removeLocalUserMessage) can restore a still
@@ -361,6 +367,7 @@ export function appendLocalUserMessage(lane, text) {
     busy: lane.busy,
     thinking: lane.thinking,
     startTurnId: null,
+    livenessCounters,
   };
   const id = nextId(lane);
   lane.items.push({ id, type: 'user', text: String(text || ''), localEchoTs: Date.now() });
@@ -372,10 +379,19 @@ export function appendLocalUserMessage(lane, text) {
 }
 
 export function removeLocalUserMessage(lane, id) {
-  lane.eventEpoch = (lane.eventEpoch || 0) + 1;
   lane.items = lane.items.filter(item => item.id !== id);
   const undo = lane.optimisticRecoveryUndo;
   lane.optimisticRecoveryUndo = null;
+  // Rollback restores prior state, so it must not extend liveness
+  // (round-8 P2-1): restore the pre-append epoch/turn counters the append
+  // snapshotted instead of bumping. After a rolled-back send the lane is
+  // exactly as quiet as before; a bumped epoch used to set liveChanged=true
+  // in the failed-pending window and drop the persisted open wait. No
+  // snapshot (undo already consumed elsewhere) — no counter touch at all.
+  if (undo && undo.livenessCounters) {
+    lane.eventEpoch = undo.livenessCounters.eventEpoch;
+    lane.turnSeq = undo.livenessCounters.turnSeq;
+  }
   // 该 turn 未被 engine 接纳（不会有 assistant_done），把乐观记录的 user_start 一并回滚。
   // Remove only the exact optimistic local start; never delete a start that
   // hydration fetched/paired from the backend (undo.startTurnId is cleared or
@@ -422,44 +438,45 @@ export function removeLocalUserMessage(lane, id) {
 
 /// chat:* 事件 → lane 状态。payload 一律带 session_id（后端 forwarder 打 tag）。
 /// 返回是否有可视变化；无变化时 React 侧不必 bump 渲染。
-// Events that indicate real lane activity for the hydration liveness
-// reconciliation (loadNativeSessionLaneSnapshot liveChanged). The broadcasts
-// outside this set carry no turn/liveness state — chat:usage is per-request
-// telemetry, chat:mode_changed changes nothing in the lane (its own branch
-// returns false), chat:memory only refreshes the memory popover — and must
-// not count as activity: one broadcast with no liveness information in the
-// load-await window used to defeat the conservative pending-fetch-failure
-// busy and drop the persisted open wait (busyOption flipped false on a
-// quiet lane). Deliberately excluded for the same reason:
-// chat:shell_task_status (a background shell task settles long after its
-// turn ended — see the chat:done ratchet comments below), and
-// chat:plan_resolved / chat:approval_resolved (cross-surface or timeout
-// resolution echoes). Their dispatch branches still settle state normally;
-// they only stopped flipping the conservative pending-failure arm.
-const LIVENESS_CHAT_EVENTS = new Set([
-  'chat:user_message',
-  'chat:turn_started',
-  'chat:reasoning_start',
-  'chat:reasoning_delta',
-  'chat:reasoning_done',
-  'chat:delta',
-  'chat:tool_start',
-  'chat:tool_delta',
-  'chat:tool_end',
-  'chat:compaction',
-  'chat:tool_gate_decision',
-  'chat:user_input_required',
-  'chat:plan_snapshot',
-  'chat:plan_ready',
-  'chat:approval_required',
-  'chat:guardrail_denied',
-  'chat:transient_error',
-  'chat:done',
-]);
+// Liveness epoch policy for the hydration reconciliation
+// (loadNativeSessionLaneSnapshot liveChanged). A blanket bump on every
+// chat:* broadcast used to be enough to defeat the conservative
+// pending-fetch-failure busy: liveChanged only needs one epoch move, and a
+// broadcast that changes nothing detector-visible (a finalize no-op, a ghost
+// tool id, a null snapshot, an informational pill, an echo early return, the
+// optimistic-send rollback) flipped busyOption false on a quiet lane and
+// dropped the persisted open wait (round-8 P2-1 sweep). The bump therefore
+// lives INSIDE each dispatch branch and fires only when the branch creates
+// or changes state nativeLaneLiveStateActive can see:
+// - unconditional bumps (real turn/turn-state transitions):
+//   chat:turn_started, chat:user_message (admitted turn), chat:delta,
+//   chat:tool_start, chat:reasoning_start, chat:done (its bump plus the
+//   lastTerminalEpoch fence is the intended observed-terminal arm);
+// - conditional bumps (bump only when the branch actually mutates state):
+//   chat:reasoning_delta / chat:reasoning_done (streaming reasoning items),
+//   chat:tool_delta / chat:tool_end (matched tool/question cards),
+//   chat:compaction phase=start (lane.compacting),
+//   chat:user_input_required / chat:approval_required (card created or
+//   re-armed), chat:plan_ready with a plan_id (active plan card),
+//   chat:transient_error when a NEW visible waiting recovery card appears;
+// - never bumps (state-free for liveness — they must not indicate that the
+//   waited turn is live, and a bump on a quiet lane would drop the wait):
+//   bare/terminal chat:transient_error arms, chat:tool_gate_decision,
+//   chat:guardrail_denied, chat:plan_snapshot (the planSnapshot store is not
+//   liveness evidence), the no-plan_id historical plan_ready card, the
+//   chat:user_message internal-envelope early return and echo-dedup arm,
+//   and every branch's no-op early return (empty payloads, ghost ids,
+//   dedup/tombstone arms).
+// The broadcasts outside the dispatch (chat:usage, chat:mode_changed,
+// chat:memory, chat:shell_task_status, chat:plan_resolved,
+// chat:approval_resolved) keep carrying no liveness signal at all.
+function bumpLaneEventEpoch(lane) {
+  lane.eventEpoch = (lane.eventEpoch || 0) + 1;
+}
+
 // eslint-disable-next-line sonarjs/cognitive-complexity -- chat:* event dispatch: each event maps to one lane state transition; the switch branches are the event contract
 export function applyNativeChatEvent(lane, name, payload, options = {}) {
   const p = payload || {};
-  if (LIVENESS_CHAT_EVENTS.has(name)) lane.eventEpoch = (lane.eventEpoch || 0) + 1;
   switch (name) {
     case 'chat:user_message': {
       const content = String(p.content || '');
@@ -467,6 +484,8 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       // Internal runtime messages (subagent handoff / background shell
       // completion / context update): match the bridge live path and never
       // render; the transcript reload hydrate filter keeps both paths aligned.
+      // Both this early return and the echo-dedup arm below change nothing the
+      // liveness detector can see, so neither may bump the epoch (round-8 P2-1).
       if (isInternalUserMessage([{ type: 'text', text: content }])) return false;
       // accept_plan 的用户回声（本地/远端批准都会广播）：先把命中的 active 方案卡
       // 置为已批准（对齐 bridge chat-events.js 的 action === "accept_plan" 处理），
@@ -490,6 +509,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
           delete lastUser.localEchoTs;
           return changed;
         }
+      bumpLaneEventEpoch(lane);
       lane.items.push({ id: nextId(lane), type: 'user', text: content });
       recordTurnStarted(lane, undefined, options.language);
       lane.busy = true;
@@ -497,6 +517,9 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       return true;
     }
     case 'chat:turn_started': {
+      // A new turn start legitimately supersedes any prior wait — always an
+      // epoch bump (see the liveness policy comment above the dispatch).
+      bumpLaneEventEpoch(lane);
       lane.busy = true;
       if (!lane.thinking || !lane.thinking.active) {
         lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
@@ -506,6 +529,9 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       return true;
     }
     case 'chat:reasoning_start': {
+      // Creates a streaming reasoning item — detector-visible live state
+      // (nativeLaneLiveStateActive), so this bump is legitimate.
+      bumpLaneEventEpoch(lane);
       finalizeStream(lane);
       finalizeReasoning(lane);
       lane.items.push({
@@ -527,11 +553,23 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       if (!item) {
         applyNativeChatEvent(lane, 'chat:reasoning_start', p);
         item = lane.items[lane.items.length - 1];
+      } else {
+        // Appending to an existing streaming reasoning item: one bump (the
+        // delegated chat:reasoning_start above already bumped on its own).
+        bumpLaneEventEpoch(lane);
       }
       item.text += text;
       return true;
     }
     case 'chat:reasoning_done': {
+      // Finalize no-op guard (round-8 P2-1): with no streaming reasoning item
+      // to finalize and no empty completed item to drop, this broadcast
+      // changes nothing and must not move the epoch — its bare bump used to
+      // flip the conservative pending-failure busy on a quiet lane.
+      const settlesReasoning = lane.items.some(item => (
+        item && item.type === 'reasoning' && (item.streaming || !item.text)
+      ));
+      if (settlesReasoning) bumpLaneEventEpoch(lane);
       finalizeReasoning(lane);
       lane.items = lane.items.filter(item => !(
         item && item.type === 'reasoning' && !item.streaming && !item.text
@@ -541,6 +579,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
     case 'chat:delta': {
       const text = String(p.text || '');
       if (!text) return false;
+      bumpLaneEventEpoch(lane);
       finalizeReasoning(lane);
       lane.streamText += text;
       const existing = lane.items.find(item => item.id === lane.streamId);
@@ -560,6 +599,9 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
     }
     case 'chat:tool_start': {
       if (!p.id) return false;
+      // A valid tool start always activates the thinking phase (see below) —
+      // detector-visible live state — so the bump is legitimate.
+      bumpLaneEventEpoch(lane);
       lane.toolMeta[p.id] = { name: p.name, args: p.args };
       finalizeReasoning(lane);
       finalizeStream(lane);
@@ -583,40 +625,50 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       const item = [...lane.items].reverse().find(candidate => (
         candidate && candidate.type === 'tool' && candidate.toolId === p.id
       ));
+      // Ghost-id / empty-content deltas change nothing — no bump (round-8 P2-1).
       if (!item || !p.content) return false;
+      bumpLaneEventEpoch(lane);
       item.output = String(item.output || '') + String(p.content);
       return true;
     }
     case 'chat:tool_end': {
       const meta = lane.toolMeta[p.id];
       delete lane.toolMeta[p.id];
+      // Ghost-id tool_end on a quiet lane changes nothing observable — resolve
+      // the mutation targets up front and bump only when one exists
+      // (round-8 P2-1: the bare bump used to drop the persisted open wait).
+      const isRequestGate = (meta?.name || p.name) === 'request_user_input';
+      const requestCard = isRequestGate
+        ? [...lane.items].reverse().find(item => (
+          item && item.type === 'user_input' && item.toolCallId === p.id && !item.resolved
+        ))
+        : null;
+      const toolItem = isRequestGate ? null : [...lane.items].reverse().find(candidate => (
+        candidate && candidate.type === 'tool' && candidate.toolId === p.id
+      ));
+      const md = p.metadata;
+      const blocksTool = Boolean(md && md.safety_level === 'dangerous' && md.blocked);
+      if (requestCard || toolItem || blocksTool) bumpLaneEventEpoch(lane);
       lane.thinking = lane.busy
         ? { active: true, startedAt: lane.thinking?.startedAt || Date.now(), phase: 'thinking', toolName: null }
         : null;
       // remount 恢复的 active 卡（pending → chat:user_input_required）没有经过
       // tool_start，toolMeta 缺失；后端 tool_end payload 自带 name，用它兜底判断，
       // 避免超时/收口时落入普通工具分支导致卡片不收口。
-      if ((meta?.name || p.name) === 'request_user_input') {
-        const card = [...lane.items].reverse().find(item => (
-          item && item.type === 'user_input' && item.toolCallId === p.id && !item.resolved
-        ));
-        if (card) {
-          card.resolved = true;
-          card.cardState = p.success ? 'submitted' : 'cancelled';
+      if (isRequestGate) {
+        if (requestCard) {
+          requestCard.resolved = true;
+          requestCard.cardState = p.success ? 'submitted' : 'cancelled';
         }
         return true;
       }
-      const item = [...lane.items].reverse().find(candidate => (
-        candidate && candidate.type === 'tool' && candidate.toolId === p.id
-      ));
-      if (item) {
-        item.output = typeof p.output === 'string' ? p.output : JSON.stringify(p.output);
-        item.success = Boolean(p.success);
-        item.state = 'done';
+      if (toolItem) {
+        toolItem.output = typeof p.output === 'string' ? p.output : JSON.stringify(p.output);
+        toolItem.success = Boolean(p.success);
+        toolItem.state = 'done';
       }
       // Careful 拦截：metadata.safety_level==='dangerous' 且 blocked → 拦截提示卡。
-      const md = p.metadata;
-      if (md && md.safety_level === 'dangerous' && md.blocked) {
+      if (blocksTool) {
         lane.items.push({ id: nextId(lane), type: 'careful_blocked', args: meta && meta.args, metadata: md });
       }
       return true;
@@ -643,11 +695,13 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         // 同 id 卡片已存在：未解决 → 无需重复；已 resolved（历史快照误标为
         // submitted 的进行中提问）→ 重置为 active，让用户仍能选择。
         if (!existing.resolved) return false;
+        bumpLaneEventEpoch(lane);
         existing.resolved = false;
         existing.cardState = 'active';
         existing.questions = questions;
         return true;
       }
+      bumpLaneEventEpoch(lane);
       lane.items.push({
         id: nextId(lane),
         type: 'user_input',
@@ -660,6 +714,11 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
     }
     case 'chat:transient_error': {
       if (p.model_recovery) {
+        const liveWaitCount = () => lane.items.reduce((count, item) => (
+          count + ((item && item.modelRecovery && !item.legacyConversationOnly
+            && item.modelRecovery.state === 'waiting') ? 1 : 0)
+        ), 0);
+        const waitsBefore = liveWaitCount();
         const agentId = recoveryAgentId(p.model_recovery);
         const childReceipt = agentId !== null;
         const openTurn = openTimelineStart(lane);
@@ -697,8 +756,15 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         // The parameter is optional and fail-open (upsertRecoveryNotice), so
         // the non-waiting terminal-card flow and the disk-lag window keep
         // their exact prior behavior.
-        return upsertRecoveryNotice(p.model_recovery, lane.items,
+        const upserted = upsertRecoveryNotice(p.model_recovery, lane.items,
           (text, extra) => { lane.items.push({ id: nextId(lane), type: 'system', text, ...extra }); }, options.language, owningTurnId, lane.timeline);
+        // A waiting receipt that materializes a NEW visible waiting card
+        // created detector-counted live state — bump. Terminal/failed
+        // receipts, in-place updates (the card already counted), and the
+        // regressive phantom-suppression arm above change no liveness state
+        // and must not move the epoch (round-8 P2-1).
+        if (liveWaitCount() > waitsBefore) bumpLaneEventEpoch(lane);
+        return upserted;
       }
       if (!p.error) return false;
       // Bare-string fallbacks are redacted too (gateway/provider bodies
@@ -742,6 +808,10 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
     case 'chat:compaction': {
       // 压缩事件渲染为系统提示项；三语文案在渲染层按 compactPhase 组装。
       const phase = String(p.phase || 'done');
+      // phase=start arms lane.compacting — detector-visible live state, so the
+      // start bump is legitimate. phase=done only pushes the informational
+      // pill and disarms the flag: no liveness state, no bump (round-8 P2-1).
+      if (phase === 'start') bumpLaneEventEpoch(lane);
       lane.compacting = phase === 'start';
       // Refresh from the conservative post-compaction estimate instead of showing the old
       // value until the next authoritative chat:usage event.
@@ -786,6 +856,8 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       // get_pending_approvals snapshot is in its await, chat:approval_resolved arrives first with
       // no card in the lane and the empty branch leaves a tombstone; the late stale snapshot is blocked here, no longer re-inserting the decided approval as an active card.
       if (lane.approvalTombstones && lane.approvalTombstones.has(approvalId)) return false;
+      // A new undecided approval card is detector-visible live state — bump.
+      bumpLaneEventEpoch(lane);
       lane.items.push({
         id: nextId(lane),
         type: 'approval',
@@ -882,6 +954,10 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
     }
     case 'chat:plan_snapshot': {
       // update_plan/checklist_write 后实时更新快照（只带本次改的那份，另一份为 null）。
+      // The planSnapshot store is live document state the liveness detector
+      // does not read, so NO plan_snapshot leg may move the epoch: a bump on
+      // an otherwise quiet lane used to flip the conservative pending-failure
+      // busy and drop the persisted open wait (round-8 P2-1).
       let changed = false;
       if (p.plan_snapshot) { lane.planSnapshot.plan = p.plan_snapshot; changed = true; }
       if (p.todos_snapshot) { lane.planSnapshot.todos = p.todos_snapshot; changed = true; }
@@ -894,6 +970,11 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       if (planId && lane.items.some(item => (
         item && item.type === 'plan_card' && String(item.planId || '') === planId
       ))) return false;
+      // An active plan card is detector-visible live state — bump. The
+      // no-plan_id historical (frozen, resolved) card and the supersede sweep
+      // only settle state, so they carry no liveness signal and must not bump
+      // (round-8 P2-1).
+      if (planId) bumpLaneEventEpoch(lane);
       // 新方案出现 → 旧的 active 方案卡冻结（已被新方案覆盖）。
       lane.items.forEach(item => {
         if (item && item.type === 'plan_card' && item.cardState === 'active') {
@@ -915,6 +996,10 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       return true;
     }
     case 'chat:done': {
+      // The observed-terminal arm: this bump plus the lastTerminalEpoch fence
+      // below is the intended machinery that lets a terminal force the lane
+      // idle — keep it unconditional (round-8 P2-1 leaves this intact).
+      bumpLaneEventEpoch(lane);
       lane.optimisticRecoveryUndo = null;
       settleRecoveryNotices(lane.items.slice(currentTurnStart(lane)), p.status, p.error, options.language);
       // Hydration never restores non-waiting foreground recovery bubbles
@@ -1964,12 +2049,19 @@ function nativeLaneLiveStateActive(lane) {
   if (!lane) return false;
   if (lane.busy || lane.streamId || lane.streamText) return true;
   if (lane.thinking && lane.thinking.active) return true;
+  // A compaction window (chat:compaction phase=start) is in-turn live state:
+  // its broadcast legitimately bumps the epoch, so the detector must see it
+  // or the conservative pending-failure arm still flips on a quiet lane
+  // (round-8 P2-1 detector blind spots).
+  if (lane.compacting) return true;
   if (openTimelineStart(lane)) return true;
   return (lane.items || []).some(item => item && (
     (item.type === 'tool' && (item.state === 'running' || item.state === 'pending'))
       || (item.type === 'user_input' && !item.resolved)
       || (item.type === 'approval' && !item.resolved)
       || (item.type === 'assistant' && item.streaming)
+      || (item.type === 'reasoning' && item.streaming)
+      || (item.type === 'plan_card' && item.cardState === 'active' && !item.resolved)
       || (item.modelRecovery && !item.legacyConversationOnly && item.modelRecovery.state === 'waiting')
   ));
 }

@@ -3107,6 +3107,141 @@ test('P2-5 a benign chat:usage during a failed pending fetch keeps the conservat
   }
 });
 
+// The A1 round-8 sweep shape: one persisted open wait (user_start t2 + a
+// model_recovery waiting attempt 1), both get_pending_user_inputs attempts
+// reject, one broadcast injected at the first attempt. Control (no event) =
+// {busy:true, waits:1, thinking:true}.
+const openWaitHydrationTimeline = [
+  { event: 'user_start', turn_id: 't1', timestamp: 1000 },
+  { event: 'assistant_done', turn_id: 't1', timestamp: 2000, status: 'Completed' },
+  { event: 'user_start', turn_id: 't2', timestamp: 3000 },
+  { event: 'model_recovery', turn_id: 't2', timestamp: 3100, model_recovery: { state: 'waiting', attempt: 1, max_attempts: 3 } },
+];
+const openWaitHydrationSaved = [userMsg('q1'), asstMsg('a1'), userMsg('q2')];
+const INTERNAL_ENVELOPE_TEXT = '<codewhale:runtime_event kind="shell_completion" visibility="internal">\nBackground task done\n</codewhale:runtime_event>';
+
+async function loadOpenWaitWithBroadcast(eventName, payload) {
+  const h = await pendingHydrationLane({
+    saved: openWaitHydrationSaved,
+    timeline: openWaitHydrationTimeline,
+  });
+  applyNativeChatEvent(h.lane, eventName, { session_id: 'V1', ...payload }, { language: 'en' });
+  h.resolvePending(Promise.reject(new Error('registry down')));
+  const result = await h.run;
+  return {
+    busy: result.lane.busy,
+    waits: result.lane.items.filter(item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly).length,
+    thinking: Boolean(result.lane.thinking && result.lane.thinking.active),
+  };
+}
+
+test('P2-1 fix wave: state-free chat:* broadcasts can no longer drop the persisted open wait', async () => {
+  // The allowlist fix removed the sealed no-liveness events, but the epoch
+  // bump still fired for broadcasts that change nothing the liveness detector
+  // can see (A1 round-8 sweep): a finalize no-op, ghost tool ids, null/false
+  // snapshots, informational pills, and the chat:user_message early returns
+  // set liveChanged=true inside the failed get_pending_user_inputs window
+  // while nativeLaneLiveStateActive stayed false, so busyOption flipped false
+  // and the persisted open wait was dropped (idle + waits 0). The bump now
+  // lives inside each dispatch branch and fires only on detector-visible
+  // state; every state-free leg must leave the conservative arm intact.
+  const GATED_PROBES = [
+    ['chat:reasoning_done finalize no-op', 'chat:reasoning_done', {}],
+    ['ghost chat:tool_delta', 'chat:tool_delta', { id: 'fix1-ghost-tool', content: 'x' }],
+    ['ghost chat:tool_end', 'chat:tool_end', { id: 'fix1-ghost-tool', name: 'shell' }],
+    ['chat:plan_snapshot null both legs', 'chat:plan_snapshot', {}],
+    ['chat:plan_snapshot plan only', 'chat:plan_snapshot', { plan_snapshot: { content: 'plan' } }],
+    ['chat:plan_ready historical (no plan_id)', 'chat:plan_ready', {}],
+    ['chat:tool_gate_decision', 'chat:tool_gate_decision', { tool_id: 'g1', tool_name: 'shell', decision: 'allow', reason: '', risk: 'low' }],
+    ['chat:guardrail_denied', 'chat:guardrail_denied', { tool_name: 'shell', reason: 'secrets' }],
+    ['bare chat:transient_error', 'chat:transient_error', { error: 'gateway 500' }],
+    ['terminal chat:transient_error receipt', 'chat:transient_error', { model_recovery: { state: 'failed', attempt: 3, max_attempts: 3 } }],
+    ['chat:compaction done', 'chat:compaction', { phase: 'done', post_tokens: 1200 }],
+    ['chat:user_message internal envelope', 'chat:user_message', { content: INTERNAL_ENVELOPE_TEXT }],
+  ];
+  for (const [label, eventName, payload] of GATED_PROBES) {
+    assert.deepEqual(await loadOpenWaitWithBroadcast(eventName, payload),
+      { busy: true, waits: 1, thinking: true },
+      `one ${label} broadcast during the failed-pending window must not drop the persisted open wait`);
+  }
+  // Unit guard: the same state-free dispatches must not move the liveness
+  // epoch at all — that epoch move was the drop trigger itself.
+  const quietLane = createNativeLane();
+  const epochBefore = quietLane.eventEpoch;
+  for (const [, eventName, payload] of GATED_PROBES) {
+    applyNativeChatEvent(quietLane, eventName, { session_id: 'V1', ...payload }, { language: 'en' });
+  }
+  assert.equal(quietLane.eventEpoch, epochBefore,
+    'state-free dispatches must leave the liveness epoch untouched');
+});
+
+test('P2-1 fix wave: the liveness detector counts streaming reasoning, compacting, and active plan cards', async () => {
+  // Detector blind spots (A1 round-8 sub-mechanism A): chat:reasoning_start /
+  // chat:reasoning_delta push a streaming reasoning item, chat:compaction
+  // phase=start arms lane.compacting, chat:plan_ready with a plan_id pushes an
+  // active plan card — genuine in-window live state the detector ignored, so
+  // these events' (legitimate) epoch bumps still flipped busyOption false on a
+  // fresh post-switch lane. The detector now counts all three shapes, so a
+  // state-creating broadcast keeps the wait instead of dropping it.
+  const DETECTOR_PROBES = [
+    ['streaming reasoning item (chat:reasoning_start)', 'chat:reasoning_start', {}],
+    ['streaming reasoning item (chat:reasoning_delta)', 'chat:reasoning_delta', { text: 'thinking...' }],
+    ['compaction window (chat:compaction start)', 'chat:compaction', { phase: 'start', message: 'compacting' }],
+    ['active plan card (chat:plan_ready)', 'chat:plan_ready', { plan_id: 'fix1-plan', plan_snapshot: { content: 'plan' } }],
+  ];
+  for (const [label, eventName, payload] of DETECTOR_PROBES) {
+    assert.deepEqual(await loadOpenWaitWithBroadcast(eventName, payload),
+      { busy: true, waits: 1, thinking: true },
+      `one ${label} broadcast during the failed-pending window must keep the lane busy via the detector`);
+  }
+  // Dedicated detector-extension leg: a streaming reasoning item on a fresh
+  // (otherwise quiet) lane plus failed pending reads — busy stays true through
+  // nativeLaneLiveStateActive's streaming-reasoning arm, and hydrate preserves
+  // the in-window reasoning item.
+  const h = await pendingHydrationLane({
+    saved: openWaitHydrationSaved,
+    timeline: openWaitHydrationTimeline,
+  });
+  applyNativeChatEvent(h.lane, 'chat:reasoning_start', { session_id: 'V1' }, { language: 'en' });
+  h.resolvePending(Promise.reject(new Error('registry down')));
+  const result = await h.run;
+  assert.equal(result.lane.busy, true, 'busy stays true via the streaming-reasoning detector arm');
+  assert.equal(result.lane.items.some(item => item.type === 'reasoning' && item.streaming), true,
+    'the in-window streaming reasoning item survives hydration');
+  assert.equal(result.lane.items.filter(item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly).length, 1,
+    'the persisted open wait still materializes once');
+});
+
+test('P2-1 fix wave: an optimistic send rolled back inside the failed-pending window keeps the open wait', async () => {
+  // removeLocalUserMessage used to bump eventEpoch on top of the append's own
+  // bump: a send accepted then synchronously rejected inside the load-await
+  // window left liveChanged=true on an exactly-as-quiet-as-before lane, and
+  // the conservative pending-failure arm dropped the persisted open wait. The
+  // rollback now restores the pre-append liveness counters instead of
+  // bumping — a rollback must not extend liveness.
+  const h = await pendingHydrationLane({
+    saved: openWaitHydrationSaved,
+    timeline: openWaitHydrationTimeline,
+  });
+  const epochBefore = h.lane.eventEpoch;
+  const turnSeqBefore = h.lane.turnSeq;
+  const optimisticId = appendLocalUserMessage(h.lane, 'hello');
+  assert.equal(h.lane.eventEpoch, epochBefore + 1, 'pre: the optimistic append bumps the liveness epoch');
+  removeLocalUserMessage(h.lane, optimisticId);
+  assert.equal(h.lane.eventEpoch, epochBefore, 'the rollback restores the liveness epoch (no extension)');
+  assert.equal(h.lane.turnSeq, turnSeqBefore, 'the rollback restores the turn sequence');
+  h.resolvePending(Promise.reject(new Error('registry down')));
+  const result = await h.run;
+  assert.deepEqual({
+    busy: result.lane.busy,
+    waits: result.lane.items.filter(item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly).length,
+    thinking: Boolean(result.lane.thinking && result.lane.thinking.active),
+  }, { busy: true, waits: 1, thinking: true },
+  'a rolled-back optimistic send must not drop the persisted open wait');
+  assert.equal(result.lane.items.some(item => item.type === 'user' && item.text === 'hello'), false,
+    'the rolled-back optimistic bubble stays gone');
+});
+
 test('P2-4 prior-hydration clones never count as local termination evidence on an empty refetch', () => {
   // The clone exclusion for the absorb gate used to be built ONLY from the
   // current fetch (fetchedCloneEventKeySet). A prior non-authoritative
