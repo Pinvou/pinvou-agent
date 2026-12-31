@@ -557,6 +557,29 @@ class TrialReadOpenTimeRevalidationTests(unittest.TestCase):
                 sandbox._read_trial_file(root, Path("sub") / "honest.txt",
                                          sandbox.MAX_TRIAL_FILE_BYTES), b"HONEST")
 
+    def test_open_time_rewalk_rejects_swap_without_the_validation_layer(self):
+        # Discriminates the open-time re-walk itself (round-5 review P2-7):
+        # the validation layer is patched out (plain join), so ONLY the
+        # O_NOFOLLOW re-walk stands between the swapped symlink and the host
+        # bytes. Reverting the re-walk to a plain validated-path open makes
+        # this leg read the host secret; the sibling fixtures above cannot
+        # see that revert because their symlinks sit at paths the validation
+        # layer already rejects first.
+        with tempfile.TemporaryDirectory() as directory, \
+                tempfile.TemporaryDirectory() as outside:
+            host = Path(outside) / "secret.txt"
+            host.write_text("HOST_SECRET_BYTES")
+            root = Path(directory)
+            (root / "honest.txt").write_text("HONEST")
+            (root / "swapped.txt").symlink_to(host)
+            with patch.object(sandbox, "_trial_file_path",
+                              lambda root_path, relative: Path(root_path) / relative):
+                self.assertIsNone(sandbox._read_trial_file(
+                    root, "swapped.txt", sandbox.MAX_TRIAL_FILE_BYTES),
+                    "the open-time re-walk must reject the swap on its own")
+                self.assertEqual(sandbox._read_trial_file(
+                    root, "honest.txt", sandbox.MAX_TRIAL_FILE_BYTES), b"HONEST")
+
     def test_fallback_platform_keeps_the_fail_closed_contract(self):
         # Platforms without dir_fd/O_NOFOLLOW keep the validated-path open:
         # the full pipeline still rejects the planted symlink at validation

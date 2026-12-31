@@ -135,35 +135,45 @@ class ProxyHardeningCapsTests(unittest.TestCase):
         # 100 header lines) must fail fast with 431 during parsing. Raw
         # sockets keep the accounting exact: http.client would implicitly
         # add Host (and Content-Length: 0 for a bodyless POST), shifting
-        # every count by one. No distro _MAXHEADERS backport can answer
-        # first at these counts: it raises only on the 101st non-blank
-        # line after the request line, by which time the proxy's own cap
-        # has already produced the 431. No timing asserts: statuses only.
+        # every count by one. The stdlib _MAXHEADERS backport is neutralized
+        # for the duration (this distro's variant appends each line before
+        # the count check, so with exactly 100 header lines len(headers)
+        # reaches 101 and stdlib answers 431 "Too many headers" at the same
+        # fixture count), and the 431 reason text is asserted to be the
+        # proxy's own — pinning that the PROXY cap answered, not stdlib.
+        # No timing asserts: statuses only.
         proxy = self._proxy()
         try:
-            for after_request, expected in ((99, 403), (100, 431)):
-                lines = [f"X-Edge-{i}: a\r\n".encode("ascii")
-                         for i in range(after_request)]
-                wire = (b"POST /v1/chat/completions HTTP/1.1\r\n"
-                        + b"".join(lines) + b"\r\n")
-                sock = socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=10)
-                try:
-                    sock.sendall(wire)
-                    sock.shutdown(socket.SHUT_WR)
-                    line = b""
-                    while b"\r\n" not in line:
-                        chunk = sock.recv(4096)
-                        if not chunk:
-                            break
-                        line += chunk
-                finally:
-                    sock.close()
-                self.assertTrue(line.startswith(b"HTTP/1.1 "),
-                                "the boundary request must receive a status line")
-                self.assertEqual(
-                    line.split(b" ", 2)[1], str(expected).encode(),
-                    f"request line + {after_request} header lines "
-                    f"({after_request + 1} accounted) must map to {expected}")
+            with patch.object(http.client, "_MAXHEADERS", 10_000,
+                              create=hasattr(http.client, "_MAXHEADERS")):
+                for after_request, expected in ((99, 403), (100, 431)):
+                    lines = [f"X-Edge-{i}: a\r\n".encode("ascii")
+                             for i in range(after_request)]
+                    wire = (b"POST /v1/chat/completions HTTP/1.1\r\n"
+                            + b"".join(lines) + b"\r\n")
+                    sock = socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=10)
+                    try:
+                        sock.sendall(wire)
+                        sock.shutdown(socket.SHUT_WR)
+                        line = b""
+                        while b"\r\n" not in line:
+                            chunk = sock.recv(4096)
+                            if not chunk:
+                                break
+                            line += chunk
+                    finally:
+                        sock.close()
+                    self.assertTrue(line.startswith(b"HTTP/1.1 "),
+                                    "the boundary request must receive a status line")
+                    self.assertEqual(
+                        line.split(b" ", 2)[1], str(expected).encode(),
+                        f"request line + {after_request} header lines "
+                        f"({after_request + 1} accounted) must map to {expected}")
+                    if expected == 431:
+                        self.assertIn(b"Request Header Fields Too Large", line,
+                                      "the 431 must come from the proxy's own "
+                                      "header-line cap, not the stdlib "
+                                      "_MAXHEADERS backport")
         finally:
             proxy.close()
 
