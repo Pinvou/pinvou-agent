@@ -644,7 +644,14 @@ def main(argv=None):
     # 读回即漂移。JSONL 交接两端同码。
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    audit(args.directory.resolve(), unsandboxed_verifier=not available)
+    # 审计的 ValueError 在 CLI 边界统一转为命名 SystemExit（r9 评审
+    # B6-P3 同口径，与 suite/adjudication/calibration 入口同形）：损坏/
+    # 异形输入以一行命名错误收场（消息本身已带 path:line），不再以裸
+    # traceback 退出 1。两侧本就都 fail-closed，此处只是退出形状对齐。
+    try:
+        audit(args.directory.resolve(), unsandboxed_verifier=not available)
+    except ValueError as error:
+        raise SystemExit(f"audit-prompt-eval: {error}") from error
 
 
 if __name__ == "__main__":

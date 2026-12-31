@@ -1298,5 +1298,26 @@ class AuditReentryMarkerGuardTests(unittest.TestCase):
                     audit.audit(root)
 
 
+class CliNamedExitTests(unittest.TestCase):
+    """CLI boundary convention (the suite/adjudication/calibration entry
+    shape): audit()'s named ValueErrors leave as a one-line SystemExit with
+    the audit-prompt-eval: prefix instead of a bare traceback. The isolation
+    probe is pinned to False plus --allow-unsandboxed-verifier so the entry
+    does not depend on a host bwrap."""
+
+    def test_value_errors_exit_as_named_system_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "results.jsonl").write_text("{oops\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                                encoding="utf-8")
+            with patch.object(audit.sandbox, "isolation_available", return_value=False), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(
+                        SystemExit,
+                        r"audit-prompt-eval: .*results\.jsonl:1: unreadable receipt line"):
+                    audit.main([str(root), "--allow-unsandboxed-verifier"])
+
+
 if __name__ == "__main__":
     unittest.main()
