@@ -7060,6 +7060,14 @@
     const combined = Array.isArray(cachedNotices) ? [...cachedNotices] : [];
     const incoming = Array.isArray(persistedNotices) ? persistedNotices : [];
     for (const item of incoming) {
+      // Frozen-static-surface totality guard: a null/non-object persisted
+      // entry can pair with nothing (the scan's !right branch skips it) but
+      // used to fall through to the duplicateAt<0 push and leak into the
+      // combined list. Skip it before the scan, and keep the push below
+      // truthy-only, so nothing unusable reaches the merged surface. Valid
+      // inputs are untouched: today's callers cannot produce such entries,
+      // and cached-side entries still pass through unchanged.
+      if (!item || typeof item !== "object") continue;
       const right = item && item.modelRecovery;
       let duplicateAt = -1;
       let keepPersisted = false;
@@ -7088,7 +7096,7 @@
           break;
         }
       }
-      if (duplicateAt < 0) combined.push(item);
+      if (duplicateAt < 0 && item) combined.push(item);
       else if (keepPersisted) combined[duplicateAt] = item;
     }
     return combined;
