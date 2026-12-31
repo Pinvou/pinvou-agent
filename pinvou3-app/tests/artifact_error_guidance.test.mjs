@@ -499,7 +499,7 @@ test('the editor registers the unsaved draft and clears it only on save success'
   const saveNowBody = sliceBetween(editor, 'const saveNow = useCallback', '}, [artifact?.path', 'saveNow');
   assert.match(
     saveNowBody,
-    /rememberMarkdownDraft\(artifact\?\.path, content, lastSavedRef\.current\);/,
+    /rememberMarkdownDraft\(artifact\?\.path, content, lastSavedRef\.current, draftOwnerRef\.current, draftScopeRef\.current\);/,
     'the in-flight draft (with its disk baseline) must be cached before the write',
   );
   // 确认保存结果必须按写入窗口内的草稿状态定夺——
@@ -515,12 +515,12 @@ test('the editor registers the unsaved draft and clears it only on save success'
   );
   assert.match(
     saveNowBody,
-    /if \(mayDiscardMarkdownDraft\(\{[\s\S]*?draftSettled: plan\.draftSettled,[\s\S]*?discardMarkdownDraft\(artifact\?\.path\);/,
+    /if \(mayDiscardMarkdownDraft\(\{[\s\S]*?draftSettled: plan\.draftSettled,[\s\S]*?discardMarkdownDraft\(artifact\?\.path, draftScopeRef\.current\);/,
     'the cache clears only when the write saved the current draft on the live editor instance',
   );
   assert.match(
     saveNowBody,
-    /\} else if \(plan\.rebaseDraft && editorMountedRef\.current\) \{[\s\S]*?rememberMarkdownDraft\(artifact\?\.path, latestDraftRef\.current, content\);/,
+    /\} else if \(plan\.rebaseDraft && editorMountedRef\.current\) \{[\s\S]*?rememberMarkdownDraft\(artifact\?\.path, latestDraftRef\.current, content, draftOwnerRef\.current, draftScopeRef\.current\);/,
     'a draft that advanced during the write must be rebased onto the saved content',
   );
   assert.match(
@@ -545,7 +545,7 @@ test('the editor registers the unsaved draft and clears it only on save success'
   );
   assert.match(
     projectBody,
-    /rememberMarkdownDraft\(artifactPathRef\.current, projected, lastSavedRef\.current\)/,
+    /rememberMarkdownDraft\(artifactPathRef\.current, projected, lastSavedRef\.current, draftOwnerRef\.current, draftScopeRef\.current\)/,
     'projected DOM-only edits are unsaved content and must be cached',
   );
   const loadBody = sliceBetweenUnique(
@@ -565,7 +565,7 @@ test('the editor registers the unsaved draft and clears it only on save success'
     '  }, [aiInputOpen, artifact?.path, loadTurndown, markdownFromDom]);',
     'handleInput',
   );
-  assert.match(handleBody, /rememberMarkdownDraft\(artifact\?\.path, next, lastSavedRef\.current\)/,
+  assert.match(handleBody, /rememberMarkdownDraft\(artifact\?\.path, next, lastSavedRef\.current, draftOwnerRef\.current, draftScopeRef\.current\)/,
     'keystrokes must refresh the cached draft with the disk baseline');
   assert.doesNotMatch(handleBody, /rememberMarkdownDraft\(artifact\?\.path, prev\)/,
     'the zero-width nudge is not real draft content and must not be cached');
@@ -586,7 +586,7 @@ test('the editor initializes the save baseline from the freshly read disk text',
   assert.match(body, /const saved = typeof initialSavedText === 'string' \? initialSavedText : text;/,
     'the save baseline must come from the freshly read disk text');
   assert.match(body, /lastSavedRef\.current = saved;/);
-  assert.match(body, /if \(text !== saved && typeof initialPendingHtml !== 'string'\) \{[ \t]*\n[ \t]*rememberMarkdownDraft\(artifact\?\.path, text, saved\);/,
+  assert.match(body, /if \(text !== saved && typeof initialPendingHtml !== 'string'\) \{[ \t]*\n[ \t]*rememberMarkdownDraft\(artifact\?\.path, text, saved, draftOwnerRef\.current, draftScopeRef\.current\);/,
     'only unsaved text drafts (outside pendingHtml restore) enter the cache; clean disk text must not');
   // 修复波按 lint（no-negated-condition）把三元改写成正条件形态，真值表
   // 不变：text !== saved ⇔ !(text === saved)，保护意图（恢复的草稿必须
@@ -601,7 +601,7 @@ test('the panel prefers the cached unsaved draft for the editor initial text', (
   assert.match(panel, /import \{(?=[^}]*\bpeekRestorableMarkdownDraft\b)[^}]*\} from '\.\/markdown-draft-cache\.mjs';/,
     'the lookup must validate the draft against the current disk text');
   const branchBody = sliceBetween(panel, "if (pv.kind === 'md')", "if (pv.kind === 'html')", 'markdown preview branch');
-  assert.match(branchBody, /const unsavedDraft = sel \? peekRestorableMarkdownDraft\(sel\.path, pv\.text \|\| ''\) : undefined;/,
+  assert.match(branchBody, /const unsavedDraft = sel \? peekRestorableMarkdownDraft\(sel\.path, pv\.text \|\| '', draftScope\) : undefined;/,
     'the panel must reconcile the cached draft with the freshly read disk text');
   assert.match(branchBody, /const mdInitialText = unsavedDraft \?\? \(pv\.text \|\| ''\);/,
     'the unsaved draft must win over the disk text on remount (?? keeps an emptied draft)');
@@ -787,7 +787,7 @@ test('a late settlement from an unmounted editor cannot clear the path-keyed dra
   const saveBody = sliceBetween(editor, 'const saveNow = useCallback', '}, [artifact?.path', 'saveNow');
   assert.match(
     saveBody,
-    /if \(mayDiscardMarkdownDraft\(\{\s*draftSettled: plan\.draftSettled,\s*editorMounted: editorMountedRef\.current\s*\}\)\) \{\s*discardMarkdownDraft\(artifact\?\.path\);/,
+    /if \(mayDiscardMarkdownDraft\(\{\s*draftSettled: plan\.draftSettled,\s*editorMounted: editorMountedRef\.current\s*\}\)\) \{\s*discardMarkdownDraft\(artifact\?\.path, draftScopeRef\.current\);/,
     'the cache discard must be licensed by both the settlement and the mounted state',
   );
 });

@@ -30,6 +30,7 @@ import { mapMarkdownReloadResult } from '../src/features/artifacts/markdown-relo
 import {
   discardMarkdownDraft,
   peekRestorableMarkdownDraft,
+  rebaseMarkdownDraftBaseline,
   rememberMarkdownDraft,
   rememberPendingHtmlDraft,
 } from '../src/features/artifacts/markdown-draft-cache.mjs';
@@ -803,8 +804,9 @@ function mountSavePreview(artifactsBridge, onReloaded) {
     if (spec.includes('artifact-utils.js')) {
       return { artifactErrorCode: () => null, artifactErrorText: e => String((e && e.message) || e) };
     }
+    if (spec.includes('platform.js')) return { isWeb: false };
     if (spec.endsWith('markdown-draft-cache.mjs')) {
-      return { discardMarkdownDraft, rememberMarkdownDraft, rememberPendingHtmlDraft };
+      return { discardMarkdownDraft, rebaseMarkdownDraftBaseline, rememberMarkdownDraft, rememberPendingHtmlDraft };
     }
     if (spec.endsWith('markdown-save-confirmation.mjs')) {
       return { isMarkdownFlushSettled, mayDiscardMarkdownDraft, settleMarkdownSaveOutcome };
