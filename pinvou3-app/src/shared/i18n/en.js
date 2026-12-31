@@ -331,6 +331,7 @@ export const dictEn = {
  modelSwitchBusy: 'Busy generating, cannot switch', modelNonePick: 'Select model', 
         modelGroupPreset: 'Presets', modelGroupCustom: 'Custom',
         thinkingDepth: 'Thinking depth', thinkingDepthTiers: { off: 'Off', low: 'Low', medium: 'Medium', high: 'High', max: 'Max' },
+        thinkingDepthDesktopOnly: 'Changing the thinking depth requires the desktop app',
         saveModelFailed: 'Failed to save thinking depth. Please try again',
 
 

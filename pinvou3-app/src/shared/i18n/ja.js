@@ -331,6 +331,7 @@ const jaBase = {
          modelSwitchBusy: '生成中のため切り替え不可', modelNonePick: 'モデルを選択', 
         modelGroupPreset: 'プリセット', modelGroupCustom: 'カスタム',
         thinkingDepth: '思考の深さ', thinkingDepthTiers: { off: 'オフ', low: '低', medium: '中', high: '高', max: '最大' },
+        thinkingDepthDesktopOnly: '思考の深さの変更はデスクトップアプリで行う必要があります',
         saveModelFailed: '思考の深さの保存に失敗しました。もう一度お試しください',
         
         

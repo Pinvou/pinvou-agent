@@ -332,6 +332,7 @@ export const dictZh = {
  modelSwitchBusy: '生成中，无法切换', modelNonePick: '选择模型', 
         modelGroupPreset: '预设', modelGroupCustom: '自定义',
         thinkingDepth: '思考深度', thinkingDepthTiers: { off: '关闭', low: '低', medium: '中', high: '高', max: '最深' },
+        thinkingDepthDesktopOnly: '调整思考深度需要在桌面端应用中进行',
         saveModelFailed: '思考深度保存失败，请重试',
 
 

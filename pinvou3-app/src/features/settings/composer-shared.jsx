@@ -76,6 +76,16 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       const triggerRef = useRef(null);
       const canManageModels = can('modelManagement');
       const canSwitchModels = can('sessionModelSwitch');
+      // Model EDITS (the thinking-depth save below) ride the save_model
+      // command, which the Web policy does not expose: a Web session allows
+      // SWITCHING the session model (set_session_model) but never SAVING one
+      // (platform/web bootstrap.js: sessionModelSwitch true,
+      // modelManagement false). Offering the tier picker there used to end
+      // in the untagged generic fallback ("…please try again") — retry
+      // advice that can never succeed in that session (round-1014 review
+      // P2). Gate the edit on the same capability the settings editor uses;
+      // switching below stays untouched.
+      const canPersistModelEdits = can('modelManagement');
       // 多智能体模式 = 模型列表下方的会话级开关（ADR-0006）。状态权威在
       // 后端 mode_state，这里只读 bs 镜像；翻转后 bridge 回写权威状态。
       // 可用性由调用方以 multiAgentAvailable 显式传入（定时会话在后端被
@@ -153,6 +163,11 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         && (reasoningEffortTiers.length > 0 || isLocalCompatible || currentNoControlThinking);
       function setReasoningEffortForCurrent(tier) {
         if (!current) return;
+        // Behavioral half of the Web gate (the disabled pills are the
+        // visible half): where saving models is unsupported the save must
+        // never be attempted, so no fallback can offer a retry that cannot
+        // work.
+        if (!canPersistModelEdits) return;
         if (tier === reasoningEffortValue) return;
         setEffortSaveError('');
         const next = { ...current, reasoning_effort: tier };
@@ -284,7 +299,11 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
                         onSelect={setReasoningEffortForCurrent}
                         pending={currentProbePending}
                         noControlThinking={currentNoControlThinking}
+                        disabled={!canPersistModelEdits}
                       />
+                      {!canPersistModelEdits && (
+                        <div className="mt-1.5 text-[11px] leading-4 text-gray-400 dark:text-gray-500" data-testid="composer-effort-desktop-only">{t.thinkingDepthDesktopOnly}</div>
+                      )}
                       {effortSaveError && (
                         <div className="mt-1.5 text-[11px] leading-4 text-[#FF3B30] dark:text-[#FF6B6B]" data-testid="composer-effort-save-error">{effortSaveError}</div>
                       )}
