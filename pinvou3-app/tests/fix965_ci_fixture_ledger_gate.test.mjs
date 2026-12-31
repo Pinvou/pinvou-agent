@@ -64,6 +64,19 @@ function writeBrowserEvidence(sandbox, slot = 1, { events = 5, summaryRaw, ndjso
   }
 }
 
+// Models the workflow invariant that the after-test gate run precedes the
+// smoke steps and records the phase boundary: `directories` names the
+// unit-test phase bundles, so an empty list means every accumulated
+// browser-* directory was produced by the smoke phase.
+function writePhaseSnapshot(sandbox, directories = []) {
+  const diagnosticsRoot = path.join(sandbox.ledger, 'browser-diagnostics');
+  fs.mkdirSync(diagnosticsRoot, { recursive: true });
+  fs.writeFileSync(
+    path.join(diagnosticsRoot, 'phase-after-test.json'),
+    `${JSON.stringify({ schema: 1, phase: 'after-test', directories }, null, 2)}\n`,
+  );
+}
+
 test('after-test accepts released schema 1 receipts, an empty fixture root and ignores .claims/non-json', (t) => {
   const sandbox = makeSandbox(t);
   writeReceipt(sandbox, 'a');
@@ -152,40 +165,43 @@ test('gate fails on missing, relative or non-matching expected env paths', (t) =
 
 test('browser evidence requires a JSON summary with numeric events >= 0 and real NDJSON or DOM snapshot content', (t) => {
   for (const mode of ['after-test', 'after-smoke']) {
-    const garbage = makeSandbox(t);
-    writeReceipt(garbage, 'a');
+    // The after-smoke leg models the workflow state after the after-test
+    // gate recorded the phase boundary: no unit-phase bundles, so every
+    // accumulated directory was produced by the smoke phase.
+    const fresh = () => {
+      const sandbox = makeSandbox(t);
+      writeReceipt(sandbox, 'a');
+      if (mode === 'after-smoke') writePhaseSnapshot(sandbox);
+      return sandbox;
+    };
+
+    const garbage = fresh();
     writeBrowserEvidence(garbage, 1, { summaryRaw: 'x' });
     assert.equal(runGate(garbage, mode).status, 1, `${mode} must reject 1-byte summary`);
 
-    const zeroEvents = makeSandbox(t);
-    writeReceipt(zeroEvents, 'a');
+    const zeroEvents = fresh();
     writeBrowserEvidence(zeroEvents, 1, { events: 0, ndjson: '' });
     assert.equal(runGate(zeroEvents, mode).status, 1, `${mode} must reject events: 0`);
 
-    const onlySummary = makeSandbox(t);
-    writeReceipt(onlySummary, 'a');
+    const onlySummary = fresh();
     const dir = path.join(onlySummary.ledger, 'browser-diagnostics', 'browser-1');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'summary.txt'), JSON.stringify({ schema: 1, events: 3 }));
     assert.equal(runGate(onlySummary, mode).status, 1, `${mode} must reject summary-only evidence`);
 
-      const badNdjson = makeSandbox(t);
-    writeReceipt(badNdjson, 'a');
+    const badNdjson = fresh();
     writeBrowserEvidence(badNdjson, 1, { ndjson: '{bad line}\n' });
     assert.equal(runGate(badNdjson, mode).status, 1, `${mode} must reject unparseable events.ndjson`);
 
-    const zeroEventsWithEvidence = makeSandbox(t);
-    writeReceipt(zeroEventsWithEvidence, 'a');
+    const zeroEventsWithEvidence = fresh();
     writeBrowserEvidence(zeroEventsWithEvidence, 1, { events: 0, ndjson: '{"type":"page"}\n' });
     assert.equal(runGate(zeroEventsWithEvidence, mode).status, 0, `${mode} must accept events: 0 summary with valid NDJSON evidence`);
 
-    const zeroEventsWithDom = makeSandbox(t);
-    writeReceipt(zeroEventsWithDom, 'a');
+    const zeroEventsWithDom = fresh();
     writeBrowserEvidence(zeroEventsWithDom, 1, { events: 0, ndjson: '', dom: '<main>snapshot</main>' });
     assert.equal(runGate(zeroEventsWithDom, mode).status, 0, `${mode} must accept events: 0 summary with a DOM snapshot`);
 
-    const garbageSummaryWithNdjson = makeSandbox(t);
-    writeReceipt(garbageSummaryWithNdjson, 'a');
+    const garbageSummaryWithNdjson = fresh();
     writeBrowserEvidence(garbageSummaryWithNdjson, 1, { summaryRaw: 'x' });
     assert.equal(runGate(garbageSummaryWithNdjson, mode).status, 1, `${mode} must reject non-JSON summary even with NDJSON present`);
   }
@@ -201,22 +217,26 @@ test('after-smoke requires at least one browser-* dir with full evidence and cle
   const happy = makeSandbox(t);
   writeReceipt(happy, 'a');
   writeReceipt(happy, 'b');
+  writePhaseSnapshot(happy);
   writeBrowserEvidence(happy, 1, { events: 5, ndjson: '{"type":"console"}\n{"type":"pageerror"}\n', dom: '<h1>page</h1>' });
   const happyResult = runGate(happy, 'after-smoke');
   assert.equal(happyResult.status, 0, happyResult.stderr);
 
   const domOnlyEvidence = makeSandbox(t);
   writeReceipt(domOnlyEvidence, 'a');
+  writePhaseSnapshot(domOnlyEvidence);
   writeBrowserEvidence(domOnlyEvidence, 1, { events: 2, ndjson: '', dom: '<main>ok</main>' });
   assert.equal(runGate(domOnlyEvidence, 'after-smoke').status, 0);
 
   const leakedAfterSmoke = makeSandbox(t);
   writeReceipt(leakedAfterSmoke, 'a', { schema: 1, state: 'unconfirmed' });
+  writePhaseSnapshot(leakedAfterSmoke);
   writeBrowserEvidence(leakedAfterSmoke, 1);
   assert.equal(runGate(leakedAfterSmoke, 'after-smoke').status, 1);
 
   const leftoverAfterSmoke = makeSandbox(t);
   writeReceipt(leftoverAfterSmoke, 'a');
+  writePhaseSnapshot(leftoverAfterSmoke);
   fs.writeFileSync(path.join(leftoverAfterSmoke.fixtureRoot, 'smoke-leak'), 'x');
   writeBrowserEvidence(leftoverAfterSmoke, 1);
   assert.equal(runGate(leftoverAfterSmoke, 'after-smoke').status, 1);
@@ -225,6 +245,8 @@ test('after-smoke requires at least one browser-* dir with full evidence and cle
 test('after-smoke passes a successful retry whose own bundle is complete despite an earlier summary-only attempt bundle', (t) => {
   const sandbox = makeSandbox(t);
   writeReceipt(sandbox, 'a');
+  // Both attempt bundles belong to the smoke phase.
+  writePhaseSnapshot(sandbox);
   // Attempt 1 stopped before any diagnostic event was available (for example
   // a browser disconnect takes the skip-capture close path), leaving the
   // summary-only bundle diagnostic writers never remove.
@@ -241,6 +263,7 @@ test('after-smoke passes a successful retry whose own bundle is complete despite
 test('after-smoke still rejects a genuinely evidence-less final state (no complete bundle at all)', (t) => {
   const sandbox = makeSandbox(t);
   writeReceipt(sandbox, 'a');
+  writePhaseSnapshot(sandbox);
   writeBrowserEvidence(sandbox, 1, { events: 0, ndjson: '' });
   writeBrowserEvidence(sandbox, 2, { summaryRaw: 'x' });
   const result = runGate(sandbox, 'after-smoke');
@@ -336,4 +359,32 @@ test('a corrupt after-test phase snapshot fails the after-smoke gate closed', (t
   const result = runGate(sandbox, 'after-smoke');
   assert.equal(result.status, 1, 'a lost phase boundary must fail closed instead of trusting every bundle');
   assert.match(result.stderr, /phase boundary/u);
+});
+
+test('a missing after-test phase snapshot fails the after-smoke gate closed when smoke evidence is required', (t) => {
+  // The exact pre-b7f03141e weakness on the missing-snapshot path: with no
+  // recorded boundary every accumulated bundle was judged smoke-phase, so a
+  // stale complete unit-test bundle alone satisfied the smoke evidence
+  // requirement. The gate must fail closed instead.
+  const sandbox = makeSandbox(t);
+  writeReceipt(sandbox, 'a');
+  // A complete bundle left over from an earlier phase and no
+  // browser-diagnostics/phase-after-test.json: the old behavior judged this
+  // single bundle smoke-phase and passed the gate.
+  writeBrowserEvidence(sandbox, 1);
+  const result = runGate(sandbox, 'after-smoke');
+  assert.equal(result.status, 1, 'unit-phase evidence must not satisfy the smoke phase when the boundary was never recorded');
+  assert.match(result.stderr, /phase snapshot missing; cannot scope smoke evidence/u);
+});
+
+test('after-smoke without wrapped smokes stays permissive when the phase snapshot is missing', (t) => {
+  // Documents the intentional fail-safe: a job whose selected smokes are
+  // raw-only never requires smoke evidence, so an absent snapshot (for
+  // example a runner that skipped the after-test gate) must not fail it.
+  const sandbox = makeSandbox(t);
+  writeReceipt(sandbox, 'a');
+  fs.writeFileSync(sandbox.diffFile, 'remote-control-relay/server.js\n');
+  const result = runGate(sandbox, 'after-smoke');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /evidence required: false/u);
 });

@@ -309,9 +309,12 @@ function checkBrowserDiagnostics(ledger, currentMode, requireSmokeEvidence) {
 
   // Split the accumulated bundles at the recorded after-test phase boundary:
   // only bundles the smoke phase produced can satisfy the smoke evidence
-  // requirement. Without a recorded boundary (direct gate invocation, or a
-  // runner that skipped the after-test gate) every bundle is judged as
-  // smoke-phase, which is the conservative pre-boundary behavior.
+  // requirement. When the boundary is unreadable (direct gate invocation, or
+  // a runner that skipped the after-test gate) this branch fails closed:
+  // judging every accumulated bundle as smoke-phase would let a stale
+  // complete unit-test bundle satisfy the smoke evidence requirement. Jobs
+  // whose selected smokes need no browser evidence never enter the branch
+  // and stay permissive.
   let smokePhaseResults = results;
   if (postSmokeEvidenceRequired) {
     const phase = readAfterTestPhaseSnapshot(diagnosticsRoot);
@@ -319,19 +322,21 @@ function checkBrowserDiagnostics(ledger, currentMode, requireSmokeEvidence) {
       fail(`cannot verify the smoke phase boundary at ${diagnosticsRoot}: ${phase.error}`);
       return { browserDirs: browserDirs.length, validDirs: 0 };
     }
-    if (phase.present) {
-      const unitNames = new Set(phase.directories);
-      for (const result of results) {
-        if (!unitNames.has(result.name)) continue;
-        // Unit-phase bundles were already strictly validated by the after-test
-        // gate run that recorded the snapshot. A bundle that has degraded
-        // since then is evidence loss or tampering, never a retry artifact.
-        for (const error of result.errors) {
-          fail(`browser diagnostic directory ${result.name}: ${error}`);
-        }
-      }
-      smokePhaseResults = results.filter((result) => !unitNames.has(result.name));
+    if (!phase.present) {
+      fail(`phase snapshot missing; cannot scope smoke evidence at ${diagnosticsRoot}: ${PHASE_SNAPSHOT_NAME} is recorded by the after-test gate run and must exist before smoke evidence can be judged`);
+      return { browserDirs: browserDirs.length, validDirs: 0 };
     }
+    const unitNames = new Set(phase.directories);
+    // Unit-phase bundles were already strictly validated by the after-test
+    // gate run that recorded the snapshot. A bundle that has degraded
+    // since then is evidence loss or tampering, never a retry artifact.
+    for (const result of results) {
+      if (!unitNames.has(result.name)) continue;
+      for (const error of result.errors) {
+        fail(`browser diagnostic directory ${result.name}: ${error}`);
+      }
+    }
+    smokePhaseResults = results.filter((result) => !unitNames.has(result.name));
   }
 
   const validDirs = smokePhaseResults.filter((result) => result.errors.length === 0);

@@ -7569,6 +7569,27 @@ class FrontendFixtureLedgerGatePolicyTests(unittest.TestCase):
         self.assertIn("process.env.HEAD_SHA", script_text)
         self.assertIn("requireSmokeEvidence = coverage.wrappedCount > 0", script_text)
 
+    def test_workflow_never_sets_the_gate_diff_path_injection_variable(self):
+        # PINVOU_CI_GATE_DIFF_PATHS is the test-only injection knob in
+        # check_fixture_ledger.mjs: when set, the gate consumes the provided
+        # diff paths instead of computing the real base..head git diff. It
+        # exists so cross-platform tests can drive smoke selection
+        # deterministically; production CI must always compute the real
+        # diff, so the workflow may never reference the variable.
+        self.assertNotIn(
+            "PINVOU_CI_GATE_DIFF_PATHS",
+            self.text,
+            "pr-check.yml must never reference the test-only diff injection variable",
+        )
+        # Keep the assertion non-vacuous: the knob must stay declared in the
+        # gate script itself (it is consumed by the node gate tests).
+        script = ROOT / "scripts/ci/check_fixture_ledger.mjs"
+        self.assertIn(
+            "PINVOU_CI_GATE_DIFF_PATHS",
+            script.read_text(encoding="utf-8"),
+            "the test-only diff injection knob must stay declared in the gate script",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
