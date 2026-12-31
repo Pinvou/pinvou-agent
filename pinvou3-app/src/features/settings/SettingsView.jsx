@@ -879,11 +879,15 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // medium→high，或 openai_compatible 改到官方 deepseek 端点后档位从无到有 → 默认
       // high）。与目录选择（chooseModel / applyCatalogItem）的「重置到默认」区分：目录
       // 选择是显式换模型，手输是改字段，保留有效值更符合直觉且不会误清用户的旧选择。
-      // base_url 归一口径与落库一致（round-16 审 P2）：持久化会剥掉
-      // /chat/completions 后缀（Rust strip_chat_completions_suffix），档位判定
-      // 也必须走剥后缀的有效端点——否则给已保存的 K3.1 端点粘上等价的后缀拼写，
-      // 表单会按一条永不会落库的 URL 重算档位表（K3.1 失配 → Low/Max 落到通用
-      // Off/High 表并跳成 High），保存后端点不变而偏好被静默改写。
+      // Review round-16 P2: the base_url normalization matches persistence.
+      // Persistence strips the `/chat/completions` suffix (Rust
+      // `strip_chat_completions_suffix`), so the ladder determination must
+      // also run on the suffix-stripped effective endpoint. Otherwise pasting
+      // an equivalent suffix spelling onto a saved K3.1 endpoint recomputes
+      // the form's ladder table from a URL that would never be persisted
+      // (K3.1 stops matching → Low/Max fall back to the generic Off/High
+      // table and jump to High), and saving keeps the endpoint identical
+      // while silently rewriting the preference.
       function renormalizeReasoningEffort(modelDescriptor) {
         setReasoningEffort(normalizeStoredReasoningEffort(modelDescriptor, reasoningEffort));
       }
