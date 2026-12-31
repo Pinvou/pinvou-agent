@@ -6528,7 +6528,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pinvou-cli"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "adapter-gaia",
  "adapter-smoke",
@@ -6550,7 +6550,7 @@ dependencies = [
 
 [[package]]
 name = "pinvou-knowledge"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "fastembed",
@@ -6577,7 +6577,7 @@ dependencies = [
 
 [[package]]
 name = "pinvou3-tauri"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "age",
  "agent-backend-api",
