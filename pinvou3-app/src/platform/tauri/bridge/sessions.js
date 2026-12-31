@@ -1112,14 +1112,20 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     // Preserve cached waiting notices still open in the freshly loaded timing
     // log and reconstruct unclosed persisted foreground waiting rows on cold
     // reopen (closed rows stay dropped; dedupe by identity). Computed lazily
-    // via getCachedRecoveryNotices so live-presentation merges never analyze.
+    // via getCachedRecoveryNotices; the live-presentation branch instead runs
+    // its own single analyzeRecoveryTimeline pass over the same timeline for
+    // the live-notice filter and never touches this memo.
     let cachedRecoveryNoticesMemo = null;
     const getCachedRecoveryNotices = () => {
       if (!cachedRecoveryNoticesMemo) {
         const helper = globalThis.PinvouModelRecovery;
+        // Both classic-restore helpers accept a precomputed timeline
+        // analysis, so a restore that reads the notices analyzes the timing
+        // log once instead of once per helper.
+        const recoveryAnalysis = helper?.analyzeRecoveryTimeline?.(turnTimeline);
         const cachedNotices = globalThis.PinvouModelRecovery?.filterUnclosedRecoveryItems?.(
           cachedBuffer?.chatItems,
-          turnTimeline,
+          recoveryAnalysis,
         ) || [];
         // Cold reopen (no cached live buffer, or an idle cached restore) also
         // materializes unclosed persisted foreground waiting rows from the
@@ -1131,7 +1137,7 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
         // web lane via PinvouBridgeShared (keep in sync there is automatic —
         // one body, no twin to drift).
         const persistedNotices = helper?.persistedForegroundRecoveryItems?.(
-          turnTimeline,
+          recoveryAnalysis,
           state.settings && state.settings.language,
         ) || [];
         cachedRecoveryNoticesMemo = window.PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices(

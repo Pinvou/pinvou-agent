@@ -1287,7 +1287,16 @@ function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, done
       // a constant skew does not prevent pairing.
       const adjustedFetchedTs = fetchedTs - clockOffsetMs;
       const delta = Math.abs(adjustedFetchedTs - local.timestamp);
-      if (delta > MAX_LOCAL_START_PAIR_DELTA_MS) continue;
+      if (delta > MAX_LOCAL_START_PAIR_DELTA_MS) {
+        // orderedFetchedStarts is timestamp-ascending and the offset is
+        // constant, so the adjusted delta grows monotonically: past the
+        // window on the late side every remaining row is even further and
+        // the scan can stop instead of draining the tail. An over-window row
+        // on the early side keeps scanning — later rows move closer to the
+        // local start, and the boundary delta == window still pairs.
+        if (adjustedFetchedTs > local.timestamp) break;
+        continue;
+      }
       const doneTs = doneTimesByTurn.get(fetchedId);
       if (!fetchedCandidatePairingAllowed(doneTs, fetchedId, fetchedTs, local.timestamp, localDoneTurnIds.has(local.localId), newestFetchedStartId, clockOffsetMs, hasClockAnchors)) continue;
       pairs.push({ localId: local.localId, fetchedId, delta, localTs: local.timestamp, fetchedTs });
@@ -2468,7 +2477,18 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
             && event.model_recovery.state && event.model_recovery.state !== 'waiting'))
         && !fetchedCloneEventKeys.has(`${event.event}:${String(event.turn_id)}:${Number(event.timestamp) || 0}`))
       .map(event => Number(event.timestamp) || 0);
-    const locallyTerminatedEcho = echoTs => priorDoneTsList.some(doneTs => doneTs >= echoTs);
+    // The absorb gate used to rescan this whole list per candidate
+    // (some(doneTs >= echoTs)), an O(candidates x dones) nested walk on
+    // echo-marked re-hydrates. The predicate is order-independent, so one
+    // precomputed ceiling gives the identical verdict per echo. Built with a
+    // loop, not Math.max(...priorDoneTsList): the spread would risk the call
+    // stack on long timelines. The empty list keeps -Infinity, so the ceiling
+    // stays closed exactly like some() over an empty list.
+    let maxPriorDoneTs = -Infinity;
+    for (const doneTs of priorDoneTsList) {
+      if (doneTs > maxPriorDoneTs) maxPriorDoneTs = doneTs;
+    }
+    const locallyTerminatedEcho = echoTs => echoTs <= maxPriorDoneTs;
     // Hydrated-user candidates indexed by normalized bubble text (indices in
     // ascending cursor order, built once per hydrate). The absorb gate's
     // per-candidate refusals never advance hydratedCursor, so the former
