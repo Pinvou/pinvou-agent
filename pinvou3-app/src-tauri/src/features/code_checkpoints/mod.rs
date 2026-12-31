@@ -2329,7 +2329,7 @@ pub fn invalidate_stale_turn_checkpoints_deferred(
 
 /// Slow half of an index invalidation or create eviction: delete each removed
 /// checkpoint's `refs/checkpoints/<id>` ref, reclaim any other orphan refs with
-/// [`sweep_orphan_checkpoint_refs`], and run gc per the create flags — all
+/// `sweep_orphan_checkpoint_refs`, and run gc per the create flags — all
 /// deliberately kept OUTSIDE the per-ledger index lock and the broad rewind
 /// admission flock (git subprocesses can take up to 120 s each).
 #[must_use = "checkpoint ref cleanup must be finished so evicted/invalidated refs are reclaimed"]
