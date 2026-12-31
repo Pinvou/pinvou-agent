@@ -265,11 +265,12 @@ test('Finding 2: adoption refuses closed targets and concurrent lineage hijack',
 });
 
 test('Finding 2: op-less waiting heartbeat mirrors onto a unique open op-keyed entry inside the 5s window', () => {
-  // Positive mirror shape (companion to the 60s-gap negative above): an
-  // op-less waiting heartbeat arriving after a unique open op-keyed waiting
-  // entry on the same outer turn adopts that entry in place when the retry
-  // deadlines sit within 5s of each other (3s here); the entry keeps its
-  // operation_id and the newer heartbeat receipt wins.
+  // Positive mirror shape (the >5s refusal boundary is pinned by the
+  // companion negative below): an op-less waiting heartbeat arriving after a
+  // unique open op-keyed waiting entry on the same outer turn adopts that
+  // entry in place when the retry deadlines sit within 5s of each other (3s
+  // here); the entry keeps its operation_id and the newer heartbeat receipt
+  // wins.
   const opWait = {
     operation_id: 'op-mirror-3s', state: 'waiting', attempt: 1, max_attempts: 20,
     next_retry_at_ms: 1900000000000,
@@ -285,6 +286,35 @@ test('Finding 2: op-less waiting heartbeat mirrors onto a unique open op-keyed e
   assert.equal(mirror.entries[0].receipt.next_retry_at_ms, 1900000003000, 'the newer heartbeat receipt wins in place');
   assert.deepEqual(mirror.waitingForegroundReceipts().map(receipt => receipt.operation_id), ['op-mirror-3s'],
     'the mirrored lineage reports exactly one waiting foreground card');
+});
+
+test('Finding 2: op-less waiting heartbeat with a retry deadline over 5s off never mirrors', () => {
+  // The mirror-window boundary negative (model-recovery.js adoptReceiptEntry:
+  // Math.abs(leftRetry - rightRetry) > 5000 refuses): the positive shape
+  // above cited a "60s-gap negative above" that did not exist — this is that
+  // negative. A 20s deadline gap (> the 5s mirror window, well inside any
+  // widened boundary) is realistic backoff progression, not a same-wait
+  // mirror: the op-less heartbeat must stay its own entry, the op-keyed entry
+  // keeps its identity and its older deadline, and both stay open (render-
+  // both lets closure heal the stale row).
+  const opWait = {
+    operation_id: 'op-mirror-20s', state: 'waiting', attempt: 1, max_attempts: 20,
+    next_retry_at_ms: 1900000000000,
+  };
+  const lateHeartbeat = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000020000 };
+  const mirror = analyzeRecoveryTimeline([
+    { turn_id: 'turn-mirror-20s', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-mirror-20s', event: 'model_recovery', timestamp: 1001, model_recovery: opWait },
+    { turn_id: 'turn-mirror-20s', event: 'model_recovery', timestamp: 1002, model_recovery: lateHeartbeat },
+  ]);
+  assert.equal(mirror.entries.length, 2, 'a 20s-deadline heartbeat never mirrors onto the op-keyed entry');
+  const opEntry = mirror.entries.find(entry => entry.receipt.operation_id === 'op-mirror-20s');
+  assert.ok(opEntry, 'the op-keyed entry survives the refused mirror');
+  assert.equal(opEntry.receipt.next_retry_at_ms, 1900000000000, 'the op entry keeps its own (older) deadline');
+  assert.equal(opEntry.receipt.attempt, 1, 'the op entry keeps its own attempt');
+  assert.deepEqual(mirror.waitingForegroundReceipts().map(receipt => receipt.operation_id || null),
+    ['op-mirror-20s', null],
+    'both open lineages report waiting foreground cards (render-both, closure heals the stale row)');
 });
 
 // ── Finding 3: child no-op lineage spans attempts; rollback key carries turn ─
