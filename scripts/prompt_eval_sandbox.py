@@ -312,6 +312,23 @@ def _clean_child_env():
     env.pop("PYTHONPYCACHEPREFIX", None)
     env.pop("PYTHONDONTWRITEBYTECODE", None)
     env.pop("PYTHONPATH", None)
+    # PYTHONHOME rewrites the child interpreter prefix: sys.path then
+    # carries a prefix-derived entry (lib/python3.X under the named tree)
+    # that neither the in-child ''/cwd purge nor -P removes, so a planted
+    # stdlib shadow there executes before the salt reader is bound (B1
+    # machine proof: salt-valid forged PASS).
+    env.pop("PYTHONHOME", None)
+    # PYTHONOPTIMIZE sets the child's optimize level: graded modules are
+    # compiled with `assert` stripped, silently flipping must-fail suites
+    # into honest-looking salt-valid passes (B1 machine proof).
+    env.pop("PYTHONOPTIMIZE", None)
+    # With the child cwd inside the model-owned workspace, a slash-relative
+    # LD_PRELOAD makes glibc load model-supplied machine code in the verdict
+    # child before the interpreter starts; LD_LIBRARY_PATH is the analogous
+    # .so-resolution redirect (B1 proof: constructor marker from the
+    # workspace cwd).
+    env.pop("LD_PRELOAD", None)
+    env.pop("LD_LIBRARY_PATH", None)
     return env
 
 
@@ -375,7 +392,8 @@ def child_supports_safe_path_flag(child):
     still closes the shadow-import channel — see verifier_child_flags)."""
     try:
         probe = subprocess.run([child, "-B", "-P", "-c", "pass"],
-                               capture_output=True, timeout=15)
+                               capture_output=True, timeout=15,
+                               env=_clean_child_env())
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         _note_safe_path_flag_dropped(child, f"probe failed to start ({error})")
         return False
