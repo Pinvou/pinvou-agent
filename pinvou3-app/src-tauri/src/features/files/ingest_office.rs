@@ -269,10 +269,14 @@ fn spreadsheet_text_from_bytes_with_budget(
 /// content); usize = the mixed-workbook "has values but incomplete" signal
 /// (the workbook-completeness P2 re-review required carrying it separately
 /// from "has values", so attachment consumers cannot treat partial evidence
-/// as complete content); scope = the content-scope attestation for when the
-/// omission disclosure note exists (round-6 review: consumers pick their
-/// wording from it and must not infer it back from the markdown text),
-/// [`AnnotationOmissionScope::None`] when there is no disclosure.
+/// as complete content); scope = the content-scope attestation (round-6
+/// review: consumers pick their wording from it and must not infer it back
+/// from the markdown text). It attests both whether the omission disclosure
+/// note is present and whether the body rendered stored cell values
+/// (round-16 review P2) — evidenced by rendered rows, so a whitespace-only
+/// cell that trims away to nothing never restores a values attestation, and
+/// a complete under-cap formula scan over an empty value range attests
+/// [`AnnotationOmissionScope::CompleteWithoutStoredValues`].
 fn spreadsheet_text_from_bytes_impl(
     bytes: &[u8],
     scan_budget: &FormulaScanBudget,
@@ -300,6 +304,12 @@ fn spreadsheet_text_from_bytes_impl(
 
     let mut out = String::new();
     let mut values_sheets = 0usize;
+    // Whether any stored cell value actually rendered into the body (a row
+    // with at least one non-blank cell after trimming). This — not "a sheet
+    // owned a non-empty value range" — is the evidence the scope attestation
+    // needs (round-16 P2): a whitespace-only cell owns a range and renders
+    // nothing, while formula-only sheets own empty ranges.
+    let mut stored_values_rendered = false;
     let mut formula_content_sheets = 0usize;
     let mut unavailable_sheets = 0usize;
     let mut annotations_incomplete = false;
@@ -382,7 +392,10 @@ fn spreadsheet_text_from_bytes_impl(
         for row in range.rows() {
             let cells: Vec<String> = row.iter().map(&cell).collect();
             let last = match cells.iter().rposition(|c| !c.is_empty()) {
-                Some(i) => i,
+                Some(i) => {
+                    stored_values_rendered = true;
+                    i
+                }
                 None => continue,
             };
             out.push_str(&cells[..=last].join(" | "));
@@ -407,17 +420,24 @@ fn spreadsheet_text_from_bytes_impl(
         out.insert_str(0, FORMULA_STRUCTURE_OMISSION_NOTE);
     }
     // Producer-attested scope (round-6 review): the disclosure exists exactly
-    // when the note above is inserted, and only the producer knows whether the
-    // body holds stored cell values at all. A formula-only workbook (openpyxl
-    // output: formulas without cached <v> results) renders annotations but no
-    // values — attachment consumers must not claim completeness for calculated
-    // results there, which string-matching the note cannot distinguish.
-    let scope = if !annotations_incomplete {
-        AnnotationOmissionScope::None
-    } else if values_sheets > 0 {
-        AnnotationOmissionScope::ValuesWithOmittedAnnotations
-    } else {
-        AnnotationOmissionScope::AnnotationsOnly
+    // when the note above is inserted, and only the producer knows whether
+    // the body holds stored cell values at all. The values evidence is
+    // RENDERED rows, not sheets that owned a non-empty value range: a
+    // whitespace-only cell makes the range non-empty yet trims away to no
+    // rendered value (round-16 P2 route b), and a complete under-cap formula
+    // scan over an empty value range is a complete extraction without any
+    // stored values at all (route a) — neither may attest stored values.
+    let scope = match (annotations_incomplete, stored_values_rendered) {
+        (false, true) => AnnotationOmissionScope::None,
+        (true, true) => AnnotationOmissionScope::ValuesWithOmittedAnnotations,
+        (true, false) => AnnotationOmissionScope::AnnotationsOnly,
+        // Sheet-read failures (unavailable_sheets) mean the extraction is not
+        // complete either; the failure warning, not this scope, describes
+        // that diagnostics body, so keep the conservative no-claim default.
+        (false, false) if unavailable_sheets == 0 => {
+            AnnotationOmissionScope::CompleteWithoutStoredValues
+        }
+        (false, false) => AnnotationOmissionScope::None,
     };
     Ok((
         out,
@@ -446,6 +466,46 @@ pub(crate) fn uncached_formula_only_workbook_bytes(rows: usize) -> Vec<u8> {
         r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:A1"/><sheetData>{rows_xml}</sheetData></worksheet>"#
     );
     super::spreadsheet_structure::single_sheet_workbook_fixture(&worksheet)
+}
+
+/// Shared body of the round-16 fixtures below: `rows` uncached formula cells
+/// in column A (same openpyxl shape as
+/// [`uncached_formula_only_workbook_bytes`]) plus one extra cell at B1 whose
+/// XML the caller picks.
+#[cfg(test)]
+fn uncached_formulas_plus_b1_cell_workbook_bytes(rows: usize, b1_cell_xml: &str) -> Vec<u8> {
+    let mut rows_xml = format!(r#"<row r="1"><c r="A1"><f>SUM(1)</f></c>{b1_cell_xml}</row>"#);
+    for n in 2..=rows {
+        rows_xml.push_str(&format!(
+            r#"<row r="{n}"><c r="A{n}"><f>SUM({n})</f></c></row>"#
+        ));
+    }
+    let worksheet = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B1"/><sheetData>{rows_xml}</sheetData></worksheet>"#
+    );
+    super::spreadsheet_structure::single_sheet_workbook_fixture(&worksheet)
+}
+
+/// Round-16 P2 route-b fixture: the formula-only workbook plus ONE
+/// whitespace-only inline string at B1. The value range becomes non-empty
+/// (the sheet row exists), but the renderer trims the only value it holds
+/// away, so the body still renders zero stored cell values.
+#[cfg(test)]
+pub(crate) fn uncached_formulas_plus_whitespace_value_workbook_bytes(rows: usize) -> Vec<u8> {
+    uncached_formulas_plus_b1_cell_workbook_bytes(
+        rows,
+        r#"<c r="B1" t="inlineStr"><is><t> </t></is></c>"#,
+    )
+}
+
+/// Round-16 companion fixture: the formula-only workbook plus a REAL stored
+/// value at B1. That value renders as its own body line ("42"; the value
+/// range starts at B1 because A1 carries no cached result), so the body does
+/// contain stored cell values and the values-scoped attestation must stay
+/// available.
+#[cfg(test)]
+pub(crate) fn uncached_formulas_plus_cached_value_workbook_bytes(rows: usize) -> Vec<u8> {
+    uncached_formulas_plus_b1_cell_workbook_bytes(rows, r#"<c r="B1"><v>42</v></c>"#)
 }
 
 /// Wall-clock budget for one streaming formula scan. Calamine's
@@ -1624,6 +1684,103 @@ mod tests {
         assert!(
             txt.contains("公式或结构注记未全部提取"),
             "truncation must flag annotations incomplete: {txt}"
+        );
+    }
+
+    #[test]
+    fn under_cap_formula_only_attests_complete_without_stored_values() {
+        // Round-16 review P2 route a: a successful formula scan at/below the
+        // per-sheet cap is a COMPLETE extraction (no omission disclosure)
+        // whose body nonetheless holds zero stored cell values. The producer
+        // must attest that quadrant instead of the "complete values" default.
+        // 1,800 sits below the cap; 2,048 sits exactly on it (the cap only
+        // trips when a 2,049th entry exists) — neither truncates.
+        for rows in [1800, 2048] {
+            let bytes = uncached_formula_only_workbook_bytes(rows);
+            let (txt, has_content, _unavailable, scope) =
+                spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
+                    .expect("ingest must not fail");
+            assert!(has_content, "formula notes are real content: {txt}");
+            assert!(txt.contains("### 工作表公式"), "{txt}");
+            assert!(
+                !txt.contains("公式过多"),
+                "at/below the cap nothing truncates: {txt}"
+            );
+            assert!(
+                !txt.contains("公式或结构注记未全部提取"),
+                "no omission happened, so no disclosure note: {txt}"
+            );
+            assert_eq!(
+                scope,
+                AnnotationOmissionScope::CompleteWithoutStoredValues,
+                "formula-only body must not attest stored values: {scope:?} (rows={rows})"
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_only_value_cell_never_attests_stored_values() {
+        // Round-16 review P2 route b: one whitespace-only inline string makes
+        // the sheet's value range non-empty, but the renderer trims its only
+        // cell away — above the cap the body stays annotation-only with the
+        // disclosure, and the scope must not claim stored values.
+        let bytes = uncached_formulas_plus_whitespace_value_workbook_bytes(2049);
+        let (txt, has_content, _unavailable, scope) =
+            spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
+                .expect("ingest must not fail");
+        assert!(has_content, "{txt}");
+        assert!(
+            txt.contains("公式或结构注记未全部提取"),
+            "the real truncation still discloses: {txt}"
+        );
+        assert!(
+            txt.lines().all(|line| !line.contains(" | ")),
+            "whitespace-only B1 must not render a value row: {txt}"
+        );
+        assert_eq!(
+            scope,
+            AnnotationOmissionScope::AnnotationsOnly,
+            "no rendered value may restore the values attestation: {scope:?}"
+        );
+
+        // Under the cap the same shape is a complete extraction without
+        // values: no disclosure note, and still no values attestation.
+        let bytes = uncached_formulas_plus_whitespace_value_workbook_bytes(3);
+        let (txt, _has_content, _unavailable, scope) =
+            spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
+                .expect("ingest must not fail");
+        assert!(
+            !txt.contains("公式或结构注记未全部提取"),
+            "no truncation under the cap: {txt}"
+        );
+        assert_eq!(
+            scope,
+            AnnotationOmissionScope::CompleteWithoutStoredValues,
+            "{scope:?}"
+        );
+    }
+
+    #[test]
+    fn real_stored_value_with_truncated_formulas_attests_values_scope() {
+        // Companion pin for round-16 review P2: a REAL cached value renders
+        // into the body, so the values-scoped attestation must stay available
+        // even though the formula note list truncated above the cap.
+        let bytes = uncached_formulas_plus_cached_value_workbook_bytes(2049);
+        let (txt, _has_content, _unavailable, scope) =
+            spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
+                .expect("ingest must not fail");
+        assert!(
+            txt.lines().any(|line| line == "42"),
+            "the cached value must render as its own row: {txt}"
+        );
+        assert!(
+            txt.contains("公式或结构注记未全部提取"),
+            "truncated formula notes still disclose: {txt}"
+        );
+        assert_eq!(
+            scope,
+            AnnotationOmissionScope::ValuesWithOmittedAnnotations,
+            "a rendered value keeps the values attestation: {scope:?}"
         );
     }
 

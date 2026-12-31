@@ -43,7 +43,10 @@ mod visual_preview;
 
 pub use ingest_deps::{DependencyCheckItem, check_dependencies, install_dependencies};
 #[cfg(test)]
-pub(crate) use ingest_office::uncached_formula_only_workbook_bytes;
+pub(crate) use ingest_office::{
+    uncached_formula_only_workbook_bytes, uncached_formulas_plus_cached_value_workbook_bytes,
+    uncached_formulas_plus_whitespace_value_workbook_bytes,
+};
 pub use visual_preview::{
     MAX_PREVIEW_TOTAL_BYTES, image_file_to_data_uri, libreoffice_to_inline_html, ocr_image_for_kb,
     office_to_png_data_uris, pdf_to_png_data_uris, preview_error_is_too_large,
@@ -165,16 +168,21 @@ impl AttachmentLimitViolation {
 /// document wrongly trigger spreadsheet-specific guidance), and the fact that
 /// the formula annotations carry no stored values is known only to the
 /// producer (P2: formulas are not evaluated, the text is not a value set).
+/// The variants span the omission/values 2x2 (round-16 review P2): whether
+/// the omission disclosure is present, and whether the body actually rendered
+/// stored cell values — evidenced by rendered rows, not by sheets that merely
+/// owned a non-empty value range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AnnotationOmissionScope {
-    /// Non-spreadsheet extraction, or an extraction whose annotations are
-    /// complete (no omission disclosure).
+    /// Non-spreadsheet extraction, or a spreadsheet extraction with no
+    /// omission disclosure **and** at least one rendered stored cell value
+    /// (the body is the complete value set).
     #[default]
     None,
     /// The omission disclosure note is present and the extracted output
-    /// **contains** stored cell values (at least one sheet's values were
-    /// read). Formula/structure annotations are partially missing; formulas
+    /// **contains** stored cell values (at least one sheet rendered a value
+    /// row). Formula/structure annotations are partially missing; formulas
     /// without cached results were not evaluated.
     ValuesWithOmittedAnnotations,
     /// The omission disclosure note is present and the extracted output
@@ -182,6 +190,23 @@ pub enum AnnotationOmissionScope {
     /// of uncached formulas. Formulas were not evaluated; the text is not a
     /// numeric dataset.
     AnnotationsOnly,
+    /// A spreadsheet extraction with **no omission disclosure** (the formula
+    /// scan fit the per-sheet cap; nothing was skipped) that nonetheless
+    /// rendered **no stored cell values** — a formula-only workbook whose
+    /// complete annotation text is the whole body (round-16 review P2).
+    /// Formulas were not evaluated; the text is not a numeric dataset, and
+    /// there is nothing omitted to re-read.
+    CompleteWithoutStoredValues,
+}
+
+impl AnnotationOmissionScope {
+    /// Whether the attested body actually rendered at least one stored cell
+    /// value. Consumers gate dataset/statistics guidance on this predicate:
+    /// extraction text without stored values is unevaluated formula strings,
+    /// not a numeric dataset (round-16 review P2).
+    pub fn has_stored_values(self) -> bool {
+        matches!(self, Self::None | Self::ValuesWithOmittedAnnotations)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

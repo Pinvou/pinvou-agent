@@ -224,6 +224,19 @@ fn write_file(
                     .into(),
             );
         }
+        file_ingest::AnnotationOmissionScope::CompleteWithoutStoredValues => {
+            // Round-16 review P2 route a: the extraction is complete (nothing
+            // was omitted, so there is no disclosure to point at) but the
+            // body still holds no stored cell values — the receipt must not
+            // claim "cell values are unaffected" and must not repeat an
+            // omission disclosure.
+            human.push(
+                "Note: the extraction is complete but carries only worksheet \
+                 annotation notes — uncached formulas were not evaluated and \
+                 no stored cell values are included."
+                    .into(),
+            );
+        }
         file_ingest::AnnotationOmissionScope::None => {}
     }
     // The destination is caller-supplied and may carry control characters;
@@ -550,11 +563,13 @@ mod tests {
     /// disclosure: the written file retains the note, but without this line
     /// the terminal receipt stays silent about it (the `warning` chip is
     /// reserved for value-level incompleteness; review 2026-12-28). The
-    /// wording follows the producer-attested scope (round-6 review): a
-    /// formula-only workbook must not be told "cell values are unaffected",
-    /// and a markdown body that merely quotes the note text must not grow a
-    /// spreadsheet receipt line at all (P3: detection comes from the struct
-    /// flag, not string matching).
+    /// wording follows the producer-attested scope (round-6 review; round-16
+    /// review P2 adds the complete-but-valueless quadrant): a formula-only
+    /// workbook must not be told "cell values are unaffected", a complete
+    /// formula-only extraction must not repeat an omission that never
+    /// happened, and a markdown body that merely quotes the note text must
+    /// not grow a spreadsheet receipt line at all (P3: detection comes from
+    /// the struct flag, not string matching).
     #[test]
     fn write_file_receipt_repeats_the_annotation_omission_disclosure() {
         let omission_note =
@@ -615,6 +630,47 @@ mod tests {
         assert!(
             !outcome.stdout.contains("cell values are unaffected"),
             "formula-only receipt must not claim cell values are unaffected: {}",
+            outcome.stdout
+        );
+
+        // Round-16 review P2 route a: a COMPLETE extraction whose output is
+        // formula-annotation text only — no stored values, and NO omission
+        // disclosure to repeat. The receipt must state the no-values fact,
+        // must not claim values are unaffected, and must stay silent about an
+        // omission that never happened.
+        let complete_formula_only = IngestResult {
+            markdown: Some("# Sheet\n\n- A1: =SUM(1)\n".into()),
+            annotation_omission_scope:
+                file_ingest::AnnotationOmissionScope::CompleteWithoutStoredValues,
+            ..result.clone()
+        };
+        let destination = std::env::temp_dir().join(format!(
+            "pinvou-files-receipt-complete-formula-only-test-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&destination);
+        let outcome = write_file(&complete_formula_only, &destination, OutputMode::Human).unwrap();
+        let _ = std::fs::remove_file(&destination);
+        assert!(
+            outcome
+                .stdout
+                .contains("extraction is complete but carries only worksheet annotation notes"),
+            "receipt must state the complete-but-valueless scope: {}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains("no stored cell values"),
+            "{}",
+            outcome.stdout
+        );
+        assert!(
+            !outcome.stdout.contains("cell values are unaffected"),
+            "{}",
+            outcome.stdout
+        );
+        assert!(
+            !outcome.stdout.contains("were not extracted"),
+            "no omission disclosure to repeat: {}",
             outcome.stdout
         );
 
