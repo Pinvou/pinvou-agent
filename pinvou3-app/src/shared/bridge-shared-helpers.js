@@ -6885,6 +6885,12 @@
   // Drift between the two would let the classic lanes record or re-open
   // regressive waiting receipts the native lane refuses. Pinned by the
   // byte-parity drift guard in tests/classic_recovery_parity.test.mjs.
+  // The persisted row's turn id is normalized with String() before the
+  // compare — the same normalization the analyzer applies to event ids
+  // (model-recovery.js applyEvent) — so a row whose turn_id came back as a
+  // NUMBER equal to the owning string id (hand-edited session JSON or a
+  // backend writer bug) is still classified instead of being silently
+  // skipped past a settled prior.
   function stringOrNull(value) {
     return value == null || value === '' ? null : String(value);
   }
@@ -6898,7 +6904,7 @@
     const operationId = stringOrNull(receipt.operation_id);
     for (let index = timeline.length - 1; index >= 0; index -= 1) {
       const row = timeline[index];
-      if (!row || row.event !== 'model_recovery' || row.turn_id !== turnId || !row.model_recovery) continue;
+      if (!row || row.event !== 'model_recovery' || String(row.turn_id) !== turnId || !row.model_recovery) continue;
       const prev = row.model_recovery;
       const prevOp = stringOrNull(prev.operation_id);
       if (operationId && prevOp && operationId !== prevOp) continue;

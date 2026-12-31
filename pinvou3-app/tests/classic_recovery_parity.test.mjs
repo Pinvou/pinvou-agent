@@ -275,6 +275,92 @@ test('consult-only suppression: a waiting replay of an assistant_done-settled li
     'the consult suppression stays silent like the native lane (no generic error notice)');
 });
 
+test('a numeric-turn_id settled prior is still seen by the regressive-wait guard on classic lanes', () => {
+  // A16 P3-1 gap-fill pin. The guard compared row.turn_id !== turnId with an
+  // already-String()-normalized owning id, so a persisted row whose turn_id
+  // is a NUMBER equal to the owning string (hand-edited session JSON /
+  // backend writer bug) failed the strict compare, was skipped, and a late
+  // regressive waiting replay of that hidden settled lineage passed the
+  // guard. The analyzer normalizes ids with String() (model-recovery.js
+  // applyEvent), so the consult still contained the blast radius — but the
+  // regressive row entered the timeline and the generic fallback was
+  // silently swallowed. The guard must normalize the row id the same way.
+  // RED before the normalize fix on every discriminating assert below.
+  const tNum = Date.now() - 150_000;
+  const numericReceipt = (state, attempt) => ({
+    state, attempt, max_attempts: 10, next_retry_at_ms: tNum + 120_000, operation_id: 'numeric-op',
+  });
+  const numericTurnRows = () => [
+    { event: 'user_start', turn_id: 42, timestamp: tNum },
+    { event: 'model_recovery', turn_id: 42, timestamp: tNum + 1, model_recovery: numericReceipt('interrupted', 4) },
+    { event: 'assistant_done', turn_id: 42, timestamp: tNum + 2, status: 'Completed' },
+  ];
+
+  // Recorder on the shared static surface: the numeric prior must still
+  // classify the replay as regressive and refuse the push.
+  const win = bootClassicWindow();
+  const recState = { activeTurnTimelineId: '42', turnTimeline: numericTurnRows() };
+  const rowsBefore = recState.turnTimeline.length;
+  const recorded = win.PinvouBridgeShared.recordModelRecoveryTimeline(
+    recState, null, numericReceipt('waiting', 4),
+  );
+  assert.equal(recorded, null,
+    'a regressive waiting replay must be refused even when the settled prior carries a numeric turn_id');
+  assert.equal(recState.turnTimeline.length, rowsBefore,
+    'the poisoned replay row must not enter the turn timeline');
+
+  // Notice layer: the guard (not the analyzer consult) must return false so
+  // the listener generic error-notice fallback runs.
+  const state = {
+    settings: { language: 'en' },
+    chatItems: [],
+    activeTurnTimelineId: '42',
+    turnTimeline: numericTurnRows(),
+  };
+  const added = win.PinvouBridgeMessages.addModelServiceErrorNotice(
+    { model_recovery: numericReceipt('waiting', 4) }, state,
+    (text, meta) => state.chatItems.push({ type: 'system', text, ...meta }), false,
+  );
+  assert.equal(added, false,
+    'the numeric-prior replay must fall through to the generic fallback via the regressive guard');
+  assert.equal(recoveryCards(state.chatItems).length, 0,
+    'the settled lineage must not re-open a retrying card regardless of turn_id type');
+
+  // End-to-end through the real tauri listener: timeline unchanged, no card,
+  // and the generic fallback surfaces the error (guard verdict, not the
+  // silent consult verdict).
+  const listenerState = {
+    settings: { language: 'en' },
+    chatItems: [],
+    messages: [],
+    modeState: { mode: 'auto', multiAgent: false, askOnGuardrail: true },
+    sessions: [{ id: 's1' }],
+    activeSessionId: 's1',
+    activeTurnTimelineId: '42',
+    turnTimeline: numericTurnRows(),
+    artifacts: [],
+    turnUsageDirty: {},
+    tokens: { input: 0, max: 0 },
+  };
+  const listeners = bootTauriChatEventsListener(listenerState);
+  listeners['chat:transient_error']({
+    event: 'chat:transient_error',
+    payload: {
+      session_id: 's1',
+      error: 'Provider timeout: numeric prior',
+      model_recovery: numericReceipt('waiting', 4),
+    },
+  });
+  assert.equal(listenerState.turnTimeline.length, rowsBefore,
+    'the regressive replay must not enter the turn timeline through the listener');
+  assert.equal(recoveryCards(listenerState.chatItems).length, 0,
+    'no phantom retrying card through the listener');
+  const fallback = listenerState.chatItems.filter(item => item.turnErrorNotice
+    && String(item.text).includes('Provider timeout: numeric prior'));
+  assert.equal(fallback.length, 1,
+    'the generic error-notice fallback still surfaces the error (guard path, not the silent consult path)');
+});
+
 test('positive control: an honest new foreground waiting receipt still records and creates one card', () => {
   const tLive = Date.now() - 30_000;
   const freshReceipt = () => ({
