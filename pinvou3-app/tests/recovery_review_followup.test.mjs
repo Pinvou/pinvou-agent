@@ -3336,6 +3336,48 @@ test('P2-2 native op-less collapse refuses a stale expired ceiling over a fresh 
   assert.equal(progression[0].modelRecovery.attempt, 2, 'the newer persisted attempt wins the collapse');
 });
 
+test('P2 fix: the mixed-form merge heals the stale op receipt with the newest state', () => {
+  // mergeReducedForegroundGroups used to overwrite the recency winner with the
+  // op candidate's receipt unconditionally: a mixed-form retry loop whose
+  // op-less twin adoption was refused (>5s deadline gap) rendered the STALE op
+  // receipt ("attempt 3 ... Next attempt: unknown") while the true state was
+  // attempt 4 with a future deadline (round-8 A2 machine probes A1/A2/A4).
+  // Heal like adoptReceiptEntry: keep the lineage identity, carry the newest
+  // observed state. The sealed merge contract (model_recovery.test.mjs merge
+  // op-displacement pin) keeps operation_id on the merged card, and the live
+  // upsert is XOR-form-strict by the bridge contract, so the heartbeat
+  // stability leg below drives the lineage's OP form — an op-less heartbeat
+  // beside an op-bearing card renders both (the same deliberate trade-off the
+  // <=5s adoption gate encodes; unchanged by this fix).
+  const staleDeadline = Date.now() - 60_000;
+  const freshDeadline = Date.now() + 240_000;
+  const lane = createNativeLane();
+  hydrateNativeLane(lane, { messages: [userMsg('q')] }, [
+    { turn_id: 'T1', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 1100,
+      model_recovery: { state: 'waiting', attempt: 3, max_attempts: 8, operation_id: 'op-9', next_retry_at_ms: staleDeadline } },
+    { turn_id: 'T1', event: 'model_recovery', timestamp: 1200,
+      model_recovery: { state: 'waiting', attempt: 4, max_attempts: 8, next_retry_at_ms: freshDeadline } },
+  ], { language: 'en', busy: true });
+  const cards = visibleWaits(lane.items);
+  assert.equal(cards.length, 1, `one card for the single retry lineage, got ${cards.length}`);
+  assert.equal(cards[0].modelRecovery.attempt, 4, 'the newest attempt wins the merge');
+  assert.equal(cards[0].modelRecovery.next_retry_at_ms, freshDeadline, 'the newest retry deadline survives');
+  assert.equal(cards[0].modelRecovery.operation_id, 'op-9', 'the op lineage identity is kept');
+  assert.ok(cards[0].text.includes('4/8'), 'the rendered copy carries the newest attempt');
+  assert.ok(!cards[0].text.includes('unknown'), 'the rendered copy carries the fresh deadline, not "Next attempt: unknown"');
+
+  // The next live heartbeat of the same lineage (op wire form) must update the
+  // ONE card in place — the healed identity keeps the card upsert-addressable.
+  applyNativeChatEvent(lane, 'chat:transient_error', { session_id: 'V1',
+    model_recovery: { state: 'waiting', attempt: 5, max_attempts: 8, operation_id: 'op-9', next_retry_at_ms: Date.now() + 300_000 } },
+  { language: 'en' });
+  const afterHeartbeat = visibleWaits(lane.items);
+  assert.equal(afterHeartbeat.length, 1,
+    `the live heartbeat updates the one card in place, got ${afterHeartbeat.length}`);
+  assert.equal(afterHeartbeat[0].modelRecovery.attempt, 5, 'the heartbeat receipt wins in place');
+});
+
 test('P3 placements Set-dedupe keeps a duplicate prior local start from shifting child slices', () => {
   // d80acdb55's second half: priorOuterTurnIds is an insertion-ordered SET.
   // A duplicated prior start row (same turn id — the verbatim write-back a

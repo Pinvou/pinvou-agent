@@ -1868,10 +1868,15 @@ function mergeReducedForegroundGroups(reduced) {
       // The op-bearing receipt is the lineage identity (live upsert matches
       // XOR-equal operation_id, and the analyzer keys the same way), so the
       // merged card keeps it even when preferCandidateReceipt let a strictly
-      // newer op-less twin win the recency comparison: identity is strictly
-      // richer than recency here. recoveryNotice never reads operation_id, so
-      // the receipt swap cannot desync the rendered bubble copy.
-      merged.receipt = opCandidates[0].receipt;
+      // newer op-less twin win the recency comparison. The plain receipt swap
+      // also threw the newest observed wait state away: the card regressed to
+      // the stale op receipt's attempt/deadline copy, and being op-bearing it
+      // made the next op-less live heartbeat miss the upsert match and
+      // double-card. Heal like adoptReceiptEntry does — keep identity with the
+      // newest state. recoveryNotice never reads operation_id, so the heal
+      // cannot desync the rendered bubble copy.
+      const newestReceipt = merged.receipt;
+      merged.receipt = { ...newestReceipt, operation_id: opCandidates[0].receipt.operation_id };
       result.push(merged);
     } else {
       result.push(...list);
@@ -1926,8 +1931,10 @@ function mergeRecoveryCandidatesByTurnIdentity(candidates) {
 // Merge live preserved notices (unclosed waiting only; foreground requires
 // the turn to be live) with persisted unclosed foreground waiting notices
 // (materialized only on a live turn), dedupe by owning turn + lineage identity,
-// keep the newer attempt / next_retry_at_ms, and map each notice to its owning
-// user turn slice via outer turn ids (never raw inner receipt.turn_id).
+// keep the newest attempt / next_retry_at_ms while healing the lineage
+// identity onto that newest state when a mixed op/op-less wire form collapses
+// (mergeReducedForegroundGroups), and map each notice to its owning user turn
+// slice via outer turn ids (never raw inner receipt.turn_id).
 function deriveHydrationRecoveryPlacements(priorItems, rebuiltItems, priorTimeline, laneTimeline, recoveryTimeline, language, isTurnLive, nextIdFn, localToFetchedTurnId) {
   const userStarts = laneTimeline.filter(event => event && event.event === 'user_start' && event.turn_id);
   const sendErrorIds = new Set(laneTimeline
