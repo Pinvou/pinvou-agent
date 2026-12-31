@@ -426,10 +426,14 @@ def audit(directory, unsandboxed_verifier=False):
         # built, so a row like repetition="0-consult/../../outside" can never
         # move the case/response reads (or the code oracle) outside the run
         # directory. bool is rejected explicitly: type(x) is int excludes it.
-        if type(repetition) is not int:
+        if type(repetition) is not int or repetition < 0:
+            # 负值与 turn 的负索引对称收口：负 repetition 此前静默构造
+            # m0-r--1-… 幽灵 trial 目录并按响应缺失审计通过，而运行器的
+            # repetitions 循环从 0 起——负值不是能产出的形状。
             raise ValueError(
                 f"{receipt_file}:{number}: receipt row repetition/turn/scenario invalid "
-                f"for trial path construction (repetition={repetition!r} is not a plain integer)")
+                f"for trial path construction (repetition={repetition!r} is not a "
+                f"non-negative plain integer)")
         if type(turn) is not int:
             raise ValueError(
                 f"{receipt_file}:{number}: receipt row repetition/turn/scenario invalid "

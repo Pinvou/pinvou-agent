@@ -758,6 +758,21 @@ class Round2RunBindingAndLaunderingTests(unittest.TestCase):
                                     r"non-empty string when present"):
                     audit.audit(root)
 
+    def test_negative_repetition_is_rejected_before_trial_path_construction(self):
+        # A negative repetition previously built the ghost trial directory
+        # m0-r--1-consult and audited cleanly over its missing response — a
+        # shape no runner can produce (the drivers iterate repetitions from
+        # 0). Symmetric with turn, whose negative value is already rejected
+        # by turn_blocks's index guard: name the row before the trial path
+        # is constructed.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_run(root, [self._receipt_row(repetition=-1)])
+            with self.assertRaisesRegex(
+                    ValueError, r"results\.jsonl:1: receipt row repetition/turn/scenario "
+                                r"invalid .*repetition=-1"):
+                audit.audit(root)
+
     def test_stripped_checks_and_completed_contradiction_are_rejected(self):
         # Stripping the grader's per-scenario checks down to {"completed":
         # True} must not audit as passed: the receipt is rejected for missing
