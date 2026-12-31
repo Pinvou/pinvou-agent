@@ -6876,6 +6876,41 @@
     return turnId ? String(turnId) : null;
   }
 
+  // Regressive foreground-wait classifier for the recorder below and for
+  // bridge-messages addModelServiceErrorNotice: byte-faithful forced
+  // duplication of isRegressiveForegroundWaitingRow
+  // (src/features/codex/code-native-lane.js, the native chat:transient_error
+  // arm) — this classic-script IIFE is not importable from that ES module, the
+  // same forced-duplication pattern as hasOpLessDeadlineContinuity above.
+  // Drift between the two would let the classic lanes record or re-open
+  // regressive waiting receipts the native lane refuses. Pinned by the
+  // byte-parity drift guard in tests/classic_recovery_parity.test.mjs.
+  function stringOrNull(value) {
+    return value == null || value === '' ? null : String(value);
+  }
+
+  function numberOrNull(value) {
+    return value == null || value === '' ? null : Number(value);
+  }
+
+  function isRegressiveForegroundWaitingRow(timeline, turnId, receipt) {
+    if (receipt.state !== 'waiting') return false;
+    const operationId = stringOrNull(receipt.operation_id);
+    for (let index = timeline.length - 1; index >= 0; index -= 1) {
+      const row = timeline[index];
+      if (!row || row.event !== 'model_recovery' || row.turn_id !== turnId || !row.model_recovery) continue;
+      const prev = row.model_recovery;
+      const prevOp = stringOrNull(prev.operation_id);
+      if (operationId && prevOp && operationId !== prevOp) continue;
+      if (prev.state === 'recovered' || prev.state === 'interrupted') return true;
+      if (prev.state !== 'cancelled' && prev.state !== 'stopped') continue;
+      const prevAttempt = numberOrNull(prev.attempt);
+      const nextAttempt = numberOrNull(receipt.attempt);
+      if (prevAttempt == null || nextAttempt == null || nextAttempt <= prevAttempt) return true;
+    }
+    return false;
+  }
+
   function recordModelRecoveryTimeline(state, openStart, receipt) {
     // Agent presence must match the analyzer's recoveryAgentId semantics
     // (model-recovery.js): agent_id 0 is a real id, only null/undefined/''
@@ -6884,6 +6919,18 @@
     if (!receipt || (receipt.agent_id != null && receipt.agent_id !== '')) return null;
     const turnId = foregroundRecoveryTurnId(state, openStart);
     if (!turnId) return null;
+    // Round-6 P2-7 classic parity with the native lane
+    // (code-native-lane.js chat:transient_error arm): a regressive foreground
+    // waiting receipt (a replay of a settled lineage, or a lower/equal-attempt
+    // re-send after a cancelled/stopped cycle) must not enter the turn
+    // timeline — an unconditional push would poison later closure consults,
+    // because the regressive row itself reads as open lineage evidence.
+    // Callers (tauri chat-events.js / web bridge.js) ignore the return value,
+    // so returning null here is behaviorally invisible to them. Non-waiting
+    // receipts fail open inside the classifier.
+    if (isRegressiveForegroundWaitingRow(
+      Array.isArray(state.turnTimeline) ? state.turnTimeline : [], turnId, receipt,
+    )) return null;
     const timestamp = Date.now();
     const record = {
       turn_id: turnId,
@@ -7058,6 +7105,11 @@
     // Timeline recorder on the same static surface: foreground model_recovery (no deps).
     recordModelRecoveryTimeline,
     foregroundRecoveryTurnId,
+    // Round-6 P2-7: regressive foreground-wait classifier, shared by the
+    // recorder above and bridge-messages addModelServiceErrorNotice (classic
+    // parity with the native lane guard; byte-parity pinned in
+    // tests/classic_recovery_parity.test.mjs).
+    isRegressiveForegroundWaitingRow,
     // Cold-reopen/cached-restore notice dedupe (web + tauriSessions; pure, no deps).
     dedupeCachedAndPersistedRecoveryNotices,
   });

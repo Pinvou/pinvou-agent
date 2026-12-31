@@ -433,12 +433,50 @@
       payload = payload || {};
       state = state || {};
       if (payload.model_recovery && globalThis.PinvouModelRecovery) {
-        const recoveryAgent = payload.model_recovery.agent_id;
-        const owningTurnId = recoveryAgent == null || recoveryAgent === ""
+        const receipt = payload.model_recovery;
+        const recoveryAgent = receipt.agent_id;
+        const foregroundReceipt = recoveryAgent == null || recoveryAgent === "";
+        const owningTurnId = foregroundReceipt
           ? recoveryForegroundTurnId(state)
           : "agent:" + recoveryAgent;
-        return globalThis.PinvouModelRecovery.upsertRecoveryNotice(payload.model_recovery,
-          state.chatItems || [], addSystemItem, state.settings && state.settings.language, owningTurnId);
+        // Round-6 P2-7 classic parity with the native lane (code-native-lane.js
+        // chat:transient_error arm). The chat-events/web listener records the
+        // timeline row for this receipt BEFORE calling this helper, so
+        // state.turnTimeline is the same push-then-consult snapshot the native
+        // lane passes to upsertRecoveryNotice; the analyzer finality is
+        // monotonic, so the just-pushed self-row cannot flip a closed verdict
+        // open. Two guards mirror the native semantics:
+        // (1) the 6th argument feeds the upsert no-match create path through
+        // the shared closure analyzer, so a late replayed waiting receipt for a
+        // lineage the timeline already settled cannot re-open as a visible
+        // retrying card (fail-open without the argument, as before);
+        // (2) a regressive foreground waiting receipt with NO existing card of
+        // that lineage on screen must not create a phantom bubble — returning
+        // false falls through to the pre-existing generic error-notice
+        // fallback in the listener, the same display semantics as the native
+        // lane. An existing card still reaches the upsert so it can be
+        // updated/hidden in place (the upsert refuses regressive updates on
+        // its own).
+        const timeline = Array.isArray(state.turnTimeline) ? state.turnTimeline : [];
+        const sharedApi = window.PinvouBridgeShared;
+        const regressiveWaiting = Boolean(foregroundReceipt && owningTurnId
+          && sharedApi && typeof sharedApi.isRegressiveForegroundWaitingRow === "function"
+          && sharedApi.isRegressiveForegroundWaitingRow(timeline, owningTurnId, receipt));
+        if (regressiveWaiting) {
+          const chatItems = Array.isArray(state.chatItems) ? state.chatItems : [];
+          const identityApi = globalThis.PinvouModelRecovery;
+          const sameIdentity = identityApi
+            && typeof identityApi.sameRecoveryReceiptIdentity === "function"
+            ? identityApi.sameRecoveryReceiptIdentity.bind(identityApi) : null;
+          const hasExistingCard = chatItems.some(function (item) {
+            if (!item || !item.modelRecovery || item.legacyConversationOnly) return false;
+            if (receipt.operation_id) return item.modelRecovery.operation_id === receipt.operation_id;
+            return Boolean(sameIdentity && sameIdentity(item.modelRecovery, receipt));
+          });
+          if (!hasExistingCard) return false;
+        }
+        return globalThis.PinvouModelRecovery.upsertRecoveryNotice(receipt,
+          state.chatItems || [], addSystemItem, state.settings && state.settings.language, owningTurnId, timeline);
       }
       const helper = window.PinvouModelServiceErrors;
       payload.terminal = !!legacyConversationOnly;
