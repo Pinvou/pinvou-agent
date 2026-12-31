@@ -1675,6 +1675,48 @@ class IdentityTypingAndStatsHygieneTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=60)
             self.assertIn("exceeds the sanity cap", result.stderr)
 
+    def test_turn_cap_admits_the_boundary_turn_for_both_summarizers(self):
+        # ±1 leg (round-r9 P3, B12 pin-strength note): turn ==
+        # MAX_RECEIPT_TURN (1_000_000) must stay admitted, mirroring the
+        # repetitions cap's both-legs pinning; a `>` → `>=` mutation in
+        # either reader's turn check would otherwise pass the whole suite.
+        # GREEN-at-base regression guard — the RED proof is the mutation
+        # probe recorded in the fix report.
+        with self.subTest(summarizer="summarize-prompt-eval.py"), \
+                tempfile.TemporaryDirectory() as directory:
+            rows = [self._receipt_row(turn=1_000_000)]
+            (Path(directory) / "results.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS_STATS / "summarize-prompt-eval.py"),
+                 str(Path(directory) / "results.jsonl")],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr[-400:])
+            self.assertNotIn("exceeds the sanity cap", result.stderr)
+            self.assertEqual(json.loads(result.stdout)[0]["scenarios"]["consult"]["turns"], 1,
+                             "the boundary turn stays admitted and counted")
+        # Community reader carries the same admit leg. The boundary turn
+        # passes the reader; the (pre-existing) complete-family check is
+        # what then refuses a lone huge-turn receipt (the community
+        # aggregation requires turns 0..floor-1), so the refusal that must
+        # surface is the family one, never the cap.
+        with self.subTest(summarizer="summarize-prompt-community.py"), \
+                tempfile.TemporaryDirectory() as directory:
+            rows = [self._receipt_row(turn=1_000_000, variant="baseline"),
+                    self._receipt_row(turn=1_000_000, variant="candidate")]
+            (Path(directory) / "results.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS_STATS / "summarize-prompt-community.py"),
+                 str(Path(directory) / "results.jsonl"), "--repetitions", "1"],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("exceeds the sanity cap", result.stderr,
+                             "the reader cap must admit turn == MAX_RECEIPT_TURN")
+            self.assertIn("incomplete task family", result.stderr,
+                          "the boundary turn must be refused downstream by the "
+                          "pre-existing complete-family check, not by the cap")
+
     def test_partial_turn_gaps_compare_cardinality_without_materializing(self):
         # The partial classifier must keep detecting gapped families
         # ({0, 2} against a declared 3-turn plan) via the cardinality
