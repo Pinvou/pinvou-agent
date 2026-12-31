@@ -701,8 +701,10 @@ class BoundedCapturePins(unittest.TestCase):
             return 4242, 4243  # sentinel fds; the recorder swallows the close
 
         failing_pipe.called = False
-        with patch.object(api.os, "pipe", side_effect=failing_pipe), \
-                patch.object(api.os, "close", side_effect=recording_close):
+        # Patch the os module itself: the runner lives in prompt_eval_sandbox
+        # now, and both importers share this one module object.
+        with patch.object(os, "pipe", side_effect=failing_pipe), \
+                patch.object(os, "close", side_effect=recording_close):
             with self.assertRaises(OSError):
                 api._run_bounded(["true"], cwd=".", input_text="", timeout=5)
         self.assertEqual(sorted(closed), [4242, 4243],
