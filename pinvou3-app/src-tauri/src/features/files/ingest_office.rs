@@ -1101,6 +1101,53 @@ mod tests {
     }
 
     #[test]
+    fn uncached_formula_cache_v_does_not_block_real_values() {
+        // Round-16 review P2: `42` at A1 plus an uncached formula at AZ85000
+        // written with an empty `<v></v>` cache. The prescan used to treat
+        // any `<v>` as a value cell, inflate the value span to 85_000 x 52
+        // cells, trip the 4 MiB value-span cap and skip the sheet's values —
+        // the only real value was lost while the formula survived. calamine
+        // 0.40's reader returns a 1x1 value range here (an empty numeric
+        // cache is `DataRef::Empty`, dropped before `from_sparse`), so the
+        // prescan must share that empty-value semantics and the values must
+        // be read.
+        let bytes =
+            super::super::spreadsheet_structure::a1_value_with_distant_uncached_formula_fixture();
+        let (txt, has_values, unavailable, gaps, formula_only) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("workbook should parse");
+        assert!(has_values, "A1 carries a real cached value: {txt}");
+        assert_eq!(
+            unavailable, 0,
+            "the empty cache must not trip the value-span cap: {txt}"
+        );
+        assert_eq!(formula_only, 0, "the sheet has real values: {txt}");
+        assert!(txt.contains("42"), "the real value must survive: {txt}");
+        assert!(
+            txt.contains("### 工作表公式"),
+            "the distant formula annotation stays: {txt}"
+        );
+        assert_eq!(gaps, 0, "{txt}");
+
+        // End to end: complete verdict (no warning, no incomplete flag),
+        // both the value and the formula annotation delivered.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uncached-formula.xlsx");
+        std::fs::write(&path, &bytes).unwrap();
+        let result = super::ingest_spreadsheet(
+            &path,
+            "uncached-formula.xlsx".into(),
+            path.display().to_string(),
+            bytes.len() as u64,
+            "xlsx",
+        );
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.expect("values must be delivered");
+        assert!(markdown.contains("42"), "{markdown}");
+        assert!(markdown.contains("### 工作表公式"), "{markdown}");
+    }
+
+    #[test]
     fn missing_formula_span_limit_fails_closed_for_ooxml() {
         let bytes = super::super::spreadsheet_structure::missing_sheet_key_fixture();
         let (txt, has_values, unavailable, gaps, _formula_only) =

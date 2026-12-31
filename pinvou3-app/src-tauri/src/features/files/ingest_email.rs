@@ -591,6 +591,32 @@ if plain_part is not None:
     except Exception as e:
         plain_text = None
         plain_errors = [detail(e)]
+# The html part may replace a broken plain body and clear its diagnostics
+# only as a substantive alternative of the same body: a text/html part that
+# decodes cleanly, is non-blank, and lives under the same multipart/alternative
+# container as the plain part (or is the only body when no plain part exists).
+# A zero-length part, a blank part, a decode-failed part, or an unrelated
+# html part (e.g. a footer that is a sibling of the alternative inside
+# multipart/mixed) does not qualify: the readable plain text stays the body
+# and the extraction is reported incomplete (round-16 review P2).
+parents = {}
+def index_parents(part, parent):
+    parents[id(part)] = parent
+    if part.is_multipart():
+        for child in part.iter_parts():
+            index_parents(child, part)
+try:
+    index_parents(msg, None)
+except Exception:
+    parents = {}
+def is_same_body_alternative(html_candidate):
+    if plain_part is None:
+        return True
+    html_parent = parents.get(id(html_candidate))
+    plain_parent = parents.get(id(plain_part))
+    return (html_parent is not None
+            and html_parent is plain_parent
+            and html_parent.get_content_subtype().lower() == 'alternative')
 content = None
 if plain_text is not None and not plain_errors:
     content = plain_text
@@ -601,16 +627,19 @@ else:
     html_text = None
     html_errors = []
     try:
-        html_part = msg.get_body(preferencelist=('html',))
+        html_candidate = msg.get_body(preferencelist=('html',))
     except Exception as e:
         body_errors.append('html body lookup failed: ' + detail(e))
-    if html_part is not None and html_part is not plain_part:
+        html_candidate = None
+    if (html_candidate is not None
+            and html_candidate is not plain_part
+            and is_same_body_alternative(html_candidate)):
         try:
-            html_text, html_errors = decode_body_part(html_part)
+            html_text, html_errors = decode_body_part(html_candidate)
         except Exception as e:
             html_text = None
             html_errors = [detail(e)]
-    if html_text is not None and not html_errors:
+    if html_text is not None and not html_errors and html_text.strip():
         content = html_text
         body_errors = []
     elif plain_text is not None:
@@ -707,7 +736,10 @@ if errors:
 /// attachment names), returning `(markdown, body parse failure detail)`. The
 /// script takes the mail path from argv[1], the body output path from argv[2],
 /// the attachments section output path from argv[3], and the body error detail
-/// output path from argv[4]; body prefers plain text and falls back to HTML.
+/// output path from argv[4]; body prefers plain text. HTML may replace a
+/// broken plain body and clear its diagnostics only as a substantive
+/// alternative of the same body — decoded cleanly, non-blank, and under the
+/// same multipart/alternative container (round-16 review P2).
 /// The body is written to a separate file (it can grow to 50 MiB of input,
 /// beyond the 4 MiB capture cap); the attachments section also goes through a
 /// file rather than stdout so the Rust side can assemble in the original
@@ -1307,6 +1339,131 @@ mod tests {
         assert!(markdown.contains("note.txt"), "{markdown}");
         assert!(markdown.contains("正文:"), "{markdown}");
         assert!(markdown.contains("FAILED_BODY_MARKER_987"), "{markdown}");
+    }
+
+    #[test]
+    fn eml_blank_html_alternative_cannot_mask_broken_plain_body() {
+        // Round-16 review P2: a zero-length html alternative decodes cleanly
+        // ("", no errors), so the old selection handed it the body slot and
+        // cleared the plain part's decode errors — the output was headers
+        // only, certified complete. The readable replacement-decoded plain
+        // text must stay the body and the mail must be reported incomplete.
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Blank HTML Alternative\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"IN\"\r\n\r\n",
+            "--IN\r\n",
+            "Content-Type: text/plain; charset=x-nonexistent-charset-123\r\n",
+            "Content-Transfer-Encoding: 8bit\r\n\r\n",
+            "PLAIN_FRAGMENT_123\r\n",
+            "--IN\r\n",
+            "Content-Type: text/html\r\n\r\n",
+            "--IN--\r\n",
+        );
+        let result = ingest_eml_for_test(raw.as_bytes(), "blank-html-alternative.eml");
+        assert!(
+            result.extraction_incomplete,
+            "a blank alternative must not clear the plain decode errors: {result:?}"
+        );
+        let warning = result.warning.expect("the broken plain body must warn");
+        assert!(warning.contains("邮件正文解析失败"), "{warning}");
+        let markdown = result.markdown.expect("headers survive");
+        assert!(markdown.contains("Blank HTML Alternative"), "{markdown}");
+        assert!(markdown.contains("正文:"), "{markdown}");
+        assert!(
+            markdown.contains("PLAIN_FRAGMENT_123"),
+            "the readable plain text must stay the body: {markdown}"
+        );
+    }
+
+    #[test]
+    fn eml_unrelated_html_footer_cannot_replace_readable_body() {
+        // Round-16 review P2: with the plain part inside
+        // multipart/alternative and an html footer as a sibling of that
+        // alternative inside multipart/mixed, `get_body(html)` found the
+        // footer and its clean decode replaced the usable plain fragment and
+        // cleared every error — the output was headers plus the footer,
+        // certified complete. The footer is not an alternative of the same
+        // body: keep the plain text and report incomplete extraction.
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Unrelated HTML Footer\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"OUT\"\r\n\r\n",
+            "--OUT\r\n",
+            "Content-Type: multipart/alternative; boundary=\"IN\"\r\n\r\n",
+            "--IN\r\n",
+            "Content-Type: text/plain; charset=x-nonexistent-charset-123\r\n",
+            "Content-Transfer-Encoding: 8bit\r\n\r\n",
+            "PLAIN_BODY_777\r\n",
+            "--IN--\r\n",
+            "--OUT\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>UNRELATED_FOOTER_888</p>\r\n",
+            "--OUT--\r\n",
+        );
+        let result = ingest_eml_for_test(raw.as_bytes(), "footer-mixed.eml");
+        assert!(
+            result.extraction_incomplete,
+            "an unrelated footer must not replace the plain body: {result:?}"
+        );
+        let warning = result.warning.expect("the broken plain body must warn");
+        assert!(warning.contains("邮件正文解析失败"), "{warning}");
+        let markdown = result.markdown.expect("headers survive");
+        assert!(markdown.contains("Unrelated HTML Footer"), "{markdown}");
+        assert!(markdown.contains("正文:"), "{markdown}");
+        assert!(
+            markdown.contains("PLAIN_BODY_777"),
+            "the readable plain text must stay the body: {markdown}"
+        );
+        assert!(
+            !markdown.contains("UNRELATED_FOOTER_888"),
+            "the mixed-container footer must not be promoted to the body: {markdown}"
+        );
+    }
+
+    #[test]
+    fn eml_substantive_same_body_html_alternative_still_clears_errors() {
+        // The legitimate fallback stays: a substantive (non-blank, cleanly
+        // decoded) html alternative under the same multipart/alternative
+        // container replaces the broken plain part and clears its
+        // diagnostics.
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Substantive Alternative\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"IN\"\r\n\r\n",
+            "--IN\r\n",
+            "Content-Type: text/plain; charset=x-nonexistent-charset-123\r\n",
+            "Content-Transfer-Encoding: 8bit\r\n\r\n",
+            "PLAIN\r\n",
+            "--IN\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>REAL_HTML_BODY_555</p>\r\n",
+            "--IN--\r\n",
+        );
+        let result = ingest_eml_for_test(raw.as_bytes(), "substantive-alternative.eml");
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.expect("html alternative body");
+        assert!(markdown.contains("REAL_HTML_BODY_555"), "{markdown}");
+        assert!(markdown.contains("正文:"), "{markdown}");
     }
 
     #[test]

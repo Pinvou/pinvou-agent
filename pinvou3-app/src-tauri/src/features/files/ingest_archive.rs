@@ -430,57 +430,145 @@ fn is_extracted_metadata_copy(file: &Path, association: &BTreeMap<String, bool>)
 /// collision rules and map each predicted extracted path to whether its
 /// stored member is desktop metadata. `-aou` renames a member only when its
 /// target path already exists in the fresh extraction directory at that
-/// member's turn, so the collision order is fully determined by the listing:
-/// the candidates are `{stem}_{n}{ext}` for n = 1, 2, … with the stem/extension
-/// split at the target's last dot unless it is a leading dot (`desktop.ini` →
-/// `desktop_1.ini`, `.DS_Store` → `.DS_Store_1`), compared case-insensitively
-/// because `-aou` also treats case-differing names as collisions. This models
-/// cross-directory shapes a leaf-name heuristic cannot: `A/desktop.ini` ×2
-/// generates `A/desktop_1.ini` (still metadata) while a stored `B/desktop_1.ini`
-/// keeps its own name (ordinary), and a stored `desktop_1.ini` after the
-/// generated copy is itself renamed to `desktop_1_1.ini` (ordinary content
-/// that must survive).
+/// member's turn, so the collision order is fully determined by the listing,
+/// and the rename itself is 7-Zip's `AutoRenamePath`
+/// (`CPP/7zip/Common/FilePathAutoRename.cpp`, verified against 26.01):
+/// the `_<n>` counter is inserted before the extension only when the last
+/// dot sits AFTER the last path separator and not directly behind it
+/// (`desktop.ini` → `desktop_1.ini`, `report.bak.txt` → `report.bak_1.txt`,
+/// but `A/.DS_Store` → `A/.DS_Store_1` — a leading dot is not an extension
+/// split), and the counter is found by a binary search over `[1, 2^30]` on
+/// the existing-candidate predicate — NOT the first free suffix. With a
+/// stored `desktop_2.ini` occupying only that slot, a duplicate
+/// `desktop.ini` therefore lands on `desktop_3.ini`: first-free modeling
+/// predicted `desktop_1.ini`, so the real `desktop_1.ini` member was
+/// associated with metadata, dropped, and the generated junk copy retained
+/// at a path the map did not cover — counts agreed and ordinary content was
+/// silently lost (round-16 review P2). Candidates are compared
+/// case-insensitively because `-aou` also treats case-differing names as
+/// collisions. This still models the cross-directory shapes a leaf-name
+/// heuristic cannot: `A/desktop.ini` ×2 generates `A/desktop_1.ini` (still
+/// metadata) while a stored `B/desktop_1.ini` keeps its own name (ordinary),
+/// and a stored `desktop_1.ini` after the generated copy is itself renamed
+/// to `desktop_1_1.ini` (ordinary content that must survive). When even the
+/// searched candidate is occupied, 26.01 fails the member with "Cannot
+/// create file with auto name" and no file is produced: no association is
+/// registered and the count cross-check reports the omission.
 fn predict_extracted_metadata(stored_members: &[ArchiveStoredMember]) -> BTreeMap<String, bool> {
     let mut occupied: HashSet<String> = HashSet::with_capacity(stored_members.len());
     let mut association = BTreeMap::new();
     for member in stored_members {
-        let mut target = member.path.clone();
-        if occupied.contains(&target.to_ascii_lowercase()) {
-            let (stem, extension) = split_stem_extension(&target);
-            let (stem, extension) = (stem.to_string(), extension.to_string());
-            let mut n = 1u64;
-            loop {
-                let candidate = format!("{stem}_{n}{extension}");
-                if !occupied.contains(&candidate.to_ascii_lowercase()) {
-                    target = candidate;
-                    break;
-                }
-                n += 1;
-            }
-        }
-        let key = target.to_ascii_lowercase();
+        let target = member.path.clone();
+        let final_path = if occupied.contains(&target.to_ascii_lowercase()) {
+            auto_rename_like_seven_zip(&target, &occupied)
+        } else {
+            Some(target.clone())
+        };
+        let Some(final_path) = final_path else {
+            continue;
+        };
+        let key = final_path.to_ascii_lowercase();
         occupied.insert(key.clone());
         association.insert(key, member.is_metadata);
     }
     association
 }
 
-/// Split a file name into stem and extension (extension keeps its leading
-/// dot) the way `-aou` inserts its `_<n>` rename counter: the last dot wins
-/// unless it is a leading dot, so `.DS_Store` has no extension while
-/// `report.bak.txt` splits at the last dot.
-fn split_stem_extension(name: &str) -> (&str, &str) {
-    match name.rfind('.') {
-        Some(index) if index > 0 => (&name[..index], &name[index..]),
-        _ => (name, ""),
+/// 7-Zip 26.01 `AutoRenamePath` port
+/// (`CPP/7zip/Common/FilePathAutoRename.cpp#L20-L45`). `path` is the full
+/// stored path with separators normalized to `/` (7-Zip's
+/// `ReverseFind_PathSepar` sees the platform separator, which the
+/// extraction directory uses too). Returns the renamed path, or `None` when
+/// even the binary-search result is occupied — 7-Zip fails the member in
+/// that case instead of extracting anything.
+fn auto_rename_like_seven_zip(path: &str, occupied: &HashSet<String>) -> Option<String> {
+    // Extension split mirrors `dotPos > slashPos + 1`: the dot must exist,
+    // sit after the last path separator, and not directly follow it — a
+    // leading-dot file name (`.DS_Store`, `A/.DS_Store`) has no extension
+    // and keeps the counter at the end of the whole name.
+    let stem_extension = match path.rfind('.') {
+        Some(dot) => match path.rfind('/') {
+            Some(slash) if dot > slash + 1 => (&path[..dot], &path[dot..]),
+            None if dot > 0 => (&path[..dot], &path[dot..]),
+            _ => (path, ""),
+        },
+        None => (path, ""),
+    };
+    let (stem, extension) = stem_extension;
+    let name = format!("{stem}_");
+    let candidate = |value: u64| format!("{name}{value}{extension}");
+    let exists = |value: u64| occupied.contains(&candidate(value).to_ascii_lowercase());
+    let mut left: u64 = 1;
+    let mut right: u64 = 1 << 30;
+    while left != right {
+        let mid = (left + right) / 2;
+        if exists(mid) {
+            left = mid + 1;
+        } else {
+            right = mid;
+        }
+    }
+    if exists(right) {
+        None
+    } else {
+        Some(candidate(right))
     }
 }
 
+/// Split a stored member path (separators already normalized to `/`) into
+/// `(directory, leaf)`. The directory keeps its trailing separator so the
+/// two halves concatenate back to the original path.
+fn split_member_dir_leaf(path: &str) -> (&str, &str) {
+    match path.rfind('/') {
+        Some(index) => (&path[..=index], &path[index + 1..]),
+        None => ("", path),
+    }
+}
+
+/// Stored-name desktop-metadata classification for a full member path.
+///
+/// A `._`-prefixed name is an AppleDouble companion file — and desktop
+/// metadata — only when the companion file itself is listed: either a
+/// sibling in the same directory (macOS writes `._X` next to `X` when
+/// archiving from a non-HFS volume) or, for the `__MACOSX/` mirror
+/// directory Finder-style zips use, the file the entry shadows
+/// (`__MACOSX/._report.txt` belongs to `report.txt`,
+/// `__MACOSX/sub/._info.txt` to `sub/info.txt`). Leaves are compared
+/// ASCII-case-insensitively. Without that evidence the `._` name is the
+/// user's own content and must be retained: a standalone
+/// `notes/._draft.md` (a UTF-8 note whose sibling was never archived, or a
+/// literal file name on Linux) used to be silently dropped as metadata and
+/// the count cross-check could not catch it because the expected count
+/// excluded metadata too (round-16 review P2). A bare `._` leaf has no
+/// possible companion and is never metadata. The fixed junk leaves
+/// (`.DS_Store`/`Thumbs.db`/`desktop.ini`) stay unconditional — they are
+/// never user documents.
+fn archive_member_is_metadata(
+    path: &str,
+    companion_leaves: &std::collections::HashSet<(&str, String)>,
+) -> bool {
+    let (directory, leaf) = split_member_dir_leaf(path);
+    if let Some(stripped) = leaf.strip_prefix("._") {
+        if stripped.is_empty() {
+            return false;
+        }
+        let stripped = stripped.to_ascii_lowercase();
+        if companion_leaves.contains(&(directory, stripped.clone())) {
+            return true;
+        }
+        // Finder mirror: `__MACOSX/<rest>/._X` pairs with `<rest>/X`.
+        if let Some(shadowed_dir) = directory.strip_prefix("__MACOSX/") {
+            return companion_leaves.contains(&(shadowed_dir, stripped));
+        }
+        return false;
+    }
+    is_archive_metadata_leaf_name(leaf)
+}
+
 fn is_archive_metadata_leaf_name(name: &str) -> bool {
-    name.starts_with("._")
-        || [".ds_store", "thumbs.db", "desktop.ini"]
-            .iter()
-            .any(|known| name.eq_ignore_ascii_case(known))
+    [".ds_store", "thumbs.db", "desktop.ini"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
 }
 
 fn check_archive_limits(
@@ -617,11 +705,13 @@ fn parse_archive_listing(text: &str) -> Result<ArchiveListing, String> {
     // Members are collected in archive order: the `-aou` collision simulation
     // replays exactly this sequence (rename products never appear in a
     // listing, and a rename target is decided by what earlier members already
-    // extracted into the fresh temp dir).
-    let mut file_members = Vec::new();
+    // extracted into the fresh temp dir). Metadata classification runs as a
+    // second pass over the collected paths: a `._`-prefixed name is only
+    // desktop metadata when its companion file exists, and that evidence
+    // needs the full member list (round-16 review P2).
+    let mut member_paths = Vec::new();
     let mut entries = 0_usize;
     let mut file_entries = 0_usize;
-    let mut metadata_file_entries = 0_usize;
     let mut total_bytes = 0_u64;
     for block in blocks {
         // Only blocks starting with `Path = ` are member records. A comment
@@ -636,21 +726,7 @@ fn parse_archive_listing(text: &str) -> Result<ArchiveListing, String> {
             continue;
         }
         file_entries += 1;
-        // Stored names classify by their plain leaf only: a `_<digits>`
-        // suffix never justifies metadata counting here (see
-        // ArchiveListStats::metadata_file_entries).
-        let member_leaf = member_path
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(member_path);
-        let is_metadata = is_archive_metadata_leaf_name(member_leaf);
-        if is_metadata {
-            metadata_file_entries += 1;
-        }
-        file_members.push(ArchiveStoredMember {
-            path: member_path.replace('\\', "/"),
-            is_metadata,
-        });
+        member_paths.push(member_path.replace('\\', "/"));
         if let Some(value) = block
             .iter()
             .rev()
@@ -672,6 +748,28 @@ fn parse_archive_listing(text: &str) -> Result<ArchiveListing, String> {
                 .checked_add(size)
                 .ok_or_else(|| ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE.to_string())?;
         }
+    }
+    // Companion evidence: every listed file member contributes its
+    // (directory, lowercase leaf) pair. `._X` is AppleDouble metadata only
+    // when one of its possible companions is present — see
+    // [`archive_member_is_metadata`].
+    let mut companion_leaves: std::collections::HashSet<(&str, String)> =
+        std::collections::HashSet::with_capacity(member_paths.len());
+    for path in &member_paths {
+        let (directory, leaf) = split_member_dir_leaf(path);
+        companion_leaves.insert((directory, leaf.to_ascii_lowercase()));
+    }
+    let mut file_members = Vec::with_capacity(member_paths.len());
+    let mut metadata_file_entries = 0_usize;
+    for path in &member_paths {
+        let is_metadata = archive_member_is_metadata(path, &companion_leaves);
+        if is_metadata {
+            metadata_file_entries += 1;
+        }
+        file_members.push(ArchiveStoredMember {
+            path: path.clone(),
+            is_metadata,
+        });
     }
     // Truly empty output (including an empty archive under `-ba`) is valid
     // zero stats. Any other output with zero recognized member blocks is an
@@ -1020,7 +1118,11 @@ mod tests {
         let stats = parse_archive_listing(listing).unwrap().stats;
         assert_eq!(stats.entries, 2, "{stats:?}");
         assert_eq!(stats.file_entries, 2, "{stats:?}");
-        assert_eq!(stats.metadata_file_entries, 1, "{stats:?}");
+        // Round-16 review P2: without companion evidence (no `report.txt`
+        // sibling and no shadowed root `report.txt` for the __MACOSX mirror)
+        // the `._` name is ordinary user content and stays in the expected
+        // count instead of being silently excluded as metadata.
+        assert_eq!(stats.metadata_file_entries, 0, "{stats:?}");
         assert_eq!(stats.total_bytes, 3, "{stats:?}");
     }
 
@@ -1088,6 +1190,50 @@ mod tests {
                 is_metadata: *is_metadata,
             })
             .collect()
+    }
+
+    /// Round-16 review P2: a `._` prefix alone is not metadata evidence. The
+    /// AppleDouble classification needs the companion file — a sibling with
+    /// the prefix stripped, or the shadowed file of the Finder-style
+    /// `__MACOSX/` mirror — otherwise the name is the user's own content and
+    /// must stay in the expected count. Fixed junk leaves keep their
+    /// unconditional classification.
+    #[test]
+    fn apple_double_metadata_requires_companion_evidence() {
+        let parsed = parse_archive_listing(concat!(
+            "Path = README.txt\nFolder = -\nSize = 9\n\n",
+            "Path = notes/._draft.md\nFolder = -\nSize = 4\n\n",
+            "Path = .DS_Store\nFolder = -\nSize = 2\n\n",
+            "Path = __MACOSX/._report.txt\nFolder = -\nSize = 2\n\n",
+            "Path = report.txt\nFolder = -\nSize = 6\n\n",
+            "Path = notes/._note.md\nFolder = -\nSize = 3\n\n",
+            "Path = notes/note.md\nFolder = -\nSize = 3\n\n"
+        ))
+        .unwrap();
+        assert_eq!(parsed.stats.file_entries, 7, "{parsed:?}");
+        assert_eq!(parsed.stats.metadata_file_entries, 3, "{parsed:?}");
+        let flags: Vec<(&str, bool)> = parsed
+            .file_members
+            .iter()
+            .map(|member| (member.path.as_str(), member.is_metadata))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                ("README.txt", false),
+                // Standalone `._` name: no `notes/draft.md` sibling, no
+                // mirror shadow — ambiguous user content, retained.
+                ("notes/._draft.md", false),
+                (".DS_Store", true),
+                // Finder mirror: `report.txt` at the root is the companion.
+                ("__MACOSX/._report.txt", true),
+                ("report.txt", false),
+                // Direct sibling companion in the same directory.
+                ("notes/._note.md", true),
+                ("notes/note.md", false),
+            ],
+            "{parsed:?}"
+        );
     }
 
     /// The `-aou` association model keeps ordinary stored members' content
@@ -1203,6 +1349,66 @@ mod tests {
         ]));
         assert_eq!(multi_dot.get("report.bak_1.txt").copied(), Some(false));
         assert!(!multi_dot.contains_key("report_1.bak.txt"), "{multi_dot:?}");
+    }
+
+    /// Round-16 review P2: the candidate search is 7-Zip 26.01's binary
+    /// search over `[1, 2^30]` on the existing-candidate predicate, not the
+    /// first free suffix. With a stored `desktop_2.ini` occupying only that
+    /// slot, the duplicate `desktop.ini` converges to `desktop_3.ini` (the
+    /// existence probe of `desktop_2.ini` pushes `left` past 2). First-free
+    /// modeling predicted `desktop_1.ini` for the duplicate, so the real
+    /// `desktop_1.ini` member was associated with metadata, dropped, and the
+    /// generated junk copy was retained at `desktop_3.ini` — a path the map
+    /// did not cover — while the counts agreed.
+    #[test]
+    fn collision_replay_matches_seven_zip_binary_search() {
+        let replayed = predict_extracted_metadata(&stored_members(&[
+            ("desktop_2.ini", false),
+            ("desktop.ini", true),
+            ("desktop.ini", true),
+            ("desktop_1.ini", false),
+        ]));
+        assert_eq!(replayed.get("desktop_2.ini").copied(), Some(false));
+        assert_eq!(replayed.get("desktop.ini").copied(), Some(true));
+        assert_eq!(
+            replayed.get("desktop_3.ini").copied(),
+            Some(true),
+            "26.01's binary search sends the duplicate to desktop_3.ini: {replayed:?}"
+        );
+        assert_eq!(
+            replayed.get("desktop_1.ini").copied(),
+            Some(false),
+            "the real desktop_1.ini member is not collision-renamed and keeps its \
+             ordinary association"
+        );
+        assert_eq!(replayed.len(), 4, "{replayed:?}");
+        assert!(
+            !replayed.contains_key("desktop_1_1.ini"),
+            "first-free modeling wrongly renamed the real member: {replayed:?}"
+        );
+    }
+
+    /// The extension split mirrors 26.01's `dotPos > slashPos + 1`: the last
+    /// dot must sit after the last path separator (and not directly behind
+    /// it). A leading-dot name inside a directory is not an extension split —
+    /// the counter goes at the end of the whole name (`A/.DS_Store` →
+    /// `A/.DS_Store_1`), not before the dot (`A/_1.DS_Store`).
+    #[test]
+    fn collision_rename_counter_goes_behind_leading_dot_names() {
+        let replayed = predict_extracted_metadata(&stored_members(&[
+            ("A/.DS_Store", true),
+            ("A/.DS_Store", true),
+        ]));
+        assert_eq!(replayed.get("a/.ds_store").copied(), Some(true));
+        assert_eq!(
+            replayed.get("a/.ds_store_1").copied(),
+            Some(true),
+            "counter goes at the end of a leading-dot name: {replayed:?}"
+        );
+        assert!(
+            !replayed.contains_key("a/_1.ds_store"),
+            "the dot after the separator is not an extension split: {replayed:?}"
+        );
     }
 
     /// The extracted-file lookup receives the tmpdir-relative path (same as
@@ -1998,14 +2204,19 @@ mod tests {
         }
         let sandbox = TestDirectory::create("archive-finder-metadata-test");
         let zip = sandbox.0.join("finder.zip");
+        // Round-16 review P2: each `.__MACOSX/._X` entry carries the shadowed
+        // `X` companion, so both stay classified as Finder metadata. (An
+        // orphaned `._` name without its companion is ordinary content —
+        // see standalone_apple_double_named_member_is_user_content.)
         let script = concat!(
             "import sys, zipfile\n",
             "with zipfile.ZipFile(sys.argv[1], 'w') as z:\n",
             "    z.writestr('report.txt', 'clean report body')\n",
+            "    z.writestr('fake.txt', 'shadowed fake text body')\n",
             "    z.writestr('sub/info.txt', 'subdirectory info body')\n",
             "    z.writestr('.DS_Store', '\\x00\\x01desktop')\n",
             "    z.writestr('__MACOSX/._report.txt', 'appledouble junk')\n",
-            "    z.writestr('__MACOSX/._fake.docx', 'not a real docx')\n",
+            "    z.writestr('__MACOSX/._fake.txt', 'not real junk text')\n",
             "    z.writestr('Thumbs.db', '\\x00thumb')\n",
             "    z.writestr('desktop.ini', 'junk ini')\n"
         );
@@ -2026,10 +2237,15 @@ mod tests {
         assert_eq!(result.warning, None, "{result:?}");
         let markdown = result.markdown.unwrap();
         assert!(markdown.contains("clean report body"), "{markdown}");
+        assert!(markdown.contains("shadowed fake text body"), "{markdown}");
         assert!(markdown.contains("subdirectory info body"), "{markdown}");
-        assert!(markdown.contains("含 2 个文件"), "{markdown}");
+        assert!(markdown.contains("含 3 个文件"), "{markdown}");
         assert!(!markdown.contains("__MACOSX"), "{markdown}");
         assert!(!markdown.contains(".DS_Store"), "{markdown}");
+        assert!(
+            !markdown.contains("not real junk text"),
+            "the companioned AppleDouble entry stays metadata: {markdown}"
+        );
     }
 
     #[test]
@@ -2324,6 +2540,128 @@ mod tests {
                 "metadata copies must stay dropped: {junk}\n{markdown}"
             );
         }
+    }
+
+    /// Round-16 review P2: a standalone `._`-prefixed member with no
+    /// companion is ordinary user content. The old leaf-name-only rule
+    /// dropped it as desktop metadata AND subtracted it from the expected
+    /// count, so a ZIP with `README.txt` and `notes/._draft.md` reported a
+    /// complete result without the draft.
+    #[test]
+    fn standalone_apple_double_named_member_is_user_content_end_to_end() {
+        if skip_unless_sevenzip() {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-appledouble-standalone-test");
+        let src = sandbox.0.join("src");
+        std::fs::create_dir_all(src.join("notes")).unwrap();
+        std::fs::write(src.join("README.txt"), "readme body").unwrap();
+        std::fs::write(src.join("notes/._draft.md"), "standalone draft body").unwrap();
+        let zip = sandbox.0.join("standalone-draft.zip");
+        create_zip_from_files(&zip, &src, &["README.txt", "notes/._draft.md"]);
+
+        let result = ingest_test_archive(&zip);
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.expect("both members are ingested");
+        assert!(markdown.contains("readme body"), "{markdown}");
+        assert!(
+            markdown.contains("standalone draft body"),
+            "a standalone ._ name is user content and must be ingested: {markdown}"
+        );
+        assert!(markdown.contains("含 2 个文件"), "{markdown}");
+    }
+
+    /// The unconditional cases keep their behavior: a `._` member WITH its
+    /// companion is AppleDouble metadata and stays dropped, while the
+    /// companion member is delivered.
+    #[test]
+    fn apple_double_with_companion_is_still_metadata_end_to_end() {
+        if skip_unless_sevenzip() {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-appledouble-pair-test");
+        let src = sandbox.0.join("src");
+        std::fs::create_dir_all(src.join("notes")).unwrap();
+        std::fs::write(src.join("notes/draft.md"), "companion draft body").unwrap();
+        std::fs::write(src.join("notes/._draft.md"), "appledouble stub").unwrap();
+        let zip = sandbox.0.join("draft-pair.zip");
+        create_zip_from_files(&zip, &src, &["notes/draft.md", "notes/._draft.md"]);
+
+        let result = ingest_test_archive(&zip);
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.expect("companion member ingested");
+        assert!(markdown.contains("companion draft body"), "{markdown}");
+        assert!(markdown.contains("含 1 个文件"), "{markdown}");
+        assert!(
+            !markdown.contains("appledouble stub"),
+            "the AppleDouble companion file stays metadata: {markdown}"
+        );
+    }
+
+    /// Round-16 review P2 with the reviewer's listing order: `desktop_2.ini`,
+    /// `desktop.ini`, `desktop.ini`, `desktop_1.ini`. 7-Zip 26.01's binary
+    /// search sends the second `desktop.ini` to `desktop_3.ini`, so the real
+    /// `desktop_1.ini` member keeps its name and its content. First-free
+    /// modeling predicted `desktop_1.ini` for the duplicate, dropped the real
+    /// member as metadata, and retained the junk copy at a path the map did
+    /// not cover — counts agreed and the numbered member was silently lost.
+    /// ZIP member order is part of the fixture, so the archive is written
+    /// with the zip crate (`7z a` sorts entries); listing and extraction
+    /// still run the real 7z. Extraction reality depends on the installed
+    /// 7z generation: 26.01 matches the replay exactly (complete), while
+    /// first-free p7zip generations keep the real member under a
+    /// `desktop_1_1.ini` rename plus the junk copy at `desktop_1.ini` — the
+    /// retained junk honestly trips the count cross-check instead of losing
+    /// content. The assertions below hold on both generations: the real
+    /// member's content is delivered and the first metadata copy stays
+    /// dropped.
+    #[test]
+    fn collision_gap_order_keeps_the_real_numbered_member_end_to_end() {
+        if skip_unless_sevenzip() {
+            return;
+        }
+        let python = crate::platform::paths::python_command();
+        if !crate::platform::os::command_exists(&python) {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-collision-gap-order-test");
+        let zip = sandbox.0.join("gap-order.zip");
+        // python zipfile keeps the write order in the central directory (and
+        // accepts the duplicate name), while `7z a` sorts entries — the
+        // listing order below is exactly this sequence. Listing and
+        // extraction still run the real 7z.
+        let script = concat!(
+            "import sys, zipfile\n",
+            "with zipfile.ZipFile(sys.argv[1], 'w') as z:\n",
+            "    z.writestr('desktop_2.ini', 'D2 real settings')\n",
+            "    z.writestr('desktop.ini', 'METADATA_COPY_A junk')\n",
+            "    z.writestr('desktop.ini', 'METADATA_COPY_B junk')\n",
+            "    z.writestr('desktop_1.ini', 'D1 real numbered settings')\n"
+        );
+        let out = std::process::Command::new(&python)
+            .arg("-c")
+            .arg(script)
+            .arg(&zip)
+            .output()
+            .expect("start Python to create gap-order zip");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result = ingest_test_archive(&zip);
+        let markdown = result.markdown.expect("archive ingested");
+        assert!(
+            markdown.contains("D1 real numbered settings"),
+            "the real desktop_1.ini member must survive the collision: {markdown}"
+        );
+        assert!(markdown.contains("D2 real settings"), "{markdown}");
+        assert!(
+            !markdown.contains("METADATA_COPY_A junk"),
+            "the first metadata copy is associated and dropped: {markdown}"
+        );
     }
 
     #[test]
