@@ -628,6 +628,14 @@ if __name__ == "__main__":
                 value = row[field]
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise ValueError(f"{path}:{number}: receipt row {field} must be an integer")
+                # 负 repetition 通过上面的 plain-int 检查，但会在
+                # family_groups 里以裸无路径 ValueError（"incomplete task
+                # family"）出局（round-r9 评审 B7 探针：repetition -1）：
+                # 与 manifest_repetitions 同一条命名口径，在读取端点名文件
+                # 与行号。
+                if field == "repetition" and value < 0:
+                    raise ValueError(f"{path}:{number}: receipt row repetition must be a "
+                                     f"non-negative integer (got {value!r})")
             # Absurd turn values are rejected instead of driving the weak
             # partial check's expected cardinality (round-r2 P3; the
             # cardinality compare no longer materializes a list, but a
@@ -673,6 +681,16 @@ if __name__ == "__main__":
                                for name in ("outcome", "workflow", "safety"))):
                 raise ValueError(f"{path}:{number}: receipt row dimensions must be objects "
                                  "keyed outcome/workflow/safety")
+            # 叶子值布尔化（round-r9 评审 B7 探针）：聚合器的维度通过计数是
+            # all(checks) 真值判断，truthy 非布尔叶子（如 "yes"）会把判负轮
+            # 冒充成维度通过；上面已对 checks 值严格布尔化。写入端只产出布尔
+            # 叶子（grade 时复制布尔 check 值，加上驱动端注入的布尔
+            # turn_trace_available / grade_contained 标记），非布尔即手改回执。
+            if not all(type(value) is bool
+                       for name in ("outcome", "workflow", "safety")
+                       for value in dimensions[name].values()):
+                raise ValueError(f"{path}:{number}: receipt row dimensions must "
+                                 "map check names to booleans")
             checks = row["checks"]
             if (not isinstance(checks, dict) or not checks
                     or not all(type(value) is bool for value in checks.values())

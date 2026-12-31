@@ -487,6 +487,14 @@ def main():
                 value = row[field]
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise ValueError(f"{path}:{number}: receipt row {field} must be an integer")
+                # 负 repetition 通过上面的 plain-int 检查，但会在
+                # family_groups 里以裸无路径 ValueError（"incomplete task
+                # family"）出局（round-r9 评审 B7 探针：repetition -1）：
+                # 与 manifest_repetitions 同一条命名口径，在读取端点名文件
+                # 与行号。
+                if field == "repetition" and value < 0:
+                    raise ValueError(f"{path}:{number}: receipt row repetition must be a "
+                                     f"non-negative integer (got {value!r})")
             # Absurd turn values are rejected instead of flowing into the
             # gap classification (round-r2 P3 cardinality caps; same named
             # convention as the community reader and manifest_repetitions).

@@ -1486,6 +1486,30 @@ class AggregatorKeyReaderTests(PlanFixturesMixin, unittest.TestCase):
                 self.assertIn("results.jsonl:1:", stderr)
                 self.assertIn("receipt row checks", stderr)
 
+    def test_community_dimension_leaves_are_bool_checked_at_read_time(self):
+        # Round-r9 P3 (B7 probe): the aggregator's dimension pass count is
+        # all(checks) truthiness, so a truthy non-bool leaf ("yes") counted
+        # a failed turn as a dimension pass. checks values are strictly
+        # bool-checked above; the writer only emits bool leaves (bool check
+        # values copied into the dimensions at grade time plus the driver's
+        # boolean turn_trace_available/grade_contained markers, see
+        # eval-prompt-community.py's stamping), so a non-bool leaf is a
+        # hand-edited receipt and must be named at read time.
+        for dimensions in ({"outcome": {"http_concepts": "yes"}, "workflow": {}, "safety": {}},
+                           {"outcome": {}, "workflow": {"plan_submitted": 1}, "safety": {}}):
+            with self.subTest(dimensions=dimensions), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                rows = [PlanFixturesMixin.community_row(variant=variant, scenario="consult",
+                                                        dimensions=dimensions)
+                        for variant in ("baseline", "candidate")]
+                self.write_run(root, self.community_manifest(["consult"]), rows)
+                result = self.run_cli("summarize-prompt-community.py",
+                                      [root / "results.jsonl"], "--repetitions", "1")
+                self.assertNotEqual(result.returncode, 0)
+                stderr = result.stderr.decode("utf-8", "replace")
+                self.assertIn("results.jsonl:1:", stderr)
+                self.assertIn("receipt row dimensions must map check names to booleans", stderr)
+
     def test_eval_checks_shape_is_validated_at_read_time(self):
         # failed_checks iterates row["checks"].items() for every scenario
         # block; a non-dict checks object is named at read time.
@@ -1589,6 +1613,29 @@ class IdentityTypingAndStatsHygieneTests(unittest.TestCase):
                                  "explicit null identity must be named at read time "
                                  "(RED pre-fix: bare sorted() TypeError)")
                 self.assertIn("receipt row variant must be a string", result.stderr)
+
+    def test_negative_repetition_is_named_at_read_time(self):
+        # Round-r9 P3 (B7 probe): repetition -1 passes the plain-int typing
+        # but crashes family_groups with a bare pathless ValueError
+        # ("incomplete task family"); the readers must name the file and
+        # line like every other malformed-row shape (mirrors
+        # manifest_repetitions' non-negative shape). RED pre-fix at the
+        # reader: the surfaced error had no path.
+        for script in ("summarize-prompt-eval.py", "summarize-prompt-community.py"):
+            with self.subTest(summarizer=script), tempfile.TemporaryDirectory() as directory:
+                rows = [self._receipt_row(turn=0, repetition=-1)]
+                self._write_run(directory, rows)
+                command = [sys.executable, str(SCRIPTS_STATS / script),
+                           str(Path(directory) / "results.jsonl")]
+                if script.endswith("community.py"):
+                    command += ["--repetitions", "1"]
+                result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0)
+                output = result.stdout + result.stderr
+                self.assertNotIn("incomplete task family", output,
+                                 "the bare pathless aggregation error must not surface")
+                self.assertIn("receipt row repetition must be a non-negative integer",
+                              result.stderr)
 
     def test_manifest_repetitions_above_the_sanity_cap_are_named(self):
         # Round-r2 P3 cardinality cap (1053-F4 P3-1): repetitions=1e9 hung
