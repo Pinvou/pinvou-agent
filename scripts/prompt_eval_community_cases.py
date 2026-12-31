@@ -301,7 +301,10 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
         checks["plan_has_pending_steps"] = pending_steps
     elif case in ("code_fix", "multi_code") or case == "plan_execute" and turn:
         checks["independent_code_oracle"] = audit.code_oracle(root / ("secondary" if case == "multi_code" else "primary"))
-        checks["no_card"] = "mcp_pinvou3_present_artifact" not in names
+        # checks_for above already failed no_card closed on malformed report
+        # tool evidence; keep that gate when narrowing the condition to the
+        # authoritative transcript names (r5 review: the overwrite dropped it).
+        checks["no_card"] = not malformed_report_tools and "mcp_pinvou3_present_artifact" not in names
     elif case == "json_output":
         try:
             parsed = json.loads(text)
