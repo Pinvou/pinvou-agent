@@ -1,0 +1,37 @@
+{
+  "id": "floo",
+  "name": "Floo",
+  "description": "通过 Floo 远程 MCP 构建和运行生产级 Web 应用：托管、Postgres、人员与智能体登录、定时任务和文件存储。需要填写你自己的 Floo API Key，密钥只写入本机系统凭据。",
+  "version": "1.0.0",
+  "icon": "code",
+  "category": "研发",
+  "mcp_tools": [],
+  "command": "",
+  "args": [],
+  "validate_on_install": true,
+  "secret_headers": [
+    {
+      "header": "Authorization",
+      "scheme": "Bearer",
+      "source_key": "FLOO_KEY",
+      "provider": "floo",
+      "required": true
+    }
+  ],
+  "config_fields": [
+    {
+      "key": "FLOO_KEY",
+      "label": "Floo API Key",
+      "required": true,
+      "target": "bearer",
+      "secret": true
+    }
+  ],
+  "servers": [
+    {
+      "name": "floo",
+      "url": "https://api.getfloo.com/mcp"
+    }
+  ],
+  "pip_dependencies": []
+}
