@@ -9,6 +9,10 @@ Pin families (each proven RED against the un-fixed driver before its fix):
   child (EPIPE) and surfaces the named reason child_output_exceeded_capture_cap
   in the stderr the receipt records, so a killed child flows to a FAILED
   receipt row instead of an unbounded parent buffer or a crash.
+- prompts turn budget: a hand-tampered case.json with an absurd prompt count
+  previously enumerated one real model call per prompt (per-character spend
+  vector); both drivers now reject over-budget prompt lists before any
+  model spend (MAX_PROMPT_COUNT).
 
 The capture-cap pins drive the real child processes through the real
 driver path: they are the integration seam for sandbox.bounded_run (lane
@@ -225,6 +229,92 @@ class AgentRunCaptureCapPins(unittest.TestCase):
         self.assertEqual(recorded["community"], sandbox_module.HOST_SPAWN_ENV,
                          "bwrap must be spawned with the minimal host env, never "
                          "the controller environment")
+
+
+class PromptTurnBudgetCapPins(unittest.TestCase):
+    """Hand-tampered case.json prompts must be rejected before any model
+    spend once the list exceeds MAX_PROMPT_COUNT (patched small here; the
+    shipped constant is 1_000_000, mirroring the summarizers'
+    MAX_RECEIPT_TURN)."""
+
+    def _suite_case_fixture(self, output, prompts):
+        trial = output / "m0-r0-consult"
+        trial.mkdir(parents=True)
+        (trial / "case.json").write_text(json.dumps(
+            {"request": {"workspace": str(trial / "primary"), "timeout_secs": 180},
+             "prompts": prompts, "before": "", "snapshot": {}}), encoding="utf-8")
+
+    def _community_case_fixture(self, output, variant, prompts, request=None,
+                                with_settings=True):
+        trial = output / "trials" / f"trial-{community_driver.trial_id(variant, 0, 'consult')}"
+        trial.mkdir(parents=True)
+        (trial / "primary").mkdir()
+        if request is None:
+            request = {"workspace": str(trial / "primary"), "timeout_secs": 180}
+        (trial / "case.json").write_text(json.dumps(
+            {"request": request,
+             "prompts": prompts, "before": "", "snapshot": {}}), encoding="utf-8")
+        if with_settings:
+            # The base driver refreshes the isolated settings before its
+            # first resumed turn; a readable file lets the RED run walk
+            # past the refresh and proceed to spend (the RED shape), while
+            # the fixed driver rejects the budget before the refresh.
+            home = trial / "home"
+            home.mkdir()
+            (home / "settings.json").write_text(json.dumps(COMMUNITY_SETTINGS),
+                                                encoding="utf-8")
+
+    def _stubbed_spawn(self, calls):
+        def recording_spawn(argv, **kwargs):
+            calls.append(argv)
+            return SimpleNamespace(stdout=json.dumps(scripted_report()), stderr="",
+                                   returncode=0)
+        return recording_spawn
+
+    def test_suite_rejects_over_budget_prompts_before_any_model_spend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = suite_args(root)
+            self._suite_case_fixture(args.output, ["p1", "p2", "p3"])
+            calls = []
+            with patch.object(subprocess, "run",
+                              side_effect=self._stubbed_spawn(calls)), \
+                    patch.object(sandbox_module, "bounded_run",
+                                 side_effect=self._stubbed_spawn(calls), create=True), \
+                    patch.object(suite_driver, "MAX_PROMPT_COUNT", 2, create=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(
+                        ValueError,
+                        r"case\.json prompts exceed the turn budget \(3 > 2\)"):
+                    suite_driver.run(args)
+            self.assertEqual(calls, [],
+                             "an over-budget prompt list must be rejected before any model spend")
+
+    def test_community_rejects_over_budget_prompts_before_any_model_spend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = community_args(root)
+            self._community_case_fixture(args.output, "baseline", ["p1", "p2", "p3"])
+            calls = []
+            with patch.object(subprocess, "run",
+                              side_effect=self._stubbed_spawn(calls)), \
+                    patch.object(sandbox_module, "bounded_run",
+                                 side_effect=self._stubbed_spawn(calls), create=True), \
+                    patch.object(community_driver, "MAX_PROMPT_COUNT", 2, create=True), \
+                    community_runtime(community_driver):
+                with self.assertRaisesRegex(
+                        ValueError,
+                        r"case\.json prompts exceed the turn budget \(3 > 2\)"):
+                    community_driver.run(args)
+            self.assertEqual(calls, [],
+                             "an over-budget prompt list must be rejected before any model spend")
+
+    def test_shipped_turn_budget_constant_matches_the_summarizer_cap(self):
+        # The spend-side cap mirrors the summarizer reader's MAX_RECEIPT_TURN
+        # (1e6): a receipt row can never reference a turn the plan could not
+        # have produced without tripping the driver-side budget first.
+        self.assertEqual(suite_driver.MAX_PROMPT_COUNT, 1_000_000)
+        self.assertEqual(community_driver.MAX_PROMPT_COUNT, 1_000_000)
 
 
 if __name__ == "__main__":

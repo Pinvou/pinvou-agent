@@ -729,6 +729,14 @@ def validate_case_prompts(path, prompts):
         raise ValueError(f"{path}: case prompts must be a list of non-empty strings")
 
 
+# 逐 case 的 prompt 数上限（r10 评审）：summarizer 读取端已以
+# MAX_RECEIPT_TURN=1e6 钉住单 trial 的轮数上限，但花费侧从未设限——手改
+# 的 case.json 塞入任意多的 prompts 会在续跑时逐条发起真实模型调用（按字
+# 符/按行计费的横向花费向量）。与 MAX_RECEIPT_TURN 同值，超出即在花费前
+# 点名拒绝。
+MAX_PROMPT_COUNT = 1_000_000
+
+
 def run(args):
     # 守卫前置：先于 manifest 落盘。否则 --repetitions 0 的中止运行会留下
     # manifest，其 scenarios 成为下次 resume 的 previous_cases，静默扩大范围。
@@ -870,6 +878,13 @@ def _run_locked(args, output):
                         raise ValueError(
                             f"{case_file}: trial case JSON missing key {error}") from error
                     validate_case_prompts(case_file, prompts)
+                    # 花费侧 prompt 数上限（r10 评审）：任何模型花费前拒绝
+                    # 超预算的 prompts（与 validate_case_prompts 相邻，先于
+                    # 逐 turn 循环与 done 对账）。
+                    if len(prompts) > MAX_PROMPT_COUNT:
+                        raise ValueError(
+                            f"{case_file}: case.json prompts exceed the turn budget "
+                            f"({len(prompts)} > {MAX_PROMPT_COUNT})")
                     if all((model_id, repetition, case, t) in done for t in range(len(prompts))):
                         continue
                 elif root.exists():

@@ -46,6 +46,11 @@ legacy.subprocess = sandbox.VerifierSubprocess
 audit.subprocess = sandbox.VerifierSubprocess
 cases.subprocess = sandbox.VerifierSubprocess
 
+# 逐 case 的 prompt 数上限（r10 评审）：与 suite 驱动同值同口径——手改的
+# trial case.json 塞入任意多 prompts 会在续跑时逐条发起真实模型调用（横向
+# 花费向量）。超出即在任何模型花费前点名拒绝。
+MAX_PROMPT_COUNT = 1_000_000
+
 
 def stored_resume_manifest(mf):
     """续跑清单读取端（round-10 评审）：与 suite 驱动同口径——JSON 损坏
@@ -349,6 +354,12 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     # "ab" 按字符展开续跑真实花费——任何模型花费前经共享
                     # 校验器（suite 驱动定义，legacy 复用通道）点名拒绝。
                     legacy.validate_case_prompts(cf, prompts)
+                    # 花费侧 prompt 数上限（r10 评审，与 suite 驱动同口径）：
+                    # 超预算的 prompts 在任何模型花费与 settings 刷新之前拒绝。
+                    if len(prompts) > MAX_PROMPT_COUNT:
+                        raise ValueError(
+                            f"{cf}: case.json prompts exceed the turn budget "
+                            f"({len(prompts)} > {MAX_PROMPT_COUNT})")
                     # A resumed process owns a fresh proxy capability. Refresh
                     # transport credentials without resetting the session/files.
                     if any((variant, repetition, case, turn) not in done for turn in range(len(prompts))):
