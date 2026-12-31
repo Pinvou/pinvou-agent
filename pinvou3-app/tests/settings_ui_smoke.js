@@ -958,7 +958,7 @@ assert.match(
 }
 assert.match(
   readUtf8Lf(path.join(__dirname, '..', 'src', 'features', 'settings', 'composer-shared.jsx'), 'utf8'),
-  /if \(!savedModels\.length\) return null;[\s\S]{0,1200}data-testid="composer-model-selector"/,
+  /if \(!savedModels\.length && !effortSaveError\) return null;[\s\S]{0,1200}data-testid="composer-model-selector"/,
   'the chat model selector must carry a stable testid so the smoke can pin its empty-list null gate (⑦.10: it hides while the saved list is empty and returns with the rows after the retry)',
 );
 assert.match(
