@@ -14,8 +14,7 @@ const importLine = "import manifest from './pet-manifest.json';";
 assert.equal(registrySource.includes(importLine), true, 'registry must import the manifest SSOT');
 const executableSource = registrySource.replace(
   importLine,
-  // eslint-disable-next-line unicorn/no-unsafe-string-replacement -- replacement value is a controlled literal
-  `const manifest = ${JSON.stringify(manifest)};`,
+  () => `const manifest = ${JSON.stringify(manifest)};`,
 );
 const dir = mkdtempSync(join(tmpdir(), 'pinvou3-pet-registry-'));
 const modulePath = join(dir, 'pet-registry.mjs');
@@ -66,6 +65,7 @@ try {
     ['lingling', 'langlang', 'ace-taffy'],
     'registry iteration order drives the visible card order',
   );
+
   for (const id of manifestIds) {
     assert.equal(typeof PET_REGISTRY[id].cover, 'function');
     assert.equal(typeof PET_REGISTRY[id].atlas, 'function');

@@ -4203,6 +4203,46 @@ df() { :; }
         self.assertIn("- windows-codex-runtime-test", required_gate)
         self.assertIn("WINDOWS_CODEX_RESULT", required_gate)
 
+    def test_windows_executed_test_helpers_route_to_windows_codex_job(self):
+        self._assert_windows_executed_helper_routes(self.pr_workflow)
+
+    def _assert_windows_executed_helper_routes(self, workflow_text):
+        # Review #941 item 4: helper-only PRs matched only `frontend` (whose
+        # Ubuntu lane skips these win32 legs), skipped windows-codex-runtime-test
+        # via its job `if:`, and still passed required-gate.
+        helpers = (
+            "pinvou3-app/tests/helpers/claude-acp-startup-probe.cjs",
+            "pinvou3-app/tests/helpers/browser-wrapper-host-fixture.mjs",
+            "pinvou3-app/tests/helpers/browser-wrapper-fixture-cleanup.mjs",
+            "pinvou3-app/tests/helpers/browser-wrapper-held-result.mjs",
+            "pinvou3-app/tests/helpers/fixture-scope.mjs",
+            "pinvou3-app/tests/helpers/http-fixture.mjs",
+            "pinvou3-app/tests/helpers/owned-server.mjs",
+            "pinvou3-app/tests/helpers/ndjson-child-driver.mjs",
+        )
+        changes = _changes_block(workflow_text)
+        windows_codex_filter = _extract_quoted_paths(
+            _dorny_filter_group(changes, "windows_codex")
+        )
+        for helper in helpers:
+            with self.subTest(helper=helper):
+                self.assertIn(helper, windows_codex_filter)
+                self.assertTrue(
+                    _matches_paths_filter(helper, windows_codex_filter),
+                    f"{helper} does not match windows_codex filter globs",
+                )
+
+        windows_job = _without_inline_comments(
+            _extract_job_block(workflow_text, "windows-codex-runtime-test")
+        )
+        self.assertIn("needs: changes", windows_job)
+        job_if = re.search(r"(?m)^    if: (.+)$", windows_job)
+        self.assertIsNotNone(job_if, "windows-codex-runtime-test missing job if:")
+        self.assertIn(
+            "needs.changes.outputs.windows_codex == 'true'",
+            job_if.group(1),
+        )
+
     def test_windows_python_dependency_contract_runs_in_required_native_job(self):
         changes = _changes_block(self.pr_workflow)
         # Anchor on the 12-space-indented dorny filter key (not the 8-space outputs

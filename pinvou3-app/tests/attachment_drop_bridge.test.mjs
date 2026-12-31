@@ -112,10 +112,18 @@ await api.uploadDeviceFiles([fakeFile()]);
 assert.equal(state.activeSessionId, null, 'dropping a file must not create a session');
 assert.equal(state.attachments.length, 1);
 assert.equal(state.attachments[0].status, 'ready');
-assert.equal(invokedCommands[0].command, 'ingest_draft_file_chunk');
-assert.equal('sessionId' in invokedCommands[0].args, false);
-assert.equal(invokedCommands[0].args.commit, true);
-assert.equal(invokedCommands[0].args.dataBase64, 'AQID');
+// Locate the ingest invoke by name rather than position so the assertion
+// stays valid regardless of what other lifecycle commands precede it.
+const ingestCommand = invokedCommands.find(c => c.command === 'ingest_draft_file_chunk');
+assert.ok(ingestCommand, 'the upload must issue ingest_draft_file_chunk');
+assert.equal('sessionId' in ingestCommand.args, false);
+assert.equal(ingestCommand.args.commit, true);
+assert.equal(ingestCommand.args.dataBase64, 'AQID');
+assert.equal(
+  invokedCommands.filter(c => c.command === 'ingest_draft_file_chunk').length,
+  1,
+  'exactly one ingest invoke — a duplicate would re-upload the draft payload',
+);
 assert.equal(
   Object.prototype.propertyIsEnumerable.call(
     state.attachments[0].result,
@@ -126,9 +134,21 @@ assert.equal(
 );
 
 const firstId = state.attachments[0].id;
+// The lifecycle sequence here is exactly [ingest, cancel]: pinning the length
+// keeps `.at(-1)` below equivalent to the positional `invokedCommands[1]`
+// form, so "cancel is the second lifecycle command" is still enforced.
+assert.equal(invokedCommands.length, 1, 'the draft upload issues exactly one lifecycle command before removal');
 api.removeAttachment(firstId);
 await new Promise(resolve => { setTimeout(resolve, 0); });
-assert.equal(invokedCommands[1].command, 'cancel_draft_file_upload');
+assert.equal(
+  invokedCommands.at(-1).command,
+  'cancel_draft_file_upload',
+  'removal must cancel the in-flight upload as the trailing command',
+);
+// Pinning the length on both sides makes `.at(-1)` above exactly equivalent to
+// the positional `invokedCommands[1]`: the cancel is the SECOND lifecycle
+// command, not merely whichever command happens to trail.
+assert.equal(invokedCommands.length, 2, 'cancel must be the second lifecycle command');
 
 await api.uploadDeviceFiles([fakeFile()]);
 const attachment = state.attachments[0];
@@ -169,6 +189,116 @@ for (const dictionary of [dictZh, dictEn, dictJa]) {
     systemItems.at(-1),
     formatAttachmentLimitError('attachment_file_too_large', dictionary.uiAttachments),
     'ordinary chat paste failures must use the shared localized limit formatter',
+  );
+}
+
+// Behaviorally cover cleanup's cancellation and post-commit validation-failure branches: disabling
+// cleanup's cancel_draft_file_upload with `false &&` still passes the source regex above,
+// but the real upload cleanup call below is missing.
+async function makeCleanupHarness(ingestImpl) {
+  const localState = { activeSessionId: null, attachments: [] };
+  const localInvokes = [];
+  const localApi = feature({
+    state: localState,
+    notify() {},
+    async invoke(command, args) {
+      localInvokes.push({ command, args });
+      if (command === 'ingest_draft_file_chunk') return ingestImpl(args);
+      return {};
+    },
+    bt: value => value,
+    addSystemItem() {},
+    dialogOpen: null,
+    basename: value => String(value).split(/[\\/]/).pop(),
+    isDeliverable: () => false,
+    isAbsPath: () => true,
+    sessionStates: {},
+    discardManagedAttachment() {},
+  });
+  return { localState, localInvokes, localApi };
+}
+
+const validIngestResult = args => ({
+  basename: args.filename,
+  kind: 'pdf',
+  path: `C:\\draft-attachments\\${args.uploadId}\\${args.filename}`,
+  markdown: 'test',
+  token_estimate: 1,
+  byte_size: args.total,
+  warning: null,
+});
+
+// 1) User removes the attachment during the first chunk (cancel): the first chunk is not the last
+// (commitAcknowledged=false), so only the att.cancelled branch can trigger cancel_draft_file_upload.
+{
+  let releaseFirstChunk;
+  const firstChunkGate = new Promise(resolve => { releaseFirstChunk = resolve; });
+  let markFirstChunkStarted;
+  const firstChunkStarted = new Promise(resolve => { markFirstChunkStarted = resolve; });
+  let chunkCalls = 0;
+  const h = await makeCleanupHarness(async (args) => {
+    chunkCalls += 1;
+    if (chunkCalls === 1) {
+      markFirstChunkStarted();
+      await firstChunkGate;
+    }
+    return validIngestResult(args);
+  });
+  const bigFile = {
+    name: 'big.pdf',
+    size: 300 * 1024,
+    slice: (start, end) => ({
+      async arrayBuffer() { return new Uint8Array(end - start).buffer; },
+    }),
+  };
+  const uploadDone = h.localApi.uploadDeviceFiles([bigFile]);
+  await firstChunkStarted;
+  const uploadId = h.localState.attachments[0].uploadId;
+  h.localApi.removeAttachment(h.localState.attachments[0].id);
+  releaseFirstChunk();
+  await uploadDone;
+  assert.deepEqual(
+    h.localInvokes.filter(c => c.command === 'cancel_draft_file_upload'),
+    [{ command: 'cancel_draft_file_upload', args: { uploadId } }],
+    'user cancellation during upload cleanup must invoke cancel_draft_file_upload',
+  );
+}
+
+// 2) Last chunk acknowledged (commitAcknowledged=true) but frontend validation fails: backend staging
+// is already committed, so cleanup must remove the completed directory.
+{
+  const h = await makeCleanupHarness(async () => ({ basename: null }));
+  await h.localApi.uploadDeviceFiles([fakeFile('bad.pdf')]);
+  const uploadId = h.localState.attachments[0].uploadId;
+  assert.equal(h.localState.attachments[0].status, 'error');
+  assert.deepEqual(
+    h.localInvokes.filter(c => c.command === 'cancel_draft_file_upload'),
+    [{ command: 'cancel_draft_file_upload', args: { uploadId } }],
+    'post-commit validation failure must cancel the acknowledged draft upload',
+  );
+}
+
+// 3) Clean success triggers no cleanup cancellation; on backend command failure
+// (commitAcknowledged=false, not cancelled), backend cleaned staging and frontend must not delete other completed dirs.
+{
+  const clean = await makeCleanupHarness(async args => validIngestResult(args));
+  await clean.localApi.uploadDeviceFiles([fakeFile()]);
+  assert.equal(clean.localState.attachments[0].status, 'ready');
+  assert.equal(
+    clean.localInvokes.filter(c => c.command === 'cancel_draft_file_upload').length,
+    0,
+    'clean success must not invoke cancel_draft_file_upload',
+  );
+
+  const backendFail = await makeCleanupHarness(async () => {
+    throw new Error('backend ingest failed');
+  });
+  await backendFail.localApi.uploadDeviceFiles([fakeFile()]);
+  assert.equal(backendFail.localState.attachments[0].status, 'error');
+  assert.equal(
+    backendFail.localInvokes.filter(c => c.command === 'cancel_draft_file_upload').length,
+    0,
+    'backend-rejected chunk without commit ack must not trigger frontend cancel',
   );
 }
 

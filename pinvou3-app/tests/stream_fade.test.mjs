@@ -187,9 +187,8 @@ function spanDelays(container) {
   });
 }
 
-setStreamFadePreference(true);
-// Keep callbacks and span ages on the same controlled clock without relying
-// on experimental timer APIs on the project's supported Node 22 runtime: the
+// Keep callbacks and span ages on the same controlled clock without relying on
+// experimental timer APIs on the project's supported Node 22 runtime: the
 // exact UNWRAP_MIN_AGE_MS boundary (199 must not unwrap, +1 must) can only be
 // pinned against a fake clock, not a real sleep.
 function createFadeClock() {
@@ -218,6 +217,8 @@ function createFadeClock() {
     },
   };
 }
+
+setStreamFadePreference(true);
 const clock = createFadeClock();
 try {
   // First pass is a hydration baseline: nothing wrapped, state committed.

@@ -78,6 +78,20 @@ try {
     activeId: 's2', controlsSessionId: null, controlsMode: 'plan', draftMode: null,
     handoffMode: 'yolo', prefs: null,
   }), 'yolo');
+  // Materialized session without owner controls or handoff: stale draftMode must not leak; use the global default.
+  assert.equal(resolveNativeModeValue({
+    activeId: 's2', controlsSessionId: null, controlsMode: null,
+    draftMode: 'yolo', handoffMode: null, prefs: null,
+  }), 'plan', 'existing session must use global default, never draft yolo');
+  assert.equal(resolveNativeModeValue({
+    activeId: 's2', controlsSessionId: 's1', controlsMode: 'yolo',
+    draftMode: 'yolo', handoffMode: null, prefs: { last_mode: 'auto', yolo_confirmed: true },
+  }), 'auto', 'existing session without handoff follows global last_mode, not draft');
+  // The same draftMode still takes precedence in draft state (activeId: null) per the staged-draft contract.
+  assert.equal(resolveNativeModeValue({
+    activeId: null, controlsSessionId: null, controlsMode: null,
+    draftMode: 'yolo', handoffMode: null, prefs: null,
+  }), 'yolo', 'draft session still uses staged draftMode');
   // 草稿态：无暂存 → 全局默认（首次 Plan / 跟随 last_mode）；有暂存 → 暂存优先。
   assert.equal(resolveNativeModeValue({
     activeId: null, controlsSessionId: null, controlsMode: 'plan', draftMode: null, prefs: null,
@@ -329,7 +343,7 @@ try {
   assert.match(yoloCard, /data-testid="native-yolo-confirm"/, 'yolo 确认卡渲染');
   assert.match(view, /needsYoloConfirmation\(prefs\)/, '切 yolo 前过确认门');
   assert.doesNotMatch(view, /mountedId: null, mode: 'yolo'/, '不再写死 yolo 初始 mode');
-  assert.doesNotMatch(view, /\|\| 'yolo'/, '不再有 || yolo 兜底');
+  assert.doesNotMatch(view, /\|\| 'yolo'/, '不再有 || \'yolo\' 兜底');
 
   // ── tri-mode：auto 目标永不弹一次性确认门（门只对 yolo）─────────────
   // switchNativeMode 的确认门钉在 yolo 分支上（v3.5：不再绑定 isPlan——

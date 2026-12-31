@@ -33,8 +33,7 @@ function loadFeature(fileName, state, contextOverrides) {
     addSystemItem() {},
     addChatItem() {},
     timeStr() { return ''; },
-    // eslint-disable-next-line no-unused-vars -- test stub / deferred assignment kept
-    invoke(name, args) {
+    invoke(name) {
       calls.invoke.push(name);
       if (deferreds[name] && deferreds[name].promise) return deferreds[name].promise;
       return Promise.resolve({});

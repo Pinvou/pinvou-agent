@@ -58,10 +58,6 @@ const sessionsSource = fs.readFileSync(
   path.join(__dirname, '..', 'src', 'platform', 'tauri', 'bridge', 'sessions.js'),
   'utf8',
 );
-const webBridgeSource = fs.readFileSync(
-  path.join(__dirname, '..', 'src', 'platform', 'web', 'bridge.js'),
-  'utf8',
-);
 
 function extractEnsureBlock(source) {
   const match = source.match(
@@ -297,11 +293,23 @@ test('background hydrate raising the ledger seq cannot strand an in-flight summo
     metadata: { id: 's2', message_count: 4 },
   });
   await drain();
-  pending.find((p) => p.call.command === 'get_session_pinvou_reviews').resolve([
-    { pos: 1, seq: 99, review: {} },
-  ]);
+  // 合并后 ensureSessionBufferLoaded 对 reviews 只读一次：hydrate 后、时间线
+  // 读取前的单次 loadPinvouReviewsForSession。这里只 resolve **一条**并断言
+  // 之后再无第二条 reviews 读取——旧实现 resolve 全部挂起项，会把「读了两次」
+  // 的回归静默吞掉（base 在第二次读取时即失败）。
+  const reviewsReads = pending.filter((p) => p.call.command === 'get_session_pinvou_reviews');
+  assert.strictEqual(reviewsReads.length, 1,
+    'the merged ensure must issue exactly one reviews read before the timeline read');
+  reviewsReads[0].resolve([{ pos: 1, seq: 99, review: {} }]);
   await drain();
-  pending.find((p) => p.call.command === 'get_session_timeline').resolve([]);
+  assert.strictEqual(
+    pending.filter((p) => p.call.command === 'get_session_pinvou_reviews').length,
+    1,
+    'no second reviews read may be issued after the first one resolves',
+  );
+  const timelinePending = pending.find((p) => p.call.command === 'get_session_timeline');
+  assert.ok(timelinePending, 'background hydrate must reach the timeline read');
+  timelinePending.resolve([]);
   await ensureDone;
   // 缺陷前提成立：后台抬底确实把全局账目序抬过了在途召唤的 seq——旧实现此处
   // 之后 A 永远结算不了。ticket 必须纹丝不动。
@@ -337,25 +345,160 @@ test('background hydrate raising the ledger seq cannot strand an in-flight summo
 
 // JensenChen28 审 P2 次要面（排序半边）：切换路径的抬底必须落在 saved.metadata
 // 校验之后——被拒/畸形装载不得抬账目底（web 桥曾把 raise 放在校验之前，回归
-// 过的真实形态）。行为级无法驱动两个 lane 的巨型 switchToSessionInternal（依
-// 赖面太大），按 bridge_lane_deps 的结构钉风格锁源码序：抬底调用点必须晚于
-// metadata 校验、早于提交点。
-test('switch-path highwater raise sits after the saved.metadata validation in both lanes', () => {
-  for (const [label, laneSource] of [['tauri sessions.js', sessionsSource], ['web bridge.js', webBridgeSource]]) {
-    const fnStart = laneSource.indexOf('async function switchToSessionInternal(');
-    assert.ok(fnStart >= 0, `${label}: switchToSessionInternal 未找到`);
-    const commitMark = laneSource.indexOf('才一次性提交 active/context', fnStart);
-    assert.ok(commitMark > fnStart, `${label}: 提交点注释未找到`);
-    const span = laneSource.slice(fnStart, commitMark);
-    const validateMark = span.indexOf('!saved.metadata || !saved.metadata.id');
-    const raiseMark = span.indexOf('raisePinvouSummonHighwater(pinvouReviews)');
-    assert.ok(validateMark >= 0, `${label}: saved.metadata 校验未找到`);
-    assert.ok(raiseMark >= 0, `${label}: 切换路径抬底未找到`);
-    assert.ok(
-      raiseMark > validateMark,
-      `${label}: 切换路径抬底必须落在 saved.metadata 校验之后（被拒装载不得抬账目底，JensenChen28 审 P2）`,
-    );
-  }
+// Verify behaviorally by driving each lane's real switchToSession path (each internally calls
+// its lane's switchToSessionInternal): short-circuiting the raise with `if (false)` or moving it
+// into the malformed metadata branch changes the observed seq values below and turns this red.
+const WEB_BRIDGE_DIR = path.join(__dirname, '..', 'src', 'platform', 'web');
+
+function loadTauriSwitchHarness(reviews) {
+  const root = {};
+  const sandbox = { window: root, globalThis: root, setTimeout, clearTimeout, console };
+  vm.runInNewContext(
+    `${sharedBaseSource}\n${sessionsSource}`,
+    sandbox,
+    { filename: 'tauri-switch-highwater.js' },
+  );
+  const loadById = {};
+  const state = {
+    activeSessionId: 's-other',
+    messages: [], chatItems: [], artifacts: [], queued: [],
+    sessions: [], scheduledTaskRecentRuns: [], scheduledTaskRuns: [],
+    modeState: { mode: 'yolo' }, modeDefaults: {}, modeLane: 'work', draftEpoch: 0,
+    composerDraft: '', scheduledRunContext: null, mountedCollections: [], mountedCollectionsRevision: 0,
+    busy: false, tokens: { input: 0, max: 0 }, turnTimeline: [], personaEvents: [],
+    pinvouReviews: [], pinvouSceneEvents: [], pinvouSummonSeq: 0,
+  };
+  const sessionStates = {};
+  const api = root.__PINVOU_TAURI_BRIDGE_FEATURES__.sessions({
+    state, sessionStates, notify() {}, listen: null, bt: k => k,
+    addSystemItem() {}, addChatItem() {}, timeStr: () => '',
+    invoke(name, args) {
+      if (name === 'load_session') return Promise.resolve(loadById[args.id]);
+      if (name === 'get_session_pinvou_reviews') return Promise.resolve(reviews);
+      if (name === 'get_session_timeline') return Promise.resolve([]);
+      return Promise.resolve(null);
+    },
+    runSyncOnSession: (s, fn) => fn(), resetPendingAssistant() {}, rerenderFromMessages() {},
+    syncModeState: async () => {}, syncActivePersona: async () => {}, syncMountedCollection: async () => {},
+    reconcileArtifacts() {}, loadSessionModel: async () => {}, invalidateScheduledRecentRunsForSession() {},
+    filterSessionArtifacts: l => l, scheduleShellPoll() {}, setScheduledTaskError() {},
+    userMessageDisplayText: t => t, loadMemoryOverview: async () => {}, isScheduledRunSession: () => false,
+    invalidateScheduledTaskReads() {}, applyScheduledRunViewed() {}, loadScheduledTaskRecentRuns: async () => {},
+    scheduledRunSessionOwners: {}, personaPlaceholderTitles: {}, currentDraftModeState: () => ({}),
+  });
+  return {
+    state,
+    setLoadResult: (id, saved) => { loadById[id] = saved; },
+    // End of the switchToSession delegation chain is this lane's switchToSessionInternal; cover
+    // the switchToSessionInternal entry directly as well.
+    switchDirect: (id) => api.switchToSessionInternal(id, false, 'chat'),
+    switchPublic: (id) => api.switchToSession(id),
+  };
+}
+
+function loadWebSwitchHarness(reviews) {
+  const readWeb = rel => fs.readFileSync(path.join(WEB_BRIDGE_DIR, rel), 'utf8');
+  const storage = new Map();
+  const localStorage = {
+    getItem: k => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: k => storage.delete(k),
+  };
+  const handlers = {
+    get_session_pinvou_reviews: () => reviews,
+    get_session_persona_events: () => [],
+    get_session_timeline: () => [],
+    get_session_pinvou_scene_events: () => [],
+  };
+  const invoke = async (name, args) => (handlers[name] ? handlers[name](args) : null);
+  const windowObject = {
+    PinvouWebClientStrings: {},
+    PinvouPlatform: {
+      kind: 'web', isWeb: true, capabilities: {},
+      can: () => false, canInvoke: () => false, areInvokeCapabilitiesReady: () => true,
+    },
+    __TAURI__: {
+      core: { invoke, invokeWithRequestId: invoke },
+      event: { listen: async () => () => {} },
+      dialog: { open: async () => null },
+    },
+    location: { search: '', href: 'https://example.test/pinvou3/remote/' },
+    localStorage,
+    crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000000' },
+    performance: { now: () => 0 },
+    atob: v => Buffer.from(String(v), 'base64').toString('binary'),
+    btoa: v => Buffer.from(String(v), 'binary').toString('base64'),
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
+    setTimeout, clearTimeout,
+  };
+  const context = vm.createContext({
+    window: windowObject,
+    document: {
+      readyState: 'loading',
+      addEventListener() {},
+      createElement: () => ({ click() {}, remove() {}, style: {}, setAttribute() {} }),
+      body: { appendChild() {} },
+    },
+    navigator: { mediaDevices: null },
+    localStorage,
+    console: { warn() {}, error() {}, log() {} },
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    structuredClone, URL, URLSearchParams, Blob, Uint8Array, ArrayBuffer, TextEncoder, TextDecoder,
+  });
+  const sharedMessages = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'shared', 'bridge-messages.js'),
+    'utf8',
+  );
+  vm.runInContext(sharedBaseSource, context, { filename: 'shared/bridge-shared-helpers.js' });
+  vm.runInContext(sharedMessages, context, { filename: 'shared/bridge-messages.js' });
+  vm.runInContext(readWeb('bridge.js'), context, { filename: 'platform/web/bridge.js' });
+  const flat = windowObject.TauriBridge;
+  vm.runInContext(readWeb('bridge/domain-adapter.js'), context, { filename: 'platform/web/bridge/domain-adapter.js' });
+  const api = windowObject.TauriBridge;
+  const loadMap = {};
+  handlers.web_access_load_session_chunk = (req) => {
+    const payload = loadMap[req && req.id];
+    const bytes = Buffer.from(JSON.stringify(payload), 'utf8');
+    return {
+      offset: 0, total: bytes.length, download_id: 'dl-switch-test',
+      data_base64: bytes.toString('base64'), eof: true,
+    };
+  };
+  return {
+    flat,
+    setLoadMap(map) { Object.assign(loadMap, map); },
+    switchPublic: id => api.sessions.switchToSession(id),
+  };
+}
+
+test('switch-path highwater raises pinvouSummonSeq to sidecar seq 99 only on accepted switch in both lanes', async () => {
+  const reviews = [{ pos: 1, seq: 99, review: {} }];
+
+  // tauri lane: drive switchToSessionInternal directly, and cross-check via public switchToSession.
+  const tauri = loadTauriSwitchHarness(reviews);
+  tauri.setLoadResult('tauri-invalid', { metadata: null, messages: [] });
+  assert.strictEqual(await tauri.switchDirect('tauri-invalid'), false,
+    'tauri: malformed saved.metadata switch must be rejected');
+  assert.strictEqual(tauri.state.pinvouSummonSeq, 0,
+    'tauri: rejected malformed load must not raise highwater even though sidecar holds seq 99');
+  tauri.setLoadResult('tauri-valid', { metadata: { id: 'tauri-valid' }, messages: [], artifacts: [] });
+  assert.strictEqual(await tauri.switchPublic('tauri-valid'), true);
+  assert.strictEqual(tauri.state.pinvouSummonSeq, 99,
+    'tauri: accepted switch must raise highwater to sidecar seq 99');
+
+  // web lane: load full bridge in vm and drive public switchToSession (via lane switchToSessionInternal).
+  const web = loadWebSwitchHarness(reviews);
+  web.setLoadMap({
+    'web-invalid': { metadata: null, messages: [] },
+    'web-valid': { metadata: { id: 'web-valid' }, messages: [], artifacts: [] },
+  });
+  assert.strictEqual(await web.switchPublic('web-invalid'), false,
+    'web: malformed saved.metadata switch must be rejected');
+  assert.strictEqual(web.flat.getState().pinvouSummonSeq || 0, 0,
+    'web: rejected malformed load must not raise highwater even though sidecar holds seq 99');
+  assert.strictEqual(await web.switchPublic('web-valid'), true);
+  assert.strictEqual(web.flat.getState().pinvouSummonSeq, 99,
+    'web: accepted switch must raise highwater to sidecar seq 99');
 });
 
 test('review save chain serializes: later records queue behind pending saves (r5 m6)', async () => {
@@ -435,11 +578,11 @@ test('persistPinvouReviews rides the same chain behind a pending settle save', a
   await persisted; // returns the chain tail — must resolve, not hang
 });
 
-test('chained saves keep the sid captured at record time', async () => {
+test('chained saves keep the sid captured at record time and survive a rejected write', async () => {
   const log = [];
   const { invoke, pending } = makeDeferredInvoke(log);
   const state = { activeSessionId: 's1', messages: [{}], pinvouReviews: [] };
-  const sandbox = { invoke, state, notify: () => {}, console };
+  const sandbox = { invoke, state, notify: () => {}, console: { warn: () => {} } };
   vm.runInNewContext(
     `${extractSaveChainBlock(sharedBaseSource)}\nthis.__record = recordPinvouReview;`,
     sandbox,
@@ -449,16 +592,54 @@ test('chained saves keep the sid captured at record time', async () => {
   sandbox.__record({ verdict: 'fail', issues: [] }, 1);
   await drain();
   assert.strictEqual(log.length, 1, 'settle save started');
-  // Session switches while save #1 is pending: the queued write must still
-  // target the session the entry belongs to.
+  // Queue save #2 BEFORE switching sessions and before save #1 settles:
+  // both writes must carry s1 even when their .then callback runs after the
+  // active session changed (catches lazy state.activeSessionId reads).
+  sandbox.__record({ verdict: 'pass', issues: [] }, 2);
   state.activeSessionId = 's2';
-  pending[0].resolve(null);
+  // Reject save #1: without the chain's .catch recovery, save #2 would never run.
+  pending[0].reject(new Error('injected first write failure'));
   await drain();
+  assert.strictEqual(log.length, 2, 'a rejected save must not break the chain for the queued save');
   assert.strictEqual(
     log[0].payload.sessionId,
     's1',
     'sid is captured synchronously at record time — no cross-session snapshot contamination',
   );
+  assert.strictEqual(
+    log[1].payload.sessionId,
+    's1',
+    'queued second write also keeps the session captured at enqueue time',
+  );
+  assert.strictEqual(log[1].payload.reviews.length, 2, 'second snapshot carries both entries');
+  pending[1].resolve(null);
+  await drain();
+});
+
+test('persistPinvouReviews queued before a session switch survives a rejected write ahead of it', async () => {
+  const log = [];
+  const { invoke, pending } = makeDeferredInvoke(log);
+  const state = { activeSessionId: 's1', messages: [{}], pinvouReviews: [] };
+  const sandbox = { invoke, state, notify: () => {}, console: { warn: () => {} } };
+  vm.runInNewContext(
+    `${extractSaveChainBlock(sharedBaseSource)}\n` +
+      'this.__record = recordPinvouReview;\nthis.__persist = persistPinvouReviews;',
+    sandbox,
+    { filename: 'pinvou-persist-chain-sid.js' },
+  );
+
+  sandbox.__record({ verdict: 'fail', issues: [{ text: 'A' }] }, 1);
+  await drain();
+  assert.strictEqual(log.length, 1, 'settle save started');
+  const persisted = sandbox.__persist();
+  state.activeSessionId = 's2';
+  pending[0].reject(new Error('injected settle write failure'));
+  await drain();
+  assert.strictEqual(log.length, 2, 'persistPinvouReviews still runs after the preceding save rejects');
+  assert.strictEqual(log[1].payload.sessionId, 's1', 'persistPinvouReviews captured sid at enqueue time');
+  assert.strictEqual(log[1].payload.reviews.length, 1);
+  pending[1].resolve(null);
+  await persisted;
 });
 
 // r7 审 m3：settle 门本身此前零自动化覆盖（JS-only 行为，仅注释守护）——重构
