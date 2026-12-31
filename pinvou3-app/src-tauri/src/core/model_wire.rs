@@ -285,7 +285,13 @@ pub(crate) fn chat_token_limit_field_for_base_url(base_url: &str, model: &str) -
 /// aux-only divergence disclosed here and in the module header; unifying the
 /// aux lanes onto the foundation passthrough shape is a follow-up. The gpt-*
 /// half of the retired claim was passthrough for a different reason: the
-/// whole `Openai` provider sits in the same passthrough set.
+/// whole `Openai` provider sits in the same passthrough set. Scope since the
+/// round-16 review: the folds produce DIRECT platform ids (`kimi-k3` et al.,
+/// which the foundation route facts pair with `api.moonshot.ai|cn` only), so
+/// they apply on the direct platform routes alone - the Coding Plan
+/// membership routes (`api.kimi.com|ai/coding/v1`) take the engine shape
+/// instead and pass the configured id through verbatim, keeping every aux
+/// lane (image probe, review, memory) on the same model ordinary chat sends.
 ///
 /// **Mirrored arms (engine-verbatim)**: Zai/Minimax/Mimo family tables; the
 /// DeepSeek direct gates (Deepseek/DeepseekCN/DeepseekAnthropic: retired
@@ -368,22 +374,43 @@ pub(crate) fn canonical_wire_model(api: ApiProvider, base_url: &str, model: &str
             "glm-5-turbo" | "glm-5turbo" | "zai-glm-5-turbo" => Some("GLM-5-Turbo"),
             _ => None,
         },
-        ApiProvider::Moonshot => match normalized.as_str() {
-            // Rows mirror foundation `canonical_moonshot_model_id`: only the
-            // legacy aliases map; kimi-k3 / K3.1 ids (and `[1m]` declaration
-            // spellings, rejected by the validator) pass through verbatim.
-            // The engine never applies that fn to Moonshot routes
-            // (`provider_passes_model_through` short-circuits first), so this
-            // arm is the deliberate aux-only policy documented above.
-            "kimi" | "kimi-k2" | "kimi-code" => Some("kimi-k3"),
-            "kimi-k2.7"
-            | "kimi-k2-7"
-            | "kimi-k2.7-code"
-            | "kimi-k2-7-code"
-            | "moonshot-kimi-k2.7-code" => Some("kimi-k2.7-code"),
-            "kimi-k2.6" | "kimi-k2-6" | "moonshot-kimi-k2.6" => Some("kimi-k2.6"),
-            _ => None,
-        },
+        ApiProvider::Moonshot => {
+            // Round-16 review P2: the legacy-alias folds produce DIRECT
+            // platform ids (`kimi-k3`, `kimi-k2.6`, `kimi-k2.7-code` — the
+            // foundation route facts pair them with `api.moonshot.ai|cn`);
+            // the Coding Plan membership routes (`api.kimi.com|ai/coding/v1`)
+            // serve their own plan ids, and ordinary chat sends the
+            // configured id verbatim there (`provider_passes_model_through`
+            // short-circuits). Folding `kimi-code` to `kimi-k3` on a
+            // membership route made the image probe (and every other aux
+            // lane) test a different model than the one chat sends, with a
+            // request pairing the foundation itself rejects. Membership
+            // routes therefore keep the aux pass-through: the configured id
+            // reaches the wire exactly as chat sends it; the folds stay a
+            // direct-route policy.
+            if is_exact_kimi_code_route(base_url) {
+                None
+            } else {
+                match normalized.as_str() {
+                    // Rows mirror foundation `canonical_moonshot_model_id`:
+                    // only the legacy aliases map; kimi-k3 / K3.1 ids (and
+                    // `[1m]` declaration spellings, rejected by the
+                    // validator) pass through verbatim. The engine never
+                    // applies that fn to Moonshot routes
+                    // (`provider_passes_model_through` short-circuits
+                    // first), so this arm is the deliberate aux-only policy
+                    // documented above.
+                    "kimi" | "kimi-k2" | "kimi-code" => Some("kimi-k3"),
+                    "kimi-k2.7"
+                    | "kimi-k2-7"
+                    | "kimi-k2.7-code"
+                    | "kimi-k2-7-code"
+                    | "moonshot-kimi-k2.7-code" => Some("kimi-k2.7-code"),
+                    "kimi-k2.6" | "kimi-k2-6" | "moonshot-kimi-k2.6" => Some("kimi-k2.6"),
+                    _ => None,
+                }
+            }
+        }
         ApiProvider::Minimax | ApiProvider::MinimaxAnthropic => match normalized.as_str() {
             "minimax" | "minimax-m3" | "minimax-m-3" | "minimax-m-3-thinking" => Some("MiniMax-M3"),
             "minimax-m2.7" | "minimax-m2-7" | "minimax-m-2.7" | "minimax-m-2-7" => {
@@ -712,6 +739,62 @@ pub(crate) fn apply_exact_kimi_low_effort_for_base_url(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Review round-16 P2: the Coding Plan membership routes serve their own
+    /// plan ids, and ordinary chat sends the configured id verbatim there
+    /// (engine `provider_passes_model_through`). The legacy-alias folds
+    /// produce DIRECT platform ids (`kimi-k3` et al.) that the foundation's
+    /// own route facts reject for membership — folding `kimi-code` to
+    /// `kimi-k3` made the image probe test a different model from the
+    /// selected Coding Plan model with a request pairing the foundation
+    /// itself rejects. Both membership domains (and their exact-route
+    /// spellings) must keep the configured id verbatim; the direct platform
+    /// routes keep the folds; the loose version-less membership superset
+    /// (`https://api.kimi.com/coding`, no exact route) keeps the historical
+    /// folds.
+    #[test]
+    fn membership_coding_plan_routes_keep_the_configured_model_id_verbatim() {
+        for base in [
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.ai/coding/v1",
+        ] {
+            assert_eq!(
+                canonical_wire_model(ApiProvider::Moonshot, base, "kimi-code"),
+                "kimi-code",
+                "{base}: kimi-code is the plan selector ordinary chat sends"
+            );
+            assert_eq!(
+                canonical_wire_model(ApiProvider::Moonshot, base, "kimi"),
+                "kimi",
+                "{base}: the direct kimi-k3 replacement is not a membership id"
+            );
+            assert_eq!(
+                canonical_wire_model_for_base_url(base, "kimi-k2-6"),
+                "kimi-k2-6",
+                "{base}: every aux lane rides the same verbatim selector"
+            );
+        }
+        // Trailing-slash membership spelling stays exact.
+        assert_eq!(
+            canonical_wire_model_for_base_url("https://api.kimi.com/coding/v1/", "kimi-code"),
+            "kimi-code"
+        );
+        // Direct platform routes keep the retired-alias folds.
+        assert_eq!(
+            canonical_wire_model_for_base_url("https://api.moonshot.cn/v1", "kimi-code"),
+            "kimi-k3"
+        );
+        assert_eq!(
+            canonical_wire_model_for_base_url("https://api.moonshot.ai", "kimi"),
+            "kimi-k3"
+        );
+        // The loose version-less membership shape is not an exact route: it
+        // keeps the historical folds (unchanged behavior).
+        assert_eq!(
+            canonical_wire_model_for_base_url("https://api.kimi.com/coding", "kimi"),
+            "kimi-k3"
+        );
+    }
 
     /// Aux-only policy pin: the engine passes the whole Moonshot provider
     /// through verbatim (`provider_passes_model_through` short-circuits

@@ -2911,6 +2911,40 @@ mod tests {
         assert!(url.len() > "data:image/png;base64,".len() + 100);
     }
 
+    /// Review round-16 P2: the image probe must test the SAME model the
+    /// selected Coding Plan model's ordinary chat sends. The membership
+    /// routes (`api.kimi.com|ai/coding/v1` — both Coding Plan domains) keep
+    /// the configured id verbatim in the probe payload; folding `kimi-code`
+    /// to the direct-platform id `kimi-k3` there tested a different model
+    /// with a route+model pairing the foundation's own facts reject.
+    #[test]
+    fn image_capability_payload_keeps_the_configured_id_on_membership_routes() {
+        for base_url in [
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.ai/coding/v1",
+        ] {
+            let payload = image_capability_test_payload("kimi-code", base_url);
+            assert_eq!(
+                payload.get("model").and_then(|m| m.as_str()),
+                Some("kimi-code"),
+                "{base_url}: the probe must dial the configured Coding Plan selector"
+            );
+            let payload = image_capability_test_payload("k3.1-pro", base_url);
+            assert_eq!(
+                payload.get("model").and_then(|m| m.as_str()),
+                Some("k3.1-pro"),
+                "{base_url}: membership plan ids pass through untouched"
+            );
+        }
+        // The direct platform route keeps the legacy-alias fold (the probe
+        // and chat agree on `kimi-k3` there).
+        let payload = image_capability_test_payload("kimi-code", "https://api.moonshot.cn/v1");
+        assert_eq!(
+            payload.get("model").and_then(|m| m.as_str()),
+            Some("kimi-k3")
+        );
+    }
+
     #[test]
     fn image_capability_payload_thinking_only_for_always_thinking_models() {
         // 非 Moonshot always-thinking 模型:不注入 thinking,max_tokens 保持 64。
