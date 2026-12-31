@@ -44,6 +44,7 @@ import {
   parseHostResponseEnvelope,
   PERSISTED_BROWSER_LAST_ERROR_CODES,
   remapCancellationNotification,
+  restoreAsyncProtocolStdout,
   routeToolCallToPage,
   runLeasedHostDispatch,
   runVisiblePageOperation,
@@ -54,9 +55,11 @@ test('ordered writable queue preserves protocol order across backpressure', asyn
   class ControlledWritable extends EventEmitter {
     chunks = [];
 
-    write(chunk) {
+    write(chunk, callback) {
       this.chunks.push(chunk);
-      return this.chunks.length !== 1;
+      if (this.chunks.length === 1) return false;
+      callback?.();
+      return true;
     }
   }
 
@@ -71,6 +74,77 @@ test('ordered writable queue preserves protocol order across backpressure', asyn
   await Promise.all([first, second]);
   await queue.flush();
   assert.deepEqual(stream.chunks, ['first\n', 'second\n']);
+});
+
+test('ordered writable queue flush waits for write completion even when write reports accepted', async () => {
+  // A stream can accept a chunk into its internal/libuv buffer and return true
+  // before the bytes reach the descriptor; process.exit() would then truncate
+  // the tail. flush() must wait for the write callback, not the return value.
+  class BufferedWritable extends EventEmitter {
+    chunks = [];
+    callbacks = [];
+
+    write(chunk, callback) {
+      this.chunks.push(chunk);
+      this.callbacks.push(callback);
+      return true;
+    }
+  }
+
+  const stream = new BufferedWritable();
+  const queue = createOrderedWritableQueue(stream);
+  let flushed = false;
+  const pending = queue.write('line\n');
+  const flushing = queue.flush().then(() => { flushed = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stream.callbacks.length, 1);
+  assert.equal(flushed, false, 'flush must wait until the write callback confirms delivery');
+  stream.callbacks[0]();
+  await pending;
+  await flushing;
+  assert.equal(flushed, true);
+});
+
+test('restoreAsyncProtocolStdout restores async writes only for Node sync stdio overrides', () => {
+  const normalStdout = { writable: true };
+  assert.equal(restoreAsyncProtocolStdout(normalStdout), false);
+
+  const blockingCalls = [];
+  const syncStdout = {
+    _write: () => {},
+    _writev: null,
+    _handle: {
+      setBlocking(value) {
+        blockingCalls.push(value);
+        return 0;
+      },
+    },
+  };
+  assert.equal(restoreAsyncProtocolStdout(syncStdout), true);
+  assert.equal(Object.hasOwn(syncStdout, '_write'), false);
+  assert.equal(Object.hasOwn(syncStdout, '_writev'), false);
+  assert.deepEqual(blockingCalls, [false]);
+
+  let untouchedHandleCalled = false;
+  const pipeStdout = {
+    _handle: {
+      setBlocking() {
+        untouchedHandleCalled = true;
+        return 0;
+      },
+    },
+  };
+  assert.equal(restoreAsyncProtocolStdout(pipeStdout), false);
+  assert.equal(untouchedHandleCalled, false);
+
+  const refusedStdout = {
+    _write: () => {},
+    _writev: null,
+    _handle: { setBlocking: () => -1 },
+  };
+  assert.equal(restoreAsyncProtocolStdout(refusedStdout), false);
+  assert.equal(Object.hasOwn(refusedStdout, '_write'), true);
+  assert.equal(Object.hasOwn(refusedStdout, '_writev'), true);
 });
 
 test('ordered writable queue flush drains writes appended while awaiting', async () => {
@@ -142,8 +216,9 @@ test('ordered writable queue permits one oversized active response', async () =>
   class AcceptingWritable extends EventEmitter {
     chunks = [];
 
-    write(chunk) {
+    write(chunk, callback) {
       this.chunks.push(chunk);
+      callback?.();
       return true;
     }
   }

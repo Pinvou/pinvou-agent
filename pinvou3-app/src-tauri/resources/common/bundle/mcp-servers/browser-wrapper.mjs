@@ -84,6 +84,7 @@ import {
   parseHostResponseEnvelope,
   PERSISTED_BROWSER_LAST_ERROR_CODES,
   remapCancellationNotification,
+  restoreAsyncProtocolStdout,
   routeToolCallToPage,
   runLeasedHostDispatch,
   runVisiblePageOperation,
@@ -762,6 +763,8 @@ let shutdownPromise = null;
 let queuedIdsAtShutdownStart = new Set();
 const WRAPPER_SHUTTING_DOWN_ERROR =
   'browser/wrapper-shutting-down: browser wrapper is shutting down';
+
+restoreAsyncProtocolStdout(process.stdout);
 
 const protocolOutput = createOrderedWritableQueue(process.stdout, {
   onError(error) {
@@ -2650,13 +2653,19 @@ function gracefulShutdown(
     let rejectedQueuedRequests = 0;
     let drainGiveUp = null;
     // Post-shutdown stdin arrivals reusing one of these ids are answered by
-    // this pass (or stay abandoned in cancel flavor), never twice.
-    queuedIdsAtShutdownStart = new Set(
-      [...queuedManagedProxyRequests].map((queuedRequest) => queuedRequest.id),
-    );
+    // this pass (or stay abandoned in cancel flavor), never twice. Mark every
+    // queued request rejected up front, before the first yield: an active
+    // operation can settle while the pass is paced-draining, and its proxyQueue
+    // continuation must short-circuit instead of deleting the entry and
+    // answering it directly (unpaced, racing the pass and potentially tripping
+    // the backlog cap or breaking abandonment accounting).
+    queuedIdsAtShutdownStart = new Set();
+    for (const queuedRequest of queuedManagedProxyRequests) {
+      queuedIdsAtShutdownStart.add(queuedRequest.id);
+      queuedRequest.rejected = true;
+    }
     rejectionLoop:
     for (const queuedRequest of queuedManagedProxyRequests) {
-      queuedRequest.rejected = true;
       if (
         !cancelledProxyRequestIds.has(queuedRequest.id)
         && !respondedRejectionIds.has(queuedRequest.id)

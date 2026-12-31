@@ -209,6 +209,37 @@ export function createBoundedLineBacklog({
 }
 
 /**
+ * Node installs a synchronous blocking write path for stdout/stderr pipes on
+ * Windows (`makeSyncWrite`, with the pipe handle also marked blocking). A peer
+ * that stops reading would then freeze the process inside stdout.write(),
+ * defeating drain pacing, quiet-window abandonment, and the bounded final
+ * flush. Restore the asynchronous Socket write path and clear the handle
+ * blocking flag when those sync stdio overrides are detected; libuv queues
+ * writes for both overlapped and non-overlapped Windows pipes without blocking
+ * the event loop, and the ordered queue already paces and bounds every chunk.
+ * Non-Windows and TTY/file streams don't carry those overrides and are
+ * returned untouched.
+ */
+export function restoreAsyncProtocolStdout(stdout) {
+  if (!stdout || typeof stdout !== 'object') return false;
+  const usesSyncStdioWrite = Object.hasOwn(stdout, '_write')
+    && Object.hasOwn(stdout, '_writev')
+    && stdout._writev === null;
+  if (!usesSyncStdioWrite) return false;
+  const handle = stdout._handle;
+  if (!handle || typeof handle.setBlocking !== 'function') return false;
+  try {
+    if (handle.setBlocking(false)) return false;
+    delete stdout._write;
+    delete stdout._writev;
+    return true;
+  } catch {
+    // Keep Node's default write mode if the handle refuses the switch.
+    return false;
+  }
+}
+
+/**
  * Serialize writes to a Node writable stream without allowing queued backlog
  * to grow without bound. One active response may exceed the backlog limit
  * because valid DOM/evaluate JSON-RPC results can be large; later responses are
@@ -280,11 +311,21 @@ export function createOrderedWritableQueue(
 
     activeWriteFailure = fail;
     try {
-      const accepted = stream.write(String(chunk));
-      if (settled) return;
-      if (accepted) {
+      // Completion is tied to the write callback (or drain when the stream
+      // signals backpressure): a `write()` that returns true can still have
+      // its bytes buffered in libuv, so resolving eagerly would let
+      // `process.exit()` drop the tail of the output. Awaiting the callback
+      // guarantees the chunk reached the underlying descriptor before the
+      // queue's next write or `flush()` resolves.
+      const accepted = stream.write(String(chunk), (error) => {
+        if (error) {
+          recordFailure(error);
+          return;
+        }
         finish();
-      } else {
+      });
+      if (settled) return;
+      if (!accepted) {
         waitingForDrain = true;
         stream.once('drain', onDrain);
       }

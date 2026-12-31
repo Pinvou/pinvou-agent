@@ -196,14 +196,55 @@ function startSlowPeerReader(wrapper) {
       closed,
     };
   }
-  // win32 cannot pass fds between processes: pace the read in-process. The
-  // interval plus tiny per-tick work makes multi-hundred-ms stalls unlikely.
-  // An unconditional read() also pulls newly arrived bytes into the buffer.
+  // win32 cannot pass fds between processes: pace the read in-process. Keep
+  // draining the readable until EOF after the wrapper closes: stopping the
+  // pacer as soon as the child exit is observed would drop buffered bytes and
+  // cut the final NDJSON line in half.
+  let stopped = false;
+  let resolveClosed;
+  const closed = new Promise((resolve) => { resolveClosed = resolve; });
+  const drainRemaining = () => {
+    let chunk;
+    while ((chunk = wrapper.child.stdout.read()) !== null) chunks.push(chunk);
+  };
+  const finish = () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(pacer);
+    drainRemaining();
+    resolveClosed();
+  };
   const pacer = setInterval(() => {
     const chunk = wrapper.child.stdout.read(16 * 1024);
     if (chunk) chunks.push(chunk);
   }, 5);
-  return { chunks, stop: () => clearInterval(pacer), closed: Promise.resolve() };
+  wrapper.child.stdout.once('end', finish);
+  wrapper.child.stdout.once('close', finish);
+  wrapper.child.once('close', () => {
+    const poll = () => {
+      const chunk = wrapper.child.stdout.read();
+      if (chunk) {
+        chunks.push(chunk);
+        setImmediate(poll);
+        return;
+      }
+      if (wrapper.child.stdout.readableEnded || wrapper.child.stdout.destroyed) {
+        finish();
+      } else {
+        setImmediate(poll);
+      }
+    };
+    poll();
+  });
+  return {
+    chunks,
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(pacer);
+    },
+    closed,
+  };
 }
 
 const CATALOG = {
@@ -1553,39 +1594,6 @@ test('first-batch protocol failure during shutdown runs exactly one pass via the
     });
     assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
 
-    // Measure the exact wire size of one big_payload response while stdout is
-    // still draining, then pause the peer and enqueue enough of them to bring
-    // protocolOutput's queued backlog just under its 1MB cap.
-    writeFileSync(fixture.modePath, JSON.stringify({ bigPayload: 'P'.repeat(20_000) }));
-    const probe = await wrapper.requestOnce('big-probe', 'tools/call', {
-      name: 'big_payload',
-      arguments: {},
-    });
-    assert.equal(probe.error, undefined, `probe failed: ${JSON.stringify(probe.error)}`);
-    const responseWireBytes = JSON.stringify(probe).length + 1;
-    const floodCount = Math.floor(1_128_000 / responseWireBytes);
-    assert.ok(floodCount >= 8, `unexpectedly large big_payload response: ${responseWireBytes} bytes`);
-
-    wrapper.child.stdout.removeAllListeners('data');
-    wrapper.child.stdout.pause();
-
-    const bigFlood = [];
-    for (let i = 0; i < floodCount; i += 1) {
-      bigFlood.push({
-        jsonrpc: '2.0',
-        id: `big-${i}`,
-        method: 'tools/call',
-        params: { name: 'big_payload', arguments: {} },
-      });
-    }
-    wrapper.sendBatch(bigFlood);
-    await waitUntil(
-      () => readAudit(fixture.auditPath)
-        .filter((entry) => entry.kind === 'tool' && entry.name === 'big_payload').length >= floodCount,
-      () => `fake upstream never answered ${floodCount} big_payload calls; stderr: ${wrapper.stderrText().slice(-1000)}`,
-      15_000,
-    );
-
     host.state.deferBeginOperation = true;
     wrapper.request('cap-blocker', 'tools/call', {
       name: 'click',
@@ -1597,18 +1605,30 @@ test('first-batch protocol failure during shutdown runs exactly one pass via the
       5_000,
     );
 
-    // Two queued shutdown rejections behind the blocker. The first one is a
-    // ~200KB id: with the backlog parked just under the cap, that first
-    // respondError trips the 1MB queued-backlog cap SYNCHRONOUSLY inside the
-    // shutdown body's first batch, and onError re-enters gracefulShutdown
-    // before the body's first await. The barrier published before the pass
-    // must absorb that re-entry: exactly one shutdown-pass-started line.
-    const bigId = `cap-trip-${'q'.repeat(200_000)}`;
+    // Two queued shutdown rejections behind the blocker, constructed so the
+    // first batch trips the 1MB queued-backlog cap SYNCHRONOUSLY regardless of
+    // timing or OS pipe-buffer size. The first rejection is bigger than any
+    // pipe buffer, so while the peer is paused its write stays pending as the
+    // active chunk; the second rejection is larger than the 1MB cap by itself,
+    // so enqueueing it behind that pending write exceeds `maxPendingBytes`
+    // even with zero other queued bytes. onError then re-enters
+    // gracefulShutdown before the shutdown body's first await; the barrier
+    // published before the pass must absorb that re-entry: exactly one
+    // shutdown-pass-started line.
+    const primerId = `cap-primer-${'p'.repeat(250_000)}`;
+    const bigId = `cap-trip-${'q'.repeat(1_200_000)}`;
     wrapper.sendBatch([
+      { jsonrpc: '2.0', id: primerId, method: 'tools/call', params: { name: 'click', arguments: { uid: 'cap-primer' } } },
       { jsonrpc: '2.0', id: bigId, method: 'tools/call', params: { name: 'click', arguments: { uid: 'cap-big' } } },
-      { jsonrpc: '2.0', id: 'cap-queued-2', method: 'tools/call', params: { name: 'click', arguments: { uid: 'cap-two' } } },
     ]);
-    await sleep(150);
+    // tools/list bypasses the proxy queue and answers straight from the
+    // catalog while stdout is still draining, so its response proves both
+    // huge rejection lines were parsed and queued before the peer pauses.
+    const sentinel = await wrapper.requestOnce('cap-sentinel', 'tools/list', {});
+    assert.ok(sentinel.result, `cap sentinel failed: ${JSON.stringify(sentinel.error)}`);
+
+    wrapper.child.stdout.removeAllListeners('data');
+    wrapper.child.stdout.pause();
 
     triggerUpstreamExit(fixture, 7);
     await waitUntil(
