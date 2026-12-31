@@ -346,23 +346,30 @@
     if (window.PinvouBridgeShared && typeof window.PinvouBridgeShared.foregroundRecoveryTurnId === "function") {
       return window.PinvouBridgeShared.foregroundRecoveryTurnId(state, null);
     }
-    if (state.activeTurnTimelineId) return String(state.activeTurnTimelineId);
-    if (!Array.isArray(state.turnTimeline)) return null;
-    // Standalone fallback matching foregroundRecoveryTurnId: last user_start
-    // that has no assistant_done yet (completed turns never own a new wait).
+    // Standalone fallback mirroring foregroundRecoveryTurnId (bridge-shared-helpers.js)
+    // line for line — degraded boots (shared base absent) must resolve the SAME
+    // owning turn id as production, including its null outcomes: the scan
+    // selects the latest user_start that has no assistant_done yet (completed
+    // turns never own a new wait) with NO turn_id truthiness check, so an
+    // id-less latest start selects itself and yields null — it does NOT fall
+    // through to an earlier id-carrying start. A set activeTurnTimelineId
+    // still wins over the scan, exactly like the shared tail.
+    if (!state) return null;
+    const events = Array.isArray(state.turnTimeline) ? state.turnTimeline : [];
     const completedTurns = Object.create(null);
-    for (let tc = 0; tc < state.turnTimeline.length; tc++) {
-      const doneEvent = state.turnTimeline[tc];
-      if (doneEvent && doneEvent.event === "assistant_done") completedTurns[doneEvent.turn_id] = true;
-    }
-    for (let ti = state.turnTimeline.length - 1; ti >= 0; ti--) {
-      const timelineEvent = state.turnTimeline[ti];
-      if (timelineEvent && timelineEvent.event === "user_start" && timelineEvent.turn_id
-          && !completedTurns[timelineEvent.turn_id]) {
-        return String(timelineEvent.turn_id);
+    events.forEach(function (event) {
+      if (event && event.event === "assistant_done") completedTurns[event.turn_id] = true;
+    });
+    let start = null;
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index];
+      if (event && event.event === "user_start" && !completedTurns[event.turn_id]) {
+        start = event;
+        break;
       }
     }
-    return null;
+    const turnId = state.activeTurnTimelineId || (start && start.turn_id);
+    return turnId ? String(turnId) : null;
   }
 
   window.PinvouBridgeMessages = Object.freeze({
