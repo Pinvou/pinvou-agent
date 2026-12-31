@@ -199,7 +199,10 @@ function startSlowPeerReader(wrapper) {
   // win32 cannot pass fds between processes: pace the read in-process. Keep
   // draining the readable until EOF after the wrapper closes: stopping the
   // pacer as soon as the child exit is observed would drop buffered bytes and
-  // cut the final NDJSON line in half.
+  // cut the final NDJSON line in half. Node's ChildProcess flushes an unused
+  // stdio pipe on exit by calling stream.resume(); with no 'data' listener
+  // that resumes straight into the void and discards whatever the paused
+  // pacer has not consumed yet, so attach a sink before that nextTick flush.
   let stopped = false;
   let resolveClosed;
   const closed = new Promise((resolve) => { resolveClosed = resolve; });
@@ -220,8 +223,13 @@ function startSlowPeerReader(wrapper) {
   }, 5);
   wrapper.child.stdout.once('end', finish);
   wrapper.child.stdout.once('close', finish);
+  wrapper.child.once('exit', () => {
+    const sink = (chunk) => chunks.push(chunk);
+    wrapper.child.stdout.on('data', sink);
+  });
   wrapper.child.once('close', () => {
     const poll = () => {
+      if (stopped) return;
       const chunk = wrapper.child.stdout.read();
       if (chunk) {
         chunks.push(chunk);
