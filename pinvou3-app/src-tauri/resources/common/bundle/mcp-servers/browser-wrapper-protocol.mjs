@@ -378,6 +378,9 @@ export function createOrderedWritableQueue(
     get failure() {
       return failure;
     },
+    get maxPendingBytes() {
+      return maxPendingBytes;
+    },
     get pendingBytes() {
       return activeBytes + queuedBytes;
     },

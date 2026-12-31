@@ -418,6 +418,7 @@ function createFakeHost(fixture) {
     generation: 0,
     deferBeginOperation: false,
     deferredBegins: [],
+    receivedOperations: [],
     failure: null,
   };
 
@@ -458,6 +459,7 @@ function createFakeHost(fixture) {
           continue;
         }
         const request = JSON.parse(raw);
+        state.receivedOperations.push(request.operation);
         if (request.operation === 'begin_agent_operation' && state.deferBeginOperation) {
           if (state.deferredBegins.some((entry) => entry.request_id === request.request_id)) {
             continue;
@@ -513,9 +515,9 @@ function createFakeHost(fixture) {
 
   return {
     state,
-    releaseDeferredBegins() {
+    releaseDeferredBegins(outcome = { ok: false, error: 'browser/agent-operation-aborted' }) {
       for (const request of state.deferredBegins.splice(0)) {
-        respond(request, { ok: false, error: 'browser/agent-operation-aborted' });
+        respond(request, outcome);
       }
     },
     close() {
@@ -796,6 +798,110 @@ test('non-cancel shutdown rejects queued managed requests (id 0 and string ids) 
       .map((entry) => entry.args?.uid);
     assert.deepEqual(clicks, [], 'queued and unreached pre-dispatch work must never reach upstream');
     assertNoLifecycleDiagnostics(wrapper);
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    await safeCleanup(() => {
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
+  }
+});
+
+test('upstream exit during a delayed successful begin still settles the active dispatch and exits bounded', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+  let bodyError = null;
+
+  try {
+    wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+    await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'delayed-success-shutdown-test', version: '0' },
+    });
+    wrapper.notify('notifications/initialized');
+    const warmUp = await wrapper.requestOnce('warmup-pages', 'tools/call', {
+      name: 'list_pages',
+      arguments: {},
+    });
+    assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
+
+    host.state.deferBeginOperation = true;
+    wrapper.request('success-blocker', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'success-blocker' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `active click did not block in begin_agent_operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    // The upstream child exits first while stdin stays open. Only after the
+    // wrapper observed the stop (its exit handler cleared the child and raised
+    // the shutdown barrier) does the host acknowledge the begin successfully.
+    triggerUpstreamExit(fixture, 7);
+    await waitUntil(
+      () => wrapper.stderrText().includes('"phase":"shutdown-entered"'),
+      () => `shutdown did not start after upstream exit; stderr: ${wrapper.stderrText().slice(-1000)}`,
+      5_000,
+    );
+
+    const startedAt = Date.now();
+    host.releaseDeferredBegins({ ok: true, result: { accepted: true } });
+    const outcome = await wrapper.waitForClose(10_000);
+    assert.equal(
+      outcome.code,
+      7,
+      `a delayed successful begin must not stall shutdown past the caller bound; stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+    );
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(wrapper.stderrText(), /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i);
+
+    // The never-dispatched click must be answered exactly once with an
+    // ordinary failure: nothing was sent upstream, so a forged success or a
+    // commit-unknown "do not repeat" outcome would both misreport the action.
+    const responses = wrapper.responsesFor('success-blocker');
+    assert.equal(
+      responses.length,
+      1,
+      `active request must be answered exactly once; got ${JSON.stringify(wrapper.messages)}`,
+    );
+    assert.ok(
+      responses[0].error,
+      `never-dispatched request must fail, not report a committed result: ${JSON.stringify(responses[0])}`,
+    );
+
+    // The host operation begun before the exit must be released exactly once.
+    const begins = host.state.receivedOperations
+      .filter((operation) => operation === 'begin_agent_operation').length;
+    const ends = host.state.receivedOperations
+      .filter((operation) => operation === 'end_agent_operation').length;
+    assert.equal(begins, 1, `expected exactly one begin_agent_operation; got ${begins}`);
+    assert.equal(
+      ends,
+      1,
+      `the begun host operation must be released exactly once; got ${ends} end_agent_operation(s)`,
+    );
+
+    const clicks = readAudit(fixture.auditPath)
+      .filter((entry) => entry.kind === 'tool' && entry.name === 'click')
+      .map((entry) => entry.args?.uid);
+    assert.deepEqual(clicks, [], 'the never-dispatched click must not reach the stopped upstream');
+
+    assertCleanNdjsonStdout(wrapper);
+    const passStartedLines = wrapper.stderrText().split(/\r?\n/).filter((line) =>
+      line.includes('"phase":"shutdown-pass-started"')
+    );
+    assert.equal(
+      passStartedLines.length,
+      1,
+      `delayed-success shutdown must run exactly one pass; got ${passStartedLines.length}`,
+    );
+    assert.ok(Date.now() - startedAt < 10_000, 'bounded exit must finish well within the caller bound');
   } catch (error) {
     bodyError = error;
     throw error;
@@ -1808,6 +1914,144 @@ test('slow-draining peer receives every queued rejection exactly once and exits 
       passStartedLines.length,
       1,
       `slow-drain shutdown must run exactly one pass; got ${passStartedLines.length}: ${passStartedLines.join(' | ')}`,
+    );
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    await safeCleanup(() => {
+      slowPeer?.stop();
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
+  }
+});
+
+test('long-id rejection batch stays under the pending byte budget on a draining peer', async () => {
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+  let slowPeer = null;
+  let bodyError = null;
+
+  // Every rejection response here is individually valid, but 256 of them with
+  // long string ids cross the queue's 1MB pending byte budget inside the
+  // first synchronous stretch (before the first 256-request yield). Pacing
+  // must count serialized bytes, not only requests, or the queue records a
+  // permanent failure that silently loses the rest of the batch even though
+  // this peer keeps draining.
+  const LONG_ID_PATTERN = /^long-\d{4}x{4200}$/;
+  const BATCH_SIZE = 300;
+  const longId = (i) => `long-${String(i).padStart(4, '0')}${'x'.repeat(4200)}`;
+
+  try {
+    wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+    await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'long-id-drain-test', version: '0' },
+    });
+    wrapper.notify('notifications/initialized');
+    const warmUp = await wrapper.requestOnce('warmup-pages', 'tools/call', {
+      name: 'list_pages',
+      arguments: {},
+    });
+    assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
+
+    host.state.deferBeginOperation = true;
+    wrapper.request('blocker-long-id', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'blocker-long-id' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `active click did not block in begin_agent_operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    const batch = [];
+    for (let i = 0; i < BATCH_SIZE; i += 1) {
+      batch.push({
+        jsonrpc: '2.0',
+        id: longId(i),
+        method: 'tools/call',
+        params: { name: 'click', arguments: { uid: `long-${i}` } },
+      });
+    }
+    wrapper.sendBatch(batch);
+    await wrapper.requestOnce('long-id-sentinel', 'tools/list', {});
+
+    slowPeer = startSlowPeerReader(wrapper);
+
+    triggerUpstreamExit(fixture, 7);
+    await waitUntil(
+      () => wrapper.stderrText().includes('"phase":"queued-work-rejected"'),
+      () => `shutdown pass never finished rejecting queued work; stderr: ${wrapper.stderrText().slice(-1000)}`,
+      30_000,
+    );
+    host.releaseDeferredBegins();
+
+    const outcome = await wrapper.waitForClose(30_000);
+    assert.equal(
+      outcome.code,
+      7,
+      `a draining peer must keep exit code 7 even when long ids inflate the batch; stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+    );
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(wrapper.stderrText(), /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i);
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /queued backlog limit|protocol stdout failed|stopped draining during shutdown rejection pass/,
+      'individually valid rejections must never trip the byte budget while the peer keeps draining',
+    );
+
+    // Let the slow peer finish receiving whatever the wrapper flushed before
+    // exit, then parse its byte stream exactly once per long id.
+    await waitUntil(
+      () => slowPeer.chunks.length > 0 && wrapper.closeInfo() !== null,
+      'slow peer produced no bytes',
+      5_000,
+    );
+    await Promise.race([slowPeer.closed, sleep(2_000)]);
+    slowPeer.stop();
+
+    const deliveredText = Buffer.concat(slowPeer.chunks.map((chunk) => Buffer.from(chunk))).toString('utf8');
+    const deliveredLines = deliveredText.split('\n');
+    const trailingPartial = deliveredLines.pop();
+    assert.equal(
+      trailingPartial,
+      '',
+      `slow peer received a partial trailing line (${trailingPartial?.length} bytes): the final flush must deliver whole lines`,
+    );
+    const deliveredIds = new Map();
+    for (const line of deliveredLines) {
+      if (!line) continue;
+      const message = JSON.parse(line);
+      if (typeof message?.id === 'string' && LONG_ID_PATTERN.test(message.id)) {
+        deliveredIds.set(message.id, (deliveredIds.get(message.id) ?? 0) + 1);
+        assert.deepEqual(
+          message.error,
+          { code: -32000, message: SHUTTING_DOWN_ERROR },
+          `rejection for ${message.id.slice(0, 24)}... must carry the shutdown error`,
+        );
+      }
+    }
+    assert.equal(
+      deliveredIds.size,
+      BATCH_SIZE,
+      `every long-id request must receive its rejection; got ${deliveredIds.size}/${BATCH_SIZE}`,
+    );
+    for (const [id, count] of deliveredIds) {
+      assert.equal(count, 1, `long id ${id.slice(0, 24)}... must be delivered exactly once`);
+    }
+
+    const passStartedLines = wrapper.stderrText().split(/\r?\n/).filter((line) =>
+      line.includes('"phase":"shutdown-pass-started"')
+    );
+    assert.equal(
+      passStartedLines.length,
+      1,
+      `long-id drain shutdown must run exactly one pass; got ${passStartedLines.length}`,
     );
   } catch (error) {
     bodyError = error;

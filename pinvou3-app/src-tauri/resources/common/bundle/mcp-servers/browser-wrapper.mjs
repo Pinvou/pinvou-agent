@@ -794,8 +794,21 @@ function isValidJsonRpcId(id) {
   return id == null || typeof id === 'string' || typeof id === 'number';
 }
 
+function jsonRpcErrorPayload(id, message) {
+  return { jsonrpc: '2.0', id, error: { code: -32000, message } };
+}
+
 function respondError(id, message) {
-  writeOut({ jsonrpc: '2.0', id, error: { code: -32000, message } });
+  writeOut(jsonRpcErrorPayload(id, message));
+}
+
+// Exact encoded size (plus the NDJSON newline) of the rejection line the
+// shutdown pass is about to enqueue, so pacing can check the queue's real
+// byte budget before writing instead of tripping it.
+function serializedRejectionLineBytes(id) {
+  return Buffer.byteLength(JSON.stringify(
+    jsonRpcErrorPayload(id, WRAPPER_SHUTTING_DOWN_ERROR),
+  )) + 1;
 }
 
 function bufferStartupRequest(line) {
@@ -1212,14 +1225,18 @@ const MANAGED_UPSTREAM_SETTLEMENT_GRACE_MS = 5_000;
 // Enqueuing thousands of queued rejections in one synchronous tick can exceed
 // the protocol queue's 1MB backlog cap before its write chain drains once, so
 // a draining peer would lose every rejection. The pass yields every 256
-// rejections and then waits for the queued backlog to fall under one pipe
-// high-water-mark before enqueueing the next batch. That makes delivery
-// deterministic for any peer that makes drain progress, however slow: the
-// backlog never approaches the cap between batches. Only a peer that stops
-// draining entirely (no progress for SHUTDOWN_REJECTION_DRAIN_QUIET_MS) is
-// given up on: the pass abandons the unvisited queued work without responding
-// and the wrapper fails loudly with exit 1 instead of hanging or silently
-// dropping rejections for a live peer.
+// rejections and additionally paces each response against the queue's
+// remaining serialized byte budget (the queue caps pending *bytes* while a
+// plain count only bounds how many responses fit: long client-supplied string
+// ids make each rejection individually valid while one synchronous stretch of
+// them crosses the budget). Before enqueueing a response that would not fit,
+// the pass waits for the queued backlog to fall under one pipe high-water-mark
+// first. That makes delivery deterministic for any peer that makes drain
+// progress, however slow: the backlog never approaches the cap between
+// batches. Only a peer that stops draining entirely (no progress for
+// SHUTDOWN_REJECTION_DRAIN_QUIET_MS) is given up on: the pass abandons the
+// unvisited queued work without responding and the wrapper fails loudly with
+// exit 1 instead of hanging or silently dropping rejections for a live peer.
 const SHUTDOWN_REJECTION_YIELD_INTERVAL = 256;
 const PIPE_HIGH_WATER_MARK_BYTES = process.stdout?.writableHighWaterMark > 0
   ? process.stdout.writableHighWaterMark
@@ -1511,6 +1528,21 @@ function callUpstreamRequest(
   dispatchedToolName = null,
 ) {
   return new Promise((resolve, reject) => {
+    // The exit handler owns the only authoritative stop signal. Once it cleared
+    // `mcpChild`, a newly registered request could never be answered:
+    // writeChildRaw would drop it silently, and the awaitRealSettlement
+    // deadline would only re-enter the already-running shutdown barrier, so
+    // this dispatch — and the proxy queue continuation parked behind it —
+    // would stall shutdown until the caller times out. A request that was
+    // never sent can fail cleanly (the action cannot have happened), while
+    // requests already written keep their real settlement through
+    // settleInternalRequestsAfterUpstreamStopped.
+    if (mcpChild == null) {
+      reject(new Error(
+        'chrome-devtools-mcp is no longer running; the upstream request was not dispatched',
+      ));
+      return;
+    }
     const id = `pinvou-wrapper-internal-${process.pid}-${++internalRequestSeq}`;
     const timer = setTimeout(() => {
       const pending = internalRequests.get(id);
@@ -2664,12 +2696,58 @@ function gracefulShutdown(
       queuedIdsAtShutdownStart.add(queuedRequest.id);
       queuedRequest.rejected = true;
     }
+    const awaitRejectionDrainProgress = async () => {
+      // Re-enter the event loop so the protocol write chain can drain the
+      // batch before the next one.
+      await new Promise((resolve) => setImmediate(resolve));
+      // Keep yielding while the peer drains the backlog towards the floor,
+      // no matter how slowly, as long as it keeps making progress. If the
+      // backlog freezes for a full quiet window the peer has stopped
+      // reading: continuing would trip the backlog cap and fail every
+      // response instead of just the abandoned tail, so give up on the
+      // remaining queued work and let the bounded exit report it.
+      let lastQueuedBytes = protocolOutput.queuedBytes;
+      let lastProgressAt = performance.now();
+      while (protocolOutput.queuedBytes > SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES) {
+        await new Promise((resolve) => setImmediate(resolve));
+        const nowQueuedBytes = protocolOutput.queuedBytes;
+        const now = performance.now();
+        if (nowQueuedBytes < lastQueuedBytes) {
+          lastQueuedBytes = nowQueuedBytes;
+          lastProgressAt = now;
+          continue;
+        }
+        if (now - lastProgressAt >= SHUTDOWN_REJECTION_DRAIN_QUIET_MS) {
+          return false;
+        }
+      }
+      return true;
+    };
     rejectionLoop:
     for (const queuedRequest of queuedManagedProxyRequests) {
       if (
         !cancelledProxyRequestIds.has(queuedRequest.id)
         && !respondedRejectionIds.has(queuedRequest.id)
       ) {
+        // The queue enforces its budget on pending *bytes*, so pace each
+        // response against the remaining serialized budget before enqueueing
+        // it: count-only pacing lets one synchronous stretch of individually
+        // valid responses (long client-supplied string ids) cross the budget
+        // before the first yield and record a permanent queue failure that
+        // would lose the rest of the batch on a peer that keeps draining.
+        // After the drain the backlog sits under the floor, so a response
+        // larger than almost the whole budget remains the queue's own
+        // oversized-item condition instead of a pacing decision.
+        const nextResponseBytes = serializedRejectionLineBytes(queuedRequest.id);
+        if (protocolOutput.queuedBytes + nextResponseBytes > protocolOutput.maxPendingBytes) {
+          const drained = await awaitRejectionDrainProgress();
+          if (!drained) {
+            drainGiveUp = {
+              count: queuedManagedProxyRequests.size - rejectedQueuedRequests,
+            };
+            break rejectionLoop;
+          }
+        }
         respondError(queuedRequest.id, WRAPPER_SHUTTING_DOWN_ERROR);
         respondedRejectionIds.add(queuedRequest.id);
       }
@@ -2677,32 +2755,12 @@ function gracefulShutdown(
       visitedQueuedIds.push(queuedRequest.id);
       rejectedQueuedRequests += 1;
       if (rejectedQueuedRequests % SHUTDOWN_REJECTION_YIELD_INTERVAL === 0) {
-        // Re-enter the event loop so the protocol write chain can drain the
-        // batch before the next one.
-        await new Promise((resolve) => setImmediate(resolve));
-        // Keep yielding while the peer drains the backlog towards the floor,
-        // no matter how slowly, as long as it keeps making progress. If the
-        // backlog freezes for a full quiet window the peer has stopped
-        // reading: continuing would trip the backlog cap and fail every
-        // response instead of just the abandoned tail, so give up on the
-        // remaining queued work and let the bounded exit report it.
-        let lastQueuedBytes = protocolOutput.queuedBytes;
-        let lastProgressAt = performance.now();
-        while (protocolOutput.queuedBytes > SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES) {
-          await new Promise((resolve) => setImmediate(resolve));
-          const nowQueuedBytes = protocolOutput.queuedBytes;
-          const now = performance.now();
-          if (nowQueuedBytes < lastQueuedBytes) {
-            lastQueuedBytes = nowQueuedBytes;
-            lastProgressAt = now;
-            continue;
-          }
-          if (now - lastProgressAt >= SHUTDOWN_REJECTION_DRAIN_QUIET_MS) {
-            drainGiveUp = {
-              count: queuedManagedProxyRequests.size - rejectedQueuedRequests,
-            };
-            break rejectionLoop;
-          }
+        const drained = await awaitRejectionDrainProgress();
+        if (!drained) {
+          drainGiveUp = {
+            count: queuedManagedProxyRequests.size - rejectedQueuedRequests,
+          };
+          break rejectionLoop;
         }
       }
     }
