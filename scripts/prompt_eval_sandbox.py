@@ -105,7 +105,15 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
     if spawner is None:
         spawner = VerifierSubprocess.run
     stdout_read, stdout_write = os.pipe()
-    stderr_read, stderr_write = os.pipe()
+    try:
+        stderr_read, stderr_write = os.pipe()
+    except BaseException:
+        # The extra_api fd-leak guard, carried to the shared choke point:
+        # a failing second pipe (e.g. EMFILE) must not leak the already
+        # open first pair — close both ends before re-raising.
+        os.close(stdout_read)
+        os.close(stdout_write)
+        raise
     exceeded = threading.Event()
     captured = {}
 
