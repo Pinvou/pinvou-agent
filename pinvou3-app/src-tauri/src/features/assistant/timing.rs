@@ -535,29 +535,14 @@ pub fn current_foreground_turn_id(session_id: &str) -> Option<String> {
 }
 
 /// Persist content-free recovery receipts beside the existing resumable transcript.
-/// Legacy synchronous entry point: foreground receipts fall back to the
-/// then-current active turn lookup.
-pub fn record_model_recovery(
-    store: &SessionStore,
-    session_id: &str,
-    receipt: &deepseek_tui::core::events::RecoveryReceipt,
-) {
-    let foreground_turn_id = if receipt.agent_id.is_none() {
-        current_foreground_turn_id(session_id)
-    } else {
-        None
-    };
-    record_model_recovery_with_group(store, session_id, receipt, foreground_turn_id.as_deref());
-}
-
-/// Same as [`record_model_recovery`], but a foreground receipt uses the
-/// `admitted_turn_id` captured when the persistence job was admitted verbatim,
-/// never consulting the then-current active-turn map. This keeps FIFO-persisted
-/// receipts attributed to the turn that owned them even when the forwarder's
-/// terminal handling has since popped/advanced the active queue, and prevents
-/// an admission-time `None` group from attaching to a later turn at write time.
-/// When `admitted_turn_id` is `None` for a foreground receipt, nothing is
-/// appended. Child receipts always use their stable `agent:<id>` group.
+/// A foreground receipt uses the `admitted_turn_id` captured when the
+/// persistence job was admitted verbatim, never consulting the then-current
+/// active-turn map. This keeps FIFO-persisted receipts attributed to the turn
+/// that owned them even when the forwarder's terminal handling has since
+/// popped/advanced the active queue, and prevents an admission-time `None`
+/// group from attaching to a later turn at write time. When `admitted_turn_id`
+/// is `None` for a foreground receipt, nothing is appended. Child receipts
+/// always use their stable `agent:<id>` group.
 pub fn record_model_recovery_with_group(
     store: &SessionStore,
     session_id: &str,
@@ -959,9 +944,9 @@ mod tests {
                 next_retry_at_ms: Some(1900000000000),
                 state: "waiting".into(),
             };
-            record_model_recovery(&store, sid, &receipt);
+            record_model_recovery_with_group(&store, sid, &receipt, None);
             let unrelated = start_turn(sid);
-            record_model_recovery(&store, sid, &receipt);
+            record_model_recovery_with_group(&store, sid, &receipt, None);
             record_agent_recovery_terminal(&store, sid, "child-fixture", "cancelled");
             let events = read_timeline(sid).unwrap();
             let observed: Vec<_> = events
@@ -1005,7 +990,7 @@ mod tests {
                 next_retry_at_ms: Some(1900000000000),
                 state: "interrupted".into(),
             };
-            record_model_recovery(&store, sid, &receipt);
+            record_model_recovery_with_group(&store, sid, &receipt, Some(current.as_str()));
             finish_turn(sid, "Interrupted", Some("Rate limit exceeded: fixture"));
             let events = read_timeline(sid).unwrap();
             let recovery = events
@@ -1106,26 +1091,26 @@ mod tests {
     }
 
     #[test]
-    fn record_model_recovery_legacy_lookup_uses_current_active_turn() {
-        crate::platform::test_support::with_temp_home("model-recovery-legacy-active", || {
+    fn record_model_recovery_with_group_uses_explicit_group_over_receipt_turn() {
+        crate::platform::test_support::with_temp_home("model-recovery-explicit-group", || {
             let (store, id) = create_recovery_fixture();
             let sid = id.as_str();
             let active = start_turn(sid);
             let receipt = deepseek_tui::core::events::RecoveryReceipt {
                 agent_id: None,
-                operation_id: Some("fg-legacy-active".into()),
+                operation_id: Some("fg-explicit-group".into()),
                 turn_id: Some("engine-turn".into()),
                 attempt: 2,
                 max_attempts: 20,
                 next_retry_at_ms: Some(1900000000000),
                 state: "waiting".into(),
             };
-            record_model_recovery(&store, sid, &receipt);
+            record_model_recovery_with_group(&store, sid, &receipt, Some(active.as_str()));
             let row = read_timeline(sid)
                 .unwrap()
                 .into_iter()
                 .find(|e| e.event == "model_recovery")
-                .expect("legacy record_model_recovery must persist under active turn");
+                .expect("explicit group must persist under the supplied group");
             assert_eq!(row.turn_id, active);
             clear_session(sid);
         });
