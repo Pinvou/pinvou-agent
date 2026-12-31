@@ -1364,7 +1364,27 @@ function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, done
     : null;
   const pairs = [];
   for (const local of localStarts) {
-    for (const row of orderedFetchedStarts) {
+    // Rows over-window on the EARLY side are a prefix: the fetched rows are
+    // timestamp-ascending and the clock offset is a constant, so every row
+    // with an adjusted timestamp below (localTs - window) can never pair. The
+    // pre-fix `continue` scan drained that whole prefix per local start — an
+    // L x F product per hydration that compounds because unpaired local starts
+    // accumulate across switch-backs exactly when the server clock trails the
+    // client by more than the window (round-8 A16 P3-2: 838ms per switch-back
+    // at L=4000/F=20000). Binary-search the lower bound for the first
+    // in-window fetched row (same Number() normalization as the sort
+    // comparator, so ordering is identical); boundary semantics unchanged: the
+    // >= bound keeps delta == MAX pairing and the late-side break stays.
+    const windowFloorAdjusted = local.timestamp - MAX_LOCAL_START_PAIR_DELTA_MS;
+    let low = 0;
+    let high = orderedFetchedStarts.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if ((Number(orderedFetchedStarts[mid].timestamp) || 0) - clockOffsetMs < windowFloorAdjusted) low = mid + 1;
+      else high = mid;
+    }
+    for (let index = low; index < orderedFetchedStarts.length; index += 1) {
+      const row = orderedFetchedStarts[index];
       const fetchedId = String(row.turn_id);
       if (usedFetchedIds.has(fetchedId)) continue;
       const fetchedTs = Number(row.timestamp) || 0;
@@ -1376,9 +1396,9 @@ function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, done
         // orderedFetchedStarts is timestamp-ascending and the offset is
         // constant, so the adjusted delta grows monotonically: past the
         // window on the late side every remaining row is even further and
-        // the scan can stop instead of draining the tail. An over-window row
-        // on the early side keeps scanning — later rows move closer to the
-        // local start, and the boundary delta == window still pairs.
+        // the scan can stop instead of draining the tail. (The over-window
+        // early side is the binary-searched prefix above; the boundary
+        // delta == window still pairs.)
         if (adjustedFetchedTs > local.timestamp) break;
         continue;
       }
