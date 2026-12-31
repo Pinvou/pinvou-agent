@@ -62,7 +62,11 @@ for (const persistFetchedReceipt of [false, true]) {
     assert.ok(lane.items.indexOf(notices[0]) > thirdUserIdx, 'waiting bubble sits after turn 3 user bubble');
     assert.ok(lane.items.slice(0, thirdUserIdx).every(item => !item.modelRecovery),
       'earlier completed turns have no leaked recovery bubble');
-    assert.ok(secondUserIdx < thirdUserIdx);
+    // The hydrated persisted fixture is the fixed 5-message array, so the
+    // merged user rows sit at concrete indices; the previous ordering-only
+    // assert held trivially and could not catch an item-ordering regression.
+    assert.equal(secondUserIdx, 2, 'merged fixture keeps the turn-two user row at its fixed index');
+    assert.equal(thirdUserIdx, 4, 'merged fixture keeps the turn-three user row at its fixed index');
   });
 }
 
