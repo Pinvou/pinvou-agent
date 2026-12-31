@@ -271,6 +271,11 @@ test('Finding 2: op-less waiting heartbeat mirrors onto a unique open op-keyed e
   // entry in place when the retry deadlines sit within 5s of each other (3s
   // here); the entry keeps its operation_id and the newer heartbeat receipt
   // wins.
+  // Cross-reference: the same adoptReceiptEntry mirror spec is asserted in
+  // code_native_lane.test.mjs (Round-2 MAJOR block), which owns the unique
+  // hydration round-trip leg; this file owns the analyzer-level boundaries
+  // including the 5s-window negatives. A mirror-window change must update
+  // both files.
   const opWait = {
     operation_id: 'op-mirror-3s', state: 'waiting', attempt: 1, max_attempts: 20,
     next_retry_at_ms: 1900000000000,

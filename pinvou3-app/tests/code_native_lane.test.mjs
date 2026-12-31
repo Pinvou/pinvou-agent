@@ -1893,6 +1893,11 @@ try {
   // Mirror shape: a no-op heartbeat replayed after the op-keyed identity
   // updates that entry in place (newer state wins, operation id preserved) so
   // mixed-form heartbeats do not duplicate the waiting card.
+  // Cross-reference: the same adoptReceiptEntry mirror spec is asserted in
+  // recovery_review_gaps.test.mjs ("Finding 2" tests), which owns the
+  // analyzer-level boundaries including the 5s-window negatives; this block
+  // owns the unique hydration round-trip leg below. A mirror-window change
+  // must update both files.
   const opHeartbeat = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000000, operation_id: 'mirror-op-1' };
   const lateNoOpHeartbeat = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000000001 };
   const mirror = analyzeRecoveryTimeline([
