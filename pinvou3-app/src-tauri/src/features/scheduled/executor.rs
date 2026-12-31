@@ -168,19 +168,18 @@ impl ScheduledConversationRuntime for EngineScheduledRuntime {
         // otherwise fall back to the shared bridge plus the gated prefs snapshot.
         // The active-session branch threads the same snapshot through the pool
         // so a store that degrades between this gate and model preparation
-        // cannot be quarantined by a second `UserPrefs::load()`.
+        // cannot be quarantined by a second `UserPrefs::load()`. Both branches
+        // reconcile the snapshot's model credentials with the boot load's
+        // migrated metadata (round-16 review P2-3): the read-only gate cannot
+        // carry the `credential_ref` this boot minted for a legacy plaintext
+        // model key, and replacing the prefs wholesale used to discard it.
         let bridge = match self.store.active_id() {
             Some(session_id) => {
                 self.pool
                     .fresh_bridge_for_with_prefs(&session_id, prefs)
                     .await?
             }
-            None => {
-                let mut bridge = self.pool.bridge.clone();
-                bridge.prefs = prefs;
-                bridge.session_model = None;
-                bridge
-            }
+            None => self.pool.shared_bridge_with_preflight_prefs(prefs),
         };
         let report =
             crate::features::memory::organize_memory_with_llm(&bridge, Some(&cancel)).await?;

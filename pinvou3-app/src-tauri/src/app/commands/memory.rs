@@ -603,12 +603,12 @@ pub async fn organize_memory(
                     crate::platform::paths::redact_storage_prefix(&format!("{e:#}")),
                 )
             })?,
-        None => {
-            let mut bridge = pool.bridge.clone();
-            bridge.prefs = prefs;
-            bridge.session_model = None;
-            bridge
-        }
+        // Same shared constructor the scheduled executor uses: the preflight
+        // snapshot stays the run's prefs while its model credentials are
+        // reconciled with the boot load's migrated metadata (round-16 review
+        // P2-3) — the read-only gate cannot carry the `credential_ref` this
+        // boot minted for a legacy plaintext model key.
+        None => pool.shared_bridge_with_preflight_prefs(prefs),
     };
     // The manual button has no cancellable owner, so pass None for cancel (only
     // the scheduled-task entry point passes a token).

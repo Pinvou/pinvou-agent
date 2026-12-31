@@ -2591,3 +2591,172 @@ fn memory_pending_confirm_refuses_block_marker_content_before_materializing() {
     let pending_file = pending_queue_path(&home);
     assert!(pending_file.exists(), "the fixture row must still exist");
 }
+
+/// Round-16 review P2-3, opt-in end-to-end check (`#[ignore]`): the FIRST
+/// memory-organize run after a legacy plaintext model key must carry usable
+/// authentication. The read-only preflight snapshot strips that key without
+/// migrating it, while the windowless host's boot load migrates it into the
+/// credential store and stamps the reference on the model record — and the
+/// lane used to replace the host's preferences with the snapshot wholesale,
+/// discarding the fresh reference, so the first request left with an EMPTY
+/// bearer (`Authorization: Bearer `). The lane must keep the preflight
+/// decision AND resolve the same model against the boot load's migrated
+/// metadata; the second run (already-migrated disk shape) must behave the
+/// same.
+///
+/// Same opt-in posture as the organize notes above: this boots the windowless
+/// product host and talks to a model endpoint, so it needs a display (xvfb on
+/// headless Linux). The endpoint is a localhost mock (`std::net`, no
+/// dependencies) that captures the Authorization header of every request and
+/// answers with a valid no-action organize response, so no real provider or
+/// key is ever contacted: run with
+/// `cargo test -p pinvou-cli --test memory_contract -- --ignored`.
+#[cfg(feature = "product-backend")]
+#[test]
+#[ignore = "boots the windowless product host + a localhost model endpoint: run with --ignored (needs a display)"]
+fn organize_first_run_after_a_legacy_inline_key_resolves_the_migrated_credential() {
+    use std::io::{Read, Write};
+
+    let _guard = env_lock();
+    let home = HomeGuard::new("memory", "organize-migrated-auth", Isolation::SecretsHome);
+
+    // The localhost mock: captures every request's Authorization header into
+    // a sidecar line and answers the organize call with a valid no-action
+    // response. Serves EXACTLY the two requests the test makes (one per run)
+    // and then exits, so the trailing `join` cannot hang on a listener that
+    // never closes.
+    const EXPECTED_MOCK_REQUESTS: usize = 2;
+    let capture = home.path().join("mock-auth-capture.log");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind localhost mock");
+    let port = listener.local_addr().unwrap().port();
+    let capture_for_thread = capture.clone();
+    let server = std::thread::spawn(move || {
+        for _ in 0..EXPECTED_MOCK_REQUESTS {
+            let Some(Ok(mut stream)) = listener.incoming().next() else {
+                break;
+            };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 16384];
+            let header_end = loop {
+                let Ok(read) = stream.read(&mut chunk) else {
+                    break usize::MAX;
+                };
+                if read == 0 {
+                    break usize::MAX;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    break position + 4;
+                }
+            };
+            if header_end == usize::MAX {
+                continue;
+            }
+            let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+            let authorization = headers
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                .map(|line| line.split_once(':').unwrap().1.trim().to_owned())
+                .unwrap_or_default();
+            let content_length = headers
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                .and_then(|line| line.split_once(':').unwrap().1.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = request[header_end.min(request.len())..].to_vec();
+            while body.len() < content_length {
+                let Ok(read) = stream.read(&mut chunk) else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&capture_for_thread)
+                .and_then(|mut file| writeln!(file, "{authorization}"));
+            let answer = br#"{"choices":[{"message":{"content":"{\"actions\":[]}"},"finish_reason":"stop"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                answer.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(answer);
+            let _ = stream.flush();
+        }
+    });
+
+    // A legacy inline key on the ACTIVE cloud model, memory enabled under its
+    // supported locale, one nonempty memory store so the organize pass makes
+    // the LLM call at all.
+    let settings = home.path().join("settings.json");
+    std::fs::write(
+        &settings,
+        format!(
+            r#"{{"language":"zh-Hans","memory_enabled":true,"advanced":{{"active_model_id":"m-legacy","model_preset":"deepseek","saved_models":[{{"id":"m-legacy","name":"Legacy Inline","preset":"deepseek","model":"deepseek-chat","base_url":"http://127.0.0.1:{port}/v1","api_key":"sk-legacy-inline-key"}}]}}}}"#
+        ),
+    )
+    .unwrap();
+    let work_context = home.path().join("user/memory/work_context");
+    std::fs::create_dir_all(&work_context).unwrap();
+    std::fs::write(
+        work_context.join("wc-fixture.json"),
+        r#"{"id":"wc-fixture","topic":"demo","text":"The demo project uses rust.","source":"test","created_at":"2026-12-31T00:00:00Z","updated_at":"2026-12-31T00:00:00Z"}"#,
+    )
+    .unwrap();
+
+    // FIRST run: the boot load migrates the inline key; the lane must still
+    // resolve it for the request it sends. The command runs as a CHILD
+    // process (`run_child`): the windowless host's event loop must run on
+    // the caller's MAIN thread, which an in-process libtest worker is not.
+    // The child inherits the guard's isolation env (PINVOU3_HOME +
+    // CODEWHALE_SECRET_BACKEND=file + CODEWHALE_HOME/HOME), so the boot
+    // migration lands in the sandboxed file backend.
+    let outcome = run_child(home.path(), &["memory", "organize", "--yes"], &[]);
+    let stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+    assert!(
+        outcome.status.success(),
+        "the organize pass must complete against the mock: {stdout} {stderr}"
+    );
+    let first = std::fs::read_to_string(&capture).unwrap_or_default();
+    assert_eq!(
+        first.lines().filter(|line| !line.is_empty()).count(),
+        1,
+        "exactly one organize request hits the mock: {first}"
+    );
+    assert_eq!(
+        first.trim(),
+        "Bearer sk-legacy-inline-key",
+        "the FIRST run must send the migrated credential, not an empty bearer: {first}"
+    );
+
+    // SECOND run: the file on disk is already migrated (reference stored,
+    // plaintext gone) — the same lane must behave identically.
+    std::fs::remove_file(&capture).unwrap();
+    assert!(
+        !std::fs::read_to_string(&settings)
+            .unwrap()
+            .contains("sk-legacy-inline-key"),
+        "the first run's boot must have migrated the key off settings.json"
+    );
+    let outcome = run_child(home.path(), &["memory", "organize", "--yes"], &[]);
+    let stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+    assert!(
+        outcome.status.success(),
+        "the second organize pass must complete against the mock: {stdout} {stderr}"
+    );
+    let second = std::fs::read_to_string(&capture).unwrap_or_default();
+    assert_eq!(
+        second.trim(),
+        "Bearer sk-legacy-inline-key",
+        "the SECOND run must resolve the stored credential the same way: {second}"
+    );
+
+    server.join().expect("the mock thread must exit cleanly");
+}

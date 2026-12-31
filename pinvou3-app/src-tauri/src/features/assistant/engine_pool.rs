@@ -2374,11 +2374,19 @@ impl EnginePool {
     /// Same as [`Self::fresh_bridge_for`] but runs against a caller-supplied
     /// prefs snapshot (the scheduled memory-organize lane's read-only gate)
     /// instead of a second persisting `UserPrefs::load()`.
+    ///
+    /// The snapshot's model credentials are first reconciled with this pool's
+    /// boot-loaded prefs (`adopt_migrated_model_credential_metadata`): the
+    /// gate read is store-free, so a legacy plaintext model key this boot
+    /// migrated into the credential store exists only as a `credential_ref`
+    /// here — passing the snapshot through unchanged would resolve the same
+    /// model keyless on the first run (round-16 review P2-3).
     pub(crate) async fn fresh_bridge_for_with_prefs(
         &self,
         session_id: &str,
-        prefs: UserPrefs,
+        mut prefs: UserPrefs,
     ) -> Result<Pinvou3Bridge> {
+        prefs.adopt_migrated_model_credential_metadata(&self.bridge.prefs);
         #[cfg(any(feature = "benchmark-hooks", test))]
         let eval_model = self.eval_model_snapshots.for_session(session_id);
         #[cfg(not(any(feature = "benchmark-hooks", test)))]
@@ -2387,6 +2395,29 @@ impl EnginePool {
             .prepare_runtime_model(session_id, false, eval_model, Some(prefs))
             .await?;
         Ok(Self::finalize_runtime_bridge(bridge, &prepared, pins_scheduled_model).await)
+    }
+
+    /// The shared-bridge fallback every memory-organize lane uses when no
+    /// active session pins a model: the pool's shared bridge with a
+    /// caller-supplied preflight snapshot as its prefs and no session model.
+    ///
+    /// One constructor for all four call sites (the GUI command, the GUI
+    /// scheduled executor, and the two CLI lanes) so the snapshot handling
+    /// cannot drift: the gate snapshot is read-only and store-free, so before
+    /// it replaces the host's preferences its model credentials are
+    /// reconciled with this pool's boot-loaded prefs
+    /// ([`UserPrefs::adopt_migrated_model_credential_metadata`]) — otherwise a
+    /// legacy plaintext model key this boot migrated into the credential
+    /// store would resolve keyless on the first run (round-16 review P2-3).
+    /// The caller keeps the preflight DECISION (healthy snapshot, memory
+    /// toggle) while the executed model resolves against the migrated
+    /// metadata the host's own load produced.
+    pub fn shared_bridge_with_preflight_prefs(&self, mut gate_prefs: UserPrefs) -> Pinvou3Bridge {
+        let mut bridge = self.bridge.clone();
+        gate_prefs.adopt_migrated_model_credential_metadata(&self.bridge.prefs);
+        bridge.prefs = gate_prefs;
+        bridge.session_model = None;
+        bridge
     }
 
     /// Prepare an unsent composer's model (the current default model) without
@@ -10706,6 +10737,44 @@ mod scheduled_model_tests {
         assert!(
             !body.contains("self.store.load(session_id)"),
             "no ungated baseline read may remain in the spawn path"
+        );
+    }
+
+    // Round-16 review P2-3 production-wiring pin: every lane that runs with a
+    // read-only preflight snapshot as its prefs must adopt the boot load's
+    // migrated model credentials first. The pool cannot be unit-constructed
+    // (AppHandle), so pin the production bodies — the snapshot-swap shape
+    // reverted to a hand-rolled `bridge.prefs = gate_prefs` once before this
+    // pin existed and the first organize run after a legacy inline key sent
+    // an empty bearer.
+    #[test]
+    fn preflight_prefs_lanes_adopt_the_migrated_model_credentials() {
+        let src = include_str!("engine_pool.rs");
+        let src = &src[..src
+            .find("#[allow(clippy::await_holding_lock)]\nmod scheduled_model_tests {")
+            .expect("the test module marker must exist")];
+        let adopt_call = "adopt_migrated_model_credential_metadata(&self.bridge.prefs)";
+        let with_prefs = production_body(src, "pub(crate) async fn fresh_bridge_for_with_prefs(");
+        assert!(
+            with_prefs.contains(adopt_call),
+            "the with-prefs bridge lane must reconcile the snapshot with the migrated metadata before model preparation"
+        );
+        let shared = production_body(src, "pub fn shared_bridge_with_preflight_prefs(");
+        assert!(
+            shared.contains(adopt_call) && shared.contains("session_model = None"),
+            "the shared-bridge constructor must adopt the migrated metadata and keep the no-session shape"
+        );
+        // Every no-session organize lane routes through that constructor
+        // instead of a hand-rolled snapshot swap.
+        let executor = include_str!("../scheduled/executor.rs");
+        assert!(
+            executor.contains("self.pool.shared_bridge_with_preflight_prefs(prefs)"),
+            "the scheduled executor's no-session arm must use the shared constructor"
+        );
+        let command = include_str!("../../app/commands/memory.rs");
+        assert!(
+            command.contains("pool.shared_bridge_with_preflight_prefs(prefs)"),
+            "the GUI organize command's no-session arm must use the shared constructor"
         );
     }
 

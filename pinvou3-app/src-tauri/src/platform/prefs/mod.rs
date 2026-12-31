@@ -1774,12 +1774,28 @@ impl UserPrefs {
     }
 
     fn validation_prefs_from_text(raw_text: Option<&str>) -> Option<Self> {
+        Self::validation_prefs_from_text_reporting_legacy(raw_text).map(|(prefs, _)| prefs)
+    }
+
+    /// The shared validation-snapshot body behind
+    /// [`Self::validation_prefs_from_text`], additionally returning whether
+    /// the raw file carried a non-empty legacy plaintext `search.api_key`
+    /// BEFORE the in-memory strip removed it. Every caller of the plain
+    /// variant gets the same snapshot either way; only the search probe
+    /// consumes the flag (see
+    /// [`Self::load_for_validation_with_legacy_search_key`]).
+    fn validation_prefs_from_text_reporting_legacy(raw_text: Option<&str>) -> Option<(Self, bool)> {
         let system_locale = crate::platform::os::current_system_locale();
         let parsed = Self::parse_settings_with_state(raw_text, system_locale.as_deref());
         if parsed.degraded {
             return None;
         }
         let mut prefs = parsed.prefs;
+        // Observed before the sanitize below nulls the field: this is the
+        // exact shape `promote_legacy_top_level_api_key` /
+        // `migrate_plaintext_api_keys_with_store` promote on the persisting
+        // paths.
+        let legacy_search_key_present = prefs.search.normalized_api_key().is_some();
         // Mirror load's pure in-memory steps (in the same order as
         // `load_unlocked_with_migration`) without persisting or touching
         // keyrings: local-thinking default migration, model migration /
@@ -1790,7 +1806,40 @@ impl UserPrefs {
         prefs.normalize_saved_model_metadata();
         prefs.enforce_memory_locale_policy();
         prefs.sanitize_plaintext_api_keys();
-        Some(prefs)
+        Some((prefs, legacy_search_key_present))
+    }
+
+    /// Read-only validation snapshot that additionally reports whether the
+    /// raw file carried a legacy plaintext `search.api_key` (the field
+    /// [`Self::sanitize_plaintext_api_keys`] strips from every snapshot and
+    /// `promote_legacy_top_level_api_key` folds into the ACTIVE provider's
+    /// credential entry on the persisting paths). The CLI's read-only search
+    /// probe needs the flag to tell "no key configured" apart from "a valid
+    /// legacy key is on disk that only a persisting save can migrate into
+    /// the credential store": retrying a read-only command can never run
+    /// that migration, so collapsing the second state into the plain
+    /// `no_api_key` verdict misdirects the operator toward re-entering a key
+    /// the app would have migrated for them. Same contract as
+    /// [`Self::load_for_validation`]: `None` on an unreadable/degraded file
+    /// (no quarantine, no persist), `Some` otherwise; the flag is `false`
+    /// for a missing file (defaults carry no legacy key). The snapshot's
+    /// search key is still sanitized — the flag is an observation, never a
+    /// key the caller may read.
+    pub fn load_for_validation_with_legacy_search_key() -> Option<(Self, bool)> {
+        let _guard = lock_user_prefs();
+        let path = super::paths::settings_path();
+        match std::fs::read(&path) {
+            // Same missing-file contract as `load_for_validation`:
+            // synthesized defaults (which carry no legacy key).
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::validation_prefs_from_text_reporting_legacy(None)
+            }
+            Err(_) => None,
+            Ok(raw_bytes) => {
+                let raw_text = std::str::from_utf8(&raw_bytes).ok()?;
+                Self::validation_prefs_from_text_reporting_legacy(Some(raw_text))
+            }
+        }
     }
 
     /// Validation probe with a fallback default snapshot for callers that
@@ -2635,6 +2684,53 @@ impl UserPrefs {
         self.advanced.custom_api_key = None;
         for model in &mut self.advanced.saved_models {
             model.clear_plaintext_key();
+        }
+    }
+
+    /// Adopt the credential-reference metadata a persisting load migrated for
+    /// models this snapshot still shows keyless.
+    ///
+    /// The read-only validation snapshots (`load_for_validation*`) strip the
+    /// legacy plaintext model key WITHOUT migrating it — they never touch a
+    /// credential store. The windowless host's boot load (`UserPrefs::load`)
+    /// DOES migrate the same key (`migrate_plaintext_api_keys_with_store`):
+    /// the key moves into the store and the model record gains a
+    /// `credential_ref` plus its calibrated state. A lane that must run with
+    /// the validated preflight snapshot as its prefs (the memory-organize and
+    /// scheduled organize lanes) used to replace the host's preferences
+    /// wholesale and thereby DISCARD that freshly minted reference — the
+    /// model resolved keyless on the first run after a legacy inline key
+    /// (empty bearer; no usable authentication without an environment
+    /// override), healing only on later runs once the migrated reference had
+    /// been persisted to disk.
+    ///
+    /// For every saved model id present in both snapshots: when this
+    /// snapshot's record has no credential reference and `migrated`'s does,
+    /// adopt the migrated `credential_ref`, `credential_state`, and
+    /// `has_secret` verbatim. Records that already carry a reference (the
+    /// already-migrated-on-disk shape) are left untouched, so the call is a
+    /// no-op on second and later runs — and the resolved model is the SAME
+    /// model the preflight validated, only with the credential metadata the
+    /// host's own load produced for it.
+    pub fn adopt_migrated_model_credential_metadata(&mut self, migrated: &UserPrefs) {
+        for model in &mut self.advanced.saved_models {
+            if model.credential_ref.is_some() {
+                continue;
+            }
+            let Some(migrated_model) = migrated
+                .advanced
+                .saved_models
+                .iter()
+                .find(|candidate| candidate.id == model.id)
+            else {
+                continue;
+            };
+            let Some(reference) = migrated_model.credential_ref.clone() else {
+                continue;
+            };
+            model.credential_ref = Some(reference);
+            model.credential_state = migrated_model.credential_state;
+            model.has_secret = migrated_model.has_secret;
         }
     }
 
@@ -5250,6 +5346,196 @@ mod tests {
             std::fs::write(&path, r#"{"language":"zh-Hans","memory_enabled":true}"#).unwrap();
             let supported = UserPrefs::load_for_validation().expect("parseable settings");
             assert!(supported.memory_enabled);
+        });
+    }
+
+    /// Round-16 review P2-2 support: the validation snapshot must OBSERVE the
+    /// legacy plaintext `search.api_key` without DISCLOSING it. The flag lets
+    /// the CLI's read-only search probe tell a valid unmigrated legacy
+    /// configuration (which the persisting paths migrate into the credential
+    /// store) apart from a genuinely absent key, while the snapshot itself
+    /// stays sanitized and the file stays untouched.
+    #[test]
+    fn load_for_validation_reports_the_legacy_search_key_without_disclosing_it() {
+        with_temp_home("prefs-validation-legacy-search-key", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                r#"{"search":{"provider":"tavily","api_key":"tvly-legacy-key"}}"#,
+            )
+            .unwrap();
+
+            let (snapshot, legacy_present) =
+                UserPrefs::load_for_validation_with_legacy_search_key()
+                    .expect("a valid legacy file snapshots");
+            assert!(
+                legacy_present,
+                "the pre-sanitization observation must see the legacy field"
+            );
+            assert!(
+                snapshot.search.api_key.is_none(),
+                "the returned snapshot stays sanitized: the flag is an observation, never a readable key"
+            );
+            assert!(
+                snapshot.search.credentials.is_empty(),
+                "the read-only probe must not migrate the key into the credential map"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                r#"{"search":{"provider":"tavily","api_key":"tvly-legacy-key"}}"#,
+                "the validation read must not touch the legacy file"
+            );
+
+            // An already-migrated file carries no legacy field: the flag is
+            // false and the snapshot agrees with any other read.
+            std::fs::write(&path, r#"{"theme":"liquid-dark"}"#).unwrap();
+            let (snapshot, legacy_present) =
+                UserPrefs::load_for_validation_with_legacy_search_key()
+                    .expect("a migrated file snapshots");
+            assert!(!legacy_present);
+            assert_eq!(snapshot.search.provider, SearchProvider::Bing);
+
+            // A missing file is first use, not legacy evidence: defaults with
+            // the flag false.
+            std::fs::remove_file(&path).unwrap();
+            let (_snapshot, legacy_present) =
+                UserPrefs::load_for_validation_with_legacy_search_key()
+                    .expect("a missing file snapshots defaults");
+            assert!(!legacy_present);
+        });
+    }
+
+    /// Round-16 review P2-3: the persisting boot load migrates a legacy
+    /// plaintext model key into the credential store and stamps the reference
+    /// on the model record, while the read-only preflight snapshots strip the
+    /// same key WITHOUT migrating (they never touch a store). The
+    /// memory-organize lanes run with the preflight snapshot as their prefs,
+    /// so they must adopt the migrated metadata from the boot-loaded prefs —
+    /// replacing the snapshot wholesale discarded the fresh reference and the
+    /// first run resolved the model keyless. Pins the exact merge: the
+    /// reference/state/secret flag move over, plaintext stays gone, an
+    /// already-referenced record keeps its own, and an id missing from the
+    /// migrated prefs is left alone.
+    #[test]
+    fn validation_snapshot_adopts_the_boot_load_migrated_model_credentials() {
+        use crate::platform::prefs::SettingsValidationLoad;
+        with_temp_home("prefs-adopt-migrated-model-credentials", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                r#"{"advanced":{"active_model_id":"m-legacy","saved_models":[
+                    {"id":"m-legacy","name":"Legacy Inline","preset":"deepseek",
+                     "model":"deepseek-chat","base_url":"https://api.deepseek.com",
+                     "api_key":"sk-legacy-inline-key"},
+                    {"id":"m-other","name":"Already Migrated","preset":"deepseek",
+                     "model":"deepseek-chat","base_url":"https://api.deepseek.com"}]}}"#,
+            )
+            .unwrap();
+
+            // The boot load: persisting semantics — the inline key moves into
+            // the credential store (test builds use the file fallback), the
+            // reference is stamped, the plaintext is stripped, and the
+            // migration persists to disk for later runs.
+            let boot = UserPrefs::load();
+            let migrated = boot
+                .advanced
+                .saved_models
+                .iter()
+                .find(|model| model.id == "m-legacy")
+                .expect("the legacy model survives the boot load");
+            assert!(
+                migrated.credential_ref.is_some(),
+                "the boot load must migrate the inline key into the credential store"
+            );
+            assert!(
+                migrated.api_key.is_empty(),
+                "the plaintext key must be stripped from the migrated record"
+            );
+            let disk = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !disk.contains("sk-legacy-inline-key"),
+                "the persisting load must move the key off settings.json: {disk}"
+            );
+            assert!(
+                disk.contains("credential_ref"),
+                "the migrated reference must persist for subsequent runs: {disk}"
+            );
+
+            // The preflight snapshot: same file state BEFORE it was rewritten
+            // would be too late now — rewrite the legacy shape again and take
+            // the read-only snapshot, which must show the model keyless (no
+            // store writes on that path).
+            std::fs::write(
+                &path,
+                r#"{"advanced":{"active_model_id":"m-legacy","saved_models":[
+                    {"id":"m-legacy","name":"Legacy Inline","preset":"deepseek",
+                     "model":"deepseek-chat","base_url":"https://api.deepseek.com",
+                     "api_key":"sk-legacy-inline-key"}]}}"#,
+            )
+            .unwrap();
+            let snapshot = match UserPrefs::load_for_validation_detail() {
+                SettingsValidationLoad::Loaded(prefs) => *prefs,
+                other => panic!("a valid legacy file must snapshot: {other:?}"),
+            };
+            let snapshot_model = snapshot
+                .advanced
+                .saved_models
+                .iter()
+                .find(|model| model.id == "m-legacy")
+                .expect("the snapshot keeps the model");
+            assert!(
+                snapshot_model.credential_ref.is_none() && snapshot_model.api_key.is_empty(),
+                "the validation snapshot strips the key without creating a reference: {snapshot_model:?}"
+            );
+
+            // The adoption: the snapshot picks up exactly the migrated
+            // metadata so the run resolves the same model with usable auth.
+            let mut gate_snapshot = snapshot;
+            gate_snapshot.adopt_migrated_model_credential_metadata(&boot);
+            let adopted = gate_snapshot
+                .advanced
+                .saved_models
+                .iter()
+                .find(|model| model.id == "m-legacy")
+                .expect("the adopted snapshot keeps the model");
+            assert_eq!(
+                adopted.credential_ref, migrated.credential_ref,
+                "the adopted record must carry the boot load's migrated reference"
+            );
+            assert_eq!(adopted.credential_state, migrated.credential_state);
+            assert_eq!(adopted.has_secret, migrated.has_secret);
+            assert!(
+                adopted.api_key.is_empty(),
+                "the adoption must not resurrect plaintext key material"
+            );
+
+            // Already-referenced records keep their own metadata, and ids
+            // absent from the migrated prefs are left untouched.
+            let mut with_own = gate_snapshot.clone();
+            let own_reference = crate::platform::credential_store::CredentialReference::for_model(
+                "m-adopted-elsewhere",
+            );
+            let model = with_own
+                .advanced
+                .saved_models
+                .iter_mut()
+                .find(|model| model.id == "m-legacy")
+                .unwrap();
+            model.credential_ref = Some(own_reference.clone());
+            with_own.adopt_migrated_model_credential_metadata(&boot);
+            let kept = with_own
+                .advanced
+                .saved_models
+                .iter()
+                .find(|model| model.id == "m-legacy")
+                .unwrap();
+            assert_eq!(
+                kept.credential_ref,
+                Some(own_reference),
+                "an existing reference must not be overwritten"
+            );
         });
     }
 

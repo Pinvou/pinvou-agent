@@ -5750,13 +5750,34 @@ fn search_test<S: CredentialStore>(
         match resolve_search_key(store, provider) {
             // The resolver's contract: a returned key is already trimmed and
             // non-empty.
-            Ok(Some(key)) => {
+            Ok(ResolvedSearchKey::Key(key)) => {
                 let Some(endpoint) = search_api_endpoint(provider) else {
                     unreachable!("Bing is routed to `run_bing_probe` before the api-key lane")
                 };
                 run_search_api_probe_at(provider, &key, endpoint)
             }
-            Ok(_) => SearchProbe {
+            // Round-16 review P2-2: a valid unmigrated legacy configuration
+            // (the file stores `search.api_key` for this active provider) is a
+            // DIFFERENT state from a never-configured one. Retrying this
+            // read-only command cannot perform the migration the persisting
+            // paths run, so the row must say so instead of the misleading
+            // `no_api_key` — the remedy is one persisting save (app restart /
+            // settings save), or re-storing the key with `settings search set`.
+            Ok(ResolvedSearchKey::LegacyUnmigrated) => SearchProbe {
+                ok: false,
+                code: "legacy_key_unmigrated",
+                detail: Some(format!(
+                    "settings.json stores the {} api key as a legacy plaintext search.api_key \
+                     field, which this read-only probe cannot migrate into the credential \
+                     store; save settings once in the Pinvou app (or run `pinvou settings \
+                     search set --provider {} --api-key-env <ENV_VAR>` with the same key) \
+                     to migrate it, then retry",
+                    provider.as_str(),
+                    provider.as_str()
+                )),
+                verified: VERIFIED_CREDENTIAL_PRESENCE,
+            },
+            Ok(ResolvedSearchKey::Absent) => SearchProbe {
                 ok: false,
                 code: "no_api_key",
                 detail: Some(format!(
@@ -6633,6 +6654,23 @@ fn body_carries_challenge_markers(bytes: &[u8]) -> bool {
         .any(|marker| bytes_contain_needle(&lowered, marker))
 }
 
+/// What [`resolve_search_key`] found for the probed provider.
+#[derive(Debug)]
+enum ResolvedSearchKey {
+    /// A usable key (already trimmed and non-empty).
+    Key(String),
+    /// No credential reference and no legacy inline key: the key is genuinely
+    /// absent, and `no_api_key` is an honest verdict.
+    Absent,
+    /// The settings file stores a non-empty legacy plaintext `search.api_key`
+    /// for this provider (it is the ACTIVE provider, and it accepts keys), but
+    /// the credential map has no stored reference yet. A read-only probe can
+    /// never run that migration, so it must NOT report the plain `no_api_key`
+    /// verdict — the caller surfaces an actionable migration result instead
+    /// (round-16 review P2-2).
+    LegacyUnmigrated,
+}
+
 /// Resolves the key a real search request would sign with, in the order
 /// `features/assistant/platform/bridge.rs::search_api_key` uses: the
 /// provider's environment variable names first (`env_key_names`), then the
@@ -6647,42 +6685,72 @@ fn body_carries_challenge_markers(bytes: &[u8]) -> bool {
 /// CLI can load it is unconditionally `None`. Mirroring it would add a tier
 /// that can never fire and imply the CLI reads a plaintext key out of
 /// settings.json, which it must never do.
+///
+/// Round-16 review P2-2: the CLI still must DISTINGUISH that legacy state
+/// from a truly absent key. A valid unmigrated configuration (the file
+/// carries `search.api_key` for the active provider, nothing in
+/// `credentials`) is migrated into the credential store by the persisting
+/// paths — but this read-only probe skips them, and retrying cannot perform
+/// the migration. Reporting `no_api_key` there misdirected the operator
+/// toward re-entering a key the app would have migrated for them, so the
+/// legacy shape surfaces as [`ResolvedSearchKey::LegacyUnmigrated`] and the
+/// caller renders an actionable migration result while the read-only
+/// contract (no quarantine, no persist, no store write) stays intact.
 fn resolve_search_key<S: CredentialStore>(
     store: &S,
     provider: SearchProvider,
-) -> Result<Option<String>, String> {
+) -> Result<ResolvedSearchKey, String> {
     for name in provider.env_key_names() {
         if let Ok(value) = std::env::var(name) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_owned()));
+                return Ok(ResolvedSearchKey::Key(trimmed.to_owned()));
             }
         }
     }
     // Read-only probe, so the read must stay read-only: `load()` is the
     // persisting variant (it runs the (idempotent) migrations and can
-    // quarantine a corrupt settings.json), while `load_for_validation()`
-    // skips both. A degraded store refuses here instead of answering
-    // `no_api_key` — a key the probe cannot read is not a key the probe
-    // knows to be absent, the same honest-miss rule as the reference `get`
-    // below.
-    let Some(prefs) = UserPrefs::load_for_validation() else {
+    // quarantine a corrupt settings.json), while
+    // `load_for_validation_with_legacy_search_key()` skips both and only
+    // OBSERVES the legacy field. A degraded store refuses here instead of
+    // answering `no_api_key` — a key the probe cannot read is not a key the
+    // probe knows to be absent, the same honest-miss rule as the reference
+    // `get` below.
+    let Some((prefs, legacy_search_key_present)) =
+        UserPrefs::load_for_validation_with_legacy_search_key()
+    else {
         return Err(
             "settings read degraded: the existing settings file could not be read or parsed; the saved search key cannot be resolved (fix or remove settings.json, then retry)"
                 .to_string(),
         );
     };
+    // The legacy promotion (`promote_legacy_top_level_api_key`) folds the
+    // field into the ACTIVE provider's entry — and only into providers that
+    // accept a key at all (Bing never gets one). Mirror exactly that shape,
+    // so the flag fires only where a real save would migrate a key this
+    // provider would actually use.
+    let legacy_verdict = || {
+        if legacy_search_key_present
+            && prefs.search.provider == provider
+            && provider.supports_api_key()
+        {
+            ResolvedSearchKey::LegacyUnmigrated
+        } else {
+            ResolvedSearchKey::Absent
+        }
+    };
     // Deliberately NO refresh_credential_states_with_store here: it performs
     // a keychain `get` per configured provider (double keychain I/O on the
     // target, N pointless reads on the others) and this function re-reads
     // the reference's value itself anyway — every refresh outcome yields the
-    // identical verdict on the path below (cleared ref -> None; kept ref ->
-    // the explicit get decides), so the extra round trips bought nothing.
+    // identical verdict on the path below (cleared ref -> legacy/absent
+    // verdict; kept ref -> the explicit get decides), so the extra round
+    // trips bought nothing.
     let Some(credential) = prefs.search.credentials.get(&provider) else {
-        return Ok(None);
+        return Ok(legacy_verdict());
     };
     let Some(reference) = credential.credential_ref.clone() else {
-        return Ok(None);
+        return Ok(legacy_verdict());
     };
     // A keychain failure is a credential-store problem, not "no key":
     // swallowing it here would degrade every signed request into a
@@ -6700,12 +6768,19 @@ fn resolve_search_key<S: CredentialStore>(
     // (this lane's own suggested repair, `settings search set`, overwrites
     // the same deterministic reference). The caller maps this error to the
     // `credential_unavailable` probe row like every other lane.
-    honest_reference_get(store, &reference, value, || {
+    // A VERIFIED-absent stored value (store reachable, reference resolves to
+    // nothing usable) falls through to the same legacy/absent verdict as a
+    // missing reference: the legacy promotion overwrites the empty entry on
+    // the persisting paths, so the migration result stays the honest one.
+    match honest_reference_get(store, &reference, value, || {
         format!(
             "the OS keyring holding the {} search key is unreachable from this process; the stored key cannot be verified here",
             provider.as_str()
         )
-    })
+    })? {
+        Some(key) => Ok(ResolvedSearchKey::Key(key)),
+        None => Ok(legacy_verdict()),
+    }
 }
 
 #[cfg(test)]
@@ -12950,7 +13025,102 @@ mod tests {
             .expect("the seeding search set must succeed");
         let key = resolve_search_key(&store, SearchProvider::Metaso)
             .expect("a valid store resolves the saved search key");
-        assert_eq!(key.as_deref(), Some("sk-seeded"));
+        assert_eq!(
+            match key {
+                ResolvedSearchKey::Key(key) => Some(key),
+                other => panic!("expected a resolved key, got {other:?}"),
+            }
+            .as_deref(),
+            Some("sk-seeded")
+        );
+    }
+
+    /// Round-16 review P2-2: a VALID unmigrated legacy configuration (the
+    /// file stores a non-empty plaintext `search.api_key` for the active
+    /// provider, nothing under `credentials`) must not collapse into the
+    /// plain `no_api_key` verdict — the persisting paths migrate that key
+    /// into the credential store, this read-only probe cannot, and retrying
+    /// can never change that. The resolver reports the legacy state instead
+    /// (the caller renders `legacy_key_unmigrated`), WITHOUT disclosing the
+    /// key itself and without any store write, quarantine, or migration.
+    #[test]
+    fn resolve_search_key_reports_a_valid_legacy_config_as_unmigrated_not_absent() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = TempHome::new("search-key-legacy-unmigrated");
+        let settings = home.join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"search":{"provider":"tavily","api_key":"tvly-legacy-key"}}"#,
+        )
+        .unwrap();
+        let store = RecordingStore::new();
+
+        // The legacy shape for the ACTIVE provider: unmigrated, not absent.
+        let resolved = resolve_search_key(&store, SearchProvider::Tavily)
+            .expect("a valid legacy file is a resolution, not an error");
+        assert!(
+            matches!(resolved, ResolvedSearchKey::LegacyUnmigrated),
+            "the legacy config must surface as the migration result: {resolved:?}"
+        );
+
+        // The read-only contract holds end to end: the file keeps its legacy
+        // field verbatim, no quarantine copy appears, and no keyring
+        // operation ran (the flag is an observation, never a store lookup).
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            br#"{"search":{"provider":"tavily","api_key":"tvly-legacy-key"}}"#,
+            "the read-only probe must not touch or migrate the legacy file"
+        );
+        assert!(
+            !std::fs::read_dir(&*home)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt-")),
+            "no quarantine copy may appear next to the valid file"
+        );
+        assert!(
+            store.operations().is_empty(),
+            "the legacy verdict must precede any keyring effect: {:?}",
+            store.operations()
+        );
+
+        // The promotion targets the ACTIVE provider only: the same legacy
+        // key probed against a DIFFERENT provider is honestly absent.
+        let resolved = resolve_search_key(&store, SearchProvider::Metaso)
+            .expect("a different provider is still a resolution");
+        assert!(
+            matches!(resolved, ResolvedSearchKey::Absent),
+            "the legacy key belongs to the active provider; metaso is honestly absent: {resolved:?}"
+        );
+
+        // An already-migrated file (reference stored, legacy field gone) is
+        // unaffected: the resolver falls back to the stored-reference path.
+        // The migrated shape is written by the REAL `search set` lane so the
+        // fixture cannot drift from the product's reference spelling.
+        std::fs::write(
+            &settings,
+            r#"{"theme":"liquid-light","language":"en","search":{"provider":"tavily"}}"#,
+        )
+        .unwrap();
+        let _seed_key = TempEnv::set("MODELS_UNIT_TEST_KEY", "tvly-stored-key");
+        search_set(
+            &store,
+            SearchProvider::Tavily,
+            &Some("MODELS_UNIT_TEST_KEY".to_owned()),
+            false,
+            false,
+            OutputMode::Human,
+        )
+        .expect("the seeding search set must succeed");
+        let resolved = resolve_search_key(&store, SearchProvider::Tavily)
+            .expect("a migrated store resolves the reference");
+        assert!(
+            matches!(&resolved, ResolvedSearchKey::Key(key) if key == "tvly-stored-key"),
+            "the migrated shape must resolve through the stored reference: {resolved:?}"
+        );
     }
 
     /// The armed peer write must land in the SHARED backend only — the same

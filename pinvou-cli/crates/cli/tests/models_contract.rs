@@ -1215,6 +1215,96 @@ fn settings_search_test_without_a_key_verifies_only_credential_presence() {
     }
 }
 
+/// Round-16 review P2-2: a VALID unmigrated legacy configuration (the file
+/// carries the active provider's key as the plaintext `search.api_key` field)
+/// used to report the same `no_api_key` verdict as a never-configured
+/// provider — while the app's persisting paths migrate exactly that field
+/// into the credential store, so a real search WOULD have a usable key. A
+/// read-only probe can never perform that migration and retrying cannot
+/// either, so the row must be a distinct, actionable migration result that
+/// leaves the file untouched (no quarantine, no persist, no store write) —
+/// the read-only contract this command has documented since round-11.
+#[test]
+fn settings_search_test_reports_a_valid_legacy_config_as_unmigrated() {
+    let _env = env_lock();
+    let home = sandbox_home("search-test-legacy");
+    let _restore_search_keys = clear_search_provider_keys();
+    let settings = home.path().join("settings.json");
+    std::fs::write(
+        &settings,
+        r#"{"search":{"provider":"tavily","api_key":"tvly-legacy-contract-key"}}"#,
+    )
+    .unwrap();
+
+    let (stdout, code) = run_outcome(&[
+        "pinvou", "--output", "json", "settings", "search", "test", "tavily",
+    ]);
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("tavily: {e}: {stdout}"));
+    assert_eq!(
+        code,
+        ExitCode::Failed,
+        "tavily: the row still fails: {stdout}"
+    );
+    assert_eq!(value["provider"], "tavily");
+    assert_eq!(value["ok"], false, "{stdout}");
+    assert_eq!(
+        value["code"], "legacy_key_unmigrated",
+        "the legacy shape must be its own verdict, not no_api_key: {stdout}"
+    );
+    assert_eq!(value["verified"], "credential_presence", "{stdout}");
+    let detail = value["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("migrate") && detail.contains("settings search set"),
+        "the detail must carry the actionable migration remedy: {stdout}"
+    );
+    assert!(
+        !stdout.contains("tvly-legacy-contract-key"),
+        "the probe must never disclose the legacy key material: {stdout}"
+    );
+
+    // The read-only contract survives the new verdict: the legacy field is
+    // exactly where it was, and no quarantine copy appeared beside it.
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        r#"{"search":{"provider":"tavily","api_key":"tvly-legacy-contract-key"}}"#,
+        "the read-only probe must not touch or migrate the legacy file"
+    );
+    let home = home.path();
+    assert!(
+        !std::fs::read_dir(home)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("settings.json.corrupt-")),
+        "no quarantine copy may appear next to the valid file"
+    );
+
+    // The promotion targets the ACTIVE provider only: probing a DIFFERENT
+    // provider stays the honest `no_api_key` (the legacy key belongs to
+    // tavily; metaso is genuinely unconfigured).
+    let (stdout, _) = run_outcome(&[
+        "pinvou", "--output", "json", "settings", "search", "test", "metaso",
+    ]);
+    assert!(
+        stdout.contains("\"code\":\"no_api_key\""),
+        "a provider the legacy key does not serve stays honestly absent: {stdout}"
+    );
+
+    // Human mode carries the same verdict and remedy.
+    let (human, _) = run_outcome(&["pinvou", "settings", "search", "test", "tavily"]);
+    assert!(
+        human.contains("code: legacy_key_unmigrated") && human.contains("migrate"),
+        "the human line must carry the migration verdict and remedy: {human}"
+    );
+    assert!(
+        !human.contains("no_api_key"),
+        "the legacy row must not regress into the absent verdict: {human}"
+    );
+}
+
 /// `settings search set --provider P --clear` is a credential operation on P,
 /// not a selection of P. It used to run `prefs.search.provider = provider`
 /// unconditionally, so clearing a NON-active provider's key silently moved

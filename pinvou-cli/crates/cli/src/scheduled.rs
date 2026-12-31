@@ -3244,9 +3244,15 @@ enabled in settings",
 /// is covered at the source.
 fn organize_headless(prefs: UserPrefs) -> Result<(), String> {
     let result = pinvou3_lib::headless_bridge::run_windowless_host(|pool, _store| async move {
-        let mut bridge = pool.bridge.clone();
-        bridge.prefs = prefs;
-        bridge.session_model = None;
+        // The pool's shared constructor replaces the hand-rolled
+        // prefs-snapshot swap: the gate snapshot stays the run's prefs (the
+        // preflight decision) while its model credentials are first
+        // reconciled with the boot load's migrated metadata — the read-only
+        // snapshot cannot carry the `credential_ref` this boot minted for a
+        // legacy plaintext key, and replacing the prefs wholesale used to
+        // discard it, so the first run resolved the model keyless
+        // (round-16 review P2-3, same fix as `memory organize`).
+        let bridge = pool.shared_bridge_with_preflight_prefs(prefs);
         // The work-closure bound (`WorkFuture: Future<Output =
         // anyhow::Result<T>>`) pins the error type by inference, exactly
         // like `memory organize`'s closure — so anyhow is never named
