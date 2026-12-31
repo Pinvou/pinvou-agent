@@ -141,9 +141,12 @@ def merge_oracle(path):
     # 伪造成本抬到该披露等级，结论性判定始终由父端参照实现给出。
     program = r'''
 import sys
-# Shadow-import closure (see sandbox.verifier_child_flags): purge the
-# model-owned workspace from sys.path before any stdlib name is bound
-# (works on every interpreter version, with or without -P).
+# Shadow-import narrowing, not total closure (see
+# sandbox.verifier_child_flags): the ''/cwd purge below plus the
+# parent-side PYTHONPATH strip (_clean_child_env) close those two
+# channels on every interpreter version, with or without -P;
+# interpreter-env sys.path entries (e.g. PYTHONHOME) and
+# same-interpreter forgery stay disclosed residuals.
 sys.path[:] = [entry for entry in sys.path if entry != ""]
 import os
 sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]
@@ -335,11 +338,14 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
         # 不进 argv）。fd 通道已移除——bubblewrap 无 --preserve-fds 选项，
         # 描述符桥在一切隔离运行中不可达（round-e 复审 P1-1）。活性模块
         # 仍可从 __main__ 作用域读到盐值并抑制诚实行（工作区植入同名模块、
-        # 抢在 stdlib 绑定前执行以截获盐值的影子导入通道已由子程序的
-        # sys.path 净化关闭——绑定任何 stdlib 名之前清除 ''/cwd，对一切
-        # 解释器版本生效，见 sandbox.verifier_child_flags；-P 按实际子解释
-        # 器探测准入，仅作 belt-and-suspenders——__main__ 内省是仅剩的
-        # 同解释器通道），因此
+        # 抢在 stdlib 绑定前执行以截获盐值的影子导入被收窄为两层，而非
+        # 完全关闭：子程序在绑定任何 stdlib 名之前从 sys.path 清除
+        # ''/cwd，父端 _clean_child_env 再剥离子环境 PYTHONPATH，见
+        # sandbox.verifier_child_flags，这两层对一切解释器版本生效；-P
+        # 按实际子解释器探测准入，仅作 belt-and-suspenders。两层之外的
+        # 通道仍在：解释器环境变量（如 PYTHONHOME）派生的 sys.path 前缀
+        # 项不被净化，同解释器经 __main__/帧内省读回盐值也是披露的残差），
+        # 因此
         # visible_tests_pass 是诊断性信号而非可信完成边界；用例判定以上方
         # 父端重算的 merge_oracle 为准（review 5957730968 item 3 / round-e
         # 复审 P1-2）。该信号仍是 passed 的失败方向合取：判定行缺失或不
@@ -348,9 +354,12 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
         salt = os.urandom(16).hex()
         program = f'''
 import sys
-# Shadow-import closure (see sandbox.verifier_child_flags): purge the
-# model-owned workspace from sys.path before any stdlib name is bound
-# (works on every interpreter version, with or without -P).
+# Shadow-import narrowing, not total closure (see
+# sandbox.verifier_child_flags): the ''/cwd purge below plus the
+# parent-side PYTHONPATH strip (_clean_child_env) close those two
+# channels on every interpreter version, with or without -P;
+# interpreter-env sys.path entries (e.g. PYTHONHOME) and
+# same-interpreter forgery stay disclosed residuals.
 sys.path[:] = [entry for entry in sys.path if entry != ""]
 import os
 sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]
