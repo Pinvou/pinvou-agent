@@ -2068,6 +2068,39 @@ pub fn restore_checkpoint(
                 }
             ))
         })?;
+    // 2026-12-31 评审 P1（目录→普通文件替换冲突必须在写回前检出）：快照把
+    // 某路径跟踪成普通文件，工作区同路径却是目录且内含待保留敏感文件时，
+    // `checkout-index -f -a` 必须把目录替换成普通文件——实测（含本机 POSIX
+    // Git 与评审的 Windows Git fixture）会物理删除目录树，原件先于写回后的
+    // 保留判断死亡；随后忽略规则翻转时 check-ignore 对已不存在的子路径仍判
+    // 「ignored」，旧实现据此丢弃副本并报成功。checkout 前检出该冲突并中止
+    // 整个回退：工作区未动、原件全部存活，暂存明文副本按冗余清理。探测自身
+    // fail-closed：清单失败同样在写回前中止。
+    match find_tracked_conflict_with_staged(&repo, &execution_root, &staged_secrets) {
+        Ok(true) => {
+            let cleanup = fs::remove_dir_all(&keep_dir);
+            bail!(
+                "快照会把包含待保留文件的目录替换为普通文件（替换冲突，回退已中止，工作区未动）；请先手动处理冲突后重试；敏感文件副本{}",
+                if cleanup.is_ok() {
+                    "已清理"
+                } else {
+                    "清理失败，明文副本滞留"
+                }
+            );
+        }
+        Ok(false) => {}
+        Err(error) => {
+            let cleanup = fs::remove_dir_all(&keep_dir);
+            bail!(
+                "探测快照与本地目录的替换冲突失败（回退已中止，工作区未动；敏感文件副本{}）: {error:#}",
+                if cleanup.is_ok() {
+                    "已清理"
+                } else {
+                    "清理失败，明文副本滞留"
+                }
+            );
+        }
+    }
     if let Err(checkout_error) = git_ok(&repo, &execution_root, &["checkout-index", "-f", "-a"]) {
         // 原件仍在（clean 未执行），暂存副本是冗余明文：先尝试清理账本里的
         // 副本；清不掉就把目录位置写进错误——绝不让明文副本无披露地滞留
@@ -2676,6 +2709,55 @@ fn snapshot_ignore_flip_dirs(repo: &Path, execution_root: &Path) -> Result<Vec<S
     Ok(flip_dirs)
 }
 
+/// 回退写回前的目录替换冲突探测（2026-12-31 评审 P1）：影子 index 此刻持有
+/// 恢复目标树（read-tree + 敏感条目清理之后），逐条流式读取其跟踪清单，
+/// 判定是否有跟踪条目落在任一已暂存候选的祖先路径上——或恰好等于候选路径
+/// （清理本应删掉它，防御性兜底）。这类条目让 `checkout-index -f -a` 把
+/// 候选所在目录替换成普通文件/链接：Git 会先物理移除目录树（POSIX 与
+/// Windows 实测同行为），待保留原件先于写回后的保留判断死亡；其后基于规
+/// 则的 check-ignore 对已不存在的子路径仍可能判 ignored，丢弃唯一副本还报
+/// 成功。命中返回 `Ok(true)`；清单失败按 `Err` 返回，调用方在写回前中止
+/// 整个回退（fail-closed）。记录单条驻留内存，冲突集为候选的少量祖先；错
+/// 误不携带路径（候选含敏感相对路径，与模块其他错误同一披露口径）。
+fn find_tracked_conflict_with_staged(
+    repo: &Path,
+    execution_root: &Path,
+    staged: &[StagedSecret],
+) -> Result<bool> {
+    if staged.is_empty() {
+        return Ok(false);
+    }
+    let mut conflict_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for entry in staged {
+        let mut ancestor = entry.relative.parent();
+        while let Some(dir) = ancestor {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            conflict_paths.insert(dir.to_path_buf());
+            ancestor = dir.parent();
+        }
+        conflict_paths.insert(entry.relative.clone());
+    }
+    let spill = CheckpointSpill::create(repo)?;
+    let output = git_listing_spilled(repo, execution_root, &["ls-files", "-z"], &spill)?;
+    if !output.status.success() {
+        bail!(
+            "git ls-files 失败: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let file = fs::File::open(spill.path()).context("open checkpoint tracked listing spill")?;
+    let mut conflict = false;
+    for_each_listing_record(std::io::BufReader::new(file), |record| {
+        if conflict_paths.contains(&platform::path_from_bytes(record)) {
+            conflict = true;
+        }
+        Ok(())
+    })?;
+    Ok(conflict)
+}
+
 /// 候选路径是否落在会翻转 ignore 状态的目录链上（[`snapshot_ignore_flip_dirs`]
 /// 结果的命中判定）：目录前缀按 ASCII 折叠大小写比较，根目录差异（空串）
 /// 命中一切。非 UTF-8 路径无法做精确字符串前缀比对，保守返回 true（多暂存
@@ -2702,6 +2784,14 @@ fn ignore_flip_possible(path: &Path, flip_dirs: &[String]) -> bool {
 ///
 /// 本步没有可失败分支：改写后的失败面保持在既有「如实报告已完成阶段」的
 /// 清理/放回路径内，不会制造「报错但回退已发生」的新状态。
+///
+/// 2026-12-31 评审 P1（终判必须核实原件存活）：check-ignore 是纯规则判定，
+/// 不问路径是否还存在。「仍 ignored → clean 不波及 → 副本冗余」的推理隐含
+/// 前提是原件仍在旧路径上；checkout-index 已把候选所在目录替换掉时（探测
+/// 网外的残留替换路径）规则会描述一个已消失的子路径，此时丢弃副本等于把
+/// 仅存数据销毁后报成功。因此判 ignored 的候选必须经 lstat 复核原件仍是
+/// 普通文件才丢弃副本；原件缺失/非普通文件的候选进入放回清单，由放回侧
+/// 祖先校验如实报「放回失败、副本保留」。
 fn partition_staged_secrets(
     repo: &Path,
     execution_root: &Path,
@@ -2721,13 +2811,20 @@ fn partition_staged_secrets(
         .iter()
         .filter(|entry| {
             let ignored = ignored_set.contains(entry.relative.as_path());
-            if ignored {
-                // clean 不波及 ignored 文件，明文副本的使命在判断成立的
-                // 瞬间结束——立即丢弃，明文只在必要时进账本（尽力而为；
-                // 残留由 keep_dir 收尾统一清理）。
+            if !ignored {
+                return true;
+            }
+            // clean 不波及 ignored 文件，明文副本的使命在「原件确认存活」
+            // 的瞬间结束——立即丢弃，明文只在必要时进账本（尽力而为；残留
+            // 由 keep_dir 收尾统一清理）。原件缺失或不再是普通文件时副本是
+            // 唯一数据，保留进放回清单。
+            let original_alive = fs::symlink_metadata(execution_root.join(&entry.relative))
+                .map(|meta| meta.is_file())
+                .unwrap_or(false);
+            if original_alive {
                 let _ = fs::remove_file(keep_dir.join(&entry.relative));
             }
-            !ignored
+            !original_alive
         })
         .cloned()
         .collect()
@@ -3701,12 +3798,12 @@ mod tests {
     }
 
     /// P1-2 端到端（真实 git）：快照里 `sub` 是指向工作区外 `outside` 的符号链接；
-    /// 恢复前工作区把 `sub` 换成真实目录并放入非 ignored 的 `.env`（暂存进 keep_dir）。
-    /// `checkout-index -f -a` 把 `sub` 目录替换回符号链接（exit 0），随后 `check-ignore`
-    /// 对 `sub/.env` 报 exit 128 `beyond a symbolic link`。旧 `batch_check_ignored` 把
-    /// 128 当空 ignored 集 → 分类 preserved → `create_dir_all` + `fs::copy` 穿链覆盖
-    /// 外部 `.env`。修复后：放回的祖先非符号链接校验拒绝写入、恢复报错、外部金丝雀
-    /// 原封不动，且明文副本在 `restore-keeps-kept` 中保全不丢。
+    /// 恢复前工作区把 `sub` 换成真实目录并放入敏感 `.env`（暂存进 keep_dir）。
+    /// 2026-12-31 评审 P1 后契约升级：写回前的目录替换冲突探测在 `checkout-index`
+    /// **之前**中止整个回退（跟踪条目 `sub` 占住候选祖先路径，写回必然把目录
+    /// 替换回符号链接）——工作区未动、外部金丝雀不可能被波及、原件全部存活
+    /// （无需救援副本，暂存目录按冗余清理）。放回侧祖先非符号链接校验仍是
+    /// 探测网外的防御纵深（源码契约钉 + reconcile 侧钉保留覆盖）。
     #[test]
     #[cfg(unix)]
     fn restore_refuses_ancestor_symlink_escape_and_keeps_outside_untouched() {
@@ -3736,8 +3833,12 @@ mod tests {
         exec.write("ok.txt", "v2\n");
 
         let error = restore_checkpoint(ledger.path(), exec.path(), &target.id)
-            .expect_err("祖先被替换为外部符号链接时必须拒绝穿链放回并如实报错");
+            .expect_err("祖先被快照跟踪条目占住时必须在写回前中止回退并如实报错");
         let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("替换冲突") && rendered.contains("工作区未动"),
+            "错误必须说明替换冲突与工作区未动: {rendered}"
+        );
         assert!(
             !rendered.contains("sub/.env") && !rendered.contains("WORKSPACE_SECRET"),
             "错误消息不得泄露敏感路径或内容: {rendered}"
@@ -3752,23 +3853,33 @@ mod tests {
             1,
             "外部目录不得新增任何文件"
         );
+        // 中止发生在 checkout 之前：目录与其中的原件原样保留。
         assert_eq!(
             fs::read_to_string(exec.path().join("sub/.env"))
                 .ok()
                 .as_deref(),
-            Some("OUTSIDE_CANARY\n"),
-            "经已恢复的快照符号链接 sub 读到的只能是未改动的外部金丝雀内容"
+            Some("WORKSPACE_SECRET\n"),
+            "待保留原件必须在写回前中止下原样存活"
         );
-
+        assert_eq!(
+            exec.read("ok.txt").as_deref(),
+            Some("v2\n"),
+            "checkout 不得执行（快照内容不得写回）"
+        );
+        // 原件全部存活：暂存副本按冗余清理，preserved 区不产生救援副本
+        // （该目录仅在放回失败滞留时才创建；缺失同样视为无副本）。
         let kept_root = checkpoints_dir(ledger.path()).join(RESTORE_KEEP_PRESERVED_DIR);
         let mut rescued = false;
-        for entry in fs::read_dir(&kept_root).unwrap().flatten() {
+        for entry in fs::read_dir(&kept_root)
+            .map(|entries| entries.flatten().collect::<Vec<_>>())
+            .unwrap_or_default()
+        {
             let candidate = entry.path().join("sub/.env");
             if fs::read(&candidate).ok().as_deref() == Some(b"WORKSPACE_SECRET\n".as_slice()) {
                 rescued = true;
             }
         }
-        assert!(rescued, "被拒放回的唯一明文副本必须保全在 preserved 区");
+        assert!(!rescued, "原件存活时不得产生冗余明文救援副本");
     }
 
     /// P1-2 对账侧（reconcile_keep_dir）：祖先是指向外部目录的符号链接时，无论
@@ -4441,6 +4552,132 @@ mod tests {
             outcome.preserved_secrets,
             vec![".env".to_string()],
             "回执必须列出被放回的文件清单"
+        );
+    }
+
+    /// 2026-12-31 评审 P1（分区终判必须核实原件存活）：`check-ignore` 是纯
+    /// 规则判定，不管路径是否还存在。checkout-index 把候选所在目录替换成
+    /// 普通文件后原件已不在，规则却仍说「ignored → clean 不波及 → 副本冗
+    /// 余」——旧实现据此丢弃副本并报成功，唯一数据随之消失。修复后只有
+    /// 原件经 lstat 复核仍存活时才丢弃副本；原件缺失的候选进入放回清单，
+    /// 由放回侧的祖先校验如实报「放回失败、副本保留」。本钉红：原件不在
+    /// （目录被替换的最小形）时被忽略的候选必须保留副本；对照项原件存活
+    /// 时副本照旧丢弃。把「缺失也丢弃」改回去本钉红。
+    #[test]
+    fn partition_keeps_staged_copy_when_original_gone_despite_ignored() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("partition-gone-ledger");
+        let exec = TestDir::new("partition-gone-exec");
+        exec.write("seed.txt", "seed\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+
+        let keep_dir = checkpoints_dir(ledger.path())
+            .join(RESTORE_KEEP_DIR)
+            .join("partition-probe");
+        ensure_private_dir(&keep_dir).unwrap();
+        let staged = vec![
+            StagedSecret {
+                relative: PathBuf::from("subdir/.env"),
+                original_mode: 0o644,
+            },
+            StagedSecret {
+                relative: PathBuf::from(".env"),
+                original_mode: 0o644,
+            },
+        ];
+        fs::create_dir_all(keep_dir.join("subdir")).unwrap();
+        fs::write(keep_dir.join("subdir").join(".env"), "TOKEN=dir\n").unwrap();
+        fs::write(keep_dir.join(".env"), "TOKEN=root\n").unwrap();
+        // 原件：根 .env 存活；subdir/.env 已消失（checkout 目录替换后的形态）。
+        // 影子仓库 info/exclude 的敏感模式让两条路径都判 ignored。
+        exec.write(".env", "TOKEN=root-live\n");
+
+        let preserved =
+            partition_staged_secrets(&repo_dir(ledger.path()), exec.path(), &staged, &keep_dir);
+        assert_eq!(
+            preserved.len(),
+            1,
+            "原件缺失的候选不得按 ignored 丢弃: {preserved:?}"
+        );
+        assert_eq!(preserved[0].relative, PathBuf::from("subdir/.env"));
+        assert!(
+            keep_dir.join("subdir").join(".env").exists(),
+            "原件缺失时暂存副本是唯一数据，必须保留"
+        );
+        assert!(
+            !keep_dir.join(".env").exists(),
+            "原件存活时冗余副本仍应就地丢弃"
+        );
+    }
+
+    /// 2026-12-31 评审 P1（目录→普通文件替换冲突必须在写回前检出）：快照把
+    /// `subdir` 跟踪成普通文件，回退时本地 `subdir/` 却是目录且内含待保留的
+    /// 敏感文件。checkout-index 必须把目录替换成普通文件——Windows Git 会
+    /// 物理删除目录树（评审用 Windows Git fixture 复现），原件先于保留判断
+    /// 死亡；写回后忽略规则翻转，check-ignore 对已不存在的子路径仍说
+    /// 「ignored」，旧实现丢副本报成功。修复后在 checkout 前检出该冲突并
+    /// 中止整个回退：工作区未动、原件全部存活。本钉红：旧实现在 POSIX 上
+    /// 走 checkout 失败分支（错误措辞不同且 ok.txt 已被写回快照内容），
+    /// 在 Windows 上直接报成功且 .env 丢失。
+    #[test]
+    fn restore_aborts_when_snapshot_entry_replaces_rescue_directory() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("dir-replace-ledger");
+        let exec = TestDir::new("dir-replace-exec");
+        // turn 1：快照把 subdir 跟踪成普通文件。
+        exec.write("ok.txt", "v1\n");
+        exec.write(".gitignore", "build/\n");
+        exec.write("subdir", "blob content\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+
+        // turn 2（不建快照）：subdir 变目录且内含 .env；磁盘 .gitignore 的
+        // `!.env` 否定规则让候选写回前判非 ignored（必然暂存）。
+        fs::remove_file(exec.path().join("subdir")).unwrap();
+        fs::create_dir_all(exec.path().join("subdir")).unwrap();
+        exec.write("subdir/.env", "TOKEN=local\n");
+        exec.write("ok.txt", "v2-local\n");
+        exec.write(".gitignore", "build/\n!.env\n");
+
+        let error = restore_checkpoint(ledger.path(), exec.path(), &first.id)
+            .expect_err("目录替换冲突必须在写回前中止回退");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("替换冲突") && message.contains("工作区未动"),
+            "错误必须说明冲突与工作区未动: {message}"
+        );
+        // 中止在 checkout 之前：用户当前内容全部原样保留。
+        assert_eq!(
+            exec.read("subdir/.env").as_deref(),
+            Some("TOKEN=local\n"),
+            "待保留文件必须在写回前中止下存活"
+        );
+        assert_eq!(
+            exec.read("ok.txt").as_deref(),
+            Some("v2-local\n"),
+            "checkout 不得执行（快照内容不得写回）"
+        );
+        assert_eq!(
+            exec.read(".gitignore").as_deref(),
+            Some("build/\n!.env\n"),
+            "快照的 .gitignore 不得写回"
         );
     }
 
