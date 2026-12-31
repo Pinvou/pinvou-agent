@@ -3055,7 +3055,7 @@ test('P2-1 a transient card created during the load await renders exactly once a
     'direct hydrate keeps a single careful_blocked copy');
 });
 
-test('P2-5 a benign chat:usage during a failed pending fetch keeps the conservative busy', async () => {
+test('P2-5 benign broadcasts (chat:usage + resolution broadcasts) during a failed pending fetch keep the conservative busy', async () => {
   // The conservative pending-fetch-failure arm fires only when the lane looks
   // quiet, but eventEpoch used to bump on EVERY event: one non-visual
   // broadcast (chat:usage / chat:mode_changed / chat:memory) landing in the
