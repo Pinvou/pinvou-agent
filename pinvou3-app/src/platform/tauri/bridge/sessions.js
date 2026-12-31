@@ -1184,7 +1184,7 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
           ? recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || [])
           : null;
         const unclosedLiveChatItems = liveChatItems.filter(function (item) {
-          return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline, item.recoveryTurnId || null));
+          return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline, item.recoveryTurnId || item.turnId || null));
         });
         context.currentStreamId = mergeHydratedChatItems(unclosedLiveChatItems, liveCurrentStreamId);
       } else {

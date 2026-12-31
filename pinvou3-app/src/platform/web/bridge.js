@@ -2422,7 +2422,7 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
           ? recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || [])
           : null;
         const unclosedLiveChatItems = liveChatItems.filter(function (item) {
-          return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline, item.recoveryTurnId || null));
+          return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline, item.recoveryTurnId || item.turnId || null));
         });
         currentStreamId = mergeHydratedChatItems(unclosedLiveChatItems, liveCurrentStreamId);
       } else {
