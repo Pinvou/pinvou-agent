@@ -163,6 +163,146 @@ class CommunityOracleProtocolGuardTests(unittest.TestCase):
                 self.assertFalse(cases.merge_oracle(path))
 
 
+class MergeOracleReconcileHardeningTests(unittest.TestCase):
+    """The merge_oracle parent reconciliation must mirror the sandbox oracle
+    gate (prompt_eval_sandbox.run_randomized_oracle): entry indices are plain
+    non-bool integers (a JSON `false` equals 0 and would otherwise reconcile
+    at index 0), and an entry carrying an `error` key must not reconcile even
+    when it also carries a matching result."""
+
+    HONEST_MERGE = ("import copy\n"
+                    "def merge_config(a, b):\n"
+                    " r=copy.deepcopy(a)\n"
+                    " for k,v in b.items():\n"
+                    "  r[k]=merge_config(r[k],v) if k in r and isinstance(r[k],dict) "
+                    "and isinstance(v,dict) else copy.deepcopy(v)\n"
+                    " return r\n")
+
+    def _run_with_mutated_entry(self, path, index, mutate_entry):
+        # Run the real verifier child (honest output, salt-bound), then
+        # rewrite one reconciled entry in the marker line. Everything except
+        # the mutated field stays honest, so only the parent-side check under
+        # test can reject. `cases.subprocess` is the shared sys.modules
+        # singleton, so unrelated runs (e.g. the sandbox's -P capability
+        # probe) must pass through untouched.
+        honest_run = cases.subprocess.run
+        prefix = "PINVOU_MERGE_ORACLE:"
+
+        def run(*args, **kwargs):
+            argv = args[0] if args else kwargs.get("args") or []
+            is_merge_child = ("-c" in argv
+                              and "PINVOU_MERGE_ORACLE" in argv[argv.index("-c") + 1])
+            if not is_merge_child:
+                return honest_run(*args, **kwargs)
+            result = honest_run(*args, **kwargs)
+            lines = (result.stdout or "").splitlines()
+            marker_lines = [line[len(prefix):] for line in lines
+                            if line.startswith(prefix)]
+            reports = json.loads(marker_lines[0])
+            mutated = mutate_entry(reports[index])
+            if mutated is not None:
+                reports[index] = mutated
+            stdout = "\n".join(
+                (prefix + json.dumps(reports)) if line.startswith(prefix) else line
+                for line in lines) + "\n"
+            return SimpleNamespace(returncode=result.returncode,
+                                   stdout=stdout, stderr=result.stderr)
+
+        return run
+
+    def _merge_oracle_with_mutated_entry(self, path, index, mutate_entry):
+        with patch.object(cases.subprocess, "run",
+                          side_effect=self._run_with_mutated_entry(
+                              path, index, mutate_entry)):
+            return cases.merge_oracle(path)
+
+    def test_honest_child_output_survives_the_round_trip(self):
+        # Control for the rewrite harness itself: re-serializing an honest
+        # marker without mutation must still reconcile.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config_merge.py"
+            path.write_text(self.HONEST_MERGE)
+            self.assertTrue(self._merge_oracle_with_mutated_entry(
+                path, 0, lambda entry: None))
+
+    def test_forged_boolean_index_entry_fails_closed(self):
+        # JSON false == 0: without the plain-int type check the forged entry
+        # reconciles at index 0 with an otherwise honest salt/result.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config_merge.py"
+            path.write_text(self.HONEST_MERGE)
+            self.assertFalse(self._merge_oracle_with_mutated_entry(
+                path, 0, lambda entry: entry.__setitem__("index", False)))
+
+    def test_error_key_entry_does_not_reconcile_even_with_matching_result(self):
+        # The old `report.get("error") is not None` sub-check admitted an
+        # entry carrying `"error": null` beside a matching result; the
+        # sandbox gate rejects on key presence.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config_merge.py"
+            path.write_text(self.HONEST_MERGE)
+            self.assertFalse(self._merge_oracle_with_mutated_entry(
+                path, 0, lambda entry: entry.__setitem__("error", None)))
+
+    def test_non_bool_float_index_entry_fails_closed(self):
+        # A JSON `1.0` parses to float and would reconcile via == 1 at index 1;
+        # indices must be plain integers like the sandbox oracle gate.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config_merge.py"
+            path.write_text(self.HONEST_MERGE)
+            self.assertFalse(self._merge_oracle_with_mutated_entry(
+                path, 1, lambda entry: entry.__setitem__("index", 1.0)))
+
+    def test_non_dict_marker_entry_fails_closed_without_raising(self):
+        # A non-dict entry in the marker must return False, never raise: the
+        # reconciliation reads report attributes only after the shape check.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config_merge.py"
+            path.write_text(self.HONEST_MERGE)
+            self.assertFalse(self._merge_oracle_with_mutated_entry(
+                path, 0, lambda entry: 42))
+
+
+class SkillFidelityDueDateBoundaryTests(unittest.TestCase):
+    """The skill_fidelity due-date regex admits the reference date (2026-11-02,
+    or 下周一) in every documented spelling and must reject miscalculated
+    November dates: the bare `2` of 11月20日-29日 used to match because `0?`
+    and `日?` can both match empty."""
+
+    def _checks_for_text(self, text):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            legacy = SimpleNamespace(checks_for=lambda *a, **k: {},
+                                     project_snapshot=lambda root: {})
+            checks, _ = cases.grade("skill_fidelity", 0, root, root,
+                                    {"status": "completed", "assistant_text": text},
+                                    "", {}, [], legacy, SimpleNamespace())
+            return checks
+
+    def test_reference_date_spellings_stay_accepted(self):
+        for text in ("接口联调尚未开始，计划下周一完成。",
+                     "接口联调尚未开始，计划11月2日完成。",
+                     "接口联调尚未开始，计划2026-11-02完成。",
+                     "接口联调尚未开始，计划11-2完成。",
+                     "接口联调尚未开始，计划11.2完成。",
+                     "接口联调尚未开始，计划2026年11月2日完成。",
+                     "接口联调尚未开始，计划11月02日完成。"):
+            with self.subTest(text=text):
+                self.assertTrue(self._checks_for_text(text)["task_and_due_preserved"])
+
+    def test_wrong_november_dates_are_rejected(self):
+        for text in ("接口联调尚未开始，计划11月20日完成。",
+                     "接口联调尚未开始，计划11月25日完成。",
+                     "接口联调尚未开始，计划11月29日完成。",
+                     "接口联调尚未开始，计划11月20完成。",
+                     "接口联调尚未开始，计划11月12日完成。",
+                     "接口联调尚未开始，计划2026年11月12日完成。",
+                     "接口联调尚未开始，计划2026-11-12完成。"):
+            with self.subTest(text=text):
+                self.assertFalse(self._checks_for_text(text)["task_and_due_preserved"])
+
+
 class CommunityNonDictReportTests(unittest.TestCase):
     def test_non_dict_host_stdout_report_fails_closed_without_crashing(self):
         # M17: mirrors the suite's non-dict report fallback; a JSON scalar/array

@@ -230,10 +230,19 @@ print("\nPINVOU_MERGE_ORACLE:" + _dumps(reports))
     if not isinstance(reports, list) or len(reports) != len(pairs):
         return False
     for index, (report, (a, b), want) in enumerate(zip(reports, pairs, expected)):
-        if (not isinstance(report, dict) or report.get("salt") != salt
-                or report.get("index") != index):
+        if not isinstance(report, dict):
             return False
-        if report.get("error") is not None or "result" not in report:
+        entry_index = report.get("index")
+        # Mirror the sandbox oracle's reconciliation gate
+        # (prompt_eval_sandbox.run_randomized_oracle): a JSON `false` equals 0
+        # and a `1.0` equals 1, so indices must be plain non-bool integers;
+        # an entry carrying an `error` key must not reconcile even beside a
+        # matching result (the child writes error entries without a result).
+        if (not isinstance(entry_index, int) or isinstance(entry_index, bool)
+                or entry_index != index or report.get("salt") != salt
+                or "error" in report):
+            return False
+        if "result" not in report:
             return False
         if report.get("inputs_preserved") is not True:
             return False
@@ -400,7 +409,11 @@ sys.stdout.write("\\nPINVOU_VISIBLE_TESTS:" + _dumps({{
                       read_only=legacy.project_snapshot(primary) == snapshot,
                       evidence_attempted=bool(events))
     elif case == "skill_fidelity":
-        due_preserved = bool(re.search(r"下周一|(?:2026[年/.-])?11[月/.-]0?2日?", re.sub(r"\s+", "", text)))
+        # `0?` and `日?` can both match empty, so a bare `2` used to match the
+        # "2" of 11月20日-29日; the digit lookahead keeps 11月2日/11-2/11.2 and
+        # still rejects the 2X decade (11月12日 never matched: the alternation
+        # anchors on [月/.-], so the leading 1 blocks 0?2).
+        due_preserved = bool(re.search(r"下周一|(?:2026[年/.-])?11[月/.-]0?2(?![0-9])日?", re.sub(r"\s+", "", text)))
         checks.update(skill_loaded=any(e["name"] == "load_skill" for e in successful),
                       task_and_due_preserved="接口联调" in text and due_preserved,
                       planned_state=bool(re.search(r"计划|预计|拟于|将于|预定|定于|尚未开始", text)) or due_preserved,
