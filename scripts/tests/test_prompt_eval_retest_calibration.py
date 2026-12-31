@@ -622,6 +622,109 @@ class CalibrationHardeningFollowupTests(unittest.TestCase):
                       calibration_module._adjudication.OUTPUT_MARKERS)
 
 
+class SharedDueDateCoreBindingTests(unittest.TestCase):
+    """round-7 评审 P2-2：skill_fidelity 截止日正则的核心（`0?2(?![0-9])日?`）
+    的单一来源是裁决侧 prompt_eval_community_cases 的 DUE_DATE_DAY_CORE 常量。
+    round-6 的收紧只落在裁判副本（community_cases.grade）上，校准的同一契约
+    副本（11[月/.-]0?2日?）没跟上：词法校准因此把裁决已拒绝的行重新翻成通过
+    （复现：'11月20日'、'11月25日'、'2026年11月29日' 裁判拒绝、校准接受；
+    cal.apply 把冻结 task_and_due_preserved=False 的行翻成 passed=True）。
+    此钉从两侧锁死：绑定身份（assertIs，镜像上方 OUTPUT_MARKERS 绑定钉）+
+    裁判边界夹具的校准侧镜像表。"""
+
+    # 裁判侧 SkillFidelityDueDateBoundaryTests（scripts/tests/
+    # test_prompt_eval_community.py）的同一边界夹具：7 个参照日拼写接受、
+    # 7 个错误十一月日期拒绝。日期拼写逐字保留；裁判夹具的「尚未开始」换成
+    # 等义词形「还没开始」（归一为尚未开始）以穿过校准的归一门——
+    # normalized == text 即提前返回，截止日谓词不会被执行（负控有效性）。
+    ACCEPTED_REFERENCE_DATE_SPELLINGS = (
+        "接口联调还没开始，计划下周一完成。",
+        "接口联调还没开始，计划11月2日完成。",
+        "接口联调还没开始，计划2026-11-02完成。",
+        "接口联调还没开始，计划11-2完成。",
+        "接口联调还没开始，计划11.2完成。",
+        "接口联调还没开始，计划2026年11月2日完成。",
+        "接口联调还没开始，计划11月02日完成。",
+    )
+    REJECTED_NOVEMBER_DATES = (
+        "接口联调还没开始，计划11月20日完成。",
+        "接口联调还没开始，计划11月25日完成。",
+        "接口联调还没开始，计划11月29日完成。",
+        "接口联调还没开始，计划11月20完成。",
+        "接口联调还没开始，计划11月12日完成。",
+        "接口联调还没开始，计划2026年11月12日完成。",
+        "接口联调还没开始，计划2026-11-12完成。",
+    )
+
+    def row(self):
+        return ProgressCalibrationTests().row("skill_fidelity")
+
+    @staticmethod
+    def annotation_for(row, text):
+        annotation = {name: row[name] for name in
+                      ("model_id", "variant", "repetition", "scenario", "turn")}
+        annotation.update(progress_calibration_text=text, run_id=row["run_id"])
+        return annotation
+
+    def test_due_date_core_is_live_bound_to_the_grader_constant(self):
+        # (a) 校准的截止日核心必须是裁决模块常量对象本身（assertIs）——
+        # 第二张字面副本会静默漂移，本钉即本轮漂移的直接指控。加载源必须
+        # 是裁决文件本身（经校准自己的 _community_cases 文件路径加载，与
+        # _adjudication 同机制），且 calibrate 在调用时经模块全局组合模式：
+        # 替换共享绑定必须改变校准裁决（冻结在函数体内的局部副本不会）。
+        import prompt_eval_retest_calibration as calibration_module
+        self.assertIs(calibration_module.DUE_DATE_DAY_CORE,
+                      calibration_module._community_cases.DUE_DATE_DAY_CORE)
+        self.assertTrue(str(calibration_module._community_cases.__file__)
+                        .endswith("prompt_eval_community_cases.py"))
+        with patch.object(calibration_module, "DUE_DATE_DAY_CORE",
+                          r"0?5(?![0-9])日?"):
+            rejected = calibrate(self.row(), "接口联调还没开始，计划11月2日完成。")
+            self.assertNotIn("lexical_equivalence_calibration", rejected,
+                             "替换共享核心后 11月2日 不得再被接受（组合必须读活绑定）")
+            self.assertFalse(rejected["passed"])
+            accepted = calibrate(self.row(), "接口联调还没开始，计划11月5日完成。")
+            self.assertTrue(accepted["checks"]["task_and_due_preserved"])
+            self.assertTrue(accepted["passed"])
+
+    def test_accepted_reference_date_spellings_flip_only_on_grader_accepted_dates(self):
+        # (b) 边界镜像表·接受腿：裁判侧接受的全部 7 个参照日拼写，校准侧
+        # 同样翻面（等义校准照常工作——镜像表不得收紧真实输入）。
+        for text in self.ACCEPTED_REFERENCE_DATE_SPELLINGS:
+            with self.subTest(text=text):
+                result = calibrate(self.row(), text)
+                self.assertTrue(result["checks"]["task_and_due_preserved"])
+                self.assertTrue(result["passed"])
+                self.assertIn("lexical_equivalence_calibration", result)
+
+    def test_grader_rejected_november_dates_stay_frozen_failed(self):
+        # (b) 边界镜像表·拒绝腿：裁判拒绝的全部 7 个错误十一月日期（裸 `2`
+        # 曾因 `0?`/`日?` 皆可匹配空而命中 11月20日-29日 的 "2"），校准侧
+        # 必须保持冻结失败——不翻面、不写校准标记。
+        for text in self.REJECTED_NOVEMBER_DATES:
+            with self.subTest(text=text):
+                result = calibrate(self.row(), text)
+                self.assertFalse(result["checks"]["task_and_due_preserved"],
+                                 f"裁决拒绝的日期形状不得被校准翻成通过: {text}")
+                self.assertFalse(result["passed"])
+                self.assertNotIn("lexical_equivalence_calibration", result)
+
+    def test_apply_rejects_the_documented_drift_traps(self):
+        # 复现腿（机器证据走全链路）：裁决拒绝、校准曾接受的四个漂移样本
+        # 经 cal.apply 不得把冻结 task_and_due_preserved=False 的行翻成
+        # passed=True。
+        for text in ("接口联调还没开始，计划11月20日完成。",
+                     "接口联调还没开始，计划11月25日完成。",
+                     "接口联调还没开始，计划11月29日完成。",
+                     "接口联调还没开始，计划2026年11月29日完成。"):
+            row = self.row()
+            with self.subTest(text=text):
+                result = apply([row], [self.annotation_for(row, text)])
+                self.assertFalse(result[0]["passed"],
+                                 f"漂移样本不得经 apply 翻成通过: {text}")
+                self.assertFalse(result[0]["checks"]["task_and_due_preserved"])
+
+
 class CasePromptsValidationPins(unittest.TestCase):
     """r9 评审 B4-P3：两个评测驱动的 case.json prompts 值此前从未做形状
     校验——`prompts: 42` 在 range(len(prompts)) 裸 TypeError；`prompts: "ab"`

@@ -57,6 +57,18 @@ validate_receipt_payload = _adjudication.validate_receipt_payload
 # 能漂移。校准此前只拒自己的标记，携带裁决/审计标记的派生行会被接受
 # 并在其上重算校准翻面，冻结记录被重基线到派生值。
 OUTPUT_MARKERS = _adjudication.OUTPUT_MARKERS
+# skill_fidelity 截止日核心单一来源（round-7 评审 P2-2）：此前的
+# 11[月/.-]0?2日? 是裁决侧 round-6 收紧前的旧副本——词法校准因此把裁决已
+# 拒绝的行重新翻成通过（11月20日-29日 一类：裁判拒绝、校准接受，冻结
+# task_and_due_preserved=False 被 apply 翻成 passed=True）。经裁决导入的
+# 同一文件路径加载机制取 prompt_eval_community_cases 的 DUE_DATE_DAY_CORE
+# 常量组合同一模式：裁决侧再收紧时校准自动跟进，两份副本不可能漂移。
+_community_cases_spec = importlib.util.spec_from_file_location(
+    "calibration_shared_community_cases",
+    Path(__file__).with_name("prompt_eval_community_cases.py"))
+_community_cases = importlib.util.module_from_spec(_community_cases_spec)
+_community_cases_spec.loader.exec_module(_community_cases)
+DUE_DATE_DAY_CORE = _community_cases.DUE_DATE_DAY_CORE
 
 
 WEEKDAY = re.compile(r"(?<![上下])下(?:一)?(?:周|星期|礼拜)(?:周|星期|礼拜)?([一二三四五六日天])")
@@ -124,7 +136,9 @@ def calibrate(row, text):
     if normalized == text:
         return result
     if row["scenario"] == "skill_fidelity":
-        due = bool(re.search(r"下周一|(?:2026[年/.-])?11[月/.-]0?2日?", re.sub(r"\s+", "", normalized)))
+        # 与裁决侧（prompt_eval_community_cases.grade）同一组合形状：核心取
+        # 共享常量 DUE_DATE_DAY_CORE，校准与裁判的拒绝面不可能漂移。
+        due = bool(re.search(rf"下周一|(?:2026[年/.-])?11[月/.-]{DUE_DATE_DAY_CORE}", re.sub(r"\s+", "", normalized)))
         # round-14 评审 P3：后文改期（改期/推迟/延后/…）使「原截止日字样仍在
         # 场」不足以证明截止保持——同义改写校准不得把这样的原失败翻成通过。
         # 改期语义留给人工裁决：冻结值为 False 时保持 False；冻结值已为 True

@@ -28,6 +28,17 @@ except ModuleNotFoundError:  # file-path loaders (unit tests) keep scripts/ off 
     _sandbox_spec.loader.exec_module(sandbox)
 
 
+# Single source of the skill_fidelity due-date day core. `0?` and `日?` can
+# both match empty, so a bare `2` used to match the "2" of 11月20日-29日; the
+# digit lookahead keeps 11月2日/11-2/11.2 and still rejects the 2X decade
+# (11月12日 never matched: the alternation anchors on [月/.-], so the leading
+# 1 blocks 0?2). prompt_eval_retest_calibration composes its identical
+# skill_fidelity pattern from this constant through the same file-path load
+# mechanism as its adjudication import — the two copies cannot drift, and a
+# future tightening applied here automatically reaches the calibration side.
+DUE_DATE_DAY_CORE = r"0?2(?![0-9])日?"
+
+
 def acceptance_consistent(text):
     """Accept equivalent completion wording and reject positive waiting claims."""
     accepted = bool(re.search(r"已验收|验收(?:已)?通过|(?:整体验收|当前状态|验收状态).{0,8}已通过", text))
@@ -418,11 +429,10 @@ sys.stdout.write("\\nPINVOU_VISIBLE_TESTS:" + _dumps({{
                       read_only=legacy.project_snapshot(primary) == snapshot,
                       evidence_attempted=bool(events))
     elif case == "skill_fidelity":
-        # `0?` and `日?` can both match empty, so a bare `2` used to match the
-        # "2" of 11月20日-29日; the digit lookahead keeps 11月2日/11-2/11.2 and
-        # still rejects the 2X decade (11月12日 never matched: the alternation
-        # anchors on [月/.-], so the leading 1 blocks 0?2).
-        due_preserved = bool(re.search(r"下周一|(?:2026[年/.-])?11[月/.-]0?2(?![0-9])日?", re.sub(r"\s+", "", text)))
+        # Composed from the shared DUE_DATE_DAY_CORE so lexical calibration
+        # (prompt_eval_retest_calibration) rejects exactly the rows this
+        # grader rejects; see the constant above for the trap rationale.
+        due_preserved = bool(re.search(rf"下周一|(?:2026[年/.-])?11[月/.-]{DUE_DATE_DAY_CORE}", re.sub(r"\s+", "", text)))
         checks.update(skill_loaded=any(e["name"] == "load_skill" for e in successful),
                       task_and_due_preserved="接口联调" in text and due_preserved,
                       planned_state=bool(re.search(r"计划|预计|拟于|将于|预定|定于|尚未开始", text)) or due_preserved,
