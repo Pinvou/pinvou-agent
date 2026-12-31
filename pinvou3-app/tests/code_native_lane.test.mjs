@@ -1968,8 +1968,12 @@ try {
     applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: receipt5D('waiting', 4, waitDeadline + 1000) }, { language: 'en' });
     const reopenedWaits = lane.items.filter(item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly);
     if (!closureCapable) {
-      assert.equal(reopenedWaits.length, 1,
-        'pre-cherry-pick tree: the legacy fail-open upsert still creates the card (wiring inert, consciously pinned)');
+      // Unreachable while the capability probe assert above holds
+      // (closureCapable===true there). If that assert is ever relaxed and the
+      // consult regresses, this branch must fail loud: the A11 probe 5-D
+      // scenario exists to prevent the fail-open card creation, never to pin
+      // it as acceptable.
+      assert.fail('closure consult regressed: upsert consulted without a closure timeline');
     } else {
       assert.equal(reopenedWaits.length, 0,
         'the wired upsert consults lane.timeline closure: a closed lineage never reopens as a visible card');
