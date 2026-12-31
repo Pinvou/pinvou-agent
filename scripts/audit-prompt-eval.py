@@ -655,10 +655,11 @@ def main(argv=None):
         subprocess = _HOST_SUBPROCESS
         print("[prompt-audit] WARNING: --allow-unsandboxed-verifier enabled; code oracles "
               "run unsandboxed on the host", file=sys.stderr)
-    # 输出端钉 UTF-8（2026-11-27 评审 P3，与 apply-prompt-adjudication/
-    # prompt_eval_retest_calibration 同一收口）：审计行含中文备注，stdout
-    # 编码跟随 locale 时 C locale 下会 UnicodeEncodeError，下游固定 UTF-8
-    # 读回即漂移。JSONL 交接两端同码。
+    # 输出为纯 ASCII（ensure_ascii=True）：审计行内的非 ASCII 工具名经
+    # \uXXXX 转义，任何 stdout locale 下都不会编码失败或被转写成替换符，
+    # 下游 json.loads 读回后原样还原非 ASCII 文本（与 apply-prompt-
+    # adjudication / prompt_eval_retest_calibration 同一收口）。
+    # sys.stdout.reconfigure 保留为双保险。
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     # 审计的 ValueError 在 CLI 边界统一转为命名 SystemExit（r9 评审
