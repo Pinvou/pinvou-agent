@@ -234,34 +234,43 @@ fn workbook_base_folder<R: Read + Seek>(
 
 /// 工作表内两套单元格跨度：`(公式格跨度, 值格跨度)`，均为 `(rows, cols)`。
 /// 两套跨度都取**最小外接矩形**（携带格 min/max 两角张成）：公式格取自带
-/// `r` 属性且含 `<f>` 子元素的单元格；值格取所有会被 calamine
-/// `worksheet_range` 保留的单元格——与 calamine 稠密物化张成同源：
-/// `from_sparse` 经 `sparse_bounds` 取 min/max 两角，`fill_sparse` 分配
-/// `(max-min+1)²` 的网格，`worksheet_range` 还会在 `from_sparse` 前丢弃
+/// an `r` attribute and a `<f>` child element; the value span takes every
+/// cell calamine `worksheet_range` keeps — the same span calamine's dense
+/// materialization produces: `from_sparse` takes the min/max corners via
+/// `sparse_bounds`, `fill_sparse` allocates the `(max-min+1)²` grid, and
+/// `worksheet_range` also drops, before `from_sparse`,
 /// `DataRef::Empty` 单元格——自闭合纯样式格 `<c r="C2" s="1"/>`、只有公式
 /// 没有缓存值的格，它们不参与张成，预扫也必须同样排除，否则合法的宽表
-/// 会被误拦。因此 `<v>` 是否「携带值」必须镜像 calamine `read_value`/
-/// `read_v` 的空值语义（xlsx/cells_reader.rs）：数字（`t` 缺失或 `"n"`）、
-/// 共享字符串（`"s"`）、布尔（`"b"`）在 `<v>` 文本为空时解析成
-/// `DataRef::Empty` 被丢弃——远端只带公式与**空缓存**的格不得计入值张成，
-/// 否则 A1 有真值 + 远端空缓存公式的表（round-16 复审 P2：42 在 A1、
-/// AZ85000 写 `<v></v>` 的未缓存公式）会被误撑到 85 000×52 ≈ 442 万格
-/// 越过 4 MiB 帽、唯一的真值被整表跳过。而 `t="str"`/`"d"`/`"e"` 的空文本
-/// 分别保留为 `String("")`/`DateTimeIso("")`/`Error(Other(""))`（0.40 的
-/// `is_empty` 只认 `DataRef::Empty`），`<is>` 内联字符串总是保留
-/// （`read_string_with_bufs` 对空 `<is></is>` 返回 `Some("")`）——这些仍
-/// 计入张成，帽对真实缓存值保持不变。本预扫因此关闭 trim、按 raw text
-/// 事件判定「有文本」，与 calamine `trim_text(false)` 的原始文本一致
-/// （`<v> </v>` 对数字/共享字符串是保留值，对布尔经 `read_bool` trim 后
-/// 是空——保守归入保留侧）。按 `max+1`（从 A1 原点起算）计会把前导空
-/// 行/空列错误计入跨度：A1 之外仅一格值的表（如 AZ85000）实际只物化
-/// 1×1，原点计法却报出数百万格、把合法表整表拦下。无 `r` 属性的单元格
-/// 在 calamine 中按顺序递推定位，跨度受 XML 条目体积约束，无需纳入守卫。
+/// would be falsely blocked. Whether a `<v>` "carries a value" must therefore
+/// mirror the empty-value semantics of calamine `read_value`/`read_v`
+/// (xlsx/cells_reader.rs): numeric (`t` missing or `"n"`), shared string
+/// (`"s"`), and boolean (`"b"`) parse into `DataRef::Empty` and are dropped
+/// when the `<v>` text is empty — a distant cell carrying only a formula with
+/// an **empty** cache must not count toward the value span, or a sheet with a
+/// real value at A1 plus a distant empty-cache formula (round-16 review P2:
+/// `42` at A1, AZ85000 an uncached formula written `<v></v>`) inflates to
+/// 85 000×52 ≈ 4.42M cells, crosses the 4 MiB cap, and the only real value is
+/// skipped for the whole sheet. Empty text of `t="str"`/`"d"`/`"e"` is kept as
+/// `String("")`/`DateTimeIso("")`/`Error(Other(""))` respectively (0.40's
+/// `is_empty` only recognizes `DataRef::Empty`), and `<is>` inline strings are
+/// always kept (`read_string_with_bufs` returns `Some("")` for an empty
+/// `<is></is>`) — these still count toward the span, so the cap for genuine
+/// cached values is unchanged. This prescan therefore disables trim and
+/// decides "has text" from raw text events, matching the raw text of calamine
+/// `trim_text(false)` (`<v> </v>` is a kept value for numeric/shared-string,
+/// while for boolean it is empty after `read_bool` trims — classified
+/// conservatively as kept). Counting by `max+1` (measured from the A1 origin)
+/// would wrongly pull leading empty rows/columns into the span: a sheet whose
+/// only value besides A1 is one cell (say AZ85000) actually materializes just
+/// 1×1, while origin-based counting reports millions of cells and blocks the
+/// whole legitimate sheet. Cells without an `r` attribute are located
+/// sequentially in calamine; their span is bounded by the XML entry size and
+/// needs no guard.
 fn cell_spans(xml: &str) -> ((u64, u64), (u64, u64)) {
     let mut reader = Reader::from_str(xml);
-    // 与 calamine 的 XLSX 读取器一致关闭 trim：`<v> </v>` 必须以 raw text
-    // 事件出现，才能和 `<v></v>` 区分开（后者对数字/共享字符串/布尔是
-    // calamine 会丢弃的空缓存）。
+    // Disable trim to match calamine's XLSX reader: `<v> </v>` must arrive as
+    // a raw text event to stay distinguishable from `<v></v>` (the latter is
+    // an empty cache calamine drops for numeric/shared-string/boolean).
     reader.config_mut().trim_text(false);
     // `(min_row, min_col, max_row, max_col)`; stays `None` while no cell
     // carries content (the span then counts as the empty-sheet placeholder
@@ -297,9 +306,9 @@ fn cell_spans(xml: &str) -> ((u64, u64), (u64, u64)) {
                 _ => {}
             },
             Ok(Event::Empty(element)) => match element.local_name().as_ref() {
-                // `<v/>`：calamine 的读取器开 `expand_empty_elements`，等价于
-                // 立即闭合的空 `<v></v>`；类型语义与 Start 臂相同，且后面
-                // 不会再有 End("v")。
+                // `<v/>`: calamine's reader enables `expand_empty_elements`, so
+                // this is an immediately closed empty `<v></v>`; the type
+                // semantics match the Start arm, and no `End("v")` follows.
                 "v" => {
                     current_v_open = false;
                     current_v_has_text = false;
@@ -311,9 +320,11 @@ fn cell_spans(xml: &str) -> ((u64, u64), (u64, u64)) {
                 "f" => formula_cell = current_cell,
                 _ => {}
             },
-            // raw text（含纯空白）出现在当前 `<v>` 内 ⇒ 数字/共享字符串类型
-            // 在 calamine 里也保留该格（非空文本）；`t="str"/"d"/"e"` 已在
-            // Start 臂计入。`<f>`/`<is>` 内或其他位置的文本不影响值判定。
+            // Raw text (including pure whitespace) inside the current `<v>` ⇒
+            // calamine keeps the cell for numeric/shared-string types too
+            // (non-empty text); `t="str"/"d"/"e"` were already counted in the
+            // Start arm. Text inside `<f>`/`<is>` or anywhere else does not
+            // affect the value decision.
             Ok(Event::Text(_)) if current_v_open => current_v_has_text = true,
             Ok(Event::End(element)) => match element.local_name().as_ref() {
                 "v" => {
@@ -344,27 +355,32 @@ fn cell_spans(xml: &str) -> ((u64, u64), (u64, u64)) {
     (bounding_span(formula_bounds), bounding_span(cell_bounds))
 }
 
-/// `<c t=…>` 值类型分类，镜像 calamine `read_value` 的 `type_attr` 分派：
-/// 哪些类型的空 `<v>` 仍会保留为非 `Empty` 单元（参与 `from_sparse` 张成），
-/// 哪些会被解析成 `DataRef::Empty` 在稠密物化前丢弃。
+/// Value-type classification of `<c t=…>`, mirroring the `type_attr` dispatch
+/// of calamine `read_value`: which types keep an empty `<v>` as a non-`Empty`
+/// cell (participating in the `from_sparse` span), and which parse into
+/// `DataRef::Empty` and are dropped before dense materialization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CellValueType {
-    /// `t` 缺失或 `"n"`：空文本 → `DataRef::Empty` 丢弃；任何 raw 文本 →
-    /// 保留（不可解析时 calamine 整表读取 Err，与跨度预测无关）。
+    /// `t` missing or `"n"`: empty text → dropped as `DataRef::Empty`; any raw
+    /// text → kept (unparseable text makes calamine's whole-sheet read err,
+    /// unrelated to span prediction).
     Numeric,
-    /// `"s"`：空文本 → 丢弃；非空（含纯空白，atoi 回退 trim 后落索引 0）→ 保留。
+    /// `"s"`: empty text → dropped; non-empty (including pure whitespace, where
+    /// the atoi fallback trims and lands on index 0) → kept.
     SharedString,
-    /// `"b"`：`read_bool` trim 后空 → 丢弃（`<v> </v>` 与 `<v></v>` 同义）。
-    /// 非 0/1/true/false 文本使整表读取 Err，跨度预测不影响结果。
+    /// `"b"`: empty after `read_bool` trims → dropped (`<v> </v>` and
+    /// `<v></v>` are equivalent). Text other than 0/1/true/false makes the
+    /// whole-sheet read err; the span prediction does not change that outcome.
     Bool,
-    /// `"str"`：空文本保留为 `String("")`。
+    /// `"str"`: empty text is kept as `String("")`.
     FormulaString,
-    /// `"d"`：空文本保留为 `DateTimeIso("")`。
+    /// `"d"`: empty text is kept as `DateTimeIso("")`.
     DateIso,
-    /// `"e"`：空文本保留为 `Error(Other(""))`。
+    /// `"e"`: empty text is kept as `Error(Other(""))`.
     Error,
-    /// 未知 `t`：calamine 的整表读取直接 Err（CellTAttribute），结果与
-    /// 跨度预测无关；按保守侧（有文本才算值）处理。
+    /// Unknown `t`: calamine's whole-sheet read errs right away
+    /// (`CellTAttribute`); the outcome is unrelated to span prediction; handle
+    /// it on the conservative side (only text counts as a value).
     Unknown,
 }
 
@@ -382,7 +398,8 @@ impl CellValueType {
         }
     }
 
-    /// calamine 是否把**空** `<v>` 缓存仍保留为非 `Empty` 单元格。
+    /// Whether calamine still keeps an **empty** `<v>` cache as a non-`Empty`
+    /// cell.
     fn empty_v_stays(self) -> bool {
         matches!(
             self,
@@ -1184,11 +1201,13 @@ pub(super) fn mixed_a1_and_offset_single_value_fixture() -> Vec<u8> {
     ])
 }
 
-/// Round-16 复审 P2 的误拦形态：A1 携带唯一真值 `42`，AZ85000 是只有公式
-/// 与**空缓存** `<v></v>` 的未缓存公式格。calamine 的值路径会把空缓存
-/// （数字类型 → `DataRef::Empty`）在稠密物化前丢弃，实际值张成只有 1×1；
-/// 预扫若把空 `<v>` 当值格，就会把张成误撑到 85 000×52 ≈ 442 万格、
-/// 越过 4 MiB 值跨度帽，把唯一的真值整表跳过。
+/// The false-blocking shape from the round-16 review P2: A1 carries the only
+/// real value `42`, and AZ85000 is an uncached formula cell holding only a
+/// formula with an **empty** `<v></v>` cache. calamine's value path drops the
+/// empty cache (numeric type → `DataRef::Empty`) before dense materialization,
+/// so the actual value span is just 1×1; if the prescan treated an empty `<v>`
+/// as a value cell, the span would inflate to 85 000×52 ≈ 4.42M cells, cross
+/// the 4 MiB value-span cap, and skip the only real value with the whole sheet.
 #[cfg(test)]
 pub(super) fn a1_value_with_distant_uncached_formula_fixture() -> Vec<u8> {
     xlsx_fixture(&[
@@ -1529,12 +1548,14 @@ mod tests {
         }
     }
 
-    /// Round-16 复审 P2：空 `<v></v>` 公式缓存不是 calamine 值路径保留的
-    /// 值格（数字/共享字符串/布尔类型的空文本经 `read_v` 变成
-    /// `DataRef::Empty`，在 `from_sparse` 前被丢弃），不得把值张成撑到
-    /// 8.5 万×52 ≈ 442 万格、越过 4 MiB 帽、把 A1 的真值整表跳过。
-    /// `t="str"/"d"/"e"` 的空缓存与纯空白数字缓存仍是 calamine 保留的值格
-    /// ——帽对真实缓存值保持不变。
+    /// Round-16 review P2: an empty `<v></v>` formula cache is not a value
+    /// cell kept by calamine's value path (empty text of numeric/shared-string/
+    /// boolean types becomes `DataRef::Empty` via `read_v` and is dropped
+    /// before `from_sparse`), so it must not inflate the value span to
+    /// 85 000×52 ≈ 4.42M cells, cross the 4 MiB cap, and skip A1's real value
+    /// with the whole sheet. Empty caches of `t="str"/"d"/"e"` and
+    /// whitespace-only numeric caches are still value cells calamine keeps —
+    /// the cap for genuine cached values stays unchanged.
     #[test]
     fn empty_numeric_v_cache_does_not_extend_value_span() {
         let limits =
