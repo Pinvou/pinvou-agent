@@ -437,3 +437,47 @@ test('the classic regressive-wait port stays byte-faithful to the native twin', 
     );
   }
 });
+
+test('rejected rewind/undo invoke disarms the authoritative-reload mark (source tripwire)', () => {
+  // A16 P3-5 structural pin (same disclosed source-text tripwire class as the
+  // CodexAcpView pin in recovery_review_gaps.test.mjs — the React component
+  // closure is not reachable from this classic-script vm harness). The
+  // arm-before-mutation ordering is the correct fail-safe for a switch-away
+  // mid-rewind, but a REJECTED invoke leaves the flag armed: nothing was
+  // truncated, so the next loadSession must not hydrate authoritatively and
+  // drop live-only lane extras. Each mutation invoke must disarm exactly on
+  // its rejection path and rethrow so the error still surfaces.
+  const source = readSrc('src/features/codex/CodexAcpView.jsx');
+  const helperStart = source.indexOf('function disarmNativeLaneAuthoritativeReload(sessionId)');
+  assert.ok(helperStart >= 0, 'the disarm helper exists next to guardedReload');
+  const helperGuard = source.indexOf('if (!nativeSessionIdsRef.current.has(sessionId)) return;', helperStart);
+  const helperClear = source.indexOf('lane.needsAuthoritativeReload = false;', helperStart);
+  assert.ok(helperGuard > helperStart && helperClear > helperGuard,
+    'the disarm helper mirrors the arm contract: native lanes only, clears the flag field');
+  const disarmCount = source.split('disarmNativeLaneAuthoritativeReload(sessionId);').length - 1;
+  assert.equal(disarmCount, 2,
+    'the disarm runs exactly on the two invoke rejection paths (rewind + undo)');
+
+  const rewindStart = source.indexOf('async function confirmRewind()');
+  const undoStart = source.indexOf('async function confirmRewindUndo()');
+  const nextFn = source.indexOf('async function resyncAcpSessionAfterGap(');
+  assert.ok(rewindStart >= 0 && undoStart > rewindStart && nextFn > undoStart,
+    'both mutation functions stay sliceable for this tripwire');
+  const rewindBody = source.slice(rewindStart, undoStart);
+  const undoBody = source.slice(undoStart, nextFn);
+  for (const [name, body, invokeMarker] of [
+    ['confirmRewind', rewindBody, "await invoke('rewind_to_turn'"],
+    ['confirmRewindUndo', undoBody, "await invoke('undo_last_rewind'"],
+  ]) {
+    const armAt = body.indexOf('markNativeLaneAuthoritativeReload(getNativeLane(sessionId));');
+    const invokeAt = body.indexOf(invokeMarker);
+    const disarmAt = body.indexOf('disarmNativeLaneAuthoritativeReload(sessionId);');
+    const rethrowAt = body.indexOf('throw invokeError;');
+    assert.ok(armAt >= 0 && invokeAt > armAt,
+      name + ' keeps the arm-before-mutation ordering (fail-safe for a mid-flight switch-away)');
+    assert.ok(disarmAt > invokeAt && rethrowAt > disarmAt,
+      name + ' disarms only after the rejected invoke and rethrows so the error still surfaces');
+    assert.equal(body.split('disarmNativeLaneAuthoritativeReload(sessionId);').length - 1, 1,
+      name + ' never disarms on the success path');
+  }
+});

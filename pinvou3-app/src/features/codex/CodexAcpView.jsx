@@ -2233,6 +2233,19 @@ export function CodexAcpView({
     acpEventSeqTrackerRef.current?.rebase(sessionId, maxSeq);
   }
 
+  // 回退/撤销 invoke 被拒绝时解除权威重注水标记（评审 A16 P3-5）：后端截断
+  // 并未发生，权威性不再需要——已武装的 needsAuthoritativeReload 必须解除，
+  // 否则下一次 loadSession 会按权威路径丢弃仅存于内存的 lane 附加物（流式
+  // 文本、落盘前生成的卡片）。标记的契约归 code-native-lane.js 所有
+  // （markNativeLaneAuthoritativeReload / loadNativeSessionLaneSnapshot），
+  // 没有解除导出，这里按同一字段契约直接清位；arm-before-mutation 顺序
+  // 保留不变（成功路径与在途切走的兜底不改动）。
+  function disarmNativeLaneAuthoritativeReload(sessionId) {
+    if (!nativeSessionIdsRef.current.has(sessionId)) return;
+    const lane = getNativeLane(sessionId);
+    if (lane) lane.needsAuthoritativeReload = false;
+  }
+
   // reload 前置归属检查（评审 M4）：回退/撤销在途时用户切到其它会话，
   // loadSession(原会话) 会把 activeIdRef 改回原会话、作废新会话的在途
   // 加载并冻结其流式输出。已切走则跳过重载——磁盘已是目标状态，切回时
@@ -2284,13 +2297,21 @@ export function CodexAcpView({
     setRewinding(true);
     setRewindError('');
     try {
-      const result = target.reloadFailed
-        ? null
-        : await invoke('rewind_to_turn', {
-          sessionId,
-          keepTurns: target.keepTurns,
-          conversationOnly: target.conversationOnly,
-        });
+      let result = null;
+      if (!target.reloadFailed) {
+        try {
+          result = await invoke('rewind_to_turn', {
+            sessionId,
+            keepTurns: target.keepTurns,
+            conversationOnly: target.conversationOnly,
+          });
+        } catch (invokeError) {
+          // 后端截断未发生：解除权威标记再上抛（成功路径的 arm-before-mutation
+          // 顺序与在途切走兜底都不变）。
+          disarmNativeLaneAuthoritativeReload(sessionId);
+          throw invokeError;
+        }
+      }
       const { error: reloadError } = await reloadSessionAfterRewind({
         // Rewind/undo truncate the transcript: reload is authoritative and
         // must drop prior timeline extras instead of merging them back.
@@ -2367,7 +2388,13 @@ export function CodexAcpView({
     setRewindUndoError('');
     try {
       if (!reloadOnly) {
-        await invoke('undo_last_rewind', { sessionId });
+        try {
+          await invoke('undo_last_rewind', { sessionId });
+        } catch (invokeError) {
+          // 后端截断/还原未发生：解除权威标记再上抛（与 confirmRewind 同口径）。
+          disarmNativeLaneAuthoritativeReload(sessionId);
+          throw invokeError;
+        }
       }
       const { error: reloadError } = await reloadSessionAfterRewind({
         // Rewind/undo truncate the transcript: reload is authoritative and
