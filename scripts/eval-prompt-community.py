@@ -422,27 +422,40 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     legacy.write(req, json.dumps(sandbox.translate(request, root), ensure_ascii=True))
                     started = time.monotonic()
                     try:
-                        # 经 sandbox.run_isolated 以最小宿主环境启动 bwrap：bwrap
-                        # 以 PID 1 常驻沙箱并保留继承 env，/proc/1/environ 对沙箱内
-                        # 同 uid 代码可读；把控制器进程的完整环境传进去会把宿主
-                        # 凭据泄漏进沙箱。沙箱内环境由 command() 的 --setenv 全量提供。
-                        # errors="replace" 与下方 TimeoutExpired 分支同口径：
-                        # 撕裂字节若在回执追加前抛 UnicodeDecodeError，本回合
-                        # 无回执行、resume 时重耗模型调用；replace 后落入既有
-                        # 的 host_error 路径响亮落账（round-h 评审 P3）。
-                        result = sandbox.run_isolated(sandbox.command(variants[variant], req, root, home,
-                                                                      proxy_socket=proxy_socket, xvfb=args.xvfb), capture_output=True,
-                                                      text=True, errors="replace",
-                                                      timeout=request["timeout_secs"] + 60)
-                        legacy.write(root / f"stdout-{turn}.log", result.stdout)
-                        legacy.write(root / f"stderr-{turn}.log", result.stderr)
-                        try:
-                            report = json.loads(result.stdout)
-                            report = legacy.sanitize_nonfinite(report)
-                        except (ValueError, RecursionError):
-                            report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
-                        if not isinstance(report, dict):
-                            report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
+                        # 经 sandbox.bounded_run 以最小宿主环境启动 bwrap
+                        # （r10 评审 P2-1 驱动侧收口）：run_isolated 的
+                        # capture_output=True 会把被测产物整段 stdout/stderr
+                        # 无界缓存进控制器内存——洪泛子进程能在超时触发前
+                        # OOM 控制器。bwrap 仍以 PID 1 常驻沙箱并保留继承
+                        # env，/proc/1/environ 对沙箱内同 uid 代码可读；env
+                        # 必须显式取 sandbox.HOST_SPAWN_ENV（原由
+                        # run_isolated 内部强制，bounded_run 的 env=None
+                        # 继承语义下必须在此点名，绝不能把控制器完整环境
+                        # 传进沙箱）。沙箱内环境由 command() 的 --setenv
+                        # 全量提供；text + errors="replace" 解码口径已内建
+                        # 于 bounded_run 契约，timeout 语义不变。
+                        result = sandbox.bounded_run(
+                            sandbox.command(variants[variant], req, root, home,
+                                            proxy_socket=proxy_socket, xvfb=args.xvfb),
+                            env=sandbox.HOST_SPAWN_ENV,
+                            timeout=request["timeout_secs"] + 60)
+                        stdout_text, stderr_text, cap_reason = legacy.capped_child_streams(result)
+                        legacy.write(root / f"stdout-{turn}.log", stdout_text)
+                        legacy.write(root / f"stderr-{turn}.log", stderr_text)
+                        if cap_reason:
+                            # 洪泛子进程被截断杀死：截断流不参与判分，按
+                            # host_error 显式落账（killed-child 行流入失败
+                            # 回执而不是崩溃，与 suite 驱动同口径）。
+                            report = {"status": "host_error", "tool_events": [],
+                                      "error_kind": cap_reason}
+                        else:
+                            try:
+                                report = json.loads(stdout_text)
+                                report = legacy.sanitize_nonfinite(report)
+                            except (ValueError, RecursionError):
+                                report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
+                            if not isinstance(report, dict):
+                                report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
                         return_code = result.returncode
                     except subprocess.TimeoutExpired as error:
                         for label, content in [("stdout", error.stdout), ("stderr", error.stderr)]:

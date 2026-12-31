@@ -47,6 +47,34 @@ except ModuleNotFoundError:  # file-path loaders (unit tests) keep scripts/ off 
     sandbox = load_support("suite_prompt_eval_sandbox", "prompt_eval_sandbox.py")
 
 
+# 模型回合子进程输出上限（round-r10 评审 P2-1 的驱动侧收口）：两个模型
+# 运行点的 capture_output=True 会把被测产物整段 stdout/stderr 无界缓存进
+# 控制器内存——洪泛子进程能在超时触发前 OOM 控制器。两处 spawn 统一改走
+# sandbox.bounded_run（每流 reader 线程按 MAX_CHILD_CAPTURE_BYTES 截断，
+# 超限即关写端让洪泛子进程 EPIPE 死亡），截断流不参与判分，命名的超限
+# 原因写入回执留档的 stderr。
+CAPTURE_EXCEEDED_REASON = "child_output_exceeded_capture_cap"
+
+
+def capped_child_streams(result):
+    """Fail-closed consumption of a bounded_run result (round-r10 P2-1).
+
+    Returns (stdout_text, stderr_text, cap_reason). cap_reason is the named
+    per-stream capture-cap reason when the bounded reader threads tripped
+    (the flooding child was killed via EPIPE); the truncated stream must
+    not be trusted for verdicts, and the reason is surfaced in the stderr
+    the receipt records unless the bounded runner already appended it."""
+    reason = None
+    if getattr(result, "capture_exceeded", False):
+        reason = getattr(result, "capture_reason", None) or CAPTURE_EXCEEDED_REASON
+    stdout = result.stdout or ""
+    stderr = result.stderr or ""
+    if reason and reason not in stderr:
+        stderr = (stderr.rstrip("\n") + "\n" if stderr else "") + \
+            f"[prompt-eval] {reason}\n"
+    return stdout, stderr, reason
+
+
 def _require_finite_json(value):
     if isinstance(value, float) and not math.isfinite(value):
         raise ValueError(f"non-finite JSON number {value}")
@@ -881,25 +909,38 @@ def _run_locked(args, output):
                     env = dict(os.environ, PINVOU3_HOME=str(home), PINVOU3_AGENT_TASK_KEEP_SESSION="1")
                     started = time.monotonic()
                     try:
-                        # errors="replace" 与下方 TimeoutExpired 分支同口径：
-                        # 撕裂字节若在回执追加前抛 UnicodeDecodeError，本回合
-                        # 无回执行、resume 时重耗模型调用；replace 后落入既有
-                        # 的 host_error 路径响亮落账（round-h 评审 P3）。
-                        result = run_trusted([str(args.binary.resolve()), str(request_file)], env=env,
-                                                capture_output=True, text=True, errors="replace",
-                                                timeout=request["timeout_secs"] + 60)
+                        # 经 sandbox.bounded_run 运行冻结产物（r10 评审 P2-1
+                        # 驱动侧收口）：capture_output=True 的整段无界缓存会
+                        # 让洪泛子进程在超时触发前 OOM 控制器；bounded_run 以
+                        # 每流上限截断、超限即杀（EPIPE）。解码口径不变
+                        # （text + errors="replace" 已内建于该契约），env 仍
+                        # 传组合后的隔离 home 环境，timeout 语义不变
+                        # （TimeoutExpired 照旧由下方分支落账）。
+                        result = sandbox.bounded_run(
+                            [str(args.binary.resolve()), str(request_file)], env=env,
+                            timeout=request["timeout_secs"] + 60)
                         raw = root / f"response-{turn}.json"
-                        write(root / f"stdout-{turn}.log", result.stdout)
-                        write(raw, result.stdout)
-                        write(root / f"stderr-{turn}.log", result.stderr)
-                        try:
-                            report = json.loads(result.stdout)
-                            report = sanitize_nonfinite(report)
-                        except (ValueError, RecursionError):
-                            report = None
-                        if not isinstance(report, dict):
-                            report = {"status": "host_error", "tool_events": []}
+                        stdout_text, stderr_text, cap_reason = capped_child_streams(result)
+                        write(root / f"stdout-{turn}.log", stdout_text)
+                        write(raw, stdout_text)
+                        write(root / f"stderr-{turn}.log", stderr_text)
+                        if cap_reason:
+                            # 洪泛子进程被截断杀死：截断流不参与判分（与
+                            # extra_api._run_bounded 同一口径），按 host_error
+                            # 显式落账——killed-child 行流入失败回执而不是崩
+                            # 溃或以洪泛文档冒充判分输入。
+                            report = {"status": "host_error", "tool_events": [],
+                                      "error_kind": cap_reason}
                             write(raw, json.dumps(report))
+                        else:
+                            try:
+                                report = json.loads(stdout_text)
+                                report = sanitize_nonfinite(report)
+                            except (ValueError, RecursionError):
+                                report = None
+                            if not isinstance(report, dict):
+                                report = {"status": "host_error", "tool_events": []}
+                                write(raw, json.dumps(report))
                         return_code = result.returncode
                     except subprocess.TimeoutExpired as error:
                         for label, content in [("stdout", error.stdout), ("stderr", error.stderr)]:

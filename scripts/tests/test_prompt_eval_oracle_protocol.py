@@ -1064,33 +1064,32 @@ class RetestUnboundArtifactSymlinkTests(unittest.TestCase):
 
 
 class ProductSpawnDecodeTests(unittest.TestCase):
-    """产品二进制 spawn 的解码口径钉（round-h 评审 P3）。
+    """产品二进制 spawn 的解码口径钉（round-h 评审 P3；round-10 迁移）。
 
-    两处产品 spawn（套件 run_trusted / 社区 run_isolated）在 text 模式下
-    必须携带 errors="replace"：撕裂字节曾因严格解码在回执追加前抛
-    UnicodeDecodeError，本回合无回执行、resume 时重耗真实模型调用。replace
-    后落入既有 host_error 路径响亮落账，与各自 TimeoutExpired 分支同口径。
-    """
+    两处产品 spawn（套件模型回合 / 社区模型回合）现统一经
+    sandbox.bounded_run 运行：text + errors="replace" 的解码契约随之内建
+    进该共享助手的约定（CompletedProcess 兼容对象恒以 replace 解码返回
+    stdout/stderr），调用点不再各自携带 text/errors 关键字。本钉改为：
+    两处模型回合必须经 bounded_run 有界捕获 spawn，且驱动源内不得残留
+    任何 capture_output=True 的无界 spawn 点；撕裂字节解码由
+    bounded_run 的契约测试钉（extra_api._run_bounded 同源实现）。"""
 
-    def test_both_product_spawns_decode_with_replace(self):
+    def test_both_model_turns_spawn_through_bounded_capture(self):
         import ast
-        for filename, spawn in (("eval-prompt-suite.py", "run_trusted"),
-                                ("eval-prompt-community.py", "run_isolated")):
+        for filename in ("eval-prompt-suite.py", "eval-prompt-community.py"):
             source = ast.parse((SCRIPTS / filename).read_text(encoding="utf-8"))
-            calls = [node for node in ast.walk(source)
-                     if isinstance(node, ast.Call)
-                     and ((isinstance(node.func, ast.Name) and node.func.id == spawn)
-                          or (isinstance(node.func, ast.Attribute) and node.func.attr == spawn))]
-            text_mode = [call for call in calls
-                         if any(kw.arg == "text" and ast.literal_eval(kw.value) is True
-                                for kw in call.keywords)]
-            self.assertTrue(text_mode, f"{filename} 缺少 {spawn} 的 text 模式 spawn 钉")
-            for call in text_mode:
-                keywords = {kw.arg: kw.value for kw in call.keywords}
-                self.assertIn("errors", keywords,
-                              f"{filename}:{call.lineno} 的 {spawn} text 模式 spawn 缺 errors 口径")
-                self.assertEqual(ast.literal_eval(keywords["errors"]), "replace",
-                                 f"{filename}:{call.lineno} 的 {spawn} 必须以 replace 解码撕裂字节")
+            bounded = [node for node in ast.walk(source)
+                       if isinstance(node, ast.Call)
+                       and isinstance(node.func, ast.Attribute)
+                       and node.func.attr == "bounded_run"]
+            self.assertTrue(bounded, f"{filename} 缺少 bounded_run 的模型回合 spawn 钉")
+            unbounded = [node for node in ast.walk(source)
+                         if isinstance(node, ast.Call)
+                         and any(kw.arg == "capture_output"
+                                 and ast.literal_eval(kw.value) is True
+                                 for kw in node.keywords)]
+            self.assertFalse(unbounded, f"{filename} 仍残留无界 capture_output spawn: "
+                                        f"{[node.lineno for node in unbounded]}")
 
     def test_replace_decoding_survives_torn_bytes_from_product_binary(self):
         suite = load("oracle_protocol_suite_decode", "eval-prompt-suite.py")

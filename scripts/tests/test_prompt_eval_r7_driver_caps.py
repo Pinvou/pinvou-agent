@@ -1,0 +1,231 @@
+"""Round-7 fix-wave pins for the two evaluation drivers (lane P5).
+
+Pin families (each proven RED against the un-fixed driver before its fix):
+
+- agent-run capture cap: the two model-run spawn sites buffered the child's
+  entire stdout/stderr unboundedly (class-closed with the round-6
+  extra_api cap and P2-1's grading lanes); both sites now route through
+  prompt_eval_sandbox.bounded_run, whose per-stream cap kills the flooding
+  child (EPIPE) and surfaces the named reason child_output_exceeded_capture_cap
+  in the stderr the receipt records, so a killed child flows to a FAILED
+  receipt row instead of an unbounded parent buffer or a crash.
+
+The capture-cap pins drive the real child processes through the real
+driver path: they are the integration seam for sandbox.bounded_run (lane
+P1 lands the shared implementation; the agreed contract fixes the
+CompletedProcess-compatible return with capture_exceeded/capture_reason
+and the fault-injection stdout passthrough of the proven
+prompt_eval_extra_api._run_bounded source).
+"""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+
+import prompt_eval_sandbox as sandbox_module
+
+
+def _load(name, filename):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+suite_driver = _load("r7_caps_suite", "eval-prompt-suite.py")
+community_driver = _load("r7_caps_community", "eval-prompt-community.py")
+
+CAPTURE_REASON = "child_output_exceeded_capture_cap"
+
+# A flooding "product binary": a valid report document padded past the
+# agreed 8 MiB per-stream capture cap. Unbounded capture parses the whole
+# document (the verdict is drawn from a flood — the harm); the bounded
+# capture truncates mid-noise AND flags capture_exceeded, so the fixed
+# drivers must fail the turn closed with the named reason instead.
+FLOOD_CHILD_SOURCE = (
+    "#!/usr/bin/env python3\n"
+    "import json, sys\n"
+    "report = {'status': 'completed', 'session_id': 's1', 'tool_events': [],\n"
+    "          'assistant_text': 'ok', 'usage': None}\n"
+    "report['noise'] = 'a' * (9 * 1024 * 1024)\n"
+    "sys.stdout.write(json.dumps(report))\n"
+    "sys.stdout.flush()\n"
+)
+
+COMMUNITY_SETTINGS = {"advanced": {"saved_models": [
+    {"id": "fixture", "model": "no-provider", "base_url": "http://127.0.0.1:1"}]}}
+
+
+def suite_args(root, cases="consult", repetitions=1):
+    template = root / "template"
+    template.mkdir(exist_ok=True)
+    (template / "settings.json").write_text(json.dumps({"advanced": {
+        "saved_models": [{"id": "fixture", "model": "no-provider"}]}}), encoding="utf-8")
+    binary = root / "synthetic-binary"
+    binary.write_text("not executed; spawn layer is stubbed or flooding", encoding="utf-8")
+    return SimpleNamespace(output=root / "output", home_template=template,
+                           model_id=["fixture"], binary=binary, variant="candidate",
+                           cases=cases, repetitions=repetitions)
+
+
+def community_args(root, cases="consult", repetitions=1):
+    template = root / "template"
+    template.mkdir(exist_ok=True)
+    (template / "settings.json").write_text(json.dumps(COMMUNITY_SETTINGS), encoding="utf-8")
+    binary = root / "synthetic-binary"
+    binary.write_text("not executed; spawn layer is stubbed or flooding", encoding="utf-8")
+    return SimpleNamespace(output=root / "out", home_template=template,
+                           baseline=binary, candidate=binary, credential_cli=binary,
+                           xvfb=binary, model_id="fixture", model_alias="fixture",
+                           repetitions=repetitions, cases=cases)
+
+
+@contextlib.contextmanager
+def community_runtime(driver, binary=None):
+    """Isolation/proxy stubs shared by every community driver test here.
+
+    command() stays REAL unless the caller replaces it: the flood pins need
+    the real spawn path to execute the flooding binary through the driver's
+    model-call route."""
+    proxy = SimpleNamespace(
+        settings=json.loads(json.dumps(COMMUNITY_SETTINGS)), wire_shapes=[], close=Mock(),
+        model_identity={"id": "fixture", "model": "no-provider", "preset": None,
+                        "base_url": "http://127.0.0.1:1", "endpoint_mode": None,
+                        "credential_ref": None})
+    with patch.object(driver.sandbox, "self_test"), \
+            patch.object(driver.sandbox, "isolation_available", return_value=True), \
+            patch.object(driver, "ModelProxy", return_value=proxy), \
+            contextlib.redirect_stdout(io.StringIO()):
+        yield proxy
+
+
+def flood_binary(root):
+    binary = root / "flooding-binary"
+    binary.write_text(FLOOD_CHILD_SOURCE, encoding="utf-8")
+    binary.chmod(0o755)
+    return binary
+
+
+def scripted_report(**overrides):
+    report = {"status": "completed", "session_id": "s1", "tool_events": [],
+              "assistant_text": "ok", "usage": None}
+    report.update(overrides)
+    return report
+
+
+class AgentRunCaptureCapPins(unittest.TestCase):
+    """The two model-run spawn sites must route through the bounded capture
+    runner: a flooding child dies fail-closed (EPIPE) and the named cap
+    reason surfaces in the stderr the receipt records, with the turn
+    landing as a FAILED host_error row — never an unbounded parent buffer,
+    never a crash, never a verdict drawn from the truncated stream.
+
+    Integration seam: these pins execute real children through the real
+    driver path, so they pin sandbox.bounded_run's agreed contract
+    (capture_exceeded/capture_reason on the returned CompletedProcess-
+    compatible object) wherever it is provided."""
+
+    def test_suite_flooding_child_fails_closed_with_named_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = suite_args(root)
+            args.binary = flood_binary(root)
+            with contextlib.redirect_stdout(io.StringIO()):
+                suite_driver.run(args)
+            trial = args.output / "m0-r0-consult"
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual(len(rows), 1, "the killed-child turn still lands a receipt row")
+            row = rows[0]
+            self.assertEqual(row["status"], "host_error",
+                             "the truncated flood stream must not be trusted for verdicts")
+            self.assertFalse(row["passed"])
+            stderr_log = (trial / "stderr-0.log").read_text(encoding="utf-8")
+            self.assertIn(CAPTURE_REASON, stderr_log,
+                          "the named cap reason must surface in the recorded stderr")
+            response = json.loads((trial / "response-0.json").read_text(encoding="utf-8"))
+            self.assertEqual(response.get("status"), "host_error")
+            self.assertNotIn("noise", response,
+                             "the flood document must not survive into the response evidence")
+
+    def test_community_flooding_child_fails_closed_with_named_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = community_args(root)
+            binary = flood_binary(root)
+            with community_runtime(community_driver) as _proxy, \
+                    patch.object(community_driver.sandbox, "command",
+                                 return_value=[str(binary)]):
+                community_driver.run(args)
+            trial = (args.output / "trials"
+                     / f"trial-{community_driver.trial_id('baseline', 0, 'consult')}")
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual(len(rows), 2, "the killed-child turn still lands a receipt row "
+                                           "(community protocol pairs baseline/candidate)")
+            for row in rows:
+                self.assertEqual(row["status"], "host_error",
+                                 "the truncated flood stream must not be trusted for verdicts")
+                self.assertFalse(row["passed"])
+            stderr_log = (trial / "stderr-0.log").read_text(encoding="utf-8")
+            self.assertIn(CAPTURE_REASON, stderr_log,
+                          "the named cap reason must surface in the recorded stderr")
+            response = json.loads((trial / "response-0.json").read_text(encoding="utf-8"))
+            self.assertEqual(response.get("status"), "host_error")
+
+    def test_model_turn_spawn_env_semantics_are_preserved(self):
+        # Integration guard for the agreed contract: the suite site keeps
+        # passing its composed env (isolated PINVOU3_HOME), and the
+        # community site keeps spawning bwrap under the minimal host env —
+        # never the controller's full environment.
+        recorded = {}
+
+        def recording_spawn(argv, **kwargs):
+            recorded["suite"] = kwargs.get("env")
+            return SimpleNamespace(stdout=json.dumps(scripted_report()), stderr="",
+                                   returncode=0)
+
+        def community_recording_spawn(argv, **kwargs):
+            recorded["community"] = kwargs.get("env")
+            return SimpleNamespace(stdout=json.dumps(scripted_report()), stderr="",
+                                   returncode=0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = suite_args(root)
+            with patch.object(subprocess, "run", side_effect=recording_spawn), \
+                    patch.object(sandbox_module, "bounded_run",
+                                 side_effect=recording_spawn, create=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                suite_driver.run(args)
+        self.assertIsInstance(recorded["suite"], dict)
+        self.assertIn("PINVOU3_HOME", recorded["suite"],
+                      "the suite model turn must still run against the isolated home env")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = community_args(root)
+            with community_runtime(community_driver), \
+                    patch.object(subprocess, "run",
+                                 side_effect=community_recording_spawn), \
+                    patch.object(sandbox_module, "bounded_run",
+                                 side_effect=community_recording_spawn, create=True):
+                community_driver.run(args)
+        self.assertEqual(recorded["community"], sandbox_module.HOST_SPAWN_ENV,
+                         "bwrap must be spawned with the minimal host env, never "
+                         "the controller environment")
+
+
+if __name__ == "__main__":
+    unittest.main()
