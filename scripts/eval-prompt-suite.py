@@ -690,6 +690,17 @@ def resume_response(prior_path):
     return previous
 
 
+def validate_case_prompts(path, prompts):
+    """case.json prompts 读取端契约（r9 评审 B4-P3）：prompts 的值此前从未
+    做形状校验——42 在 range(len(prompts)) 以裸 TypeError 出局；"ab" 能过
+    len()，enumerate 按字符展开，续跑会对每个字符发起真实模型调用（花费，
+    不是 fail-stop）。任何模型花费前点名拒绝非「非空字符串的非空列表」的
+    值，镜像 audit turn_blocks 对同一文件的形状检查。"""
+    if (not isinstance(prompts, list) or not prompts
+            or not all(isinstance(prompt, str) and prompt for prompt in prompts)):
+        raise ValueError(f"{path}: case prompts must be a list of non-empty strings")
+
+
 def run(args):
     # 守卫前置：先于 manifest 落盘。否则 --repetitions 0 的中止运行会留下
     # manifest，其 scenarios 成为下次 resume 的 previous_cases，静默扩大范围。
@@ -708,8 +719,11 @@ def _run_locked(args, output):
     base_settings = json.loads((args.home_template / "settings.json").read_text(encoding="utf-8"))
     configured = {m["id"]: m for m in base_settings["advanced"]["saved_models"]}
     selected_cases = args.cases.split(",") if args.cases else list(CASES)
-    if any(case not in CASES for case in selected_cases):
-        raise ValueError("unknown scenario")
+    unknown_cases = [case for case in selected_cases if case not in CASES]
+    if unknown_cases:
+        # 拼错的 --cases 条目要进错误信息（r9 评审 B4-P3，与全部命名诊断同
+        # 口径）：裸 "unknown scenario" 让操作者无从定位是哪一个 token。
+        raise ValueError(f"unknown scenario(s): {', '.join(unknown_cases)}")
     receipt = output / "results.jsonl"
     digest = hashlib.sha256()
     with args.binary.open("rb") as binary:
@@ -827,6 +841,7 @@ def _run_locked(args, output):
                     except KeyError as error:
                         raise ValueError(
                             f"{case_file}: trial case JSON missing key {error}") from error
+                    validate_case_prompts(case_file, prompts)
                     if all((model_id, repetition, case, t) in done for t in range(len(prompts))):
                         continue
                 elif root.exists():
@@ -967,7 +982,13 @@ def main(argv=None):
         print("[prompt-eval] WARNING: --allow-unsandboxed-verifier enabled; model-generated "
               "code runs unsandboxed on the host", file=sys.stderr)
     args.unsandboxed_verifier = not available
-    run(args)
+    try:
+        run(args)
+    except ValueError as error:
+        # CLI 入口干净退出（r9 评审 B4-P3）：与 community 驱动入口同口径，
+        # 守卫的 ValueError 以一行命名 SystemExit 收场，不再裸 traceback
+        # （两侧本就都在花费前 fail-closed，此处只是输出形状对齐）。
+        raise SystemExit(f"eval-prompt-suite: {error}") from error
 
 
 if __name__ == "__main__":

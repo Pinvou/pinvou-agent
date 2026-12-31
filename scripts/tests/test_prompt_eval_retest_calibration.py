@@ -581,5 +581,50 @@ class CalibrationHardeningFollowupTests(unittest.TestCase):
                 ValueError, r"already carry the lexical_equivalence_calibration marker"):
             apply([calibrated], [self.annotation_for(calibrated)])
 
+class CasePromptsValidationPins(unittest.TestCase):
+    """r9 评审 B4-P3：两个评测驱动的 case.json prompts 值此前从未做形状
+    校验——`prompts: 42` 在 range(len(prompts)) 裸 TypeError；`prompts: "ab"`
+    会按字符枚举并对每个字符发起真实模型调用（续跑花费，不是 fail-stop）。
+    套件驱动新增命名的 validate_case_prompts，community 驱动经既有 legacy
+    复用通道调用同一函数；此处按单元级钉形状拒绝面。端到端驱动续跑覆盖
+    仍在既有 followups/community 驱动测试中（review-lane 文件所有权边界）。"""
+
+    @staticmethod
+    def _load(name, filename):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    @classmethod
+    def setUpClass(cls):
+        cls.suite = cls._load("pins_eval_prompt_suite", "eval-prompt-suite.py")
+        cls.community = cls._load("pins_eval_prompt_community", "eval-prompt-community.py")
+
+    def test_bad_prompts_shapes_are_named_fail_stops_in_both_drivers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "case.json"
+            bad_shapes = (42, None, "ab", ["a", 42], ["a", ""], [], {"0": "a"})
+            for shape in bad_shapes:
+                for label, validate in (
+                        ("suite", self.suite.validate_case_prompts),
+                        # community 经 legacy 复用通道调用同一契约。
+                        ("community", self.community.legacy.validate_case_prompts)):
+                    with self.subTest(shape=shape, driver=label):
+                        with self.assertRaisesRegex(
+                                ValueError,
+                                rf"{path.name}: case prompts must be a list of "
+                                rf"non-empty strings"):
+                            validate(path, shape)
+
+    def test_good_prompts_shapes_pass_validation(self):
+        # 对照腿：真实 prepare 产出的形状（非空字符串列表）必须照常通过。
+        for prompts in (["用一句中文说明 HTTP 请求和响应的关系。"],
+                        ["第一轮", "第二轮"]):
+            self.suite.validate_case_prompts(Path("case.json"), prompts)
+            self.community.legacy.validate_case_prompts(Path("case.json"), prompts)
+
+
 if __name__ == "__main__":
     unittest.main()

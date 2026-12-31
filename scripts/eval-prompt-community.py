@@ -14,6 +14,7 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import sys
 import time
 import uuid
 
@@ -191,6 +192,12 @@ def recover_session_id(root, home, prompt):
     """
     names = sorted(sandbox.safe_glob_names(home / "sessions", "*.json") or ())
     if len(names) > MAX_RECOVERY_SESSION_FILES:
+        # 容量裁剪留痕（r9 评审 B4-P3，与套件侧 request_metrics 的
+        # "[prompt-eval] ignored N ..." 同口径）：没有这一行，操作者无法从
+        # stderr 区分「会话目录被刷爆、恢复按上限整体跳过」与「无匹配会话」。
+        # 返回 None 的语义不变（调用方照常落回执）。
+        print(f"[prompt-eval] skipped session recovery: {len(names)} session files "
+              f"exceeds cap {MAX_RECOVERY_SESSION_FILES}", file=sys.stderr)
         return None
     matching = []
     for name in names:
@@ -254,8 +261,11 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     variants = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
     all_cases = (*legacy.CASES, *cases.EXTRA_CASES)
     chosen = args.cases.split(",") if args.cases else list(all_cases)
-    if any(case not in all_cases for case in chosen):
-        raise ValueError("unknown case")
+    unknown_cases = [case for case in chosen if case not in all_cases]
+    if unknown_cases:
+        # 拼错的 --cases 条目要进错误信息（r9 评审 B4-P3，与 suite 驱动同
+        # 口径）：裸 "unknown case" 让操作者无从定位是哪一个 token。
+        raise ValueError(f"unknown case(s): {', '.join(unknown_cases)}")
     source_files = [Path(__file__), Path(cases.__file__), Path(legacy.__file__), Path(audit.__file__), Path(provenance.__file__),
                     Path(sandbox.__file__), Path(__file__).with_name("prompt_eval_model_proxy.py"),
                     Path(__file__).with_name("prompt_eval_namespace_bootstrap.py")]
@@ -335,6 +345,10 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                             saved[k] for k in ["request", "prompts", "before", "snapshot"])
                     except KeyError as error:
                         raise ValueError(f"{cf}: trial case JSON missing key {error}") from error
+                    # prompts 值形状校验（r9 评审 B4-P3）：42 裸 TypeError、
+                    # "ab" 按字符展开续跑真实花费——任何模型花费前经共享
+                    # 校验器（suite 驱动定义，legacy 复用通道）点名拒绝。
+                    legacy.validate_case_prompts(cf, prompts)
                     # A resumed process owns a fresh proxy capability. Refresh
                     # transport credentials without resetting the session/files.
                     if any((variant, repetition, case, turn) not in done for turn in range(len(prompts))):
