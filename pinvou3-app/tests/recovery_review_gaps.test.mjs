@@ -887,6 +887,13 @@ test('Tauri chat-events recorder writes model_recovery row with ts for foregroun
 // from PR-final behavior. It pins the PR intermediate-state regression: that
 // regression existed only in an intermediate state of this PR, and this
 // fixture exists to fail loudly if a later change reintroduces it.
+// Cross-reference: this fixture is near-duplicated by
+// recovery_review_followup.test.mjs ("restoreChildRecoveryNotices preserves
+// prior items in place and appends only unmatched active child waits"),
+// which covers strictly more shapes (matched child update, foreground op
+// preservation, streaming and optimistic drops). The unique value here is
+// the waiting/waiting two-prev leg: a prev child waiting card preserved
+// beside a new current child waiting card, neither matching the other.
 test('Review follow-up: restoreChildRecoveryNotices appends only unmatched recovery notices', () => {
   const previous = [
     { type: 'user', text: 'old question' },
