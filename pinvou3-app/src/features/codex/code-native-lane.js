@@ -2960,15 +2960,21 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
   const fetchedIndexByTurnId = new Map();
   const localIndexByTurnId = new Map();
   if (hydratedUserCount === orderedStarts.length) {
+    // Record each start's ordered position during the classification pass so
+    // the local branch below reads it keyed instead of rescanning the whole
+    // orderedStarts array per local start (O(locals×starts) identity scans
+    // measured 4x-per-doubling on switch-back lanes).
+    const orderedStartsIndexByEvent = new Map();
     orderedStarts.forEach((event, index) => {
+      orderedStartsIndexByEvent.set(event, index);
       if (fetchedStartIds.has(String(event.turn_id))) {
         fetchedClaimedIndices.add(index);
         fetchedIndexByTurnId.set(String(event.turn_id), index);
       }
     });
     localStartsInOrder.forEach(event => {
-      const position = orderedStarts.indexOf(event);
-      if (position >= 0 && position < hydratedUserCount && !fetchedClaimedIndices.has(position)) {
+      const position = orderedStartsIndexByEvent.get(event);
+      if (position != null && position < hydratedUserCount && !fetchedClaimedIndices.has(position)) {
         localIndexByTurnId.set(String(event.turn_id), position);
       }
     });
@@ -2978,7 +2984,19 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     const fetchedCount = Math.min(fetchedStartsInOrder.length, hydratedUserCount);
     for (let index = 0; index < fetchedCount; index += 1) fetchedClaimedIndices.add(index);
     const trailingSlots = [];
-    for (let index = fetchedCount; index < hydratedUserCount; index += 1) trailingSlots.push(index);
+    // Keyed slot lookup: sameUserBubbleText(l, r) holds exactly when both
+    // sides strip to the same normalized text, so bucketing each trailing
+    // slot under its normalized text gives the same first-unused ascending
+    // slot the previous linear trailingSlots.find scan chose, without
+    // re-stripping every slot for every local start.
+    const trailingSlotByText = new Map();
+    for (let index = fetchedCount; index < hydratedUserCount; index += 1) {
+      trailingSlots.push(index);
+      const slotKey = normalizeUserBubbleText(hydratedUserTexts[index]);
+      const slots = trailingSlotByText.get(slotKey);
+      if (slots) slots.push(index);
+      else trailingSlotByText.set(slotKey, [index]);
+    }
     const usedSlots = new Set();
     const unresolvedLocals = [];
     for (const event of localStartsInOrder) {
@@ -2986,8 +3004,8 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       const priorText = priorStartTextByTurnId.get(turnKey);
       let chosen = -1;
       if (priorText != null) {
-        chosen = trailingSlots.find(slot => !usedSlots.has(slot)
-          && sameUserBubbleText(hydratedUserTexts[slot], priorText)) ?? -1;
+        const candidateSlots = trailingSlotByText.get(normalizeUserBubbleText(priorText));
+        chosen = (candidateSlots && candidateSlots.find(slot => !usedSlots.has(slot))) ?? -1;
       }
       if (chosen >= 0) {
         usedSlots.add(chosen);
