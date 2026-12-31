@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CodeWhale v0.9.12 clean re-fork guard: 184 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
+# CodeWhale v0.9.12 clean re-fork guard: 190 maintenance commits (EXPECTED_COMMITS), ten maintained themes (r3 closed at pinvou-v0.9.12-r3; inside a transition window the head may lead the tag).
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -56,9 +56,23 @@ EXPECTED_UPSTREAM="dcd4c200f72f0c1ffd60d8e7f6850313db879fc5"
 # TLS provider ring -> aws-lc-rs across all provider-install sites,
 # Cargo.lock pruned 684 -> 651 entries, web toolchain refresh, with a
 # signed follow-up migrating the two #220 test-helper provider installs
-# to aws_lc_rs) merged.
-EXPECTED_HEAD="feda3212085caa8282dcf12d7bc9b44ec85c0b31"
-EXPECTED_COMMITS=184
+# to aws_lc_rs) merged, plus the 2026-12-31 consumption batch (all
+# DCO-signed squashes): #238 (Clippy 1.101 workspace lints: FromStr for
+# AgentMailMessageId, manual_range_patterns, unnecessary_box_pin), #184
+# (per-tool strict shaping alignment: purge_context source strict opt-out,
+# accurate summary/spillover recovery hints, wire-level
+# prepare_outbound_request and retrieval repeat tests), #218 (tarball
+# extraction bounded by effective PAX entry sizes in skill/plugin
+# scanners and extraction), #235 (official /anthropic Messages routes
+# on both api.minimax.io and api.minimaxi.com treated as first-party,
+# with ambient MINIMAX_API_KEY resolved through env_for on official
+# routes only and fail-closed exact-route matching), #239 (audited
+# CodeWhale workspace lock updates: tiny_http 0.12.2, zbus/zbus_macros
+# 5.19.2, zvariant 5.15.2, zvariant_utils 4.2.1), and #240 (TUI runtime
+# log writer fallback no longer logs through tracing, avoiding recursive
+# logging while formatting).
+EXPECTED_HEAD="a58c68ee595ac32c99b660b65b16762fcb8ab7fa"
+EXPECTED_COMMITS=190
 # Published maintenance base of this integration.
 MAINTENANCE_BASE="11cba403dc6bd6ca5c4dca55042785b03449ac8e"
 # The immutable r1 closure must remain an ancestor of the registered head.
