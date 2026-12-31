@@ -2233,13 +2233,17 @@ export function CodexAcpView({
     acpEventSeqTrackerRef.current?.rebase(sessionId, maxSeq);
   }
 
-  // 回退/撤销 invoke 被拒绝时解除权威重注水标记（评审 A16 P3-5）：后端截断
-  // 并未发生，权威性不再需要——已武装的 needsAuthoritativeReload 必须解除，
-  // 否则下一次 loadSession 会按权威路径丢弃仅存于内存的 lane 附加物（流式
-  // 文本、落盘前生成的卡片）。标记的契约归 code-native-lane.js 所有
-  // （markNativeLaneAuthoritativeReload / loadNativeSessionLaneSnapshot），
-  // 没有解除导出，这里按同一字段契约直接清位；arm-before-mutation 顺序
-  // 保留不变（成功路径与在途切走的兜底不改动）。
+  // Disarm the authoritative re-hydration mark when a rollback/undo invoke is
+  // rejected (review A16 P3-5): the backend truncation did not happen, so
+  // authority is no longer needed and the armed needsAuthoritativeReload must
+  // be cleared — otherwise the next loadSession takes the authoritative path
+  // and drops lane extras that live only in memory (streaming text and cards
+  // generated before they are persisted). The mark's contract is owned by
+  // code-native-lane.js (markNativeLaneAuthoritativeReload /
+  // loadNativeSessionLaneSnapshot), which exports no disarm, so this clears
+  // the same field contract directly; the arm-before-mutation ordering stays
+  // unchanged (the success path and the in-flight switch-away fail-safe are
+  // not modified).
   function disarmNativeLaneAuthoritativeReload(sessionId) {
     if (!nativeSessionIdsRef.current.has(sessionId)) return;
     const lane = getNativeLane(sessionId);
@@ -2306,8 +2310,9 @@ export function CodexAcpView({
             conversationOnly: target.conversationOnly,
           });
         } catch (invokeError) {
-          // 后端截断未发生：解除权威标记再上抛（成功路径的 arm-before-mutation
-          // 顺序与在途切走兜底都不变）。
+          // The backend truncation did not happen: disarm the authority mark
+          // and rethrow (the success path's arm-before-mutation ordering and
+          // the in-flight switch-away fail-safe stay unchanged).
           disarmNativeLaneAuthoritativeReload(sessionId);
           throw invokeError;
         }
@@ -2391,7 +2396,8 @@ export function CodexAcpView({
         try {
           await invoke('undo_last_rewind', { sessionId });
         } catch (invokeError) {
-          // 后端截断/还原未发生：解除权威标记再上抛（与 confirmRewind 同口径）。
+          // The backend truncation/restore did not happen: disarm the
+          // authority mark and rethrow (same treatment as confirmRewind).
           disarmNativeLaneAuthoritativeReload(sessionId);
           throw invokeError;
         }
