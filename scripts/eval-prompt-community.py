@@ -360,6 +360,11 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         raise ValueError(
                             f"{cf}: case.json prompts exceed the turn budget "
                             f"({len(prompts)} > {MAX_PROMPT_COUNT})")
+                    # request 形状校验（r10 评审，镜像 suite 驱动的
+                    # validate_case_request）：42 在 request["prompt"] 赋值或
+                    # timeout_secs + 60 以裸 TypeError 出局，缺键裸 KeyError；
+                    # 两者都在花费前，按同一命名口径收口。
+                    legacy.validate_case_request(cf, request)
                     # A resumed process owns a fresh proxy capability. Refresh
                     # transport credentials without resetting the session/files.
                     if any((variant, repetition, case, turn) not in done for turn in range(len(prompts))):

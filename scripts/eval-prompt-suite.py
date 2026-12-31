@@ -750,6 +750,22 @@ def validate_case_prompts(path, prompts):
 MAX_PROMPT_COUNT = 1_000_000
 
 
+def validate_case_request(path, request):
+    """case.json request 读取端契约（r10 评审）：续跑分支读取的
+    saved["request"] 此前未做形状校验——42/"x" 在 request["prompt"] 赋值
+    或 timeout_secs + 60 以裸 TypeError 出局（suite 入口的 ValueError wrap
+    不收纳 TypeError），缺 timeout_secs 键则裸 KeyError；两者都发生在任何
+    模型花费之前，必须与 validate_case_prompts 同口径点名拒绝。"""
+    if not isinstance(request, dict):
+        raise ValueError(
+            f"{path}: case.json request must be a JSON object (got {request!r})")
+    timeout_secs = request.get("timeout_secs")
+    if isinstance(timeout_secs, bool) or not isinstance(timeout_secs, int):
+        raise ValueError(
+            f"{path}: case.json request timeout_secs must be an integer "
+            f"(got {timeout_secs!r})")
+
+
 def run(args):
     # 守卫前置：先于 manifest 落盘。否则 --repetitions 0 的中止运行会留下
     # manifest，其 scenarios 成为下次 resume 的 previous_cases，静默扩大范围。
@@ -898,6 +914,7 @@ def _run_locked(args, output):
                         raise ValueError(
                             f"{case_file}: case.json prompts exceed the turn budget "
                             f"({len(prompts)} > {MAX_PROMPT_COUNT})")
+                    validate_case_request(case_file, request)
                     if all((model_id, repetition, case, t) in done for t in range(len(prompts))):
                         continue
                 elif root.exists():
@@ -1053,10 +1070,13 @@ def main(argv=None):
     args.unsandboxed_verifier = not available
     try:
         run(args)
-    except ValueError as error:
+    except (TypeError, ValueError) as error:
         # CLI 入口干净退出（r9 评审 B4-P3）：与 community 驱动入口同口径，
         # 守卫的 ValueError 以一行命名 SystemExit 收场，不再裸 traceback
         # （两侧本就都在花费前 fail-closed，此处只是输出形状对齐）。
+        # TypeError 一并收纳（r10 评审）：持久化形状的 TypeError 家族
+        # （如异形 request）与 ValueError 同为花费前的命名拒绝，裸
+        # traceback 与邻座的干净退出口径不一致。
         raise SystemExit(f"eval-prompt-suite: {error}") from error
 
 

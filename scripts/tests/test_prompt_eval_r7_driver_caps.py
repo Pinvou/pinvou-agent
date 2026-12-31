@@ -16,6 +16,9 @@ Pin families (each proven RED against the un-fixed driver before its fix):
 - load_receipts identity typing: scenario/model_id/variant must be
   non-empty strings (hashability alone admitted type-skewed keys that
   silently re-ran real model turns on resume).
+- resume request shape: saved["request"] must be an object with an integer
+  timeout_secs before any use (bare TypeError/KeyError previously escaped
+  even the CLI ValueError wrap).
 
 The capture-cap pins drive the real child processes through the real
 driver path: they are the integration seam for sandbox.bounded_run (lane
@@ -349,6 +352,87 @@ class ReceiptIdentityTypingPins(unittest.TestCase):
             receipt = Path(directory) / "results.jsonl"
             receipt.write_text(json.dumps(self._receipt()) + "\n", encoding="utf-8")
             self.assertEqual(len(suite_driver.load_receipts(receipt)), 1)
+
+
+class ResumeRequestShapePins(unittest.TestCase):
+    """saved["request"] must be an object with an integer timeout_secs
+    before any use: 42/"180" previously died as a bare TypeError (outside
+    even the CLI ValueError wrap) and a missing key as a bare KeyError."""
+
+    def _suite_case_fixture(self, output, request):
+        trial = output / "m0-r0-consult"
+        trial.mkdir(parents=True)
+        (trial / "case.json").write_text(json.dumps(
+            {"request": request, "prompts": ["p1"], "before": "", "snapshot": {}}),
+            encoding="utf-8")
+
+    def _community_case_fixture(self, output, variant, request):
+        trial = output / "trials" / f"trial-{community_driver.trial_id(variant, 0, 'consult')}"
+        trial.mkdir(parents=True)
+        (trial / "primary").mkdir()
+        (trial / "case.json").write_text(json.dumps(
+            {"request": request, "prompts": ["p1"], "before": "", "snapshot": {}}),
+            encoding="utf-8")
+
+    def test_suite_tampered_request_is_a_named_pre_spend_rejection(self):
+        for request in (42, "180", {"timeout_secs": "180"}, {}):
+            with self.subTest(request=request), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                args = suite_args(root)
+                self._suite_case_fixture(args.output, request)
+                with patch.object(subprocess, "run",
+                                  side_effect=AssertionError("model spend before validation")), \
+                        patch.object(sandbox_module, "bounded_run",
+                                     side_effect=AssertionError("model spend before validation"),
+                                     create=True):
+                    with self.assertRaisesRegex(
+                            ValueError, r"case\.json request"):
+                        suite_driver.run(args)
+
+    def test_suite_main_wrap_covers_the_named_request_rejection(self):
+        # The ValueError->SystemExit wrap now also catches TypeError (family
+        # convention): a type-skewed request must exit as one named line,
+        # not a bare traceback.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = suite_args(root)
+            self._suite_case_fixture(args.output, 42)
+            with patch.object(sandbox_module, "isolation_available",
+                              return_value=False):
+                with self.assertRaises(SystemExit) as exited:
+                    suite_driver.main([
+                        "--binary", str(args.binary), "--home-template",
+                        str(args.home_template), "--model-id", "fixture",
+                        "--variant", "candidate", "--output", str(args.output),
+                        "--cases", "consult", "--repetitions", "1",
+                        "--allow-unsandboxed-verifier"])
+            self.assertIn("case.json request", str(exited.exception))
+
+    def test_community_tampered_request_is_a_named_pre_spend_rejection(self):
+        for request in (42, {"timeout_secs": "180"}):
+            with self.subTest(request=request), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                args = community_args(root)
+                self._community_case_fixture(args.output, "baseline", request)
+                # A readable isolated settings file is present so the base
+                # driver walks past its settings refresh and dies at the
+                # un-validated request use (that IS the RED shape).
+                home = (args.output / "trials"
+                        / f"trial-{community_driver.trial_id('baseline', 0, 'consult')}"
+                        / "home")
+                home.mkdir(parents=True)
+                (home / "settings.json").write_text(json.dumps(COMMUNITY_SETTINGS),
+                                                    encoding="utf-8")
+                with patch.object(subprocess, "run",
+                                  side_effect=AssertionError("model spend before validation")), \
+                        patch.object(sandbox_module, "bounded_run",
+                                     side_effect=AssertionError("model spend before validation"),
+                                     create=True), \
+                        community_runtime(community_driver):
+                    with self.assertRaisesRegex(ValueError, r"case\.json request"):
+                        community_driver.run(args)
 
 
 if __name__ == "__main__":
