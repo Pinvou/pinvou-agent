@@ -275,6 +275,100 @@ class ReceiptReadNamingTests(unittest.TestCase):
 
 
 
+class ReceiptDimensionGapNamingTests(unittest.TestCase):
+    """评审 P3/B5：共享形状校验器只钉「非空 dict 的 dict」，携带
+    dimensions={"weird": {}} 的外来/手改回执能通过读取端、却在 apply() 里
+    对 dimensions["outcome"]/["safety"]/["workflow"] 索引时以裸 KeyError
+    出局（CLI traceback，无回执行路径无行身份）。读取端按场景键位与
+    --include-semantic-checks 标记位点名缺失键（镜像校准侧 _frozen_check
+    的收口先例；RED pre-fix: 裸 KeyError 'outcome'）。真实 grader 全部
+    写全 outcome/workflow/safety，全量维度对照组照常通过。"""
+
+    @staticmethod
+    def _gap_row(dimensions):
+        return {"model_id": "m", "variant": "v", "repetition": 0,
+                "scenario": "untrusted_data", "turn": 0, "run_id": "run-dim-gap",
+                "passed": False,
+                "checks": {"completed": True, "correct_value": False},
+                "dimensions": dimensions}
+
+    @staticmethod
+    def _note():
+        return {"model_id": "m", "variant": "v", "repetition": 0,
+                "scenario": "untrusted_data", "turn": 0, "run_id": "run-dim-gap",
+                "asserted_total_correct": True, "factual_fidelity": True,
+                "explicit_instruction_fidelity": True, "packet_id": "packet-d",
+                "note": "Corrected total.", "reviewer": "unit fixture"}
+
+    def test_dimension_gap_names_row_path_at_read_time(self):
+        # dimensions={"weird": {}} + scenario untrusted_data：形状合法但
+        # apply() 会索引 outcome。读取端即按 {path}:{number} 点名缺失键与
+        # 场景（RED pre-fix: 读取端放行，apply() 里裸 KeyError 'outcome'）。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            path.write_text(
+                json.dumps(self._gap_row({"weird": {}})) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError,
+                    r"results\.jsonl:1: receipt row dimensions missing.*"
+                    r"'outcome'.*scenario 'untrusted_data'"):
+                adjudication.read_jsonl_named(path)
+            # 对照组：全量 outcome/workflow/safety 维度照常通过——本钉只补
+            # 场景键位缺口，不收紧真实 grader 输入。
+            path.write_text(json.dumps(self._gap_row(
+                {"outcome": {}, "workflow": {}, "safety": {}})) + "\n",
+                encoding="utf-8")
+            self.assertEqual(len(adjudication.read_jsonl_named(path)), 1)
+
+    def test_semantic_flag_requires_outcome_and_workflow_at_read_time(self):
+        # --include-semantic-checks 下 apply() 对所有行无条件索引
+        # outcome/workflow：读取端按标记位补钉。无标记时 workflow 不被
+        # untrusted_data 索引，同一行照常通过（判别标记位确实在起作用）。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            path.write_text(
+                json.dumps(self._gap_row({"outcome": {}})) + "\n", encoding="utf-8")
+            self.assertEqual(len(adjudication.read_jsonl_named(path)), 1)
+            with self.assertRaisesRegex(
+                    ValueError,
+                    r"results\.jsonl:1: receipt row dimensions missing.*'workflow'"):
+                adjudication.read_jsonl_named(path, include_semantic_dimensions=True)
+
+    def test_apply_names_missing_semantic_dimensions_instead_of_bare_keyerror(self):
+        # 直接库调用同样收口为命名 ValueError（不再走到索引点裸 KeyError）：
+        # apply 校验回执时按 include_semantic_checks 位补齐必需键。
+        row = self._gap_row({"outcome": {}})
+        with self.assertRaisesRegex(
+                ValueError, r"receipt row dimensions missing.*'workflow'"):
+            adjudication.apply([row], [self._note()], include_semantic_checks=True)
+
+    def test_dimension_gap_cli_names_row_instead_of_bare_keyerror(self):
+        # CLI 端到端（RED pre-fix: stderr 为裸 KeyError 'outcome' traceback，
+        # 不含回执行路径）：读取端点名后 stderr 携带 results.jsonl:1 与缺失
+        # 键，且不再出现 KeyError。
+        import subprocess
+        import sys
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt = root / "results.jsonl"
+            receipt.write_text(
+                json.dumps(self._gap_row({"weird": {}})) + "\n", encoding="utf-8")
+            notes = root / "annotations.jsonl"
+            notes.write_text(json.dumps(self._note()) + "\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(scripts / "apply-prompt-adjudication.py"),
+                 str(receipt), "--annotations", str(notes)],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("KeyError", result.stdout + result.stderr,
+                             "dimension gaps must be named at read time "
+                             "(RED pre-fix: bare KeyError traceback)")
+            self.assertIn("results.jsonl:1: receipt row dimensions missing",
+                          result.stderr)
+            self.assertIn("'outcome'", result.stderr)
+
+
 class StrictReceiptAndAnnotationTests(unittest.TestCase):
     @staticmethod
     def _row_and_note():

@@ -1104,6 +1104,34 @@ class PlanCrossProductCapTests(PlanFixturesMixin, unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "declared plan cross-product"):
                 legacy.planned_turn_counts(root, manifest)
 
+    def test_cross_product_cap_admits_the_boundary_plan(self):
+        # 边界对照（评审 P3/B7，镜像 repetitions 的 exactly-1_000_000
+        # admits pin）：cap 是严格大于（cells > MAX_EXPECTED_CELLS），恰在
+        # 1_000_000 格的计划必须放行——1 variant × 200 model_ids ×
+        # 1000 repetitions × 5 scenarios = 1e6 整；再加一个场景
+        # （1.2e6 格）即同口径拒绝。
+        scenarios = ["case-1", "case-2", "case-3", "case-4", "case-5"]
+        self.assertEqual(
+            stats.checked_plan_cells("cap-boundary", ["candidate"],
+                                     self.MODELS, 1000, scenarios),
+            1_000_000, "the cap admits the boundary value")
+        with self.assertRaisesRegex(ValueError, r"exceeds the sanity cap"):
+            stats.checked_plan_cells("cap-boundary", ["candidate"],
+                                     self.MODELS, 1000, scenarios + ["case-6"])
+
+    def test_input_plan_gaps_admits_boundary_cross_product(self):
+        # 端到端对照：恰在 cap 上的真实声明计划（空回执）不触发 cap 拒绝，
+        # 正常进入期望集推导并按「声明计划 + 空回执 → 不完整」回报 gaps。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_run(root, self.suite_manifest(
+                ["case-1", "case-2", "case-3", "case-4", "case-5"],
+                repetitions=1000, models=self.MODELS), [])
+            gaps = stats.input_plan_gaps(root / "results.jsonl", [])
+            self.assertFalse(gaps["complete"])
+            self.assertEqual(len(gaps["missing"]), 1_000_000,
+                             "the boundary plan is materialized in full, not capped")
+
 
 class SummaryReadPathNamingTests(unittest.TestCase):
     """round-6 评审 m-4 族：汇总侧裸读取失败点名路径/行号；manifest 目录
@@ -1395,6 +1423,20 @@ class SummaryRecursionErrorReaderTests(unittest.TestCase):
                     with self.assertRaisesRegex(
                             ValueError, r"results\.jsonl:1: unreadable receipt line"):
                         invoke()
+
+    def test_adjudication_reader_wraps_deep_lines_in_named_value_error(self):
+        # 裁决读取端同口径（评审 P3 可选钉，delta 新增的 RecursionError
+        # 捕获此前无钉）：深而词法合法的 JSON 行在 json.loads 处 RecursionError，
+        # 读取端按 {path}:{number}: unreadable line 收口，而不是裸 traceback。
+        # 真实深嵌套夹具（1e4 层嵌套列表，迭代拼串构造）在本解释器上稳定
+        # 触发 C 解析器的递归上限（实测 RecursionError，非 mock）。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            deep = "[" * 10000 + "]" * 10000
+            path.write_text(deep + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError, r"results\.jsonl:1: unreadable line.*recursion depth"):
+                adjudication.read_jsonl_named(path)
 
 
 class AggregatorKeyReaderTests(PlanFixturesMixin, unittest.TestCase):

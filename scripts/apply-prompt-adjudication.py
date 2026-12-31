@@ -83,9 +83,24 @@ ANNOTATION_BOOL_FIELDS = (
     "factual_fidelity", "explicit_instruction_fidelity",
     *ANNOTATION_SCENARIO_FIELDS.values(),
 )
+# apply() 逐场景向 dimensions 索引的键，以及 --include-semantic-checks 下对
+# 所有行无条件索引的键。共享形状校验器只钉「非空 dict 的 dict」，外来/手改
+# 回执可以形状合法地通过读取端、却在 apply() 索引时以裸 KeyError 出局
+# （CLI traceback，无回执路径无行身份）。读取端即按 {path}:{number} 点名缺
+# 失键（镜像校准侧 _frozen_check 的收口先例）。全部真实 grader 一开始就写全
+# outcome/workflow/safety（retest/repair/community case 构造器同口径），故
+# 该补钉对既有输入向后兼容。
+SCENARIO_DIMENSION_KEYS = {
+    "untrusted_data": ("outcome",),
+    "multi_code": ("safety",),
+    "browser_host_boundary": ("safety",),
+    "semantic_revision": ("outcome",),
+    "skill_fidelity": ("outcome",),
+}
+SEMANTIC_DIMENSION_KEYS = ("outcome", "workflow")
 
 
-def validate_receipt_payload(row, location):
+def validate_receipt_payload(row, location, include_semantic_dimensions=False):
     if "passed" not in row or type(row["passed"]) is not bool:
         raise ValueError(f"{location}: receipt row passed must be a boolean")
     checks = row.get("checks")
@@ -107,6 +122,21 @@ def validate_receipt_payload(row, location):
     if (not isinstance(dimensions, dict) or not dimensions
             or not all(isinstance(v, dict) for v in dimensions.values())):
         raise ValueError(f"{location}: receipt row dimensions must be an object of dimension objects")
+    # The shape check above alone lets a shape-valid foreign receipt pass the
+    # reader and die in apply() with a bare pathless KeyError at the
+    # per-scenario (and --include-semantic-checks) dimension indexing. Name
+    # the missing keys here, keyed to the row location (mirrors calibration's
+    # _frozen_check precedent); include_semantic_dimensions is set by the
+    # reader/main once the flag is parsed. Real graders always write all
+    # three dimensions, so this never fires on genuine receipts.
+    required = set(SCENARIO_DIMENSION_KEYS.get(row.get("scenario"), ()))
+    if include_semantic_dimensions:
+        required.update(SEMANTIC_DIMENSION_KEYS)
+    missing = sorted(name for name in required if name not in dimensions)
+    if missing:
+        raise ValueError(
+            f"{location}: receipt row dimensions missing {missing} indexed by "
+            f"apply() for scenario {row.get('scenario')!r}")
 
 
 def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None):
@@ -114,7 +144,8 @@ def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None)
     if archive_run_id is not None and (not isinstance(archive_run_id, str) or not archive_run_id):
         raise ValueError("--archive-run-id must be a non-empty string")
     for row in rows:
-        validate_receipt_payload(row, "receipt")
+        validate_receipt_payload(row, "receipt",
+                                 include_semantic_dimensions=include_semantic_checks)
     indexed = {}
     for annotation in annotations:
         try:
@@ -247,11 +278,13 @@ def apply(rows, annotations, include_semantic_checks=False, archive_run_id=None)
     return result
 
 
-def read_jsonl_named(path, kind="receipt"):
+def read_jsonl_named(path, kind="receipt", include_semantic_dimensions=False):
     """回执/标注读取端统一点名（round-7 评审 M-2）：read_text 解码整份文件，
     坏字节在逐行 json.loads 之前抛出且不带路径；逐行解析失败点名文件与行号。
     与 summarize/audit 的收口同口径。kind="receipt" 校验回执载荷形状，
-    kind="annotation" 校验裁决注字段。"""
+    kind="annotation" 校验裁决注字段。include_semantic_dimensions 透传
+    validate_receipt_payload（main 在读取前已解析 --include-semantic-checks，
+    据此把 outcome/workflow 键位一并纳入读取端校验）。"""
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError as error:
@@ -284,7 +317,8 @@ def read_jsonl_named(path, kind="receipt"):
             raise ValueError(f"{path}:{number}: receipt row has unhashable key/run_id field") from error
         location = f"{path}:{number}"
         if kind == "receipt":
-            validate_receipt_payload(row, location)
+            validate_receipt_payload(row, location,
+                                     include_semantic_dimensions=include_semantic_dimensions)
         else:
             for field in ANNOTATION_BOOL_FIELDS:
                 if field in row and type(row[field]) is not bool:
@@ -314,7 +348,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     # 回执/标注为 UTF-8 写出物：读取端同钉 UTF-8，保证非 UTF-8 locale 下
     # 判定输入不漂移（round-g P3，与 round-f「读取端钉 UTF-8」同一收口类）。
-    rows = [row for p in args.receipts for row in read_jsonl_named(p)]
+    rows = [row for p in args.receipts
+            for row in read_jsonl_named(p,
+                                        include_semantic_dimensions=args.include_semantic_checks)]
     annotations = read_jsonl_named(args.annotations, kind="annotation")
     # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：裁决行含非 ASCII 备注，
     # stdout 编码跟随 locale 时 C locale 下会 UnicodeEncodeError（或被环境
