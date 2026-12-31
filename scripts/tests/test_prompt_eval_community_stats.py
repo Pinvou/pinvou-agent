@@ -96,6 +96,26 @@ class CommunityStatisticsTests(unittest.TestCase):
         rows[1].pop("grader_revision")
         self.assertEqual(len(stats.family_groups(rows, 1)), 2, "wholly legacy frozen corpora remain readable")
 
+    def test_missing_repetitions_error_names_the_family_identity(self):
+        # Legacy corpora without a manifest skip plan reconciliation, so a
+        # short case count reaches summarize()'s by_case audit: the bare
+        # "missing repetitions" gave the operator nothing to locate the
+        # truncated family with (round-10 review) — the (model, variant,
+        # case) identity must be in the message.
+        rows = [dict(variant=variant, model="display", model_id="profile-a",
+                     repetition=repetition, scenario="consult", turn=0, passed=True,
+                     partition="regression", grader_revision="r" * 64,
+                     dimensions={"outcome": {"correct": True}, "workflow": {}, "safety": {}},
+                     checks={"completed": True}, model_requests=[], elapsed_secs=1,
+                     tool_calls=0, failed_tools=0, unsettled_tools=0, usage=None,
+                     run_id="0123456789abcdef")
+                for variant in ("baseline", "candidate") for repetition in range(2)]
+        with self.assertRaisesRegex(
+                ValueError,
+                r"missing repetitions for \('profile-a', 'baseline', 'consult'\): "
+                r"observed 2 of 3"):
+            stats.summarize(rows, repetitions=3)
+
 
 class StableModelIdentityAggregationTests(unittest.TestCase):
     """聚合去重/分组绑定稳定 model_id 与运行 run_id（round-i 评审）。

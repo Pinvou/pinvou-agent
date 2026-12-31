@@ -451,8 +451,13 @@ def summarize(rows, repetitions=5):
                 if checks:
                     counts[1] += 1
                     counts[0] += all(checks) and all(row["checks"]["completed"] for row in turns)
-        if any(len(values) != repetitions for values in by_case.values()):
-            raise ValueError("missing repetitions")
+        for case, values in by_case.items():
+            if len(values) != repetitions:
+                # 裸 "missing repetitions" 无从定位是哪个族缺次（r10 评审）：
+                # 点名 (model, variant, case) 与观测/声明次数。
+                raise ValueError(
+                    f"missing repetitions for ({model!r}, {variant!r}, {case!r}): "
+                    f"observed {len(values)} of {repetitions}")
         subset = [row for _, _, turns in tasks for row in turns]
         runs = {row.get("run_id") for row in subset}
         if len(runs) != 1:
