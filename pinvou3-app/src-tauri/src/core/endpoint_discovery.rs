@@ -658,17 +658,22 @@ fn discovery_client() -> Option<reqwest::Client> {
 /// versioned paths such as glm `/paas/v4` and Volcengine `/api/v3` keep their
 /// segment; the Gemini `/v1beta/openai` base is the documented unversioned
 /// exception). Route preservation (P2 review): when the rewrite moved the
-/// route, the original configured route is retried once on 404 (the one
-/// signal that the path itself is absent) so existing custom endpoints that
-/// only serve an unversioned `/models` keep listing (the pre-mirror
-/// behavior) — versioned endpoints and bare official authorities never take
-/// the extra leg, and a 405 (path exists, wrong method) keeps its own status
-/// instead of being laundered by a second route. Local and remote share this
+/// route, the original configured route is retried once on 404 or 405 — both
+/// are the signals that the rewritten path is not a GET listing route, and
+/// the configured route may still serve one (a bare local server answering
+/// `GET /models` with a 405 on `/v1/models` used to list and lost its list
+/// when the ladder started at the versioned path; the same 404/405 pair is
+/// what the kind detector's `fetch_v1_models` fallback already retries).
+/// Existing custom endpoints that only serve an unversioned `/models` keep
+/// listing (the pre-mirror behavior) — versioned endpoints and bare official
+/// authorities never take the extra leg, and when both routes answer 405 the
+/// status is kept. Authentication failures (401/403) and transport errors
+/// are never helped by switching paths. Local and remote share this
 /// function and use the same error-classification rules.
 async fn ladder_openai(base_url: &str, api_key: Option<&str>, timeout: Duration) -> Terminal {
     let primary = models_probe_url(base_url);
     let terminal = ladder_openai_url(&primary, base_url, api_key, timeout).await;
-    if let Terminal::Unsupported(Some(404)) = terminal {
+    if let Terminal::Unsupported(Some(404 | 405)) = terminal {
         if let Some(fallback) = models_probe_fallback_url(base_url) {
             return ladder_openai_url(&fallback, base_url, api_key, timeout).await;
         }
@@ -1211,6 +1216,73 @@ mod tests {
         assert!(
             mock.hits_for("/models") >= 1,
             "the original configured route stays reachable"
+        );
+    }
+
+    /// Review round-16 P2: a bare local endpoint that serves `GET /models`
+    /// but answers `GET /v1/models` with 405 used to list and lost its list
+    /// when the rewrite made the final listing start at the versioned path —
+    /// the kind detector still read the original list (its `fetch_v1_models`
+    /// fallback already retries the 404/405 pair), so detection and the
+    /// final listing disagreed. A 405 on the rewritten route now retries the
+    /// configured route once, same as a 404.
+    #[tokio::test]
+    async fn unversioned_only_endpoint_keeps_listing_through_405_fallback() {
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 405, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"legacy-405"}]}"#.into()),
+        ]);
+        let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
+        assert_eq!(
+            listing.status,
+            ListingStatus::Listed,
+            "a 405 on the rewritten route must not drop a working unversioned list"
+        );
+        assert_eq!(model_of(&listing, "legacy-405").id, "legacy-405");
+        assert!(
+            mock.hits_for("/v1/models") >= 1,
+            "the rewritten route is tried first"
+        );
+        assert!(
+            mock.hits_for("/models") >= 1,
+            "the original configured route stays reachable"
+        );
+    }
+
+    /// The status pair stays distinct from everything else the rewritten
+    /// route can answer: a 405 that BOTH routes answer keeps its own status,
+    /// and an authentication failure is never helped by switching paths —
+    /// 401 keeps its auth classification and never touches the configured
+    /// route.
+    #[tokio::test]
+    async fn route_fallback_stays_distinct_from_auth_and_405_kept() {
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 405, "{}".into()),
+            ("/models", 405, "{}".into()),
+        ]);
+        let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
+        assert_eq!(listing.status, ListingStatus::Unsupported);
+        assert_eq!(listing.http_status, Some(405), "the 405 status is kept");
+        assert!(
+            mock.hits_for("/models") >= 1,
+            "the configured route is retried once by the ladder"
+        );
+
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 401, "{}".into()),
+            (
+                "/models",
+                200,
+                r#"{"data":[{"id":"must-not-list"}]}"#.into(),
+            ),
+        ]);
+        let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
+        assert_eq!(listing.status, ListingStatus::AuthRequired);
+        assert_eq!(listing.http_status, Some(401));
+        assert_eq!(
+            mock.hits_for("/models"),
+            0,
+            "an auth failure must leave the configured route untouched"
         );
     }
 

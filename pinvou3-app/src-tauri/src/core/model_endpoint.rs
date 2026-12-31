@@ -963,10 +963,11 @@ pub fn model_probe_transport_code(err: &reqwest::Error) -> (&'static str, String
 /// Route preservation (P2 review): the rewrite is the PRIMARY candidate only.
 /// When it moves the route (version-less bases), the original configured
 /// route stays reachable through [`models_probe_fallback_url`] — callers
-/// retry it once on 404 so existing custom endpoints that only serve an
-/// unversioned `/models` keep listing (the pre-mirror behavior), while
-/// versioned endpoints and bare official authorities (which answer the
-/// rewritten route) never pay a second request.
+/// retry it once on 404 or 405 (round-16 review) so existing custom
+/// endpoints that only serve an unversioned `/models` keep listing (the
+/// pre-mirror behavior), while versioned endpoints and bare official
+/// authorities (which answer the rewritten route) never pay a second
+/// request.
 pub fn models_probe_url(upstream: &str) -> String {
     versioned_api_url(upstream, "models")
 }
@@ -994,13 +995,16 @@ fn unversioned_route_fallback(base_url: &str, endpoint: &str) -> Option<String> 
     (primary != original).then_some(original)
 }
 
-/// Model-list fallback route for [`models_probe_url`]. Retry convention:
-/// once, on 404 only — a 404 is the one signal that the path itself is
-/// absent and another configured route may exist; a 405 says the path exists
-/// (wrong method), so the primary status is already informative and a second
-/// route could only launder it (pinned by the ladders' 405 rows). Auth
-/// failures are not helped by switching paths, and transport errors mean the
-/// host is unreachable.
+/// Model-list fallback route for [`models_probe_url`]. Retry convention
+/// (round-16 review): once, on 404 or 405 — both are the signals that the
+/// rewritten path is not a GET listing route and the configured route may
+/// still serve one (the same 404/405 pair the kind detector's
+/// `fetch_v1_models` fallback already retries; a bare local server answering
+/// `GET /models` with a 405 on `/v1/models` used to list and must keep
+/// listing). When both routes answer 405 the fallback's status is the final
+/// answer, so nothing is laundered. Auth failures are not helped by
+/// switching paths, and transport errors mean the host is unreachable —
+/// neither is retried.
 pub fn models_probe_fallback_url(base_url: &str) -> Option<String> {
     unversioned_route_fallback(base_url, "models")
 }
@@ -1009,9 +1013,12 @@ pub fn models_probe_fallback_url(base_url: &str) -> Option<String> {
 /// [`models_probe_fallback_url`]: restores the unversioned
 /// `{base}/chat/completions` route the aux one-shot lanes (voice postprocess,
 /// model review, memory review, image capability probe) dialed before the
-/// route-mirror rewrite. A 404 on an existing route (e.g. OpenAI-style
-/// `model_not_found`) costs one extra request whose failure is surfaced
-/// instead — the configured route semantics win over request-count optimism.
+/// route-mirror rewrite. The aux lanes retry on 404 only — a POST listing
+/// route's 405 answer is informative on its own, unlike the GET model-list
+/// rewrite whose 405 comes from a path our own `/v1` guess invented. A 404
+/// on an existing route (e.g. OpenAI-style `model_not_found`) costs one
+/// extra request whose failure is surfaced instead — the configured route
+/// semantics win over request-count optimism.
 pub fn chat_completions_fallback_url(base_url: &str) -> Option<String> {
     unversioned_route_fallback(base_url, "chat/completions")
 }

@@ -3999,13 +3999,18 @@ fn with_discovery_affinity(
 /// (version-less bases gain `/v1`; glm `/paas/v4`, Ark `/api/v3`, and the
 /// Gemini `/v1beta/openai` surface keep their paths), `{data}` or bare array
 /// accepted, entry cap 2000. Route preservation (P2 review): when the rewrite
-/// moved the route, the original configured route is retried once on 404 (the
-/// one signal that the path itself is absent) so existing custom endpoints
-/// that only serve an unversioned `/models` keep listing (the pre-mirror
-/// behavior, previously the FIRST request here); versioned endpoints and bare
-/// official authorities never take the extra leg, and a 405 (path exists,
-/// wrong method) keeps its own status instead of being laundered by a second
-/// route.
+/// moved the route, the original configured route is retried once on 404 or
+/// 405 — both are the signals that the rewritten path is not a GET listing
+/// route, and the configured route may still serve one (a bare local server
+/// answering `GET /models` with a 405 on `/v1/models` used to list and lost
+/// its list when the ladder started at the versioned path; the same 404/405
+/// pair is what the kind detector's `fetch_v1_models` fallback already
+/// retries). Existing custom endpoints that only serve an unversioned
+/// `/models` keep listing (the pre-mirror behavior, previously the FIRST
+/// request here); versioned endpoints and bare official authorities never
+/// take the extra leg, and when both routes answer 405 the primary status is
+/// kept. Authentication failures (401/403) and transport errors are never
+/// helped by switching paths and keep their own classification.
 fn discovery_openai_listing(base_url: &str, key: Option<&str>) -> EndpointModelsListing {
     let primary = discovery_openai_listing_at(
         &pinvou3_lib::model_probe::models_probe_url(base_url.trim()),
@@ -4013,7 +4018,7 @@ fn discovery_openai_listing(base_url: &str, key: Option<&str>) -> EndpointModels
         key,
     );
     match (&primary.status, primary.http_status) {
-        (ListingStatus::Unsupported, Some(404)) => {
+        (ListingStatus::Unsupported, Some(404 | 405)) => {
             match pinvou3_lib::model_probe::models_probe_fallback_url(base_url.trim()) {
                 Some(fallback) => discovery_openai_listing_at(&fallback, base_url, key),
                 None => primary,
@@ -9696,16 +9701,121 @@ mod tests {
         );
     }
 
+    /// Review round-16 P2: a bare local endpoint that serves `GET /models`
+    /// but answers `GET /v1/models` with 405 used to list (the pre-mirror
+    /// ladder dialed the configured route first) and lost its list when the
+    /// rewrite made the ladder start at the versioned path — the kind
+    /// detector still read the original list (its `fetch_v1_models` fallback
+    /// already retries the 404/405 pair), so detection and the final listing
+    /// disagreed. A 405 on the rewritten route now retries the configured
+    /// route once, same as a 404: the rewrite is our guess, the configured
+    /// route is authoritative.
+    #[test]
+    fn discover_openai_falls_back_to_unversioned_route_on_405() {
+        let body = r#"{"data":[{"id":"legacy-405"}]}"#;
+        let (base, log) = spawn_discover_mock(&discover_routes(&[
+            ("/v1/models", vec![(405u16, "{}"), (405, "{}")]),
+            ("/models", vec![(200u16, body), (200, body)]),
+        ]));
+        let listing = run_endpoint_discovery(&base, None, DiscoveryProtocol::OpenAiCompatible);
+        assert_eq!(
+            listing.status,
+            ListingStatus::Listed,
+            "a 405 on the rewritten route must not drop a working unversioned list"
+        );
+        assert_eq!(listing.models.len(), 1);
+        assert_eq!(listing.models[0].id, "legacy-405");
+        assert!(
+            log.hits_for("/v1/models") >= 1,
+            "the rewritten route is tried first"
+        );
+        assert!(
+            log.hits_for("/models") >= 1,
+            "the original configured route stays reachable"
+        );
+    }
+
+    /// The status pair stays distinct from everything else the rewritten
+    /// route can answer: a 405 that BOTH routes answer keeps its own status
+    /// (the retry surfaces the fallback's status, never a fabricated row),
+    /// and authentication/transport failures are never helped by switching
+    /// paths — 401 keeps its auth classification and never touches the
+    /// configured route, and a mid-stream body break (transport `network`)
+    /// ends the probe without a second leg.
+    #[test]
+    fn discover_route_fallback_stays_distinct_from_auth_and_transport() {
+        // Both routes 405: the configured route is retried once and its
+        // status is the final answer.
+        let (base, log) = spawn_discover_mock(&discover_routes(&[
+            ("/v1/models", vec![(405u16, "{}"), (405, "{}")]),
+            ("/models", vec![(405u16, "{}"), (405, "{}")]),
+        ]));
+        let listing = run_endpoint_discovery(&base, None, DiscoveryProtocol::OpenAiCompatible);
+        assert_eq!(listing.status, ListingStatus::Unsupported);
+        assert_eq!(listing.http_status, Some(405), "the 405 status is kept");
+        assert!(
+            log.hits_for("/models") >= 1,
+            "the configured route is retried once by the ladder"
+        );
+
+        // Authentication failure: no path switching.
+        let (base, log) = spawn_discover_mock(&discover_routes(&[
+            ("/v1/models", vec![(401u16, "{}"), (401, "{}")]),
+            (
+                "/models",
+                vec![
+                    (200u16, r#"{"data":[{"id":"must-not-list"}]}"#),
+                    (200, "{}"),
+                ],
+            ),
+        ]));
+        let listing = run_endpoint_discovery(&base, None, DiscoveryProtocol::OpenAiCompatible);
+        assert_eq!(listing.status, ListingStatus::AuthRequired);
+        assert_eq!(listing.http_status, Some(401));
+        assert_eq!(
+            log.hits_for("/models"),
+            0,
+            "an auth failure must leave the configured route untouched"
+        );
+
+        // Transport failure (mid-stream body break): classified as a
+        // transport error, no configured-route retry.
+        let (base, log) = spawn_discover_truncated_mock("/v1/models");
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _key = TempEnv::set("PINVOU_TEST_DISCOVER_MIDSTREAM_KEY", "midstream-key");
+        let outcome = discover(
+            &base,
+            Some("PINVOU_TEST_DISCOVER_MIDSTREAM_KEY"),
+            None,
+            Some(DiscoveryProtocol::OpenAiCompatible),
+            true,
+            OutputMode::Human,
+        )
+        .expect("a completed discovery is a result, not a command failure");
+        assert_eq!(outcome.exit_code, ExitCode::Failed);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&outcome.stdout).expect("single-line json");
+        assert_eq!(parsed["status"], "error");
+        assert_eq!(parsed["transport"], "network");
+        assert_eq!(
+            log.hits_for("/models"),
+            0,
+            "a transport failure must leave the configured route untouched"
+        );
+    }
+
     /// The error ladder, end to end through the mock: 401 → auth_required
     /// (and no retry on other paths), 404 → unsupported, 500 → error, and a
-    /// 200 HTML interstitial → unsupported with the status kept.
+    /// 200 HTML interstitial → unsupported with the status kept. The 405 row
+    /// moved to the dedicated round-16 tests below: like a 404, it now means
+    /// "the rewritten path is not a GET listing route" and retries the
+    /// configured route once.
     #[test]
     fn discover_openai_error_ladder_is_pinned() {
         for (status, expected, name) in [
             (401u16, ListingStatus::AuthRequired, "auth"),
             (403, ListingStatus::AuthRequired, "auth-403"),
             (404, ListingStatus::Unsupported, "unsupported-404"),
-            (405, ListingStatus::Unsupported, "unsupported-405"),
             (500, ListingStatus::Error, "error-500"),
         ] {
             let body = "{}";
