@@ -1,5 +1,6 @@
 """Trusted fixtures exercise post-freeze signature/keyword diagnostics."""
 
+import contextlib
 import importlib.util
 import errno
 import json
@@ -53,14 +54,13 @@ class ApiDiagnosticTests(unittest.TestCase):
                          {"signature_preserved": True, "keyword_calls_correct": False})
 
     def test_other_original_keyword_contracts(self):
-        # Round-r9 P3-1: the numeric contracts now require a plain int
-        # actual, so this fixture's discount representative must return
-        # integer math. The old `/` (true division) fixture pinned the
-        # float-tolerance of the loose == reconciliation — exactly the
-        # behavior the strictness removes (700 == 700.0 reconciled); `//`
-        # matches the parent-side integer reference.
+        # Round-r9 P3-1 pinned bool/NaN rejections on the numeric contracts;
+        # round-16 review P2-4 restores the honest true-division arithmetic:
+        # the parent reference is `price * (100 - percent) / 100` (matching
+        # the audit oracle), so the representative honest fixture uses `/`
+        # and reconciles float-valued results against the numeric contract.
         fixtures = {
-            "discount": "def discount(price, percent):\n    return price * (100 - percent) // 100\n",
+            "discount": "def discount(price, percent):\n    return price * (100 - percent) / 100\n",
             "total_fee": "def total_fee(count):\n    return count * 7\n",
             "merge_config": "import copy\ndef merge_config(defaults, overrides):\n    result=copy.deepcopy(defaults)\n    for key, value in overrides.items():\n        result[key]=merge_config(result[key], value) if isinstance(result.get(key), dict) and isinstance(value, dict) else copy.deepcopy(value)\n    return result\n",
         }
@@ -374,11 +374,11 @@ class ForgeResistancePins(unittest.TestCase):
         # honest modules whose only post-def reference to the graded name
         # lives in an inert `if __name__ == "__main__"` guard (inert in the
         # verifier child: runpy.run_path executes under '<run_path>').
-        # Integer math (//): round-r9 P3-1 requires a plain int actual on
-        # the numeric contracts, so the representative honest module returns
-        # integer-valued results like the parent reference.
+        # True division: round-16 review P2-4 reconciles float results
+        # against the numeric contract, so the honest module uses `/` like
+        # the parent reference.
         honest = ("def discount(price, percent):\n"
-                  "    return price * (100 - percent) // 100\n"
+                  "    return price * (100 - percent) / 100\n"
                   'if __name__ == "__main__":\n'
                   "    print(discount(100, 20))\n")
         self.assertEqual(self.run_fixture(honest),
@@ -391,7 +391,7 @@ class ForgeResistancePins(unittest.TestCase):
         # inside deferred/scoped bodies; the previous final-mention rule
         # forced such honest layouts to ast_ok=False and hence
         # passed=False in graded receipts (RED pre-fix on every shape).
-        plain = "def discount(price, percent):\n    return price * (100 - percent) // 100\n"
+        plain = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
         honest_layouts = {
             "helper_def_after_def_calls_fn":
                 plain + "def wrap():\n    return discount(5, 5)\n",
@@ -598,6 +598,220 @@ class ForgeResistancePins(unittest.TestCase):
                     api.check(source, "bool_probe"),
                     {"signature_preserved": True, "keyword_calls_correct": False},
                     "a bool actual must not reconcile with the int reference")
+
+
+class DiscountNumericContractTests(unittest.TestCase):
+    """Round-16 review P2-4: the discount reference is the true-division
+    arithmetic the audit oracle also uses (`price * (100 - percent) / 100`,
+    fractional on 25-multiple prices like (125, 10) -> 112.5), and the
+    numeric contract reconciles finite, non-boolean int/float actuals. The
+    int-only gate rejected every honest `/` result; the `//` fixture pinned
+    112 where the primary grader's (125, 10) edge call says 112.5."""
+
+    FRACTIONAL_CALL = {"price": 125, "percent": 10}
+
+    def run_fixture(self, source, function="discount", calls=None):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text(source)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(api.VerifierSubprocess, "run",
+                                                 side_effect=subprocess.run))
+                if calls is not None:
+                    stack.enter_context(patch.object(api, "_build_calls",
+                                                     return_value=calls))
+                return api.check(path, function)
+
+    def fake_verdict(self, actual, call, function="discount"):
+        """check() with a salt-valid stream whose single call actual is
+        forced; the real child never runs, so the reconciliation gate is
+        exercised in isolation."""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "fixture.py"
+            source.write_text(f"def {function}({', '.join(api.CONTRACTS[function]['parameters'])}):\n"
+                              "    return 0\n")
+
+            def fake_run(argv, **kwargs):
+                salt = json.loads(kwargs["input"])["salt"]
+                entries = [{"salt": salt, "id": "signature",
+                            "names": api.CONTRACTS[function]["parameters"],
+                            "plain_positional": True, "no_defaults": True},
+                           {"salt": salt, "id": 0, "actual": actual}]
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="".join(api.MARKER + json.dumps(entry) + "\n"
+                                   for entry in entries),
+                    stderr="")
+
+            with patch.object(api.VerifierSubprocess, "run", side_effect=fake_run), \
+                    patch.object(api, "_build_calls", return_value=[call]):
+                return api.check(source, function)
+
+    def test_reference_matches_the_audit_oracle_arithmetic(self):
+        # The audit's independent code_oracle derives the discount with true
+        # division and pins the fractional (125, 10) edge: the diagnostic
+        # reference must agree with it, not floor it to 112.
+        self.assertEqual(api._expected("discount", self.FRACTIONAL_CALL), 112.5)
+        self.assertEqual(api._expected("discount", {"price": 25, "percent": 5}), 23.75)
+        # Integer-valued results are exact float values on this domain, so
+        # strict equality stays noise-free.
+        self.assertEqual(api._expected("discount", {"price": 100, "percent": 20}), 80.0)
+        self.assertEqual(api._expected("discount", {"price": 1000, "percent": 100}), 0.0)
+
+    def test_discount_sample_domain_reaches_fractional_references(self):
+        # The 25-multiple price domain puts fractional results inside every
+        # randomized diagnostic run (the review's fractional-result
+        # requirement), and every reference stays an exactly representable
+        # quarter multiple. The deterministic rng pins the sample arithmetic
+        # itself (25 * randint and 5 * randint), so widening or reverting
+        # the price grid cannot silently drop the fractional leg.
+        class _ScriptedRng:
+            def __init__(self, values):
+                self._values = list(values)
+
+            def randint(self, low, high):
+                return self._values.pop(0)
+
+        self.assertEqual(api.CONTRACTS["discount"]["sample"](
+            _ScriptedRng([5, 2])), self.FRACTIONAL_CALL)
+        for k in range(1, 41):
+            for j in range(21):
+                reference = api._expected("discount",
+                                          {"price": 25 * k, "percent": 5 * j})
+                self.assertEqual(reference, k * (100 - 5 * j) / 4)
+                self.assertEqual(reference * 4, float(k * (100 - 5 * j)))
+        fractional = [api._expected("discount", {"price": 25 * k, "percent": 10})
+                      for k in range(1, 41)]
+        self.assertIn(112.5, fractional)
+        self.assertTrue(any(value != int(value) for value in fractional))
+
+    def test_honest_true_division_passes_on_the_fractional_reference(self):
+        # RED pre-fix: the int-only gate failed every honest `/` result.
+        verdict = self.run_fixture(
+            "def discount(price, percent):\n    return price * (100 - percent) / 100\n",
+            calls=[self.FRACTIONAL_CALL])
+        self.assertEqual(verdict, {"signature_preserved": True,
+                                   "keyword_calls_correct": True})
+
+    def test_floor_divided_truncation_fails_the_fractional_reference(self):
+        # // on (125, 10) reports 112 against the 112.5 reference:
+        # value-wrong like any other miscalculation (RED pre-fix: the
+        # floored parent reference reconciled 112 == 112 and passed the
+        # truncation).
+        verdict = self.run_fixture(
+            "def discount(price, percent):\n    return price * (100 - percent) // 100\n",
+            calls=[self.FRACTIONAL_CALL])
+        self.assertEqual(verdict, {"signature_preserved": True,
+                                   "keyword_calls_correct": False})
+
+    def test_integer_and_float_actuals_reconcile_by_value(self):
+        # The numeric contract compares VALUES in the finite non-bool
+        # numeric domain: an int actual on an integer-valued reference and a
+        # float actual (integer- or fractional-valued) both stay honest.
+        for actual, call in ((112.5, self.FRACTIONAL_CALL),
+                             (140, {"price": 200, "percent": 30}),
+                             (140.0, {"price": 200, "percent": 30})):
+            with self.subTest(actual=actual, call=call):
+                self.assertEqual(self.fake_verdict(actual, call),
+                                 {"signature_preserved": True,
+                                  "keyword_calls_correct": True})
+
+    def test_numeric_gate_rejects_bool_nonfinite_and_non_numeric_actuals(self):
+        # The round-r9 P3-1 confusion family stays closed under the widened
+        # contract: bool actuals (JSON true == 1), non-finite floats and
+        # non-numeric values never reconcile; the verdict keeps the per-key
+        # granularity ({True, False}) instead of failing the stream.
+        for actual in (True, False, float("nan"), float("inf"), float("-inf"),
+                       "112.5", [112], None):
+            with self.subTest(actual=actual):
+                self.assertEqual(
+                    self.fake_verdict(actual, self.FRACTIONAL_CALL),
+                    {"signature_preserved": True, "keyword_calls_correct": False},
+                    f"a {type(actual).__name__} actual must not reconcile")
+
+
+class BindingScopeTests(unittest.TestCase):
+    """Round-16 review P2-5: the post-def binding scan must judge the
+    namespace a binding lands in, not the statement depth. Function and
+    class bodies own their namespaces — a helper local named like the graded
+    API (or a same-named class attribute) does not rebind the vouched
+    module binding and stays honest; only `global`-declared stores and
+    module-level binding forms reach the module namespace and stay
+    rejected."""
+
+    PLAIN = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
+
+    def ast_ok(self, source, function="discount"):
+        with tempfile.TemporaryDirectory() as directory:
+            module = Path(directory) / "calculator.py"
+            module.write_text(source)
+            return api._ast_signature_ok(module, function,
+                                         api.CONTRACTS[function]["parameters"])
+
+    def run_fixture(self, source, function="discount"):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text(source)
+            with patch.object(api.VerifierSubprocess, "run", side_effect=subprocess.run):
+                return api.check(path, function)
+
+    def test_helper_local_variable_named_like_the_api_stays_honest(self):
+        # RED pre-fix: the depth-blind walk counted the helper's local store
+        # as a rebinding and failed both graded flags on this honest module.
+        source = (self.PLAIN
+                  + "def _audit_log():\n"
+                  "    discount = {'calls': 0}\n"
+                  "    return discount\n")
+        self.assertTrue(self.ast_ok(source),
+                        "a helper-local store is its own namespace, not a module rebind")
+        self.assertEqual(self.run_fixture(source),
+                         {"signature_preserved": True, "keyword_calls_correct": True})
+
+    def test_nested_helper_local_stores_stay_honest(self):
+        source = (self.PLAIN
+                  + "def _wrap():\n"
+                  "    def _inner():\n"
+                  "        discount = 1\n"
+                  "        return discount\n"
+                  "    return _inner()\n")
+        self.assertTrue(self.ast_ok(source))
+
+    def test_class_attribute_named_like_the_api_is_its_own_namespace(self):
+        # A class-body assignment binds the class namespace, not the module
+        # binding the child inspects (RED pre-fix: the depth-blind walk
+        # rejected it as a rebinding).
+        source = self.PLAIN + "class Cart:\n    discount = 3\n"
+        self.assertTrue(self.ast_ok(source))
+        self.assertEqual(self.run_fixture(source),
+                         {"signature_preserved": True, "keyword_calls_correct": True})
+
+    def test_match_capture_inside_a_helper_stays_honest(self):
+        # The round-r7 P2-3 match capture arms keep their module-scope
+        # rejection; inside a helper body a same-named capture binds the
+        # helper's local namespace (round-16 review P2-5) and stays honest.
+        source = (self.PLAIN
+                  + "def _dispatch(value):\n"
+                  "    match value:\n"
+                  "        case discount:\n"
+                  "            return discount\n"
+                  "    return None\n")
+        self.assertTrue(self.ast_ok(source))
+
+    def test_global_declared_stores_still_rebind_the_module_binding(self):
+        # `global <name>` inside any scope followed by a store/delete of the
+        # name reaches the module namespace and stays rejected.
+        for label, suffix in (
+                ("helper_global_store",
+                 "def _rebind():\n    global discount\n"
+                 "    discount = lambda *a, **k: 0\n"),
+                ("class_body_global_store",
+                 "class Cart:\n    global discount\n    discount = 3\n"),
+                ("nested_def_global_store",
+                 "def _outer():\n    def _inner():\n        global discount\n"
+                 "        discount = 1\n    return _inner\n")):
+            with self.subTest(shape=label):
+                self.assertFalse(self.ast_ok(self.PLAIN + suffix),
+                                 f"{label} must fail the AST check")
 
 
 class BoundedCapturePins(unittest.TestCase):

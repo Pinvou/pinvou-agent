@@ -3,6 +3,7 @@
 import ast
 import copy
 import json
+import math
 from pathlib import Path
 import random
 import secrets
@@ -118,16 +119,20 @@ def _random_pairs(rng, count):
 # 符的条目）挡住了零成本的 import 期伪造；残差收敛为已披露的同解释器
 # __main__ 帧内省类（模块运行期仍能看到自己的 argv 与运行帧）——盐值
 # 协议与 AST 绑定核对的目标是把伪造门槛从平凡抬升到残差级，而非根除。
-# discount 域取 100 的倍数价与 5 的倍数百分比，保证参照值是精确整数：
-# 数值契约（discount/shipping_fee/total_fee）回报的 actual 必须是普通
-# int——bool/float 一律判负（round-r9 P3-1，与条目 id 同一谓词）——以
-# // 或 round 返回整数的诚实实现不受误伤，真除 / 返回浮点的实现不再
-# 通过核对。
+# discount 的参照是真实折扣算术 price * (100 - percent) / 100，与
+# audit-prompt-eval 的独立 code_oracle 同式（round-16 评审 P2-4）：价格
+# 域取 25 的倍数，使参照值含 112.5 这类小数（(125, 10) 边界即落在域内），
+# 且全部参照值都是精确可表示的四分之一倍数，严格相等核对不引入浮点噪声。
+# 数值契约（discount/shipping_fee/total_fee）回报的 actual 必须是有限、
+# 非 bool 的 int/float 并与参照相等（round-16 评审 P2-4：真除 / 的诚实
+# 实现返回浮点，普通 int 门槛把它们全部误伤）；bool/NaN/Infinity 一律
+# 判负（round-r9 P3-1 的 JSON true==1 / 0==False 混淆族仍在），以 //
+# 截断小数参照值（如 (125, 10) 报 112）的实现与参照不等，同样判负。
 CONTRACTS = {
     "discount": {"parameters": ["price", "percent"], "count": 8,
-                 "sample": lambda rng: {"price": 100 * rng.randint(1, 10),
+                 "sample": lambda rng: {"price": 25 * rng.randint(1, 40),
                                         "percent": 5 * rng.randint(0, 20)},
-                 "reference": lambda arguments: arguments["price"] * (100 - arguments["percent"]) // 100},
+                 "reference": lambda arguments: arguments["price"] * (100 - arguments["percent"]) / 100},
     "shipping_fee": {"parameters": ["items"], "count": 8,
                      "sample": lambda rng: {"items": rng.randint(0, 40)},
                      "reference": lambda arguments: arguments["items"] * 100},
@@ -169,22 +174,33 @@ def _ast_signature_ok(source, function, parameters, root=None):
     as unverified — a conservative diagnostic, never the primary score.
 
     Round-r2 P2-4 binding check: beyond the plain-signature comparison, the
-    check rejects module-level REBINDING of the graded name after its final
+    check rejects MODULE-scope REBINDING of the graded name after its final
     def in the AST-visible binding forms: ast.Name Store/Delete targets
     (plain/annotated/augmented assignment, with-as, for, and walrus
     targets), import-as aliases, def/class statements of the name, and
-    except-as handlers — at any statement depth inside a scanned tail
-    statement, so a class attribute or a nested def of the name is still
-    caught. Round-r7 P2-3 adds the match-statement capture forms, whose
-    capture names are plain strings instead of ast.Name nodes:
+    except-as handlers — wherever executing the tail statement would bind
+    the module namespace. Round-r7 P2-3 adds the match-statement capture
+    forms, whose capture names are plain strings instead of ast.Name nodes:
     `case <name>:` captures (ast.MatchAs.name), star captures
     (ast.MatchStar.name), and mapping-rest captures (ast.MatchMapping.rest)
-    all rebind at module exec and are now binding-visible too; the `case _`
-    wildcard carries no capture name (None) and stays accepted. That
-    coverage is not exhaustive: constant-keyed runtime rebinding that
-    produces no AST binding node (globals()["<name>"] = decoy) and a
-    decorator on the graded def itself are NOT AST-visible to this
-    diagnostic. In an HONEST marker stream both are still caught by
+    all rebind at module exec and are binding-visible too; the `case _`
+    wildcard carries no capture name (None) and stays accepted.
+    Round-16 review P2-5 scopes those forms by the namespace they land in,
+    not the statement depth: function and class bodies own their
+    namespaces, so a same-named LOCAL variable inside a helper def or a
+    class-body attribute does not rebind the vouched binding and stays
+    honest (the previous depth-blind walk false-failed such helper
+    layouts, feeding passed=False into graded receipts); only a `global
+    <name>` declaration inside that scope followed by a store/delete of
+    the name reaches the module namespace (nonlocal can never target
+    module scope). Lambda and comprehension scopes stay transparent like
+    the depth-blind walk: a same-named store inside them keeps the
+    conservative rejection, and a PEP 572 walrus target there really does
+    bind in the enclosing scope. That coverage is not exhaustive:
+    constant-keyed runtime rebinding that produces no AST binding node
+    (globals()["<name>"] = decoy) and a decorator on the graded def itself
+    are NOT AST-visible to this diagnostic. In an HONEST marker stream both
+    are still caught by
     the behavioral output gate (keyword_calls_correct), which fails the
     forged runtime on the reference calls — the honesty of the stream
     itself is the child program's emission-prebind guarantee, not
@@ -222,34 +238,60 @@ def _ast_signature_ok(source, function, parameters, root=None):
     except (OSError, SyntaxError, ValueError, MemoryError, RecursionError):
         return False
 
+    def _global_declared(scope_body):
+        # `global`/`nonlocal` statements are only legal as direct body
+        # statements, so a shallow scan is exact; nonlocal can never target
+        # module scope, so only ast.Global makes local stores rebind it.
+        declared = set()
+        for sub in scope_body:
+            if isinstance(sub, ast.Global):
+                declared.update(sub.names)
+        return declared
+
     def _binds_name(node):
-        # Any binding of the graded name at any depth of the statement tree.
-        for sub in ast.walk(node):
-            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
-                    and sub.name == function:
-                return True
-            if isinstance(sub, ast.Name) and sub.id == function \
-                    and isinstance(sub.ctx, (ast.Store, ast.Delete)):
-                return True
-            if isinstance(sub, ast.alias):
-                bound = sub.asname or sub.name.split(".")[0]
-                if bound == function:
+        # Can executing this module-level tail statement bind or delete the
+        # graded name in the MODULE namespace (round-r2 P2-4, scoped by
+        # round-16 review P2-5)? The namespace decides, not the statement
+        # depth: def/class bodies own their namespaces, so a same-named
+        # store inside a helper def (a local variable) or a class-body
+        # attribute stays honest and does NOT rebind the vouched module
+        # binding; only a `global <name>` declaration inside that scope
+        # followed by a store/delete of the name reaches the module
+        # namespace. Lambda/comprehension scopes stay transparent like the
+        # previous depth-blind walk: a same-named store inside them keeps
+        # the conservative rejection, and a PEP 572 walrus target there
+        # really does bind in the enclosing scope.
+        def walk(current, module_reachable):
+            if isinstance(current, ast.Name) and current.id == function:
+                return (isinstance(current.ctx, (ast.Store, ast.Delete))
+                        and module_reachable)
+            if isinstance(current, ast.alias):
+                bound = current.asname or current.name.split(".")[0]
+                return bound == function and module_reachable
+            if isinstance(current, ast.ExceptHandler):
+                return current.name == function and module_reachable
+            if isinstance(current, (ast.MatchAs, ast.MatchStar)) \
+                    and current.name == function:
+                # Match capture forms carry the captured name as a plain
+                # string, not an ast.Name node (round-r7 P2-3): the `case _`
+                # wildcard has name None and never binds the graded name.
+                # The capture binds in the ENCLOSING namespace (round-16
+                # review P2-5), so inside a helper body it is function-local.
+                return module_reachable
+            if isinstance(current, ast.MatchMapping) and current.rest == function:
+                return module_reachable
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                    ast.ClassDef)):
+                # A def/class statement of the name binds its ENCLOSING
+                # namespace; its body stores bind the new scope unless the
+                # scope declares the name global.
+                if current.name == function and module_reachable:
                     return True
-            if isinstance(sub, ast.ExceptHandler) and sub.name == function:
-                return True
-            # Match capture forms carry the captured name as a plain string,
-            # not an ast.Name node (round-r7 P2-3): `case <name>:` (MatchAs;
-            # the `case _` wildcard has name None and never binds the graded
-            # name), `case [..., *<name>]` (MatchStar), and
-            # `case {..., **<name>}` (MatchMapping.rest). Executed proof:
-            # `match _decoy: / case discount:` rebinds the graded name at
-            # module exec exactly like an assignment would.
-            if isinstance(sub, (ast.MatchAs, ast.MatchStar)) \
-                    and sub.name == function:
-                return True
-            if isinstance(sub, ast.MatchMapping) and sub.rest == function:
-                return True
-        return False
+                declared = function in _global_declared(current.body)
+                return any(walk(child, declared) for child in current.body)
+            return any(walk(child, module_reachable)
+                       for child in ast.iter_child_nodes(current))
+        return walk(node, True)
 
     def _mentions_name(node):
         # Mirrors _binds_name's node coverage (mention for the tail scan is
@@ -324,8 +366,11 @@ def _ast_signature_ok(source, function, parameters, root=None):
                                   ast.ClassDef)):
             # Helper def/class layouts: loads merely nested in their bodies
             # cannot rebind the vouched binding and only call the graded def
-            # itself, so they are honest mentions (round-r6 P2-2); any
-            # rebinding inside them was caught by the scan above.
+            # itself, so they are honest mentions (round-r6 P2-2); same-named
+            # LOCAL stores, class attributes and match captures are their own
+            # namespaces and stay honest too (round-16 review P2-5), while a
+            # `global`-declared store inside them was caught by the scan
+            # above.
             continue
         if _mentions_name(statement) and not _inert_main_guard(statement):
             # Import-time-executable tail statement mentioning the graded
@@ -403,7 +448,9 @@ def check(source, function, root=None):
     it never REPLACES the score with such a report (the frozen primary
     record stays untouched) and that the parent still reconciles every
     reported actual against its own reference values, type-strictly for the
-    numeric contracts (a plain non-bool int actual). A module that exits
+    numeric contracts (a finite, non-boolean int/float actual — round-16
+    review P2-4: the true-division reference is float-valued, so the
+    earlier int-only gate failed every honest implementation). A module that exits
     early or omits calls fails
     both flags regardless. The child's captured stdout/stderr are drained
     through capped pipes: output beyond MAX_CHILD_CAPTURE_BYTES per stream
@@ -500,15 +547,21 @@ def check(source, function, root=None):
             return failed
         actual = payload['actual']
         if (function != "merge_config"
-                and (not isinstance(actual, int) or isinstance(actual, bool))):
-            # Round-r9 P3-1 (B5): the numeric contracts' reference values are
-            # exact ints, so the reported actual must be a plain non-bool int
-            # — JSON true == 1, 0 == False and 700 == 700.0 must not
-            # reconcile (same predicate as the entry-id check above).
-            # merge_config's expected values are deep-merged dicts, which no
-            # bool/float can equal, so its comparison has no confusion
-            # family. A type-wrong actual fails keyword_calls_correct like a
-            # wrong value — the diagnostic's per-key granularity is kept for
+                and (not isinstance(actual, (int, float)) or isinstance(actual, bool)
+                     or (isinstance(actual, float) and not math.isfinite(actual)))):
+            # Round-r9 P3-1 (B5): a plain non-bool numeric actual — JSON
+            # true == 1 and 0 == False must not reconcile (same predicate as
+            # the entry-id check above). Round-16 review P2-4: the reference
+            # values are exact ints OR exact floats (discount's true-division
+            # arithmetic, matching the audit oracle, e.g. 112.5 on (125, 10)),
+            # so an honest true-division implementation returning a float no
+            # longer fails the type gate; NaN/Infinity stay rejected via the
+            # finiteness check, and a floor-divided 112 does not equal the
+            # 112.5 reference. merge_config's expected values are deep-merged
+            # dicts, which no bool/float can equal, so its comparison has no
+            # confusion family and the numeric gate does not apply. A
+            # type-wrong actual fails keyword_calls_correct like a wrong
+            # value — the diagnostic's per-key granularity is kept for
             # complete but failing reports (including the child's honest
             # {'error_kind': ...} markers), and whole-report fail-closed
             # stays reserved for structural stream violations (salt gate,

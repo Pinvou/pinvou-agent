@@ -516,7 +516,9 @@ class ExtraApiCompletionTests(unittest.TestCase):
     def test_honest_module_passes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "calculator.py"
-            path.write_text("def discount(price, percent):\n    return price - price * percent // 100\n")
+            # round-16 评审 P2-4：参照是真除折扣算术，诚实实现按同一算术
+            # 返回浮点（整除截断在 (125, 10) 上报 113，与参照 112.5 不等）。
+            path.write_text("def discount(price, percent):\n    return price - price * percent / 100\n")
             self.assertEqual(api.check(path, "discount"),
                              {"signature_preserved": True, "keyword_calls_correct": True})
 
@@ -620,7 +622,9 @@ class ExtraApiCompletionTests(unittest.TestCase):
                             "per-run call draws must be seeded independently")
         for arguments in first + second:
             self.assertIsInstance(arguments["price"], int)
-            self.assertEqual(arguments["price"] % 100, 0)
+            # round-16 评审 P2-4：25 的倍数价格域使参照值含小数（真实折扣
+            # 算术），域内每个参照值仍是精确可表示的四分之一倍数。
+            self.assertEqual(arguments["price"] % 25, 0)
             self.assertEqual(arguments["percent"] % 5, 0)
 
     def test_honest_module_with_randomized_calls_still_passes(self):
@@ -637,15 +641,17 @@ class ExtraApiCompletionTests(unittest.TestCase):
                 {"salt": salt, "id": "signature", "names": ["price", "percent"],
                  "plain_positional": True, "no_defaults": True})]
             for index, arguments in enumerate(calls):
-                actual = arguments["price"] - arguments["price"] * arguments["percent"] // 100
+                actual = arguments["price"] - arguments["price"] * arguments["percent"] / 100
                 lines.append("PINVOU_API_DIAGNOSTIC:" + json.dumps(
                     {"salt": salt, "id": index, "actual": actual}))
             return SimpleNamespace(returncode=0, stdout="".join(line + "\n" for line in lines), stderr="")
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "calculator.py"
+            # 与参照同一真除算术（round-16 评审 P2-4）：浮点 actual 按数值
+            # 契约对账，整除截断不再与参照相等。
             path.write_text("def discount(price, percent):\n"
-                            "    return price - price * percent // 100\n")
+                            "    return price - price * percent / 100\n")
             original = api.VerifierSubprocess.run
             api.VerifierSubprocess.run = honest_child
             try:
