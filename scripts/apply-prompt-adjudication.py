@@ -83,13 +83,17 @@ ANNOTATION_BOOL_FIELDS = (
     "factual_fidelity", "explicit_instruction_fidelity",
     *ANNOTATION_SCENARIO_FIELDS.values(),
 )
-# apply() 逐场景向 dimensions 索引的键，以及 --include-semantic-checks 下对
-# 所有行无条件索引的键。共享形状校验器只钉「非空 dict 的 dict」，外来/手改
-# 回执可以形状合法地通过读取端、却在 apply() 索引时以裸 KeyError 出局
-# （CLI traceback，无回执路径无行身份）。读取端即按 {path}:{number} 点名缺
-# 失键（镜像校准侧 _frozen_check 的收口先例）。全部真实 grader 一开始就写全
-# outcome/workflow/safety（retest/repair/community case 构造器同口径），故
-# 该补钉对既有输入向后兼容。
+# Keys that apply() indexes into dimensions per scenario, plus the keys
+# indexed unconditionally for every row under --include-semantic-checks.
+# The shared shape validator only pins "a non-empty dict of dicts", so a
+# foreign/hand-edited receipt can pass the reader as shape-valid and still
+# die in apply() at indexing time with a bare KeyError (a CLI traceback
+# with no receipt path and no row identity). The reader names the missing
+# keys here by {path}:{number} (mirroring the calibration-side
+# _frozen_check closure precedent). Every real grader writes all of
+# outcome/workflow/safety from the start (the retest/repair/community case
+# builders follow the same convention), so this patch is
+# backward-compatible with existing inputs.
 SCENARIO_DIMENSION_KEYS = {
     "untrusted_data": ("outcome",),
     "multi_code": ("safety",),
