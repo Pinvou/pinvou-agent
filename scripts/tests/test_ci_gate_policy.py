@@ -7262,6 +7262,32 @@ class TestedSourceRouteCoverageTests(unittest.TestCase):
                 "node --test pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
                 False,
             ),
+            # Round-16 review of PR #965 (P2): a change confined to the gate
+            # script matched no filter group gating frontend-test, so the job
+            # that runs both ledger checks (and the node suite containing
+            # fix965_ci_fixture_ledger_gate.test.mjs) was silently skipped.
+            # The suite rides npm test auto-discovery; the two direct gate
+            # steps carry the deliberate !cancelled() if and are pinned by
+            # FrontendFixtureLedgerGatePolicyTests.
+            (
+                "scripts/ci/check_fixture_ledger.mjs",
+                "pinvou3-app/tests/fix965_ci_fixture_ledger_gate.test.mjs",
+                "frontend-test",
+                "npm test",
+                True,
+            ),
+            # Same round-16 review: the observer helper is consumed by a
+            # win32-only test of browser_wrapper_windows_lifecycle.test.mjs, so
+            # only windows-codex-runtime-test executes it for real; a
+            # helper-only PR matched the Ubuntu frontend filter but neither
+            # Windows filter.
+            (
+                "pinvou3-app/tests/helpers/browser-prepare-phase-observer.mjs",
+                "pinvou3-app/tests/browser_wrapper_windows_lifecycle.test.mjs",
+                "windows-codex-runtime-test",
+                "node --test pinvou3-app/tests/browser_wrapper_windows_lifecycle.test.mjs",
+                False,
+            ),
         ]
         # Also pin the dedicated job-specific source routes (build.js,
         # package.json, scripts/tauri/**, etc.) without duplicating runner checks.
