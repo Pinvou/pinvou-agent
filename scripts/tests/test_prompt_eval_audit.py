@@ -773,6 +773,50 @@ class Round2RunBindingAndLaunderingTests(unittest.TestCase):
                                 r"invalid .*repetition=-1"):
                 audit.audit(root)
 
+    def test_grader_revision_binding_between_manifest_and_receipt_rows(self):
+        # Same pattern as the run_id binding: the suite stamps
+        # grader_revision onto the manifest and every row it covers, so a
+        # missing or foreign row revision names both identities at the
+        # offending line. A manifest without grader_revision (legacy
+        # archive) skips binding and stays readable; a present-but-malformed
+        # manifest key is named at the manifest itself.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_run(root, [self._receipt_row(grader_revision="REV-B")],
+                            manifest={"model_ids": ["m1"], "grader_revision": "REV-A"})
+            with self.assertRaisesRegex(
+                    ValueError, r"results\.jsonl:1: receipt row grader_revision 'REV-B' does not "
+                                r"match the run manifest grader_revision 'REV-A'"):
+                audit.audit(root)
+        with tempfile.TemporaryDirectory() as directory:
+            # A row without the required revision names both identities (the
+            # missing one as None) at its line.
+            root = Path(directory)
+            self._write_run(root, [self._receipt_row()],
+                            manifest={"model_ids": ["m1"], "grader_revision": "REV-A"})
+            with self.assertRaisesRegex(
+                    ValueError, r"results\.jsonl:1: receipt row grader_revision None does not "
+                                r"match the run manifest grader_revision 'REV-A'"):
+                audit.audit(root)
+        with tempfile.TemporaryDirectory() as directory:
+            # Legacy manifest without grader_revision: binding is skipped and
+            # the audit stays readable.
+            root = Path(directory)
+            self._write_run(root, [self._receipt_row()])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            self.assertEqual(len(out.getvalue().splitlines()), 1)
+        for bad in ("", 42):
+            with self.subTest(grader_revision=bad), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self._write_run(root, [self._receipt_row()],
+                                manifest={"model_ids": ["m1"], "grader_revision": bad})
+                with self.assertRaisesRegex(
+                        ValueError, r"manifest\.json: run manifest grader_revision must be a "
+                                    r"non-empty string when present"):
+                    audit.audit(root)
+
     def test_stripped_checks_and_completed_contradiction_are_rejected(self):
         # Stripping the grader's per-scenario checks down to {"completed":
         # True} must not audit as passed: the receipt is rejected for missing

@@ -401,6 +401,12 @@ def audit(directory, unsandboxed_verifier=False):
     manifest_run_id = manifest.get("run_id")
     if manifest_run_id is not None and (not isinstance(manifest_run_id, str) or not manifest_run_id):
         raise ValueError(f"{manifest_path}: run manifest run_id must be a non-empty string when present")
+    # Grader-revision 与 run_id 同一绑定口径：suite 把 grader_revision 铸进
+    # manifest 并写进其覆盖的每一行。无此键的遗留 manifest 跳过绑定。
+    manifest_revision = manifest.get("grader_revision")
+    if manifest_revision is not None and (not isinstance(manifest_revision, str) or not manifest_revision):
+        raise ValueError(f"{manifest_path}: run manifest grader_revision must be a "
+                         f"non-empty string when present")
     for original, number in zip(rows, receipt_numbers):
         row = dict(original)
         # 审计输入必须是原始自动回执（见 AUDIT_OUTPUT_MARKERS 注释）：携带
@@ -451,6 +457,13 @@ def audit(directory, unsandboxed_verifier=False):
                 raise ValueError(
                     f"{receipt_file}:{number}: receipt row run_id {row_run_id!r} does not "
                     f"match the run manifest run_id {manifest_run_id!r} beside the receipts")
+        # Grader-revision 逐行绑定（与上方 run_id 同一模式）：带 revision 的
+        # manifest 覆盖每一行，行内缺列或他版混行在肇行行号同时点名两个身份。
+        if manifest_revision and row.get("grader_revision") != manifest_revision:
+            raise ValueError(
+                f"{receipt_file}:{number}: receipt row grader_revision "
+                f"{row.get('grader_revision')!r} does not match the run manifest "
+                f"grader_revision {manifest_revision!r}")
         try:
             model_index = models.index(model_id)
         except ValueError as error:
