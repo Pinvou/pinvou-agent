@@ -295,6 +295,19 @@ fn system_prompt_has_compaction_summary(system_prompt: Option<&String>) -> bool 
 }
 
 /// 一次回退被截段落的备份记录（追加进 `_rewound_turns.json`）。
+///
+/// The optional fields skip serializing at their defaults (PR #1025 review
+/// P2): every legacy entry passes through a read-modify-write PRETTY rewrite
+/// on each purge/consume/append of the shared map, and re-adding the default
+/// fields to hundreds of surviving legacy records used to grow the file past
+/// the bounded read allowance — the next read then quarantined the ENTIRE
+/// map, making every unrelated Undo record unreadable. Absent-on-disk
+/// deserializes back to the same defaults, so behavior is unchanged; a
+/// recorded zero prefix stays distinguishable from missing legacy evidence
+/// through its non-empty `truncatedRevision` (see
+/// `should_reconcile_stale_turn`). `originalRevision` is deliberately NOT
+/// skipped: older readers without the serde default fail the whole map on a
+/// missing field (round-7 review P2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RewoundTurnsRecord {
@@ -311,25 +324,32 @@ pub struct RewoundTurnsRecord {
     /// 精确绑定到本次回退——不能用「最新 PreRestore」兜底：其它回退/反悔产生的
     /// 回滚点会被误配，把代码恢复到与本次回退无关的状态）。降级（仅回退对话、
     /// 代码未动）为 None，undo 时只恢复对话。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_restore_checkpoint_id: Option<String>,
     /// 截断后 transcript 的 revision。undo 复核条件：当前 revision 必须精确等于
     /// 它——turn 数相等只是弱代理（回退后编辑第 N 轮的 assistant 回复不改 turn
     /// 数），revision 精确匹配才能保证被截段落接续的尾部未被改动。旧记录无此
     /// 字段（空串），跳过本校验、退回 turn 数弱代理。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub truncated_revision: String,
     /// Number of kept prefix messages at truncation time (`messages[..cut]`).
     /// Durable stale-reconcile prefix evidence: unlike `truncated_revision`,
     /// which is invalidated by any post-truncation edit or new turn, the kept
     /// prefix length survives suffix growth so reconciliation can still verify
     /// `current_messages[..kept_message_count]` against `truncated_revision`.
-    /// Legacy records lack this field and deserialize as `0` — the stale
-    /// reconciler treats `0` as "no prefix evidence" and skips.
-    #[serde(default)]
+    /// Legacy records lack this field and deserialize as `0`; a RECORDED zero
+    /// (truncation to an empty prefix) carries its non-empty
+    /// `truncated_revision` instead, which is what distinguishes it from
+    /// missing legacy evidence in the stale reconciler.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub kept_message_count: usize,
     /// 被截掉的消息：第 N+1 个用户 turn prompt 起，含其后的 assistant/tool_result。
     pub removed_messages: Vec<Message>,
+}
+
+/// `skip_serializing_if` predicate for the default-zero legacy field.
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 /// `truncate_to_user_turn` 的结果摘要，供编排命令回填返回值。
@@ -583,6 +603,24 @@ fn persist_rewound_turns_map(map: &HashMap<String, Vec<RewoundTurnsRecord>>) -> 
         };
     }
     let payload = serde_json::to_vec_pretty(map).context("序列化回退备份失败")?;
+    // Readability gate on EVERY rewrite (PR #1025 review P2): the bounded
+    // sidecar reader caps the file at the map budget plus a small slack, and
+    // a rewrite past that cap makes the NEXT read quarantine the entire map —
+    // every unrelated Undo record becomes unreadable. The truncate append
+    // point enforces the strict budget, but the shrinking rewrites (purge,
+    // undo consumption) can still GROW bytes through side-map churn on
+    // near-budget files, so each write re-checks the read cap and refuses
+    // (keeping the current file and its records) instead of landing an
+    // unreadable map. A refused shrink keeps an entry the caller meant to
+    // remove — the documented orphaned-entry worst case, retried by the next
+    // rewrite — never a data loss.
+    if payload.len() as u64 > REWIND_SIDECAR_READ_CAP {
+        bail!(
+            "回退备份重写后约 {} MiB，超过 {} MiB 可读上限，已放弃写盘（现有备份保持原样）",
+            payload.len().div_ceil(1024 * 1024),
+            REWIND_SIDECAR_READ_CAP / (1024 * 1024),
+        );
+    }
     crate::platform::filesystem::atomic_write_private(&path, &payload)
         .with_context(|| format!("写入回退备份失败: {}", path.display()))
 }
@@ -1647,6 +1685,111 @@ mod tests {
         assert!(
             !path.exists(),
             "uncontended purge removes the record (all-empty sidecar is deleted)"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// PR #1025 review P2: a pretty rewrite over surviving LEGACY records
+    /// must keep them compact — the optional fields stay absent on disk, so a
+    /// purge/consume of one small record cannot re-add ~29 bytes to each of
+    /// hundreds of surviving legacy entries and push a near-budget map past
+    /// the bounded read allowance (the next read used to quarantine the
+    /// ENTIRE map, making every unrelated Undo record unreadable).
+    #[test]
+    fn purge_rewrite_keeps_surviving_legacy_records_compact() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-rewind-legacy-compact-test-{}",
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        // SAFETY: locked_env holds the test ENV_LOCK; writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
+            .expect("create sessions root");
+        // Legacy shape: only the fields the oldest writer produced (no
+        // preRestoreCheckpointId / truncatedRevision / keptMessageCount).
+        let legacy = r#"{
+  "sess-keep": [
+    {
+      "rewoundAt": "2026-01-01T00:00:00+00:00",
+      "originalRevision": "legacy-rev",
+      "keptTurns": 2,
+      "removedMessages": []
+    }
+  ],
+  "sess-drop": [
+    {
+      "rewoundAt": "2026-01-02T00:00:00+00:00",
+      "originalRevision": "legacy-rev-2",
+      "keptTurns": 1,
+      "removedMessages": []
+    }
+  ]
+}"#;
+        std::fs::write(&path, legacy).expect("seed legacy sidecar");
+
+        SessionStore::purge_rewound_turns_backups(&["sess-drop".to_string()]);
+
+        let bytes = std::fs::read(&path).expect("sidecar survives with sess-keep");
+        let text = String::from_utf8(bytes).expect("utf8 rewrite");
+        assert!(
+            text.contains("sess-keep"),
+            "the surviving legacy record stays"
+        );
+        assert!(
+            !text.contains("keptMessageCount")
+                && !text.contains("truncatedRevision")
+                && !text.contains("preRestoreCheckpointId"),
+            "the rewrite must keep legacy records compact (no re-added default fields):\n{text}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// PR #1025 review P2: every rewrite re-checks the bounded read cap and
+    /// refuses a payload past it — landing an unreadable map would make the
+    /// next read quarantine the whole sidecar. The refusal keeps the current
+    /// file (a shrinking rewrite that would over-cap keeps its stale entry:
+    /// the documented orphaned-entry worst case, never a data loss).
+    #[test]
+    fn rewrite_refuses_a_payload_past_the_bounded_read_cap() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-rewind-read-cap-test-{}",
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        // SAFETY: locked_env holds the test ENV_LOCK; writes are serialized.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+
+        let path = rewound_turns_path();
+        std::fs::create_dir_all(path.parent().expect("sessions root has a parent"))
+            .expect("create sessions root");
+        let mut seeded = HashMap::new();
+        seeded.insert(
+            "sess-a".to_string(),
+            vec![padded_rewound_record("2026-01-01T00:00:00+00:00", 8)],
+        );
+        let seeded_bytes = serde_json::to_vec_pretty(&seeded).expect("serialize seed");
+        std::fs::write(&path, &seeded_bytes).expect("seed sidecar");
+
+        let mut over = HashMap::new();
+        over.insert(
+            "sess-big".to_string(),
+            vec![padded_rewound_record(
+                "2026-01-02T00:00:00+00:00",
+                REWIND_SIDECAR_READ_CAP as usize,
+            )],
+        );
+        let error = persist_rewound_turns_map(&over).expect_err("over-cap rewrite must refuse");
+        assert!(
+            error.to_string().contains("可读上限"),
+            "错误需说明可读上限: {error:#}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("existing sidecar untouched"),
+            seeded_bytes,
+            "the refusal keeps the current file and its records"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

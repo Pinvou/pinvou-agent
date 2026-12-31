@@ -2245,6 +2245,14 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     // navigation starts; before committing, decide whether the target was
     // removed mid-navigation (see the pre-commit gate below).
     const removalStamp = sessionRemovedStamp();
+    // PR #1025 review P2 (round 16): register this navigation as pending so
+    // applyDeletedSession preserves the target's removal evidence in the
+    // non-FIFO pending map even when the bounded FIFO evicts it (a bulk
+    // delete issuing 128+ removals while this navigation is in flight).
+    // The finally below releases the registration on every exit — the
+    // evidence must survive exactly through settlement, no longer.
+    markPendingNavigation(id);
+    try {
     const forceDurableLoad = !!(options && options.forceDurableLoad);
     let hydrateLiveSession = !!(options && options.hydrateLiveSession);
     if (!id) {
@@ -2436,6 +2444,9 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     if (requestToken !== sessionSwitchRequestToken || state.activeSessionId !== saved.metadata.id) return false;
     reconcileArtifacts(id); // 对账磁盘产物(修重启/跟踪遗漏导致的面板缺文件)
     return true;
+  } finally {
+    releasePendingNavigation(id);
+  }
   }
   function settlePendingCapabilitySessionSwitch(outcome) {
     const pending = pendingCapabilitySessionSwitch;
@@ -2568,6 +2579,8 @@ function applyDeletedSession(id) {
 // deletion).
 function sessionRemovedStamp() { return pinvouSharedweb().sessionRemovedStamp(); }
 function isSessionRemovedSince(id, stamp) { return pinvouSharedweb().isSessionRemovedSince(id, stamp); }
+function markPendingNavigation(id) { return pinvouSharedweb().markPendingNavigation(id); }
+function releasePendingNavigation(id) { return pinvouSharedweb().releasePendingNavigation(id); }
 
 function onSessionDeleted(listener) { return pinvouSharedweb().onSessionDeleted(listener); }
 

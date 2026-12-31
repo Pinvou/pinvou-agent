@@ -683,6 +683,7 @@ fn record_is_factory_titled(_store: &SessionStore, _session_id: &str) -> bool {
 /// lock, and a live turn can hold that lock for the turn's whole wall
 /// clock — so each sampled fact must be re-verified under the gate before
 /// it may destroy the record.
+#[derive(Clone, Copy)]
 enum DeleteGateRecheck {
     /// An explicit deletion (GUI chat delete, eval temp session): whatever
     /// the caller asked to delete may be deleted.
@@ -696,6 +697,31 @@ enum DeleteGateRecheck {
     /// factory title. A read error keeps too: deleting on unknown state is
     /// the unsafe direction.
     StillFactoryTitled,
+}
+
+impl DeleteGateRecheck {
+    /// The same disposition re-sampled at the DURABLE delete landing site
+    /// (PR #1025 review P1): the turn-gate check above runs before the
+    /// delete parks on the cross-process rewind admission flock, and a
+    /// desktop rename (`set_title` holds `scheduled_mutation`, not
+    /// admission) committing inside that wait used to reach the store's
+    /// `delete_locked` unvalidated. The store now re-runs this closure under
+    /// admission + `scheduled_mutation` immediately before destroying the
+    /// record, where it is race-free with any rename for the whole
+    /// critical section; `false` keeps the record (nothing deleted, no
+    /// forget, no late sweep — nothing schedules against a kept session,
+    /// and the adoption-aware backstop sweep independently re-probes the
+    /// title before ever removing a directory).
+    fn keeps_record(self, store: &SessionStore, session_id: &str) -> bool {
+        match self {
+            DeleteGateRecheck::Unconditional => true,
+            DeleteGateRecheck::StillAStub => {
+                record_is_message_free(store, session_id)
+                    && record_is_factory_titled(store, session_id)
+            }
+            DeleteGateRecheck::StillFactoryTitled => record_is_factory_titled(store, session_id),
+        }
+    }
 }
 
 /// How long the headless one-shot delete lanes wait for a session's turn
@@ -822,15 +848,25 @@ where
     let delete_id = session_id.to_string();
     let clear_id = session_id.to_string();
     let delete_admission_wait = gate_wait;
+    // Post-admission disposition revalidation (PR #1025 review P1): the
+    // sampled fact is re-taken under admission + `scheduled_mutation` at the
+    // landing site, closing the rename-during-admission-wait window the
+    // turn-gate check cannot cover.
+    let recheck_store: SessionStore = SessionStore::clone(store);
+    let recheck_id = session_id.to_string();
+    let admitted_recheck = move || recheck.keeps_record(&recheck_store, &recheck_id);
     let delete_task = tokio::spawn(async move {
         let delete_result = tokio::task::spawn_blocking(move || match delete_admission_wait {
-            Some(wait) => delete_store.delete_with_admission_wait(&delete_id, wait),
-            None => delete_store.delete(&delete_id),
+            Some(wait) => {
+                delete_store.delete_with_admission_wait_checked(&delete_id, wait, admitted_recheck)
+            }
+            None => delete_store.delete(&delete_id).map(|()| true),
         })
         .await
         .map_err(|error| anyhow::anyhow!("session delete task join failed: {error}"))
         .and_then(|result| result);
-        if delete_result.is_ok() {
+        let committed = matches!(delete_result, Ok(true));
+        if committed {
             forget();
             // timing is process-level state within the same feature, so keys
             // can be cleared directly (no dependency inversion needed). This
@@ -841,9 +877,10 @@ where
             // overlap with the hook cleanup fired from store.delete; no
             // duplicated side effects.
             crate::features::assistant::timing::clear_session(&clear_id);
-            // The keep-dispositions (gate timeout / recheck skip) return
-            // before this task is ever spawned, so reaching here is the
-            // committed-delete outcome the caller's `deleted` leg observed.
+            // The keep-dispositions (gate timeout / recheck skip / admitted
+            // revalidation keep) never reach this arm, so reaching here is
+            // the committed-delete outcome the caller's `deleted` leg
+            // observed.
             after_deleted();
         }
         (delete_result, turn_guard)
@@ -851,8 +888,8 @@ where
     let (delete_result, _turn) = delete_task
         .await
         .map_err(|error| anyhow::anyhow!("session delete task join failed: {error}"))?;
-    delete_result?;
-    Ok(true)
+    let committed = delete_result?;
+    Ok(committed)
 }
 
 /// Aux-aware chat delete: deleting a main chat first deletes its aux session
@@ -1975,19 +2012,34 @@ pub struct EnginePool {
     /// mutual exclusion is jointly guaranteed by the rewinder's session
     /// reservation + the in-flight peer recheck; when changing this
     /// structure, do not keep only the flag and lose the reservation.
-    execution_root_rewind_flags: Arc<SyncMutex<HashMap<std::path::PathBuf, Arc<SyncMutex<bool>>>>>,
+    execution_root_rewind_flags:
+        Arc<SyncMutex<HashMap<std::path::PathBuf, Arc<SyncMutex<ExecutionRootRewindCell>>>>>,
 }
 
 /// The holding token of an execution-root rewind exclusion: Drop releases it
 /// automatically (including the panic/error early-exit path).
 pub(crate) struct ExecutionRootRewindGuard {
-    flag: Arc<SyncMutex<bool>>,
+    flag: Arc<SyncMutex<ExecutionRootRewindCell>>,
 }
 
 impl Drop for ExecutionRootRewindGuard {
     fn drop(&mut self) {
-        *self.flag.lock() = false;
+        self.flag.lock().rewinding = false;
     }
+}
+
+/// Per-canonical-execution-root rewind exclusion cell (PR #1025 review P2):
+/// `rewinding` is the exclusion flag the reservation side check-and-sets
+/// against; `generation` counts root-touching turn reservations and lets the
+/// rewind orchestrator detect that a peer turn on the same root started (and
+/// possibly finished) after the diff preview the user confirmed was taken —
+/// the in-flight-only busy check misses a peer that ran entirely inside the
+/// rewind's admission-wait window, and restoring over its committed writes
+/// would destroy changes absent from the preview.
+#[derive(Default)]
+pub(crate) struct ExecutionRootRewindCell {
+    pub(crate) rewinding: bool,
+    pub(crate) generation: u64,
 }
 
 // `IdleReaperGuard` (on Drop it cancels first, then aborts — a double
@@ -4244,9 +4296,17 @@ impl EnginePool {
             .session_roots(session_id)
             .ok()
             .map(|roots| self.execution_root_rewind_flag(&roots.execution));
-        let _flag_guard = root_flag.as_ref().map(|flag| flag.lock());
-        if _flag_guard.as_deref().is_some_and(|rewinding| *rewinding) {
+        let mut _flag_guard = root_flag.as_ref().map(|flag| flag.lock());
+        if _flag_guard.as_deref().is_some_and(|cell| cell.rewinding) {
             bail!("该会话绑定的项目目录正在回退/回滚，请稍后重试");
+        }
+        // Root generation bump (PR #1025 review P2): every granted
+        // reservation on this root advances the generation the rewind
+        // orchestrator compares against the confirmed preview, so a peer
+        // turn that starts (and even finishes) between preview and rewind
+        // invalidates that preview.
+        if let Some(cell) = _flag_guard.as_deref_mut() {
+            cell.generation = cell.generation.wrapping_add(1);
         }
         let mut reservation = self
             .marketplace_uninstall
@@ -4258,7 +4318,10 @@ impl EnginePool {
 
     /// The execution-root rewind exclusion flag (deduplicated by canonical
     /// root; short-name/case differences on both ends are normalized).
-    fn execution_root_rewind_flag(&self, execution_root: &std::path::Path) -> Arc<SyncMutex<bool>> {
+    fn execution_root_rewind_flag(
+        &self,
+        execution_root: &std::path::Path,
+    ) -> Arc<SyncMutex<ExecutionRootRewindCell>> {
         let canonical =
             std::fs::canonicalize(execution_root).unwrap_or_else(|_| execution_root.to_path_buf());
         self.execution_root_rewind_flags
@@ -4266,6 +4329,23 @@ impl EnginePool {
             .entry(canonical)
             .or_default()
             .clone()
+    }
+
+    /// Current root-touching reservation generation for a canonical execution
+    /// root (PR #1025 review P2): the value a `checkpoint_diff` preview reads
+    /// when shown and the rewind orchestration re-reads after its reservation,
+    /// so any same-root turn reserved in between (started and possibly
+    /// finished inside the admission-wait window, invisible to the busy
+    /// check) is detected and the restore refused until the user re-confirms
+    /// a fresh preview.
+    pub(crate) fn execution_root_generation(&self, execution_root: &std::path::Path) -> u64 {
+        let canonical =
+            std::fs::canonicalize(execution_root).unwrap_or_else(|_| execution_root.to_path_buf());
+        self.execution_root_rewind_flags
+            .lock()
+            .get(&canonical)
+            .map(|cell| cell.lock().generation)
+            .unwrap_or(0)
     }
 
     /// Enter the execution-root rewind/rollback critical section:
@@ -4285,10 +4365,10 @@ impl EnginePool {
     ) -> Result<ExecutionRootRewindGuard, String> {
         let flag = self.execution_root_rewind_flag(execution_root);
         let mut guard = flag.lock();
-        if *guard {
+        if guard.rewinding {
             return Err("该会话绑定的项目目录正在回退/回滚，请稍后再试".to_string());
         }
-        *guard = true;
+        guard.rewinding = true;
         drop(guard);
         Ok(ExecutionRootRewindGuard { flag })
     }
@@ -5004,10 +5084,14 @@ impl EnginePool {
             .map(|roots| self.execution_root_rewind_flag(&roots.execution));
         match &root_flag {
             Some(flag) => {
-                let flag_guard = flag.lock();
-                if *flag_guard {
+                let mut flag_guard = flag.lock();
+                if flag_guard.rewinding {
                     bail!("该会话绑定的项目目录正在回退/回滚，本次定时执行失败");
                 }
+                // Same root-generation bump as `reserve_turn` (PR #1025 review
+                // P2): a scheduled turn writing the shared root must
+                // invalidate a confirmed rewind preview too.
+                flag_guard.generation = flag_guard.generation.wrapping_add(1);
                 self.scheduled_running_sessions
                     .lock()
                     .insert(session_id.to_string());
@@ -8897,6 +8981,83 @@ mod scheduled_model_tests {
         assert!(store.load(&empty_id).is_err());
 
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// PR #1025 review P1: the turn-gate recheck alone cannot protect an
+    /// adoption that lands AFTER it — the headless one-shot lanes park the
+    /// durable delete on the cross-process rewind admission flock with the
+    /// gate already passed, and a desktop rename (`set_title` holds
+    /// `scheduled_mutation`, not admission) can commit inside that wait. The
+    /// store must therefore re-run the disposition under admission +
+    /// `scheduled_mutation` before destroying the record; a rename during the
+    /// admission wait keeps the session (no delete, no forget, no late
+    /// sweep), exactly like the turn-gate keep.
+    #[tokio::test]
+    async fn admitted_recheck_keeps_a_session_adopted_during_the_admission_wait() {
+        let _env_guard = crate::platform::paths::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvRestore::capture(&["PINVOU3_HOME"]);
+        let home = std::env::temp_dir().join(format!(
+            "pinvou3-engine-pool-admitted-recheck-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        // SAFETY: the caller's test holds platform::paths::tests::ENV_LOCK throughout; env writes are serialized in-process.
+        unsafe { std::env::set_var("PINVOU3_HOME", &home) };
+
+        let store = SessionStore::boot().expect("session store");
+        let session_id = store
+            .create_new("wire-model".to_string(), None, home.join("workspace"))
+            .expect("factory-titled session")
+            .metadata
+            .id;
+
+        // Hold the cross-process rewind admission flock: the gated delete's
+        // durable leg parks on it AFTER its turn-gate disposition recheck.
+        let admission = crate::features::sessions::lock_rewound_turns_file()
+            .expect("hold the rewind admission flock");
+        let locks = SessionTurnLocks::default();
+        let delete_store = SessionStore::clone(&store);
+        let session_for_task = session_id.clone();
+        let task = tokio::spawn(async move {
+            delete_chat_session_with_gate(
+                &locks,
+                &delete_store,
+                &session_for_task,
+                Some(std::time::Duration::from_millis(1500)),
+                DeleteGateRecheck::StillFactoryTitled,
+                || async {},
+                || {},
+                || {},
+            )
+            .await
+        });
+        // Let the task pass the turn gate and its recheck, then park on the
+        // admission flock.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // A desktop rename commits while admission is held: set_title takes
+        // scheduled_mutation, not the admission flock.
+        store
+            .set_title(&session_id, "Adopted during the admission wait".to_owned())
+            .expect("rename during the admission wait");
+        drop(admission);
+
+        let deleted = task
+            .await
+            .expect("gated delete task join")
+            .expect("gated delete result");
+        assert!(
+            !deleted,
+            "a session renamed during the admission wait is adopted and must be kept"
+        );
+        assert!(
+            store.load(&session_id).is_ok(),
+            "the adopted record survives the admission-recheck keep"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// The one-shot adoption guard: `DeleteGateRecheck::StillFactoryTitled`

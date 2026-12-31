@@ -565,3 +565,66 @@ test('session:list_changed retention_evicted → 非发起客户端清理已淘�
   assert.equal(rt.state.activeSessionId, 'chat-b');
   assert.ok(rt.sessionStates['chat-b']);
 });
+
+// ── PR #1025 review P2 (round 16): pending navigation removal evidence ──────
+// FIFO（128）会在批量删除时把在途导航目标的标记挤出，结算检查随之重新接受
+// 已删除的会话。导航开始即登记 pending 目标，applyDeletedSession 把删除镜像
+// 进不受 FIFO 约束的 pending 登记，结算（finally）后释放；同 id 之后重建的
+// 新导航凭 stamp 比较照常放行。
+
+test('switchToSession：导航在途时目标被删且标记被 128 个后续删除挤出 FIFO → 结算仍拦截', async () => {
+  const rt = loadSessionsFeature();
+  rt.state.activeSessionId = 'chat-other';
+  rt.sessionStates['chat-other'] = { loadedFromDisk: true, messages: [{ role: 'user', text: 'keep' }] };
+  const load = rt.defer('load_session');
+  const pending = rt.api.switchToSession('chat-doomed');
+  assert.equal(rt.api.applyDeletedSession('chat-doomed'), true);
+  // 128 个无关删除恰好把目标的 FIFO 标记挤出（上限 128）。
+  for (let index = 0; index < 128; index++) {
+    rt.api.applyDeletedSession(`chat-bulk-${index}`);
+  }
+  load.resolve({ metadata: { id: 'chat-doomed' }, messages: [], artifacts: [] });
+  assert.equal(await pending, false, 'FIFO 淘汰不得让已删目标在结算时被重新接受');
+  assert.equal(rt.state.activeSessionId, 'chat-other', 'pending 响应不得把已删除会话恢复为 active');
+});
+
+test('删除登记：在途导航证据按引用计数保留，结算后释放并允许同 id 复用', () => {
+  const rt = loadSessionsFeature();
+  const before = rt.api.sessionRemovedStamp();
+  rt.api.markPendingNavigation('chat-pending');
+  rt.api.markPendingNavigation('chat-pending');
+  rt.api.applyDeletedSession('chat-pending');
+  for (let index = 0; index < 128; index++) {
+    rt.api.applyDeletedSession(`chat-bulk-${index}`);
+  }
+  assert.equal(
+    rt.api.isSessionRemovedSince('chat-pending', before), true,
+    'FIFO 淘汰后在途导航的证据必须仍然有效',
+  );
+  rt.api.releasePendingNavigation('chat-pending');
+  assert.equal(
+    rt.api.isSessionRemovedSince('chat-pending', before), true,
+    '还有一条在途导航未结算，证据继续保留',
+  );
+  rt.api.releasePendingNavigation('chat-pending');
+  const after = rt.api.sessionRemovedStamp();
+  assert.equal(
+    rt.api.isSessionRemovedSince('chat-pending', after), false,
+    '全部结算并释放后，同 id 重建的新导航凭 stamp 照常放行',
+  );
+});
+
+test('purgeSessionBuffer：删除打开中的会话 → 草稿模式回填 lane 解析默认（非 Auto 也一致）', () => {
+  const rt = loadSessionsFeature({
+    currentDraftModeState() { return { mode: 'yolo', multiAgent: false }; },
+  });
+  rt.state.modeState = { mode: 'auto', multiAgent: false };
+  rt.state.activeSessionId = 'chat-open';
+  rt.sessionStates['chat-open'] = { loadedFromDisk: true, messages: [] };
+  rt.api.purgeSessionBuffer('chat-open');
+  assert.equal(rt.state.activeSessionId, null);
+  assert.equal(
+    rt.state.modeState.mode, 'yolo',
+    'freshBuffer 的通用 Auto 必须被 lane 解析默认覆盖，否则草稿芯片显示与后端解析不一致',
+  );
+});

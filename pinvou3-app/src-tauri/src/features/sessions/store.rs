@@ -267,7 +267,8 @@ impl SessionStore {
             // A retention-admission error must not abort boot: the sweep
             // already skips deletions and reconciles scheduled profiles
             // before returning the error, so report it and continue.
-            if let Err(error) = store.enforce_session_retention_locked() {
+            let (_outcome, _evicted, error) = store.enforce_session_retention_locked();
+            if let Some(error) = error {
                 eprintln!("[sessions] retention reconciliation failed after boot: {error:#}");
             }
         }
@@ -365,6 +366,7 @@ impl SessionStore {
             pinned_sessions: Arc::new(RwLock::new(HashMap::new())),
             pinned_sessions_loaded: Arc::new(AtomicBool::new(false)),
             hidden_sessions: Arc::new(RwLock::new(HashMap::new())),
+            hidden_sessions_loaded: Arc::new(AtomicBool::new(false)),
             execution_root_resolver: Arc::new(RwLock::new(None)),
             session_workspaces: Arc::new(RwLock::new(HashMap::new())),
             code_session_predicate: Arc::new(RwLock::new(None)),
@@ -659,6 +661,35 @@ impl SessionStore {
     where
         F: FnOnce() -> Result<std::fs::File>,
     {
+        self.delete_with_admission_checked(id, acquire_admission, || true)
+            .map(|_| ())
+    }
+
+    /// [`Self::delete_with_admission`] with a post-admission disposition
+    /// revalidation (PR #1025 review P1): `keep_admitted` runs under BOTH the
+    /// rewind admission flock and `scheduled_mutation`, immediately before
+    /// `delete_locked`. `false` keeps the record: nothing is deleted and
+    /// `Ok(false)` is returned. This closes the sampled-fact window the
+    /// turn-gate recheck cannot: the headless cleanup lanes sample the
+    /// adoption state under the session's turn gate, but the durable delete
+    /// then parks on the admission flock (bounded) — a desktop rename
+    /// (`set_title` holds `scheduled_mutation`, not admission) committing
+    /// inside that wait used to reach `delete_locked` unvalidated and delete
+    /// a conversation the user had just adopted. Re-running the disposition
+    /// under the mutation lock is race-free with the rename for its whole
+    /// critical section, so a keep here is final for this delete attempt;
+    /// the gated caller treats it like the turn-gate keep (no forget, no
+    /// late sweep — nothing schedules against a kept session).
+    pub(crate) fn delete_with_admission_checked<F, V>(
+        &self,
+        id: &str,
+        acquire_admission: F,
+        keep_admitted: V,
+    ) -> Result<bool>
+    where
+        F: FnOnce() -> Result<std::fs::File>,
+        V: FnOnce() -> bool,
+    {
         // An invalid id must fail as itself: the derived-id probe below is
         // fail-closed (an unreadable record counts as "present"), so garbage
         // input would otherwise surface as a fabricated "delete aux session"
@@ -674,7 +705,11 @@ impl SessionStore {
         let _admission = acquire_admission()
             .context("acquiring rewind admission lock failed; session deletion aborted")?;
         let _mutation = self.scheduled_mutation.lock();
-        self.delete_locked(id)
+        if !keep_admitted() {
+            return Ok(false);
+        }
+        self.delete_locked(id)?;
+        Ok(true)
     }
 
     /// [`Self::delete`] with a bounded rewind-admission wait, for callers
@@ -689,6 +724,26 @@ impl SessionStore {
         self.delete_with_admission(id, || {
             super::rewind::lock_rewound_turns_file_with_wait(wait, true)
         })
+    }
+
+    /// [`Self::delete_with_admission_wait`] with the post-admission
+    /// disposition revalidation of [`Self::delete_with_admission_checked`]:
+    /// `Ok(true)` = deletion committed, `Ok(false)` = kept by the revalidation
+    /// (nothing was deleted, no side maps were purged).
+    pub(crate) fn delete_with_admission_wait_checked<V>(
+        &self,
+        id: &str,
+        wait: std::time::Duration,
+        keep_admitted: V,
+    ) -> Result<bool>
+    where
+        V: FnOnce() -> bool,
+    {
+        self.delete_with_admission_checked(
+            id,
+            || super::rewind::lock_rewound_turns_file_with_wait(wait, true),
+            keep_admitted,
+        )
     }
 
     /// Locking contract of [`Self::delete`]: the caller holds BOTH the rewind

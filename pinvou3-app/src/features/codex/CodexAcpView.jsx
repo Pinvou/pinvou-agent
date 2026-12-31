@@ -2288,12 +2288,27 @@ export function CodexAcpView({
     setRewinding(true);
     setRewindError('');
     try {
+      // PR #1025 review P2: 预览新鲜度凭证——确认时带上用户看到的预览的根代次，
+      // 后端在恢复前复核；预览之后任何同根 turn（含在回退准入等待窗口内开始并
+      // 完成的 peer turn，在途忙碌门看不见）推进代次即拒绝，前端重新拉取预览
+      // 让用户再次确认，绝不恢复覆盖未预览到的改动。仅回退对话/无预览时不带。
+      const confirmedPreview = target.checkpoint
+        ? rewindCheckpoints.previews[target.checkpoint.id]
+        : null;
+      const confirmedGeneration = confirmedPreview && confirmedPreview.diff
+        && Number.isFinite(confirmedPreview.diff.rootGeneration)
+        ? confirmedPreview.diff.rootGeneration
+        : null;
+      const previewGenerationArgs = confirmedGeneration === null
+        ? {}
+        : { previewRootGeneration: confirmedGeneration };
       const result = target.reloadFailed
         ? null
         : await invoke('rewind_to_turn', {
           sessionId,
           keepTurns: target.keepTurns,
           conversationOnly: target.conversationOnly,
+          ...previewGenerationArgs,
         });
       const { error: reloadError } = await reloadSessionAfterRewind({
         reload: () => guardedReload(sessionId),

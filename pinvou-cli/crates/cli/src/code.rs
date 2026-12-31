@@ -5894,13 +5894,20 @@ fn checkpoints_rewind(
     // Admission is already held: use the caller-holds-lock reader so a
     // corrupt/oversized sidecar is surfaced (and quarantined under the held
     // lock) instead of self-conflicting in TryLockAndRecheck.
-    let prev_records = match store.rewound_turns_records_under_admission(session) {
-        Ok(records) => records,
-        Err(error) => {
-            note!("[pinvou-cli] reading rewind backups failed (reconciliation skipped): {error:#}");
-            Vec::new()
-        }
-    };
+    // Fail-closed on a read error (PR #1025 review P2): an unreadable backup
+    // history must not read as "empty history" — a retry after an interrupted
+    // rewind (code restored, truncation not committed) binds its Undo target
+    // through these records, and proceeding without them would bind the fresh
+    // PreRestore (the already-restored tree) and lose the original workspace
+    // target. Nothing has been mutated at this point, so refusing is free.
+    let prev_records = store
+        .rewound_turns_records_under_admission(session)
+        .map_err(|error| {
+            CliError::failed(format!(
+                "code checkpoints rewind: reading rewind backups failed, aborting before any \
+                 change: {error:#}"
+            ))
+        })?;
     // Stale Turn snapshot reconciliation (same shared helper as the GUI),
     // keyed on current messages against each record's kept-prefix evidence.
     // Index RMW is per-ledger-locked; collect the slow git ref cleanups to
@@ -5990,8 +5997,19 @@ fn checkpoints_rewind(
         // attempt and this retry), otherwise bind the fresh PreRestore.
         let workspace_matches_target =
             checkpoints::checkpoint_trees_match(&ledger, &undo.commit, &checkpoint.commit);
+        // Partial-success disclosure (PR #1025 review P2): this index read
+        // runs AFTER the restore has already rewritten the workspace. The
+        // error must keep the original recovery reference — the PreRestore id
+        // the restore just committed (it stays a live ledger entry) — and
+        // state plainly that files changed while the conversation did not,
+        // instead of a bare read error that reads as "nothing happened".
         let live_entries = checkpoints::list_checkpoints(&ledger).map_err(|error| {
-            crate::support::store_error("code", "checkpoints rewind", session, error)
+            CliError::failed(format!(
+                "code checkpoints rewind: code was restored (original code kept in rollback point \
+                 {}), but reading the checkpoint index failed: {error:#}; the conversation was \
+                 not truncated. Retry the rewind to complete the truncation",
+                undo.id
+            ))
         })?;
         let pre_restore_id = checkpoints::resolve_retry_pre_restore_id(
             &prev_records,

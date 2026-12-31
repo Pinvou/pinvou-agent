@@ -206,6 +206,14 @@ function touchSessionBuffer(id, buf, scheduled) { return pinvouSharedtauriSessio
     if (state.activeSessionId === id) {
       state.activeSessionId = null;
       loadWorkingSetFrom(freshBuffer());
+      // PR #1025 review P2: freshBuffer's modeState is the generic default
+      // (auto); the draft display must be overridden with this lane's
+      // resolved global default — deleting the open session lands here, and
+      // with a non-Auto default the chip used to read Auto while the backend
+      // resolved the unbound draft to the lane default. Same override the
+      // web lane applies (platform/web/bridge.js purgeSessionBuffer) and the
+      // shared leaveSessionView already carries.
+      state.modeState = currentDraftModeState();
     }
   }
 function registerScheduledRunOwner(id, phase) { return pinvouSharedtauriSessions().registerScheduledRunOwner(id, phase); }
@@ -1036,6 +1044,14 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     // navigation starts; before committing, decide whether the target was
     // removed mid-navigation (see the pre-commit gate below).
     const removalStamp = sessionRemovedStamp();
+    // PR #1025 review P2 (round 16): register this navigation as pending so
+    // applyDeletedSession preserves the target's removal evidence in the
+    // non-FIFO pending map even when the bounded FIFO evicts it (a bulk
+    // delete issuing 128+ removals while this navigation is in flight).
+    // The finally below releases the registration on every exit — the
+    // evidence must survive exactly through settlement, no longer.
+    markPendingNavigation(id);
+    try {
     const forceDurableLoad = !!(options && options.forceDurableLoad);
     const hydrateLiveSession = !!(options && options.hydrateLiveSession);
     if (!id) {
@@ -1190,6 +1206,9 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     notify();
     reconcileArtifacts(id); // 对账磁盘产物(修重启/跟踪遗漏导致的面板缺文件)
     return true;
+  } finally {
+    releasePendingNavigation(id);
+  }
   }
 
 async function switchToSession(id) { return pinvouSharedtauriSessions().switchToSession(id); }
@@ -1287,6 +1306,8 @@ function applyDeletedSession(id) { return pinvouSharedtauriSessions().applyDelet
 // deletion).
 function sessionRemovedStamp() { return pinvouSharedtauriSessions().sessionRemovedStamp(); }
 function isSessionRemovedSince(id, stamp) { return pinvouSharedtauriSessions().isSessionRemovedSince(id, stamp); }
+function markPendingNavigation(id) { return pinvouSharedtauriSessions().markPendingNavigation(id); }
+function releasePendingNavigation(id) { return pinvouSharedtauriSessions().releasePendingNavigation(id); }
 
 function applyWorkspaceReboundMark(payload) { return pinvouSharedtauriSessions().applyWorkspaceReboundMark(payload); }
 
@@ -1430,6 +1451,8 @@ async function restoreArchivedSession(id) { return pinvouSharedtauriSessions().r
       applyDeletedSession,
       sessionRemovedStamp,
       isSessionRemovedSince,
+      markPendingNavigation,
+      releasePendingNavigation,
       onSessionDeleted,
       deleteSession,
       renameSession,

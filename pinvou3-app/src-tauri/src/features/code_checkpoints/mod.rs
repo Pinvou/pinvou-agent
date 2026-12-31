@@ -2087,20 +2087,29 @@ pub fn invalidate_turn_checkpoints_after_deferred(
 /// original_revision" is NOT committed-truncation evidence. The committed
 /// truncation is positively identified by the record's kept prefix
 /// (`kept_message_count` messages hashing to `truncated_revision`): later new
-/// turns or edits after that prefix still reconcile, while an empty/legacy
-/// record, an edited prefix, or the still-untruncated original transcript
-/// (kept prefix followed immediately by the recorded `removed_messages`) is
-/// skipped conservatively so live or re-created Turn snapshots are never
-/// removed without that proof.
+/// turns or edits after that prefix still reconcile, while a legacy record
+/// (empty `truncated_revision` — no prefix evidence at all), an edited
+/// prefix, or the still-untruncated original transcript (kept prefix followed
+/// immediately by the recorded `removed_messages`) is skipped conservatively
+/// so live or re-created Turn snapshots are never removed without that proof.
+///
+/// A RECORDED empty prefix (`kept_message_count == 0` with a non-empty
+/// `truncated_revision`) is real evidence, not the legacy shape (PR #1025
+/// review P2): rewinding a transcript that starts with a user message commits
+/// an empty kept prefix, and treating that zero as "missing evidence" left
+/// the abandoned branch's Turn-1 snapshot alive next to the new branch's own
+/// Turn-1 snapshot — first-wins selection then restored the abandoned
+/// workspace. The zero prefix hashes `current_messages[..0]`, which always
+/// matches the recorded revision, so the decision falls to the untruncated-
+/// transcript check below: a transcript still carrying the removed messages
+/// as its prefix skips, anything else (empty, or a different new first turn)
+/// proves the truncation committed and reconciles.
 pub fn should_reconcile_stale_turn(
     record: &crate::features::sessions::RewoundTurnsRecord,
     current_messages: &[deepseek_tui::models::Message],
     _current_turns: u32,
 ) -> bool {
-    if record.kept_message_count == 0
-        || record.truncated_revision.is_empty()
-        || record.kept_message_count > current_messages.len()
-    {
+    if record.truncated_revision.is_empty() || record.kept_message_count > current_messages.len() {
         return false;
     }
     let Ok(prefix_revision) = crate::features::sessions::transcript_revision(
@@ -2114,6 +2123,10 @@ pub fn should_reconcile_stale_turn(
     // Exclude the still-untruncated original transcript (S5→S6 crash window):
     // if the removed suffix is still present immediately after the kept prefix,
     // the truncation never committed and the branch's snapshots are live.
+    // This is also the ambiguous leg for a recorded zero prefix: a new first
+    // turn identical in content to the removed original reads the same as
+    // "never truncated" and skips — the ambiguous-restore refusal in the
+    // rewind planner handles that window instead.
     let kept_len = record.kept_message_count;
     let removed_len = record.removed_messages.len();
     if current_messages.len() >= kept_len + removed_len
@@ -4981,6 +4994,41 @@ mod tests {
         assert!(
             !should_reconcile_stale_turn(&too_long, &prefix, 1),
             "kept_message_count beyond the current transcript is not evidence"
+        );
+    }
+
+    /// PR #1025 review P2: a RECORDED empty prefix (kept_message_count == 0
+    /// with the REAL empty-prefix revision and the removed suffix recorded) is
+    /// committed-truncation evidence, not the legacy shape. Rewinding a
+    /// transcript that starts with a user message records exactly this shape;
+    /// treating zero as "missing evidence" left the abandoned branch's Turn-1
+    /// snapshot alive next to the new branch's own Turn-1 snapshot, and
+    /// first-wins selection restored the abandoned workspace.
+    #[test]
+    fn should_reconcile_stale_turn_accepts_a_recorded_zero_prefix() {
+        let removed = vec![test_message("user", "u1"), test_message("assistant", "a1")];
+        let empty_revision = crate::features::sessions::transcript_revision(&[]).unwrap();
+        let mut recorded_zero =
+            stale_record_with_truncated("orig-rev", 0, Some("P1"), &empty_revision);
+        recorded_zero.kept_message_count = 0;
+        recorded_zero.removed_messages = removed.clone();
+
+        assert!(
+            should_reconcile_stale_turn(&recorded_zero, &[], 0),
+            "the truncation committed and nothing was appended: the empty transcript is evidence"
+        );
+        let rebased = vec![test_message("user", "a different first turn")];
+        assert!(
+            should_reconcile_stale_turn(&recorded_zero, &rebased, 1),
+            "a different new first turn after the recorded zero proves the truncation committed: \
+             the abandoned branch's snapshots must be invalidated"
+        );
+        // The ambiguous leg stays conservative: a new first turn whose content
+        // equals the removed original is indistinguishable from "never
+        // truncated" and skips (the planner refuses the ambiguous restore).
+        assert!(
+            !should_reconcile_stale_turn(&recorded_zero, &removed, 1),
+            "identical-content first turn is ambiguous: skip"
         );
     }
 

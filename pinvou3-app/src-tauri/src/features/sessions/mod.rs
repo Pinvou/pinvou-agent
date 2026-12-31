@@ -328,6 +328,14 @@ pub struct SessionStore {
     /// Persisted independently to `_hidden_sessions.json` without changing the
     /// SavedSession structure.
     pub(crate) hidden_sessions: Arc<RwLock<HashMap<String, String>>>,
+    /// Whether the boot-time hidden sidecar load produced a trustworthy map
+    /// (a present-and-parsed file, or a genuinely absent one). Mirrors
+    /// `pinned_sessions_loaded` for the archive-exemption fail-safe: the
+    /// sweep must tell "no archives" from "archives unknown" and refuse to
+    /// evict in the latter (PR #1025 review P1: an archive is promised to be
+    /// restorable, so an unknown hidden set must never widen the eviction
+    /// set).
+    pub(crate) hidden_sessions_loaded: Arc<std::sync::atomic::AtomicBool>,
     /// Session execution-root resolver, injected by the app composition root
     /// (lib.rs) once the AcpPool is ready — the production implementation covers
     /// both sources: codex_acp native code sessions' project bindings plus plain

@@ -772,10 +772,46 @@ impl SessionStore {
     }
 
     pub fn load_hidden_sessions(&self) {
+        let file = crate::platform::paths::sessions_root().join(HIDDEN_SESSIONS_FILE);
+        // Absent counts as loaded: the save path deletes the file exactly when
+        // the map empties, so "no file" really is "no archives". Only a file
+        // that is present and unusable leaves the boot map unknown rather than
+        // empty — see `hidden_sessions_loaded` (same discipline as
+        // `pinned_sessions_loaded` behind the retention fail-safe).
+        let absent = !file.exists();
         if let Some(hidden_sessions) =
             load_timestamped_id_map(HIDDEN_SESSIONS_FILE, "hidden_at", "load_hidden_sessions")
         {
             *self.hidden_sessions.write() = hidden_sessions;
+            self.hidden_sessions_loaded
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if absent {
+            self.hidden_sessions_loaded
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Durable archive protection for a retention sweep: the hidden sidecar is
+    /// the cross-process truth, so the sweep re-reads it instead of trusting
+    /// the map loaded at boot — an archive another process (or an earlier
+    /// archive command) persisted must still exempt the session. The
+    /// `Option`/boot-map fallback contract is byte-for-byte the
+    /// [`Self::durable_pinned_sessions`] one: `None` means the exemption set
+    /// is *unknown* and the caller must refuse to evict.
+    pub fn durable_hidden_sessions(&self) -> Option<std::collections::HashSet<String>> {
+        let file = crate::platform::paths::sessions_root().join(HIDDEN_SESSIONS_FILE);
+        let parsed = std::fs::read_to_string(&file).ok().and_then(|content| {
+            parse_timestamped_id_map(&content, "hidden_at", "load_hidden_sessions")
+        });
+        if let Some(hidden) = parsed {
+            return Some(hidden.into_keys().collect());
+        }
+        if self
+            .hidden_sessions_loaded
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Some(self.hidden_sessions.read().keys().cloned().collect());
+        }
+        None
     }
 }

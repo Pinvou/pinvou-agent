@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { dictEn } from '../src/shared/i18n/en.js';
 import { dictJa } from '../src/shared/i18n/ja.js';
 import { dictZh } from '../src/shared/i18n/zh.js';
-import { runSessionBatch, sessionRoute } from '../src/shared/session-management.js';
+import { archiveBatchNotice, runSessionBatch, sessionRoute } from '../src/shared/session-management.js';
 
 assert.equal(sessionRoute({ id: 'chat-1' }), 'chat');
 assert.equal(sessionRoute({ id: 'sched-1', scheduledRun: { id: 'run-1' } }), 'scheduled');
@@ -85,18 +85,48 @@ const batchArchiveHandler = strippedMain.slice(
 );
 assert.ok(batchArchiveHandler.includes('runSessionBatch'), 'the sliced batch handler must be the archive one');
 
-// Archived/View stays scoped to retained archives.
-assert.match(batchArchiveHandler, /if \(result\.succeeded > 0\) setArchiveToast\(true\);/);
-// The eviction notice is an independent branch: a mixed batch must not lose
-// it to the success arm. One eviction keeps the round-1 singular copy; two
-// or more report the count through the batch key.
-assert.match(
-  batchArchiveHandler,
-  /if \(result\.evicted > 0\) \{\s*setSettingsToast\(result\.evicted === 1\s*\?\s*t\.archiveRetentionRemoved\s*:\s*t\.archiveRetentionBatchRemoved\(result\.evicted\)\);\s*\}/,
-);
-// The collapsed else-if shape must not come back: it hid the eviction notice
-// whenever the success branch applied (the exact round-6 P2).
+// Archived/View stays scoped to retained archives; the settings toast is
+// decided by archiveBatchNotice (PR #1025 review P2 round 16: eviction and
+// failure counts combine into ONE toast — the previous sequential calls let
+// reportBatchFailures immediately replace the eviction notice it was just
+// set after).
+assert.match(batchArchiveHandler, /if \(notice\.archiveToast\) setArchiveToast\(true\);/);
+assert.match(batchArchiveHandler, /const notice = archiveBatchNotice\(result, t\);/);
+assert.match(batchArchiveHandler, /if \(notice\.settingsToast\) setSettingsToast\(notice\.settingsToast\);/);
+// The old sequential shapes must not come back: the eviction-then-failure
+// sequence hid the eviction whenever the batch also carried a failure, and
+// the collapsed else-if hid it whenever a session archived successfully.
 assert.doesNotMatch(batchArchiveHandler, /else if \(result\.evicted/);
+assert.doesNotMatch(batchArchiveHandler, /reportBatchFailures\(result\)/);
+
+// archiveBatchNotice: one eviction plus one failure must surface BOTH counts
+// in the same toast, with and without a retained archive; the Archived toast
+// stays scoped to retained archives and the single-count legs keep the
+// round-1/round-6 copies.
+const t = {
+  archiveRetentionRemoved: dictEn.archiveRetentionRemoved,
+  archiveRetentionBatchRemoved: dictEn.archiveRetentionBatchRemoved,
+  sessionBatchFailed: dictEn.sessionBatchFailed,
+  archiveBatchEvictedAndFailed: dictEn.archiveBatchEvictedAndFailed,
+};
+const mixedNotice = archiveBatchNotice({ succeeded: 1, failed: 1, evicted: 1 }, t);
+assert.equal(mixedNotice.archiveToast, true, 'a retained archive still lights the Archived toast');
+assert.ok(
+  mixedNotice.settingsToast.includes('1 session') && mixedNotice.settingsToast.includes('1 task operation'),
+  `eviction + failure must combine into one toast, got: ${mixedNotice.settingsToast}`,
+);
+assert.notEqual(mixedNotice.settingsToast, dictEn.archiveRetentionRemoved, 'the combined copy must not collapse into the eviction-only notice');
+const mixedNoArchive = archiveBatchNotice({ succeeded: 0, failed: 1, evicted: 1 }, t);
+assert.equal(mixedNoArchive.archiveToast, false, 'without a retained archive the Archived toast stays off');
+assert.ok(
+  mixedNoArchive.settingsToast.includes('1 task operation'),
+  'the eviction + failure toast still reports both counts without a retained archive',
+);
+const evictionOnly = archiveBatchNotice({ succeeded: 0, failed: 0, evicted: 1 }, t);
+assert.equal(evictionOnly.settingsToast, dictEn.archiveRetentionRemoved, 'a lone eviction keeps the singular copy');
+const failureOnly = archiveBatchNotice({ succeeded: 0, failed: 2, evicted: 0 }, t);
+assert.equal(failureOnly.settingsToast, dictEn.sessionBatchFailed(2), 'a lone failure keeps the batch-failure copy');
+assert.equal(archiveBatchNotice({ succeeded: 2, failed: 0, evicted: 0 }, t).settingsToast, null, 'a clean batch sets no settings toast');
 
 // The batch copy must exist in all three locales as a function (zh is the
 // parity baseline; ui_language_coverage catches a missing en/ja key, this
@@ -115,6 +145,14 @@ for (const [locale, dict, anchor] of [
   assert.ok(
     typeof dict.archiveRetentionRemoved === 'string' && dict.archiveRetentionRemoved.trim().length > 0,
     `${locale}.archiveRetentionRemoved must keep its non-empty singular copy`,
+  );
+  // PR #1025 review P2 round 16: the combined eviction+failure copy carries
+  // both counts in every locale.
+  assert.equal(typeof dict.archiveBatchEvictedAndFailed, 'function', `${locale}.archiveBatchEvictedAndFailed must be a function`);
+  const combined = dict.archiveBatchEvictedAndFailed(1, 1);
+  assert.ok(
+    combined.includes('1') && combined.length > dict.archiveRetentionRemoved.length,
+    `${locale}.archiveBatchEvictedAndFailed(1, 1) must carry both counts: ${combined}`,
   );
 }
 

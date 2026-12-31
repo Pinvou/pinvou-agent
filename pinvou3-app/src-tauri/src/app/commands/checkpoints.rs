@@ -152,13 +152,27 @@ pub async fn list_checkpoints(
     .map_err(|error| format!("读取检查点列表任务失败: {error}"))?
 }
 
+/// `checkpoint_diff` 的命令层响应：feature 层 diff + 读取时的执行根代次
+/// （PR #1025 review P2）。`rewind_to_turn` 以该代次为预览新鲜度凭证：预览
+/// 之后任何同根 turn 预约（含在回退准入等待窗口内开始并完成的 peer turn，
+/// 在途忙碌门看不见）都会推进代次并使本次回退被拒，让调用方重新拉取预览。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointDiffView {
+    #[serde(flatten)]
+    pub diff: CheckpointDiff,
+    /// Diff 读取时执行根的 turn 预约代次（执行根不可解析时为 None——
+    /// rewind 侧同样解析不到根时按无凭证处理）。
+    pub root_generation: Option<u64>,
+}
+
 #[tauri::command]
 pub async fn checkpoint_diff(
     session_id: String,
     checkpoint_id: String,
     pool: State<'_, EnginePool>,
     store: State<'_, SessionStore>,
-) -> Result<CheckpointDiff, String> {
+) -> Result<CheckpointDiffView, String> {
     let (ledger, execution) = resolve_code_session_roots(&session_id, &store)?;
     // 软忙碌门：diff 会先 add -A 写影子 index，turn 进行中会与引擎写文件及
     // create_checkpoint 抢同一 index.lock（偶发失败或抓到写了一半的中间态），
@@ -177,12 +191,20 @@ pub async fn checkpoint_diff(
         "请稍后再读取变更预览",
     )
     .await?;
+    // The generation is read AFTER the busy gates: a peer turn reserving from
+    // here on is a post-preview turn and invalidates this preview at rewind
+    // time (PR #1025 review P2).
+    let root_generation = pool.execution_root_generation(&execution);
     tauri::async_runtime::spawn_blocking(move || {
         // `false`: the webview renders only the `changes` list (RewindChip);
         // generating the unified diff here would cost a full `git diff` per
         // preview open for bytes nothing reads. The patch surface is the
         // CLI's, whose caller passes `true`.
         checkpoints::diff_checkpoint(&ledger, &execution, &checkpoint_id, false)
+            .map(|diff| CheckpointDiffView {
+                diff,
+                root_generation: Some(root_generation),
+            })
             .map_err(|error| format!("读取检查点差异失败: {error:#}"))
     })
     .await
@@ -210,8 +232,14 @@ pub struct RewindToTurnResult {
 }
 
 /// 回退计划：`conversation_only=true` 时恒为仅对话降级（绝不动代码）；否则定位
-/// turn N+1 的 Turn 快照，entries 按创建顺序升序，`find` 命中即同 turn 先创建者；
-/// 快照不存在时如实报错。
+/// turn N+1 的 Turn 快照，entries 按创建顺序升序；快照不存在时如实报错。
+///
+/// 健康账本里同一 turn 号至多一个 Turn 条目（作废是「移除条目+删 ref」，不是
+/// 打标记），两个同号条目只可能来自被中断的作废——截断已提交但条目清理被打断，
+/// 且陈旧和解的证据又无法区分「从未截断」（新旧首轮内容相同）的异常窗口。此时
+/// first-wins 会选中旧的被遗弃分支快照，恢复出与当前对话分支无关的旧工作区，
+/// 因此有歧义即拒绝（PR #1025 review P2）：不动代码、如实报错，让用户走仅回退
+/// 对话或重试（下一次和解会消除可消解的重复）。
 #[derive(Debug)]
 struct RewindPlan {
     checkpoint: Option<CheckpointMeta>,
@@ -225,16 +253,24 @@ fn resolve_rewind_plan(
 ) -> Result<RewindPlan, String> {
     // 「回退到第 N 轮」= 恢复第 N+1 轮写入之前的快照；N=0 = 恢复第 1 轮快照。
     let target_turn = keep_turns + 1;
-    let checkpoint = entries
+    let mut matches = entries
         .into_iter()
-        .find(|entry| entry.kind == CheckpointKind::Turn && entry.turn == Some(target_turn));
+        .filter(|entry| entry.kind == CheckpointKind::Turn && entry.turn == Some(target_turn));
+    let checkpoint = matches.next();
+    let ambiguous = matches.next().is_some();
     // conversation_only 优先：调用方明确仅回退对话（前端「无可用快照」变体），
     // 即便快照存在也绝不动代码——用户确认弹窗上看到的是「代码保持不变」。
+    // 仅回退对话不触碰代码，同号重复不构成恢复歧义，无需拒绝。
     if conversation_only {
         return Ok(RewindPlan {
             checkpoint: None,
             degraded: true,
         });
+    }
+    if ambiguous {
+        return Err(format!(
+            "第 {target_turn} 轮存在多个候选快照（历史作废未完成的异常状态），为避免恢复出被遗弃分支的代码已中止回退；仅回退对话请使用 conversation_only，重试一次回退通常可完成快照和解"
+        ));
     }
     match checkpoint {
         Some(checkpoint) => Ok(RewindPlan {
@@ -410,11 +446,21 @@ fn invalidate_abandoned_turn_checkpoints(
 /// 回退到第 `keep_turns` 轮末尾：恢复第 N+1 轮 checkpoint + 对话截断到第 N 轮
 /// + 回收 engine（下次发送走既有 lazy respawn + `Op::SyncSession` 用截断后的
 /// messages 重新注水）。编排顺序按设计 §4。
+///
+/// `preview_root_generation` is the per-root generation the confirmed diff
+/// preview was taken at (`checkpoint_diff` returns it; PR #1025 review P2).
+/// The restore is refused when any same-root turn was reserved between the
+/// preview and this rewind — including a peer turn that ran entirely inside
+/// the admission-wait window, which the in-flight busy check cannot see —
+/// so the caller re-opens the confirm dialog with a fresh preview instead of
+/// restoring over changes the user never saw. `None` (older callers,
+/// conversation-only) skips the check.
 #[tauri::command]
 pub async fn rewind_to_turn(
     session_id: String,
     keep_turns: u32,
     conversation_only: bool,
+    preview_root_generation: Option<u64>,
     pool: State<'_, EnginePool>,
     store: State<'_, SessionStore>,
 ) -> Result<RewindToTurnResult, String> {
@@ -446,6 +492,14 @@ pub async fn rewind_to_turn(
     let reservation = pool
         .reserve_turn(&session_id)
         .map_err(|error| format!("预约会话 turn 失败（会话忙碌？）: {error:#}"))?;
+    // Root generation granted with this reservation (PR #1025 review P2):
+    // reserve_turn advances the per-root generation, so this value pins "the
+    // root state as of our reservation". A peer turn reserving on the same
+    // root after the user's diff preview was taken (and even one that started
+    // AND finished entirely inside the admission-wait window above, which the
+    // in-flight busy check below cannot see) advances it past the preview's
+    // value and the restore is refused before any file is touched.
+    let reservation_root_generation = pool.execution_root_generation(&execution);
     // 执行根互斥：check-and-set 置位后同根会话的新 turn 预约（含 scheduled）
     // 全部被拒；另一个回退已在飞时如实拒绝（胜者优先，败者不持 Guard）。
     let _root_guard = pool.begin_execution_root_rewind(&execution)?;
@@ -492,12 +546,18 @@ pub async fn rewind_to_turn(
             // Admission is already held: use the caller-holds-lock reader so a
             // corrupt/oversized sidecar is surfaced (and quarantined under the
             // held lock) instead of self-conflicting in TryLockAndRecheck.
+            // Fail-closed on a read error (PR #1025 review P2): an unreadable
+            // backup history must not read as "empty history" — a retry after
+            // an interrupted rewind (code restored, truncation not committed)
+            // binds its Undo target through these records, and proceeding
+            // without them would bind the fresh PreRestore (the already-
+            // restored tree) and lose the original workspace target. Nothing
+            // has been mutated at this point, so refusing is free.
             let prev_records = store_snapshot
                 .rewound_turns_records_under_admission(&session_id_snapshot)
-                .unwrap_or_else(|error| {
-                    eprintln!("[checkpoints] 读取回退备份记录失败（仅和解未做）: {error:#}");
-                    Vec::new()
-                });
+                .map_err(|error| {
+                    format!("读取回退备份记录失败，已中止回退（尚未改动任何文件）: {error:#}")
+                })?;
             cleanups = checkpoints::reconcile_stale_turn_checkpoints_deferred(
                 &ledger_snapshot,
                 &prev_records,
@@ -549,6 +609,25 @@ pub async fn rewind_to_turn(
                     ));
                 }
                 let plan = resolve_rewind_plan(entries.clone(), keep_turns, conversation_only)?;
+
+                // Preview freshness gate (PR #1025 review P2): a code restore
+                // may only apply over the workspace the user actually saw.
+                // Any same-root turn reserved after the confirmed preview
+                // (peer turn, scheduled run — even one that finished inside
+                // the admission-wait window) advances the root generation
+                // past the preview's value; refuse before touching files and
+                // let the caller re-confirm a fresh preview. conversation_only
+                // never restores code, so there is nothing to invalidate.
+                if plan.checkpoint.is_some()
+                    && preview_root_generation.is_some_and(|preview_generation| {
+                        preview_generation != reservation_root_generation
+                    })
+                {
+                    return Err(
+                        "项目目录在预览之后发生了变化（例如其它会话写入了同一目录），为避免覆盖未预览到的改动已中止回退；请刷新预览后重新确认"
+                            .to_string(),
+                    );
+                }
 
                 // Backup admission precheck (review P2, orchestration order):
                 // before restoring the workspace, run the full backup admission
@@ -656,10 +735,26 @@ pub async fn rewind_to_turn(
                 let undo_commit = restored_checkpoint
                     .as_ref()
                     .map(|checkpoint| checkpoint.commit.clone());
+                // Partial-success disclosure (PR #1025 review P2): this index
+                // read runs AFTER `restore_checkpoint_preserving_deferred`
+                // has already rewritten the workspace. The error must keep
+                // the original recovery reference — the PreRestore id the
+                // restore just committed (it stays a live ledger entry) — and
+                // state plainly that files changed while the conversation did
+                // not, instead of returning a bare read error that reads as
+                // "nothing happened".
+                let undo_disclosure_id = restored_checkpoint
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.id.clone());
                 let (live_entries, workspace_matches_target) =
                     tauri::async_runtime::spawn_blocking(move || {
                         let live_entries = checkpoints::list_checkpoints(&ledger_retry_entries)
-                            .map_err(|error| format!("读取回滚检查点列表失败: {error:#}"))?;
+                            .map_err(|error| match undo_disclosure_id.as_ref() {
+                                Some(checkpoint_id) => format!(
+                                    "代码已回退（原代码保存在回滚点 {checkpoint_id}），但读取检查点索引失败: {error:#}；对话未截断。请直接重试回退以完成截断"
+                                ),
+                                None => format!("读取回滚检查点列表失败: {error:#}"),
+                            })?;
                         let matches = match (undo_commit.as_deref(), target_commit.as_deref()) {
                             (Some(undo_commit), Some(target_commit)) => {
                                 checkpoints::checkpoint_trees_match(
@@ -1100,7 +1195,7 @@ mod tests {
         }
     }
 
-    /// 「回退到第 N 轮」= 定位 turn N+1 的 Turn 快照；同 turn 取先创建者，
+    /// 「回退到第 N 轮」= 定位 turn N+1 的 Turn 快照（每 turn 恰一条）；
     /// PreRestore 快照即使 turn 对得上也不得命中。
     #[test]
     fn rewind_plan_locates_first_created_turn_checkpoint() {
@@ -1109,9 +1204,8 @@ mod tests {
             // 防御：PreRestore 不带 turn（实际数据 turn=None），即便带也不得命中。
             meta("c9-9", Some(2), CheckpointKind::PreRestore),
             meta("c2-2", Some(2), CheckpointKind::Turn),
-            meta("c3-3", Some(2), CheckpointKind::Turn),
         ];
-        // 回退到第 1 轮 = 恢复 turn 2 快照，取同 turn 先创建的 c2-2。
+        // 回退到第 1 轮 = 恢复 turn 2 快照。
         let plan = resolve_rewind_plan(entries, 1, false).expect("plan");
         assert!(!plan.degraded);
         assert_eq!(plan.checkpoint.expect("checkpoint").id, "c2-2");
@@ -1127,6 +1221,43 @@ mod tests {
         )
         .expect("plan");
         assert_eq!(plan.checkpoint.expect("checkpoint").id, "c1-1");
+    }
+
+    /// PR #1025 review P2：同 turn 号出现两条 Turn 快照 = 历史作废未完成的
+    /// 异常状态（健康账本里作废是移除条目，同号至多一条；两个同号条目意味着
+    /// 截断已提交但清理被打断，且和解证据无法区分「从未截断」——例如新首轮与
+    /// 旧首轮内容相同）。此时 first-wins 会选中旧的被遗弃分支快照，恢复出与
+    /// 当前分支无关的旧工作区，因此恢复歧义必须拒绝；仅回退对话不触碰代码，
+    /// 不构成恢复歧义，照常降级。
+    #[test]
+    fn rewind_plan_refuses_an_ambiguous_duplicate_turn_entry() {
+        let entries = || {
+            vec![
+                meta("c-old-1", Some(1), CheckpointKind::Turn),
+                meta("c-new-1", Some(1), CheckpointKind::Turn),
+            ]
+        };
+        let error = resolve_rewind_plan(entries(), 0, false).expect_err("must refuse");
+        assert!(
+            error.contains("多个候选快照"),
+            "错误需说明同号候选歧义: {error}"
+        );
+
+        // conversation_only never restores code: the duplicate stays harmless.
+        let plan = resolve_rewind_plan(entries(), 0, true).expect("degraded plan");
+        assert!(plan.degraded);
+        assert!(plan.checkpoint.is_none());
+
+        // 同号新旧两条目相邻出现同样拒绝（append 顺序不影响结论）。
+        let reversed = vec![
+            meta("c-new-1", Some(1), CheckpointKind::Turn),
+            meta("c-old-1", Some(1), CheckpointKind::Turn),
+        ];
+        let error = resolve_rewind_plan(reversed, 0, false).expect_err("must refuse");
+        assert!(
+            error.contains("多个候选快照"),
+            "错误需说明同号候选歧义: {error}"
+        );
     }
 
     /// 目标 turn 快照不存在：conversation_only=true 降级为仅对话回退并标记

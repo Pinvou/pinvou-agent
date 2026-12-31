@@ -182,7 +182,10 @@ fn reopen_store(store: &SessionStore) -> Result<SessionStore> {
     reopened.load_ask_on_guardrail_overrides();
     {
         let _mutation = reopened.scheduled_mutation.lock();
-        reopened.enforce_session_retention_locked()?;
+        let (_outcome, _evicted, enforce_error) = reopened.enforce_session_retention_locked();
+        if let Some(error) = enforce_error {
+            return Err(error);
+        }
     }
     reopened.purge_all_scheduled_side_maps();
     Ok(reopened)
@@ -2953,9 +2956,11 @@ fn orphan_transcript_does_not_consume_live_scheduled_retention_budget() {
     store
         .save_session_atomic(&orphan)
         .expect("persist orphan transcript");
-    store
-        .enforce_session_retention_locked()
-        .expect("enforce retention");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+    assert!(
+        enforce_error.is_none(),
+        "enforce retention: {enforce_error:?}"
+    );
 
     assert_eq!(store.scheduled_profiles.read().len(), MAX_SESSIONS_PER_KIND);
     assert!(
@@ -3392,9 +3397,8 @@ fn retention_notifies_hook_when_record_commit_precedes_cleanup_error() {
         .inject_post_record_delete_fault(oldest_id, ErrorKind::PermissionDenied)
         .expect("inject post-record cleanup error");
 
-    let error = store
-        .enforce_session_retention_locked()
-        .expect_err("retention must preserve cleanup error");
+    let (_outcome, _evicted, sweep_error) = store.enforce_session_retention_locked();
+    let error = sweep_error.expect("retention must preserve cleanup error");
 
     assert_eq!(
         error
@@ -6855,15 +6859,21 @@ fn rewound_sidecar_stays_readable_by_older_readers() {
         "the newly rewritten record must carry keptMessageCount (kept prefix = user1 + assistant1)"
     );
     let raw: serde_json::Value = serde_json::from_slice(&bytes).expect("raw sidecar json");
+    // PR #1025 review P2: the rewrite must keep legacy records COMPACT — the
+    // optional fields stay ABSENT on disk (they deserialize back to the same
+    // defaults). Re-adding `keptMessageCount: 0` (+ the other defaults) to
+    // every surviving legacy record on each pretty rewrite used to push
+    // near-budget maps past the bounded read allowance, and the next read
+    // quarantined the entire map — every unrelated Undo record unreadable.
     assert_eq!(
-        raw[id_a.as_str()][0]["keptMessageCount"].as_u64(),
-        Some(0),
-        "a legacy record rewritten by this build preserves its unknown prefix as 0"
+        raw[id_a.as_str()][0].get("keptMessageCount"),
+        None,
+        "a legacy record rewritten by this build stays compact (no re-added default fields)"
     );
     assert_eq!(
         raw[id_b.as_str()][0]["keptMessageCount"].as_u64(),
         Some(2),
-        "the camelCase field is what older-compatible readers see on disk"
+        "the camelCase field is what older-compatible readers see on disk for new records"
     );
 }
 
@@ -7710,9 +7720,12 @@ fn retention_reclaims_an_unreadable_orphan_aux_by_filename_identity() {
     std::fs::write(&aux_path, b"{ not json").expect("corrupt the orphan record");
     store.invalidate_list_cache();
 
-    store
-        .enforce_session_retention_locked()
-        .expect("enforce retention");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+
+    assert!(
+        enforce_error.is_none(),
+        "enforce retention: {enforce_error:?}"
+    );
 
     assert!(
         !aux_path.exists(),
@@ -8123,9 +8136,11 @@ fn get_or_create_never_overwrites_a_permanently_corrupt_record() {
     // The retention sweep (also the boot sweep) never reclaims it: the
     // orphan probe keys on the main record's presence, not on the aux
     // record's readability.
-    store
-        .enforce_session_retention_locked()
-        .expect("enforce retention");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+    assert!(
+        enforce_error.is_none(),
+        "enforce retention: {enforce_error:?}"
+    );
     assert!(
         record.is_file(),
         "no maintenance pass may delete the corrupt record (round-30 B4)"
@@ -8270,9 +8285,12 @@ fn retention_evicts_main_session_together_with_its_aux() {
             .expect("seed peer session");
     }
 
-    store
-        .enforce_session_retention_locked()
-        .expect("enforce retention");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+
+    assert!(
+        enforce_error.is_none(),
+        "enforce retention: {enforce_error:?}"
+    );
 
     assert!(
         store.load(main_id).is_err(),
@@ -8314,9 +8332,12 @@ fn aux_sessions_do_not_consume_chat_retention_budget() {
         pairs.push((main_id, aux.id));
     }
 
-    store
-        .enforce_session_retention_locked()
-        .expect("enforce retention");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+
+    assert!(
+        enforce_error.is_none(),
+        "enforce retention: {enforce_error:?}"
+    );
 
     assert_eq!(
         store.list().expect("chat list").len(),
@@ -8384,9 +8405,12 @@ fn retention_aux_activity_protects_main_session_from_eviction() {
             .expect("seed peer session");
     }
 
-    store
-        .enforce_session_retention_locked()
-        .expect("enforce retention");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+
+    assert!(
+        enforce_error.is_none(),
+        "enforce retention: {enforce_error:?}"
+    );
 
     assert!(
         store.load(main_id).is_ok(),
@@ -8464,9 +8488,12 @@ fn retention_aux_freshness_survives_a_listing_parse_blind_spot() {
             .expect("seed peer session");
     }
 
-    store
-        .enforce_session_retention_locked()
-        .expect("enforce retention");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+
+    assert!(
+        enforce_error.is_none(),
+        "enforce retention: {enforce_error:?}"
+    );
 
     assert!(
         store.load(main_id).is_ok(),
@@ -8524,9 +8551,8 @@ fn retention_eviction_aborts_the_pair_when_the_aux_delete_fails() {
         .inject_pre_record_delete_fault(&aux.id, ErrorKind::PermissionDenied)
         .expect("fail the aux record deletion before it commits");
 
-    let error = store
-        .enforce_session_retention_locked()
-        .expect_err("the failed aux delete must surface from the sweep");
+    let (_outcome, _evicted, sweep_error) = store.enforce_session_retention_locked();
+    let error = sweep_error.expect("the failed aux delete must surface from the sweep");
 
     assert!(
         format!("{error:#}").contains("aux record"),
@@ -8577,9 +8603,12 @@ fn retention_reclaims_orphan_aux_with_dead_parent() {
     std::fs::remove_file(&main_record).expect("remove main record out of band");
     store.invalidate_list_cache();
 
-    store
-        .enforce_session_retention_locked()
-        .expect("enforce retention");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+
+    assert!(
+        enforce_error.is_none(),
+        "enforce retention: {enforce_error:?}"
+    );
 
     assert!(
         store.load(&aux.id).is_err(),
@@ -8626,9 +8655,12 @@ fn retention_keeps_orphan_aux_when_main_record_stat_faults() {
         .expect("self-referential symlink: stat fails ELOOP");
     store.invalidate_list_cache();
 
-    store
-        .enforce_session_retention_locked()
-        .expect("the sweep completes under the fault");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+
+    assert!(
+        enforce_error.is_none(),
+        "the sweep completes under the fault: {enforce_error:?}"
+    );
     store
         .load(&aux.id)
         .expect("the aux transcript must survive a transient main-record stat fault");
@@ -8744,9 +8776,12 @@ fn retention_cascade_covers_aux_records_the_listing_drops() {
         "fixture: the fail-closed probe must still see the faulted record"
     );
 
-    store
-        .enforce_session_retention_locked()
-        .expect("enforce retention");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+
+    assert!(
+        enforce_error.is_none(),
+        "enforce retention: {enforce_error:?}"
+    );
 
     assert!(
         store.load(main_id).is_err(),
@@ -11552,9 +11587,12 @@ fn retention_rechecks_a_pin_that_lands_mid_sweep() {
         }
     }));
 
-    store
-        .enforce_session_retention_locked()
-        .expect("sweep must succeed");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+
+    assert!(
+        enforce_error.is_none(),
+        "sweep must succeed: {enforce_error:?}"
+    );
 
     assert!(
         store.load(&victims[0]).is_err(),
@@ -11639,9 +11677,12 @@ fn retention_pin_seen_by_an_earlier_reread_survives_a_later_pin_file_fault() {
         }
     }));
 
-    store
-        .enforce_session_retention_locked()
-        .expect("sweep must succeed");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+
+    assert!(
+        enforce_error.is_none(),
+        "sweep must succeed: {enforce_error:?}"
+    );
 
     assert!(
         store.load(&victims[1]).is_ok(),
@@ -11693,9 +11734,11 @@ fn retention_purge_removes_durable_mode_entries_written_after_boot() {
     std::fs::write(&mode_file, payload.to_string()).expect("write ghost mode entry");
 
     store.invalidate_list_cache();
-    store
-        .enforce_session_retention_locked()
-        .expect("sweep must succeed");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+    assert!(
+        enforce_error.is_none(),
+        "sweep must succeed: {enforce_error:?}"
+    );
     assert!(
         store.load("modeghost-victim").is_err(),
         "the victim session itself must be evicted"
@@ -12895,8 +12938,11 @@ fn visibility_change_reconcile_evicts_the_oldest_record_at_the_cap() {
         "only the protagonist takes the eviction (filler#0 was already gone)"
     );
 
-    // GUI archive sequence on a fresh pinned oldest record: archive clears
-    // the pin, then the fresh-metadata reconcile evicts it as well.
+    // GUI archive sequence on a fresh pinned oldest record: the archive is
+    // EXEMPT from the reconciliation (PR #1025 review P1) — the confirm
+    // dialog and all three locales promise the conversation "stays saved and
+    // can be restored", so the sweep must never destroy the record the
+    // archive just promised to keep, even at the cap.
     let archived_oldest = store
         .create_new("/archived-oldest".into(), None, std::env::temp_dir())
         .expect("create archive protagonist");
@@ -12911,8 +12957,172 @@ fn visibility_change_reconcile_evicts_the_oldest_record_at_the_cap() {
     store.set_hidden(&archived_id, true).expect("archive");
     store.reconcile_retention_with_fresh_metadata("archive");
     assert!(
-        store.durable_session_record_is_absent(&archived_id),
-        "the just-archived oldest record must be evicted by the GUI reconciliation"
+        !store.durable_session_record_is_absent(&archived_id),
+        "the just-archived oldest record must survive the GUI reconciliation: \
+         the archive promise keeps it restorable"
+    );
+}
+
+/// Archived sessions are exempt from retention eviction and the cap (PR #1025
+/// review P1): a bulk archive of the two oldest records over a full-cap
+/// population must keep BOTH archives on disk — the archived list's only
+/// removal is its own explicit destructive-confirm delete — and let the next
+/// over-cap sweep take the oldest NON-archived record instead. Under the
+/// previous rule (archived records stayed eviction candidates) the first
+/// archived record was the oldest survivor and was destroyed by the sweep
+/// while the archive toast promised restoration.
+#[test]
+fn archive_exempts_archived_records_from_retention_even_in_bulk() {
+    let (store, _g) = isolated_store();
+    let rewrite_updated_at = |store: &SessionStore, id: &str, age_minutes: i64| {
+        let path = store.manager.sessions_dir().join(format!("{id}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["metadata"]["updated_at"] = serde_json::json!(
+            (chrono::Utc::now() - chrono::Duration::minutes(age_minutes)).to_rfc3339()
+        );
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    let record_path = |id: &str| store.manager.sessions_dir().join(format!("{id}.json"));
+
+    // Same population shape as
+    // `visibility_change_reconcile_evicts_the_oldest_record_at_the_cap`.
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = store
+            .create_new("test-model".into(), None, std::env::temp_dir())
+            .expect("create filler");
+        filler_ids.push(session.metadata.id);
+    }
+    for (index, id) in filler_ids.iter().enumerate() {
+        rewrite_updated_at(&store, id, 600 - index as i64);
+    }
+    store.list_sessions_cached().expect("refill the cache");
+    // The 501st create pushes the sweep over the cap: filler#0 (the oldest)
+    // is evicted and the protagonist takes its slot as the newest record.
+    let protagonist = store
+        .create_new("/protagonist".into(), None, std::env::temp_dir())
+        .expect("create protagonist");
+    let protagonist_id = protagonist.metadata.id;
+    assert!(
+        !record_path(&filler_ids[0]).exists(),
+        "fixture setup: the over-cap create evicts the oldest filler"
+    );
+
+    // Bulk archive: the two oldest surviving records are archived together
+    // (the chat manager's multi-select archive path).
+    let archived_a = filler_ids[1].clone();
+    let archived_b = filler_ids[2].clone();
+    store.set_hidden(&archived_a, true).expect("archive a");
+    store.set_hidden(&archived_b, true).expect("archive b");
+
+    // Push the counted population back over the cap with fresh records: the
+    // sweep must take the oldest NON-archived record and never touch the
+    // archives.
+    let mut extra_ids = Vec::new();
+    for index in 0..3 {
+        let session = store
+            .create_new("test-model".into(), None, std::env::temp_dir())
+            .expect("create extra");
+        rewrite_updated_at(&store, &session.metadata.id, 50 - index);
+        extra_ids.push(session.metadata.id);
+    }
+    store.list_sessions_cached().expect("refill the cache");
+    store.reconcile_retention_with_fresh_metadata("bulk archive pressure");
+    assert!(
+        !store.durable_session_record_is_absent(&protagonist_id),
+        "fixture invariant: the protagonist stays"
+    );
+
+    assert!(
+        !store.durable_session_record_is_absent(&archived_a)
+            && !store.durable_session_record_is_absent(&archived_b),
+        "archived records are exempt from eviction in bulk too"
+    );
+    assert!(
+        store.durable_session_record_is_absent(&filler_ids[3]),
+        "the over-cap pressure took the oldest NON-archived record instead"
+    );
+    assert!(
+        extra_ids
+            .iter()
+            .all(|id| !store.durable_session_record_is_absent(id)),
+        "the newest records are untouched"
+    );
+}
+
+/// The retention sweep must publish the ids it committed even when the sweep
+/// then FAILS on a later leg (PR #1025 review P2): an unpin that evicts B and
+/// then hits a scheduled-profile cleanup fault must still hand B's id back so
+/// the command layer can emit `session:deleted` for B's open view. The
+/// previous `Result` shape collapsed committed ids into the error arm and the
+/// callers notified nobody.
+#[test]
+fn reconcile_reports_committed_evictions_even_when_the_sweep_errors() {
+    use std::io::ErrorKind;
+    let (store, _g) = isolated_store();
+    let rewrite_updated_at = |store: &SessionStore, id: &str, age_minutes: i64| {
+        let path = store.manager.sessions_dir().join(format!("{id}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["metadata"]["updated_at"] = serde_json::json!(
+            (chrono::Utc::now() - chrono::Duration::minutes(age_minutes)).to_rfc3339()
+        );
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    let record_path =
+        |store: &SessionStore, id: &str| store.manager.sessions_dir().join(format!("{id}.json"));
+
+    // Same population fixture as
+    // `visibility_change_reconcile_evicts_the_oldest_record_at_the_cap`:
+    // the protagonist becomes the OLDEST record, pinned, with the cap
+    // refilled — unpinning it hands the sweep its eviction.
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = store
+            .create_new("test-model".into(), None, std::env::temp_dir())
+            .expect("create filler");
+        filler_ids.push(session.metadata.id);
+    }
+    for (index, id) in filler_ids.iter().enumerate() {
+        rewrite_updated_at(&store, id, 600 - index as i64);
+    }
+    store.list_sessions_cached().expect("refill the cache");
+    let protagonist = store
+        .create_new("/protagonist".into(), None, std::env::temp_dir())
+        .expect("create protagonist");
+    let protagonist_id = protagonist.metadata.id.clone();
+    store.set_pinned(&protagonist_id, true).expect("pin");
+    store
+        .create_new("test-model".into(), None, std::env::temp_dir())
+        .expect("create the refill record");
+    rewrite_updated_at(&store, &protagonist_id, 900);
+
+    // A scheduled run whose transcript record is gone (stale profile) and
+    // whose runtime-dir cleanup is fault-injected to fail: the sweep's
+    // scheduled reconciliation errors AFTER the chat eviction commits.
+    // Injected last so no intervening create-time sweep consumes it.
+    let scheduled = store
+        .create_scheduled_run(scheduled_profile("task-fault"))
+        .expect("create scheduled run");
+    let scheduled_id = scheduled.metadata.id.clone();
+    std::fs::remove_file(record_path(&store, &scheduled_id))
+        .expect("make the scheduled profile stale");
+    super::retention::SCHEDULED_RUNTIME_DELETE_FAULTS
+        .lock()
+        .insert(scheduled_id.clone(), ErrorKind::PermissionDenied);
+
+    store.set_pinned(&protagonist_id, false).expect("unpin");
+    let evicted = store.reconcile_retention_with_fresh_metadata("unpin");
+
+    assert!(
+        evicted.contains(&protagonist_id),
+        "the sweep must publish its committed evictions alongside the later \
+         scheduled-cleanup failure; got {evicted:?}"
+    );
+    assert!(
+        store.durable_session_record_is_absent(&protagonist_id),
+        "the eviction itself committed"
     );
 }
 
@@ -13159,9 +13369,11 @@ fn retention_deletions_skip_while_rewind_admission_is_held() {
         !store.durable_session_record_is_absent(aux_id),
         "sweep must skip deletions while rewind admission is held"
     );
-    store
-        .enforce_session_retention_locked()
-        .expect("non-blocking skip still returns Ok");
+    let (_outcome, _evicted, enforce_error) = store.enforce_session_retention_locked();
+    assert!(
+        enforce_error.is_none(),
+        "non-blocking skip still returns Ok: {enforce_error:?}"
+    );
     assert!(
         !store.durable_session_record_is_absent(aux_id),
         "direct enforce_session_retention_locked must also skip without deleting"
@@ -13254,9 +13466,8 @@ fn retention_lock_error_skips_deletions_and_still_reconciles_profiles() {
     }
     std::fs::create_dir_all(&lock_path).expect("plant a directory at the lock path");
 
-    let error = store
-        .enforce_session_retention_locked()
-        .expect_err("an unusable lock path must surface as Err, not silently Ok");
+    let (_outcome, _evicted, sweep_error) = store.enforce_session_retention_locked();
+    let error = sweep_error.expect("an unusable lock path must surface as Err, not silently Ok");
     std::fs::remove_dir_all(&lock_path).expect("remove the lock-path directory");
     assert!(
         format!("{error:#}").contains("rewind admission lock"),

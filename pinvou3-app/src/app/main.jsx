@@ -46,7 +46,7 @@ const ManageProjectFoldersDialog = lazy(() =>
 const SessionWorkspaceDialog = lazy(() =>
   import('../features/projects/SessionWorkspaceDialog.jsx').then(m => ({ default: m.SessionWorkspaceDialog })));
 import { classifyRebindError, mergeRebindCarryoverIds } from '../features/projects/rebindErrors.js';
-import { runSessionBatch } from '../shared/session-management.js';
+import { archiveBatchNotice, runSessionBatch } from '../shared/session-management.js';
 import { filterSessionsByTab, groupSessionsByLocalDate, sessionListComparator } from '../shared/session-list-pipeline.js';
 import { can, isWeb } from '../shared/platform.js';
 import { installGlobalMarkdownRenderer } from '../shared/markdown-renderer.js';
@@ -868,6 +868,13 @@ const App = () => {
       const [codexWaitingInputBySession, setCodexWaitingInputBySession] = useState({});
       // 全局事件监听器按 id 判断是否为代码会话（监听器注册一次，不能闭包旧列表）。
       const codexSessionIdsRef = useRef(new Set());
+      // PR #1025 review P2: 事件路径（保留策略淘汰、远端删除等不经
+      // handleDeleteSession 的删除）需要知道「当前激活代码会话」才能清掉
+      // 失效选中。latest-ref render-time mirror（同 activeChatRef 的官方
+      // 逃生舱模式）：事件回调读到最新选中，不会覆盖在途期间的新选中；
+      // updateActiveCodexSession 内的同步写入覆盖同 tick 内的即时切换。
+      const codexActiveIdRef = useRef(activeCodexId);
+      codexActiveIdRef.current = activeCodexId;
       // 进入设置前的页面（openSettingsSection 记录），关闭设置时原路返回。
       const settingsReturnViewRef = useRef(null);
       useEffect(() => {
@@ -885,6 +892,7 @@ const App = () => {
       }, [codexAcpSupported]);
       const updateActiveCodexSession = useCallback((id) => {
         const next = id || null;
+        codexActiveIdRef.current = next;
         setActiveCodexId(next);
         try {
           if (next) localStorage.setItem('pinvou_codex_active_session', next);
@@ -922,8 +930,17 @@ const App = () => {
           if (disposed) unlisten();
           else unlisteners.push(unlisten);
         }).catch(() => {});
-        tauriEvents.listen('session:deleted', () => {
-          if (!disposed) refreshCodexSessions().catch(() => {});
+        tauriEvents.listen('session:deleted', (message) => {
+          if (disposed) return;
+          // PR #1025 review P2: 删除事件必须清掉指向被删会话的代码会话选中，
+          // 否则保留策略淘汰 / 远端删除后 activeCodexId 与 localStorage 的
+          // 持久选中仍指向已删除的会话。按 ref 比对当前激活 id，只清理被删
+          // 的那一个，不覆盖事件在途期间用户做出的新选中。
+          const deletedId = message && message.payload && message.payload.id;
+          if (typeof deletedId === 'string' && deletedId === codexActiveIdRef.current) {
+            updateActiveCodexSession(null);
+          }
+          refreshCodexSessions().catch(() => {});
         }).then(unlisten => {
           if (disposed) unlisten();
           else unlisteners.push(unlisten);
@@ -971,7 +988,7 @@ const App = () => {
           disposed = true;
           unlisteners.forEach(unlisten => { unlisten(); });
         };
-      }, [codexAcpSupported, refreshCodexSessions]);
+      }, [codexAcpSupported, refreshCodexSessions, updateActiveCodexSession]);
       // 供全局事件监听器读取最新视图状态（监听器只注册一次，不能闭包旧值）。
       // latest-ref render-time mirror: event callbacks (fired post-commit) read the latest value, an officially
       // sanctioned React escape hatch; writing back via an effect would introduce a brief stale-value window around commit.
@@ -3276,20 +3293,16 @@ const App = () => {
         }
         // Archived/View stays scoped to retained archives: the batch lights
         // it only when at least one archive survived retention.
-        if (result.succeeded > 0) setArchiveToast(true);
-        // PR #1025 review P2 (round 6): the eviction notice is independent
-        // of the Archived toast — the previous else-if suppressed it
-        // whenever any session archived successfully, so a mixed batch
-        // silently dropped its retention-removed results. A multi-eviction
-        // batch reports the count; the singular leg keeps the round-1
-        // eviction-only copy identical to the single-session archive
-        // retention notice.
-        if (result.evicted > 0) {
-          setSettingsToast(result.evicted === 1
-            ? t.archiveRetentionRemoved
-            : t.archiveRetentionBatchRemoved(result.evicted));
-        }
-        reportBatchFailures(result);
+        // PR #1025 review P2 (round 16): eviction and failure counts are
+        // combined into ONE settings toast via archiveBatchNotice — the
+        // previous sequence let reportBatchFailures immediately replace the
+        // eviction notice it had just been set after, hiding the eviction
+        // whenever a mixed batch also carried a failure. One eviction plus
+        // one failure reports both counts together, with and without a
+        // retained archive.
+        const notice = archiveBatchNotice(result, t);
+        if (notice.archiveToast) setArchiveToast(true);
+        if (notice.settingsToast) setSettingsToast(notice.settingsToast);
         return result;
       }
 

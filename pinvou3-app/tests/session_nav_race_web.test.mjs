@@ -1066,3 +1066,24 @@ test('web archiveSession（非列表会话）：confirmed eviction 事件先于 
   assert.equal(rt.view().activeSessionId, null, '已删除会话不得留下幽灵 activeSessionId');
   assert.equal(rt.view().sessions.length, 0);
 });
+
+// ── PR #1025 review P2 (round 16): 在途导航删除证据跨 FIFO 淘汰存活 ─────────
+// 与 tauri 桥（session_nav_race.test.mjs）同一共享登记表；这里锁 web 桥的
+// 接线：switchToSessionInternal 注册/释放 + session:deleted 镜像进 pending
+// 登记，目标被 128 个无关删除挤出 FIFO 后结算仍拦截。
+test('Web: 在途导航目标被删且标记被 128 个后续删除挤出 FIFO → 结算仍拦截', { timeout: 3000 }, async () => {
+  const rt = bootWebBridge();
+  let releaseLoad;
+  const hang = new Promise(resolve => { releaseLoad = resolve; });
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => (
+    id === 'chat-doomed' ? hang : savedWithParentTurn(id)
+  ));
+  const pending = rt.sessions.switchToSession('chat-doomed');
+  await Promise.resolve();
+  rt.emit('session:deleted', { id: 'chat-doomed' });
+  for (let index = 0; index < 128; index++) {
+    rt.emit('session:deleted', { id: `chat-bulk-${index}` });
+  }
+  releaseLoad(savedWithParentTurn('chat-doomed'));
+  assert.equal(await pending, false, 'FIFO 淘汰不得让已删目标在结算时被重新接受');
+});
