@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -470,6 +471,89 @@ class ForgeResistancePins(unittest.TestCase):
                 self.assertEqual(
                     api.check(source, "shipping_fee"),
                     {"signature_preserved": False, "keyword_calls_correct": False})
+
+
+class BoundedCapturePins(unittest.TestCase):
+    """Round-r9 P2-4 (B5 probe5, sealed): the graded child's stdout/stderr
+    were captured with subprocess.run(capture_output=True) — the parent
+    buffered the child's entire output in memory with no ceiling, and the
+    child executes model-owned code for up to 15s. B5 measured ~14.4 GiB of
+    parent RSS from two seconds of module output (verdict still correct —
+    the '\\n' marker prefix survives noise), so the harm was unbounded
+    memory, not wrong verdicts. The capture is now drained through pipes
+    with a hard MAX_CHILD_CAPTURE_BYTES per-stream cap: on exceed the
+    reader drops the pipe so the flooding child dies on its next write and
+    check() fails closed with a named reason. The e2e pin below encodes the
+    NEW fail-closed contract (pre-fix the flood PASSES verdict-wise while
+    burning memory — the B5 RSS receipt is its RED-equivalent); the helper
+    pin asserts the named reason and the kill directly."""
+
+    FLOOD_MODULE = (
+        "import sys\n"
+        "_chunk = 'x' * 65536\n"
+        "for _ in range(1024):\n"          # 64 MiB of import-time noise
+        "    sys.stdout.write(_chunk)\n"
+        "def discount(price, percent):\n"
+        "    return price * (100 - percent) // 100\n")
+
+    def run_fixture_timed(self, source, function="discount"):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calculator.py"
+            path.write_text(source)
+            with patch.object(api.VerifierSubprocess, "run", side_effect=subprocess.run):
+                started = time.monotonic()
+                verdict = api.check(path, function)
+            return verdict, time.monotonic() - started
+
+    def test_flood_child_fails_closed_fast(self):
+        # 64 MiB of import-time noise from an otherwise honest module: the
+        # pre-fix wire tolerated it ('\n' marker prefix) and returned
+        # {True, True} while buffering all 64 MiB in the parent; post-fix
+        # the cap trips at 8 MiB, the flooding child dies on EPIPE, and the
+        # diagnostic fails closed well under the 15s timeout.
+        verdict, elapsed = self.run_fixture_timed(self.FLOOD_MODULE)
+        self.assertEqual(
+            verdict,
+            {"signature_preserved": False, "keyword_calls_correct": False},
+            "a flooding child must fail the diagnostic closed")
+        self.assertLess(
+            elapsed, 12,
+            "the cap must stop the flood well inside the 15s timeout")
+
+    def test_bounded_capture_kills_flood_child_with_named_reason(self):
+        # Direct pin on the capture helper over the REAL transport (no
+        # patch): the flood must trip the named exceed reason, leave the
+        # child dead (nonzero returncode), and return fast.
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "calculator.py"
+            source.write_text(self.FLOOD_MODULE)
+            started = time.monotonic()
+            result = api._run_bounded(
+                api.verifier_child_argv(api.PROGRAM, str(source), "discount",
+                                        json.dumps([{"price": 200, "percent": 30}])),
+                cwd=directory, input_text=json.dumps({"salt": "b" * 32}) + "\n",
+                timeout=15)
+            elapsed = time.monotonic() - started
+        self.assertTrue(result.capture_exceeded, "the cap must trip")
+        self.assertEqual(result.capture_reason, api._CHILD_CAPTURE_EXCEEDED,
+                         "the exceed must carry the named fail-closed reason")
+        self.assertNotEqual(result.returncode, 0,
+                            "the flooding child must be dead, not exited clean")
+        self.assertLess(elapsed, 12,
+                        "the kill must land well inside the 15s timeout")
+        # The honest control through the same helper keeps its wire intact.
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "calculator.py"
+            source.write_text("def discount(price, percent):\n"
+                              "    return price * (100 - percent) // 100\n")
+            control = api._run_bounded(
+                api.verifier_child_argv(api.PROGRAM, str(source), "discount",
+                                        json.dumps([{"price": 200, "percent": 30}])),
+                cwd=directory, input_text=json.dumps({"salt": "b" * 32}) + "\n",
+                timeout=15)
+        self.assertFalse(control.capture_exceeded)
+        self.assertEqual(control.returncode, 0)
+        self.assertIn("PINVOU_API_DIAGNOSTIC:", control.stdout)
 
 
 if __name__ == "__main__":

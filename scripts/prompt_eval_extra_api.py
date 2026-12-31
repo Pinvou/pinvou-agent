@@ -3,17 +3,33 @@
 import ast
 import copy
 import json
+import locale
+import os
 from pathlib import Path
 import random
 import secrets
 import subprocess
 import sys
+import threading
+from types import SimpleNamespace
 
 from prompt_eval_sandbox import (VerifierSubprocess, safe_exists, safe_is_symlink,
                                  trial_file_bytes, verifier_child_argv)
 
 
 MARKER = "PINVOU_API_DIAGNOSTIC:"
+# Round-r9 P2-4 (B5 probe5: ~14.4 GiB of parent RSS from two seconds of
+# module output): subprocess.run(capture_output=True) buffered the graded
+# child's entire stdout/stderr in parent memory with no ceiling, so hostile
+# or merely bugged model code could OOM the controller before the timeout
+# kills the child — a crash before a receipt append re-spends real model
+# calls on resume. The capture is now drained by reader threads and
+# hard-capped at this many bytes PER STREAM, mirroring the trusted-size
+# posture of MAX_TRIAL_FILE_BYTES for model-writable files; on exceed the
+# reader drops its pipe end so the flooding child dies on its next write,
+# and check() fails the diagnostic closed with the named reason below.
+MAX_CHILD_CAPTURE_BYTES = 8 * 1024 * 1024
+_CHILD_CAPTURE_EXCEEDED = "child_output_exceeded_capture_cap"
 PROGRAM = r'''
 import sys
 # Shadow-import hygiene (see sandbox.verifier_child_flags): the model-owned
@@ -309,6 +325,104 @@ def _contained_regular(source, root):
     return True
 
 
+def _run_bounded(argv, *, cwd, input_text, timeout):
+    """VerifierSubprocess.run with a hard per-stream capture cap.
+
+    capture_output=True buffers the graded child's entire stdout/stderr in
+    parent memory, and the child executes model-owned code for up to
+    ``timeout`` seconds — B5 measured ~14.4 GiB of parent RSS from two
+    seconds of module output, enough to OOM the controller before the
+    timeout can kill the child (round-r9 P2-4). Instead of an unbounded
+    buffer, the child's streams are real pipes drained by reader threads
+    that keep at most MAX_CHILD_CAPTURE_BYTES per stream; on exceed a
+    reader closes its end so the flooding child fails on its next write
+    (EPIPE / BrokenPipeError) and run() returns well inside the timeout
+    instead of buffering GiBs.
+
+    Everything else keeps the previous semantics: the sandboxed routing and
+    environment of VerifierSubprocess.run, the wall-clock ``timeout``
+    (TimeoutExpired still raises), the returncode, and every spawn fault
+    (OSError, RuntimeError, subprocess.SubprocessError) propagates
+    unchanged. In production run() leaves ``result.stdout`` empty because
+    the streams are parent-held pipe fds rather than PIPE; fault-injection
+    test doubles that do return a captured stdout keep theirs. The drained
+    bytes decode with the same preferred-encoding/replace pairing that
+    ``text=True, errors="replace"`` used before the cap existed.
+
+    Returns a namespace with ``returncode``, ``stdout``, ``stderr``,
+    ``capture_exceeded`` and ``capture_reason`` (the named
+    _CHILD_CAPTURE_EXCEEDED reason when the cap tripped, else None)."""
+    stdout_read, stdout_write = os.pipe()
+    stderr_read, stderr_write = os.pipe()
+    exceeded = threading.Event()
+    captured = {}
+
+    def _drain(read_fd, stream):
+        chunks = bytearray()
+        try:
+            while True:
+                chunk = os.read(read_fd, 65536)
+                if not chunk:
+                    break
+                if len(chunks) + len(chunk) > MAX_CHILD_CAPTURE_BYTES:
+                    # Fail closed: drop the read end so the flooding child
+                    # dies on its next write instead of streaming unbounded
+                    # bytes, and remember the named reason.
+                    exceeded.set()
+                    break
+                chunks += chunk
+        finally:
+            os.close(read_fd)
+        captured[stream] = bytes(chunks)
+
+    threads = []
+    writes_open = True
+    try:
+        for read_fd, stream in ((stdout_read, "stdout"), (stderr_read, "stderr")):
+            try:
+                thread = threading.Thread(target=_drain, args=(read_fd, stream),
+                                          daemon=True)
+                thread.start()
+            except BaseException:
+                os.close(read_fd)  # no started reader owns this end
+                raise
+            threads.append(thread)
+        try:
+            result = VerifierSubprocess.run(
+                argv, cwd=cwd, input=input_text,
+                stdout=stdout_write, stderr=stderr_write,
+                text=True, errors="replace", timeout=timeout)
+        finally:
+            writes_open = False
+            # Close the parent's copies of the write ends so the readers see
+            # EOF even when run() raised (timeout kill / spawn fault).
+            os.close(stdout_write)
+            os.close(stderr_write)
+            for thread in threads:
+                thread.join(timeout=5)
+    except BaseException:
+        if writes_open:
+            # A reader already started would otherwise wait forever on a
+            # write end this failure path never closed.
+            for write_fd in (stdout_write, stderr_write):
+                try:
+                    os.close(write_fd)
+                except OSError:
+                    pass
+        raise
+    encoding = locale.getpreferredencoding(False)
+    stdout_text = captured.get("stdout", b"").decode(encoding, "replace")
+    if getattr(result, "stdout", None) is not None:
+        # A fault-injection test double returned its own captured stdout;
+        # production leaves it None because the pipes above own the capture.
+        stdout_text = result.stdout
+    return SimpleNamespace(
+        returncode=result.returncode, stdout=stdout_text,
+        stderr=captured.get("stderr", b"").decode(encoding, "replace"),
+        capture_exceeded=exceeded.is_set(),
+        capture_reason=_CHILD_CAPTURE_EXCEEDED if exceeded.is_set() else None)
+
+
 def check(source, function, root=None):
     """Check original parameter kinds/names/defaults and keyword-call behavior.
 
@@ -325,7 +439,10 @@ def check(source, function, root=None):
     the score with such a report (the frozen primary record stays untouched)
     and that the parent still reconciles every reported actual against its
     own reference values. A module that exits early or omits calls fails
-    both flags regardless. The runtime signature claim is additionally
+    both flags regardless. The child's captured stdout/stderr are drained
+    through capped pipes: output beyond MAX_CHILD_CAPTURE_BYTES per stream
+    breaks the pipe, kills the flooding child, and fails the diagnostic
+    closed (round-r9 P2-4). The runtime signature claim is additionally
     cross-checked against the source AST, which the module process cannot
     rewrite: post-def rebinding of the graded name, and import-time-
     executable post-def mentions of it (references merely nested in helper
@@ -354,11 +471,10 @@ def check(source, function, root=None):
     calls = _build_calls(function, random.Random())
     salt = secrets.token_hex(16)
     try:
-        result = VerifierSubprocess.run(
+        result = _run_bounded(
             verifier_child_argv(PROGRAM, str(source), function,
                                 json.dumps(calls)),
-            cwd=source.parent, input=json.dumps({"salt": salt}) + "\n",
-            capture_output=True, text=True, errors="replace",
+            cwd=source.parent, input_text=json.dumps({"salt": salt}) + "\n",
             timeout=15,
         )
     except (OSError, RuntimeError, subprocess.SubprocessError):
@@ -366,6 +482,14 @@ def check(source, function, root=None):
         # spawn-fault subclass (aligned with sandbox._spawn_failed), so a
         # runner-level spawn fault fails the diagnostic closed instead of
         # escaping check() before a receipt is written.
+        return failed
+    if result.capture_exceeded:
+        # Round-r9 P2-4: the child's output exceeded the per-stream capture
+        # cap — the same harm class as the AST source read's
+        # MAX_TRIAL_FILE_BYTES cap (untrusted volume must not be pulled into
+        # host memory). The readers already broke the pipe so the flooding
+        # child died fail-closed; the truncated stream is treated as
+        # unverified instead of parsed.
         return failed
     if result.returncode:
         return failed
