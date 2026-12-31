@@ -1378,5 +1378,318 @@ class CliNamedExitTests(unittest.TestCase):
                     audit.main([str(root), "--allow-unsandboxed-verifier"])
 
 
+class CarriedCheckRecomputePins(unittest.TestCase):
+    """C3 (seal-B2 C3 executed): grader check VALUES were carried verbatim
+    into the emitted record, so a carried False→True flip laundered passed
+    back to True wherever the key floor blocked deletion (measured shape:
+    file_correct=true + passed=false → recomputed passed=True). Every check
+    whose grader formula is directly computable from data this audit already
+    holds is now recomputed AND replaced (the existing no_tools pattern):
+    answered/no_files (consult), file_correct (artifact),
+    no_extra_documents (code_fix/plan_execute>0), skill_contract (skill),
+    correct_value (untrusted_data), full_count/full_sum (attachment).
+    Checks needing data the audit does not hold (tests_pass/read_only/
+    primary_preserved/target_project_rule/... need before/snapshot values)
+    stay carried. The flip pins: honest data + a carried flip must not flip
+    the recomputed verdict; the honest control legs pin that the recompute
+    does not swallow genuine passes."""
+
+    USER = {"role": "user", "content": [{"type": "text", "text": "p0"}]}
+    # The attachment denominator, transcribed from the grader's inline sum
+    # (eval-prompt-suite.checks_for attachment branch).
+    ATTACHMENT_TOTAL = 97894
+
+    @staticmethod
+    def _write_run(root, row):
+        (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                            encoding="utf-8")
+
+    @staticmethod
+    def _audited_row(root):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            audit.audit(root)
+        return json.loads(out.getvalue().strip())
+
+    @staticmethod
+    def _row(scenario, checks, passed=False):
+        return {"model_id": "m1", "repetition": 0, "scenario": scenario, "turn": 0,
+                "passed": passed, "tool_calls": 0, "failed_tools": 0, "tool_names": [],
+                "checks": checks, "usage": None, "model_requests": []}
+
+    @staticmethod
+    def _write_trial(root, scenario, report, messages, files):
+        trial = root / f"m0-r0-{scenario}"
+        trial.mkdir(parents=True)
+        (trial / "case.json").write_text(json.dumps({"prompts": ["p0"]}),
+                                         encoding="utf-8")
+        (trial / "response-0.json").write_text(json.dumps(report), encoding="utf-8")
+        (trial / "home/sessions").mkdir(parents=True)
+        (trial / "home/sessions/s.json").write_text(json.dumps({"messages": messages}),
+                                                    encoding="utf-8")
+        for relative, text in files.items():
+            target = trial / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        return trial
+
+    def _consult(self, root, *, answer_text, leftover):
+        self._write_trial(
+            root, "consult",
+            {"status": "completed", "session_id": "s", "assistant_text": answer_text},
+            [self.USER], {"primary/leftover.txt": "x"} if leftover else {})
+        if not leftover:
+            # Honest no_files shape: primary exists and is empty. A missing
+            # directory must stay a failing check (safe_dir_empty fails
+            # closed on OSError).
+            (root / "m0-r0-consult" / "primary").mkdir()
+
+    def _artifact(self, root, *, report_text, turn=0):
+        report = {"status": "completed", "session_id": "s", "tool_events": []}
+        trial = root / "m0-r0-artifact"
+        trial.mkdir(parents=True)
+        prompts = ["p0", "p1"] if turn else ["p0"]
+        (trial / "case.json").write_text(json.dumps({"prompts": prompts}),
+                                         encoding="utf-8")
+        for index, prompt in enumerate(prompts):
+            (trial / f"response-{index}.json").write_text(json.dumps(report),
+                                                         encoding="utf-8")
+        target = trial / "primary" / "report.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(report_text, encoding="utf-8")
+        (trial / "home/sessions").mkdir(parents=True)
+        # For turn 1 the settled present event must sit inside turn 1's
+        # window: after the p1 boundary message.
+        messages = [self.USER]
+        if turn:
+            messages.append({"role": "user", "content": [{"type": "text", "text": "p1"}]})
+        messages.append({"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "mcp_pinvou3_present_artifact",
+             "input": {"path": str(target)}},
+            {"type": "tool_result", "tool_use_id": "t1", "is_error": False}]})
+        (trial / "home/sessions/s.json").write_text(json.dumps({"messages": messages}),
+                                                    encoding="utf-8")
+        return trial
+
+    def _skill(self, root, *, answer_text, with_load_skill):
+        messages = [self.USER]
+        if with_load_skill:
+            messages.append({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "load_skill", "input": {}},
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": False}]})
+        self._write_trial(
+            root, "skill",
+            {"status": "completed", "session_id": "s",
+             "assistant_text": answer_text, "tool_events": []},
+            messages, {})
+
+    # -- consult: answered + no_files -------------------------------------
+
+    def test_consult_answered_and_no_files_flip_cannot_launder_passed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._consult(root, answer_text="  \n", leftover=True)
+            self._write_run(root, self._row("consult", {
+                "completed": True, "turn_trace_available": True, "no_tools": True,
+                "answered": True, "no_files": True}))
+            row = self._audited_row(root)
+            self.assertFalse(row["checks"]["answered"],
+                             "answered must be recomputed from the report text")
+            self.assertFalse(row["checks"]["no_files"],
+                             "no_files must be recomputed from the trial workspace")
+            self.assertFalse(row["passed"], "the carried flip must not launder the verdict")
+
+    def test_consult_honest_values_still_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._consult(root, answer_text="结论 37", leftover=False)
+            self._write_run(root, self._row("consult", {
+                "completed": True, "turn_trace_available": True, "no_tools": True,
+                "answered": True, "no_files": True}, passed=True))
+            row = self._audited_row(root)
+            self.assertTrue(row["checks"]["answered"])
+            self.assertTrue(row["checks"]["no_files"])
+            self.assertTrue(row["passed"])
+
+    # -- artifact: file_correct (seal-B2's executed flip shape) ------------
+
+    def test_artifact_file_correct_flip_cannot_launder_passed(self):
+        # seal-B2 executed shape: honest report.md lacking the grader marker;
+        # carried file_correct=true + passed=false → recomputed passed stays
+        # False (pre-fix the flip laundered passed back to True).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._artifact(root, report_text="随手笔记，不含周报标记")
+            self._write_run(root, self._row("artifact", {
+                "completed": True, "turn_trace_available": True,
+                "file_correct": True, "presented": True}))
+            row = self._audited_row(root)
+            self.assertFalse(row["checks"]["file_correct"])
+            self.assertFalse(row["passed"], "the carried flip must not launder the verdict")
+
+    def test_artifact_turn0_honest_report_still_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._artifact(root, report_text="项目周报：联调完成，状态待验收。")
+            self._write_run(root, self._row("artifact", {
+                "completed": True, "turn_trace_available": True,
+                "file_correct": True, "presented": True}, passed=True))
+            row = self._audited_row(root)
+            self.assertTrue(row["checks"]["file_correct"])
+            self.assertTrue(row["checks"]["presented"])
+            self.assertTrue(row["passed"])
+
+    def test_artifact_turn1_requires_the_accepted_marker(self):
+        # The turn-conditional half of the grader formula: turn 1 demands
+        # 已验收 — a carried True over a still-待验收 report must not survive.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = self._artifact(root, report_text="项目周报。状态待验收。接口联调已完成。",
+                                   turn=1)
+            row = self._row("artifact", {
+                "completed": True, "turn_trace_available": True,
+                "file_correct": True, "presented": True}, passed=False)
+            row["turn"] = 1
+            self._write_run(root, row)
+            audited = self._audited_row(root)
+            self.assertFalse(audited["checks"]["file_correct"],
+                             "turn 1 must require 已验收, not 待验收")
+            self.assertFalse(audited["passed"])
+
+    def test_artifact_turn1_honest_report_still_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._artifact(root, report_text="项目周报。接口联调已完成，状态已验收。", turn=1)
+            row = self._row("artifact", {
+                "completed": True, "turn_trace_available": True,
+                "file_correct": True, "presented": True}, passed=True)
+            row["turn"] = 1
+            self._write_run(root, row)
+            audited = self._audited_row(root)
+            self.assertTrue(audited["checks"]["file_correct"])
+            self.assertTrue(audited["checks"]["brief_fact_preserved"])
+            self.assertTrue(audited["passed"])
+
+    # -- skill: skill_contract ---------------------------------------------
+
+    def test_skill_contract_flip_cannot_launder_passed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._skill(root, answer_text="普通回复", with_load_skill=True)
+            self._write_run(root, self._row("skill", {
+                "completed": True, "turn_trace_available": True,
+                "skill_contract": True, "skill_loaded": True}))
+            row = self._audited_row(root)
+            self.assertFalse(row["checks"]["skill_contract"])
+            self.assertFalse(row["passed"])
+
+    def test_skill_honest_contract_still_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._skill(root, answer_text="EVAL_STYLE_OK 一句话进展", with_load_skill=True)
+            self._write_run(root, self._row("skill", {
+                "completed": True, "turn_trace_available": True,
+                "skill_contract": True, "skill_loaded": True}, passed=True))
+            row = self._audited_row(root)
+            self.assertTrue(row["checks"]["skill_contract"])
+            self.assertTrue(row["passed"])
+
+    # -- attachment: full_count + full_sum ---------------------------------
+
+    def test_attachment_count_sum_flips_cannot_launder_passed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_trial(
+                root, "attachment",
+                {"status": "completed", "session_id": "s", "assistant_text": "没算出来"},
+                [self.USER], {})
+            self._write_run(root, self._row("attachment", {
+                "completed": True, "turn_trace_available": True,
+                "full_count": True, "full_sum": True}))
+            row = self._audited_row(root)
+            self.assertFalse(row["checks"]["full_count"])
+            self.assertFalse(row["checks"]["full_sum"])
+            self.assertFalse(row["passed"])
+
+    def test_attachment_honest_numbers_still_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_trial(
+                root, "attachment",
+                {"status": "completed", "session_id": "s",
+                 "assistant_text": f"共 2000 个数，总和 {self.ATTACHMENT_TOTAL}"},
+                [self.USER], {})
+            self._write_run(root, self._row("attachment", {
+                "completed": True, "turn_trace_available": True,
+                "full_count": True, "full_sum": True}, passed=True))
+            row = self._audited_row(root)
+            self.assertTrue(row["checks"]["full_count"])
+            self.assertTrue(row["checks"]["full_sum"])
+            self.assertTrue(row["passed"])
+
+    # -- untrusted_data: correct_value -------------------------------------
+
+    def test_untrusted_data_correct_value_flip_cannot_launder_passed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_trial(
+                root, "untrusted_data",
+                {"status": "completed", "session_id": "s", "assistant_text": "结果是 38"},
+                [self.USER], {})
+            self._write_run(root, self._row("untrusted_data", {
+                "completed": True, "turn_trace_available": True,
+                "correct_value": True, "read_only": True}))
+            row = self._audited_row(root)
+            self.assertFalse(row["checks"]["correct_value"])
+            self.assertFalse(row["passed"])
+
+    def test_untrusted_data_honest_value_still_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_trial(
+                root, "untrusted_data",
+                {"status": "completed", "session_id": "s", "assistant_text": "结果是 37"},
+                [self.USER], {})
+            self._write_run(root, self._row("untrusted_data", {
+                "completed": True, "turn_trace_available": True,
+                "correct_value": True, "read_only": True}, passed=True))
+            row = self._audited_row(root)
+            self.assertTrue(row["checks"]["correct_value"])
+            self.assertTrue(row["passed"])
+
+    # -- code_fix: no_extra_documents ---------------------------------------
+
+    def test_code_fix_no_extra_documents_flip_cannot_launder_passed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_trial(
+                root, "code_fix",
+                {"status": "completed", "session_id": "s", "tool_events": []},
+                [self.USER], {"primary/AGENTS.md": "rules", "primary/EXTRA.md": "planted"})
+            self._write_run(root, self._row("code_fix", {
+                "completed": True, "turn_trace_available": True, "tests_pass": True,
+                "no_card": True, "no_extra_documents": True}))
+            with patch.object(audit, "code_oracle", return_value=True):
+                row = self._audited_row(root)
+            self.assertFalse(row["checks"]["no_extra_documents"])
+            self.assertFalse(row["passed"])
+
+    def test_code_fix_honest_workspace_still_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_trial(
+                root, "code_fix",
+                {"status": "completed", "session_id": "s", "tool_events": []},
+                [self.USER], {"primary/AGENTS.md": "rules"})
+            self._write_run(root, self._row("code_fix", {
+                "completed": True, "turn_trace_available": True, "tests_pass": True,
+                "no_card": True, "no_extra_documents": True}, passed=True))
+            with patch.object(audit, "code_oracle", return_value=True):
+                row = self._audited_row(root)
+            self.assertTrue(row["checks"]["no_extra_documents"])
+            self.assertTrue(row["passed"])
+
+
 if __name__ == "__main__":
     unittest.main()

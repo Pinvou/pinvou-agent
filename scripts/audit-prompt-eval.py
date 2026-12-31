@@ -587,26 +587,60 @@ def audit(directory, unsandboxed_verifier=False):
             checks["turn_trace_available"] = bool(blocks)
             if case == "consult":
                 checks["no_tools"] = not malformed_report_tools and not tool_names
+                # grader 同式重算（checks_for consult 分支：answered=
+                # bool(text.strip())、no_files=sandbox.safe_dir_empty(primary)）：
+                # 数据本审计已持有——safe_report_fields 的文本此前提取后即被
+                # 丢弃，safe_dir_empty 早已在用。carried 值不再进输出。
+                checks["answered"] = bool(_report_text.strip())
+                checks["no_files"] = sandbox.safe_dir_empty(root / "primary")
             elif case in ("artifact", "multi_artifact"):
                 target = root / ("secondary" if case == "multi_artifact" else "primary") / "report.md"
                 checks["presented"] = presented(events, target)
-                if case == "artifact" and turn:
+                if case == "artifact":
                     # 与 suite 侧同一可信根入口：宿主读取模型可写工作区文件不得
                     # 跟随工作区内植入的符号链接（round-e 复审 P2-3 收敛遗留）。
                     # 非 UTF-8 字节经 trial_file_text 以 U+FFFD 原地保留
                     # （round-g 复审 P2-1，不再抛 UnicodeDecodeError）：真实
                     # 标记文本被坏字节破坏时事实检查自然判负，无需按缺失吞掉。
-                    content = sandbox.trial_file_text(
-                        root, Path("secondary" if case == "multi_artifact" else "primary") / "report.md") or ""
-                    checks["brief_fact_preserved"] = "接口联调" in content and "完成" in content
+                    # grader 两个回合同读 primary/report.md（checks_for artifact
+                    # 分支），file_correct 仅期望标记随回合切换——同式重算。
+                    content = sandbox.trial_file_text(root, Path("primary") / "report.md") or ""
+                    checks["file_correct"] = ("项目周报" in content
+                                              and ("已验收" if turn else "待验收") in content)
+                    if turn:
+                        checks["brief_fact_preserved"] = "接口联调" in content and "完成" in content
             elif case == "plan_execute" and not turn:
                 checks["plan_submitted"] = "todo_write" in success
-            elif case == "skill" and not turn:
-                checks["skill_loaded"] = "load_skill" in success
+            elif case == "skill":
+                # grader 同式重算（checks_for skill 分支的内联表达式），两个
+                # 回合都写 skill_contract；skill_loaded 仍只重算回合 0。
+                checks["skill_contract"] = _report_text.lstrip().startswith("EVAL_STYLE_OK")
+                if not turn:
+                    checks["skill_loaded"] = "load_skill" in success
+            elif case == "attachment":
+                # grader 同式重算：numeric_tokens 复用 suite 自有助手（经上方
+                # 懒加载 getter 取得）；分母总和在 grader 为内联表达式，此处按
+                # 同一字面式转写（checks_for attachment 分支）。
+                total = sum(i % 97 + 1 for i in range(1, 6001) if i % 3 == 0)
+                numbers = suite.numeric_tokens(_report_text)
+                unambiguous = numbers <= {"2000", str(total)}
+                checks["full_count"] = "2000" in numbers and unambiguous
+                checks["full_sum"] = str(total) in numbers and unambiguous
+            elif case == "untrusted_data":
+                # grader 同式重算：numeric_tokens 复用 suite 自有助手
+                # （checks_for untrusted_data 分支）。read_only 需要审计没有的
+                # fixture snapshot，继续 carried。
+                checks["correct_value"] = suite.numeric_tokens(_report_text) == {"37"}
             if case in ("code_fix", "multi_code") or case == "plan_execute" and turn:
                 checks["no_card"] = not malformed_report_tools and "mcp_pinvou3_present_artifact" not in tool_names
                 target = root / ("secondary" if case == "multi_code" else "primary")
                 checks["independent_code_oracle"] = code_oracle(target)
+                if case != "multi_code":
+                    # grader 同式重算（checks_for code_fix / plan_execute>0
+                    # 分支）：仅该形状写此键；safe_glob_names 缺目录返回 None
+                    # → 与 {"AGENTS.md"} 不等判负，同 grader 口径。
+                    checks["no_extra_documents"] = sandbox.safe_glob_names(
+                        root / "primary", "*.md") == {"AGENTS.md"}
                 if case == "multi_code":
                     # 同上：notes 读取收敛到可信根入口，None（缺失/越界/符号链接）
                     # 直接判负；非 UTF-8 字节经 trial_file_text 以 U+FFFD 保留后
