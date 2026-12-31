@@ -193,6 +193,44 @@ test('desktop recovery slow disk hydration resolves cached local ui_* recoveryTu
     'Tauri cached restore closure matches backend turn id despite local ui_* recoveryTurnId');
 });
 
+test('desktop recovery slow disk hydration keeps a cached ui_* wait while its backend turn_* lineage stays open', async () => {
+  // Keep-side mirror of the ui_*/turn_* resolution pin above: the cached card
+  // carries a local ui_scheduled_* recoveryTurnId with no operation_id, and
+  // the fetched turn_* timeline leaves that lineage OPEN (a waiting receipt,
+  // no terminal, no assistant_done). Namespace resolution must bind the local
+  // id to the open backend turn and keep the cached card — a false closure
+  // here would silently drop an open wait (fail-dangerous direction). The
+  // persisted attempt-1 row dedupes into the cached attempt-2 card (same
+  // op-less wait), so the survivor's attempt proves WHICH copy survived.
+  // Regression guard against future false-closure or resolution regressions.
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  rt.state.activeSessionId = 'other';
+  rt.sessionStates['scheduled-fg-local-ns-open'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{
+      id: 204, type: 'system', text: 'Model service rate limited, 2/5 attempts.', turnErrorNotice: true,
+      modelRecovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 },
+      recoveryTurnId: 'ui_scheduled_2_0',
+    }],
+  };
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn_be_keep_open', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_be_keep_open', event: 'model_recovery', timestamp: t0 + 10,
+      model_recovery: { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: t0 + 60_000 } },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'scheduled-fg-local-ns-open' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'scheduled-fg-local-ns-open', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const waits = rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(waits.length, 1, 'Tauri cached restore keeps the op-less ui_* wait left open by the disk timeline');
+  assert.equal(waits[0].modelRecovery.attempt, 2, 'the cached ui_* card itself survives (not just the persisted copy)');
+  assert.ok(String(waits[0].text || '').includes('2/5'), 'cached attempt-2 text rendered');
+  assert.equal(waits[0].recoveryTurnId, 'turn_be_keep_open', 'survivor resolves onto the backend turn id');
+});
+
 test('desktop cold reopen materializes unclosed persisted foreground waiting row', async () => {
   const rt = loadSessionsFeature({ rerenderFromMessages() {} });
   const t0 = Date.now() - 60_000;
