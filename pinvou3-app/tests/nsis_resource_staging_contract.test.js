@@ -16,6 +16,20 @@ const {
 
 const appRoot = path.resolve(__dirname, "..");
 const read = (...segments) => fs.readFileSync(path.join(appRoot, ...segments), "utf8");
+// Pins that count source occurrences must not be satisfiable by prose: a
+// comment carrying the pinned call text used to keep them green while the
+// real statements were gone (mutation-proven decoy-green). Strip whole-line
+// `#` comments and `<# ... #>` block spans before counting or slicing. Kept
+// deliberately simple and deterministic: the NSIS staging sources carry no
+// comment-shaped text inside string literals, so a token-aware parser is
+// unnecessary.
+function stripPsComments(text) {
+  return text
+    .replace(/<#[\s\S]*?#>/gu, "")
+    .split(/\r?\n/u)
+    .filter((line) => !line.trimStart().startsWith("#"))
+    .join("\n");
+}
 
 const stageScript = read(
   "src-tauri",
@@ -131,7 +145,7 @@ assert.match(
 // destination, and robocopy argument sites all strip separators, so the pin
 // counts occurrences rather than mere presence.
 assert.ok(
-  (stageScript.match(/TrimEnd\('\\',\s*'\/'\)/gu) || []).length >= 2,
+  (stripPsComments(stageScript).match(/TrimEnd\('\\',\s*'\/'\)/gu) || []).length >= 2,
   "staging source and destination paths must strip trailing separators before native calls",
 );
 // The byte walk must go through the \\?\ device namespace (same long-path
@@ -141,7 +155,7 @@ assert.ok(
 // directories, byte sum) — a per-site revert must fail even though the other
 // two still match, so the walk pin counts occurrences, not mere presence.
 assert.ok(
-  (stageScript.match(/Get-StagedTreeEntries -Root \$stagingResourcesRoot/gu) || []).length >= 3,
+  (stripPsComments(stageScript).match(/Get-StagedTreeEntries -Root \$stagingResourcesRoot/gu) || []).length >= 3,
   "all three staged-tree consumers must go through the long-path walk (counts call sites, not mere presence)",
 );
 // The extended FileInfo read is statement-anchored (whole-line context, no
@@ -271,7 +285,7 @@ assert.match(
 // Counts occurrences, not mere presence: dropping -CaseSensitive from any of
 // the three inventory compares must turn this red on its own.
 assert.ok(
-  (stageScript.match(/Compare-Object -CaseSensitive -ReferenceObject/gu) || []).length >= 3,
+  (stripPsComments(stageScript).match(/Compare-Object -CaseSensitive -ReferenceObject/gu) || []).length >= 3,
   "all three staged/mapping file-set compares must compare case-sensitively (counts occurrences, not mere presence)",
 );
 assert.match(
@@ -296,10 +310,10 @@ assert.match(
 // elsewhere cannot satisfy it, and the body must contain no early return —
 // an inserted return would neuter the guard while every pinned statement
 // stays textually present.
-const childPathFn = stageScript.slice(
+const childPathFn = stripPsComments(stageScript.slice(
   stageScript.indexOf("function Assert-ChildPath"),
   stageScript.indexOf("function Write-Utf8WithoutBom"),
-);
+));
 assert.match(
   childPathFn,
   /^[^\r\n#]*if \(-not \$pathFull\.StartsWith\(\$rootFull, \[System\.StringComparison\]::OrdinalIgnoreCase\)\)/mu,
@@ -326,10 +340,7 @@ assert.match(
   /^[^\r\n#]*throw "NSIS staging manifest\.json could not be serialized \(/mu,
   "the writer's manifest serialize throw must stay named (statement-anchored)",
 );
-const stageCodeLines = stageScript
-  .split(/\r?\n/u)
-  .filter((line) => !line.trimStart().startsWith("#"))
-  .join("\n");
+const stageCodeLines = stripPsComments(stageScript);
 assert.doesNotMatch(
   stageCodeLines,
   /2\s*MB/iu,
