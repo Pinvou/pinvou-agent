@@ -10,6 +10,21 @@ import { PROJECT_SESSION_DRAG_TYPE } from '../../features/projects/projectGroupi
 // notify (including background streaming tokens); when the props are
 // reference stable (see NAV_ICON_*/NAV_PREFETCH/navNavigateHandlers in
 // main.jsx) the whole nav item can skip the re-render.
+// Closed-tree parity props (disclosure, same convention as chat.skill /
+// chat.unread below): unreadLabel / unreadTestId / unreadTone / unreadText /
+// unreadTextTestId / nativeButton have no open-tree producer — every nav
+// call site in main.jsx passes none of them — and their defaults reproduce
+// the previous open-tree rendering verbatim (dot badge with the
+// 'scheduled-nav-unread' testid, div root). Keep the props so closed-tree
+// callers can customize the unread badge and root tag without reshaping the
+// component contract; do not delete (align with the ToolStoreView authMessage
+// disclosure).
+// The root is polymorphic (nativeButton ? 'button' : 'div'); the default div
+// path keeps pointer-only activation by design. Biome's static-element a11y
+// lints (noStaticElementInteractions / useKeyWithClickEvents) do not fire on
+// the dynamic <Root> tag (verified with `biome lint --only=a11y`: a plain
+// <div onClick> control probe errors, this file passes clean), so the
+// suppressions the plain-div version carried are no longer needed.
 const NavItem = memo(function NavItem({ icon, label, active, unread = false, unreadLabel, unreadTestId = 'scheduled-nav-unread', unreadTone = 'default', unreadText, unreadTextTestId, isSidebarOpen = true, onClick, dragKind, dragging, onPickUp, nativeButton = false, t, onPointerEnter, onFocus }) {
       const drag = useLongPressDrag(dragKind, onPickUp);
       const dragProps = dragKind ? drag.handlers : {};
@@ -157,7 +172,10 @@ const NavItem = memo(function NavItem({ icon, label, active, unread = false, unr
           </div>
         );
       }
-      // 标题选择与行操作是并列的原生按钮，避免交互控件嵌套。
+      // Keyboard path: the label button below is a native <button type="button">,
+      // so Enter/Space activation and Tab focus come from the platform. Only the
+      // label button selects the session; pin/more/delete are sibling controls,
+      // so no interactive control is nested inside another one.
       return (
         // biome-ignore lint/a11y/noStaticElementInteractions: row-level context menu on a presentation container; the row operations stay sibling native buttons (see comment above), so an interactive wrapper would break button semantics
         <div

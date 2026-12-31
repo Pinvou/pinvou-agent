@@ -820,14 +820,21 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
   // restores through its catch.
   // eslint-disable-next-line sonarjs/cognitive-complexity -- single send state machine (ownership guard + first-turn materialization + busy steer); split tracked separately
   async function sendMessage(text, meta, voiceOwner) {
+    // Ownership guard: capability preparation or first-turn materialization can
+    // outlive the originating voice composer (the user switched sessions or
+    // re-entered a draft meanwhile); a send whose original ownership is gone
+    // must not be admitted into whichever session is active now.
     if (voiceOwner && ((state.activeSessionId || null) !== voiceOwner.sessionId
       || (!voiceOwner.sessionId && Number(state.draftEpoch || 0) !== voiceOwner.draftEpoch))) return false;
     if (!meta || !meta.voiceOperationId) {
       const voiceOperationId = voice().getVoiceOperationId && voice().getVoiceOperationId(state.activeSessionId, "chat");
       if (voiceOperationId) {
-        // 原地补写：调用方持有同一对象，send 完成后还要读 meta.materializedSessionId
-        // 记入物化账（换新对象会让回执落在调用方看不见的副本上，已提交草稿的
-        // 物化丢失、恢复判定降级——round-10 审 M-11）。
+        // Write back in place: the caller holds this same object and reads
+        // meta.materializedSessionId after the send settles to book the
+        // materialization (handing back a fresh object would land the receipt
+        // on a copy the caller never sees — the committed draft's
+        // materialization is lost and restore detection degrades — round-10
+        // review M-11).
         if (meta) meta.voiceOperationId = voiceOperationId;
         else meta = { voiceOperationId };
       }
@@ -840,14 +847,16 @@ function pinvouSharedtauriChatN31666() {
     text = (text || "").trim();
     const readyAttachments = state.attachments.filter(function (a) { return a.status === "ready" && a.result; });
     if (!text && readyAttachments.length === 0) return false;
-    // 还有解析中的附件 → 等
+    // Attachments still parsing → wait.
     if (state.attachments.some(function (a) { return a.status === "parsing"; })) {
       addSystemItem(bt("attachStillParsing"));
       return false;
     }
 
-    // draftOwner 物化归属在下方非草稿路径（setComposerDraft 清理）也要读：
-    // 未物化时保持 null（与旧 var 提升的 undefined 同为 falsy，判空口径不变）。
+    // The draftOwner materialization attribution is also read by the
+    // non-draft path below (the setComposerDraft cleanup): stay null while
+    // unmaterialized (falsy exactly like the old hoisted var's undefined, so
+    // the emptiness checks keep the same contract).
     let draftOwner = null;
     if (!state.activeSessionId) {
       // 草稿态首条消息 → 物化 session(命名靠下方 persistSession auto-title)。
@@ -2809,12 +2818,15 @@ function persistPinvouReviews() { return pinvouSharedtauriChat().persistPinvouRe
       settleSteerCommitted,
       settleSteerDropped,
       onSteerFailure,
-      // T0-c 壳化：本体在 helpers（tauriChat 簇），保留 facade 导出名供官方测试消费。
+      // T0-c shelling: the body lives in the helpers (tauriChat cluster); the
+      // facade export name is kept for the official tests to consume.
       queuedPayloadEnvelope: function (userText, payloadText, meta) { return pinvouSharedtauriChat().queuedPayloadEnvelope(userText, payloadText, meta); },
       makeQueuedMessage,
       rebuiltQueuedPayload,
       rebuiltQueuedMetaPayload,
       stripMentionBlockForComposerRestore,
+      // test seam: the steer-recovery tests clear the 60s reconcile
+      // watchdog so a red assertion does not stretch the run
       clearOutcomeReconcileWatchdog,
       captureSteerPositions,
       purgeSteerState,

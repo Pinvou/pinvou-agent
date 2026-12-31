@@ -81,7 +81,8 @@ async function refreshSuperPerm() { return pinvouSharedtauriInteraction().refres
   async function syncModeState() {
     const sid = state.activeSessionId;
     if (!sid) {
-      // 草稿态：显示当前 lane 的全局默认（两分 lane 语义，design 并入 work），不再恒 yolo。
+      // Draft state: show the current lane's global default (two-lane
+      // semantics, design merged into work), no longer a constant yolo.
       state.modeState = currentDraftModeState();
       return;
     }

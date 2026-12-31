@@ -597,10 +597,12 @@
 
     scheduleReconnect(message) {
       if (this.closedPermanently || this.reconnectTimer) return;
-      // desktop_offline 的专属文案(「桌面端离线,保持页面打开」)会被紧随
-      // 其后的 close→scheduleReconnect 的 connecting 覆盖,用户在最长 60s
-      // 的退避窗口里只看得到「连接中」。桌面离线类失败保持该状态度过整个
-      // 退避窗口,由重连发起(connect)或 join ack 推进。
+      // The dedicated desktop_offline copy ("desktop offline, keep this page
+      // open") would otherwise be overwritten by the connecting state from the
+      // immediately following close→scheduleReconnect, leaving the user with
+      // nothing but "connecting" for the entire up-to-60s backoff window.
+      // Desktop-offline failures keep that status through the whole backoff
+      // window; only a reconnect attempt (connect) or the join ack advances it.
       if (!this.speculativeReconnect && this.connectionState.status !== "desktop_offline") {
         this.setConnection("connecting", message);
       }
@@ -616,6 +618,7 @@
           10_000 * 2 ** (this.desktopGoneRetries - DESKTOP_GONE_FAST_RETRIES),
         );
       }
+      // not security-sensitive: reconnect backoff jitter (±20%); only affects retry pacing
       const delay = Math.round(base * (0.8 + Math.random() * 0.4));
       this.reconnectAttempt += 1;
       this.reconnectTimer = window.setTimeout(() => {

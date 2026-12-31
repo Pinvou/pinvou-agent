@@ -364,6 +364,8 @@ export function rebuildAutomaticPromptBody(payload, userText) {
 /**
  * User bubble body restored from an unwrapped scene fragment (the caller has
  * already stripped the canonical mention block). Shares one body rule with
+ * sceneTitleSource: the replay title maps the same unwrapped fragment through
+ * this function, so a body rendered as '' here is empty in the title too.
  * @param {string} text fragment unwrapped by splitScenePayload with the
  *   mention block stripped
  * @returns {string} the user's original text ('' for empty-composer scene
