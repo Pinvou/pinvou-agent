@@ -22,6 +22,11 @@ Machine-sealed findings this file pins:
   failure. Patch-site compatibility contract: tests that patch
   run_isolated (or VerifierSubprocess.run) entirely keep bypassing the
   cap; only the REAL routing is capped.
+
+- B7-3: `unexpected_successes` was the only marker count read with a
+  .get(..., 0) default, so an omission shape (a marker that omits the key)
+  graded as zero unexpected successes. The shipped child always writes the
+  key; the parent now requires it like ran/failed/errors.
 """
 
 import contextlib
@@ -320,6 +325,55 @@ class BoundedCapturePins(unittest.TestCase):
         with self.assertRaises(ValueError):
             sandbox.run_isolated([sys.executable, "-c", "pass"],
                                  capture_output=True, text=True, stdout=199)
+
+
+class VerdictMarkerCountStrictnessPins(unittest.TestCase):
+    """B7-3: `unexpected_successes` was the only marker count read with a
+    .get(..., 0) default; the omission shape graded as zero unexpected
+    successes. It is now required like ran/failed/errors (plain non-bool
+    int). The shipped child always writes the key — the drift guard below
+    keeps that invariant paired with the strictness."""
+
+    def _verdict_with_marker(self, payload_builder):
+        with tempfile.TemporaryDirectory() as directory:
+            def factory(_args, kwargs):
+                salt = json.loads(kwargs["input"])["salt"]
+                payload = payload_builder(salt)
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="PINVOU_UNITTEST:" + json.dumps(payload) + "\n",
+                    stderr="")
+            return sandbox.run_unittest_bounded(Path(directory),
+                                                _FakeRunner(factory),
+                                                timeout=5)
+
+    def test_summary_omitting_unexpected_successes_fails_closed(self):
+        verdict = self._verdict_with_marker(
+            lambda salt: {"salt": salt, "ran": 2, "failed": 0, "errors": 0})
+        self.assertFalse(
+            verdict,
+            "a marker omitting unexpected_successes must fail closed like "
+            "a missing ran/failed/errors count (RED pre-fix: the "
+            ".get(..., 0) default graded the omission as zero)")
+
+    def test_control_summary_with_explicit_zero_unexpected_successes_passes(self):
+        verdict = self._verdict_with_marker(
+            lambda salt: {"salt": salt, "ran": 2,
+                          "unexpected_successes": 0, "failed": 0,
+                          "errors": 0})
+        self.assertTrue(
+            verdict,
+            "the honest complete marker must still pass (strictness "
+            "control)")
+
+    def test_shipped_child_program_always_writes_the_marker_count(self):
+        # Drift guard for the strictness pairing: the parent requires the
+        # key only because the shipped child always emits it; if the child
+        # program ever drops it, every honest verdict would fail closed.
+        self.assertIn(
+            "unexpected_successes", sandbox._UNITTEST_PROGRAM,
+            "the shipped unittest child must keep emitting "
+            "unexpected_successes (the parent requires it)")
 
 
 if __name__ == "__main__":

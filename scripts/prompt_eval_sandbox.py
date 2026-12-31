@@ -770,7 +770,11 @@ def run_unittest_bounded(root, runner=None, timeout=15):
         return isinstance(value, int) and not isinstance(value, bool)
 
     ran = summary.get("ran")
-    unexpected_successes = summary.get("unexpected_successes", 0)
+    # No .get(..., 0) default: unlike ran/failed/errors this count was the
+    # only one read with a fallback, so an omission shape graded as zero
+    # unexpected successes. The shipped child always writes the key
+    # (see _UNITTEST_PROGRAM); the parent requires it like the rest.
+    unexpected_successes = summary.get("unexpected_successes")
     failed = summary.get("failed")
     errors = summary.get("errors")
     return (_plain_count(ran) and ran >= 1
