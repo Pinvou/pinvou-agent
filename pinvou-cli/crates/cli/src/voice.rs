@@ -1896,6 +1896,14 @@ const POSTPROCESS_NOTE: &str = "Note: the model output is returned as written; t
 /// the model phase when boot already blew past it.
 const POSTPROCESS_TOTAL_BUDGET: Duration = Duration::from_secs(60);
 
+/// Extra wait the exchange worker allows past the shared deadline before
+/// declaring the exchange thread wedged. The deadline itself bounds every
+/// send (per-request timeouts take the remaining share); this slack only
+/// covers thread cleanup — the historical fixed `timeout + 10 s` let the
+/// worker linger up to a quarter of the budget past the point the caller had
+/// already given up on (round-16 review P2).
+const WEDGE_GUARD_SLACK: Duration = Duration::from_secs(2);
+
 /// One copy of the postprocess source-reading match for the two input pairs
 /// (`--text` / `--text-file`, `--draft` / `--draft-file`): an inline value
 /// wins, else the file lane runs, else `None` (the `--text` caller turns
@@ -2063,6 +2071,12 @@ fn postprocess(
                     "timeout budget exhausted before first request",
                 ));
             }
+            // ONE deadline for preparation, both attempts and the route
+            // fallback (round-16 review P2): every send inside takes only
+            // the share remaining before it, so the total stays inside the
+            // budget the command reported instead of restarting a full
+            // timeout per leg.
+            let deadline = started + budget;
             let (text, truncated) = call_postprocess_model(
                 &bridge,
                 mode,
@@ -2070,7 +2084,7 @@ fn postprocess(
                 draft_text.as_deref(),
                 false,
                 &model_name,
-                budget.saturating_sub(started.elapsed()),
+                deadline,
             )?;
             // Mirror of `voice_postprocess_changed`: only the edit mode has an
             // "unchanged" notion, and it compares against the DRAFT, not the
@@ -2103,7 +2117,7 @@ fn postprocess(
                 draft_text.as_deref(),
                 true,
                 &model_name,
-                remaining,
+                deadline,
             ))
         };
         async move { work.await.map_err(std::convert::Into::into) }
@@ -2154,7 +2168,7 @@ fn call_postprocess_model(
     draft_text: Option<&str>,
     retry: bool,
     model_name: &str,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(String, bool), CliError> {
     let base_url = bridge.base_url();
     let api_key = bridge.api_key();
@@ -2188,13 +2202,20 @@ fn call_postprocess_model(
             user,
             model_name,
             voice_postprocess_max_tokens(mode.as_str(), retry),
-            timeout,
+            deadline,
         ));
     });
-    // The client's total timeout bounds the thread, so a recv past the
-    // timeout plus slack means the thread itself is wedged — fail honestly
-    // instead of parking the host's worker forever.
-    match rx.recv_timeout(timeout + Duration::from_secs(10)) {
+    // The deadline bounds the thread (every send inside the exchange takes
+    // only the share remaining before it), so a recv past the deadline plus
+    // a small wedge-guard slack means the thread itself is wedged — fail
+    // honestly instead of parking the host's worker forever (the historical
+    // timeout + 10 s slack let the worker linger a quarter of the budget
+    // past the deadline the caller had already given up on).
+    match rx.recv_timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_add(WEDGE_GUARD_SLACK),
+    ) {
         Ok(result) => result,
         Err(_) => Err(CliError::failed(
             "model endpoint request failed: postprocess exchange timed out",
@@ -2220,10 +2241,10 @@ fn postprocess_http_exchange(
     user: String,
     model_name: String,
     max_tokens: u32,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(String, bool), CliError> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(timeout)
+        .timeout(deadline.saturating_duration_since(Instant::now()))
         .build()
         .map_err(|error| CliError::failed(format!("voice postprocess: client: {error}")))?;
     // The OpenCode gateway enforces `x-opencode-session` on every
@@ -2245,11 +2266,33 @@ fn postprocess_http_exchange(
     // message both carry verbatim (`summarize_request_error` keeps only
     // the error class, never the URL). `fallback_request` is the configured
     // unversioned route leg (route preservation, same 404-only convention as
-    // the GUI's voice postprocess lane and the model probes): it is sent
+    // the GUI's voice postprocess lane and the aux chat lanes): it is sent
     // exactly once and only after a primary 404 — the one signal that the
     // path itself is absent; a 405 says the path exists (wrong method), auth
     // failures are not helped by switching paths, and transport errors mean
     // the host is unreachable.
+    //
+    // ONE deadline (round-16 review P2): every send — primary, fallback and
+    // the response-body read inside the same request — takes only the share
+    // remaining before it instead of a fresh full timeout (the reviewer
+    // measured a 404@6s + 200@6s pair succeeding at 12,004 ms against an
+    // 8 s budget).
+    let send_before_deadline = |request: reqwest::blocking::RequestBuilder,
+                                leg: &'static str|
+     -> Result<reqwest::blocking::Response, CliError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CliError::failed(format!(
+                "model endpoint request failed: timeout budget exhausted before the {leg} request"
+            )));
+        }
+        request.timeout(remaining).send().map_err(|error| {
+            CliError::failed(format!(
+                "model endpoint request failed: {}",
+                summarize_request_error(&error, "model endpoint")
+            ))
+        })
+    };
     let send_json = |request: reqwest::blocking::RequestBuilder,
                      fallback_request: Option<reqwest::blocking::RequestBuilder>|
      -> Result<serde_json::Value, CliError> {
@@ -2259,10 +2302,10 @@ fn postprocess_http_exchange(
                 summarize_request_error(&error, "model endpoint")
             ))
         };
-        let response = request.send().map_err(summarize)?;
+        let response = send_before_deadline(request, "versioned")?;
         let response = if response.status().as_u16() == 404 {
             match fallback_request {
-                Some(request) => request.send().map_err(summarize)?,
+                Some(request) => send_before_deadline(request, "fallback")?,
                 None => response,
             }
         } else {
@@ -3329,8 +3372,6 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
     /// external network.
     #[test]
     fn anthropic_exchange_reports_a_max_tokens_stop_reason_as_truncated() {
-        use std::time::Duration;
-
         let (url, _request) = serve_once(
             "{\"content\":[{\"type\":\"text\",\"text\":\"cut mid sent\"}],\
 \"stop_reason\":\"max_tokens\",\"model\":\"m\"}"
@@ -3346,7 +3387,7 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
             "user".to_owned(),
             "model".to_owned(),
             voice_postprocess_max_tokens("task", false),
-            Duration::from_secs(10),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
         )
         .expect("the mock exchange must succeed");
         assert_eq!(text, "cut mid sent");
@@ -3455,8 +3496,6 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
     /// external network.
     #[test]
     fn postprocess_exchange_falls_back_to_the_configured_route_on_404() {
-        use std::time::Duration;
-
         let exchange = |base_url: String| {
             postprocess_http_exchange(
                 base_url,
@@ -3468,7 +3507,7 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
                 "user".to_owned(),
                 "model".to_owned(),
                 voice_postprocess_max_tokens("task", false),
-                Duration::from_secs(10),
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
             )
         };
         let mock = serve_routes(&[
@@ -3529,7 +3568,7 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
             "user".to_owned(),
             "model".to_owned(),
             voice_postprocess_max_tokens("task", false),
-            std::time::Duration::from_secs(10),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
         )
         .expect_err("a 500 on the primary route must surface");
         assert!(
@@ -3542,6 +3581,131 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
             0,
             "a non-404 failure must leave the fallback route untouched"
         );
+    }
+
+    /// Serves two sequential POSTs on one loopback port, each answered after
+    /// its own delay (review round-16 timing probe): the first answer is a
+    /// 404 (driving the route-preservation fallback), the second a 200 chat
+    /// body. Request bodies are drained by `Content-Length` before the delay
+    /// so the client's send never stalls on the socket. Hermetic: a
+    /// `std::net::TcpListener` on loopback, no external network.
+    fn serve_delayed_404_then_200(
+        first: std::time::Duration,
+        second: std::time::Duration,
+    ) -> String {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ok_body = "{\"choices\":[{\"message\":{\"content\":\"late ok\"}}]}";
+        std::thread::spawn(move || {
+            for (delay, response) in [
+                (
+                    first,
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                        .to_owned(),
+                ),
+                (
+                    second,
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: \
+                         close\r\ncontent-length: {}\r\n\r\n{}",
+                        ok_body.len(),
+                        ok_body
+                    ),
+                ),
+            ] {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buffer = [0u8; 4096];
+                let mut request = Vec::new();
+                loop {
+                    let read = match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => read,
+                    };
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((headers, received)) = text.split_once("\r\n\r\n") {
+                        let content_length = headers.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        });
+                        match content_length {
+                            Some(length) if received.len() >= length => break,
+                            None => break,
+                            Some(_) => {}
+                        }
+                    }
+                }
+                std::thread::sleep(delay);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Review round-16 P2: the route-preservation fallback shares ONE
+    /// deadline with the primary leg instead of restarting it. With a 2 s
+    /// budget, a primary 404 after 1.2 s followed by a fallback 200 after
+    /// another 1.2 s must fail at the budget — the reviewer measured the
+    /// per-leg-timeout shape succeeding at 12 s against an 8 s budget
+    /// (404@6 s + 200@6 s). The 0.2 s + 0.2 s control pins the happy path:
+    /// sharing the clock must not over-tighten a comfortably-in-budget
+    /// exchange. Hermetic: the server is a `std::net::TcpListener` on
+    /// loopback, no external network.
+    #[test]
+    fn postprocess_exchange_shares_one_deadline_across_the_route_fallback() {
+        let slow = serve_delayed_404_then_200(
+            std::time::Duration::from_millis(1200),
+            std::time::Duration::from_millis(1200),
+        );
+        let started = std::time::Instant::now();
+        let outcome = postprocess_http_exchange(
+            slow,
+            String::new(),
+            false,
+            "openai_compatible".to_owned(),
+            pinvou3_lib::platform::prefs::ModelPreset::Minimax,
+            voice_postprocess_prompt("task"),
+            "user".to_owned(),
+            "model".to_owned(),
+            voice_postprocess_max_tokens("task", false),
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            outcome.is_err(),
+            "the fallback leg must not get a fresh full timeout: the 1.2 s + 1.2 s pair \
+             succeeded at {elapsed:?} against a 2 s budget"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(2400),
+            "the exchange must stop at the shared deadline, took {elapsed:?}"
+        );
+
+        let fast = serve_delayed_404_then_200(
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(200),
+        );
+        let (text, truncated) = postprocess_http_exchange(
+            fast,
+            String::new(),
+            false,
+            "openai_compatible".to_owned(),
+            pinvou3_lib::platform::prefs::ModelPreset::Minimax,
+            voice_postprocess_prompt("task"),
+            "user".to_owned(),
+            "model".to_owned(),
+            voice_postprocess_max_tokens("task", false),
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .expect("a comfortably-in-budget exchange must keep succeeding");
+        assert_eq!(text, "late ok");
+        assert!(!truncated);
     }
 
     /// The postprocess lane must suppress thinking for the same deterministic
@@ -3885,8 +4049,6 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
     /// `std::net::TcpListener` on loopback, no external network.
     #[test]
     fn minimax_exchange_sends_the_gui_thinking_disable_fields() {
-        use std::time::Duration;
-
         let (url, request_rx) = serve_once(
             "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}"
                 .to_owned(),
@@ -3901,7 +4063,7 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
             "user".to_owned(),
             "model".to_owned(),
             voice_postprocess_max_tokens("task", false),
-            Duration::from_secs(10),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
         )
         .expect("the mock exchange must succeed");
         assert_eq!(text, "ok");
@@ -3933,8 +4095,6 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
     /// external network.
     #[test]
     fn voice_exchange_bearer_follows_the_keyless_declaration() {
-        use std::time::Duration;
-
         let body = "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
         let header_of = |request: &str| -> Option<String> {
             request
@@ -3960,7 +4120,7 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
                 "user".to_owned(),
                 "model".to_owned(),
                 voice_postprocess_max_tokens("task", false),
-                Duration::from_secs(10),
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
             )
             .expect("the mock exchange must succeed")
         };
@@ -3996,8 +4156,6 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
     /// (undeclared + empty key sends no header) is pinned alongside.
     #[test]
     fn voice_anthropic_lane_honors_the_keyless_declaration() {
-        use std::time::Duration;
-
         let body =
             "{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\"}";
         let header_of = |request: &str| -> Option<String> {
@@ -4024,7 +4182,7 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
                 "user".to_owned(),
                 "model".to_owned(),
                 voice_postprocess_max_tokens("task", false),
-                Duration::from_secs(10),
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
             )
             .expect("the mock exchange must succeed")
         };

@@ -713,6 +713,16 @@ async fn voice_postprocess_bridge(
 /// detection: OpenAI-compatible endpoints report
 /// choices[0].finish_reason == "length"; Anthropic endpoints report
 /// stop_reason == "max_tokens", surfaced by post_anthropic_messages.
+///
+/// One deadline for the whole call (round-16 review P2): preparation before
+/// the send, the route-preservation fallback, the body read and the caller's
+/// content retry all share the command's budget clock — each send takes only
+/// the share remaining before the deadline instead of restarting a full
+/// timeout (the reviewer measured a 404@6s + 200@6s pair succeeding at
+/// 12,004 ms against an 8 s budget; the command would also keep the single
+/// postprocess slot busy long after the UI stopped waiting). The client-level
+/// timeout bounds the single-request Anthropic lane; the OpenAI lane
+/// overrides per send with the remaining share.
 async fn call_voice_postprocess_model(
     bridge: &crate::features::assistant::platform::bridge::Pinvou3Bridge,
     mode: &str,
@@ -722,12 +732,25 @@ async fn call_voice_postprocess_model(
     retry: bool,
     attempt: u8,
     model_name: &str,
-    timeout: Duration,
+    deadline: Instant,
 ) -> AnyResult<(String, bool)> {
     let client = Client::builder()
-        .timeout(timeout)
+        .timeout(deadline.saturating_duration_since(Instant::now()))
         .build()
         .context("build voice postprocess client")?;
+    // The share of the budget left before the deadline, checked at each send
+    // (an expired budget is an explicit timeout error, never a fresh full
+    // window).
+    let remaining_before_deadline = |leg: &str| -> AnyResult<Duration> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(anyhow!(
+                "voice postprocess timeout budget exhausted before the {leg} request"
+            ))
+        } else {
+            Ok(remaining)
+        }
+    };
     let base_url = bridge.base_url();
     log::info!(
         target: "pinvou.voice",
@@ -736,7 +759,7 @@ async fn call_voice_postprocess_model(
         mode,
         bridge.provider(),
         model_name,
-        timeout.as_millis(),
+        deadline.saturating_duration_since(Instant::now()).as_millis(),
         draft_text.map(|text| !text.trim().is_empty()).unwrap_or(false)
     );
     let system = if retry {
@@ -811,12 +834,14 @@ async fn call_voice_postprocess_model(
         request.json(&body)
     };
     let mut resp = build_request(&primary_url)
+        .timeout(remaining_before_deadline("versioned")?)
         .send()
         .await
         .context("post voice postprocess chat/completions")?;
     if resp.status().as_u16() == 404 {
         if let Some(fallback) = fallback_url.as_deref() {
             resp = build_request(fallback)
+                .timeout(remaining_before_deadline("fallback")?)
                 .send()
                 .await
                 .context("post voice postprocess chat/completions")?;
@@ -994,10 +1019,14 @@ pub async fn postprocess_voice_text(
     // unrelated model A on multi-model servers (LM Studio / Ollama).
     let model_name = bridge.model();
     // The frontend times the whole invoke against the same
-    // voice_postprocess_timeout budget; both Rust attempts share that budget,
-    // each taking only the remaining headroom, so the total latency does not
-    // double from each attempt spending the full budget.
+    // voice_postprocess_timeout budget; both Rust attempts share ONE
+    // deadline on that budget (round-16 review P2), and inside each attempt
+    // the route fallback and body read take only the share remaining before
+    // it, so the total latency cannot double and the command can no longer
+    // hold the single postprocess slot long after the frontend stopped
+    // waiting.
     let budget = voice_postprocess_timeout(mode, &raw_text);
+    let deadline = started_at + budget;
     if started_at.elapsed() >= budget {
         // Symmetric with the retry guard below: bridge preparation and
         // model resolution can consume the whole budget, and handing a zero
@@ -1022,7 +1051,7 @@ pub async fn postprocess_voice_text(
         false,
         1,
         &model_name,
-        budget.saturating_sub(started_at.elapsed()),
+        deadline,
     )
     .await
     {
@@ -1084,7 +1113,7 @@ pub async fn postprocess_voice_text(
             true,
             2,
             &model_name,
-            remaining,
+            deadline,
         )
         .await
         {
@@ -1960,7 +1989,7 @@ mod voice_postprocess_tests {
             false,
             1,
             "test-model",
-            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(2),
         )
         .await
         .expect("bounded voice response parses");
@@ -1979,7 +2008,7 @@ mod voice_postprocess_tests {
             false,
             1,
             "test-model",
-            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(2),
         )
         .await
         .expect_err("over-cap Content-Length must be rejected");
@@ -2001,7 +2030,7 @@ mod voice_postprocess_tests {
             false,
             1,
             "test-model",
-            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(2),
         )
         .await
         .expect_err("mid-stream disconnect must error");
@@ -2055,7 +2084,7 @@ mod voice_postprocess_tests {
             false,
             1,
             "test-model",
-            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(2),
         )
         .await
         .expect("unversioned-only endpoints keep serving voice postprocess");
@@ -2063,5 +2092,217 @@ mod voice_postprocess_tests {
         assert!(!truncated);
         assert_eq!(ok.hits_for("/v1/chat/completions"), 1, "primary leg once");
         assert_eq!(ok.hits_for("/chat/completions"), 1, "fallback leg once");
+    }
+
+    /// Serves two sequential POSTs on one loopback port, each answered after
+    /// its own delay (review round-16 timing probe): the first answer is a
+    /// 404 (driving the route-preservation fallback), the second a 200 chat
+    /// body. Request bodies are drained by `Content-Length` before the delay
+    /// so the client's send never stalls on the socket. A `std::net`
+    /// listener, like `models_mock`; no external network.
+    fn serve_delayed_404_then_200(first: Duration, second: Duration) -> String {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ok_body = r#"{"choices":[{"message":{"content":"late ok"}}]}"#;
+        std::thread::spawn(move || {
+            for (delay, response) in [
+                (
+                    first,
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                        .to_owned(),
+                ),
+                (
+                    second,
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: \
+                         close\r\ncontent-length: {}\r\n\r\n{}",
+                        ok_body.len(),
+                        ok_body
+                    ),
+                ),
+            ] {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buffer = [0u8; 4096];
+                let mut request = Vec::new();
+                loop {
+                    let read = match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => read,
+                    };
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((headers, received)) = text.split_once("\r\n\r\n") {
+                        let content_length = headers.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        });
+                        match content_length {
+                            Some(length) if received.len() >= length => break,
+                            None => break,
+                            Some(_) => {}
+                        }
+                    }
+                }
+                std::thread::sleep(delay);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Review round-16 P2: the route-preservation fallback shares ONE
+    /// deadline with the primary leg instead of restarting it. With a 2 s
+    /// budget, a primary 404 after 1.2 s followed by a fallback 200 after
+    /// another 1.2 s must fail at the budget — the reviewer measured the
+    /// per-leg-timeout shape succeeding at 12,004 ms against an 8 s budget
+    /// (404@6 s + 200@6 s), long after the frontend stopped waiting. The
+    /// 0.2 s + 0.2 s control pins the happy path: sharing the clock must not
+    /// over-tighten a comfortably-in-budget exchange.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn call_voice_postprocess_model_shares_one_deadline_across_the_route_fallback() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ]);
+        for name in [
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ] {
+            // SAFETY: ENV_LOCK held by locked_env above; env writes are
+            // serialized against the other env-writing tests.
+            unsafe { std::env::remove_var(name) };
+        }
+
+        let slow =
+            serve_delayed_404_then_200(Duration::from_millis(1200), Duration::from_millis(1200));
+        let bridge = voice_test_bridge(&slow);
+        let started = Instant::now();
+        let outcome = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            started + Duration::from_secs(2),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            outcome.is_err(),
+            "the fallback leg must not get a fresh full timeout: the 1.2 s + 1.2 s pair \
+             succeeded at {elapsed:?} against a 2 s budget"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2400),
+            "the attempt must stop at the shared deadline, took {elapsed:?}"
+        );
+
+        let fast =
+            serve_delayed_404_then_200(Duration::from_millis(200), Duration::from_millis(200));
+        let bridge = voice_test_bridge(&fast);
+        let (text, truncated) = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect("a comfortably-in-budget exchange must keep succeeding");
+        assert_eq!(text, "late ok");
+        assert!(!truncated);
+    }
+
+    /// Review round-16 P2, slot release: the single postprocess slot must be
+    /// free again the moment a deadline-bounded attempt returns. Before the
+    /// shared deadline the command could keep the slot busy (a fresh full
+    /// timeout per leg) long after the frontend stopped waiting at the same
+    /// budget, so the next postprocess attempt fell into the busy fallback.
+    /// The test walks the command's own acquire/drop discipline around a
+    /// bounded attempt.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn voice_postprocess_slot_releases_after_a_deadline_bounded_attempt() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ]);
+        for name in [
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ] {
+            // SAFETY: ENV_LOCK held by locked_env above; env writes are
+            // serialized against the other env-writing tests.
+            unsafe { std::env::remove_var(name) };
+        }
+
+        assert!(
+            !VOICE_POSTPROCESS_INFLIGHT.load(Ordering::Relaxed),
+            "tests must observe the slot free at entry"
+        );
+        // The command's gate shape: compare_exchange claims the slot, the
+        // guard releases it on every exit path.
+        VOICE_POSTPROCESS_INFLIGHT.store(true, Ordering::Relaxed);
+        let slot = VoicePostprocessSlot;
+        let slow =
+            serve_delayed_404_then_200(Duration::from_millis(1200), Duration::from_millis(1200));
+        let bridge = voice_test_bridge(&slow);
+        let started = Instant::now();
+        let outcome = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            started + Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "the bounded attempt must fail at the deadline"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(2400),
+            "the bounded attempt must return near the deadline, took {:?}",
+            started.elapsed()
+        );
+        drop(slot);
+        assert!(
+            !VOICE_POSTPROCESS_INFLIGHT.load(Ordering::Relaxed),
+            "the slot must be free once the bounded attempt returns"
+        );
+        // And the next attempt can claim it (the command's gate opens again).
+        assert!(
+            VOICE_POSTPROCESS_INFLIGHT
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok(),
+            "a fresh postprocess attempt must be possible after the release"
+        );
+        VOICE_POSTPROCESS_INFLIGHT.store(false, Ordering::Relaxed);
     }
 }
