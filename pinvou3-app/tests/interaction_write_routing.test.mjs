@@ -296,10 +296,12 @@ test('editLastTurn accepted edit drops old foreground waiting while keeping chil
   upsertRecoveryNotice(fg, rt.state.chatItems, addNotice, 'en');
   upsertRecoveryNotice(child, rt.state.chatItems, addNotice, 'en');
   // Inline foreground-wait predicate (same shape as the web bridge fixture):
-  // isActiveRecoveryNotice is not part of the base model-recovery export
-  // surface, so the helper stays self-contained and the assertions evaluate
-  // real semantics on the PR base too.
-  const activeFg = items => items.filter(item => item.modelRecovery && !item.modelRecovery.agent_id
+  // the agent scope consults the module's recoveryAgentId — agent_id 0 is a
+  // real child there (String(0)), so a truthiness !agent_id check would
+  // misclassify it as foreground — and the assertions evaluate real
+  // semantics on the PR base too.
+  const activeFg = items => items.filter(item => item.modelRecovery
+    && modelRecovery.recoveryAgentId(item.modelRecovery) === null
     && item.modelRecovery.state === 'waiting' && !item.legacyConversationOnly);
 
   const result = rt.api.editLastTurn('accepted replacement');
@@ -321,10 +323,12 @@ test('editLastTurn rejected edit rollback restores prior foreground waiting noti
   const addNotice = (text, extra) => rt.state.chatItems.push({ id: rt.nextChatItemId(), type: 'system', text, ...extra });
   upsertRecoveryNotice(fg, rt.state.chatItems, addNotice, 'en');
   // Inline foreground-wait predicate (same shape as the web bridge fixture):
-  // isActiveRecoveryNotice is not part of the base model-recovery export
-  // surface, so the helper stays self-contained and the assertions evaluate
-  // real semantics on the PR base too.
-  const activeFg = items => items.filter(item => item.modelRecovery && !item.modelRecovery.agent_id
+  // the agent scope consults the module's recoveryAgentId — agent_id 0 is a
+  // real child there (String(0)), so a truthiness !agent_id check would
+  // misclassify it as foreground — and the assertions evaluate real
+  // semantics on the PR base too.
+  const activeFg = items => items.filter(item => item.modelRecovery
+    && modelRecovery.recoveryAgentId(item.modelRecovery) === null
     && item.modelRecovery.state === 'waiting' && !item.legacyConversationOnly);
 
   const result = rt.api.editLastTurn('rejected replacement');
