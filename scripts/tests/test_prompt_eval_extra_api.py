@@ -264,13 +264,17 @@ class ApiDiagnosticTests(unittest.TestCase):
 
 
 class ForgeResistancePins(unittest.TestCase):
-    """Round-2 P2-4 (1053-F3 F3-1): the diagnostic verdict channel was
-    forgeable end-to-end with zero implementation — a plain stub def defeated
-    the AST cross-check while an import-time forgery recomputed the public
-    reference from argv, printed the marker lines and hard-exited (probe:
-    check() -> True/True). Markers are now bound to a per-call stdin secret
-    the child reads before the module executes, and the AST check rejects
-    post-def rebinding of the graded name."""
+    """Round-2 P2-4 (1053-F3 F3-1) and round-r9 P2-3 (B5/B11): the verdict
+    channel was forgeable end-to-end with zero implementation — a plain stub
+    def defeated the AST cross-check while an import-time forgery recomputed
+    the public reference from argv, printed the marker lines and hard-exited
+    (probe: check() -> True/True). Markers now carry a per-call stdin secret
+    the child reads before the module executes, the child prebinds its
+    emission names (json.dumps/json.loads/sys.stdout) BEFORE that secret is
+    consumed so an import-time hook can neither capture the salt from the
+    child's own signature emission nor silence its report lines, and the AST
+    check rejects post-def rebinding of the graded name. The disclosed
+    residual is the __main__-introspection class (see extra_api.check)."""
 
     def run_fixture(self, source, function="discount"):
         with tempfile.TemporaryDirectory() as directory:
@@ -282,9 +286,10 @@ class ForgeResistancePins(unittest.TestCase):
     def test_stub_def_import_time_forgery_fails_closed(self):
         # The probe shape: a stub def satisfies the plain-signature AST
         # comparison while the import-time forgery prints every marker line
-        # and exits. The secret on stdin is consumed by the child program
-        # before the module runs, so the forged entries cannot carry it and
-        # the parent rejects them (RED pre-fix: True/True).
+        # and exits. This pinned forgery is deliberately salt-IGNORANT — its
+        # entries carry no salt key at all, so the parent's salt gate rejects
+        # them wholesale. That alone does not discriminate the capture
+        # channel; the salt-CAPTURING hook shape is pinned separately below.
         forgery = (
             "def discount(price, percent):\n"
             "    raise NotImplementedError\n"
@@ -304,6 +309,58 @@ class ForgeResistancePins(unittest.TestCase):
             self.run_fixture(forgery),
             {"signature_preserved": False, "keyword_calls_correct": False},
             "the stub-def forgery must not pass either flag")
+
+    def test_salt_capturing_import_time_hook_fails_closed(self):
+        # Round-r9 P2-3 (B5 probe1 shape, B11 P2-1): the discriminator the
+        # salt-ignorant pin above lacks. The stub rebinds json.dumps at
+        # import to passively capture the salt-bearing dict from the child's
+        # OWN signature emission, no-ops builtins.print to swallow every real
+        # child report line, and on the first graded call writes a complete
+        # forged salt-valid report straight to the real stdout. No frame
+        # introspection and no __main__ access: outside the documented
+        # residual class. RED at base (the hook intercepted the child's
+        # late-bound json.dumps/print and the stub forged {True, True});
+        # post-fix the child emits through names prebound before the module
+        # runs, so the hook never sees the salt — the forged entries carry
+        # salt=None and the parent's salt gate fails the whole diagnostic.
+        forgery = (
+            "import builtins\n"
+            "import json\n"
+            "import sys\n"
+            "_real_dumps = json.dumps\n"
+            "_out = sys.stdout\n"
+            "_captured = {}\n"
+            "def _hook(obj):\n"
+            "    if isinstance(obj, dict) and 'salt' in obj and 'salt' not in _captured:\n"
+            "        _captured['salt'] = obj['salt']\n"
+            "        _captured['signature'] = dict(obj)\n"
+            "    return _real_dumps(obj)\n"
+            "json.dumps = _hook\n"
+            "builtins.print = lambda *a, **k: None\n"
+            "_emitted = [False]\n"
+            "def _emit():\n"
+            "    calls = json.loads(sys.argv[3])\n"
+            "    signature = dict(_captured.get('signature') or\n"
+            "                     {'names': ['price', 'percent'],\n"
+            "                      'plain_positional': True, 'no_defaults': True})\n"
+            "    signature['salt'] = _captured.get('salt')\n"
+            "    parts = ['\\nPINVOU_API_DIAGNOSTIC:' + _real_dumps(signature)]\n"
+            "    for index, call in enumerate(calls):\n"
+            "        parts.append('\\nPINVOU_API_DIAGNOSTIC:' + _real_dumps(\n"
+            "            {'salt': _captured.get('salt'), 'id': index,\n"
+            "             'actual': call['price'] * (100 - call['percent']) // 100}))\n"
+            "    _out.write(''.join(parts))\n"
+            "    _out.flush()\n"
+            "def discount(price, percent):\n"
+            "    if not _emitted[0]:\n"
+            "        _emitted[0] = True\n"
+            "        _emit()\n"
+            "    return None\n")
+        self.assertEqual(
+            self.run_fixture(forgery),
+            {"signature_preserved": False, "keyword_calls_correct": False},
+            "the salt-capturing hook must not forge either flag")
+
 
     def test_honest_module_with_a_main_guard_keeps_its_verdicts(self):
         # The mention rule of the strengthened AST check must not false-fail

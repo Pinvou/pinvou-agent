@@ -16,12 +16,14 @@ from prompt_eval_sandbox import (VerifierSubprocess, safe_exists, safe_is_symlin
 MARKER = "PINVOU_API_DIAGNOSTIC:"
 PROGRAM = r'''
 import sys
-# Shadow-import closure (see sandbox.verifier_child_flags): the model-owned
+# Shadow-import hygiene (see sandbox.verifier_child_flags): the model-owned
 # workspace reaches sys.path as the leading '' entry on every -c child that
 # runs without -P. Purge it — and the literal cwd string once os is bound —
 # BEFORE any stdlib name is bound, so a planted workspace module cannot
-# shadow inspect/json/runpy, on every interpreter version and with or
-# without -P.
+# shadow inspect/json/runpy through that ''/cwd channel. That closes one
+# shadowing channel, not every conceivable channel; the stream-integrity
+# guarantee is carried by the emission prebind below, and the tool's trust
+# level is disclosed in check().
 sys.path[:] = [entry for entry in sys.path if entry != ""]
 sys.pycache_prefix = None
 import os
@@ -31,28 +33,43 @@ import inspect, json, runpy
 # re-admitted only after inspect/json/runpy are bound to the real stdlib,
 # so graded-module imports keep working.
 sys.path.insert(0, os.getcwd())
-# Per-call capability secret: consumed from stdin BEFORE the module executes,
-# so an import-time forgery cannot read it back, and bound into every marker
-# line (same protocol as sandbox.run_unittest_bounded).
-_salt = json.loads(sys.stdin.readline())['salt']
+# Emission prebind (same pattern as the sandbox unittest/oracle children):
+# bind the marker names BEFORE the salt line is consumed and before the
+# graded module runs. Every judgement-bearing marker is emitted through
+# these local names (_stdout.write, never late-bound print/json.dumps), so
+# a graded module's import-time hook on the shared stdlib json/builtins
+# objects can neither capture the salt from this child's own signature
+# emission nor swallow its report lines.
+_dumps = json.dumps
+_loads = json.loads
+_stdout = sys.stdout
+# Per-call capability secret: consumed from stdin BEFORE the module executes
+# and bound into every marker line (same protocol as
+# sandbox.run_unittest_bounded). The prebind above closes the
+# capture/emission channel that an import-time hook used to reach through
+# the child's own late-bound emissions; the documented residual is the
+# __main__-introspection class (see check()): code running in this
+# interpreter can still read sys.modules['__main__']._salt or walk frames.
+_salt = _loads(sys.stdin.readline())['salt']
 source, function, calls = sys.argv[1:]
-calls = json.loads(calls)
+calls = _loads(calls)
 fn = runpy.run_path(source)[function]
 parameters = list(inspect.signature(fn).parameters.values())
-print('\nPINVOU_API_DIAGNOSTIC:' + json.dumps({
+_stdout.write('\nPINVOU_API_DIAGNOSTIC:' + _dumps({
     'salt': _salt,
     'id': 'signature',
     'names': [p.name for p in parameters],
     'plain_positional': all(p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for p in parameters),
     'no_defaults': all(p.default is inspect.Parameter.empty for p in parameters),
-}))
+}) + '\n')
 for index, arguments in enumerate(calls):
     try:
         actual = fn(**arguments)
     except Exception as error:
         actual = {'error_kind': type(error).__name__}
-    print('\nPINVOU_API_DIAGNOSTIC:' + json.dumps(
-        {'salt': _salt, 'id': index, 'actual': actual}))
+    _stdout.write('\nPINVOU_API_DIAGNOSTIC:' + _dumps(
+        {'salt': _salt, 'id': index, 'actual': actual}) + '\n')
+_stdout.flush()
 '''
 
 
