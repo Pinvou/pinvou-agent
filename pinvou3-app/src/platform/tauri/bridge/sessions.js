@@ -97,10 +97,21 @@ function pinvouSharedtauriSessions() {
   let scheduledRunOwnerTouchClock = 0;
   const scheduledRunOpenInFlight = Object.create(null);
   let sessionSwitchRequestToken = 0;
-  // 有界旁表：LRU 驱逐会话时暂存未发出的 composer 草稿，重建工作集时
-  // 恢复、purge 时失效。记录与转写仍归 SessionStore 所有；这里只管草稿
-  // （round-10 审：原注释被换成 remote-proxy 导航语义，与结构无关）。
+  // Bounded side table: stashes the unsent composer draft when the LRU
+  // evicts a session, restores it when the working set is rebuilt, and
+  // invalidates it on purge. Records and transcripts stay owned by the
+  // SessionStore; this table only holds drafts (round-10 review: the
+  // original comment here had been swapped to remote-proxy navigation
+  // semantics, unrelated to this structure).
   const evictedSessionDrafts = Object.create(null);
+  // Burst coalescing (review #463 round-20 R3): the rebind command emits one
+  // session:list_changed per affected id, and each undebounced refresh costs
+  // an IPC round trip + an O(n) backend list_sessions + a React commit — a
+  // large rebind burst translated into hundreds of full history refreshes
+  // exactly while the report dialog opens. Leading + trailing: the first
+  // event refreshes immediately (single-event semantics unchanged), events
+  // inside the window set a pending flag collapsed into ONE trailing
+  // refresh. Harnesses without timers fall back to the immediate refresh.
   // Factory scope so the shared scheduleHistoryRefresh cell (deps literal)
   // can close over them.
   let historyRefreshTimer = null;
@@ -427,7 +438,8 @@ function rollbackScheduledOpenActivation(snapshot) { return pinvouSharedtauriSes
     // 会背离(persona 气泡 / ensureSession 失败的 system 报错卡只进 chatItems),否则残留卡顶掉「你好」。
     if (!state.activeSessionId && state.messages.length === 0 && state.chatItems.length === 0) {
       state.composerDraft = "";
-      // 草稿 mode 显示 = 当前 lane 全局默认（两分 lane 语义，design 并入 work）。
+      // Draft mode display = the current lane's global default (two-lane
+      // semantics, design merged into work).
       state.modeState = currentDraftModeState();
       notify();
       return true;
@@ -455,6 +467,19 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
   // 绑定）时直接返回 null，调用方按守卫语义放弃发送、内容原地保留；无参
   // 调用保持原语义（点击即时的显式工作入口，如团队接力，仍按「用户已确认
   // 开始工作」覆盖旧草稿）。
+  //
+  // Dormant surface disclosure (round-6 review, PR #940; same convention as
+  // the chat.skill / chat.unread disclosures in NavigationComponents): no
+  // open-tree caller exists today — the only open-tree references are this
+  // module's wiring into bridge.js (`sessions.materializeSession`) and the
+  // export contract pinned by tests/bridge_domain_contract.mjs. The surface
+  // is staged for closed-domain entry points: the foreground path with a
+  // stable session id serves explicit-work entries (team relay), the
+  // protectUserDraft guard serves device-page diagnostics actions that
+  // materialize only after prompt sampling resolves, and the background
+  // option serves background diagnostic sessions that must not preempt the
+  // active session. Keep the surface and its contract-test entry; do not
+  // delete (align with the ToolStoreView authMessage disclosure).
   //
   // 后台物化（round-39 review P2，zhuowp：切到既有会话后不得前台物化）：
   // prompt 窗口决算发现用户已切到既有会话 B 时，晚到的物化调用方改走
@@ -495,6 +520,7 @@ async function createNewSession() { return pinvouSharedtauriSessions().createNew
       return null;
     }
   }
+  // See the dormant-surface disclosure above createBackgroundSession.
   async function materializeSession(options) {
     if (options && options.protectUserDraft && !state.activeSessionId
       && (String(state.composerDraft || "").length > 0 || state.draftWorkspacePath)) {

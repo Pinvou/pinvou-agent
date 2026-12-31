@@ -326,9 +326,10 @@ function renderMarkdown(text) { return pinvouSharedtauriMain().renderMarkdown(te
     // chip display and switches: fetched at startup via get_mode_defaults,
     // written back on draft switches via set_mode_default.
     modeDefaults: { work: null, code: null },
-    // 当前聊天页所处 lane（work；code 页车道有自己的草稿控件逻辑）。
-    // lane 是纯前端概念，由 ChatView 随 pinvouMode 显式传入，bridge 不读
-    // localStorage。
+    // The lane the current chat page is in (work; the code page lane has its
+    // own draft-control logic). The lane is a pure frontend concept, passed
+    // in explicitly by ChatView with pinvouMode; the bridge never reads
+    // localStorage.
     modeLane: "work",
     // 草稿态寄存的多智能体开关意图：不物化会话，首条消息创建会话时落后端。
     pendingDraftMultiAgent: false,
@@ -830,13 +831,18 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
       newChatFallbackTitle: "新对话",
     },
   };
-  // T4b 保留 lane 本体（不壳化）：官方 bt 在 BT_TABLE 之外叠加 uiDictionary
-  // 兜底——后端语言 chunk 懒载窗口内 steerFailedLost 仍按当前语言出文案
-  // （zap_withdraw_window 钉住）。本树的两个 init 调用方（useBridge/main.jsx）
-  // 均未传注入参数，uiDictionary 恒为 null，该臂当前是休眠面：产品文案实际
-  // 全部来自下方硬编码 BT_TABLE（三语齐备）；字典里的 steerFailedLost 同名键
-  // 同样无人消费（round-9 审），留作未来接线时的既定形状。
-  // 上游 bt 为纯簇转发、无此分支，上游采纳前不回退。
+  // T4b keeps the lane-local body (not shelled out to the helpers cluster):
+  // the official bt layers a uiDictionary fallback on top of BT_TABLE — during
+  // the lazy-load window of the backend language chunk, steerFailedLost still
+  // resolves copy in the current language (pinned by zap_withdraw_window).
+  // Neither init caller in this tree (useBridge / main.jsx) passes injection
+  // parameters, so uiDictionary is always null and this branch is currently a
+  // dormant surface: product copy actually all comes from the hardcoded
+  // BT_TABLE below (complete in all three languages); the steerFailedLost key
+  // of the same name in the dictionary likewise has no consumer (round-9
+  // review), kept as the established shape for future wiring.
+  // Upstream bt is a pure cluster forwarder without this branch; do not revert
+  // to the forwarder until upstream adopts it.
   function bt(key) {
     const lang = state.settings && state.settings.language;
     // Shared UI copy is loaded before render; normalize the backend Chinese tag too.
@@ -848,8 +854,9 @@ function authoritySyncBufferSnapshot(sid, buf) { return pinvouSharedtauriMain().
     return m[key] === undefined ? BT_TABLE.zh[key] : m[key];
   }
 
-  // 转交徽标从已持久化的消息正文恢复；消息沿用发送时的界面语言，
-  // 因此回放必须同时匹配三语，而不能只匹配当前语言。
+  // Transfer badges are restored from message text, but messages persist in the
+  // UI language used at send time; replay must match all three variants instead
+  // of only the current language. Used for the review/plan wording keys.
   // 默认会话标题哨兵:三语兜底标题都视为占位(自动改名/显示映射的依据),
   // 与 web 桥和 main.jsx 的同款判断保持一致。
 function isDefaultChatTitle(title) { return pinvouSharedtauriMain().isDefaultChatTitle(title); }
@@ -1050,10 +1057,16 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
     refreshAuthoritativeTurnTimeline: function (sid) {
       return chatEventsFeature.refreshAuthoritativeTurnTimeline(sid);
     },
+    // Lazy accessor: chat is installed before the voice feature below, so the
+    // function resolves the voice feature lazily; it is only ever called at
+    // runtime, well after both features exist.
     voice: function () { return voiceFeature; },
     state, invoke, TAURI,
-    // sessionStates（B/A 共有字段）：chat.js 的后台工作集/队列读它；A 版与
-    // 独立常量（旧 remoteProxyDrafts 概念已随闭源链剥离），剥离远控键时勿随行丢失（sync 修复）。
+    // sessionStates (field shared by B/A): chat.js's background working sets
+    // and queues read it; the A variant keeps it as a standalone constant
+    // (the old remoteProxyDrafts concept was stripped along with the
+    // closed-source chain), so do not drop this line when stripping
+    // remote-control keys (sync fix).
     sessionStates,
     turnUsageDirty,
     personaPlaceholderTitles,
@@ -1063,12 +1076,15 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
     isDefaultChatTitle,
     notify,
     runSyncOnSession: function (...args) { return runSyncOnSession(...args); },
-    // 惰性转发（chat-events 在其后安装）：准入拒绝在重置流状态前同步冲刷幸存
-    // post-tool 气泡的 html，与 web 桥同形；chat lane 不直接依赖 chat-events
-    // 内部表，经宿主转交。
+    // Lazy forwarder (chat-events is installed after this block): admission
+    // rejection flushes the surviving post-tool bubbles' html synchronously
+    // before resetting stream state, same shape as the web bridge; the chat
+    // lane does not depend on chat-events internals directly and reaches them
+    // through this host forwarder.
     flushPendingStreamRender: function () { return chatEventsFeature && chatEventsFeature.flushPendingStreamRender(); },
-    // 壳化（#701 T0-c）：chat 域 sendMessageToSession 委托 helpers 后，共享实现
-    // 需要触碰 LRU 时钟；惰性转发（sessionsFeature 在其后安装）。
+    // Shelled (#701 T0-c): after the chat domain's sendMessageToSession
+    // delegates to the helpers, the shared implementation needs to touch the
+    // LRU clock; lazy forwarder (sessionsFeature is installed after this).
     touchSessionBuffer: function (...args) { return touchSessionBuffer(...args); },
     startThinking: function (...args) { return startThinking(...args); },
     stopThinking: function (...args) { return stopThinking(...args); },
@@ -1263,6 +1279,10 @@ function recordPinvouSceneForMessage(sid, pos, scene) { return pinvouSharedtauri
   const refreshHistoryList = sessionsFeature.refreshHistoryList;
   const enterDraft = sessionsFeature.enterDraft;
   const createNewSession = sessionsFeature.createNewSession;
+  // Dormant surface (round-6 review, PR #940): no open-tree caller yet — the
+  // export below is the contract pinned by tests/bridge_domain_contract.mjs
+  // for the staged closed-domain entry points; see the disclosure in
+  // bridge/sessions.js above createBackgroundSession. Do not delete.
   const materializeSession = sessionsFeature.materializeSession;
   const setDraftWorkspace = sessionsFeature.setDraftWorkspace;
   const pickDraftWorkspace = sessionsFeature.pickDraftWorkspace;
@@ -1802,11 +1822,14 @@ function subscriptionStateValue(value, previous, ancestors) { return pinvouShare
   }
   function subscribeStateSlices(domains, fn) {
     subscriptionStateSlices(domains);
-    // 每轮都重新取各域切片:切片身份由 subscriptionStateValue 的结构化
-    // 比较保证(内容不变 ⟺ 引用不变),因此组合对象只在任一订阅域切片
-    // 身份变化时才需要重建。无关域的 publication 复用上次组合对象,让
-    // React 借 Object.is 跳过无关渲染;回调仍每轮通知都触发,与单域订
-    // 阅的契约一致。与 web 端 domain-adapter 的 stablePick 语义互为镜像。
+    // Re-read every domain slice on each round: subscriptionStateValue's
+    // structural comparison guarantees slice identity (same content <=> same
+    // reference), so the combined object only needs rebuilding when one of the
+    // subscribed slices changes identity. Publications for unrelated domains
+    // reuse the previous combined object so React's Object.is check skips the
+    // render; the callback still fires on every notification, matching the
+    // single-domain subscription contract. Mirrors the web domain adapter's
+    // stablePick semantics.
     let lastSlices = Array.from({ length: domains.length });
     let lastResult = null;
     return subscribe(function () {
@@ -2440,7 +2463,8 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       startupMark("bridge:draft_entered");
     }
     if (needsSessionRuntime) {
-      // lane 全局默认（work/code）是草稿态 mode chip 的事实源，启动即拉取。
+      // The per-lane global defaults (work/code) are the source of truth
+      // for the draft-state mode chip; fetched at startup.
       startupAwait("bridge:refresh_mode_defaults", refreshModeDefaults);
     }
     if (!isDetachedWindow || detachedWindowKind === "session" || detachedWindowKind === "cardpool") {
@@ -2462,10 +2486,12 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
     } finally {
       startupNotificationBatching = false;
     }
-    // 连贯快照在 finally 之外发布:notify() 会原样上抛订阅者回调的异常,
-    // 而 finally 内抛出的异常会顶替进行中的 init 错误。失败路径照常发布,
-    // 但只让真正的 init 错误向外传播;成功路径上发布失败仍按原样使 init
-    // 失败。此段同步执行,标志复位与发布之间不会插入其他通知。
+    // Publish the coherent startup snapshot outside the finally: notify()
+    // rethrows subscriber-callback errors, and a throw from inside a finally
+    // would replace the in-flight init error. The failure path still gets its
+    // publish, but only the real init error propagates; on the success path a
+    // publish failure fails init exactly as before. This sync section cannot
+    // interleave with other notifies between the flag reset and the publish.
     try {
       notify();
     } catch (notifyError) {
@@ -2645,8 +2671,9 @@ function composePlanMarkdown(snapshots) { return pinvouSharedtauriMain().compose
       probeLocalServerKind,
     },
     interaction: { toggleSuperPerm,
-      // modeState 权威读取（评审 P1 后纳入公开面：main.jsx 从 code 页切回
-      // 工作/设计时拉一次实测值，避免 ChatView 挂载后显示旧 modeState）
+      // Authoritative modeState read (exposed after review P1: main.jsx
+      // pulls a fresh value when switching back from the code page to
+      // work/design, so ChatView does not mount with a stale modeState)
     syncModeState,
       // Plan/YOLO
     acceptPlan,
