@@ -726,6 +726,8 @@ fingerprints=(
   "APP|Expected mapping pairs built from authority sets    |pinvou3-app/scripts/tauri/build.js|line:  const expectedMappingPairs = expectedEntries"
   "APP|Manifest byte size pinned to the staged tree        |pinvou3-app/scripts/tauri/build.js|manifest.resourceBytes !== stagedSummary.bytes"
   "APP|Post-double-dash cargo target option detected       |pinvou3-app/scripts/tauri/build.js|line:function postDoubleDashCargoTarget(args) {"
+  "APP|Envelope block prefix joins the rebuild gate      |pinvou3-app/src/shared/bridge-shared-helpers.js|if (bare === requested "
+  "APP|Stall throttle window expires by ten-second age     |pinvou3-app/src/shared/render-stage-probe.js|line:      if (t - lastStallRecordAt[throttleKeys[i]] >= STALL_RECORD_MIN_INTERVAL_MS) {"
 )
 
 for fp in "${fingerprints[@]}"; do
@@ -779,15 +781,15 @@ done
 # cross-checks len(fingerprints) == literal through this script's own bash
 # array parsing, so new anchors must advance that literal too.
 fingerprint_total="${#fingerprints[@]}"
-if [[ "$fingerprint_total" -ge 465 ]]; then
-  green "  ✓ fingerprint layer keeps at least 465 registered anchors (actual ${fingerprint_total})"
+if [[ "$fingerprint_total" -ge 467 ]]; then
+  green "  ✓ fingerprint layer keeps at least 467 registered anchors (actual ${fingerprint_total})"
 else
   # Worded deliberately differently from the forkguard name floor's pinned
   # failure phrase: the consistency test
   # (scripts/tests/test_fork_guard_floor.py) pairs each floor's condition
   # and message by phrase, and sharing one phrase across both floors would
   # make its search match the wrong entry.
-  red "  ✗ fingerprint layer has only ${fingerprint_total:-0} anchors, below the registered floor of 465"
+  red "  ✗ fingerprint layer has only ${fingerprint_total:-0} anchors, below the registered floor of 467"
   fail=1
 fi
 
