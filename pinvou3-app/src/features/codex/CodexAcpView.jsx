@@ -1264,9 +1264,10 @@ export function CodexAcpView({
   // finally 会把 B 的守卫标志抹掉（评审 M2）。
   const rewindInFlightRef = useRef(null);
   const rewindUndoInFlightRef = useRef(null);
-  // 权威重注水的武装记录（评审 A4 P3-1）：{ sessionId, token } —— 回退/撤销
-  // arm 时写入，其 invoke 被拒时 disarm 按该 token compare-and-clear。全局
-  // 单 flight（上方两 ref）保证同一时刻只有一次流程在途，覆盖即失效。
+  // Arming record for the authoritative reload (review A4 P3-1): { sessionId, token } —
+  // written when rewind/undo arms; if that invoke is rejected, disarm
+  // compare-and-clears on this token. The global single flight (the two refs
+  // above) keeps only one flow in flight at a time, so an overwrite invalidates it.
   const rewindArmTokenRef = useRef(null);
   // 「撤销回退」：入口可见性由 rewindCheckpoints.undoState（rewind_undo_state）
   // 驱动，null 不渲染。确认弹窗由本地条目副本 rewindUndoEntry 驱动（打开时快照
