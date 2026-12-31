@@ -467,9 +467,12 @@ export function removeLocalUserMessage(lane, id) {
 //   chat:user_message internal-envelope early return and echo-dedup arm,
 //   and every branch's no-op early return (empty payloads, ghost ids,
 //   dedup/tombstone arms).
-// The broadcasts outside the dispatch (chat:usage, chat:mode_changed,
-// chat:memory, chat:shell_task_status, chat:plan_resolved,
-// chat:approval_resolved) keep carrying no liveness signal at all.
+// Six further in-dispatch case arms sit in the same never-bump family
+// (each is a case arm of this very switch, not a broadcast outside it,
+// and none of their branches may move the epoch): chat:usage,
+// chat:mode_changed, chat:memory, chat:shell_task_status,
+// chat:plan_resolved and chat:approval_resolved keep carrying no
+// liveness signal at all.
 function bumpLaneEventEpoch(lane) {
   lane.eventEpoch = (lane.eventEpoch || 0) + 1;
 }
