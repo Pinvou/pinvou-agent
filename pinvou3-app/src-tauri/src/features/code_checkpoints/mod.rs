@@ -2933,7 +2933,15 @@ fn invalidate_entries_if(
     matches: impl Fn(&CheckpointMeta) -> bool,
 ) -> Result<usize> {
     let mut index = load_index(ledger_root, platform::list_can_quarantine())?;
-    let _lock = if !platform::list_can_quarantine() && index.entries.iter().any(&matches) {
+    // Every prune that rewrites the index is a writer: create/restore hold the
+    // metadata lock on all platforms, so this path must take it on all
+    // platforms too whenever a match was seen, or a concurrent create landing
+    // between the load above and the save below would be lost. On Windows the
+    // lock additionally serializes the quarantine rename in the reload below
+    // (a rename fails while another handle holds the file); on Unix the rename
+    // alone would not need it, but the lost-update window does. The reload
+    // taken under the lock is the copy that gets saved.
+    let _lock = if index.entries.iter().any(&matches) {
         let lock = platform::lock_metadata(ledger_root, platform::METADATA_LOCK_WAIT)?;
         index = load_index(ledger_root, true)?;
         lock
@@ -7216,6 +7224,53 @@ mod tests {
         let listed = list_checkpoints(ledger.path()).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].kind, CheckpointKind::PreRestore);
+    }
+
+    /// The prune path rewrites the index, so it must contend on the metadata
+    /// lock on every platform (create/restore hold it everywhere). While a
+    /// writer holds the lock, an invalidate that matched an entry reports busy
+    /// instead of rewriting the index behind the writer's back — without the
+    /// lock the rewrite below would silently drop the concurrent writer's new
+    /// entry (lost update). An invalidate with no matching entry stays
+    /// read-only and takes no lock; once the writer releases, the prune
+    /// proceeds against the reloaded index.
+    #[test]
+    fn invalidate_prune_contends_on_metadata_lock_while_writer_holds_it() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("inval-lock-ledger");
+        let exec = TestDir::new("inval-lock-exec");
+        exec.write("a.txt", "0\n");
+        create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+
+        let writer = platform::lock_metadata(ledger.path(), platform::METADATA_LOCK_WAIT)
+            .unwrap()
+            .expect("metadata lock must be acquirable while no one else holds it");
+        let busy = invalidate_turn_checkpoints_after(ledger.path(), 0)
+            .expect_err("a matching prune must contend on the metadata lock");
+        assert!(
+            busy.is::<CheckpointWorkspaceBusy>(),
+            "expected busy error, got {busy:#}"
+        );
+        // No matching entry: the read-only fast path must not take the lock.
+        assert_eq!(
+            invalidate_turn_checkpoints_after(ledger.path(), u32::MAX).unwrap(),
+            0
+        );
+        drop(writer);
+        assert_eq!(
+            invalidate_turn_checkpoints_after(ledger.path(), 0).unwrap(),
+            1
+        );
+        assert!(list_checkpoints(ledger.path()).unwrap().is_empty());
     }
 
     /// 陈旧快照和解（评审 finding）：只作废「turn > keep_turns 且创建于截断
