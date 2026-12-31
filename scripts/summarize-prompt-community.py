@@ -241,7 +241,18 @@ def checked_plan_cells(shown_as, variants, models, repetitions, scenarios):
     """计划交叉积上限（round-r3 评审 P2-4）：按各维长度计
     variants × model_ids × repetitions × scenarios（不构建任何列表），
     超过 MAX_EXPECTED_CELLS 时以与 manifest_repetitions 同一条命名拒绝
-    口径出局——任何期望集/逐格循环物化开始之前调用。"""
+    口径出局——任何期望集/逐格循环物化开始之前调用。
+
+    各清单数组在本处先做形状校验（r10 评审）：model_ids/scenarios 此前
+    未验型，手改清单的 42/"m1"/混类型项在 len()、期望集推导或
+    sorted() 对账处以裸无路径 TypeError 出局；variants 恒由已验型的
+    回执行或清单 variant 推导，一并按 list/tuple-of-strings 收口。"""
+    for name, values in (("variants", variants), ("model_ids", models),
+                         ("scenarios", scenarios)):
+        if (not isinstance(values, (list, tuple))
+                or not all(isinstance(value, str) for value in values)):
+            raise ValueError(f"{shown_as}: run manifest {name} must be a "
+                             f"list of strings (got {values!r})")
     cells = len(variants) * len(models) * repetitions * len(scenarios)
     if cells > MAX_EXPECTED_CELLS:
         raise ValueError(

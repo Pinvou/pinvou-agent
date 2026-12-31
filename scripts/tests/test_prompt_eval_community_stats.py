@@ -1135,6 +1135,73 @@ class PlanCrossProductCapTests(PlanFixturesMixin, unittest.TestCase):
                              "the boundary plan is materialized in full, not capped")
 
 
+class PlanIdentityShapeTests(PlanFixturesMixin, unittest.TestCase):
+    """Manifest plan-structure values must be validated as lists of strings
+    before any len()/cross-product use (manifest_repetitions-style naming,
+    round-10 review): hand-edited model_ids/scenarios previously crashed
+    with bare pathless TypeErrors inside checked_plan_cells callers or the
+    sorted() gap reconciliation."""
+
+    def test_checked_plan_cells_names_wrong_typed_plan_arrays(self):
+        for models, scenarios in ((42, ["consult"]), (["m1"], 42),
+                                  ("m1", ["consult"]), (["m1"], ["consult", 42]),
+                                  ([42], ["consult"]), (["m1"], [None])):
+            with self.subTest(models=models, scenarios=scenarios):
+                with self.assertRaisesRegex(
+                        ValueError,
+                        r"run manifest (model_ids|scenarios) must be a list of strings"):
+                    stats.checked_plan_cells("shape-pin", ["candidate"], models, 1, scenarios)
+
+    def test_checked_plan_cells_admits_string_lists_and_tuples(self):
+        # 对照腿：真实清单形状（字符串列表；PAIRED_VARIANTS 是元组）照常通过。
+        self.assertEqual(stats.checked_plan_cells("shape-pin", ["candidate"], ["m1"], 1,
+                                                  ["consult"]), 1)
+        self.assertEqual(stats.checked_plan_cells("shape-pin", stats.PAIRED_VARIANTS,
+                                                  ["m1"], 1, ["consult"]), 2)
+
+    def test_community_cli_names_wrong_typed_model_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_run(root, self.community_manifest(["consult"]), [])
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(json.dumps(dict(
+                self.community_manifest(["consult"]), model_ids=42)), encoding="utf-8")
+            result = self.run_cli("summarize-prompt-community.py", [root / "results.jsonl"],
+                                  "--repetitions", "1")
+            self.assertNotEqual(result.returncode, 0)
+            output = result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace")
+            self.assertNotIn("TypeError", output,
+                             "wrong-typed plan arrays must be named, not bare")
+            self.assertIn("run manifest model_ids must be a list of strings",
+                          result.stderr.decode("utf-8", "replace"))
+
+    def test_suite_cli_names_wrong_typed_plan_arrays(self):
+        for override in ({"model_ids": 42}, {"scenarios": 42}):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                manifest = self.suite_manifest(["consult"], repetitions=1)
+                manifest.update(override)
+                self.write_run(root, manifest, [])
+                result = self.run_cli("summarize-prompt-eval.py", [root / "results.jsonl"])
+                self.assertNotEqual(result.returncode, 0)
+                stderr = result.stderr.decode("utf-8", "replace")
+                self.assertNotIn("TypeError", stderr)
+                self.assertIn("must be a list of strings", stderr)
+
+    def test_input_plan_gaps_names_mixed_type_scenarios(self):
+        # mixed-type scenarios slip past len() and crash the sorted() gap
+        # reconciliation with a bare TypeError pre-fix.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_run(root, self.suite_manifest(["consult"], repetitions=1), [])
+            (root / "manifest.json").write_text(json.dumps(dict(
+                self.suite_manifest(["consult"], repetitions=1),
+                scenarios=["consult", 42])), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError,
+                                        r"run manifest scenarios must be a list of strings"):
+                stats.input_plan_gaps(root / "results.jsonl", [])
+
+
 class SummaryReadPathNamingTests(unittest.TestCase):
     """round-6 评审 m-4 族：汇总侧裸读取失败点名路径/行号；manifest 目录
     不得落进 legacy 分支伪装成历史档案；community CLI 守卫干净退出。"""
