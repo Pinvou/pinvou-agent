@@ -609,6 +609,109 @@ try {
     assert.equal(timers3.count, 0, 'inactive lanes arm no retry on rejection');
   });
 
+  // Round-16 review P2 (F8): the recovery controller instance is shared
+  // across native lanes. A hydrated BACKGROUND session's completion used to
+  // clear the armed delayed-retry timer of the cold ACTIVE session
+  // unconditionally (lane.hydrated branch cleared before any ownership
+  // check), leaving the active session unable to send. Every reset path must
+  // confirm the caller owns the armed chain first.
+  await test('background hydrated completions and settles do not cancel the active cold lane recovery', async () => {
+    const laneA = createNativeLane();
+    const laneB = createNativeLane();
+    laneB.hydrated = true;
+    const timers = createFakeTimers();
+    const reloads = [];
+    const recovery = createNativeColdHydrationRecovery(async sessionId => {
+      reloads.push(sessionId);
+      return null;
+    }, {
+      isActive: (sessionId, lane) => sessionId === 'session-a' && lane === laneA,
+      setTimeout: (cb, ms) => timers.setTimeout(cb, ms),
+      clearTimeout: id => timers.clearTimeout(id),
+    });
+
+    // The active cold lane settles unhydrated: the delayed chain arms.
+    recovery.onHydrationSettled('session-a', laneA);
+    assert.equal(timers.count, 1, 'precondition: the delayed retry is armed for the active cold lane');
+
+    // A hydrated background session completes a turn: it must NOT touch the
+    // armed owner's timer.
+    recovery.onChatDone('session-b', laneB);
+    assert.equal(timers.count, 1, 'a hydrated background chat:done must not clear the armed owner timer');
+
+    // A background hydration settle must not reset the chain either.
+    recovery.onHydrationSettled('session-b', laneB);
+    assert.equal(timers.count, 1, 'a background hydration settle must not clear the armed owner timer');
+
+    // The armed retry still fires and reloads the owning session.
+    assert.equal(timers.runNext(), true);
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.deepEqual(reloads, ['session-a'], 'the owner retry fired for the owning session');
+    recovery.cancel();
+  });
+
+  await test('owning chat:done still resets the chain and hydrated owner completion still stops it', async () => {
+    const lane = createNativeLane();
+    const timers = createFakeTimers();
+    const reloads = [];
+    const recovery = createNativeColdHydrationRecovery(async sessionId => {
+      reloads.push(sessionId);
+      return null;
+    }, {
+      isActive: (sessionId, laneArg) => sessionId === 'session-a' && laneArg === lane,
+      setTimeout: (cb, ms) => timers.setTimeout(cb, ms),
+      clearTimeout: id => timers.clearTimeout(id),
+    });
+    recovery.onHydrationSettled('session-a', lane);
+    assert.equal(timers.count, 1);
+    // The OWNER's chat:done (still unhydrated) resets and reloads directly.
+    recovery.onChatDone('session-a', lane);
+    assert.equal(timers.count, 0, 'owner chat:done resets the armed chain');
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.deepEqual(reloads, ['session-a']);
+    // Owner arms again, then hydrates: the completion stops the chain.
+    recovery.onHydrationSettled('session-a', lane);
+    assert.equal(timers.count, 1);
+    lane.hydrated = true;
+    recovery.onChatDone('session-a', lane);
+    assert.equal(timers.count, 0, 'owner hydrated completion stops the chain');
+    recovery.cancel();
+  });
+
+  // Round-16 review P2 (F9): a failed reread must never adopt the first-read
+  // snapshot. Reaching the reread loop means the epoch moved, so live events
+  // (a newer answer/completion) landed during the timeline wait; hydrating
+  // from the superseded body would erase them. Keep the live items and let
+  // the cold-hydration recovery chain retry within its budget.
+  await test('reread IPC failure keeps live items instead of adopting the superseded first read', async () => {
+    const lane = createNativeLane();
+    const laneEpochAtReadStart = 3;
+    lane.timelineReadEpoch = 5;
+    // Newer live answer + completion landed during the timeline wait.
+    applyNativeChatEvent(lane, 'chat:turn_started', { session_id: SESSION_ID, turn_id: 'turn-live' });
+    applyNativeChatEvent(lane, 'chat:delta', { session_id: SESSION_ID, text: 'Newer live answer' });
+    applyNativeChatEvent(lane, 'chat:done', { session_id: SESSION_ID, status: 'Completed' });
+    const liveItemsBefore = [...lane.items];
+    let rereads = 0;
+    const result = await resolveNativeHydrationSnapshot(lane, laneEpochAtReadStart, OLD_SAVED, {
+      reread: async () => {
+        rereads += 1;
+        throw new Error('reread transport down');
+      },
+      sleep: async () => {},
+      isCurrent: () => true,
+    });
+    assert.equal(rereads, 1, 'no retry on transport errors');
+    assert.deepEqual(result, { saved: null, skip: true, aborted: false },
+      'a failed reread must skip instead of adopting the superseded first read');
+    assert.equal(lane.hydrated, false, 'the lane is left for the recovery chain to retry');
+    assert.deepEqual(lane.items, liveItemsBefore, 'live items (the newer answer) stay intact');
+    assert.ok(lane.items.some(item => item.type === 'assistant' && item.text === 'Newer live answer'),
+      'the newer live answer was not overwritten by the stale first read');
+  });
+
   await test('CodexAcpView wires recovery into loadSession, guardedReload, chat:done, and unmount cleanup', () => {
     const viewSource = readFileSync(path.join(root, 'src', 'features', 'codex', 'CodexAcpView.jsx'), 'utf8');
     assert.ok(viewSource.includes('createNativeColdHydrationRecovery('), 'CodexAcpView constructs the recovery scheduler');

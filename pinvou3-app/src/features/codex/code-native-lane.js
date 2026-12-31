@@ -1435,8 +1435,13 @@ function defaultHydrationSleep(ms) {
 ///     createNativeColdHydrationRecovery (delayed retries plus chat:done
 ///     retries) so a later epoch-consistent hydration still completes.
 ///   - Reread IPC failure: report through io.onRereadFailure (no retry on
-///     transport errors), warm lanes skip rebuild to keep live items, cold
-///     lanes keep their prior fallback to the first read.
+///     transport errors) and skip for BOTH warm and cold lanes (round-16
+///     review P2): reaching the reread loop means the epoch moved, so the
+///     first-read snapshot predates live progress received during the
+///     timeline wait — adopting it would rebuild lane.items over a newer
+///     live answer. Skipping keeps the live items and hands the retry to the
+///     cold-hydration recovery chain within its bounded budget; for warm
+///     lanes a skip is also safe (nothing is rebuilt, lane.hydrated stays).
 /// Returns { saved, skip, aborted }: aborted=true discards the whole load;
 /// skip=true skips hydrateNativeLane (live lane.items / lane.hydrated untouched).
 export async function resolveNativeHydrationSnapshot(lane, laneEpochAtReadStart, consistentSaved, io) {
@@ -1457,8 +1462,11 @@ export async function resolveNativeHydrationSnapshot(lane, laneEpochAtReadStart,
     if (!io.isCurrent()) return { saved: null, skip: true, aborted: true };
     if (rereadError) {
       if (typeof io.onRereadFailure === 'function') io.onRereadFailure(rereadError);
-      if (lane.hydrated === true) return { saved: null, skip: true, aborted: false };
-      return { saved: consistentSaved, skip: false, aborted: false };
+      // Round-16 review P2: never adopt the known-stale first read. The epoch
+      // moved to enter this loop, so live events (a newer answer/completion)
+      // landed during the wait; skipping keeps them and the cold-hydration
+      // recovery chain retries within its bounded budget.
+      return { saved: null, skip: true, aborted: false };
     }
     if ((lane.timelineReadEpoch || 0) === epochBeforeReread) {
       return { saved: rereadSaved || consistentSaved, skip: false, aborted: false };
@@ -1498,6 +1506,13 @@ export function createNativeColdHydrationRecovery(reload, {
   const cancelTimer = clearTimeoutOption || (handle => clearTimeout(handle));
   const delays = Array.isArray(delaysMs) && delaysMs.length ? delaysMs : COLD_HYDRATION_RECOVERY_DELAYS_MS;
   let timer = null;
+  // The (sessionId, lane) the currently armed delayed retry belongs to
+  // (round-16 review P2). The controller instance is shared across native
+  // lanes (CodexAcpView keeps one ref), so every reset path must confirm the
+  // caller owns the armed chain before clearing it — a hydrated background
+  // session's completion used to clear the active cold session's timer
+  // unconditionally and left the active session unable to send.
+  let armedOwner = null;
   let generation = 0;
   let nextDelayedStep = 0;
   let inFlight = false;
@@ -1507,15 +1522,25 @@ export function createNativeColdHydrationRecovery(reload, {
       cancelTimer(timer);
       timer = null;
     }
+    armedOwner = null;
   };
+
+  const ownsChain = (sessionId, lane) => !!armedOwner
+    && armedOwner.sessionId === sessionId
+    && armedOwner.lane === lane;
 
   // Shared settle arm (bounded chain): called by onHydrationSettled and by a
   // rejected recovery reload — both are "settled but not hydrated" outcomes.
   const settleAndArm = (sessionId, lane) => {
     if (lane.hydrated || !isActive(sessionId, lane)) {
-      nextDelayedStep = 0;
-      generation += 1;
-      clearTimer();
+      // Ownership gate: only reset the chain this caller armed. A settle from
+      // another lane (e.g. a background session that just hydrated) must not
+      // wipe the armed owner's pending retry.
+      if (!armedOwner || ownsChain(sessionId, lane)) {
+        nextDelayedStep = 0;
+        generation += 1;
+        clearTimer();
+      }
       return;
     }
     if (nextDelayedStep >= delays.length) {
@@ -1551,10 +1576,12 @@ export function createNativeColdHydrationRecovery(reload, {
 
   const armDelayed = (sessionId, lane, step) => {
     clearTimer();
+    armedOwner = { sessionId, lane };
     const token = ++generation;
     timer = scheduleTimer(() => {
       if (token !== generation) return;
       timer = null;
+      armedOwner = null;
       if (lane.hydrated || !isActive(sessionId, lane)) return;
       if (inFlight) {
         armDelayed(sessionId, lane, step);
@@ -1574,9 +1601,16 @@ export function createNativeColdHydrationRecovery(reload, {
     // Call on native chat:done after applyNativeChatEvent has processed it.
     onChatDone(sessionId, lane) {
       if (lane.hydrated) {
-        nextDelayedStep = 0;
-        generation += 1;
-        clearTimer();
+        // Owner-first (round-16 review P2): only the lane that armed the
+        // bounded chain may reset it. A hydrated BACKGROUND session's done
+        // event previously cleared the armed timer unconditionally, so a cold
+        // ACTIVE session waiting for its delayed retry lost the chain and
+        // could stay unable to send until some other trigger fired.
+        if (ownsChain(sessionId, lane)) {
+          nextDelayedStep = 0;
+          generation += 1;
+          clearTimer();
+        }
         return;
       }
       if (!isActive(sessionId, lane) || inFlight) return;

@@ -446,8 +446,10 @@ try {
       'a session that becomes non-current during backoff aborts without further rereads');
     assert.equal(abortInSleepRereads, 1);
 
-    // reread failure: reported through onRereadFailure; the warm lane keeps
-    // its live items, the cold lane falls back to the first read.
+    // reread failure: reported through onRereadFailure; both lanes keep
+    // their live items (round-16 review P2: reaching the reread loop means
+    // the epoch moved, so the first read is known-stale — cold lanes skip
+    // too and let the recovery chain retry instead of adopting it).
     const warmFailureLane = createNativeLane();
     warmFailureLane.hydrated = true;
     warmFailureLane.timelineReadEpoch = 8;
@@ -469,8 +471,8 @@ try {
       isCurrent: () => true,
       onRereadFailure: err => reportedErrors.push(err),
     });
-    assert.deepEqual(coldFailure, { saved: consistentSaved, skip: false, aborted: false },
-      'a cold lane falls back to the verified first read when the reread fails');
+    assert.deepEqual(coldFailure, { saved: null, skip: true, aborted: false },
+      'a cold lane skips instead of adopting the superseded first read when the reread fails');
     assert.equal(reportedErrors.length, 2);
     assert.equal(reportedErrors[1].message, 'reread exploded');
 
@@ -483,7 +485,7 @@ try {
         reread: async () => { throw new Error('reread exploded'); },
         isCurrent: () => true,
       }),
-      { saved: consistentSaved, skip: false, aborted: false },
+      { saved: null, skip: true, aborted: false },
     );
 
     // lane no longer current: the whole adoption is aborted — even when the
