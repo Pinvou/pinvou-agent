@@ -192,6 +192,89 @@ test('regressive lower-attempt waiting receipt is neither recorded nor carded on
     'a lower-attempt replay of an open retry cycle must not create a card');
 });
 
+test('consult-only suppression: a waiting replay of an assistant_done-settled lineage creates no classic card', () => {
+  // A9 F-1 / A17 M1 gap-fill pin. The lineage is settled ONLY by the
+  // analyzer's turn-terminated path (assistant_done Completed; NO terminal
+  // model_recovery row), so isRegressiveForegroundWaitingRow sees only prev
+  // `waiting` and fires neither direction — the ONLY refusing mechanism left
+  // is the 6-arg closure consult wired at bridge-messages.js (state.turnTimeline
+  // forwarded as the upsertRecoveryNotice closure timeline). Consult
+  // suppression consumes the replay like the native lane: upsertRecoveryNotice
+  // refuses the no-match create and returns true WITHOUT adding a card
+  // (model-recovery.js closed-lineage reopen guard), so the load-bearing
+  // discriminator here is the card count, not the return value — the
+  // return-false path belongs to the regressive guard, pinned by the tests
+  // above. RED under the consult-only revert (drop the `, timeline` argument
+  // at the upsert call): the fail-open create resurrects a phantom retrying
+  // card on both layers.
+  const tConsult = Date.now() - 90_000;
+  const consultReceipt = (state, attempt) => ({
+    state, attempt, max_attempts: 10, next_retry_at_ms: tConsult + 120_000, operation_id: 'consult-op',
+  });
+  const assistantDoneSettledRows = () => [
+    { event: 'user_start', turn_id: 'turn-consult', timestamp: tConsult },
+    { event: 'model_recovery', turn_id: 'turn-consult', timestamp: tConsult + 1, model_recovery: consultReceipt('waiting', 2) },
+    { event: 'assistant_done', turn_id: 'turn-consult', timestamp: tConsult + 2, status: 'Completed' },
+  ];
+
+  // Notice layer (direct): the consult refuses the create in place — no card,
+  // and the return is true so the listener's generic error-notice fallback
+  // stays silent on this path (display parity with the native lane).
+  const win = bootClassicWindow();
+  const state = {
+    settings: { language: 'en' },
+    chatItems: [],
+    activeTurnTimelineId: 'turn-consult',
+    turnTimeline: assistantDoneSettledRows(),
+  };
+  const added = win.PinvouBridgeMessages.addModelServiceErrorNotice(
+    { model_recovery: consultReceipt('waiting', 3) }, state,
+    (text, meta) => state.chatItems.push({ type: 'system', text, ...meta }), false,
+  );
+  assert.equal(added, true,
+    'the closure-consult suppression consumes the replay like the native lane (no generic fallback)');
+  assert.equal(recoveryCards(state.chatItems).length, 0,
+    'the 6-arg closure consult must refuse the re-open: no retrying card');
+
+  // End-to-end through the real tauri listener (push-then-consult): the
+  // non-regressive replay is still recorded — the just-pushed self-row cannot
+  // flip the analyzer's closed verdict open — and the consult alone refuses
+  // the card.
+  const listenerState = {
+    settings: { language: 'en' },
+    chatItems: [],
+    messages: [],
+    modeState: { mode: 'auto', multiAgent: false, askOnGuardrail: true },
+    sessions: [{ id: 's1' }],
+    activeSessionId: 's1',
+    activeTurnTimelineId: 'turn-consult',
+    turnTimeline: assistantDoneSettledRows(),
+    artifacts: [],
+    turnUsageDirty: {},
+    tokens: { input: 0, max: 0 },
+  };
+  const listeners = bootTauriChatEventsListener(listenerState);
+  const rowsBefore = listenerState.turnTimeline.length;
+  listeners['chat:transient_error']({
+    event: 'chat:transient_error',
+    payload: {
+      session_id: 's1',
+      error: 'Provider timeout: consult replay',
+      model_recovery: consultReceipt('waiting', 3),
+    },
+  });
+  assert.equal(listenerState.turnTimeline.length, rowsBefore + 1,
+    'the non-regressive replay is still recorded (push-then-consult ordering intact)');
+  assert.equal(listenerState.turnTimeline.at(-1)?.model_recovery?.attempt, 3,
+    'the recorded row is the replay receipt itself, nothing else changed');
+  assert.equal(recoveryCards(listenerState.chatItems).length, 0,
+    'no phantom retrying card through the listener: only the closure consult can refuse this shape');
+  const fallback = listenerState.chatItems.filter(item => item.turnErrorNotice
+    && String(item.text).includes('Provider timeout: consult replay'));
+  assert.equal(fallback.length, 0,
+    'the consult suppression stays silent like the native lane (no generic error notice)');
+});
+
 test('positive control: an honest new foreground waiting receipt still records and creates one card', () => {
   const tLive = Date.now() - 30_000;
   const freshReceipt = () => ({
