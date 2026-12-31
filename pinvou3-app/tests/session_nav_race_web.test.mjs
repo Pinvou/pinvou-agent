@@ -989,18 +989,16 @@ test('web approval replay：正常顺序（无终态介入）保持既有补读�
   assert.equal(rt.view().busy, true,
     '在途审批补读必须复原 busy/remoteTurnActive 面（停止键可见）');
 });
-// ── Legacy snapshot pass-through: the web side of the 2026-11-28 review P2
-// scenario ──
+// ── Legacy snapshot pass-through ──
 //
-// Disclosure (updated 2026-12-11 against the current tree): the two race
-// guards this file's earlier disclosure called "KNOWN, UNFIXED" on web now
-// EXIST — the base commit 0ca9fb425 landed them. web `ensureSessionBufferLoaded`
+// Disclosure against the current tree: the web lane carries the same race
+// guards as the desktop lane. web `ensureSessionBufferLoaded`
 // (bridge.js:1336) takes a batch sequence (`buf.backgroundLoadSeq`, :1351-1352)
 // and gates both commit doors on it (the saved-count early exit at :1356 and
 // the slow path at :1382), re-checking foreground ownership at each:
 // `if (loadSeq !== buf.backgroundLoadSeq || sid === state.activeSessionId)
-// return;` (:1363 and :1385). session_nav_race.test.mjs's ledger was updated
-// the same way; the one still-live web hydration defect (the inverted
+// return;` (:1363 and :1385). session_nav_race.test.mjs documents the same
+// guards for the desktop lane; the one still-live web hydration defect (the inverted
 // loadedFromDisk ordering, bridge.js:2442-2444 vs sessions.js:995-996) lives
 // on the slow rehydration path and is tracked as a todo there.
 //

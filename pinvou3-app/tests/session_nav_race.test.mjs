@@ -501,8 +501,7 @@ for (const outcome of ['resolve', 'reject', 'new-draft-resolve', 'new-draft-reje
   });
 }
 
-// ── Late background reads (2026-11-28 review P2): batch sequence gates the
-// write ──
+// ── Late background reads: batch sequence gates the write ──
 // Two background reads of the same idle session can be in flight at once (the
 // session-event path and the aux path trigger independently). Both are
 // legitimate snapshots: the read pipeline DOES have a version check — the

@@ -668,8 +668,9 @@ test('web late chat:usage event: buffer rebuilt by the event via getBuffer, draf
 
 function loadTauriAuxChatFeature(sessionsBoot) {
   const root = { __PINVOU_SHARED_I18N__: {} };
-  // M7（#701 T0-c 壳化）：域本体在共享簇（bridge-shared-helpers.js 先载，
-  // 与 index.html 脚本序一致），aux-chat.js 只保留 lane send 分派。
+  // The auxChat factory delegates the domain bodies to the shared lane
+  // (bridge-shared-helpers.js loads first, matching the production script
+  // order in index.html); aux-chat.js keeps only the lane send dispatch.
   const sharedHelpers = fs.readFileSync(path.join(here, '..', 'src', 'shared', 'bridge-shared-helpers.js'), 'utf8');
   const src = fs.readFileSync(path.join(bridgeDir, 'aux-chat.js'), 'utf8');
   const context = { window: root, globalThis: root, setTimeout, clearTimeout };

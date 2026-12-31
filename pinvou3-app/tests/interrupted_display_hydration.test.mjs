@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 回归：中断轮「仅展示」保留条目在权威对账(reconcile)合并时的放置规则。
-// 用户报告(#1.0.2, 2026-11-26)：中断后继续的会话,旧进度文本出现在最终答复之后。
+// 症状：中断后继续的会话，旧进度文本出现在最终答复之后。
 // 根因链：中断时 preserveInterruptedAssistantPresentation 把保留条目锚到
 // 「最后一条用户气泡」——排队未准入的乐观气泡也会当选,其 messageIndex 永不
 // 落盘;对账合并时 ordinal 兜底把锚点解析到**更新的轮**,未命中即被追加到
@@ -747,7 +747,7 @@ test('shared loadWorkingSetFrom mirrors loadedFromDisk onto the working set (pre
 });
 
 test('merge slice boundaries survive CRLF checkouts (core.autocrlf=true)', () => {
-  // Windows regression guard (review of 16cae390): with autocrlf checkouts the
+  // Windows regression guard: with autocrlf checkouts the
   // LF-terminated end marker never appears in the raw text, indexOf returns -1
   // and the calculated end lands before the function start, so both lanes
   // failed with "merge slice not found" before exercising hydration. The

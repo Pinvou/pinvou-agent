@@ -327,8 +327,8 @@ test('a failed setup must not leave an unconfirmed resource behind', async () =>
 });
 
 test('generated child sources import helper modules through file URLs, never drive-letter paths', () => {
-  // Windows regression guard (review of 16cae390): the two child sources below
-  // used fileURLToPath() specifiers, and on Windows Node's ESM loader rejected
+  // Windows regression guard: the two child sources below used
+  // fileURLToPath() specifiers, and on Windows Node's ESM loader rejected
   // the resulting "C:\..." specifier with ERR_UNSUPPORTED_ESM_URL_SCHEME
   // before the child loaded anything. assertFileUrlSpecifier must reject that
   // shape on every platform for this pin to hold on macOS, where a bare

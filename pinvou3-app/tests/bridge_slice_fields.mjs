@@ -1,11 +1,15 @@
-// 桌面 STATE_SLICE_FIELDS 解析器——域契约测试的单一真相源。
-// 此前 web 侧契约测试手抄键集（单向锁：桌面加字段漏改 web
-// 时测试看不见），现在 web/desktop 两侧都从这里的解析结果取期望值。
-// 注册表收敛到 shared/bridge-shared-helpers.js（两 lane 一份），
-// 这里读取同一份常量。
-// 用 TypeScript scanner 取非 trivia token：注释（trivia）天然被跳过，
-// 所以注释掉的域与运行时一致消失；字符串内的 // 或 /* 属于字符串 token，
-// 不会被误删，单引号/双引号 key 与字段串同样支持。
+// Desktop STATE_SLICE_FIELDS parser — the single source of truth for the
+// domain contract tests. The web-side contract tests used to hand-copy the
+// key set (a one-way lock: a desktop field addition that missed the web
+// copy stayed invisible to the tests); now both the web and desktop sides
+// take their expected values from the parse result here. The registry is
+// consolidated into shared/bridge-shared-helpers.js (one copy per lane) and
+// this module reads that same constant.
+// Tokens come from the TypeScript scanner with trivia skipped, so
+// commented-out domains vanish from the parsed set exactly as they vanish
+// at runtime; a // or /* inside a string is part of a string token and is
+// never mis-dropped, and single- and double-quoted keys and field strings
+// are supported alike.
 import assert from 'node:assert/strict';
 import ts from 'typescript';
 

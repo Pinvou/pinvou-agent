@@ -290,8 +290,8 @@ export default defineConfig([
       '@eslint-react/no-unstable-context-value': 'error',
     },
   },
-  // Node-side code (tests, build scripts) runs on Node 22 in CI, so its
-  // language floor is the Node 22 feature set, not the webview ES2021 one.
+  // Node-side code (tests, build scripts) runs on Node 26 in CI, so its
+  // language floor is the Node 26 feature set, not the webview ES2021 one.
   {
     files: ['tests/**/*.{js,mjs}', 'scripts/**/*.{js,mjs}', 'vite.config.mjs', 'eslint.config.mjs'],
     languageOptions: {

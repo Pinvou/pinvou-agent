@@ -1,7 +1,7 @@
 /**
  * 同类竞态回归测试（PR #250 审计 → #260 settings 域）：
  * 陈旧读取覆盖 / await 后写入漂移——修复后的行为快照。
- * 覆盖 tauri settings 的模型列表加载。
+ * Covers model-list loading in the tauri settings feature.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -54,7 +54,7 @@ function loadFeature(fileName, state, contextOverrides) {
   };
 }
 
-// ── settings.js：loadModels ────────────────────────────────────────
+// ── settings.js: loadModels ─────────────────────────────────────────
 
 function loadSettingsFeature() {
   const state = { settings: {} };

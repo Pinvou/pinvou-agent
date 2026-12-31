@@ -555,9 +555,9 @@ test('record 抛错不烧节流配额', () => {
   assert.equal(recorded.length, 1, '抛错未烧节流配额：恢复后的 stall 照常上报');
 });
 
-// r2 P1-1 行为锁：窗口隐藏期间的 markDispatched 不武装 rAF（同步收尾），
+// 行为锁：窗口隐藏期间的 markDispatched 不武装 rAF（同步收尾），
 // 恢复可见后无补触发。
-test('隐藏期间的 markDispatched 不武装 rAF，恢复可见不补触发（P1-1）', () => {
+test('隐藏期间的 markDispatched 不武装 rAF，恢复可见不补触发', () => {
   const h = harness({ visibility: 'hidden' });
   h.probe.begin('hid1');
   const entry = h.probe._liveEntry('hid1');

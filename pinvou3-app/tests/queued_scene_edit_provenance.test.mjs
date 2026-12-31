@@ -1,4 +1,4 @@
-// 排队编辑 × 场景来源标记回归（2026-11-28 review P2）。
+// 排队编辑 × 场景来源标记回归。
 //
 // 会话忙时在场景排队发送（正文带 markSceneComposerBody 写入的机器来源标记，
 // ChatView 发送路径单一生产点），随后点击编辑保存新文本：标记位于场景包装与
@@ -157,7 +157,7 @@ function queueSceneSend(build, composerText, attachmentPrompt) {
   return shared.makeQueuedMessage(1, composerText, payloadText, composerText, [], meta, false);
 }
 
-test('CR P2 repro: real editQueued + flushQueued send rebuilt scene payload for colliding title', async () => {
+test('queued scene edit regression: provenance mark + route-copy collision — real editQueued and flushQueued send rebuilt scene payload', async () => {
   const item = queueSceneSend(createDocumentWritingMessageMeta, '标题', SCENE_ATTACHMENT_PROMPT_COPY.zh);
   // 标记前缀让正文失去首部定位；「标题」又撞路由文案——修复前信封为 null，
   // 保存被拒（rebuild 返回 null），旧文本按旧载荷发出。

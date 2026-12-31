@@ -230,10 +230,11 @@ async function stop(signal) {
       process.exit(process.exitCode || 1);
     }, deadlineMs);
   }
-  // beforeExit runs at end-of-file on a green file: the runner keeps the loop
-  // ref'd while tests run, and a failing file ends with process.exit, which
-  // skips beforeExit entirely (the exit listener below covers receipts for
-  // that shape). This path needs its own bound (N stuck resources would
+  // beforeExit runs whenever the loop drains - on green and red files alike:
+  // the runner keeps the loop ref'd while tests run, so a failing file still
+  // drains and reaches it. Only a process-exit race can skip it (a force
+  // exit does not emit beforeExit; the exit listener below covers receipts
+  // for that shape). This path needs its own bound (N stuck resources would
   // otherwise cost N deadlines). A rejected close stays stderr-only when the
   // loop drains normally (the reported results carry the verdict), but this
   // deadline firing means cleanup stalled and did NOT complete: exiting 0
