@@ -427,9 +427,15 @@ export function removeLocalUserMessage(lane, id) {
 // outside this set carry no turn/liveness state — chat:usage is per-request
 // telemetry, chat:mode_changed changes nothing in the lane (its own branch
 // returns false), chat:memory only refreshes the memory popover — and must
-// not count as activity: one usage broadcast in the load-await window used to
-// defeat the conservative pending-fetch-failure busy and drop the persisted
-// open wait (busyOption flipped false on a quiet lane).
+// not count as activity: one broadcast with no liveness information in the
+// load-await window used to defeat the conservative pending-fetch-failure
+// busy and drop the persisted open wait (busyOption flipped false on a
+// quiet lane). Deliberately excluded for the same reason:
+// chat:shell_task_status (a background shell task settles long after its
+// turn ended — see the chat:done ratchet comments below), and
+// chat:plan_resolved / chat:approval_resolved (cross-surface or timeout
+// resolution echoes). Their dispatch branches still settle state normally;
+// they only stopped flipping the conservative pending-failure arm.
 const LIVENESS_CHAT_EVENTS = new Set([
   'chat:user_message',
   'chat:turn_started',
@@ -440,15 +446,12 @@ const LIVENESS_CHAT_EVENTS = new Set([
   'chat:tool_start',
   'chat:tool_delta',
   'chat:tool_end',
-  'chat:shell_task_status',
   'chat:compaction',
   'chat:tool_gate_decision',
   'chat:user_input_required',
   'chat:plan_snapshot',
   'chat:plan_ready',
-  'chat:plan_resolved',
   'chat:approval_required',
-  'chat:approval_resolved',
   'chat:guardrail_denied',
   'chat:transient_error',
   'chat:done',

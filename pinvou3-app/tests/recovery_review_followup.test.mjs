@@ -3054,8 +3054,21 @@ test('P2-5 a benign chat:usage during a failed pending fetch keeps the conservat
   // await window set liveChanged=true while the lane had no real activity,
   // so busyOption became false and the persisted open foreground wait was
   // dropped (idle + no card) even though the registry read failed twice.
-  // Only liveness-relevant events may count as lane activity.
-  const loadOnce = async withBump => {
+  // Only liveness-relevant events may count as lane activity. The resolution
+  // broadcasts below (chat:shell_task_status / chat:plan_resolved /
+  // chat:approval_resolved) are the same shape of bug: they settle one id
+  // (a background task outliving its turn, a cross-surface/timeout echo) and
+  // carry no evidence that THIS lane is live, so one of them inside the
+  // failed-registry window must not flip the conservative arm either.
+  // Ghost-id payloads: each dispatch branch is a no-op for these ids, so a
+  // failing leg isolates the epoch bump, not a visual side effect.
+  const EVENT_PROBES = {
+    'chat:usage': { input_tokens: 42, context_window: 1000 },
+    'chat:shell_task_status': { session_id: 's1', tool_id: 'p2-5-ghost-tool', task_id: 't1', status: 'Completed' },
+    'chat:plan_resolved': { session_id: 's1', plan_id: 'p2-5-ghost-plan', action: 'discard_plan' },
+    'chat:approval_resolved': { session_id: 's1', approval_id: 'p2-5-ghost-approval', decision: 'deny' },
+  };
+  const loadOnce = async eventName => {
     const lane = createNativeLane();
     const timeline = [
       { event: 'user_start', turn_id: 't1', timestamp: 1000 },
@@ -3070,8 +3083,8 @@ test('P2-5 a benign chat:usage during a failed pending fetch keeps the conservat
       if (cmd === 'get_session_timeline') return Promise.resolve(timeline);
       if (cmd === 'get_pending_user_inputs') {
         pendingCalls += 1;
-        if (withBump && pendingCalls === 1) {
-          applyNativeChatEvent(lane, 'chat:usage', { input_tokens: 42, context_window: 1000 });
+        if (eventName && pendingCalls === 1) {
+          applyNativeChatEvent(lane, eventName, EVENT_PROBES[eventName] || {});
         }
         return Promise.reject(new Error('registry down'));
       }
@@ -3086,8 +3099,12 @@ test('P2-5 a benign chat:usage during a failed pending fetch keeps the conservat
   };
   assert.deepEqual(await loadOnce(false), { busy: true, waits: 1, thinking: true },
     'control (no event): conservative materialization unchanged');
-  assert.deepEqual(await loadOnce(true), { busy: true, waits: 1, thinking: true },
+  assert.deepEqual(await loadOnce('chat:usage'), { busy: true, waits: 1, thinking: true },
     'one benign usage broadcast during the await must not defeat the conservative busy');
+  for (const eventName of ['chat:shell_task_status', 'chat:plan_resolved', 'chat:approval_resolved']) {
+    assert.deepEqual(await loadOnce(eventName), { busy: true, waits: 1, thinking: true },
+      `one ${eventName} broadcast during the await must not defeat the conservative busy either`);
+  }
 });
 
 test('P2-4 prior-hydration clones never count as local termination evidence on an empty refetch', () => {
