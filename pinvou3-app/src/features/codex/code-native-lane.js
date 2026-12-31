@@ -550,13 +550,13 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       let item = [...lane.items].reverse().find(candidate => (
         candidate && candidate.type === 'reasoning' && candidate.streaming
       ));
-      if (!item) {
+      if (item) {
+        // Appending to an existing streaming reasoning item: one bump (the
+        // delegated chat:reasoning_start below already bumps on its own).
+        bumpLaneEventEpoch(lane);
+      } else {
         applyNativeChatEvent(lane, 'chat:reasoning_start', p);
         item = lane.items[lane.items.length - 1];
-      } else {
-        // Appending to an existing streaming reasoning item: one bump (the
-        // delegated chat:reasoning_start above already bumped on its own).
-        bumpLaneEventEpoch(lane);
       }
       item.text += text;
       return true;
@@ -1346,6 +1346,21 @@ function fetchedCandidatePairingAllowed(doneTs, fetchedId, fetchedTs, localTs, l
     && fetchedTs - clockOffsetMs >= localTs - LOCAL_START_DONE_GRACE_MS;
 }
 
+/// Binary-search lower bound over the timestamp-ascending fetched starts: the
+/// first index whose offset-adjusted timestamp is >= floorAdjusted. Uses the
+/// same Number() normalization as the sort comparator, so the ordering it
+/// searches is identical to the one the scan walks.
+function lowerBoundAdjustedFetchedStart(orderedFetchedStarts, clockOffsetMs, floorAdjusted) {
+  let low = 0;
+  let high = orderedFetchedStarts.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if ((Number(orderedFetchedStarts[mid].timestamp) || 0) - clockOffsetMs < floorAdjusted) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, doneTimesByTurn, context) {
   const { usedFetchedIds, localToFetchedTurnId, replacedLocalStartIds, clockOffsetMs = 0, hasClockAnchors = false } = context;
   const localStarts = [];
@@ -1380,18 +1395,12 @@ function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, done
     // accumulate across switch-backs exactly when the server clock trails the
     // client by more than the window (round-8 A16 P3-2: 838ms per switch-back
     // at L=4000/F=20000). Binary-search the lower bound for the first
-    // in-window fetched row (same Number() normalization as the sort
-    // comparator, so ordering is identical); boundary semantics unchanged: the
-    // >= bound keeps delta == MAX pairing and the late-side break stays.
+    // in-window fetched row (see lowerBoundAdjustedFetchedStart); boundary
+    // semantics unchanged: the >= bound keeps delta == MAX pairing and the
+    // late-side break stays.
     const windowFloorAdjusted = local.timestamp - MAX_LOCAL_START_PAIR_DELTA_MS;
-    let low = 0;
-    let high = orderedFetchedStarts.length;
-    while (low < high) {
-      const mid = Math.floor((low + high) / 2);
-      if ((Number(orderedFetchedStarts[mid].timestamp) || 0) - clockOffsetMs < windowFloorAdjusted) low = mid + 1;
-      else high = mid;
-    }
-    for (let index = low; index < orderedFetchedStarts.length; index += 1) {
+    const firstInWindow = lowerBoundAdjustedFetchedStart(orderedFetchedStarts, clockOffsetMs, windowFloorAdjusted);
+    for (let index = firstInWindow; index < orderedFetchedStarts.length; index += 1) {
       const row = orderedFetchedStarts[index];
       const fetchedId = String(row.turn_id);
       if (usedFetchedIds.has(fetchedId)) continue;
@@ -1759,8 +1768,11 @@ function hiddenPriorSettles(hiddenPrior, receipt, turnId, sliceIndex, allowOrdin
     if (!sameLineageForSettledCheck(entry.item.modelRecovery, receipt)) return false;
     let inScope;
     if (entry.mappedItemTurn && turnId) inScope = entry.mappedItemTurn === String(turnId);
-    else if (entry.sliceIndex != null && sliceIndex != null) inScope = entry.sliceIndex === sliceIndex;
-    else inScope = Boolean(allowOrdinalFallback && sliceIndex != null && entry.priorUserIndex === sliceIndex);
+    else if (entry.sliceIndex == null || sliceIndex == null) {
+      inScope = Boolean(allowOrdinalFallback && sliceIndex != null && entry.priorUserIndex === sliceIndex);
+    } else {
+      inScope = entry.sliceIndex === sliceIndex;
+    }
     if (!inScope) return false;
     return settledPriorSettlesWaitingRow(entry.item.modelRecovery, receipt);
   });
