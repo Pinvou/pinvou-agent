@@ -12,7 +12,7 @@ import { copyClipboardText } from '../../shared/clipboard.js';
 import { formatBytes } from '../../shared/format-number.js';
 import { pathBasename } from '../../shared/path-utils.js';
 import { applyDocumentDelta, stableAccentColor } from '../../shared/knowledge-utils.js';
-import { preparePublishQueue } from './publishEnumeration.js';
+import { KB_PUBLISH_SNAPSHOT_CAP, preparePublishQueue } from './publishEnumeration.js';
 import remoteKnowledgeHeroImage from '../../assets/remote-knowledge/remote-knowledge-hero.webp';
 
 const panel = 'border border-[#ececf1] bg-white dark:border-white/10 dark:bg-[#1E1F20]';
@@ -1108,9 +1108,8 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
   // as an independent snapshot, so a removal + re-import between pages
   // could keep the removed source in the queue while including or omitting
   // its replacement, yet still report the enumeration complete. `cap` is
-  // the audited runaway guard, total rows across the whole enumeration.
-  const KB_PUBLISH_PAGE_SIZE = 200;
-  const KB_PUBLISH_PAGE_CAP = 100;
+  // the shared runaway guard (KB_PUBLISH_SNAPSHOT_CAP, the audited desktop
+  // 20,000-row maximum), total rows across the whole enumeration.
   async function preparePublish() {
     const localCollection = localCollections.find(item => String(item.id) === String(publishCollectionId));
     if (!localCollection || !selectedServerId) return;
@@ -1119,7 +1118,7 @@ function RemoteKnowledgeView({ t, localEmbedSupported }) {
       // 绝不按「完整」准备发布。
       const localDocuments = await preparePublishQueue(invokeTauri, {
         collectionId: localCollection.id,
-        cap: KB_PUBLISH_PAGE_CAP * KB_PUBLISH_PAGE_SIZE,
+        cap: KB_PUBLISH_SNAPSHOT_CAP,
         emptyMessage: t.remoteKbPublishEmpty,
         cappedMessage: t.remoteKbPublishEnumerationCapped,
       });

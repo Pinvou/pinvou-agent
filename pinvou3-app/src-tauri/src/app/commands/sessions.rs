@@ -1546,9 +1546,7 @@ pub async fn rename_session(
         // storage absolute paths (retention.rs's `write session {}` context) — fold
         // before egress; non-path details are kept.
         .map_err(|e| {
-            crate::platform::paths::redact_storage_prefix(&format!(
-                "rename_session({id}): {e:#}"
-            ))
+            crate::platform::paths::redact_storage_prefix(&format!("rename_session({id}): {e:#}"))
         })?;
     emit_session_event(&app, "session:list_changed", &id, "renamed");
     Ok(())

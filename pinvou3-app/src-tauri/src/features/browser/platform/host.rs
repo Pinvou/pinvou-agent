@@ -3979,10 +3979,10 @@ fn build_webview<P: PlatformWebviewConfig>(
             return Err(Box::new(WebviewBuildError::new(error)));
         }
     }
-        // BrowserCore runs in every frame on all three desktop engines. The
-        // script exposes DOM-only helpers; native input remains behind the
-        // task lease in Rust and is never callable by page JavaScript.
-        .initialization_script_for_all_frames(init_script);
+    // BrowserCore runs in every frame on all three desktop engines. The
+    // script exposes DOM-only helpers; native input remains behind the
+    // task lease in Rust and is never callable by page JavaScript.
+    .initialization_script_for_all_frames(init_script);
     // Per-tab download handlers on engines that attribute per tab. On Linux
     // the always-live download surface owns the only context-level handler
     // (see `ensure_download_surface`): every per-tab handler would accumulate

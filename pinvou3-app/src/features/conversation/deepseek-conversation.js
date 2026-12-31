@@ -162,12 +162,23 @@ export function timelineDisplayError(error, options = {}) {
  * Exported for tests (deepseek_conversation_timeline.test.mjs) — no runtime
  * consumer outside this module.
  */
+function applyInterruptedRecoveryNotice(record, event, options) {
+  if (!event || record.status !== 'Interrupted' || record.modelRecovery?.state !== 'interrupted' || !record.userError) return;
+  const message = recoveryNotice(record.modelRecovery, options.language);
+  record.userError = { ...record.userError, kind: 'rate_limit' };
+  if (message) {
+    record.userError.message = message;
+    record.userError.recoveryOperationId = record.modelRecovery.operation_id;
+  }
+}
+
 export function pairDeepSeekTimeline(events = [], options = {}) {
   const ordered = [...events]
     .filter(event => event && event.turn_id && ['user_start', 'assistant_done', 'model_recovery'].includes(event.event))
     .sort((left, right) => Number(left.timestamp || 0) - Number(right.timestamp || 0));
   const records = [];
   const byId = new Map();
+  const completionEvents = new Map();
   for (const event of ordered) {
     const id = String(event.turn_id);
     let record = byId.get(id);
@@ -200,16 +211,14 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
       record.status = normalizeTurnStatus(event.status, true);
       record.error = timelineDisplayError(event.error, options);
       record.userError = timelineUserError(event, options);
-      if (record.status === 'Interrupted' && record.modelRecovery?.state === 'interrupted' && record.userError) {
-        const message = recoveryNotice(record.modelRecovery, options.language);
-        record.userError = { ...record.userError, kind: 'rate_limit' };
-        if (message) {
-          record.userError.message = message;
-          record.userError.recoveryOperationId = record.modelRecovery.operation_id;
-        }
-      }
+      completionEvents.set(id, event);
       record.usage = timelineUsage(event.usage);
     }
+  }
+  // Recovery rows can sort after the terminal event on late persistence or
+  // same-timestamp ties; decorate once from the full receipt set.
+  for (const record of records) {
+    applyInterruptedRecoveryNotice(record, completionEvents.get(record.id), options);
   }
   // send_error 发生在消息被 engine 接纳之前，不对应可见的用户 Turn。
   return records.filter(record => record.startedAt && record.rawStatus.toLowerCase() !== 'send_error');

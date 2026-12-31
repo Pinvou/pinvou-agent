@@ -1479,30 +1479,47 @@ pub struct KbPublishEnumeration {
     pub capped: bool,
 }
 
-/// 缺省安全帽：与前端钉死的 audited 上界同值（100 页 × 200 行的旧口径
-/// 折算成一次性枚举的总行数上界）。仅兜底未传 `cap` 的调用方；生产前端
-/// 恒显式传入。
-const KB_PUBLISH_SNAPSHOT_DEFAULT_CAP: usize = 20_000;
+/// Hard row ceiling for the desktop-only publish enumeration (runaway
+/// guard). The Web publish lane is closed (`kb_documents_for_publish` is
+/// desktop-only, no Web access-policy entry), so no Web RPC response budget
+/// applies; the audited total-row maximum is 20,000 (the old 100 pages × 200
+/// rows product folded into a one-shot snapshot). Storage
+/// (`l1::list_documents_snapshot`) re-clamps to this same ceiling as
+/// defense-in-depth; only `None` falls back to this bound (production
+/// frontends pass it explicitly).
+const KB_PUBLISH_SNAPSHOT_MAX_CAP: usize = 20_000;
+
+fn clamp_publish_snapshot_cap(cap: Option<usize>) -> usize {
+    cap.unwrap_or(KB_PUBLISH_SNAPSHOT_MAX_CAP)
+        .min(KB_PUBLISH_SNAPSHOT_MAX_CAP)
+}
+
+fn collect_publish_snapshot(
+    l1: &l1::L1Store,
+    collection_id: i64,
+    cap: Option<usize>,
+) -> Result<KbPublishEnumeration, String> {
+    let cap = clamp_publish_snapshot_cap(cap);
+    let (documents, capped) = l1
+        .list_documents_snapshot(collection_id, cap)
+        .map_err(|error| error.to_string())?;
+    Ok(KbPublishEnumeration { documents, capped })
+}
 
 /// publish 准备专用：以**一次查询**读取整个集合的文档快照（limits-audit
 /// review P2）。此前的 publish 走逐页 `kb_documents` keyset 分页——每页独立
 /// 快照，页间「删一加一」会让队列保留已删源、混入或遗漏其替换行，却仍以
 /// 短页证明「枚举完整」。单查询快照在存储互斥保护下构成一致读，成员漂移
 /// 形态在构造上消失；`cap` 溢出经 `capped` 如实上报。展示表分页继续走
-/// [`kb_documents`]。
+/// [`kb_documents`]。远程知识页为桌面专用（不在 Web 策略中），上限按
+/// audited 总行数 20,000 设定（`KB_PUBLISH_SNAPSHOT_MAX_CAP`）。
 pub async fn kb_documents_for_publish(
     state: State<'_, KnowledgeService>,
     collection_id: i64,
     cap: Option<usize>,
 ) -> Result<KbPublishEnumeration, String> {
     let l1 = state.l1().clone();
-    let cap = cap.unwrap_or(KB_PUBLISH_SNAPSHOT_DEFAULT_CAP);
-    spawn_db(move || {
-        l1.list_documents_snapshot(collection_id, cap)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map(|(documents, capped)| KbPublishEnumeration { documents, capped })
+    spawn_db(move || collect_publish_snapshot(&l1, collection_id, cap)).await
 }
 pub async fn kb_remove_document(
     state: State<'_, KnowledgeService>,
@@ -1600,6 +1617,81 @@ mod tests {
             SERVICE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         KnowledgeService::new(&dir.join("index.db")).expect("KnowledgeService::new")
+    }
+
+    #[test]
+    fn publish_snapshot_cap_is_clamped_to_the_audited_maximum() {
+        assert_eq!(KB_PUBLISH_SNAPSHOT_MAX_CAP, 20_000);
+        assert_eq!(
+            clamp_publish_snapshot_cap(None),
+            KB_PUBLISH_SNAPSHOT_MAX_CAP
+        );
+        assert_eq!(clamp_publish_snapshot_cap(Some(0)), 0);
+        assert_eq!(clamp_publish_snapshot_cap(Some(100)), 100);
+        assert_eq!(
+            clamp_publish_snapshot_cap(Some(usize::MAX)),
+            KB_PUBLISH_SNAPSHOT_MAX_CAP,
+            "an IPC caller must not be able to request an unbounded publish enumeration"
+        );
+        assert_eq!(
+            clamp_publish_snapshot_cap(Some(KB_PUBLISH_SNAPSHOT_MAX_CAP + 1)),
+            KB_PUBLISH_SNAPSHOT_MAX_CAP
+        );
+    }
+
+    #[test]
+    fn kb_documents_for_publish_wires_clamped_and_zero_cap_snapshot() {
+        let svc = service();
+        let l1 = svc.l1();
+        let cid = l1
+            .create_collection("publish-wiring", None, None)
+            .expect("create collection");
+        for index in 0..3 {
+            l1.upsert_document(
+                cid,
+                &format!("/tmp/publish-wiring-{index}.md"),
+                &format!("publish-wiring-{index}.md"),
+                Some("md"),
+                10,
+                0,
+            )
+            .expect("seed document");
+        }
+
+        let zero = collect_publish_snapshot(l1, cid, Some(0)).expect("zero-cap snapshot");
+        assert!(zero.documents.is_empty());
+        assert!(
+            zero.capped,
+            "cap=0 over a non-empty collection must report capped"
+        );
+        let unlimited =
+            collect_publish_snapshot(l1, cid, Some(usize::MAX)).expect("clamped snapshot");
+        assert_eq!(unlimited.documents.len(), 3);
+        assert!(!unlimited.capped);
+
+        // Wiring pin: the command must route through collect_publish_snapshot
+        // (which applies both clamps); reverting it to a raw l1 call or
+        // `cap.unwrap_or(...)` must fail this test.
+        let source = include_str!("mod.rs");
+        let command_start = source
+            .find("pub async fn kb_documents_for_publish(")
+            .expect("command must exist");
+        let command_end = source[command_start..]
+            .find("\n}")
+            .expect("command body must close");
+        let command_body = &source[command_start..command_start + command_end];
+        assert!(
+            command_body.contains("collect_publish_snapshot(&l1, collection_id, cap)"),
+            "kb_documents_for_publish must call collect_publish_snapshot(&l1, collection_id, cap)"
+        );
+        let collector_start = source
+            .find("fn collect_publish_snapshot(")
+            .expect("collector must exist");
+        let collector_end = source[collector_start..]
+            .find("\n}")
+            .expect("collector body must close");
+        let collector_body = &source[collector_start..collector_start + collector_end];
+        assert!(collector_body.contains("clamp_publish_snapshot_cap(cap)"));
     }
 
     /// 导入补载的门控契约：模型未安装、已在位或不支持本地嵌入时不发起加载

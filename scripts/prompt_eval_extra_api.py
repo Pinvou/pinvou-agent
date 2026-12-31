@@ -180,7 +180,7 @@ def check(source, function, root=None):
             cwd=source.parent, capture_output=True, text=True, errors="replace",
             timeout=15,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return failed
     if result.returncode:
         return failed
@@ -189,7 +189,7 @@ def check(source, function, root=None):
         if line.startswith(MARKER):
             try:
                 entry = json.loads(line[len(MARKER):])
-            except ValueError:
+            except (ValueError, RecursionError):
                 return failed
             if not isinstance(entry, dict):
                 # 敌对/损坏条目（null、数组、标量）按失败处理而非崩溃：

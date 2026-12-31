@@ -11,9 +11,11 @@ import shutil
 from pathlib import Path
 import tempfile
 import select
+import socket
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.request import Request, urlopen
@@ -320,6 +322,9 @@ class IsolationGateTests(unittest.TestCase):
             path = Path(directory) / "config_merge.py"
             path.write_text("def merge_config(a, b):\n    return dict(a)\n")
             with patch.object(extra.VerifierSubprocess, "run", side_effect=OSError("host gone")):
+                self.assertFalse(extra.check(path))
+            with patch.object(extra.VerifierSubprocess, "run",
+                              side_effect=RuntimeError("bwrap unavailable")):
                 self.assertFalse(extra.check(path))
             with patch.object(extra.VerifierSubprocess, "run",
                               side_effect=extra.VerifierSubprocess.TimeoutExpired("cmd", 10)):
@@ -662,6 +667,288 @@ class ProxyContractTests(unittest.TestCase):
                 finally:
                     proxy.close()
         finally:
+            upstream.shutdown()
+            upstream.server_close()
+
+
+class ProxyBoundsTests(unittest.TestCase):
+    def _proxy(self, base_url="http://127.0.0.1:9/v1"):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / "settings.json").write_text(json.dumps({"advanced": {"saved_models": [
+                {"id": "fixture", "model": "fixture-model", "base_url": base_url}]}}))
+            with patch.object(proxy_module, "resolve_key", return_value="unit-only-credential"):
+                return proxy_module.ModelProxy(Path("unused"), home, "fixture")
+
+    def _raw_exchange(self, proxy, headers, body=b"", shutdown_write=False, timeout=3):
+        capability = proxy.settings["advanced"]["saved_models"][0]["api_key"]
+        lines = ["POST /v1/chat/completions HTTP/1.1", "Host: 127.0.0.1",
+                 f"Authorization: Bearer {capability}"]
+        if headers:
+            lines.extend(headers.split("\r\n"))
+        head = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+        with socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=timeout) as sock:
+            sock.sendall(head + body)
+            if shutdown_write:
+                sock.shutdown(socket.SHUT_WR)
+            sock.settimeout(timeout)
+            chunks = []
+            while True:
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+    def test_content_length_is_strict_and_rejects_framing_ambiguity(self):
+        proxy = self._proxy()
+        try:
+            for headers in (
+                "Content-Length: +5",
+                "Content-Length: 5 ",
+                "Content-Length: 1_0",
+                "Content-Length: -1",
+                "Content-Length: abc",
+                "",
+                "Content-Length: 2\r\nContent-Length: 2",
+                "Content-Length: 2\r\nContent-Length: 3",
+                "Transfer-Encoding: chunked",
+                "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+                "Transfer-Encoding: chunked\r\nContent-Length: 2",
+            ):
+                with self.subTest(headers=headers):
+                    response = self._raw_exchange(proxy, headers)
+                    self.assertTrue(response.startswith(b"HTTP/1.1 400 "),
+                                    response.split(b"\r\n", 1)[0])
+        finally:
+            proxy.close()
+
+    def test_negative_and_oversized_lengths_and_short_body_are_rejected(self):
+        proxy = self._proxy()
+        try:
+            response = self._raw_exchange(
+                proxy, f"Content-Length: {proxy_module.MAX_PROXY_BODY_BYTES + 1}")
+            self.assertTrue(response.startswith(b"HTTP/1.1 413 "),
+                            response.split(b"\r\n", 1)[0])
+            # Client half-closes after fewer bytes than declared: never treat
+            # the truncated body as a short request body.
+            response = self._raw_exchange(proxy, "Content-Length: 5", body=b"ab",
+                                          shutdown_write=True)
+            self.assertTrue(response.startswith(b"HTTP/1.1 400 "),
+                            response.split(b"\r\n", 1)[0])
+        finally:
+            proxy.close()
+
+    def test_incomplete_body_times_out_cleanly(self):
+        with patch.object(proxy_module, "HANDLER_TIMEOUT_SECONDS", 0.2):
+            proxy = self._proxy()
+        try:
+            started = __import__("time").monotonic()
+            response = self._raw_exchange(proxy, "Content-Length: 5", timeout=3)
+            self.assertTrue(response.startswith(b"HTTP/1.1 408 "),
+                            response.split(b"\r\n", 1)[0])
+            self.assertLess(__import__("time").monotonic() - started, 2.0)
+        finally:
+            proxy.close()
+
+    def test_wire_shapes_serialized_bytes_and_count_are_bounded(self):
+        proxy = self._proxy()
+        try:
+            for index in range(proxy_module.MAX_WIRE_SHAPES + 16):
+                proxy.record_wire_shape("/v1/chat/completions",
+                                        {"model": "fixture-model", "temperature": index})
+            self.assertTrue(proxy.wire_shapes_truncated)
+            self.assertLessEqual(len(proxy.wire_shapes), proxy_module.MAX_WIRE_SHAPES)
+            self.assertTrue(any(entry.get("truncated") is True for entry in proxy.wire_shapes))
+            serialized = json.dumps(proxy.wire_shapes, ensure_ascii=False).encode("utf-8")
+            self.assertLessEqual(len(serialized), proxy_module.MAX_WIRE_SHAPES_BYTES + 4096)
+
+            proxy2 = self._proxy()
+            try:
+                huge = "x" * (proxy_module.MAX_WIRE_SHAPES_BYTES + 1)
+                proxy2.record_wire_shape("/v1/chat/completions",
+                                         {"model": "fixture-model",
+                                          "chat_template_kwargs": {"data": huge}})
+                self.assertTrue(proxy2.wire_shapes_truncated)
+                self.assertLess(len(json.dumps(proxy2.wire_shapes)), 4096)
+            finally:
+                proxy2.close()
+        finally:
+            proxy.close()
+
+    def test_wire_shape_appends_are_thread_safe(self):
+        proxy = self._proxy()
+        try:
+            threads = [threading.Thread(
+                target=lambda base=base: [proxy.record_wire_shape(
+                    "/v1/chat/completions", {"model": "fixture-model", "temperature": i})
+                    for i in range(base, base + 50)]) for base in range(0, 400, 50)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertLessEqual(len(proxy.wire_shapes), proxy_module.MAX_WIRE_SHAPES)
+            self.assertTrue(proxy.wire_shapes_truncated)
+        finally:
+            proxy.close()
+
+    def test_drip_feed_body_hits_total_deadline_and_releases_slot(self):
+        with patch.object(proxy_module, "BODY_READ_DEADLINE_SECONDS", 0.3):
+            proxy = self._proxy()
+            try:
+                capability = proxy.settings["advanced"]["saved_models"][0]["api_key"]
+                head = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        f"Authorization: Bearer {capability}\r\nContent-Length: 1000\r\n"
+                        f"Connection: close\r\n\r\n").encode()
+                started = time.monotonic()
+                received = b""
+                with socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=2) as sock:
+                    sock.settimeout(2)
+                    sock.sendall(head)
+                    stop = threading.Event()
+
+                    def drip():
+                        while not stop.is_set():
+                            try:
+                                sock.sendall(b"x")
+                            except OSError:
+                                return
+                            stop.wait(0.03)
+
+                    worker = threading.Thread(target=drip, daemon=True)
+                    worker.start()
+                    deadline_elapsed = None
+                    try:
+                        while True:
+                            chunk = sock.recv(4096)
+                            if deadline_elapsed is None:
+                                deadline_elapsed = time.monotonic() - started
+                            if not chunk:
+                                break
+                            received += chunk
+                    except OSError:
+                        if deadline_elapsed is None:
+                            deadline_elapsed = time.monotonic() - started
+                    finally:
+                        stop.set()
+                        worker.join(timeout=1)
+                self.assertTrue(received.startswith(b"HTTP/1.1 408 "), received[:120])
+                self.assertIsNotNone(deadline_elapsed)
+                self.assertLess(deadline_elapsed, 1.0,
+                                "408 must arrive at the wall-clock deadline while drip is still active")
+                self.assertGreaterEqual(deadline_elapsed, 0.2)
+                acquired = proxy.server._handler_slots.acquire(blocking=False)
+                self.assertTrue(acquired, "body deadline must release the handler slot")
+                if acquired:
+                    proxy.server._handler_slots.release()
+            finally:
+                proxy.close()
+
+    def test_large_body_skips_wire_shape_recording_but_forwards(self):
+        observed = {}
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                observed["body"] = self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        proxy = self._proxy(f"http://127.0.0.1:{upstream.server_port}/v1")
+        try:
+            body = json.dumps({
+                "model": "fixture-model",
+                "chat_template_kwargs": {"blob": "x" * (proxy_module.MAX_WIRE_SHAPES_BYTES + 1024)},
+            }).encode()
+            response = self._raw_exchange(
+                proxy, f"Content-Length: {len(body)}\r\nConnection: close", body=body, timeout=5)
+            self.assertTrue(response.startswith(b"HTTP/1.1 200 "), response[:120])
+            self.assertEqual(observed.get("body"), body)
+            self.assertEqual(proxy.wire_shapes, [])
+            self.assertFalse(proxy.wire_shapes_truncated)
+        finally:
+            proxy.close()
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_scrub_is_case_and_separator_insensitive_for_credentials(self):
+        scrubbed = proxy_module.scrub({
+            "X-Api-Key": "s", "authorization": "a", "Authorization": "A",
+            "ApiKey": "k", "apiKey": "k2", "client_secret": "cs",
+            "credential_ref": {"service": "s"}, "ok": 1,
+            "nested": [{"Refresh_Token": "rt"}],
+        })
+        for key in ("X-Api-Key", "authorization", "Authorization", "ApiKey", "apiKey", "client_secret"):
+            self.assertEqual(scrubbed[key], "", key)
+        self.assertNotIn("credential_ref", scrubbed)
+        self.assertEqual(scrubbed["ok"], 1)
+        self.assertEqual(scrubbed["nested"][0]["Refresh_Token"], "")
+
+    def test_concurrent_handler_slots_are_bounded(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class SlowUpstream(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                entered.set()
+                release.wait(5)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), SlowUpstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        proxy = None
+        try:
+            with patch.object(proxy_module, "MAX_PROXY_CONCURRENCY", 1), \
+                    patch.object(proxy_module, "resolve_key", return_value="unit-only-credential"):
+                with tempfile.TemporaryDirectory() as directory:
+                    home = Path(directory)
+                    (home / "settings.json").write_text(json.dumps({"advanced": {"saved_models": [
+                        {"id": "fixture", "model": "fixture-model",
+                         "base_url": f"http://127.0.0.1:{upstream.server_port}/v1"}]}}))
+                    proxy = proxy_module.ModelProxy(Path("unused"), home, "fixture")
+            capability = proxy.settings["advanced"]["saved_models"][0]["api_key"]
+            request = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       f"Authorization: Bearer {capability}\r\nContent-Length: 2\r\n"
+                       f"Connection: close\r\n\r\n{{}}").encode()
+            first = socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=3)
+            try:
+                first.sendall(request)
+                self.assertTrue(entered.wait(2), "first request must occupy the slot")
+                response = self._raw_exchange(
+                    proxy, "Content-Length: 2", body=b"{}", timeout=2)
+                self.assertTrue(response.startswith(b"HTTP/1.1 503 "),
+                                response.split(b"\r\n", 1)[0])
+                release.set()
+                first.settimeout(3)
+                data = b""
+                while b"\r\n" not in data:
+                    chunk = first.recv(1024)
+                    if not chunk:
+                        break
+                    data += chunk
+                self.assertTrue(data.startswith(b"HTTP/1.1 200 "), data[:80])
+            finally:
+                release.set()
+                first.close()
+        finally:
+            if proxy is not None:
+                proxy.close()
             upstream.shutdown()
             upstream.server_close()
 

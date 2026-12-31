@@ -1281,5 +1281,23 @@ class SummaryReadPathNamingTests(unittest.TestCase):
             self.assertNotIn("Traceback", result.stderr.decode("utf-8", "replace"))
 
 
+class NonObjectReceiptReaderTests(unittest.TestCase):
+    def test_summarizer_readers_reject_non_object_rows_with_path_and_line(self):
+        scripts = Path(__file__).resolve().parents[1]
+        for script, extra in (("summarize-prompt-eval.py", []),
+                              ("summarize-prompt-community.py", ["--repetitions", "1"])):
+            for text in ("null", "42", "[1, 2]", '[["a", 1]]'):
+                with self.subTest(script=script, text=text), \
+                        tempfile.TemporaryDirectory() as directory:
+                    receipt = Path(directory) / "results.jsonl"
+                    receipt.write_text(text + "\n", encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, str(scripts / script), str(receipt), *extra],
+                        capture_output=True, text=True, timeout=60)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("results.jsonl:1:", result.stderr)
+                    self.assertIn("receipt row is not an object", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

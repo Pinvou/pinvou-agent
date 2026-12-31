@@ -14,8 +14,10 @@ all-features = true
 [advisories]
 version = 2
 # CI 里 `cargo deny check advisories` 命中新漏洞就 fail;下面是已评估、暂不能在本仓修复的条目。
-# 真漏洞(anyhow RUSTSEC-2026-0190、crossbeam-epoch RUSTSEC-2026-0204)已通过 cargo update
-# 修掉(anyhow 1.0.104 / crossbeam-epoch 0.9.20),不再命中。
+# 真漏洞(anyhow RUSTSEC-2026-0190、crossbeam-epoch RUSTSEC-2026-0204、zbus RUSTSEC-2026-0724)
+# 已通过 cargo update 修掉(anyhow 1.0.105 / crossbeam-epoch 0.9.21 / zbus 5.19.1 + 6.9.0,
+# 2026-12-29),不再命中。若未来把 zbus 降级回 <5.19.1 或 <6.9.0(或 field-offset 回到
+# 已 yank 的 0.3.2-0.3.7),advisories/yanked 检查会重新报错,届时按公告重新评估。
 ignore = [
     # RUSTSEC-2026-0387 (crypto-bigint) entry removed 2026-12-11: the entry
     # no longer matched the graph when the sweep re-ran the advisories check

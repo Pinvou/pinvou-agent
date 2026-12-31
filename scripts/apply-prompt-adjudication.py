@@ -193,6 +193,8 @@ def read_jsonl_named(path):
                             parse_float=_reject_nonfinite_float)
         except ValueError as error:
             raise ValueError(f"{path}:{number}: unreadable line ({error})") from error
+        if not isinstance(row, dict):
+            raise ValueError(f"{path}:{number}: receipt row is not an object")
         try:
             key(row)
         except KeyError as error:

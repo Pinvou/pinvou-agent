@@ -414,7 +414,10 @@ prepare_data_lock() {
 
 model_complete() {
   root=$1
-  { [ -f "$root/model.onnx" ] || [ -f "$root/onnx/model_int8.onnx" ]; } &&
+  # Keep in sync with MODEL_ONNX_CANDIDATES in pinvou-knowledge/src/model_layout.rs.
+  { [ -f "$root/model.onnx" ] ||
+    [ -f "$root/onnx/model_int8.onnx" ] ||
+    [ -f "$root/onnx/model.onnx" ]; } &&
     [ -f "$root/tokenizer.json" ] &&
     [ -f "$root/config.json" ] &&
     [ -f "$root/special_tokens_map.json" ] &&

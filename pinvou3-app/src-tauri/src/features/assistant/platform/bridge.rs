@@ -2170,13 +2170,9 @@ impl Pinvou3Bridge {
             saved.is_some_and(|saved| saved.is_operator_owned_endpoint());
         let output_tokens = configured_output
             .or_else(|| {
-                is_operator_owned_endpoint
-                    .then_some(())
-                    .and_then(|()| {
-                        crate::core::model_context::operator_owned_output_declaration(
-                            context_tokens,
-                        )
-                    })
+                is_operator_owned_endpoint.then_some(()).and_then(|()| {
+                    crate::core::model_context::operator_owned_output_declaration(context_tokens)
+                })
             })
             // Documented-output anchors (core::model_context): cloud models the
             // base catalog has no output row for would otherwise ride the

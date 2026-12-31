@@ -69,12 +69,12 @@ server = [
 
 [dependencies]
 anyhow = { version = "1.0", optional = true }
-# Hold on 0.22: this graph's remaining 0.22 requirers are hf-hub's embedded
-# stack behind fastembed (reqwest 0.12, ureq 2.12, ort-sys build-dep); the
-# full app-side chain is documented in pinvou3-app/src-tauri/Cargo.toml's
-# base64 note. age 0.13 no longer requires 0.22 — it moved to ^0.23, and the
-# graph's 0.23 copy arrives via age, pem 4 (rcgen 0.14) and reqwest 0.13.
-# Revisit the split once the upstreams realign on one line.
+# Hold on 0.22: this graph's remaining direct base64 0.22.1 edges are
+# pinvou-knowledge and ureq 2.12 (pulled only by the ort-sys build script);
+# the full app-side chain is documented in pinvou3-app/src-tauri/Cargo.toml's
+# base64 note. age 0.13 and reqwest 0.13 already resolve to 0.23, and hf-hub is
+# gone now that fastembed's default hf-hub-native-tls feature is disabled.
+# Revisit the split once pinvou-knowledge and ureq realign on one line.
 base64 = "0.22"
 # 0.38 修 RUSTSEC-2026-0436（CFB/OLE2 解析器 panic/无界分配）；0.39 修 RUSTSEC-2026-0628 / calamine
 # issue #818（.xls/.xlsb/.ods 旧式读取器的长度/偏移/计数不设界；xlsx 为通告的
@@ -140,8 +140,11 @@ wait-timeout = { version = "0.2", optional = true }
 fastembed = { version = "4", optional = true, default-features = false, features = ["ort-load-dynamic"] }
 
 [target.'cfg(not(any(windows, all(target_os = "linux", target_arch = "loongarch64"))))'.dependencies]
-# Same hold rationale as the windows table above.
-fastembed = { version = "4", optional = true }
+# Same version hold rationale as the windows table above. Default features pull
+# `hf-hub-native-tls`, but embeddings load local user-supplied models via
+# `try_new_from_user_defined` and never use the HF Hub client. Keep only the ORT
+# binary download feature used by ort-sys, matching Windows' feature-off setup.
+fastembed = { version = "4", optional = true, default-features = false, features = ["ort-download-binaries"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

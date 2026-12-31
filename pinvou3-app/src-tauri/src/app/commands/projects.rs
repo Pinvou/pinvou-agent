@@ -1691,12 +1691,13 @@ pub async fn rebind_workspace_root(
         // fence: a blanket `map_err` on the publish closure would strip the
         // typed population back off the failure.
         crate::features::assistant::pending_approvals::commit_rebind_publication(
-            || {
-                agents
-                    .rebind_workspace_prefix(&from_for_agents, &to_for_agents)
-            },
+            || agents.rebind_workspace_prefix(&from_for_agents, &to_for_agents),
             |outcome| match outcome {
-                Ok(outcome) => outcome.affected.iter().map(|(sid, _)| sid.clone()).collect(),
+                Ok(outcome) => outcome
+                    .affected
+                    .iter()
+                    .map(|(sid, _)| sid.clone())
+                    .collect(),
                 Err(error) => error
                     .downcast_ref::<crate::features::codex_acp::RebindPrefixError>()
                     .map(|typed| {
@@ -5147,7 +5148,7 @@ mod tests {
         // this pin re-anchors the plain fence on its own lane instead of
         // "last fence in the file", which the repair fence displaced.
         let codex_publish = src
-            .find("agents\n                    .rebind_workspace_prefix(")
+            .find("agents.rebind_workspace_prefix(&from_for_agents")
             .expect("the codex publish must stay inside its fence closure");
         let plain_publish = src
             .find("|| plain_store.apply_rebind_workspace_bindings(plain_plan)")
@@ -5174,7 +5175,9 @@ mod tests {
             .find("outcome.rebound.iter().map(|(sid, _)| sid.clone()).collect()")
             .expect("the plain fence must advance/clear the plain rebound set");
         let codex_affected = src[codex_fence..plain_fence]
-            .find("outcome.affected.iter().map(|(sid, _)| sid.clone()).collect()")
+            .find(
+                "outcome\n                    .affected\n                    .iter()\n                    .map(|(sid, _)| sid.clone())\n                    .collect()",
+            )
             .expect("the codex fence must advance/clear the codex affected set");
         assert!(
             codex_fence + codex_affected > codex_publish,

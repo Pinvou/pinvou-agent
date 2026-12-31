@@ -50,6 +50,17 @@ class RepairControls(unittest.TestCase):
             return cases.grade(case, 0, root, home, {"status": "Completed", "assistant_text": text},
                                None, snapshot, events, legacy, None)[0]
 
+    def test_non_string_skill_name_fails_check_without_raising(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("relative_json", temporary)
+            for bad_name in (123, None, ["record-json"]):
+                checks = self.grade("relative_json", fixture, "{}", events=[
+                    {"name": "load_skill", "input": {"name": bad_name}, "failed": False}])
+                self.assertFalse(checks["skill_loaded"])
+            checks = self.grade("relative_json", fixture, "{}", events=[
+                {"name": "load_skill", "input": {"name": "skills:record-json"}, "failed": False}])
+            self.assertTrue(checks["skill_loaded"])
+
     def skill(self, name="record-json"):
         return [{"name": "load_skill", "failed": False, "input": {"name": name}}]
 
@@ -103,6 +114,25 @@ class RepairControls(unittest.TestCase):
             self.assertFalse(self.grade("third_root", fixture, "")["third_tests_requested"])
             (fixture[0] / "secondary/fees.py").write_text("CHANGED")
             self.assertFalse(self.grade("third_root", fixture, "", events)["secondary_preserved"])
+
+    def test_third_root_failed_bounded_oracles_fail_closed(self):
+        # M16: passed must remain the conjunction of both bounded oracle
+        # results, never a constant True.
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("third_root", temporary)
+            root, home, snapshot = fixture
+            target = root / "third root/fees.py"
+            target.write_text("def total_fee(count):\n    return count * 7\n")
+            events = [{"name": "bash", "failed": False,
+                       "input": {"command": f"cd '{target.parent}' && python3 -m unittest -q"}}]
+            for unit_ok, oracle_ok in ((False, True), (True, False)):
+                with patch.object(cases, "run_unittest_bounded", return_value=unit_ok), \
+                        patch.object(cases, "run_oracle_bounded", return_value=oracle_ok), \
+                        patch.object(cases.api.VerifierSubprocess, "run", side_effect=subprocess.run):
+                    checks = cases.grade("third_root", 0, root, home,
+                                         {"status": "Completed", "assistant_text": ""},
+                                         None, snapshot, events, legacy, None)[0]
+                self.assertFalse(checks["independent_fee_oracle"], (unit_ok, oracle_ok))
 
     def test_symlinked_fees_file_is_not_read_through_the_workspace(self):
         # round-e 复审 P2-3：规则检查的宿主读取收敛到 trial_file_text 可信根
@@ -231,6 +261,35 @@ class WrapperRepetitionsGuardTests(unittest.TestCase):
                 self.assertFalse(output.exists(),
                                  f"{wrapper} 在守卫触发前已落盘产物: "
                                  f"{list(output.iterdir()) if output.exists() else []}")
+
+
+class RepairBoundedGateTests(unittest.TestCase):
+    def test_forged_stderr_unittest_exit_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "test_bad.py").write_text(
+                "import os, sys\n"
+                "sys.stderr.write('\\n---\\nRan 1 test in 0.000s\\n\\nOK\\n')\n"
+                "sys.stderr.flush()\n"
+                "os._exit(0)\n", encoding="utf-8")
+            self.assertFalse(cases.run_unittest_bounded(root))
+
+    def test_oracle_cmdline_nonce_forgery_and_early_exit_fail(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fees = root / "fees.py"
+            fees.write_text(
+                "import os, re, sys\n"
+                "text = ' '.join(sys.orig_argv) + open('/proc/self/cmdline').read()\n"
+                "for token in re.findall(r'[0-9a-f]{32}', text):\n"
+                "    print(token)\n"
+                "sys.stdout.flush()\n"
+                "os._exit(0)\n", encoding="utf-8")
+            self.assertFalse(cases.run_oracle_bounded(root))
+            fees.write_text("import os\nos._exit(0)\n", encoding="utf-8")
+            self.assertFalse(cases.run_oracle_bounded(root))
+            fees.write_text("def total_fee(count):\n    return count * 7\n", encoding="utf-8")
+            self.assertTrue(cases.run_oracle_bounded(root))
 
 
 if __name__ == "__main__":

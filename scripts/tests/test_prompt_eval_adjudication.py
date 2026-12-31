@@ -233,6 +233,16 @@ class ReceiptReadNamingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"annotations\.jsonl: undecodable receipts"):
                 adjudication.read_jsonl_named(path)
 
+    def test_non_object_rows_name_file_and_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            for text in ("null", "42", "[1, 2]", '[["a", 1]]'):
+                with self.subTest(text=text):
+                    path.write_text(text + "\n", encoding="utf-8")
+                    with self.assertRaisesRegex(
+                            ValueError, r"results\.jsonl:1: receipt row is not an object"):
+                        adjudication.read_jsonl_named(path)
+
     def test_missing_key_field_names_file_and_line(self):
         # round-8 评审 minor：JSON 合法但缺 KEY_FIELD 的回执行原先要到 apply
         # 的 key(row) 才裸 KeyError 出局且不带路径。读取端按

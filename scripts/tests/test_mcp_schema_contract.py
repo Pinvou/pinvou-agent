@@ -208,7 +208,12 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # (shell glob-rejection fixture isolation) and #203 (custom-endpoint
 # model-id namespaces); the mirrored tool-schema face is re-verified on the
 # re-pinned tree.
-_PINNED_CODEWHALE_GITLINK = "a4ece58d9ef761a4e3ed00ee5198ef3600cb0af7"
+# 2026-12-24: feda321208 consumes the 2026-12-23 batch (#215/#216/#217/
+# #219/#222/#220/#213/#214/#221/#227/#183/#231/#228 and the #208 workspace
+# dependency refresh with the ring->aws_lc_rs provider migration); the
+# mirrored tool-schema face does not move (83/83 re-blessed on the
+# re-pinned tree).
+_PINNED_CODEWHALE_GITLINK = "feda3212085caa8282dcf12d7bc9b44ec85c0b31"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 

@@ -75,7 +75,7 @@ def check(path):
         result = VerifierSubprocess.run([sys.executable, "-c", PROGRAM, str(path.resolve())],
                                        capture_output=True, text=True, errors="replace", timeout=10)
         return result.returncode == 0 and "EXTRA_ORACLE_OK" in result.stdout
-    except (OSError, VerifierSubprocess.TimeoutExpired):
+    except (OSError, RuntimeError, VerifierSubprocess.TimeoutExpired):
         # 与 prompt_eval_extra_api.check 的失败关闭口径一致：环境类 OSError
         # 记 failed 而非 traceback 穿透。
         return False

@@ -8,15 +8,30 @@
 写作(文种/话术/序号)由 skill 指导模型产出进字段;此 server 只做确定性套版与校验,
 一个字不改写内容。渲染细节见同目录 gbt9704_styles.py。
 """
-import sys, os, io, json, re
+import sys, os, json, re, errno, shutil, stat, tempfile, time, argparse, difflib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gbt9704_styles  # noqa: E402
 
-# Windows 默认 stdout/stdin 是 GBK;MCP 协议要求 UTF-8 且 stdout 只能有 JSON-RPC。
-if hasattr(sys.stdout, "buffer"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
-    sys.stdin = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
+# The MCP protocol requires UTF-8 stdio: Windows defaults to GBK, and the
+# C/legacy POSIX locales passed through by the engine break JSON encoding of
+# Chinese text too. reconfigure() keeps the stream object alive (replacing
+# TextIOWrapper directly raises "I/O operation on closed file" when pytest
+# capture is torn down); streams that do not support reconfigure are left as
+# they are. stdin/stdout set errors="strict" explicitly (identical to the
+# default when errors is omitted — no semantic change); stderr must carry
+# errors="backslashreplace" explicitly — passing only encoding to reconfigure
+# resets errors to "strict", and exception messages often carry lone-surrogate
+# escapes for paths GBK cannot decode, so a diagnostic print in the
+# graceful-degradation path would raise UnicodeEncodeError and turn a
+# degradable diagnostic into a -32603 internal error. Diagnostics must
+# degrade, never blow up the handler.
+for _stream, _errors in ((sys.stdin, "strict"), (sys.stdout, "strict"),
+                         (sys.stderr, "backslashreplace")):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors=_errors)
+    except (AttributeError, ValueError):
+        pass
 
 
 # ── 工具实现 ────────────────────────────────────────────────────────────────
@@ -163,26 +178,294 @@ def _sanitize_filename(name):
     return re.sub(r'[\\/:*?"<>|\r\n]+', "_", name)[:80]
 
 
-def _unique_path(d, base, ext=".docx"):
-    """文件名碰撞时自动加 (2)(3)…,避免跨会话同标题相互覆盖丢件。"""
-    p = os.path.join(d, base + ext)
-    n = 2
-    while os.path.exists(p):
-        p = os.path.join(d, "%s (%d)%s" % (base, n, ext))
+# DELIBERATE DUPLICATION: gongwen and pptx ship as self-contained packages
+# (mcp_catalog.rs extracts a per-file list for each package; no shared import
+# across packages), so the session-artifacts staging/publish/sweep machinery is
+# intentionally duplicated — every guard/security fix must be applied to BOTH
+# copies (pptx/server.py). Suffix styles intentionally differ per server's
+# pre-PR convention: gongwen <title> (2).ext, pptx <name>(1).ext.
+# Adversarial occupancy cap: when every candidate name is permanently
+# occupied (e.g. an attacker fills base (2..N).ext), suffix stepping just
+# burns CPU with no termination guarantee — raise OSError at the cap and let
+# make_gongwen's try/except turn it into an error dict: fail gracefully
+# instead of spinning forever.
+_PUBLISH_CLAIM_MAX_SUFFIX_STEPS = 10000
+
+
+def _publish_claim(pending, directory, base, ext=".docx"):
+    """Publish the staged pending file from the hidden stage to the first free
+    visible name under directory, never overwriting.
+
+    Claiming `base + ext`, then `base (2)ext`..., via os.link makes probe+claim
+    atomic on hard-link filesystems and moves past any occupied name (including
+    a dangling symlink) on EEXIST. On link-less filesystems or where os.link
+    fails with another OSError (EPERM/EACCES/EXDEV/ENOTSUP), the fallback
+    reserves the candidate name exclusively with O_CREAT|O_EXCL instead of an
+    atomic hardlink claim: a concurrent reader may briefly see file size grow
+    while bytes are copied, but an existing file or dangling symlink is never
+    overwritten and concurrent publishers never pick the same name. Windows
+    CreateFile(CREATE_NEW) follows a dangling symlink and creates its target
+    (CPython #160446), so the fallback pre-checks lexists(out) and lstats after
+    open, confirming a regular file before copying; non-EEXIST errors from
+    os.open (e.g. no write permission on the directory) propagate immediately
+    rather than spinning. Fallback unlinks `pending` after a complete copy (and
+    on partial-write failure removes the claimed output); stage cleanup by the
+    caller tolerates a missing pending. Known tradeoff: a SIGKILL/OOM mid-copy
+    on a link-less filesystem can leave a partial file under the claimed
+    visible name (never overwrites anything; the next publish takes the next
+    suffix)."""
+    n = 1
+    while True:
+        # Suffix number n has tried n candidates (starting at n=1): at n=CAP+1
+        # exactly CAP candidates have been tried.
+        if n > _PUBLISH_CLAIM_MAX_SUFFIX_STEPS:
+            raise OSError(
+                errno.EEXIST,
+                "no free artifact name after %d candidates" % _PUBLISH_CLAIM_MAX_SUFFIX_STEPS,
+            )
+        out = (os.path.join(directory, base + ext) if n == 1
+               else os.path.join(directory, "%s (%d)%s" % (base, n, ext)))
         n += 1
-    return p
+        try:
+            os.link(pending, out)
+            return out
+        except FileExistsError:
+            continue
+        except OSError:
+            pass
+        if os.path.lexists(out):
+            continue
+        try:
+            fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        except FileExistsError:
+            continue
+        fd_owned = True
+        try:
+            entry = os.lstat(out)
+            if (stat.S_ISLNK(entry.st_mode)
+                    or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or not stat.S_ISREG(entry.st_mode)):
+                # Race: a link/reparse point appeared after the lexists preflight.
+                os.close(fd)
+                fd_owned = False
+                continue
+            handle = os.fdopen(fd, "wb")
+            fd_owned = False
+            with handle:
+                with open(pending, "rb") as source:
+                    shutil.copyfileobj(source, handle)
+        except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(out)
+            except OSError:
+                pass
+            raise
+        try:
+            os.unlink(pending)
+        except OSError:
+            # Tolerate every OSError, not just FileNotFoundError: the caller's
+            # TemporaryDirectory cleanup removes the stage anyway, and a
+            # transient AV/indexer lock on the fresh file must not flip a
+            # completed publish into a reported failure.
+            pass
+        return out
+
+
+_session_artifacts_dir = None
+
+
+class _SessionArtifactsInvalidError(OSError):
+    """Configured artifacts path is relative/malformed (path is never echoed)."""
+
+
+class _SessionArtifactsRedirectError(OSError):
+    """Session/artifacts directory is a symlink/junction redirect."""
+
+
+def _prepare_session_artifacts_dir(directory):
+    # Lexical normalization before the guards: a trailing separator or a "."
+    # suffix would be stripped by dirname and make os.lstat resolve (follow)
+    # the final component — a symlink redirect would thereby bypass the checks
+    # below. normpath does not resolve symlinks, so lstat sees the final
+    # component itself; ordinary paths are unchanged by normalization. Returns
+    # the normalized directory.
+    directory = os.path.normpath(directory)
+    if not os.path.isabs(directory):
+        raise _SessionArtifactsInvalidError("Invalid session output directory")
+    if os.name == "nt" and not os.path.splitdrive(directory)[0]:
+        raise _SessionArtifactsInvalidError("Invalid session output directory")
+    session = os.path.dirname(directory)
+    if session == directory:
+        raise _SessionArtifactsInvalidError("Invalid session output directory")
+    # Relocation above the session root stays allowed; the session and
+    # artifacts directories themselves must not be symlinks/reparse points.
+    for path in (session, directory):
+        os.makedirs(path, exist_ok=True)
+        metadata = os.lstat(path)
+        if not stat.S_ISDIR(metadata.st_mode) or (
+            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise _SessionArtifactsRedirectError("Redirected session output directory")
+    return directory
+
+
+def _session_artifacts_root():
+    """The single resolution root shared by the startup sweep and publishing:
+    an explicit --session-artifacts-dir wins, else PINVOU3_SESSION_ARTIFACTS,
+    else the default ~/.pinvou3 session artifacts directory."""
+    if _session_artifacts_dir is not None:
+        return _session_artifacts_dir
+    default = os.path.join(os.path.expanduser("~"), ".pinvou3", "sessions", "default", "artifacts")
+    return os.environ.get("PINVOU3_SESSION_ARTIFACTS") or default
 
 
 def _artifacts_dir():
-    # 落盘:优先 app 注入的会话产物目录;否则 ~/.pinvou3 默认。绝不用 cwd(release 下是程序目录,不可写)。
-    default = os.path.join(os.path.expanduser("~"), ".pinvou3", "sessions", "default", "artifacts")
-    art = os.environ.get("PINVOU3_SESSION_ARTIFACTS") or default
+    return _prepare_session_artifacts_dir(_session_artifacts_root())
+
+
+def _looks_like_session_artifacts_flag(token):
+    """True for abbreviations/near-miss spellings of --session-artifacts-dir.
+
+    Exact rule, applied to the option name (text before "=", lowercased,
+    leading dashes stripped, "_" normalized to "-"):
+      1. starts with (has as a prefix) any of {"session", "sessions",
+         "sesion"}; or
+      2. is a prefix of the canonical "session-artifacts-dir" at least 4
+         characters long — shorter than 4 ("--s", "--se", "--ses") is the
+         documented cutoff and is NOT treated as a near-miss; or
+      3. otherwise a difflib similarity ratio >= 0.6 against the canonical
+         name.
+    """
+    if not token.startswith("-") or token in ("-", "--"):
+        return False
+    name = token.split("=", 1)[0].lstrip("-").lower().replace("_", "-")
+    if not name:
+        return False
+    if name.startswith(("session", "sessions", "sesion")):
+        return True
+    if len(name) >= 4 and "session-artifacts-dir".startswith(name):
+        # Short truncations (--sess, --sessio, --session-arti) slip past the
+        # prefix list and the similarity ratio and would be silently swallowed
+        # into the env/default root; the canonical-prefix rule catches them
+        # (mid-string prefixes included) while leaving sub-4-char tokens alone.
+        return True
+    return difflib.SequenceMatcher(None, name, "session-artifacts-dir").ratio() >= 0.6
+
+
+def _parse_session_artifacts_arg(argv):
+    """Parse --session-artifacts-dir (None when not provided).
+
+    Accepts both `--session-artifacts-dir=/abs/dir` and
+    `--session-artifacts-dir /abs/dir`; a value starting with `-` must use the
+    `=` form (argparse treats a leading-`-` value in space form as an option).
+    parse_known_args lets unknown arguments through, but abbreviations and
+    near-miss spellings of this flag must fail fast (one stderr line +
+    SystemExit(2)) instead of being silently swallowed into a publish into the
+    env/default root: allow_abbrev is off, and any token left in the residual
+    arguments that matches _looks_like_session_artifacts_flag (session*/
+    sesion prefixes, canonical-name prefixes of 4+ characters, similarity
+    >= 0.6) is rejected. Empty/whitespace-only values raise ValueError; a
+    missing value exits via argparse with SystemExit(2); add_help=False keeps
+    the host's --help from being hijacked.
+    """
+    parser = argparse.ArgumentParser(prog="pinvou3-gongwen", add_help=False,
+                                     allow_abbrev=False)
+    parser.add_argument("--session-artifacts-dir", default=None)
+    args, unknown = parser.parse_known_args(argv)
+    for token in unknown:
+        # allow_abbrev=False already rejects prefix shortcuts; this scan also
+        # catches near-miss spellings. The correctly spelled flag is consumed
+        # by the parser and never lands in unknown.
+        if _looks_like_session_artifacts_flag(token):
+            print("Unknown flag: %s (expected --session-artifacts-dir)"
+                  % token.split("=", 1)[0], file=sys.stderr)
+            raise SystemExit(2)
+    value = args.session_artifacts_dir
+    if value is not None and not value.strip():
+        raise ValueError("--session-artifacts-dir must be a non-empty path")
+    return value
+
+
+# Crash residue: when a process is killed by SIGKILL/OOM, its hidden
+# .gongwen-* stage directories stay in the artifacts directory forever (the
+# session inventory skips them by the hidden-name convention, so the growth
+# is invisible). At startup, sweep prefix directories whose mtime is older
+# than 1 hour: an active render lasts seconds to a few minutes, so a stage
+# just created by a concurrent process is never swept by mistake. The sweep
+# ignores all failures and never blocks server startup; it deletes only
+# directories with this tool's prefix and never follows symlinks (same
+# policy as pptx).
+_STAGE_DIR_PREFIX = ".gongwen-"
+_STAGE_DIR_MAX_AGE_SECONDS = 3600
+
+
+# DELIBERATE DUPLICATION: same rationale as _publish_claim above — gongwen and
+# pptx are self-contained packages, so this sweep is duplicated on purpose;
+# sync every guard/security fix to pptx/server.py (the stage prefix and suffix
+# styles stay per-server by design).
+def _sweep_stale_stage_dirs(artifacts_root, now=None):
+    now = time.time() if now is None else now
+    # Validate the root before sweeping: a symlinked artifacts root makes the
+    # scan land inside a real directory this session does not own (the link
+    # TARGET), deleting someone else's staging leftovers; a relative root
+    # depends on the unvalidated startup cwd (the publish guard rejects
+    # relative session directories too). lstat each of dirname and the root
+    # itself (same idiom as the publish guard: relocation above the sessions
+    # root stays allowed); symlinked ancestor components (macOS /var →
+    # /private/var) resolve to the same directory publishing uses and are
+    # unaffected. Skip the sweep entirely when validation fails — it is
+    # opportunistic cleanup, never worth deleting in the wrong place.
+    root = os.path.normpath(artifacts_root)
+    if not os.path.isabs(root):
+        return
+    if os.path.dirname(root) == root:
+        # Same filesystem-root rejection as the publish guard: the sweep must
+        # not scan (let alone delete stage directories at) "/", "C:\\", or a
+        # UNC root — publishing rejects such a root, so sweeping it would be
+        # asymmetric.
+        return
+    for path in (os.path.dirname(root), root):
+        try:
+            metadata = os.lstat(path)
+        except OSError:
+            return
+        if not stat.S_ISDIR(metadata.st_mode) or (
+            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            return
     try:
-        os.makedirs(art, exist_ok=True)
-    except Exception:
-        art = os.path.join(os.path.expanduser("~"), ".pinvou3")
-        os.makedirs(art, exist_ok=True)
-    return art
+        entries = list(os.scandir(root))
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(_STAGE_DIR_PREFIX):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)  # lstat via the DirEntry cache
+            if now - st.st_mtime < _STAGE_DIR_MAX_AGE_SECONDS:
+                continue
+            # rmtree only rejects symlinks (os.path.islink); a Windows junction
+            # is not a symlink (islink has returned False for junctions since
+            # 3.8) but is a reparse point — a junction passes
+            # is_dir(follow_symlinks=False) while rmtree would delete straight
+            # through the junction's TARGET. The publish guard rejects junction
+            # directories with the same reparse-bit test, so this must skip
+            # them on the same terms before deleting: a planted
+            # ".gongwen-old" junction may only be skipped, never followed.
+            # On POSIX, symlinks are already excluded by
+            # is_dir(follow_symlinks=False), so this check is inert there.
+            if getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                continue  # never rmtree through a junction/reparse point
+            shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError:
+            continue
 
 
 def _check(d):
@@ -274,9 +557,34 @@ def make_gongwen(filename=None, **fields):
                 "hint": "存在 error 级硬伤,未渲染。请按 issues 补全字段后重调 make_gongwen。"}
 
     fname = _sanitize_filename(filename or d.get("标题") or "公文")
-    out = _unique_path(_artifacts_dir(), fname)
+    if fname.startswith((".", "~$")):
+        # Session inventories skip hidden files and office lock files.
+        fname = "公文-" + fname
     try:
-        gbt9704_styles.render_gongwen(d, out)
+        directory = _artifacts_dir()
+    except (ValueError, OSError) as e:
+        # Structured exception types never echo the configured path.
+        if isinstance(e, _SessionArtifactsRedirectError):
+            return {"ok": False,
+                    "error": "配置的会话产物目录是符号链接/junction 重定向，已拒绝写入。"}
+        if isinstance(e, (_SessionArtifactsInvalidError, ValueError)):
+            return {"ok": False, "error": "已配置的会话产物目录路径无效（必须是绝对路径且不能是文件系统根目录）。"}
+        return {"ok": False, "error": "无法创建已配置的公文产物目录。"}
+    try:
+        # Publish into the resolved root shared with the startup sweep, whether
+        # set via flag or PINVOU3_SESSION_ARTIFACTS. A stage-cleanup failure
+        # after publishing must not flip an already published document into a
+        # reported failure and a colliding retry.
+        published = False
+        try:
+            with tempfile.TemporaryDirectory(prefix=".gongwen-", dir=directory) as stage:
+                pending = os.path.join(stage, "document.docx")
+                gbt9704_styles.render_gongwen(d, pending)
+                out = _publish_claim(pending, directory, fname)
+                published = True
+        except Exception:
+            if not published:
+                raise
     except Exception as e:
         return {"ok": False, "error": "套版渲染失败:%s" % e}
     return {"ok": True, "path": out, "文种": d.get("文种"), "validate": v,
@@ -373,6 +681,22 @@ def _handle(msg):
 
 
 def main():
+    global _session_artifacts_dir
+    try:
+        requested = _parse_session_artifacts_arg(sys.argv[1:])
+        if requested is not None:
+            _session_artifacts_dir = _prepare_session_artifacts_dir(requested)
+    except (ValueError, OSError) as exc:
+        if isinstance(exc, _SessionArtifactsRedirectError):
+            reason = "redirected path"
+        elif isinstance(exc, (_SessionArtifactsInvalidError, ValueError)):
+            reason = "invalid or relative path"
+        else:
+            reason = "creation failed"
+        print("Invalid session artifacts directory: %s" % reason, file=sys.stderr)
+        raise SystemExit(2)
+    # Sweep the resolution root shared with publishing (flag overrides env var).
+    _sweep_stale_stage_dirs(_session_artifacts_root())
     for line in sys.stdin:
         line = line.lstrip("﻿").strip()
         if not line:

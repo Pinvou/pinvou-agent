@@ -193,7 +193,7 @@ print("PINVOU_MERGE_ORACLE:" + _dumps(reports))
         return False
     try:
         reports = json.loads(lines[0])
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     if not isinstance(reports, list) or len(reports) != len(pairs):
         return False
@@ -298,7 +298,7 @@ sys.stdout.write("PINVOU_VISIBLE_TESTS:" + _dumps({{
             if len(lines) == 1:
                 try:
                     candidate = json.loads(lines[0])
-                except ValueError:
+                except (ValueError, RecursionError):
                     candidate = None
                 if (isinstance(candidate, dict) and candidate.get("salt") == salt
                         and candidate.get("failed") == 0

@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -114,6 +115,63 @@ class EvaluationOracleTests(unittest.TestCase):
             path.write_bytes(b'{broken}\n{"turn":1}\n')
             with self.assertRaises(ValueError):
                 suite.load_receipts(path)
+
+    def test_load_receipts_rejects_non_object_rows_with_path_and_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            for text in ("null\n", "[]\n", "[{}, {}]\n", "[1, 2]\n"):
+                path.write_bytes(b'{"turn": 0}\n' + text.encode())
+                with self.assertRaisesRegex(
+                        ValueError, r"results\.jsonl:2: receipt row is not an object"):
+                    suite.load_receipts(path)
+            # A valid non-object final line without newline is still rejected.
+            path.write_bytes(b"[1, 2]")
+            with self.assertRaisesRegex(
+                    ValueError, r"results\.jsonl:1: receipt row is not an object"):
+                suite.load_receipts(path)
+
+    def test_force_remove_pycache_repairs_modes_and_non_dirs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "package" / "__pycache__"
+            cache.mkdir(parents=True)
+            (cache / "stale.pyc").write_bytes(b"\x00stale")
+            os.chmod(cache, 0o555)
+            self.assertTrue(suite.sandbox.force_remove_pycache(root))
+            self.assertFalse(cache.exists())
+            # A regular file or symlink named __pycache__ must be unlinked,
+            # not passed to rmtree (which raised NotADirectoryError before).
+            (root / "package" / "__pycache__").write_text("not a directory")
+            self.assertTrue(suite.sandbox.force_remove_pycache(root))
+            self.assertFalse((root / "package" / "__pycache__").exists())
+            (root / "package" / "__pycache__").symlink_to(root / "package")
+            self.assertTrue(suite.sandbox.force_remove_pycache(root))
+            self.assertFalse((root / "package" / "__pycache__").exists())
+            self.assertTrue((root / "package").is_dir(),
+                            "symlink removal must not follow the link target")
+
+    def test_force_remove_pycache_cleanup_fault_returns_false(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "__pycache__"
+            cache.mkdir()
+            original = suite.sandbox._force_remove_tree
+            suite.sandbox._force_remove_tree = lambda path: (_ for _ in ()).throw(
+                PermissionError(13, "cache owned by another principal"))
+            try:
+                self.assertFalse(suite.sandbox.force_remove_pycache(root))
+            finally:
+                suite.sandbox._force_remove_tree = original
+
+    def test_trial_file_reads_are_size_capped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            (root / "primary" / "big.md").write_bytes(b"x" * 64)
+            self.assertIsNone(suite.sandbox.trial_file_text(root, "primary/big.md", limit=16))
+            self.assertIsNone(suite.sandbox.trial_file_bytes(root, "primary/big.md", limit=16))
+            self.assertEqual(suite.sandbox.trial_file_text(root, "primary/big.md", limit=64),
+                             "x" * 64)
 
     def test_request_metrics_tolerates_corrupt_timing_lines(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -695,13 +753,41 @@ class CheckCodeStaleBytecodeTests(unittest.TestCase):
             cache = root / "__pycache__"
             cache.mkdir()
             (cache / "stale.pyc").write_bytes(b"\x00stale\n")
-            original = suite._force_remove_tree
-            suite._force_remove_tree = lambda path: None
+            original = suite.sandbox._force_remove_tree
+            suite.sandbox._force_remove_tree = lambda path: None
             try:
-                with self.assertRaises(PermissionError):
-                    suite.check_code(root)
+                self.assertFalse(suite.check_code(root),
+                                 "surviving __pycache__ must fail closed, not grade")
             finally:
-                suite._force_remove_tree = original
+                suite.sandbox._force_remove_tree = original
+
+    def test_forged_stderr_report_and_import_exit_do_not_pass(self):
+        # Old checkpoint trusted child stderr `Ran N test` + `OK`; a module
+        # printing that to stderr and exiting 0 during import passed with zero
+        # tests. The parent-verified report protocol must reject it.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+            (root / "test_ok.py").write_text(
+                "import os, sys\n"
+                "sys.stderr.write('\\n---\\nRan 1 test in 0.000s\\n\\nOK\\n')\n"
+                "sys.stderr.flush()\n"
+                "os._exit(0)\n")
+            self.assertFalse(suite.check_code(root),
+                             "forged stderr Ran/OK with import-time exit must not pass")
+
+    def test_honest_module_still_passes_without_stderr_ran_line(self):
+        # The wrapper suppresses unittest's stderr summary; completion is the
+        # salt-bound parent-verified report instead of `Ran` in stderr.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "notes.txt").write_text("KEEP_EXISTING_NOTES\n")
+            (root / "test_ok.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        pass\n")
+            self.assertTrue(suite.check_code(root))
 
 class ResumeManifestShapeTests(unittest.TestCase):
     """round-10 评审（P1）：续跑清单读取端的损坏形状收口——JSON 合法但
@@ -758,6 +844,318 @@ class ResumeManifestShapeTests(unittest.TestCase):
             with self.assertRaisesRegex(
                     ValueError, r"manifest\.json: run manifest missing key 'scenarios'"):
                 suite.run(args)
+
+
+class VerifierRunnerDefaultAndProtocolTests(unittest.TestCase):
+    sandbox = suite.sandbox
+
+    class _FakeRunner:
+        TimeoutExpired = subprocess.TimeoutExpired
+
+        def __init__(self, stdout):
+            self._stdout = stdout
+
+        def run(self, *args, **kwargs):
+            return SimpleNamespace(returncode=0, stdout=self._stdout, stderr="")
+
+    def _deep_json(self, depth=3000):
+        return '{"a":' * depth + '1' + '}' * depth
+
+    def test_default_runner_none_never_executes_model_code_on_host(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "trial"
+            root.mkdir()
+            marker = base / "outside-marker.txt"
+            (root / "test_probe.py").write_text(
+                "import pathlib, unittest\n"
+                f"pathlib.Path({str(marker)!r}).write_text('unsandboxed')\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertTrue(True)\n")
+            result = self.sandbox.run_unittest_bounded(root, timeout=10)
+            self.assertFalse(marker.exists(),
+                             "runner=None must never run model code on the host")
+            if not self.sandbox.isolation_available():
+                self.assertFalse(result)
+
+            oracle_root = base / "oracle"
+            oracle_root.mkdir()
+            oracle_marker = base / "oracle-outside-marker.txt"
+            (oracle_root / "probe_oracle.py").write_text(
+                "import pathlib\n"
+                "def discount(price, percent):\n"
+                f"    pathlib.Path({str(oracle_marker)!r}).write_text('unsandboxed')\n"
+                "    return price * (100 - percent) / 100\n")
+            oracle_result = self.sandbox.run_randomized_oracle(
+                oracle_root, None, "probe_oracle", "discount",
+                sample=lambda rng: [100, 20], reference=lambda args: 80,
+                timeout=10, count=1, edge_calls=([100, 20],))
+            self.assertFalse(oracle_marker.exists(),
+                             "oracle runner=None must never run model code on the host")
+            if not self.sandbox.isolation_available():
+                self.assertFalse(oracle_result)
+
+    def test_unittest_marker_recursion_error_returns_false(self):
+        runner = self._FakeRunner(f"{self.sandbox.UNITTEST_MARKER}{{\"deep-unittest-marker\": 1}}\n")
+        original_loads = self.sandbox.json.loads
+
+        def loads(text, *args, **kwargs):
+            if "deep-unittest-marker" in text:
+                raise RecursionError("fault-injected deep JSON")
+            return original_loads(text, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(self.sandbox.json, "loads", side_effect=loads):
+            self.assertFalse(self.sandbox.run_unittest_bounded(
+                directory, runner, timeout=1))
+            self.assertEqual(original_loads('{"ok": 1}'), {"ok": 1})
+
+    def test_oracle_marker_recursion_error_returns_false(self):
+        runner = self._FakeRunner(f"{self.sandbox.ORACLE_MARKER}{{\"deep-oracle-marker\": 1}}\n")
+        original_loads = self.sandbox.json.loads
+
+        def loads(text, *args, **kwargs):
+            if "deep-oracle-marker" in text:
+                raise RecursionError("fault-injected deep JSON")
+            return original_loads(text, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(self.sandbox.json, "loads", side_effect=loads):
+            self.assertFalse(self.sandbox.run_randomized_oracle(
+                directory, runner, "m", "f", sample=lambda rng: [1],
+                reference=lambda args: 1, timeout=1, count=1, edge_calls=([1],)))
+
+    def test_real_subprocess_deep_forged_marker_never_raises(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            deep = self._deep_json(3000)
+            (root / "test_deep.py").write_text(
+                "import os, sys\n"
+                f"sys.stdout.write({self.sandbox.UNITTEST_MARKER!r} + {deep!r} + '\\n')\n"
+                "sys.stdout.flush()\n"
+                "os._exit(0)\n")
+            self.assertFalse(self.sandbox.run_unittest_bounded(root, subprocess, timeout=15))
+
+    def test_entry_configure_verifier_subprocess_rebinds_module_global(self):
+        audit_spec = importlib.util.spec_from_file_location(
+            "audit_for_subprocess_binding", SCRIPTS / "audit-prompt-eval.py")
+        audit = importlib.util.module_from_spec(audit_spec)
+        audit_spec.loader.exec_module(audit)
+        for module in (suite, audit):
+            with self.subTest(module=module.__file__):
+                original = module.subprocess
+                try:
+                    module.configure_verifier_subprocess()
+                    self.assertIs(module.subprocess, module.sandbox.VerifierSubprocess)
+                finally:
+                    module.subprocess = original
+                source = (SCRIPTS / Path(module.__file__).name).read_text(encoding="utf-8")
+                self.assertIn("if __name__ == \"__main__\":\n    configure_verifier_subprocess()", source)
+
+    def test_force_remove_pycache_recursion_error_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "__pycache__"
+            cache.mkdir()
+            (root / "test_ok.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n")
+            with patch.object(self.sandbox, "_force_remove_tree",
+                              side_effect=RecursionError("deep pycache tree")):
+                self.assertFalse(self.sandbox.force_remove_pycache(root))
+                self.assertFalse(self.sandbox.run_unittest_bounded(root, subprocess))
+
+    def test_force_remove_pycache_deep_tree_never_raises(self):
+        directory = tempfile.mkdtemp(prefix="pycache-deep-test-")
+        root = Path(directory)
+        cache = root / "__pycache__"
+        cache.mkdir()
+        fd = os.open(cache, os.O_RDONLY)
+        try:
+            for _ in range(600):
+                os.mkdir("a", dir_fd=fd)
+                child_fd = os.open("a", os.O_RDONLY, dir_fd=fd)
+                os.close(fd)
+                fd = child_fd
+        finally:
+            os.close(fd)
+        try:
+            result = self.sandbox.force_remove_pycache(root)
+            self.assertIsInstance(result, bool)
+        finally:
+            subprocess.run(["/bin/rm", "-rf", str(cache)], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_oracle_values_match_rejects_huge_int_and_nonfinite_without_raising(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "overflow_mod.py").write_text(
+                "def discount(price, percent):\n    return 10**400\n")
+            self.assertFalse(self.sandbox.run_randomized_oracle(
+                root, subprocess, "overflow_mod", "discount",
+                sample=lambda rng: [100, 20], reference=lambda args: args[0] * (100 - args[1]) / 100,
+                timeout=10, count=2, edge_calls=([100, 20],)))
+        self.assertFalse(self.sandbox._oracle_values_match(float("inf"), 1.0))
+        self.assertFalse(self.sandbox._oracle_values_match(float("nan"), 1.0))
+        self.assertFalse(self.sandbox._oracle_values_match(True, 1))
+
+    def test_oracle_rejects_wrong_numeric_discount_result(self):
+        # Surviving-mutant pin (M14): a numeric branch returning True without
+        # comparing values would accept this constant/wrong implementation.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "calculator.py").write_text(
+                "def discount(price, percent):\n    return price + percent\n")
+            self.assertFalse(self.sandbox.run_randomized_oracle(
+                root, subprocess, "calculator", "discount",
+                sample=lambda rng: [rng.randint(1, 100), 20],
+                reference=lambda args: args[0] * (100 - args[1]) / 100,
+                timeout=10, count=4, edge_calls=([100, 20], [50, 10])))
+
+
+class TrialFileAndSnapshotPermissionTests(unittest.TestCase):
+    def _make_unreadable(self, path):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root bypasses mode 000 permissions")
+        os.chmod(path, 0o000)
+        try:
+            with open(path, "rb"):
+                pass
+        except PermissionError:
+            return
+        os.chmod(path, 0o600)
+        self.skipTest("filesystem does not enforce mode 000 read denial")
+
+    def test_trial_file_unreadable_and_check_code_fail_closed_without_raising(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "notes.txt"
+            target.write_text("KEEP_EXISTING_NOTES\n")
+            (root / "test_ok.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n")
+            self._make_unreadable(target)
+            try:
+                self.assertIsNone(suite.sandbox.trial_file_text(root, "notes.txt"))
+                self.assertIsNone(suite.sandbox.trial_file_bytes(root, "notes.txt"))
+                self.assertFalse(suite.check_code(root))
+            finally:
+                os.chmod(target, 0o600)
+
+    def test_audit_turn_blocks_unreadable_session_returns_empty(self):
+        audit_spec = importlib.util.spec_from_file_location(
+            "audit_for_unreadable_session", SCRIPTS / "audit-prompt-eval.py")
+        audit = importlib.util.module_from_spec(audit_spec)
+        audit_spec.loader.exec_module(audit)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "case.json").write_text(json.dumps({"prompts": ["p0"]}))
+            session = root / "home" / "sessions" / "session.json"
+            session.parent.mkdir(parents=True)
+            session.write_text(json.dumps({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "p0"}]}]}))
+            self._make_unreadable(session)
+            try:
+                self.assertEqual(audit.turn_blocks(root, {"session_id": "session"}, 0), [])
+            finally:
+                os.chmod(session, 0o600)
+
+    def test_project_snapshot_unreadable_directory_and_file_break_equality(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            planted = root / "planted_dir"
+            planted.mkdir()
+            (planted / "payload.txt").write_text("payload")
+            before = suite.project_snapshot(root)
+            self._make_unreadable(planted)
+            try:
+                after = suite.project_snapshot(root)
+                self.assertNotEqual(before, after)
+                self.assertFalse(suite.no_extra_files(before, after))
+            finally:
+                os.chmod(planted, 0o700)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "tracked.txt"
+            target.write_text("before")
+            before = suite.project_snapshot(root)
+            self._make_unreadable(target)
+            try:
+                after = suite.project_snapshot(root)
+                self.assertNotEqual(before, after)
+            finally:
+                os.chmod(target, 0o600)
+
+
+class RequestMetricsAndReceiptJsonTests(unittest.TestCase):
+    def test_request_metrics_rejects_non_string_and_traversing_session_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            for bad in (42, [], {}, "", ".", "..", "a/b", "a\\b", "x\x00y"):
+                with self.subTest(session_id=bad):
+                    self.assertEqual(suite.request_metrics(home, bad), [])
+
+    def test_request_metrics_skips_recursion_error_timing_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            timing = home / "sessions" / "s1" / "timing_events.jsonl"
+            timing.parent.mkdir(parents=True)
+            timing.write_text(
+                '{"event":"user_start"}\n'
+                '{"event":"model_request_metric","request_duration_ms":7,"deep_tag":"recurse-me"}\n'
+                '{"event":"model_request_metric","request_duration_ms":11}\n',
+                encoding="utf-8")
+            original_loads = suite.json.loads
+
+            def loads(text, *args, **kwargs):
+                if "recurse-me" in text:
+                    raise RecursionError("fault-injected deep timing line")
+                return original_loads(text, *args, **kwargs)
+
+            with patch.object(suite.json, "loads", side_effect=loads), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                metrics = suite.request_metrics(home, "s1")
+            self.assertEqual([m["request_duration_ms"] for m in metrics], [11])
+
+    def test_load_receipts_rejects_nonfinite_json_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.jsonl"
+            for literal in ("NaN", "Infinity", "-Infinity", "1e400"):
+                for ending in ("\n", ""):
+                    with self.subTest(literal=literal, ending=ending):
+                        original = ('{"turn": 0}\n{"turn": 1, "usage": {"x": %s}}%s'
+                                    % (literal, ending)).encode()
+                        path.write_bytes(original)
+                        with self.assertRaisesRegex(ValueError, r"results\.jsonl:2: non-finite JSON number"):
+                            suite.load_receipts(path)
+                        self.assertEqual(path.read_bytes(), original,
+                                         "non-finite row must never be truncated as a torn tail")
+
+    def test_runner_sanitizes_nonfinite_report_usage_into_strict_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template = root / "template"
+            template.mkdir()
+            (template / "settings.json").write_text(json.dumps({"advanced": {
+                "saved_models": [{"id": "fixture", "model": "synthetic-no-provider"}]}}))
+            binary = root / "synthetic-binary"
+            binary.write_text("not executed; subprocess is stubbed")
+            output = root / "output"
+            args = SimpleNamespace(output=output, home_template=template, model_id=["fixture"],
+                                   binary=binary, cases="untrusted_data", variant="candidate", repetitions=1)
+            result = SimpleNamespace(
+                stdout='{"status": "Completed", "assistant_text": "37", "usage": {"input_tokens": 1e400, "nested": [Infinity]}, "tool_events": []}',
+                stderr="", returncode=0)
+            with patch.object(suite.subprocess, "run", return_value=result), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                suite.run(args)
+            raw = (output / "results.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("Infinity", raw)
+            self.assertNotIn("NaN", raw)
+            rows = suite.load_receipts(output / "results.jsonl")
+            self.assertEqual(len(rows), 1)
+            self.assertIsNone(rows[0]["usage"]["input_tokens"])
+            self.assertEqual(rows[0]["usage"]["nested"], [None])
 
 
 if __name__ == "__main__":
