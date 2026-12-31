@@ -2181,8 +2181,16 @@ function isWorkspaceMentionLine(line) {
   // between "space-before-@" separators instead of whitespace tokens: each
   // run is one mention ("@my notes.md" is a single mention of path
   // "my notes.md"), and the line is producer prefix only when EVERY run
-  // starts with "@" and carries at least one path character (an empty
-  // "@ " run is not a producer form).
+  // starts with "@" and its path part carries at least one path character
+  // (an empty "@ " run is not a producer form — the previous length-only
+  // check still accepted "@a @ " and "@  @x", whose whitespace-only paths
+  // this rule rejects).
+  const runHasPathCharacter = (runStart, runEnd) => {
+    for (let index = runStart + 1; index < runEnd; index += 1) {
+      if (line[index] !== ' ' && line[index] !== '\t' && line[index] !== '\r') return true;
+    }
+    return false;
+  };
   // Residual ambiguity (inherent at the string layer, honestly disclosed):
   // a prose line that merely STARTS with "@word" and carries spaces parses
   // as a single space-path mention — "@alice please review" is
@@ -2195,11 +2203,11 @@ function isWorkspaceMentionLine(line) {
   let runStart = 0;
   for (let index = 1; index < line.length; index += 1) {
     if (!(line[index] === ' ' && line[index + 1] === '@')) continue;
-    if (index - runStart < 2) return false;
+    if (!runHasPathCharacter(runStart, index)) return false;
     runStart = index + 1;
     index += 1;
   }
-  return line.length - runStart >= 2;
+  return runHasPathCharacter(runStart, line.length);
 }
 
 function stripWorkspaceReferencePrefix(text) {

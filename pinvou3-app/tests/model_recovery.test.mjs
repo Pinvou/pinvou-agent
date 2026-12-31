@@ -586,3 +586,38 @@ for (const lane of ['web', 'tauriMain']) {
   assert.equal(lane.eventEpoch, epochBefore, 'the suppression arm must not move the liveness epoch');
   assert.equal(lane.timeline.length, timelineBefore, 'the regressive receipt stays out of the timeline');
 }
+
+// ── Round-10 A1 P3-5: an empty "@ " mention run is not a producer form ──
+// isWorkspaceMentionLine's own comment declares every run must carry at
+// least one path character, but the run-length-only check still classified
+// whitespace-only paths as producer mentions ("@ " alone, the trailing run
+// of "@a @ ", the middle run of "@  @x"), so the symmetric strip dropped
+// those lines on both compared sides. The comment is normative: pin the
+// classification it states.
+{
+  const laneSource = fs.readFileSync(new URL('../src/features/codex/code-native-lane.js', import.meta.url), 'utf8');
+  const extractFunction = name => {
+    const match = laneSource.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`));
+    assert.ok(match, `${name} must stay extractable for this guard pin`);
+    return match[0];
+  };
+  const sandbox = {};
+  vm.runInNewContext(extractFunction('isWorkspaceMentionLine'), sandbox);
+  assert.equal(sandbox.isWorkspaceMentionLine('@ '), false,
+    'a bare "@ " line is not a producer mention line');
+  assert.equal(sandbox.isWorkspaceMentionLine('@a @ '), false,
+    'a trailing whitespace-only run is not a producer form');
+  assert.equal(sandbox.isWorkspaceMentionLine('@  @x'), false,
+    'a middle whitespace-only run is not a producer form');
+  assert.equal(sandbox.isWorkspaceMentionLine('@ \r'), false,
+    'a CRLF whitespace-only run is not a producer form');
+  // Controls: real producer shapes keep stripping; prose keeps its row.
+  assert.equal(sandbox.isWorkspaceMentionLine('@a'), true, 'a single short mention stays a producer line');
+  assert.equal(sandbox.isWorkspaceMentionLine('@my notes.md'), true, 'the space-path shape stays a producer line');
+  assert.equal(sandbox.isWorkspaceMentionLine('@p1 @p2'), true, 'joined mentions stay a producer line');
+  assert.equal(sandbox.isWorkspaceMentionLine('@p1\r'), true, 'a CRLF mention line keeps its producer class');
+  assert.equal(sandbox.isWorkspaceMentionLine('@alice please review'), true,
+    'the disclosed space-path prose collision stays classified (symmetric strip)');
+  assert.equal(sandbox.isWorkspaceMentionLine('plain prose'), false, 'prose without a leading @ stays untouched');
+  assert.equal(sandbox.isWorkspaceMentionLine('@a @'), false, 'a trailing bare @ stays rejected');
+}
