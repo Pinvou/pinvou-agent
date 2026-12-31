@@ -555,3 +555,34 @@ for (const lane of ['web', 'tauriMain']) {
       'the adopted child wait stays open for closure queries');
   }
 }
+
+// ── Round-10 A1 P3-4: the regressive phantom-suppression arm changes nothing ──
+// A stale regressive waiting replay with no existing card of its lineage is
+// suppressed: the receipt is not recorded into lane.timeline, no item is
+// pushed, and the liveness epoch must not move. applyNativeChatEvent's
+// contract (返回是否有可视变化) therefore demands false — the previous true
+// made the React side re-render a byte-identical lane on every replayed
+// receipt.
+{
+  const regressive = {
+    operation_id: 'op-phantom', state: 'waiting', attempt: 1, max_attempts: 5,
+    next_retry_at_ms: Date.now() + 120_000,
+  };
+  const lane = createNativeLane();
+  lane.timeline.push(
+    { turn_id: 'turn-phantom', event: 'user_start', timestamp: 1000 },
+    // The settled prior row fires the regressive guard; its card is long
+    // gone, so the suppression arm (not the upsert) handles the replay.
+    { turn_id: 'turn-phantom', event: 'model_recovery', timestamp: 1010,
+      model_recovery: { operation_id: 'op-phantom', state: 'recovered', attempt: 1, max_attempts: 5, next_retry_at_ms: null } },
+  );
+  const itemsBefore = lane.items.length;
+  const epochBefore = lane.eventEpoch;
+  const timelineBefore = lane.timeline.length;
+  const changed = applyNativeChatEvent(lane, 'chat:transient_error',
+    { session_id: 's', model_recovery: regressive }, { language: 'en' });
+  assert.equal(changed, false, 'the suppressed regressive replay must report no visual change');
+  assert.equal(lane.items.length, itemsBefore, 'no card is pushed by the suppression arm');
+  assert.equal(lane.eventEpoch, epochBefore, 'the suppression arm must not move the liveness epoch');
+  assert.equal(lane.timeline.length, timelineBefore, 'the regressive receipt stays out of the timeline');
+}

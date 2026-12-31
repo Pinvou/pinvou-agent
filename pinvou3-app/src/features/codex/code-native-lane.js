@@ -736,14 +736,16 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         }
         // A stale regressive waiting receipt must not create a phantom bubble
         // when no existing card of that lineage is on screen; an existing card
-        // may still be updated/hidden in place.
+        // may still be updated/hidden in place. This arm provably changes
+        // nothing (no timeline record, no item push, no epoch move), so it
+        // reports no visual change per the dispatch contract above.
         if (regressiveWaiting) {
           const hasExistingCard = lane.items.some(item => item?.modelRecovery
             && !item.legacyConversationOnly
             && (p.model_recovery.operation_id
               ? item.modelRecovery.operation_id === p.model_recovery.operation_id
               : sameRecoveryReceiptIdentity(item.modelRecovery, p.model_recovery)));
-          if (!hasExistingCard) return true;
+          if (!hasExistingCard) return false;
         }
         const owningTurnId = childReceipt
           ? `agent:${agentId}`
