@@ -2068,14 +2068,21 @@ pub fn restore_checkpoint(
                 }
             ))
         })?;
-    // 2026-12-31 评审 P1（目录→普通文件替换冲突必须在写回前检出）：快照把
-    // 某路径跟踪成普通文件，工作区同路径却是目录且内含待保留敏感文件时，
-    // `checkout-index -f -a` 必须把目录替换成普通文件——实测（含本机 POSIX
-    // Git 与评审的 Windows Git fixture）会物理删除目录树，原件先于写回后的
-    // 保留判断死亡；随后忽略规则翻转时 check-ignore 对已不存在的子路径仍判
-    // 「ignored」，旧实现据此丢弃副本并报成功。checkout 前检出该冲突并中止
-    // 整个回退：工作区未动、原件全部存活，暂存明文副本按冗余清理。探测自身
-    // fail-closed：清单失败同样在写回前中止。
+    // 2026-12-31 review P1 (directory→regular-file replacement conflict must
+    // be detected before write-back): when a snapshot tracked some path as a
+    // regular file while the workspace holds a directory at the same path
+    // containing keep-worthy sensitive files, `checkout-index -f -a` must
+    // replace the directory with a regular file — verified in practice
+    // (including local POSIX Git and the review's Windows Git fixture) to
+    // physically delete the directory tree, so the originals die before the
+    // post-write-back keep judgment runs; afterwards, once the ignore rules
+    // flip, check-ignore still reports "ignored" for the now-missing
+    // subpaths, and the old implementation dropped the copies on that basis
+    // and reported success. Detect this conflict before checkout and abort
+    // the whole rewind: the workspace stays untouched, all originals
+    // survive, and the staged plaintext copies are cleaned up as redundant.
+    // The probe itself is fail-closed: a listing failure also aborts before
+    // write-back.
     match find_tracked_conflict_with_staged(&repo, &execution_root, &staged_secrets) {
         Ok(true) => {
             let cleanup = fs::remove_dir_all(&keep_dir);
@@ -2709,16 +2716,23 @@ fn snapshot_ignore_flip_dirs(repo: &Path, execution_root: &Path) -> Result<Vec<S
     Ok(flip_dirs)
 }
 
-/// 回退写回前的目录替换冲突探测（2026-12-31 评审 P1）：影子 index 此刻持有
-/// 恢复目标树（read-tree + 敏感条目清理之后），逐条流式读取其跟踪清单，
-/// 判定是否有跟踪条目落在任一已暂存候选的祖先路径上——或恰好等于候选路径
-/// （清理本应删掉它，防御性兜底）。这类条目让 `checkout-index -f -a` 把
-/// 候选所在目录替换成普通文件/链接：Git 会先物理移除目录树（POSIX 与
-/// Windows 实测同行为），待保留原件先于写回后的保留判断死亡；其后基于规
-/// 则的 check-ignore 对已不存在的子路径仍可能判 ignored，丢弃唯一副本还报
-/// 成功。命中返回 `Ok(true)`；清单失败按 `Err` 返回，调用方在写回前中止
-/// 整个回退（fail-closed）。记录单条驻留内存，冲突集为候选的少量祖先；错
-/// 误不携带路径（候选含敏感相对路径，与模块其他错误同一披露口径）。
+/// Directory-replacement conflict probe before the rewind write-back
+/// (2026-12-31 review P1): the shadow index holds the restore target tree at
+/// this point (after read-tree plus sensitive-entry cleanup), and the tracked
+/// listing is streamed record by record to decide whether any tracked entry
+/// lands on an ancestor path of a staged candidate — or exactly equals the
+/// candidate path (which cleanup should have removed; defensive fallback).
+/// Such entries make `checkout-index -f -a` replace the directory containing
+/// the candidate with a regular file/symlink: Git physically removes the
+/// directory tree first (same verified behavior on POSIX and Windows), so
+/// the keep-worthy originals die before the post-write-back keep judgment
+/// runs; afterwards the rule-based check-ignore can still report ignored for
+/// the now-missing subpaths, dropping the only copy while reporting success.
+/// Returns `Ok(true)` on a hit; a listing failure returns `Err`, and the
+/// caller aborts the whole rewind before write-back (fail-closed). One
+/// record at a time stays in memory and the conflict set is the candidates'
+/// few ancestors; errors carry no path (the candidates hold sensitive
+/// relative paths, same disclosure contract as the module's other errors).
 fn find_tracked_conflict_with_staged(
     repo: &Path,
     execution_root: &Path,
@@ -2785,13 +2799,18 @@ fn ignore_flip_possible(path: &Path, flip_dirs: &[String]) -> bool {
 /// 本步没有可失败分支：改写后的失败面保持在既有「如实报告已完成阶段」的
 /// 清理/放回路径内，不会制造「报错但回退已发生」的新状态。
 ///
-/// 2026-12-31 评审 P1（终判必须核实原件存活）：check-ignore 是纯规则判定，
-/// 不问路径是否还存在。「仍 ignored → clean 不波及 → 副本冗余」的推理隐含
-/// 前提是原件仍在旧路径上；checkout-index 已把候选所在目录替换掉时（探测
-/// 网外的残留替换路径）规则会描述一个已消失的子路径，此时丢弃副本等于把
-/// 仅存数据销毁后报成功。因此判 ignored 的候选必须经 lstat 复核原件仍是
-/// 普通文件才丢弃副本；原件缺失/非普通文件的候选进入放回清单，由放回侧
-/// 祖先校验如实报「放回失败、副本保留」。
+/// 2026-12-31 review P1 (the final judgment must verify the original is
+/// alive): check-ignore is a pure rule decision and never asks whether the
+/// path still exists. The "still ignored → clean does not touch it → copy is
+/// redundant" reasoning silently assumes the original still sits at the old
+/// path; once checkout-index has already replaced the candidate's directory
+/// (residual replacement paths outside the probe net) the rule describes a
+/// subpath that no longer exists, and dropping the copy then destroys the
+/// only remaining data while reporting success. A candidate judged ignored
+/// must therefore have its original re-verified via lstat as still a regular
+/// file before the copy is dropped; candidates whose original is missing or
+/// no longer a regular file enter the reinstate list, where the reinstate
+/// side's ancestor check honestly reports "reinstate failed, copy kept".
 fn partition_staged_secrets(
     repo: &Path,
     execution_root: &Path,
@@ -2814,10 +2833,13 @@ fn partition_staged_secrets(
             if !ignored {
                 return true;
             }
-            // clean 不波及 ignored 文件，明文副本的使命在「原件确认存活」
-            // 的瞬间结束——立即丢弃，明文只在必要时进账本（尽力而为；残留
-            // 由 keep_dir 收尾统一清理）。原件缺失或不再是普通文件时副本是
-            // 唯一数据，保留进放回清单。
+            // clean does not touch ignored files, so the plaintext copy's
+            // mission ends the moment the original is confirmed alive — drop
+            // it immediately; plaintext enters the ledger only when necessary
+            // (best effort; leftovers are cleaned up uniformly by the
+            // keep_dir epilogue). When the original is missing or no longer a
+            // regular file, the copy is the only data: keep it in the
+            // reinstate list.
             let original_alive = fs::symlink_metadata(execution_root.join(&entry.relative))
                 .map(|meta| meta.is_file())
                 .unwrap_or(false);

@@ -2476,7 +2476,7 @@
     return null;
   }
 
-  // web+tauriChat 共享 (round-16 review P2): whether the queued text is a
+  // web+tauriChat shared (round-16 review P2): whether the queued text is a
   // refs-only mention block. Refs-only messages are stored trimmed, so only
   // the strict post-split emptiness counts; the block is machine contract,
   // not body text, and the envelope choice must follow the actual body.
@@ -2487,7 +2487,7 @@
     return !!(split && split.matched && split.text === "");
   }
 
-  // web+tauriChat 共享 (round-16 review P2): a refs-only queue (block, empty
+  // web+tauriChat shared (round-16 review P2): a refs-only queue (block, empty
   // body) whose payload is a MARKED EMPTY-BODY scene send (the automatic
   // attachment prompt inside the wrapper) must take the empty-user envelope —
   // the legacy exact-match split would anchor the block position and rebuild
@@ -5390,8 +5390,8 @@
           // same migration). Each form migrates independently and no-ops
           // when its key holds no record.
           if (typeof window !== "undefined" && typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__ === "function") {
-            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(ex.path, p); } catch { /* 草稿迁移失败不阻塞对账 */ }
-            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(ex.path, p, sid); } catch { /* 草稿迁移失败不阻塞对账 */ }
+            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(ex.path, p); } catch { /* draft rekey failure must not block reconciliation */ }
+            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(ex.path, p, sid); } catch { /* draft rekey failure must not block reconciliation */ }
           }
           ex.path = p; added = true;
         }
