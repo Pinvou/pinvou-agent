@@ -105,11 +105,16 @@ class ProxyHardeningCapsTests(unittest.TestCase):
             proxy.close()
 
     def test_header_line_flood_fails_fast_with_431(self):
-        # 150 tiny header lines exceed the proxy's own line cap. Some distro
-        # CPython builds backport a 100-header count cap into
-        # http.client._read_headers (vanilla 3.12 has none), which would mask
-        # the proxy's missing cap on this interpreter — widen it for this
-        # request so the pin exercises the proxy's cap, not the distro's.
+        # 150 tiny header lines exceed the proxy's own line cap. Vanilla
+        # stdlib — every modern CPython build since the cap landed upstream
+        # (~3.3), not a distro backport — enforces http.client._MAXHEADERS
+        # = 100 in _read_headers (append-then-check, the terminating blank
+        # line included), and stdlib parse_request maps that raise to its
+        # own 431 with a "Too many headers" reason during the same parse.
+        # Without the neutralization below this pin would stay green even
+        # with the proxy cap deleted (stdlib answers 431 at header-line
+        # 101, well inside this 150-line fixture), so the widening is
+        # load-bearing on every build — do not remove it.
         proxy = self._proxy()
         try:
             headers = {f"X-Flood-{i}": "a" * 60 for i in range(150)}
@@ -135,12 +140,16 @@ class ProxyHardeningCapsTests(unittest.TestCase):
         # 100 header lines) must fail fast with 431 during parsing. Raw
         # sockets keep the accounting exact: http.client would implicitly
         # add Host (and Content-Length: 0 for a bodyless POST), shifting
-        # every count by one. The stdlib _MAXHEADERS backport is neutralized
-        # for the duration (this distro's variant appends each line before
-        # the count check, so with exactly 100 header lines len(headers)
-        # reaches 101 and stdlib answers 431 "Too many headers" at the same
-        # fixture count), and the 431 reason text is asserted to be the
-        # proxy's own — pinning that the PROXY cap answered, not stdlib.
+        # every count by one. The VANILLA stdlib _MAXHEADERS cap (upstream
+        # since ~3.3 on every modern build, not a distro backport) is
+        # neutralized for the duration: it appends each line before the
+        # count check, the terminating blank line included, so with exactly
+        # 100 header lines len(headers) reaches 101 and stdlib answers 431
+        # "Too many headers" at the same fixture count — on all builds,
+        # so this widening is load-bearing everywhere and deleting it
+        # re-masks a removed proxy cap. The 431 reason text is asserted to
+        # be the proxy's own ("Request Header Fields Too Large"), pinning
+        # that the PROXY cap answered, not stdlib.
         # No timing asserts: statuses only.
         proxy = self._proxy()
         try:
