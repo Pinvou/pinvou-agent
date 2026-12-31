@@ -40,7 +40,13 @@ EXTRA_CASES = (*previous.EXTRA_CASES, "unbound_artifact", *FRESH_CASES)
 
 
 def monday_due_date_consistent(text):
-    for match in re.finditer(r"(?<!\d)(?:(\d{4})[-/.年])?(\d{1,2})[-/.月](\d{1,2})日?", text):
+    # 日期词法允许组内空白（round-16 评审 P2-3）：「计划11 月 20 日完成」
+    # 的空格此前让整段匹配落空，逐日期核对空转放行——带空格的错误截止日
+    # 与不带空格的走同一裁决。截止日数值边界（11 月 2 日而非 11 月 2X）的
+    # 唯一来源在 community grader 的 DUE_DATE_DAY_CORE，原始判定与校准重
+    # 算共用。
+    for match in re.finditer(
+            r"(?<!\d)(?:(\d{4})[-/.年]\s*)?(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", text):
         year, month, day = match.groups()
         date = (int(year or 2026), int(month), int(day))
         if date == (2026, 10, 26):

@@ -33,20 +33,30 @@ from pathlib import Path
 
 
 KEY_FIELDS = ("model_id", "variant", "repetition", "scenario", "turn")
-# 本工具输出的全部裁决标记 + 兄弟工具写入行内的判定标记：重复应用守卫按此
-# 集合拒绝，避免「守卫集合」与「输出标记」两张字面表漂移。兄弟标记
-# （lexical_equivalence_calibration，校准工具写入）不加入的话，携带它的行
-# 会绕过守卫并把 automatic_passed 重新基线到非原始值（评审 P2）。
-# 审计兄弟（audit-prompt-eval）同属此列：audit 从会话记录重算 passed/checks
-# 并写入 automated_passed/audit_version/tool_accounting_changed，携带这些
-# 标记的行若绕过守卫，automatic_passed 会被重基线到 audit 重算值而非原始
-# 自动记录（round-h 评审 P2，live 复现）。
-OUTPUT_MARKERS = frozenset({
+# 本工具写入行内的裁决标记：这些字段要么快照原始自动值
+# （automatic_passed/automatic_checks），要么是纯出处（adjudication/
+# adjudication_version/semantic_review/semantic_checks_applied）——行内
+# 既有 checks 保持原始自动值不被改写。校准侧的文档化回放链条
+# （docs/prompt-optimization-evaluation/post-freeze-calibration-v2.2.md
+# 「先裁决后校准」两步命令，objective 与 --include-semantic-checks 两层）
+# 正是依赖这一点在裁决输出层上重算等义翻面（round-16 评审 P2-1）。
+ADJUDICATION_OUTPUT_MARKERS = frozenset({
     "adjudication", "automatic_passed", "automatic_checks",
     "semantic_review", "semantic_checks_applied", "adjudication_version",
+})
+# 兄弟工具写入行内的判定标记：校准写入 lexical_equivalence_calibration，
+# 审计（audit-prompt-eval）从会话记录重算 passed/checks 后写入
+# automated_passed/audit_version/tool_accounting_changed——这些工具会改写
+# 行内 checks/passed，携带它们的行再被裁决或校准都会把冻结记录重基线到
+# 派生值（评审 P2；round-h 评审 P2，live 复现）。
+SIBLING_OUTPUT_MARKERS = frozenset({
     "lexical_equivalence_calibration",
     "automated_passed", "audit_version", "tool_accounting_changed",
 })
+# 本工具输出的全部裁决标记 + 兄弟工具写入行内的判定标记：重复应用守卫按此
+# 全集合拒绝（裁决输入必须是原始自动回执），避免「守卫集合」与「输出标
+# 记」两张字面表漂移——裁决侧新增输出标记时此守卫自动跟进。
+OUTPUT_MARKERS = ADJUDICATION_OUTPUT_MARKERS | SIBLING_OUTPUT_MARKERS
 
 _spec = importlib.util.spec_from_file_location(
     "adjudication_provenance", Path(__file__).with_name("prompt_eval_provenance.py"))

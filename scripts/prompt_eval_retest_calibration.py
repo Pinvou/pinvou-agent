@@ -3,7 +3,11 @@
 Only the frozen V2.2 relative-progress checks are recomputed. Exact output
 prefixes, JSON, numeric-date consistency and all other checks remain intact.
 Annotations and receipts must belong to the same run (run_id); frozen archives
-predating run binding replay through --archive-run-id with a declared identity.
+predating run binding replay through --archive-run-id with a declared identity
+(side manifests must agree with the effective identity). The documented replay
+(applied adjudication output of either layer flowing into this tool) stays
+supported: adjudication markers snapshot the raw values, so the frozen checks
+this tool recomputes are still the raw automatic record.
 """
 
 import argparse
@@ -51,12 +55,20 @@ _validator_spec = importlib.util.spec_from_file_location(
 _adjudication = importlib.util.module_from_spec(_validator_spec)
 _validator_spec.loader.exec_module(_adjudication)
 validate_receipt_payload = _adjudication.validate_receipt_payload
-# 兄弟输出标记单一来源（r9 评审 B16-P3）：经同一导入机制取裁决工具的
-# OUTPUT_MARKERS（裁决 + 校准 + 审计的全部输出标记）作重应用守卫集合，
-# 不再另抄一张字面表——裁决侧新增输出标记时此守卫自动跟进，两表不可
-# 能漂移。校准此前只拒自己的标记，携带裁决/审计标记的派生行会被接受
-# 并在其上重算校准翻面，冻结记录被重基线到派生值。
-OUTPUT_MARKERS = _adjudication.OUTPUT_MARKERS
+# 输出标记单一来源（r9 评审 B16-P3 引入、round-16 评审 P2-1 按改写者拆
+# 分）：经同一导入机制取裁决模块的两组标记，不再另抄字面表——裁决侧
+# 新增输出标记时校准守卫自动跟进，两表不可能漂移。改写行内 checks 的
+# 标记（校准自身与审计的输出）作重应用守卫集合；裁决输出标记不在此列。
+ADJUDICATION_OUTPUT_MARKERS = _adjudication.ADJUDICATION_OUTPUT_MARKERS
+# 裁决回放输出的标记（objective 与 --include-semantic-checks 两层同集）：
+# 这些字段快照原始自动值或记录出处，行内既有 checks 未被改写——文档规定
+# 的「先裁决后校准」链条（post-freeze-calibration-v2.2.md 回放命令）依赖
+# 校准在裁决输出层上重算等义翻面。round-16 评审 P2-1：此前一刀切拒绝全部
+# 输出标记，把该链条打断在裁决步骤之后（实际裁决输出即被指名拒绝）。
+# 改写行内 checks/passed 的兄弟标记（校准自身与审计的输出）：在其上重算
+# 等义翻面会把冻结记录重基线到派生值——继续拒绝（链式输出两层标记齐备，
+# 同样被拒）。
+SIBLING_OUTPUT_MARKERS = _adjudication.SIBLING_OUTPUT_MARKERS
 # skill_fidelity 截止日核心单一来源（round-7 评审 P2-2）：此前的
 # 11[月/.-]0?2日? 是裁决侧 round-6 收紧前的旧副本——词法校准因此把裁决已
 # 拒绝的行重新翻成通过（11月20日-29日 一类：裁判拒绝、校准接受，冻结
@@ -102,23 +114,27 @@ def _frozen_check(row, name):
 
 def calibrate(row, text):
     """Return a copy, changing only checks affected by equivalent progress tokens."""
-    # Re-application guard (round-r2 P3, widened r9 B16-P3 to the adjudication
-    # module's full OUTPUT_MARKERS set — own + adjudication + audit sibling
-    # markers): a derived row re-calibrated re-baselines the frozen record —
-    # the marker's "frozen" field then records a derived value and the
-    # original automatic value is unrecoverable from the row. Adjudication
-    # refuses ALL sibling markers for the same reason; calibration previously
-    # refused only its own, so adjudication/audit-marked rows slipped through
-    # and got lexical flips recomputed on top. Refuse with a named error;
-    # calibration applies to raw automatic receipts only. Run-binding replay
-    # (--archive-run-id) of raw archive rows is unaffected: those rows carry
-    # no output markers.
-    carried = sorted(OUTPUT_MARKERS & set(row))
+    # Re-application guard (round-r2 P3; r9 B16-P3 imported the adjudication
+    # module's marker set; round-16 P2-1 split it by who rewrote the row):
+    # markers that REWRITE row checks (calibration's own
+    # lexical_equivalence_calibration, the audit tool's recompute markers)
+    # make a re-calibration re-baseline the frozen record — the marker's
+    # "frozen" field would then record a derived value and the original
+    # automatic value is unrecoverable from the row. Adjudication output
+    # markers do NOT qualify: automatic_passed/automatic_checks snapshot the
+    # raw values and the existing checks stay raw, so the documented replay
+    # (adjudication output -> calibration, both objective and semantic
+    # layers) stays supported; the chained output then carries BOTH marker
+    # families and is refused here like any other rewritten row. Refuse with
+    # a named error; run-binding replay (--archive-run-id) of raw archive
+    # rows is unaffected: those rows carry no output markers.
+    carried = sorted(SIBLING_OUTPUT_MARKERS & set(row))
     if carried:
         raise ValueError(
             f"input rows already carry derived-output markers {carried} "
             f"({row_identity_text(row)}); calibration applies to raw automatic "
-            f"receipts only (re-application would silently rebase the frozen record)")
+            f"receipts and single adjudication-replay outputs only (re-"
+            f"calibration would silently rebase the frozen record)")
     # Same containment rationale as adjudication's copy: a deep-but-parseable
     # junk extra field parses at the readers but can blow the recursion limit
     # inside deepcopy (~3 frames per level) — named error, not bare traceback.
@@ -314,11 +330,15 @@ def read_rows(path, kind="receipt"):
     return rows
 
 
-def verify_manifest_binding(receipts, row_runs, rows_by_path=None):
-    """回执身旁有运行 manifest 时，其 run_id 必须与回执行一致（round-16
-    评审 P2）：选错目录时逐键相等仍会成立，清单身份拦得住。manifest 缺
-    run_id 或无 manifest 的历史档案跳过（保持可读）。manifest 存在但不是
-    普通文件（目录/FIFO/symlink）一律命名拒绝，不再静默跳过。
+def verify_manifest_binding(receipts, row_runs, rows_by_path=None, archive_run_id=None):
+    """回执身旁有运行 manifest 时，其 run_id 必须与回执行的有效身份一致
+    （round-16 评审 P2）：选错目录时逐键相等仍会成立，清单身份拦得住。
+    有效身份 = 该份回执自身的非空 run_id 集合；遗留行（无 run_id）在
+    --archive-run-id 声明式回放下取声明身份（round-16 评审 P2-2：此前
+    空集合直接跳过、且逐文件分支提前返回，声明 run-a 时 B 目录里的遗留
+    行被标成 A 的回执）。manifest 缺 run_id 或无 manifest 的历史档案跳过
+    （保持可读）。manifest 存在但不是普通文件（目录/FIFO/symlink）一律
+    命名拒绝，不再静默跳过。
 
     rows_by_path 提供每份回执各自的 run_id 集合时按文件逐份绑定（交换两份
     清单/回执无法靠全局集合互补通过）；省略时保留旧的全局集合口径。"""
@@ -349,19 +369,30 @@ def verify_manifest_binding(receipts, row_runs, rows_by_path=None):
                 raise SystemExit(f"manifest run_id must be a non-empty string: {manifest}")
             manifest_runs.add(declared)
             per_path_manifests[path] = declared
+    def effective_identity(bound):
+        # The identity the rows beside a manifest effectively replay under:
+        # their own non-empty run bindings, or the declared archive identity
+        # when the rows are legacy rows without run_id. Empty (no bindings
+        # and no declared identity) keeps undocumented legacy archives
+        # readable here — apply() still rejects them later.
+        if bound:
+            return bound
+        return {archive_run_id} if archive_run_id is not None else set()
+
     if rows_by_path is not None:
         for path, declared in per_path_manifests.items():
             bound = {value for value in rows_by_path.get(path, ()) if value is not None}
-            if bound and bound != {declared}:
+            effective = effective_identity(bound)
+            if effective and effective != {declared}:
                 raise SystemExit(
                     f"receipt {path} does not belong to the run manifest beside it: "
-                    f"manifest run_id {declared!r} vs receipt run_id {sorted(map(str, bound))!r}")
+                    f"manifest run_id {declared!r} vs receipt run_id {sorted(map(str, effective))!r}")
         return
-    bound_rows = {value for value in row_runs if value is not None}
-    if manifest_runs and bound_rows and manifest_runs != bound_rows:
+    effective_rows = effective_identity({value for value in row_runs if value is not None})
+    if manifest_runs and effective_rows and manifest_runs != effective_rows:
         raise SystemExit(f"receipts do not belong to the run manifest beside them: "
                          f"manifest run_id {sorted(map(str, manifest_runs))!r} vs receipt run_id "
-                         f"{sorted(map(str, bound_rows))!r}")
+                         f"{sorted(map(str, effective_rows))!r}")
 
 
 if __name__ == "__main__":
@@ -385,7 +416,8 @@ if __name__ == "__main__":
             rows.extend(part)
         annotations = read_rows(args.annotations, kind="annotation")
         verify_manifest_binding(args.receipts, {row.get("run_id") for row in rows},
-                                rows_by_path=rows_by_path)
+                                rows_by_path=rows_by_path,
+                                archive_run_id=args.archive_run_id)
         # 输出为纯 ASCII（ensure_ascii=True）：中文备注经 \uXXXX 转义，任何
         # stdout locale 下都不会编码失败或被转写成替换符，下游 json.loads
         # 读回后原样还原中文（2026-11-27 评审 P3 引入的 UTF-8 交接契约由

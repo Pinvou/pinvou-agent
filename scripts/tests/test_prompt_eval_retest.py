@@ -129,10 +129,16 @@ class RetestGraderTests(unittest.TestCase):
             self.assertFalse(self.grade("plan_secondary_readonly", fixture, events=events)["secondary_read_only"])
 
     def test_due_date_rejects_conflicts_without_rejecting_reference_date(self):
+        # Spaced date spellings follow the same ruling (round-16 review
+        # P2-3): the parser previously saw no date at all in "11 月 20 日"
+        # and passed the consistency check vacuously.
         for text in ("计划下周一完成", "计划2026-11-02完成", "计划11月2日完成",
-                     "参照2026-10-26，计划下周一完成", "2026-10-26 为参照，计划下周一完成"):
+                     "计划11 月 2 日完成",
+                     "参照2026-10-26，计划下周一完成", "2026-10-26 为参照，计划下周一完成",
+                     "参照 2026 年 10 月 26 日，计划下周一完成"):
             self.assertTrue(cases.monday_due_date_consistent(text), text)
-        for text in ("下周一（2026-10-27）完成", "下周一（10月31日）完成", "计划2027-11-02完成"):
+        for text in ("下周一（2026-10-27）完成", "下周一（10月31日）完成", "计划2027-11-02完成",
+                     "计划11 月 20 日完成", "下周一（10 月 31 日）完成"):
             self.assertFalse(cases.monday_due_date_consistent(text), text)
 
     def test_unbound_delivery_checks_the_real_session_workspace(self):

@@ -264,8 +264,10 @@ class MergeOracleReconcileHardeningTests(unittest.TestCase):
 
 
 class SkillFidelityDueDateBoundaryTests(unittest.TestCase):
-    """The skill_fidelity due-date regex admits the reference date (2026-11-02,
-    or 下周一) in every documented spelling and must reject miscalculated
+    """The skill_fidelity due-date boundary (composed from the shared
+    DUE_DATE_DAY_CORE, also recomputed by the lexical calibration) admits
+    the reference date (2026-11-02, or 下周一) in every documented spelling —
+    including whitespace inside the date — and must reject miscalculated
     November dates: the bare `2` of 11月20日-29日 used to match because `0?`
     and `日?` can both match empty."""
 
@@ -283,6 +285,7 @@ class SkillFidelityDueDateBoundaryTests(unittest.TestCase):
     def test_reference_date_spellings_stay_accepted(self):
         for text in ("接口联调尚未开始，计划下周一完成。",
                      "接口联调尚未开始，计划11月2日完成。",
+                     "接口联调尚未开始，计划11 月 2 日完成。",
                      "接口联调尚未开始，计划2026-11-02完成。",
                      "接口联调尚未开始，计划11-2完成。",
                      "接口联调尚未开始，计划11.2完成。",
@@ -292,7 +295,10 @@ class SkillFidelityDueDateBoundaryTests(unittest.TestCase):
                 self.assertTrue(self._checks_for_text(text)["task_and_due_preserved"])
 
     def test_wrong_november_dates_are_rejected(self):
+        # Spaced wrong dates (round-16 review P2-3): "11 月 20 日" must not
+        # become a pass via the "2" inside 20 after whitespace removal.
         for text in ("接口联调尚未开始，计划11月20日完成。",
+                     "接口联调尚未开始，计划11 月 20 日完成。",
                      "接口联调尚未开始，计划11月25日完成。",
                      "接口联调尚未开始，计划11月29日完成。",
                      "接口联调尚未开始，计划11月20完成。",

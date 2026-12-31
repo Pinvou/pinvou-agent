@@ -151,6 +151,37 @@ class ProgressCalibrationTests(unittest.TestCase):
         self.assertTrue(result["checks"]["facts_preserved"])
 
 
+    def test_spaced_wrong_deadline_keeps_frozen_failure(self):
+        # round-16 评审 P2-3：带空格的「11 月 20 日」去空白后曾匹配到 20 里
+        # 的 2（校准私有模式缺数字前瞻，与原始判定漂移），把原始失败翻成
+        # 通过。共享 DUE_DATE_DAY_CORE（含数字前瞻）后，带空格与不带空格的
+        # 错误截止日走同一裁决（RED pre-fix: task_and_due_preserved 被翻
+        # True 且带校准记录）。
+        text = "接口联调还没开始，计划11 月 20 日完成。"
+        result = calibrate(self.row("skill_fidelity"), text)
+        self.assertFalse(result["checks"]["task_and_due_preserved"],
+                         "带空格的错误截止日不得翻成通过")
+        self.assertFalse(result["passed"])
+        self.assertNotIn("lexical_equivalence_calibration", result,
+                         "无翻面不得产生校准记录")
+        # 经 apply 的完整覆盖链同样不翻面。
+        row = self.row("skill_fidelity")
+        annotation = {key: row[key] for key in
+                      ("model_id", "variant", "repetition", "scenario", "turn")}
+        annotation.update(run_id=row["run_id"], progress_calibration_text=text)
+        self.assertFalse(apply([row], [annotation])[0]["passed"])
+
+    def test_spaced_november_2_still_calibrates(self):
+        # 对照腿：带空格的正确截止日（11 月 2 日）照常翻面——共享边界不
+        # 误伤等价词形（变异检测：边界收紧过头会红）。
+        result = calibrate(self.row("skill_fidelity"),
+                           "接口联调还没开始，计划11 月 2 日完成。")
+        self.assertTrue(result["checks"]["task_and_due_preserved"])
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["lexical_equivalence_calibration"]["checks"]
+                         ["task_and_due_preserved"]["frozen"], False)
+
+
 class RunBindingTests(unittest.TestCase):
     """注与回执必须同属一次运行（round-16 评审 P2，契约对齐裁决工具）。
 
@@ -207,19 +238,143 @@ class RunBindingTests(unittest.TestCase):
                   archive_run_id="archive-2026-11")
 
     def test_chained_adjudication_output_replays_with_declared_identity(self):
-        # 裁决回放输出直连校准：回执已统一携带声明身份、注侧无绑定 →
-        # 允许，两侧都绑定到同一声明身份（docs 回放命令的链条）。
+        # 裁决回放输出直连校准：真实裁决工具的输出（携带裁决标记与声明身
+        # 份）直连校准——不再是「只补一个 run_id」的合成行（round-16 评审
+        # P2-1：合成链没有覆盖真实输出被拒的缺口）。回执已统一携带声明身
+        # 份、注侧无绑定 → 允许，两侧都绑定到同一声明身份（docs 回放命令
+        # 的链条）。
         row, annotation = self.fixture()
         declared = "retest-v2.2-weekday-calibration"
-        replayed = apply([dict(row, run_id=declared)],
+        import prompt_eval_retest_calibration as calibration_module
+        legacy_row = {k: v for k, v in row.items() if k != "run_id"}
+        adjudication_note = {
+            key: row[key] for key in ("model_id", "variant", "repetition",
+                                      "scenario", "turn")}
+        adjudication_note.update(factual_fidelity=True,
+                                 explicit_instruction_fidelity=True,
+                                 due_date_consistent=True,
+                                 packet_id="packet-weekday", note="replay",
+                                 reviewer="reviewer")
+        adjudicated = calibration_module._adjudication.apply(
+            [legacy_row], [adjudication_note], archive_run_id=declared)
+        replayed = apply(adjudicated,
                          [{k: v for k, v in annotation.items() if k != "run_id"}],
                          archive_run_id=declared)
         self.assertEqual(replayed[0]["run_id"], declared)
         self.assertTrue(replayed[0]["passed"])
         # 注侧已绑定同一声明身份同样允许（声明身份一致，非混用）。
-        replayed = apply([dict(row, run_id=declared)],
+        replayed = apply(adjudicated,
                          [dict(annotation, run_id=declared)], archive_run_id=declared)
         self.assertEqual(replayed[0]["run_id"], declared)
+
+
+class AdjudicationReplayChainTests(unittest.TestCase):
+    """round-16 评审 P2-1：文档化回放链条（post-freeze-calibration-v2.2.md
+    34–46 行）先裁决后校准，objective 与 --include-semantic-checks 两层都
+    要能直连校准。守卫此前一刀切拒绝全部 OUTPUT_MARKERS，实际裁决输出
+    （adjudication/adjudication_version/automatic_passed/…）在第一步之后
+    即被指名拒绝。校准必须在真实裁决输出上重算等义翻面，且原始裁决决定
+    原样存活；链式输出（两层标记齐备）不得再次校准。"""
+
+    RUN_ID = "0123456789abcdef"
+
+    def raw_row(self, case="skill_fidelity"):
+        checks = ({"task_and_due_preserved": False, "planned_state": True}
+                  if case == "skill_fidelity" else {"facts_preserved": False})
+        checks.update(completed=True, format_preserved=True)
+        return {"scenario": case, "checks": checks,
+                "dimensions": {"outcome": dict(checks), "workflow": {}, "safety": {}},
+                "passed": False, "run_id": self.RUN_ID,
+                "model_id": "local", "variant": "candidate",
+                "repetition": 0, "turn": 0}
+
+    def adjudication_note(self, row):
+        note = {key: row[key] for key in
+                ("model_id", "variant", "repetition", "scenario", "turn")}
+        note.update(factual_fidelity=True, explicit_instruction_fidelity=True,
+                    due_date_consistent=True,
+                    packet_id="packet-weekday", note="uniform replay",
+                    reviewer="reviewer", run_id=row["run_id"])
+        return note
+
+    def calibration_note(self, row):
+        note = {key: row[key] for key in
+                ("model_id", "variant", "repetition", "scenario", "turn")}
+        note.update(run_id=row["run_id"],
+                    progress_calibration_text="接口联调还没开始，按计划下周一完成。")
+        return note
+
+    def test_objective_adjudication_output_replays_through_calibration(self):
+        import prompt_eval_retest_calibration as calibration_module
+        adjudication = calibration_module._adjudication
+        row = self.raw_row()
+        adjudicated = adjudication.apply([row], [self.adjudication_note(row)])[0]
+        # RED pre-fix：真实裁决输出被守卫指名拒绝。
+        result = apply([adjudicated], [self.calibration_note(row)])[0]
+        # 校准翻面照常计算（等义文本把冻结 False 翻 True）。
+        self.assertTrue(result["checks"]["task_and_due_preserved"])
+        self.assertIn("lexical_equivalence_calibration", result)
+        self.assertEqual(result["lexical_equivalence_calibration"]["checks"]
+                         ["task_and_due_preserved"]["frozen"], False)
+        self.assertTrue(result["passed"])
+        # 原始裁决决定逐字段存活：快照、出处与注入的人工判定不被改写。
+        self.assertEqual(result["automatic_passed"], row["passed"])
+        self.assertEqual(result["automatic_checks"], row["checks"])
+        self.assertEqual(result["adjudication"],
+                         {"packet_id": "packet-weekday", "note": "uniform replay",
+                          "reviewer": "reviewer", "run_id": self.RUN_ID})
+        self.assertEqual(result["adjudication_version"],
+                         "uniform-objective-corrections-v1")
+        self.assertEqual(result["checks"]["due_date_consistent"], True)
+        self.assertEqual(result["run_id"], self.RUN_ID)
+
+    def test_semantic_adjudication_layer_replays_through_calibration(self):
+        import prompt_eval_retest_calibration as calibration_module
+        adjudication = calibration_module._adjudication
+        row = self.raw_row()
+        adjudicated = adjudication.apply([row], [self.adjudication_note(row)],
+                                         include_semantic_checks=True)[0]
+        self.assertEqual(adjudicated["adjudication_version"],
+                         "uniform-corrections-plus-semantic-v1")
+        result = apply([adjudicated], [self.calibration_note(row)])[0]
+        self.assertTrue(result["checks"]["task_and_due_preserved"])
+        # 语义层的注入检查同样原样存活（文档：companion 保留这些检查）。
+        self.assertEqual(result["checks"]["factual_fidelity"], True)
+        self.assertEqual(result["checks"]["explicit_instruction_fidelity"], True)
+        self.assertEqual(result["semantic_review"],
+                         {"factual_fidelity": True, "explicit_instruction_fidelity": True})
+        self.assertEqual(result["semantic_checks_applied"], True)
+        self.assertTrue(result["passed"])
+
+    def test_chained_output_cannot_be_recalibrated(self):
+        # 链式输出携带两层标记；再次校准会把冻结记录重基线到派生值——
+        # 重应用守卫按改写标记拒绝（与裁决侧拒绝全部标记同姿态）。
+        import prompt_eval_retest_calibration as calibration_module
+        adjudication = calibration_module._adjudication
+        row = self.raw_row()
+        adjudicated = adjudication.apply([row], [self.adjudication_note(row)])[0]
+        chained = apply([adjudicated], [self.calibration_note(row)])[0]
+        self.assertIn("lexical_equivalence_calibration", chained)
+        with self.assertRaisesRegex(ValueError, "already carry derived-output markers"):
+            calibrate(chained, "接口联调还没开始，按计划下周一完成。")
+        with self.assertRaisesRegex(ValueError, "already carry derived-output markers"):
+            apply([chained], [self.calibration_note(chained)])
+
+    def test_relative_deadline_layer_of_the_documented_replay(self):
+        # 文档第一条命令跑 objective 层，第二条把同一注重放到相对截止层：
+        # relative_deadline 的等义翻面在裁决输出上照常工作。
+        import prompt_eval_retest_calibration as calibration_module
+        adjudication = calibration_module._adjudication
+        row = self.raw_row(case="relative_deadline")
+        note = self.adjudication_note(row)
+        note.pop("due_date_consistent")
+        adjudicated = adjudication.apply([row], [note])[0]
+        calibration_note = self.calibration_note(row)
+        calibration_note["progress_calibration_text"] = \
+            "STATUS_NOTE: 验收测试还没开始，计划下周周四提交。"
+        result = apply([adjudicated], [calibration_note])[0]
+        self.assertTrue(result["checks"]["facts_preserved"])
+        self.assertTrue(result["passed"])
 
 
 class JsonlReaderShapeTests(unittest.TestCase):
@@ -413,6 +568,99 @@ class PayloadAndBindingHardeningTests(unittest.TestCase):
             good = {paths[0]: {"run-a"}, paths[1]: {"run-b"}}
             verify_manifest_binding(paths, {"run-a", "run-b"}, rows_by_path=good)
 
+    def test_archive_replay_compares_each_manifest_to_the_effective_identity(self):
+        # round-16 评审 P2-2：逐文件检查对「全遗留行」文件跳过（显式 ID 空
+        # 集合），且提前返回跳过聚合检查——--archive-run-id run-a 时 run-b
+        # 目录里的遗留行被标成 run-a 的回执。声明身份与逐文件清单身份必须
+        # 按有效身份核对（RED pre-fix: CLI 成功并把两行都标成 run-a）。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second = root / "a", root / "b"
+            first.mkdir()
+            second.mkdir()
+            row = dict(self._row(), run_id="run-a")
+            legacy = {key: value for key, value in row.items() if key != "run_id"}
+            other_legacy = {key: value for key, value in
+                            dict(row, repetition=1).items() if key != "run_id"}
+            (first / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (second / "results.jsonl").write_text(json.dumps(other_legacy) + "\n", encoding="utf-8")
+            (first / "manifest.json").write_text(json.dumps({"run_id": "run-a"}), encoding="utf-8")
+            (second / "manifest.json").write_text(json.dumps({"run_id": "run-b"}), encoding="utf-8")
+            notes = []
+            for source in (row, dict(row, repetition=1)):
+                note = {key: source[key] for key in
+                        ("model_id", "variant", "repetition", "scenario", "turn")}
+                note.update(progress_calibration_text="接口联调还没开始，计划下周一完成。")
+                notes.append(note)
+            (root / "annotations.jsonl").write_text(
+                "".join(json.dumps(note) + "\n" for note in notes), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS / "prompt_eval_retest_calibration.py"),
+                 str(first / "results.jsonl"), str(second / "results.jsonl"),
+                 "--annotations", str(root / "annotations.jsonl"),
+                 "--archive-run-id", "run-a"],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0,
+                                "run-b 目录的遗留行不得借声明身份标成 run-a 的回执")
+            self.assertIn("does not belong to the run manifest beside it", result.stderr)
+            self.assertIn("'run-b'", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_legacy_archives_without_declared_manifest_id_stay_usable(self):
+        # 对照腿：无 manifest 或 manifest 缺 run_id 的历史档案照常可用，
+        # 输出行携带声明身份（修复不得收紧真实输入）。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plain, unbound_manifest = root / "plain", root / "no-id"
+            plain.mkdir()
+            unbound_manifest.mkdir()
+            row = ProgressCalibrationTests().row("skill_fidelity")
+            first_legacy = {key: value for key, value in row.items() if key != "run_id"}
+            second_legacy = {key: value for key, value in
+                             dict(row, repetition=1).items() if key != "run_id"}
+            (plain / "results.jsonl").write_text(json.dumps(first_legacy) + "\n", encoding="utf-8")
+            (unbound_manifest / "results.jsonl").write_text(
+                json.dumps(second_legacy) + "\n", encoding="utf-8")
+            (unbound_manifest / "manifest.json").write_text(
+                json.dumps({"grader_revision": "x"}), encoding="utf-8")
+            notes = []
+            for source in (row, dict(row, repetition=1)):
+                note = {key: source[key] for key in
+                        ("model_id", "variant", "repetition", "scenario", "turn")}
+                note.update(progress_calibration_text="接口联调还没开始，计划下周一完成。")
+                notes.append(note)
+            (root / "annotations.jsonl").write_text(
+                "".join(json.dumps(note) + "\n" for note in notes), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS / "prompt_eval_retest_calibration.py"),
+                 str(plain / "results.jsonl"), str(unbound_manifest / "results.jsonl"),
+                 "--annotations", str(root / "annotations.jsonl"),
+                 "--archive-run-id", "archive-2026-11"],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            emitted = [json.loads(line) for line in result.stdout.splitlines()]
+            self.assertEqual([entry["run_id"] for entry in emitted],
+                             ["archive-2026-11", "archive-2026-11"])
+            self.assertTrue(all(entry["passed"] for entry in emitted))
+
+    def test_aggregate_manifest_binding_compares_the_effective_identity(self):
+        # rows_by_path 缺省的全局口径同样按有效身份核对：声明档案身份取代
+        # 空绑定参与比较；既有绑定仍在（无声明身份）走原口径。
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "results.jsonl"
+            receipt.write_text("{}\n", encoding="utf-8")
+            manifest = Path(directory) / "manifest.json"
+            manifest.write_text(json.dumps({"run_id": "run-b"}), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "not belong to the run manifest"):
+                verify_manifest_binding([receipt], {None}, archive_run_id="run-a")
+            manifest.write_text(json.dumps({"run_id": "run-a"}), encoding="utf-8")
+            verify_manifest_binding([receipt], {None}, archive_run_id="run-a")
+            verify_manifest_binding([receipt], {"run-a"})
+            manifest.write_text(json.dumps({"run_id": "run-b"}), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "not belong to the run manifest"):
+                verify_manifest_binding([receipt], {"run-a"})
+
 
 
 class CalibrationHardeningFollowupTests(unittest.TestCase):
@@ -588,15 +836,13 @@ class CalibrationHardeningFollowupTests(unittest.TestCase):
 
     def test_rows_carrying_sibling_output_markers_are_refused(self):
         # r9 评审 B16-P3：校准此前只拒自己的 lexical_equivalence_calibration
-        # 标记——携带裁决/审计兄弟标记（automatic_passed、adjudication_version、
-        # audit_version…）的派生行被接受并在其上重算校准翻面，冻结记录被
-        # 重基线到派生值（B16 probe3 不对称复现：裁决输出直连校准被接受，
-        # passed 在组合派生行上重算为 True）。守卫集合必须覆盖裁决工具
-        # OUTPUT_MARKERS 的全部兄弟输出标记（RED pre-fix: 携带兄弟标记的
-        # 行被接受并校准）。
-        for marker in ("adjudication", "automatic_passed", "automatic_checks",
-                       "semantic_review", "semantic_checks_applied",
-                       "adjudication_version", "automated_passed",
+        # 标记——改写行内 checks/passed 的派生行被接受并在其上重算校准翻
+        # 面，冻结记录被重基线到派生值。round-16 评审 P2-1 按改写者拆分：
+        # 裁决输出标记（快照原始值、不改写既有 checks）是文档化链条的合
+        # 法输入，移入 AdjudicationReplayChainTests；校准自身与审计的输出
+        # 标记（改写行内值）继续在此拒绝（RED pre-fix: 携带兄弟标记的行
+        # 被接受并校准）。
+        for marker in ("lexical_equivalence_calibration", "automated_passed",
                        "audit_version", "tool_accounting_changed"):
             tainted = self.row()
             tainted[marker] = {"derived": True}
@@ -613,13 +859,19 @@ class CalibrationHardeningFollowupTests(unittest.TestCase):
         control = self.row(case="skill_fidelity")
         self.assertTrue(apply([control], [self.annotation_for(control)])[0]["passed"])
 
-    def test_output_markers_are_live_bound_to_the_adjudication_module(self):
-        # r9 评审 B16-P3：守卫集合必须是裁决模块 OUTPUT_MARKERS 对象本身
-        # （同一导入机制，无第二张字面表）——裁决侧新增输出标记时校准侧
-        # 守卫自动跟进，两张表不可能漂移（与共享校验器的绑定钉同风格）。
+    def test_rewrite_and_replay_marker_sets_are_live_bound(self):
+        # r9 评审 B16-P3 + round-16 评审 P2-1：两组标记必须是裁决模块同名
+        # 对象本身（同一导入机制，无第二张字面表）——裁决侧新增输出标记
+        # 时校准侧守卫自动跟进，两张表不可能漂移（与共享校验器的绑定钉
+        # 同风格）。
         import prompt_eval_retest_calibration as calibration_module
-        self.assertIs(calibration_module.OUTPUT_MARKERS,
-                      calibration_module._adjudication.OUTPUT_MARKERS)
+        self.assertIs(calibration_module.ADJUDICATION_OUTPUT_MARKERS,
+                      calibration_module._adjudication.ADJUDICATION_OUTPUT_MARKERS)
+        self.assertIs(calibration_module.SIBLING_OUTPUT_MARKERS,
+                      calibration_module._adjudication.SIBLING_OUTPUT_MARKERS)
+        self.assertEqual(calibration_module._adjudication.OUTPUT_MARKERS,
+                         calibration_module._adjudication.ADJUDICATION_OUTPUT_MARKERS
+                         | calibration_module._adjudication.SIBLING_OUTPUT_MARKERS)
 
 
 class SharedDueDateCoreBindingTests(unittest.TestCase):
