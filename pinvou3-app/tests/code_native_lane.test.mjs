@@ -1918,8 +1918,9 @@ try {
 
   // ── P2-7 wiring: the live chat:transient_error upsert passes lane.timeline ──
   // so the no-match creation path can consult the shared closure analyzer
-  // (optional trailing parameter added by model-recovery 5c72d3d93; the wired
-  // argument is inert until that commit cherry-picks). Scenario: A11 probe 5-D
+  // (model_recovery.test.mjs pins the consult itself; this probe stays for
+  // wiring-side discrimination only: the wired call site must keep forwarding
+  // the lane timeline). Scenario: A11 probe 5-D
   // — an episode-final lineage (waiting card, recovered terminal live, plus
   // the fetched interrupted row) loses its item-level finality across
   // hydration because hidden terminal items are dropped, so a late replayed
@@ -1930,9 +1931,9 @@ try {
       `${pathToFileURL(path.join(temp, 'features', 'conversation', 'model-recovery.js')).href}?t=${Date.now()}`
     );
     // Capability probe: does the installed upsert consult the 6th closure
-    // argument (fail-open otherwise)? Until the model-recovery commit lands,
-    // the wired argument is ignored and the legacy fail-open shape — pinned at
-    // the model-recovery level by 5c72d3d93 itself — applies consciously here.
+    // argument (fail-open otherwise)? At head the consult is installed, so the
+    // assertion below must hold loudly; a consult regression flips the probe
+    // and fails this test before the self-adapting branch could mask it.
     const closureCapable = (() => {
       const created = [];
       upsertForProbe(
@@ -1947,6 +1948,7 @@ try {
       );
       return created.length === 0;
     })();
+    assert.equal(closureCapable, true, 'upsertRecoveryNotice must accept and consult the closure timeline param');
     const t0 = Date.now() - 120_000;
     const waitDeadline = Date.now() + 120_000;
     const wiringUserMsg = text => ({ role: 'user', content: [{ type: 'text', text }] });

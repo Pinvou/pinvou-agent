@@ -264,6 +264,29 @@ test('Finding 2: adoption refuses closed targets and concurrent lineage hijack',
   assert.equal(closedTarget.entries[0].closedState, 'recovered', 'prior closed entry state untouched');
 });
 
+test('Finding 2: op-less waiting heartbeat mirrors onto a unique open op-keyed entry inside the 5s window', () => {
+  // Positive mirror shape (companion to the 60s-gap negative above): an
+  // op-less waiting heartbeat arriving after a unique open op-keyed waiting
+  // entry on the same outer turn adopts that entry in place when the retry
+  // deadlines sit within 5s of each other (3s here); the entry keeps its
+  // operation_id and the newer heartbeat receipt wins.
+  const opWait = {
+    operation_id: 'op-mirror-3s', state: 'waiting', attempt: 1, max_attempts: 20,
+    next_retry_at_ms: 1900000000000,
+  };
+  const lateHeartbeat = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000003000 };
+  const mirror = analyzeRecoveryTimeline([
+    { turn_id: 'turn-mirror-3s', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-mirror-3s', event: 'model_recovery', timestamp: 1001, model_recovery: opWait },
+    { turn_id: 'turn-mirror-3s', event: 'model_recovery', timestamp: 1002, model_recovery: lateHeartbeat },
+  ]);
+  assert.equal(mirror.entries.length, 1, 'a 3s-deadline heartbeat mirrors onto the unique open op-keyed entry');
+  assert.equal(mirror.entries[0].receipt.operation_id, 'op-mirror-3s', 'the mirrored entry keeps the operation identity');
+  assert.equal(mirror.entries[0].receipt.next_retry_at_ms, 1900000003000, 'the newer heartbeat receipt wins in place');
+  assert.deepEqual(mirror.waitingForegroundReceipts().map(receipt => receipt.operation_id), ['op-mirror-3s'],
+    'the mirrored lineage reports exactly one waiting foreground card');
+});
+
 // ── Finding 3: child no-op lineage spans attempts; rollback key carries turn ─
 
 test('Finding 3: child no-op retry updates one notice card and one analyzer entry across attempts', () => {
@@ -823,6 +846,12 @@ test('Tauri chat-events recorder writes model_recovery row with ts for foregroun
 });
 
 
+// Honest-label scope note: every assertion in this fixture is green against
+// the pre-PR base too (the base restoreChildRecoveryNotices already appends
+// only unmatched recovery notices), so the fixture does not discriminate base
+// from PR-final behavior. It pins the PR intermediate-state regression: that
+// regression existed only in an intermediate state of this PR, and this
+// fixture exists to fail loudly if a later change reintroduces it.
 test('Review follow-up: restoreChildRecoveryNotices appends only unmatched recovery notices', () => {
   const previous = [
     { type: 'user', text: 'old question' },

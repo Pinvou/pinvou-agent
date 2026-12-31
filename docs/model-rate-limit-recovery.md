@@ -105,11 +105,14 @@ The desktop/web bridges and native code conversations show localized waiting
 and interrupted notices with the attempt count. When a notice is created or
 derived from stored history, it shows the attempt/reset time if it is in the
 future. Missing, invalid, or elapsed timestamps use the localized unknown time.
-Native code conversations preserve live foreground and child `waiting` notices on
-reload and reload unclosed saved foreground `waiting` rows only for live turns
-(or conservatively when the pending-input registry read fails after a retry);
-idle or closed turns never resurrect them, and persisted child groups stay out
-of foreground turns. Classic desktop/web lanes preserve cached live waiting
+Native code conversations preserve live child `waiting` notices on reload
+regardless of turn liveness, while live foreground candidates are
+liveness-gated exactly like persisted rows; the reload materializes unclosed
+saved foreground `waiting` rows only for live turns (or, on the quiet-lane
+branch only, conservatively when the pending-input registry read fails after a
+retry — once live events were observed during the load, an observed terminal
+reconciles the lane to idle and no wait is materialized); idle or closed turns
+never resurrect them, and persisted child groups stay out of foreground turns. Classic desktop/web lanes preserve cached live waiting
 notices across cached restore only when the authoritative timeline leaves them
 open, and their cold reopen reconstructs unclosed persisted foreground
 `waiting` rows from the timing log (closed rows stay dropped; child-only rows
