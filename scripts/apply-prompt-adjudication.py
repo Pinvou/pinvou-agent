@@ -371,9 +371,10 @@ if __name__ == "__main__":
                 for row in read_jsonl_named(p,
                                             include_semantic_dimensions=args.include_semantic_checks)]
         annotations = read_jsonl_named(args.annotations, kind="annotation")
-        # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：裁决行含非 ASCII 备注，
-        # stdout 编码跟随 locale 时 C locale 下会 UnicodeEncodeError（或被环境
-        # 转写成替换符），下游汇总固定按 UTF-8 读回即漂移。交接两端同码。
+        # 输出为纯 ASCII（ensure_ascii=True）：非 ASCII 备注经 \uXXXX 转义，
+        # 任何 stdout locale 下都不会编码失败或被转写成替换符，下游
+        # json.loads 读回后原样还原非 ASCII 文本。sys.stdout.reconfigure
+        # 保留为双保险（round-g P3 的读取端 UTF-8 钉不受影响）。
         sys.stdout.reconfigure(encoding="utf-8")
         for row in apply(rows, annotations, args.include_semantic_checks, archive_run_id=args.archive_run_id):
             print(json.dumps(row, ensure_ascii=True))

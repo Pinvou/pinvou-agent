@@ -372,9 +372,10 @@ if __name__ == "__main__":
         annotations = read_rows(args.annotations, kind="annotation")
         verify_manifest_binding(args.receipts, {row.get("run_id") for row in rows},
                                 rows_by_path=rows_by_path)
-        # 输出端同样钉 UTF-8（2026-11-27 评审 P3）：校准行含中文备注，C locale
-        # 下会 UnicodeEncodeError 或被转写成替换符，下游按 UTF-8 读回即漂移。
-        # JSONL 交接两端同码。
+        # 输出为纯 ASCII（ensure_ascii=True）：中文备注经 \uXXXX 转义，任何
+        # stdout locale 下都不会编码失败或被转写成替换符，下游 json.loads
+        # 读回后原样还原中文（2026-11-27 评审 P3 引入的 UTF-8 交接契约由
+        # 转义等价保证）。sys.stdout.reconfigure 保留为双保险。
         sys.stdout.reconfigure(encoding="utf-8")
         for row in apply(rows, annotations, archive_run_id=args.archive_run_id):
             print(json.dumps(row, ensure_ascii=True))
