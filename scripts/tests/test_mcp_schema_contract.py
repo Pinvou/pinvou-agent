@@ -213,7 +213,13 @@ SMOKE = ROOT / "scripts" / "mcp-server-contract-smoke.py"
 # dependency refresh with the ring->aws_lc_rs provider migration); the
 # mirrored tool-schema face does not move (83/83 re-blessed on the
 # re-pinned tree).
-_PINNED_CODEWHALE_GITLINK = "feda3212085caa8282dcf12d7bc9b44ec85c0b31"
+# 2026-12-31: a58c68ee59 consumes the #238 (Clippy 1.101 lint floor),
+# #184 (per-tool strict shaping alignment), #218 (PAX-bounded tarball
+# extraction), #235 (MiniMax official Messages route/env alignment), #239
+# (audited workspace lock updates) and #240 (no recursive logging on TUI
+# log writer fallback) batch; the mirrored tool-schema face does not move
+# (83/83 re-blessed on the re-pinned tree).
+_PINNED_CODEWHALE_GITLINK = "a58c68ee595ac32c99b660b65b16762fcb8ab7fa"
 PPTX_SERVER = ROOT / "pinvou3-app" / "resources" / "mcp-servers" / "pptx" / "server.py"
 
 
