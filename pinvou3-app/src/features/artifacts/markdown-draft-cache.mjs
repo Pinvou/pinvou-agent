@@ -52,7 +52,7 @@ const markdownDraftCache = new Map();
 // the rest (web workspace-relative forms) are only meaningful within their
 // owning session, so the key must carry the session scope.
 const isAbsoluteArtifactPath = (path) =>
-  /^[/\\]/.test(path) || /^[a-zA-Z]:[/\\]/.test(path) || /^\\\\/.test(path);
+  /^[/\\]/.test(path) || /^[a-zA-Z]:[/\\]/.test(path);
 
 const markdownDraftCacheKey = (path, scope) => (
   scope && !isAbsoluteArtifactPath(String(path))
@@ -163,8 +163,13 @@ const peekRestorableMarkdownDraftHtml = (path, diskText, scope) => {
 // 的记录整体搬到新形键；新形键已有记录时以新形为准（重挂后的编辑器在
 // 新形下登记的是当前会话的最新草稿）。任一端缺省或两端相同则不动。
 // scope (PR #940 round-6) only affects the key computation for relative
-// forms; the desktop rekey site (absolute target form) stays verbatim
-// untouched.
+// forms; the production rekey sites (artifact-tracker and
+// mergeHydratedArtifacts, both absolute target forms) stay verbatim
+// untouched and pass no scope today. The scoped form is a dormant surface
+// kept for web relative-form moves — no open-tree caller passes a scope
+// yet; the F2 regression in fix940_md_draft_baseline.test.mjs pins the
+// scoped-rekey semantics so a web caller can adopt it without reshaping
+// the hook.
 const migrateMarkdownDraftKey = (fromPath, toPath, scope) => {
   if (!fromPath || !toPath || fromPath === toPath) return;
   const fromKey = markdownDraftCacheKey(fromPath, scope);

@@ -1531,8 +1531,10 @@ export function createNativeColdHydrationRecovery(reload, {
     Promise.resolve()
       .then(() => reload(sessionId))
       .catch(() => { rejected = true; return null; })
+      // .finally (not .then) keeps the base guarantee: inFlight resets on
+      // every settled outcome, before the settle arm below runs.
+      .finally(() => { inFlight = false; })
       .then(() => {
-        inFlight = false;
         // A rejected reload (PR #940 round-6 review P2: the second
         // load_session issued from a chat:done trigger while the initial
         // hydration read is still awaiting its timeline) used to be swallowed
