@@ -298,25 +298,33 @@ def _spawn_failed(runner, exception):
 
 
 def _clean_child_env():
-    """Host subprocess environment without external bytecode-cache overrides.
+    """Host subprocess environment without external path/bytecode overrides.
 
     PYTHONPYCACHEPREFIX redirects .pyc reads/writes outside force_remove_pycache's
-    reach. (Sandboxed bwrap runs replace env via run_isolated/--clearenv anyway.)
+    reach. PYTHONPATH is stripped because the -c verifier children import only
+    stdlib plus the cwd re-inserted after prebinding — no legitimate consumer
+    of host PYTHONPATH exists, and a PYTHONPATH entry naming the workspace via
+    a non-physical path alias (e.g. a symlink) would survive the in-child
+    ''/cwd purge and could shadow stdlib before the salt is consumed.
+    (Sandboxed bwrap runs replace env via run_isolated/--clearenv anyway.)
     """
     env = dict(os.environ)
     env.pop("PYTHONPYCACHEPREFIX", None)
     env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env.pop("PYTHONPATH", None)
     return env
 
 
 _UNITTEST_PROGRAM = r'''import sys
 # Shadow-import closure (see verifier_child_flags): the model-owned workspace
 # reaches sys.path as the leading '' entry on every -c/- child that runs
-# without -P. Purge it — and the literal cwd string as soon as os is bound —
-# BEFORE any stdlib name is bound, so a planted json.py can never shadow the
-# stdlib module that reads the salt line below, on every interpreter version
-# and with or without -P. -P only stops the interpreter from prepending ''
-# in the first place; the purge is the mechanism that closes the channel.
+# without -P, and a PYTHONPATH alias of the cwd would survive this purge —
+# which is why the parent strips PYTHONPATH in _clean_child_env. Purge ''
+# — and the literal cwd string as soon as os is bound — BEFORE any stdlib
+# name is bound, so a planted json.py cannot shadow the stdlib module that
+# reads the salt line below via the ''/cwd channel. -P only stops the
+# interpreter from prepending '' in the first place; the purge closes that
+# channel.
 sys.path[:] = [entry for entry in sys.path if entry != ""]
 sys.pycache_prefix = None
 import os
@@ -396,11 +404,14 @@ def verifier_child_flags(child=None):
     with plain ``-c`` a child starts with sys.path[0]='' pointing at the
     model-owned workspace, so a planted json.py executed before the salt was
     read could capture the real salt line and forge one PINVOU_UNITTEST
-    report — is closed inside every child program: each purges '' and its
-    literal cwd from sys.path BEFORE binding any stdlib name, which is
-    shadow-immune on every interpreter version and needs no flag support.
-    Each child program re-inserts its cwd (sys.path.insert(0, os.getcwd()))
-    only after its stdlib imports, so graded-module imports keep working.
+    report — is closed at two layers: each child program purges '' and its
+    literal cwd from sys.path BEFORE binding any stdlib name (the ''/cwd
+    channel, on every interpreter version, no flag support needed), and
+    _clean_child_env strips PYTHONPATH plus the bytecode-cache overrides
+    from the child env so no controller-supplied sys.path alias reaches the
+    child (the sandboxed bwrap branch runs --clearenv instead). Each child
+    program re-inserts its cwd (sys.path.insert(0, os.getcwd())) only after
+    its stdlib imports, so graded-module imports keep working.
 
     -P (safe path, Python >= 3.11) is retained as belt-and-suspenders: it
     stops the interpreter from prepending '' in the first place. It is
@@ -409,8 +420,7 @@ def verifier_child_flags(child=None):
     the sandboxed branch re-executes under SANDBOX_CHILD_PYTHON, whose
     version can be older than the parent's. When the probe says the child
     cannot take -P, the flag is omitted (one stderr line notes the drop);
-    the purge above still closes the shadow-import channel on that
-    interpreter."""
+    the purge above still closes the ''/cwd channel on that interpreter."""
     return ["-B"] + (["-P"] if child_supports_safe_path_flag(
         sys.executable if child is None else child) else [])
 
@@ -436,12 +446,15 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     the running frame to recover the salt (the irreducible trust boundary
     already documented for visible_tests_pass); the separate shadow-import
     channel — a planted workspace module executed before the stdlib salt
-    reader was bound — is closed inside the child program itself: ''/cwd are
-    purged from sys.path before the stdlib salt reader is bound, so the
-    channel is shadow-immune on every interpreter version. The child's -P
+    reader was bound — is closed at two layers: the child program purges
+    ''/cwd from sys.path before the stdlib salt reader is bound (the ''/cwd
+    channel, on every interpreter version), and _clean_child_env strips
+    PYTHONPATH plus the bytecode-cache overrides from the child env so no
+    controller-supplied sys.path alias reaches the child. The child's -P
     flag (admitted per child interpreter by the verifier_child_flags probe)
     is retained as belt-and-suspenders only: on a child that rejects -P the
-    purge alone closes the channel.
+    purge alone still closes the ''/cwd channel (the sandboxed bwrap branch
+    runs --clearenv).
     Independent functional oracles stay parent-reconciled.
     When runner is None, the sandboxed VerifierSubprocess runs the model code
     and never falls back to unsandboxed host subprocess (missing bwrap fails
@@ -600,8 +613,15 @@ _stdout.flush()
             entry = json.loads(line)
         except (ValueError, RecursionError):
             return False
-        if (not isinstance(entry, dict) or entry.get("salt") != salt
-                or entry.get("index") != index or "error" in entry):
+        if not isinstance(entry, dict):
+            return False
+        entry_index = entry.get("index")
+        # A JSON `false` equals 0 and would otherwise reconcile at index 0;
+        # indices must be plain integers like the summary counts
+        # (_plain_count in run_unittest_bounded).
+        if (not isinstance(entry_index, int) or isinstance(entry_index, bool)
+                or entry_index != index or entry.get("salt") != salt
+                or "error" in entry):
             return False
         if "actual" not in entry:
             return False
