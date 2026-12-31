@@ -573,6 +573,10 @@ if __name__ == "__main__":
     # （round-17 评审 P2）：两个变体各自漏掉不同试次/轮次时并集互补不再
     # 把两组冒充成 complete。旁无 manifest 的历史档案保持可读。
     rows = []
+    # 去重键跨全部输入累积（与 suite 汇总读取端及 family_groups 的全局
+    # 去重同口径）：重复回执行在读取端点名文件与行号拒绝（r10 评审），
+    # 不再流入 plan-gap 阶段后才以裸无路径 ValueError 出局。
+    keys = set()
     for path in args.receipts:
         # 读取端点名（round-7 评审 M-2，与 summarize-prompt-eval 同口径）：
         # 整份解码坏字节与逐行解析失败都点名文件（及行号）。
@@ -697,6 +701,14 @@ if __name__ == "__main__":
                     or "completed" not in checks):
                 raise ValueError(f"{path}:{number}: receipt row checks must be an object of "
                                  "booleans including the essential completed check")
+            # 重复回执与 suite 汇总读取端同一条拒绝（r10 评审）：键与
+            # family_groups 的五元组同形，duplicated row 在读取端即点名
+            # 文件与行号，而不是流入聚合深处后以裸 pathless ValueError 出局。
+            key = (row["variant"], model_key(row), row["repetition"],
+                   row["scenario"], row["turn"])
+            if key in keys:
+                raise ValueError(f"{path}:{number}: duplicate receipt: {key}")
+            keys.add(key)
             part.append(row)
         # 注入计划轮数下限（round-3 复审 minor）：截断族在逐份计划对账阶段
         # 即以结构化 gaps 拒绝，而不是到 family_groups 才裸 ValueError。

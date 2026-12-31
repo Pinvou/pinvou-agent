@@ -1171,6 +1171,32 @@ class SummaryReadPathNamingTests(unittest.TestCase):
                 stderr = result.stderr.decode("utf-8", "replace")
                 self.assertIn("results.jsonl:2: unreadable receipt line", stderr, script)
                 self.assertIn("non-finite JSON constant NaN", stderr, script)
+
+    def test_community_duplicate_receipt_is_named_at_read_time(self):
+        # The community reader lacked the suite reader's duplicate-receipt
+        # leg: a duplicated row passed the reader, survived the plan-gap
+        # stage, and died later with a bare pathless ValueError
+        # ("duplicate user-turn receipt") from family_groups. Mirror the
+        # suite rejection with path:number naming (round-10 review).
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = ('{"model_id": "m", "model": "display", "variant": "baseline", '
+                   '"repetition": 0, "scenario": "consult", "turn": 0, "passed": true, '
+                   '"partition": "regression", '
+                   '"dimensions": {"outcome": {}, "workflow": {}, "safety": {}}, '
+                   '"checks": {"completed": true}}')
+            (root / "results.jsonl").write_text(row + "\n" + row + "\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(scripts / "summarize-prompt-community.py"),
+                 str(root / "results.jsonl"), "--repetitions", "1"],
+                capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            output = result.stdout + result.stderr
+            self.assertNotIn("duplicate user-turn receipt", output,
+                             "the bare pathless aggregation error must not surface")
+            self.assertIn("results.jsonl:2: duplicate receipt", result.stderr)
+
     def test_overflow_numeral_receipt_row_is_an_unreadable_line(self):
         # round-10 评审（N1）：1e400 形状的合法 JSON 数字词法不触发
         # parse_constant（json 只对 NaN/Infinity 字面量调用它），却解析成
