@@ -269,8 +269,11 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     unknown_cases = [case for case in chosen if case not in all_cases]
     if unknown_cases:
         # 拼错的 --cases 条目要进错误信息（r9 评审 B4-P3，与 suite 驱动同
-        # 口径）：裸 "unknown case" 让操作者无从定位是哪一个 token。
-        raise ValueError(f"unknown case(s): {', '.join(unknown_cases)}")
+        # 口径）：裸 "unknown case" 让操作者无从定位是哪一个 token。逐
+        # token repr（r10 评审）：空串/空白 token 此前渲染为不可见的空位，
+        # repr 让 ''/' ' 现形。
+        raise ValueError(
+            f"unknown case(s): {', '.join(repr(case) for case in unknown_cases)}")
     source_files = [Path(__file__), Path(cases.__file__), Path(legacy.__file__), Path(audit.__file__), Path(provenance.__file__),
                     Path(sandbox.__file__), Path(__file__).with_name("prompt_eval_model_proxy.py"),
                     Path(__file__).with_name("prompt_eval_namespace_bootstrap.py")]

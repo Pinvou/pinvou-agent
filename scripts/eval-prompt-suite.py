@@ -800,7 +800,10 @@ def _run_locked(args, output):
     if unknown_cases:
         # 拼错的 --cases 条目要进错误信息（r9 评审 B4-P3，与全部命名诊断同
         # 口径）：裸 "unknown scenario" 让操作者无从定位是哪一个 token。
-        raise ValueError(f"unknown scenario(s): {', '.join(unknown_cases)}")
+        # 逐 token repr（r10 评审）：空串/空白 token 此前渲染为不可见的
+        # 空位（"unknown scenario(s): " 看似无凶），repr 让 ''/' ' 现形。
+        raise ValueError(
+            f"unknown scenario(s): {', '.join(repr(case) for case in unknown_cases)}")
     receipt = output / "results.jsonl"
     digest = hashlib.sha256()
     with args.binary.open("rb") as binary:

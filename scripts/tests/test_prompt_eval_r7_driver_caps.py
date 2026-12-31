@@ -22,6 +22,8 @@ Pin families (each proven RED against the un-fixed driver before its fix):
 - atomic write tmp hardening: the predictable <name>.write-tmp staging path
   followed a planted symlink out of the output directory; mkstemp staging
   does not.
+- unknown --cases tokens are rendered with repr() so empty/whitespace
+  tokens are visible in the rejection.
 
 The capture-cap pins drive the real child processes through the real
 driver path: they are the integration seam for sandbox.bounded_run (lane
@@ -459,6 +461,23 @@ class AtomicWriteSymlinkPins(unittest.TestCase):
             self.assertFalse(target.is_symlink(),
                              "the target must end as a regular file, not the moved link")
             self.assertEqual(target.read_text(encoding="utf-8"), "NEW CONTENT")
+
+
+class UnknownCasesTokenReprPins(unittest.TestCase):
+    """Empty/whitespace --cases tokens must stay visible in the rejection."""
+
+    def test_suite_renders_unknown_tokens_with_repr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = suite_args(Path(directory), cases="consult,")
+            with self.assertRaisesRegex(ValueError, r"unknown scenario\(s\): ''"):
+                suite_driver.run(args)
+
+    def test_community_renders_unknown_tokens_with_repr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = community_args(Path(directory), cases="consult,")
+            with community_runtime(community_driver):
+                with self.assertRaisesRegex(ValueError, r"unknown case\(s\): ''"):
+                    community_driver.run(args)
 
 
 if __name__ == "__main__":
