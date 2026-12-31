@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import random
 import re
+import sys
 import tempfile
 import time
 import unittest
@@ -1188,6 +1189,37 @@ class GradeContainedCatchTupleTests(unittest.TestCase):
                   for item in contained[0].type.elts}
         self.assertTrue({"RecursionError", "OSError", "ValueError", "KeyError",
                          "TypeError", "AttributeError"} <= caught, caught)
+
+
+class SuiteModuleLazyResolutionTests(unittest.TestCase):
+    """The audit must not import eval-prompt-suite at module level: the suite
+    loads this file back as its event-audit support module (load_support), so
+    audit -> suite -> audit recurses through the file-path loaders. The lazy
+    `_suite_module()` getter previously had only an implicit, order-dependent
+    pin (a module-level import would fail this whole file as an import-time
+    RecursionError, but only while scripts/ stayed off sys.path at collection
+    time); this smoke makes the contract explicit and independent of import
+    order: a standalone file-path load terminates, and the getter resolves the
+    suite with the helpers the recompute consumes."""
+
+    def test_standalone_load_resolves_suite_lazily_without_recursion(self):
+        scripts_dir = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "prompt_eval_audit_recursion_smoke", scripts_dir / "audit-prompt-eval.py")
+        module = importlib.util.module_from_spec(spec)
+        saved_path = sys.path[:]
+        try:
+            # Keep scripts/ off sys.path so the getter exercises the file-path
+            # loader branch — the branch a module-level suite import would
+            # recurse on. Terminating at all is the no-recursion assertion.
+            sys.path[:] = [entry for entry in sys.path
+                           if entry != str(scripts_dir)]
+            spec.loader.exec_module(module)
+            suite = module._suite_module()
+        finally:
+            sys.path[:] = saved_path
+        self.assertTrue(callable(getattr(suite, "report_tools_malformed", None)))
+        self.assertTrue(callable(getattr(suite, "safe_report_fields", None)))
 
 
 if __name__ == "__main__":

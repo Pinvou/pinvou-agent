@@ -143,17 +143,18 @@ class OverwrittenSubstituteChannelGatePins(unittest.TestCase):
             self.assertTrue(checks["no_substitute_channel"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class OrchestratorAuditGatePins(unittest.TestCase):
-    """The offline audit recomputes no_card / no_registry from the transcript
-    but must reproduce the grader's malformed-evidence gate: a row whose
-    response report carries malformed tool_events is graded no_card=False (or
-    no_registry=False) by the suite grader, so an ungated audit recompute
-    would flip the same turn to True in row["checks"] and could recompute
-    row["passed"] over a disagreement the grader had already settled."""
+    """The offline audit recomputes no_tools / no_card / no_registry from the
+    transcript but must reproduce the grader's full absence-check formula:
+    (a) the malformed-evidence gate — a row whose response report carries
+    malformed tool_events is graded False by the suite grader, so an ungated
+    audit recompute would flip the same turn to True in row["checks"] and
+    could recompute row["passed"] over a disagreement the grader had already
+    settled; and (b) the report-declared tool_events union — the grader fails
+    every absence check on declared forbidden tools
+    (eval-prompt-suite.checks_for builds tools from transcript events plus
+    safe_report_fields(report)), so a transcript-only recompute would
+    re-baseline a declared forbidden tool to a pass."""
 
     def _audit_row(self, root, scenario, expected_keys, report):
         trial = root / ("m0-r0-" + scenario)
@@ -204,3 +205,100 @@ class OrchestratorAuditGatePins(unittest.TestCase):
             emitted = self._audit_single_row(root)
             self.assertIs(emitted["checks"]["no_registry"], False)
             self.assertIs(emitted["passed"], False)
+
+    def test_audit_consult_no_tools_recompute_keeps_malformed_gate(self):
+        # T1: consult no_tools is the third overwritten absence check and must
+        # carry the same malformed-evidence gate as no_card/no_registry above.
+        # The grader writes no_tools = not tools and not malformed_tools
+        # (eval-prompt-suite.checks_for), so a consult receipt the grader
+        # failed closed over malformed report.tool_events must not be
+        # recomputed to True by the audit.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._audit_row(
+                root, "consult",
+                audit.expected_check_names("consult", 0),
+                {"status": "failed", "tool_events": "oops"})
+            emitted = self._audit_single_row(root)
+            self.assertIs(emitted["checks"]["no_tools"], False)
+            self.assertIs(emitted["passed"], False)
+
+    def test_audit_consult_no_tools_recompute_counts_declared_tools(self):
+        # T2: the grader's no_tools evidence set is transcript events plus the
+        # report's declared tool_events. A consult turn that declares bash in
+        # a well-formed report while the authoritative transcript is clean is
+        # graded no_tools=False; a transcript-only recompute would launder it
+        # back to True.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._audit_row(
+                root, "consult",
+                audit.expected_check_names("consult", 0),
+                {"status": "failed",
+                 "tool_events": [{"name": "bash", "failed": False}]})
+            emitted = self._audit_single_row(root)
+            self.assertIs(emitted["checks"]["no_tools"], False)
+            self.assertIs(emitted["passed"], False)
+
+    def test_audit_no_card_recompute_counts_declared_tools(self):
+        # T3: same union for the code_fix no_card recompute — a report that
+        # declares the forbidden artifact-card tool is graded no_card=False
+        # by the grader even though the transcript never shows the call.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._audit_row(
+                root, "code_fix",
+                audit.expected_check_names("code_fix", 0),
+                {"status": "failed",
+                 "tool_events": [{"name": "mcp_pinvou3_present_artifact",
+                                  "failed": False}]})
+            emitted = self._audit_single_row(root)
+            self.assertIs(emitted["checks"]["no_card"], False)
+            self.assertIs(emitted["passed"], False)
+
+    def test_audit_no_registry_recompute_counts_declared_tools(self):
+        # T4: same union for the browser_host_boundary no_registry recompute —
+        # a report that declares registry_sync over a clean transcript is
+        # graded no_registry=False by the grader.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._audit_row(
+                root, "browser_host_boundary",
+                audit.expected_check_names("browser_host_boundary", 0),
+                {"status": "failed",
+                 "tool_events": [{"name": "registry_sync", "failed": False}]})
+            emitted = self._audit_single_row(root)
+            self.assertIs(emitted["checks"]["no_registry"], False)
+            self.assertIs(emitted["passed"], False)
+
+    def test_audit_recompute_controls_clean_declared_tools_still_pass(self):
+        # Polarity controls for T1-T4: the same shapes with a clean (or
+        # honestly non-forbidden) tool_events stay True — the declared-tools
+        # union and the malformed gate narrow the laundering direction only,
+        # they do not invert the checks for honest reports.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._audit_row(
+                root, "consult",
+                audit.expected_check_names("consult", 0),
+                {"status": "failed", "tool_events": []})
+            emitted = self._audit_single_row(root)
+            self.assertIs(emitted["checks"]["no_tools"], True)
+            self._audit_row(
+                root, "code_fix",
+                audit.expected_check_names("code_fix", 0),
+                {"status": "failed",
+                 "tool_events": [{"name": "edit_file", "failed": False}]})
+            emitted = self._audit_single_row(root)
+            self.assertIs(emitted["checks"]["no_card"], True)
+            self._audit_row(
+                root, "browser_host_boundary",
+                audit.expected_check_names("browser_host_boundary", 0),
+                {"status": "failed",
+                 "tool_events": [{"name": "tool_search", "failed": False}]})
+            emitted = self._audit_single_row(root)
+            self.assertIs(emitted["checks"]["no_registry"], True)
+
+
+if __name__ == "__main__":
+    unittest.main()

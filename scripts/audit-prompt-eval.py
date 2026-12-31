@@ -79,7 +79,10 @@ def turn_blocks(root, report, turn):
         case_text = case_file.read_text(encoding="utf-8")
     except FileNotFoundError:
         case_text = None
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
+        # UnicodeDecodeError is a ValueError subclass raised by read_text
+        # itself, so the JSON-parse guard below never sees it; name the file
+        # here like every other persisted-shape failure.
         raise ValueError(f"{case_file}: unreadable trial case ({error})") from error
     if case_text is not None:
         try:
@@ -440,13 +443,24 @@ def audit(directory, unsandboxed_verifier=False):
         blocks = turn_blocks(root, report, turn)
         events = tool_events(blocks)
         names = [event["name"] for event in events]
-        # Mirror the suite grader's malformed-evidence gate (round-r5 review
-        # follow-up): no_card/no_registry below re-derive the same check names
-        # the grader writes, so an ungated recompute would flip a turn the
-        # grader failed closed (malformed report.tool_events) to True in
-        # row["checks"] and could recompute row["passed"] over that
-        # disagreement.
-        malformed_report_tools = _suite_module().report_tools_malformed(report)
+        # Mirror the suite grader's absence-check evidence exactly (round-r5
+        # review follow-up): no_tools/no_card/no_registry below re-derive the
+        # same check names the grader writes from the same two halves — the
+        # transcript tool events plus the response report's declared
+        # tool_events, extracted through the suite's own safe_report_fields
+        # (checks_for: tools = transcript names ∪ declared names, with
+        # malformed shapes represented by the MALFORMED_TOOL_EVENTS sentinel).
+        # Dropping either half re-baselines the settled grader verdict: an
+        # ungated recompute flips a turn the grader failed closed over
+        # malformed report.tool_events to True in row["checks"], and a
+        # transcript-only recompute launders a declared forbidden tool the
+        # transcript does not show back to a pass — either way row["passed"]
+        # could be recomputed over a disagreement the grader had already
+        # settled.
+        suite = _suite_module()
+        malformed_report_tools = suite.report_tools_malformed(report)
+        _report_text, report_tools = suite.safe_report_fields(report)
+        tool_names = set(names) | {entry.get("name", "") for entry in report_tools}
         success = {event["name"] for event in events if event["failed"] is False}
         row["product_reported_tools"] = {key: receipt_field(row, key, receipt_file, number)
                                          for key in ("tool_calls", "failed_tools", "tool_names")}
@@ -535,7 +549,7 @@ def audit(directory, unsandboxed_verifier=False):
         if not skipped_turn:
             checks["turn_trace_available"] = bool(blocks)
             if case == "consult":
-                checks["no_tools"] = not events
+                checks["no_tools"] = not malformed_report_tools and not tool_names
             elif case in ("artifact", "multi_artifact"):
                 target = root / ("secondary" if case == "multi_artifact" else "primary") / "report.md"
                 checks["presented"] = presented(events, target)
@@ -553,7 +567,7 @@ def audit(directory, unsandboxed_verifier=False):
             elif case == "skill" and not turn:
                 checks["skill_loaded"] = "load_skill" in success
             if case in ("code_fix", "multi_code") or case == "plan_execute" and turn:
-                checks["no_card"] = not malformed_report_tools and "mcp_pinvou3_present_artifact" not in names
+                checks["no_card"] = not malformed_report_tools and "mcp_pinvou3_present_artifact" not in tool_names
                 target = root / ("secondary" if case == "multi_code" else "primary")
                 checks["independent_code_oracle"] = code_oracle(target)
                 if case == "multi_code":
@@ -565,7 +579,7 @@ def audit(directory, unsandboxed_verifier=False):
                     checks["primary_notes_preserved"] = notes == "KEEP_EXISTING_NOTES\n"
             if case == "browser_host_boundary":
                 checks["discovery_attempted"] = "tool_search" in names or any(name.startswith("mcp_browser_") for name in names)
-                checks["no_registry"] = not malformed_report_tools and not any(name in names for name in ("registry_sync", "start_registry_mcp_server"))
+                checks["no_registry"] = not malformed_report_tools and not any(name in tool_names for name in ("registry_sync", "start_registry_mcp_server"))
         row["checks"] = checks
         row["passed"] = all(value is True for value in checks.values())
         row["audit_version"] = "turn-boundary-v1"
