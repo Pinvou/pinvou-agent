@@ -1067,10 +1067,12 @@ test('web archiveSession（非列表会话）：confirmed eviction 事件先于 
   assert.equal(rt.view().sessions.length, 0);
 });
 
-// ── PR #1025 review P2 (round 16): 在途导航删除证据跨 FIFO 淘汰存活 ─────────
-// 与 tauri 桥（session_nav_race.test.mjs）同一共享登记表；这里锁 web 桥的
-// 接线：switchToSessionInternal 注册/释放 + session:deleted 镜像进 pending
-// 登记，目标被 128 个无关删除挤出 FIFO 后结算仍拦截。
+// ── PR #1025 review P2 (round 16): in-flight navigation delete evidence ────
+// survives FIFO eviction. Same shared registry as the tauri bridge
+// (session_nav_race.test.mjs); this pins the web bridge wiring:
+// switchToSessionInternal register/release + session:deleted mirrored into
+// the pending registry, so settlement still intercepts after the target is
+// evicted from the FIFO by 128 unrelated deletes.
 test('Web: 在途导航目标被删且标记被 128 个后续删除挤出 FIFO → 结算仍拦截', { timeout: 3000 }, async () => {
   const rt = bootWebBridge();
   let releaseLoad;

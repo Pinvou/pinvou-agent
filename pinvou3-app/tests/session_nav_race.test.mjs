@@ -567,10 +567,12 @@ test('session:list_changed retention_evicted → 非发起客户端清理已淘�
 });
 
 // ── PR #1025 review P2 (round 16): pending navigation removal evidence ──────
-// FIFO（128）会在批量删除时把在途导航目标的标记挤出，结算检查随之重新接受
-// 已删除的会话。导航开始即登记 pending 目标，applyDeletedSession 把删除镜像
-// 进不受 FIFO 约束的 pending 登记，结算（finally）后释放；同 id 之后重建的
-// 新导航凭 stamp 比较照常放行。
+// The FIFO (128) can evict an in-flight navigation target's marker during
+// bulk deletes, after which the settlement check re-accepts the deleted
+// session. Navigation registers the pending target up front, and
+// applyDeletedSession mirrors the delete into the FIFO-unbounded pending
+// registry, released after settlement (finally); a later navigation rebuilt
+// for the same id still passes through via the stamp comparison.
 
 test('switchToSession：导航在途时目标被删且标记被 128 个后续删除挤出 FIFO → 结算仍拦截', async () => {
   const rt = loadSessionsFeature();
@@ -579,7 +581,7 @@ test('switchToSession：导航在途时目标被删且标记被 128 个后续删
   const load = rt.defer('load_session');
   const pending = rt.api.switchToSession('chat-doomed');
   assert.equal(rt.api.applyDeletedSession('chat-doomed'), true);
-  // 128 个无关删除恰好把目标的 FIFO 标记挤出（上限 128）。
+  // 128 unrelated deletes exactly evict the target's FIFO marker (cap 128).
   for (let index = 0; index < 128; index++) {
     rt.api.applyDeletedSession(`chat-bulk-${index}`);
   }

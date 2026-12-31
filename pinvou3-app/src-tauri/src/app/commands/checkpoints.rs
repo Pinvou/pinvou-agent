@@ -152,17 +152,21 @@ pub async fn list_checkpoints(
     .map_err(|error| format!("读取检查点列表任务失败: {error}"))?
 }
 
-/// `checkpoint_diff` 的命令层响应：feature 层 diff + 读取时的执行根代次
-/// （PR #1025 review P2）。`rewind_to_turn` 以该代次为预览新鲜度凭证：预览
-/// 之后任何同根 turn 预约（含在回退准入等待窗口内开始并完成的 peer turn，
-/// 在途忙碌门看不见）都会推进代次并使本次回退被拒，让调用方重新拉取预览。
+/// Command-layer response for `checkpoint_diff`: the feature-layer diff plus
+/// the execution root's generation at read time (PR #1025 review P2).
+/// `rewind_to_turn` uses that generation as the preview-freshness credential:
+/// any same-root turn reserved after the preview — including a peer turn that
+/// started and finished entirely inside the rewind admission-wait window,
+/// which the in-flight busy gate cannot see — advances the generation and
+/// makes this rewind refused, so the caller re-fetches a fresh preview.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckpointDiffView {
     #[serde(flatten)]
     pub diff: CheckpointDiff,
-    /// Diff 读取时执行根的 turn 预约代次（执行根不可解析时为 None——
-    /// rewind 侧同样解析不到根时按无凭证处理）。
+    /// The execution root's turn-reservation generation at diff read time
+    /// (`None` when the execution root cannot be resolved — the rewind side
+    /// likewise treats an unresolvable root as carrying no credential).
     pub root_generation: Option<u64>,
 }
 
@@ -232,14 +236,21 @@ pub struct RewindToTurnResult {
 }
 
 /// 回退计划：`conversation_only=true` 时恒为仅对话降级（绝不动代码）；否则定位
-/// turn N+1 的 Turn 快照，entries 按创建顺序升序；快照不存在时如实报错。
+/// turn N+1's Turn snapshot; entries are in ascending creation order; a
+/// missing snapshot errors as-is.
 ///
-/// 健康账本里同一 turn 号至多一个 Turn 条目（作废是「移除条目+删 ref」，不是
-/// 打标记），两个同号条目只可能来自被中断的作废——截断已提交但条目清理被打断，
-/// 且陈旧和解的证据又无法区分「从未截断」（新旧首轮内容相同）的异常窗口。此时
-/// first-wins 会选中旧的被遗弃分支快照，恢复出与当前对话分支无关的旧工作区，
-/// 因此有歧义即拒绝（PR #1025 review P2）：不动代码、如实报错，让用户走仅回退
-/// 对话或重试（下一次和解会消除可消解的重复）。
+/// A healthy ledger holds at most one Turn entry per turn number
+/// (invalidation removes the entry and deletes its ref rather than flagging
+/// it), so two same-number entries can only come from an interrupted
+/// invalidation — the truncation was committed but entry cleanup was
+/// interrupted, and the stale-reconciliation evidence cannot distinguish
+/// "never truncated" (old and new first-turn content are identical). In that
+/// window first-wins would select the old abandoned-branch snapshot and
+/// restore a workspace unrelated to the current conversation branch, so an
+/// ambiguous match is refused outright (PR #1025 review P2): no code is
+/// touched, the error is reported as-is, and the user either rewinds the
+/// conversation only or retries (the next reconciliation resolves the
+/// resolvable duplicates).
 #[derive(Debug)]
 struct RewindPlan {
     checkpoint: Option<CheckpointMeta>,
@@ -260,7 +271,8 @@ fn resolve_rewind_plan(
     let ambiguous = matches.next().is_some();
     // conversation_only 优先：调用方明确仅回退对话（前端「无可用快照」变体），
     // 即便快照存在也绝不动代码——用户确认弹窗上看到的是「代码保持不变」。
-    // 仅回退对话不触碰代码，同号重复不构成恢复歧义，无需拒绝。
+    // Conversation-only rewinds never touch code: a same-number duplicate is
+    // not a restore ambiguity and needs no refusal.
     if conversation_only {
         return Ok(RewindPlan {
             checkpoint: None,
@@ -1195,8 +1207,9 @@ mod tests {
         }
     }
 
-    /// 「回退到第 N 轮」= 定位 turn N+1 的 Turn 快照（每 turn 恰一条）；
-    /// PreRestore 快照即使 turn 对得上也不得命中。
+    /// "Rewind to turn N" locates turn N+1's Turn snapshot (exactly one per
+    /// turn number); a PreRestore snapshot must not match even when its turn
+    /// lines up.
     #[test]
     fn rewind_plan_locates_first_created_turn_checkpoint() {
         let entries = vec![
@@ -1205,7 +1218,7 @@ mod tests {
             meta("c9-9", Some(2), CheckpointKind::PreRestore),
             meta("c2-2", Some(2), CheckpointKind::Turn),
         ];
-        // 回退到第 1 轮 = 恢复 turn 2 快照。
+        // Rewinding to turn 1 restores the turn 2 snapshot.
         let plan = resolve_rewind_plan(entries, 1, false).expect("plan");
         assert!(!plan.degraded);
         assert_eq!(plan.checkpoint.expect("checkpoint").id, "c2-2");
@@ -1223,12 +1236,16 @@ mod tests {
         assert_eq!(plan.checkpoint.expect("checkpoint").id, "c1-1");
     }
 
-    /// PR #1025 review P2：同 turn 号出现两条 Turn 快照 = 历史作废未完成的
-    /// 异常状态（健康账本里作废是移除条目，同号至多一条；两个同号条目意味着
-    /// 截断已提交但清理被打断，且和解证据无法区分「从未截断」——例如新首轮与
-    /// 旧首轮内容相同）。此时 first-wins 会选中旧的被遗弃分支快照，恢复出与
-    /// 当前分支无关的旧工作区，因此恢复歧义必须拒绝；仅回退对话不触碰代码，
-    /// 不构成恢复歧义，照常降级。
+    /// PR #1025 review P2: two Turn snapshots with the same turn number mean
+    /// an interrupted historical invalidation (in a healthy ledger
+    /// invalidation removes the entry, so at most one per number; two
+    /// same-number entries mean the truncation was committed but cleanup was
+    /// interrupted, and the reconciliation evidence cannot distinguish
+    /// "never truncated" — e.g. the new first turn has the same content as
+    /// the old one). first-wins would then select the old abandoned-branch
+    /// snapshot and restore a workspace unrelated to the current branch, so a
+    /// restore ambiguity must be refused; conversation-only never touches
+    /// code, is not a restore ambiguity, and degrades as usual.
     #[test]
     fn rewind_plan_refuses_an_ambiguous_duplicate_turn_entry() {
         let entries = || {
@@ -1248,7 +1265,8 @@ mod tests {
         assert!(plan.degraded);
         assert!(plan.checkpoint.is_none());
 
-        // 同号新旧两条目相邻出现同样拒绝（append 顺序不影响结论）。
+        // Adjacent old/new same-number entries are refused the same way
+        // (append order does not change the outcome).
         let reversed = vec![
             meta("c-new-1", Some(1), CheckpointKind::Turn),
             meta("c-old-1", Some(1), CheckpointKind::Turn),

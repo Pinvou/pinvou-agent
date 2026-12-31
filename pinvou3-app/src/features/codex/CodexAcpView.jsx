@@ -2288,10 +2288,14 @@ export function CodexAcpView({
     setRewinding(true);
     setRewindError('');
     try {
-      // PR #1025 review P2: 预览新鲜度凭证——确认时带上用户看到的预览的根代次，
-      // 后端在恢复前复核；预览之后任何同根 turn（含在回退准入等待窗口内开始并
-      // 完成的 peer turn，在途忙碌门看不见）推进代次即拒绝，前端重新拉取预览
-      // 让用户再次确认，绝不恢复覆盖未预览到的改动。仅回退对话/无预览时不带。
+      // PR #1025 review P2: preview-freshness credential — confirm sends the
+      // root generation of the preview the user saw, and the backend re-checks
+      // it before restoring. Any same-root turn after the preview (including
+      // a peer turn that started and finished entirely inside the rewind
+      // admission-wait window, invisible to the in-flight busy gate) advancing
+      // the generation means refusal: the frontend re-fetches the preview for
+      // the user to confirm again and nothing restores over changes the user
+      // never saw. Omitted for conversation-only / no preview.
       const confirmedPreview = target.checkpoint
         ? rewindCheckpoints.previews[target.checkpoint.id]
         : null;

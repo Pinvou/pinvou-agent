@@ -868,11 +868,14 @@ const App = () => {
       const [codexWaitingInputBySession, setCodexWaitingInputBySession] = useState({});
       // 全局事件监听器按 id 判断是否为代码会话（监听器注册一次，不能闭包旧列表）。
       const codexSessionIdsRef = useRef(new Set());
-      // PR #1025 review P2: 事件路径（保留策略淘汰、远端删除等不经
-      // handleDeleteSession 的删除）需要知道「当前激活代码会话」才能清掉
-      // 失效选中。latest-ref render-time mirror（同 activeChatRef 的官方
-      // 逃生舱模式）：事件回调读到最新选中，不会覆盖在途期间的新选中；
-      // updateActiveCodexSession 内的同步写入覆盖同 tick 内的即时切换。
+      // PR #1025 review P2: event paths (retention evictions, remote deletes,
+      // etc. — deletes that never go through handleDeleteSession) need to know
+      // the currently active Code session to clear a stale selection.
+      // latest-ref render-time mirror (the same official escape-hatch pattern
+      // as activeChatRef): the event callback reads the latest selection and
+      // never clobbers a newer selection made while an event is in flight;
+      // the synchronous write inside updateActiveCodexSession covers
+      // same-tick immediate switches.
       const codexActiveIdRef = useRef(activeCodexId);
       codexActiveIdRef.current = activeCodexId;
       // 进入设置前的页面（openSettingsSection 记录），关闭设置时原路返回。
@@ -932,10 +935,13 @@ const App = () => {
         }).catch(() => {});
         tauriEvents.listen('session:deleted', (message) => {
           if (disposed) return;
-          // PR #1025 review P2: 删除事件必须清掉指向被删会话的代码会话选中，
-          // 否则保留策略淘汰 / 远端删除后 activeCodexId 与 localStorage 的
-          // 持久选中仍指向已删除的会话。按 ref 比对当前激活 id，只清理被删
-          // 的那一个，不覆盖事件在途期间用户做出的新选中。
+          // PR #1025 review P2: a delete event must clear the Code session
+          // selection pointing at the deleted session, otherwise after a
+          // retention eviction / remote delete activeCodexId and the
+          // persisted localStorage selection still name the deleted session.
+          // Compare the current active id through the ref and clear only the
+          // deleted one, without clobbering a newer selection the user made
+          // while the event was in flight.
           const deletedId = message && message.payload && message.payload.id;
           if (typeof deletedId === 'string' && deletedId === codexActiveIdRef.current) {
             updateActiveCodexSession(null);
