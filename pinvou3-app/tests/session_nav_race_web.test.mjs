@@ -127,8 +127,18 @@ function bootWebBridge() {
   });
   vm.runInContext(readSharedHelpers(), context, { filename: 'shared/bridge-shared-helpers.js' });
   vm.runInContext(readSharedMessages(), context, { filename: 'shared/bridge-messages.js' });
-  const bridgeSource = read('bridge.js')
-    .replaceAll('window.TauriBridge = {', 'window.TauriBridge = { __testState: state,')
+  // A11-3: inject the test hooks into the LAST `window.TauriBridge = {` site
+  // only. bridge.js also builds a minimal pet-window bridge (available:false)
+  // on an early-return branch declared BEFORE `const state`, so the previous
+  // blanket replaceAll armed a TDZ ReferenceError there for any future
+  // pet-window boot through this harness; the pet branch must stay untouched.
+  const rawBridgeSource = read('bridge.js');
+  const exposeAnchor = 'window.TauriBridge = {';
+  const exposeAt = rawBridgeSource.lastIndexOf(exposeAnchor);
+  assert.ok(exposeAt !== -1, 'web bridge.js must expose window.TauriBridge');
+  const bridgeSource = (rawBridgeSource.slice(0, exposeAt)
+    + `${exposeAnchor} __testState: state,`
+    + rawBridgeSource.slice(exposeAt + exposeAnchor.length))
     .replace('\n  window.TauriBridge = { __testState: state,', '\n  window.TauriBridge = { __testState: state, __testSessionStates: sessionStates, __testReconcileRemoteTurn: reconcileRemoteTurn,');
   vm.runInContext(bridgeSource, context, { filename: 'platform/web/bridge.js' });
   const flat = windowObject.TauriBridge;
