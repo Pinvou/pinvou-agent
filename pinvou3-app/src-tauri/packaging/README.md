@@ -23,13 +23,22 @@ Windows NSIS 构建流水线(`npm run build:nsis`):
 1. `nsis:clean-staging` → `clean-staging.ps1` 清理 `target/release` 中的运行时残留与 dev 辅助二进制
    (命名刻意避开 `prebuild:*`,避免 npm 生命周期钩子把清理执行两次);
 2. `build:nsis:stage` → `build.js build --no-bundle` 编译主程序(期间生成 runtime overlay),`stage-resources.ps1`
-   把预签名 runtime 资源复制到 `target/release/nsis-stage/`,生成 `installer-hooks.nsh`(安装/卸载宏)与
-   `tauri.nsis-stage.conf.json`(以 null 移除原 Tauri 资源映射,绕过其资源枚举与校验);
+   把预签名 runtime 资源复制到 `target/release/nsis-stage/`,生成 `installer-hooks.nsh`(安装/卸载宏)、
+   `manifest.json`(schema 3,含逐映射文件清单)与 `tauri.nsis-stage.conf.json`(以 null 移除原 Tauri 资源映射,
+   绕过其资源枚举与校验);
 3. `bundle:nsis` → `stage-resources.ps1 -ValidateOnly` 校验 stage 与 hooks 一致后,`build.js bundle --bundles nsis`
    以 staged 配置驱动 Tauri 使用自定义 NSIS 模板与生成的 hooks。
 
 本地一条龙等价命令:`npm run build:nsis:local`(`scripts/tauri/build-local-nsis.ps1`,走 `*:local` 变体,
 不启用 `--features dev-tools`,构建后校验 artifact 新鲜度)。
+
+Manifest size notes: schema 3 lists every staged path twice (top-level `files` and the owning mapping's
+`files`), so the currently pinned 2,145 staged files yield a `manifest.json` of roughly 331-450 KiB.
+Windows PowerShell 5.1's `ConvertTo-Json`/`ConvertFrom-Json` raise `JavaScriptSerializer.MaxJsonLength`
+to `Int32.MaxValue` and are not bound by the standalone-instance default 2 MB cap, so manifest size
+growth never trips a fixed 2 MB serialization/deserialization failure; if JSON parsing or serialization
+itself fails, staging exits non-zero with a named error carrying the concrete reason and re-staging
+guidance (no silent truncation).
 
 MSI 流水线:`npm run build:msi` 使用 `wix/main.wxs` 模板与 `wix/python-node-path.wxs` 片段
 (PINVOU3_PYTHON 环境组件),语言为 en-US/zh-CN/ja-JP(每种语言各生成一个 MSI)。

@@ -23,8 +23,6 @@ $generatedConfigPath = Join-Path $tauriRoot "target\windows-runtime\tauri.genera
 $runtimeDescriptorPath = Join-Path $tauriRoot "target\windows-runtime\runtime-descriptor.json"
 $onnxDevDescriptorPath = Join-Path $tauriRoot "target\windows-runtime\onnx-dev-descriptor.json"
 $stagingParent = Join-Path $tauriRoot "target\windows-runtime"
-# Source-metadata cache marker for the submodule checkout (per-lock, shared by
-# all stage ids) and the workspace-wide resolver serialization lock.
 $sourceVerificationMarkerPath = Join-Path $stagingParent ".verified-lock"
 $resolverLockPath = Join-Path $stagingParent ".resolver.lock"
 # v5: binds the stage-manifest digest and stagedFiles trust anchor into the
@@ -39,7 +37,10 @@ if ([string]::IsNullOrWhiteSpace($LockFile)) {
 if (-not (Test-Path -LiteralPath $LockFile -PathType Leaf)) {
   throw "Windows runtime lock manifest not found: $LockFile"
 }
-
+# Resolve against the process CWD (the historical Test-Path/Get-Content
+# semantics) into an absolute path: Get-Sha256 consumes the lock file through
+# the \\?\ namespace, which only accepts absolute drive/UNC forms.
+$LockFile = (Resolve-Path -LiteralPath $LockFile).ProviderPath
 $lock = Get-Content -LiteralPath $LockFile -Raw -Encoding UTF8 | ConvertFrom-Json
 if ([int]$lock.schemaVersion -ne 2 -or [string]$lock.source.type -ne "git-submodule") {
   throw "Unsupported Windows runtime lock schema or source type."
@@ -104,31 +105,389 @@ function Write-Utf8Atomically {
   }
 }
 
+# Adds the Windows extended-length (\\?\) prefix so .NET Framework file APIs
+# skip path normalization: normalization caps paths at MAX_PATH (260) and
+# throws DirectoryNotFound/PathTooLong past it, which is exactly where the
+# staged node tree lands on the self-hosted windows-heavy runners (a 63-char
+# workspace root plus npm's bundled node_modules reaches 263 chars; runs
+# 41809813991/41854498430/41977103388 all died on the same field_behavior.js
+# path). Idempotent; accepts only absolute drive/UNC paths -- every staging
+# root in this script is absolute.
+function Get-ExtendedPath {
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path)) {
+    throw "Cannot build an extended path from an empty value"
+  }
+  # POSIX absolute paths pass through unchanged so cross-platform pwsh
+  # behavior tests can call the same helpers on macOS/Linux.
+  if ([System.IO.Path]::DirectorySeparatorChar -eq '/' -and $Path.StartsWith('/', [System.StringComparison]::Ordinal)) {
+    return $Path
+  }
+  # Fold '.'/'..' segments and duplicate separators in plain Win32 namespace
+  # BEFORE adding \\?\. Extended device paths bypass Win32 normalization: a
+  # path like '\\?\C:\\root\\.\\stage\\file' looks for a literal '.' child and
+  # misses the real file (breaking File.Exists and hashing on root variants
+  # containing '.\'). ConvertTo-LexicalFullPath strips any existing '\\?\'
+  # prefix by shape and normalizes lexically without Path.GetFullPath, which
+  # also keeps this helper idempotent and UNC-safe (\\?\UNC\server\share).
+  $plainPath = ConvertTo-LexicalFullPath -Path $Path -WindowsStyle $true
+  if ($plainPath.StartsWith('\\', [System.StringComparison]::Ordinal)) {
+    return '\\?\UNC\' + $plainPath.Substring(2)
+  }
+  if ($plainPath -match '^[A-Za-z]:') {
+    return '\\?\' + $plainPath
+  }
+  throw "Get-ExtendedPath requires an absolute drive or UNC path: $Path"
+}
+
+# Inverse of Get-ExtendedPath: maps a \\?\-prefixed path back to its plain
+# Win32 form. The prefix must be stripped by shape, not by a fixed offset:
+# \\?\UNC\server\share maps back to \\server\share while \\?\C:\ maps back
+# to C:\, and a blind Substring(4) would corrupt UNC results into an
+# invalid "UNC\server\share" form.
+function Get-PlainPath {
+  param([string]$Path)
+  if ([System.IO.Path]::DirectorySeparatorChar -eq '/' -and $Path.StartsWith('/', [System.StringComparison]::Ordinal)) {
+    return $Path
+  }
+  if ($Path.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    return '\\' + $Path.Substring(8)
+  }
+  if ($Path.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    return $Path.Substring(4)
+  }
+  return $Path
+}
+
+# Pure lexical absolute-path normalization without Path.GetFullPath: on Windows
+# PowerShell 5.1 (.NET Framework BlockLongPaths) GetFullPath on an unprefixed
+# path past MAX_PATH throws PathTooLongException, whereas on a \\?\ device path
+# it skips '.'/'..' collapsing. Strip the device prefix by shape (UNC-safe),
+# anchor relative inputs on the current directory, and fold '.'/'..' segments
+# purely in string space so deep staged children normalize cleanly. Relative
+# paths and device prefixes preserve their namespace semantics: the returned
+# form is always unprefixed (Get-ExtendedPath re-adds the prefix at I/O sites).
+function ConvertTo-LexicalFullPath {
+  param(
+    [string]$Path,
+    [bool]$WindowsStyle = ([System.IO.Path]::DirectorySeparatorChar -eq '\' -or $Path.StartsWith('\', [System.StringComparison]::Ordinal) -or $Path -match '^[A-Za-z]:[\\/]')
+  )
+  if ([string]::IsNullOrWhiteSpace($Path)) {
+    throw "Cannot normalize an empty path"
+  }
+  $sep = if ($WindowsStyle) { '\' } else { '/' }
+  $plain = $Path
+  if ($plain.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $plain = '\\' + $plain.Substring(8)
+  } elseif ($plain.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $plain = $plain.Substring(4)
+  }
+  if ($WindowsStyle) {
+    $plain = $plain.Replace('/', '\')
+  }
+
+  $prefix = ''
+  $rest = $plain
+  if ($WindowsStyle) {
+    if ($plain.StartsWith('\\', [System.StringComparison]::Ordinal)) {
+      # UNC path: pin the \\server\share root and fold only the tail.
+      $unc = $plain.TrimStart('\')
+      $serverEnd = $unc.IndexOf('\')
+      if ($serverEnd -gt 0) {
+        $afterServer = $unc.Substring($serverEnd + 1)
+        $shareEnd = $afterServer.IndexOf('\')
+        if ($shareEnd -ge 0) {
+          $prefix = '\\' + $unc.Substring(0, $serverEnd) + '\' + $afterServer.Substring(0, $shareEnd) + '\'
+          $rest = $afterServer.Substring($shareEnd + 1)
+        } else {
+          $prefix = '\\' + $unc + '\'
+          $rest = ''
+        }
+      } else {
+        $prefix = '\\' + $unc + '\'
+        $rest = ''
+      }
+    } elseif ($plain -match '^[A-Za-z]:') {
+      $prefix = $plain.Substring(0, 2) + '\'
+      $rest = $plain.Substring(2).TrimStart('\')
+    } else {
+      $plainCwd = ([Environment]::CurrentDirectory).Replace('/', '\').TrimEnd('\')
+      if ($plain.StartsWith('\', [System.StringComparison]::Ordinal)) {
+        $driveRoot = [System.IO.Path]::GetPathRoot($plainCwd)
+        $plain = $driveRoot + $plain.TrimStart('\')
+      } else {
+        $plain = $plainCwd + '\' + $plain
+      }
+      return (ConvertTo-LexicalFullPath -Path $plain -WindowsStyle $true)
+    }
+  } else {
+    if ($plain.StartsWith('/', [System.StringComparison]::Ordinal)) {
+      $prefix = '/'
+      $rest = $plain.TrimStart('/')
+    } else {
+      $plainCwd = ([Environment]::CurrentDirectory).TrimEnd('/')
+      return (ConvertTo-LexicalFullPath -Path ($plainCwd + '/' + $plain) -WindowsStyle $false)
+    }
+  }
+
+  $segments = [System.Collections.Generic.List[string]]::new()
+  foreach ($segment in $rest.Split([char[]]@($sep), [System.StringSplitOptions]::None)) {
+    if ($segment -eq '' -or $segment -eq '.') { continue }
+    if ($segment -eq '..') {
+      if ($segments.Count -gt 0) { $segments.RemoveAt($segments.Count - 1) }
+      continue
+    }
+    $segments.Add($segment)
+  }
+  if ($segments.Count -eq 0) {
+    if ($prefix.Length -gt 1 -and $prefix.EndsWith($sep, [System.StringComparison]::Ordinal) -and -not $prefix.EndsWith(':\', [System.StringComparison]::Ordinal)) {
+      return $prefix.TrimEnd($sep)
+    }
+    return $prefix
+  }
+  return $prefix + ($segments -join $sep)
+}
+
+# Depth-first file walk that enumerates through the \\?\ device namespace:
+# plain Get-ChildItem -Recurse materializes FileInfo objects through path
+# normalization and throws past MAX_PATH. Returns unprefixed absolute paths;
+# callers re-add the prefix via Get-ExtendedPath when handing paths to .NET
+# file APIs. Order is not sorted -- callers that need deterministic output
+# sort the relative paths themselves.
+function Get-LongPathFiles {
+  param([string]$Root)
+  $files = [System.Collections.Generic.List[string]]::new()
+  $pendingDirectories = [System.Collections.Generic.Stack[string]]::new()
+  # Normalize dot segments in plain Win32 namespace BEFORE adding \\?\: Windows
+  # does not collapse . / .. segments behind a \\?\ device prefix. Lexical
+  # folding avoids unprefixed GetFullPath throwing on a deep root past MAX_PATH.
+  $plainRoot = ConvertTo-LexicalFullPath $Root
+  # Check existence/container kind via .NET on the canonical extended root,
+  # never Test-Path on raw $Root (PS 5.1 provider mangles \\?\ paths).
+  if (-not [System.IO.Directory]::Exists((Get-ExtendedPath $plainRoot))) {
+    return $files
+  }
+  $pendingDirectories.Push((Get-ExtendedPath $plainRoot))
+  while ($pendingDirectories.Count -gt 0) {
+    $directory = $pendingDirectories.Pop()
+    foreach ($entry in [System.IO.Directory]::EnumerateFiles($directory, '*')) {
+      $files.Add((Get-PlainPath $entry))
+    }
+    foreach ($entry in [System.IO.Directory]::EnumerateDirectories($directory, '*')) {
+      # Never descend into junctions/symlinks: files outside the root must not
+      # enter the staged-file inventory or hash pass.
+      if (([System.IO.DirectoryInfo]::new($entry).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+        $pendingDirectories.Push($entry)
+      }
+    }
+  }
+  return $files
+}
+
+# Long-path-safe tree removal for Windows PowerShell 5.1: pure-.NET bottom-up
+# deletion over the \\?\ device namespace avoids native robocopy's default
+# million-retry / 30s backoff (which can park a caller holding .resolver.lock
+# for days on one locked file) and avoids /MIR junction-purge behavior.
+# Reparse-point directories are unlinked as links, never descended into.
+function Remove-TreeLongPath {
+  param([string]$Path, [switch]$MissingOk)
+  $extendedRoot = Get-ExtendedPath $Path
+  $root = $extendedRoot.TrimEnd('\', '/')
+  if ([string]::IsNullOrEmpty($root)) { $root = $extendedRoot }
+  # Check the root itself before Test-Path -PathType Container or enumeration:
+  # both follow a directory symlink/junction into its target. Unlink a root
+  # reparse point only (never descend into its target), tolerating dangling
+  # links as well. File.GetAttributes returns link attributes without
+  # following and throws on missing paths (DirectoryInfo.Attributes yields -1
+  # on missing paths, whose bits would all test true).
+  $rootAttributes = $null
+  try {
+    $candidateAttributes = [System.IO.File]::GetAttributes($root)
+    if (($candidateAttributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+      $rootAttributes = $candidateAttributes
+    }
+  } catch { }
+  if ($null -ne $rootAttributes) {
+    try {
+      if ([System.IO.Directory]::Exists($root)) {
+        if (($rootAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+          [System.IO.DirectoryInfo]::new($root).Attributes = $rootAttributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+        }
+        [System.IO.Directory]::Delete($root, $false)
+      } else {
+        [System.IO.File]::Delete($root)
+      }
+    } catch { }
+    if (Test-Path -LiteralPath $Path) {
+      throw "Windows runtime staging cleanup could not remove link root: $Path"
+    }
+    return
+  }
+  # A pre-existing regular FILE at the staging root is a non-container target:
+  # Test-Path -PathType Container reports it as absent, which used to leave it
+  # behind (or throw missing) instead of removing it like Remove-Item -Force did.
+  if (-not [System.IO.Directory]::Exists($root)) {
+    if ([System.IO.File]::Exists($root)) {
+      try {
+        $rootFile = [System.IO.FileInfo]::new($root)
+        if ($rootFile.IsReadOnly) { $rootFile.IsReadOnly = $false }
+        [System.IO.File]::Delete($root)
+      } catch { }
+      if (-not [System.IO.File]::Exists($root)) {
+        return
+      }
+      throw "Windows runtime staging cleanup could not remove file root: $Path"
+    }
+    if ($MissingOk) {
+      return
+    }
+    throw "Windows runtime staging cleanup target is missing: $Path"
+  }
+  $files = [System.Collections.Generic.List[string]]::new()
+  $directories = [System.Collections.Generic.List[string]]::new()
+  $reparseDirectories = [System.Collections.Generic.List[string]]::new()
+  $pendingDirectories = [System.Collections.Generic.Stack[string]]::new()
+  $pendingDirectories.Push($root)
+  while ($pendingDirectories.Count -gt 0) {
+    $directory = $pendingDirectories.Pop()
+    foreach ($entry in [System.IO.Directory]::EnumerateFiles($directory, '*')) {
+      $files.Add($entry)
+    }
+    foreach ($entry in [System.IO.Directory]::EnumerateDirectories($directory, '*')) {
+      if (([System.IO.DirectoryInfo]::new($entry).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        $reparseDirectories.Add($entry)
+      } else {
+        $directories.Add($entry)
+        $pendingDirectories.Push($entry)
+      }
+    }
+  }
+  # Per-entry try/catch: one locked file must not skip deleting every remaining
+  # entry; the root-exists check below still fails closed on leftovers.
+  foreach ($entry in $reparseDirectories) {
+    try { [System.IO.Directory]::Delete($entry, $false) } catch { }
+  }
+  foreach ($entry in $files) {
+    try {
+      $item = [System.IO.FileInfo]::new($entry)
+      if ($item.IsReadOnly) { $item.IsReadOnly = $false }
+      [System.IO.File]::Delete($entry)
+    } catch { }
+  }
+  foreach ($entry in ($directories | Sort-Object { $_.Length } -Descending)) {
+    try {
+      $item = [System.IO.DirectoryInfo]::new($entry)
+      if ($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+        $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+      }
+      [System.IO.Directory]::Delete($entry, $false)
+    } catch { }
+  }
+  try { [System.IO.Directory]::Delete($root, $false) } catch { }
+  if ([System.IO.Directory]::Exists($root)) {
+    throw "Windows runtime staging cleanup could not remove: $Path"
+  }
+}
+
+# Long-path-safe archive extraction for Windows PowerShell 5.1:
+# ZipFile.ExtractToDirectory normalizes every target path and throws
+# PathTooLongException past MAX_PATH (extraction targets are TEMP plus the
+# archive's relative depth -- the node archive's npm tree sits close enough
+# to the 260 cliff that deep TEMP roots or fixtures cross it, proven by the
+# cache-behavior deep fixture). Walk the entries manually and materialize
+# each directory/file through the \\?\ namespace instead. Containment is
+# still enforced per entry: an entry escaping the destination -- or carrying
+# '..' traversal segments, which GetFullPath no longer collapses on device
+# paths -- fails the Assert-ChildPath check.
+function Expand-ZipArchiveLongPath {
+  param([string]$ZipPath, [string]$Destination)
+  $plainDestination = ConvertTo-LexicalFullPath $Destination
+  $destSep = if ($plainDestination.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
+  $destPrefix = $plainDestination.TrimEnd('\', '/') + $destSep
+  $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+  try {
+    foreach ($entry in $archive.Entries) {
+      # Join lexically off the canonical plain destination rather than
+      # Join-Path on a possibly \\?\\-prefixed Destination (provider paths).
+      $entryTargetPath = $destPrefix + $entry.FullName.Replace('/', $destSep)
+      Assert-ChildPath -Root $Destination -Path $entryTargetPath
+      if ([string]::IsNullOrEmpty($entry.Name)) {
+        # Directory entries carry an empty Name; file entries create their
+        # parent directories below, so this only materializes explicit ones.
+        [void][System.IO.Directory]::CreateDirectory((Get-ExtendedPath $entryTargetPath))
+        continue
+      }
+      # GetDirectoryName must run on the \\?\ form: with the plain path, a
+      # Windows PowerShell 5.1 host using UseLegacyPathHandling=false plus
+      # BlockLongPaths=true normalizes the argument and throws past MAX_PATH
+      # before the extended creation or extraction below can run. Device
+      # paths skip normalization, and the resulting parent is stripped back
+      # to the plain shape so the CreateDirectory/ExtractToFile consumers
+      # keep their previous inputs unchanged.
+      $parentDirectory = Get-PlainPath ([System.IO.Path]::GetDirectoryName((Get-ExtendedPath $entryTargetPath)))
+      if (-not [string]::IsNullOrEmpty($parentDirectory)) {
+        [void][System.IO.Directory]::CreateDirectory((Get-ExtendedPath $parentDirectory))
+      }
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Get-ExtendedPath $entryTargetPath), $true)
+    }
+  } finally {
+    $archive.Dispose()
+  }
+}
+
 function Assert-ChildPath {
   param([string]$Root, [string]$Path)
   if ([string]::IsNullOrWhiteSpace($Root) -or [string]::IsNullOrWhiteSpace($Path)) {
     throw "Expected non-empty root and child paths. Root='$Root' Path='$Path'"
   }
-  $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
-  $pathFull = [System.IO.Path]::GetFullPath($Path)
+  # Traversal segments are refused outright: an interior '..' in archive entry
+  # names or manifest-derived paths must never reach containment at all.
+  # ConvertTo-LexicalFullPath strips any \\?\ device prefix by shape and folds
+  # segments purely in string space, so unprefixed children past MAX_PATH never
+  # hit PS 5.1's MAX_PATH-bound Path.GetFullPath and both sides compare in one
+  # plain namespace (an explicitly extended root or child is not mis-rejected).
+  if (($Path -split '[\\/]') -contains '..') {
+    throw "Refusing to use a path with traversal segments: $Path"
+  }
+  $rootNorm = ConvertTo-LexicalFullPath $Root
+  $sep = if ($rootNorm.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
+  $rootFull = $rootNorm.TrimEnd('\', '/') + $sep
+  $pathFull = ConvertTo-LexicalFullPath $Path
   if (-not $pathFull.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Refusing to use a path outside the expected root: $Path"
   }
 }
 
-function Get-Sha256 {
-  param([string]$Path)
-  return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
-}
-
 function Get-RelativeStagePath {
   param([string]$Root, [string]$Path)
-  $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
-  $pathFull = [System.IO.Path]::GetFullPath($Path)
+  # Same namespace unification as Assert-ChildPath: lexical normalization
+  # strips \\?\ by shape and folds '.' segments without unprefixed GetFullPath
+  # (which throws past MAX_PATH on Windows PowerShell 5.1), so extended roots,
+  # deep children and './' roots all relativize against one canonical form.
+  $rootNorm = ConvertTo-LexicalFullPath $Root
+  $sep = if ($rootNorm.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
+  $rootFull = $rootNorm.TrimEnd('\', '/') + $sep
+  $pathFull = ConvertTo-LexicalFullPath $Path
   if (-not $pathFull.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Path is outside the Windows runtime staging root: $Path"
   }
   return $pathFull.Substring($rootFull.Length).Replace('\', '/')
+}
+
+function Get-Sha256 {
+  param([string]$Path)
+  # Get-FileHash resolves -LiteralPath through the PowerShell provider, which
+  # normalizes the path and fails past MAX_PATH; stream the file directly
+  # through the \\?\ device namespace instead (staged node trees exceed it on
+  # the self-hosted windows-heavy runners). Same digest, lowercase hex.
+  $stream = [System.IO.File]::OpenRead((Get-ExtendedPath $Path))
+  $sha256 = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    return ([System.BitConverter]::ToString($sha256.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+  } finally {
+    $stream.Dispose()
+    $sha256.Dispose()
+  }
 }
 
 function Get-VerificationMarkerState {
@@ -169,24 +528,69 @@ function Test-VerificationMarker {
 
 function Get-GitOutput {
   param([string[]]$Arguments)
-  $output = & git -C $RuntimeRoot @Arguments 2>&1
-  if ($LASTEXITCODE -ne 0) {
+  # Windows PowerShell 5.1 converts native stderr into ErrorRecord objects;
+  # under the script's Stop default the first benign git progress line would
+  # abort the resolver even at exit 0. Only git's exit code may decide
+  # success (same guard as Assert-RuntimeTrackedFilesClean below).
+  $previousPreference = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = 'Continue'
+    $output = @(& git -C $RuntimeRoot @Arguments 2>&1)
+    $code = $LASTEXITCODE
+  } finally { $ErrorActionPreference = $previousPreference }
+  if ($code -ne 0) {
     throw "Unable to inspect Windows runtime submodule: $($output -join ' ')"
   }
-  return ($output -join "`n").Trim()
+  # stderr lines arrive as ErrorRecord objects; keep them in the throw above
+  # but out of the parsed value, where a benign warning line would break the
+  # anchored matchers of value callers.
+  return (($output | Where-Object { $_ -is [string] }) -join "`n").Trim()
 }
 
 function Get-SuperprojectGitlinkCommit {
   $sourcePath = [string]$lock.source.path
-  $output = & git -C $repoRoot ls-files --stage -- $sourcePath 2>&1
-  if ($LASTEXITCODE -ne 0) {
+  $previousPreference = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = 'Continue'
+    $output = @(& git -C $repoRoot ls-files --stage -- $sourcePath 2>&1)
+    $code = $LASTEXITCODE
+  } finally { $ErrorActionPreference = $previousPreference }
+  if ($code -ne 0) {
     throw "Unable to inspect the main-repository Windows runtime gitlink: $($output -join ' ')"
   }
-  $line = ($output -join "`n").Trim()
+  $line = (($output | Where-Object { $_ -is [string] }) -join "`n").Trim()
   if ($line -notmatch "^160000 ([0-9a-fA-F]{40}) 0`t") {
     throw "Windows runtime submodule gitlink is missing or unresolved in the main-repository index: $sourcePath"
   }
   return $Matches[1].ToLowerInvariant()
+}
+
+function Assert-RuntimeTrackedFilesClean {
+  param([string]$Root)
+  # Release downloads replace tiny LFS pointers with verified payloads outside
+  # Git's smudge process. Compare filtered content rather than cached stat size;
+  # check index and worktree separately so staged edits cannot be concealed.
+  # Worktree diff excludes payload/**: those materialized binaries are SHA-256
+  # locked by manifest verification, and running git-lfs clean over them here
+  # copies ~152 MiB into .git/lfs/objects on every cache resolve. Non-payload
+  # tracked files still run through the configured clean filter and fail closed.
+  foreach ($arguments in @(@('diff', '--cached', '--quiet', 'HEAD', '--'), @('diff', '--quiet', '--', '.', ':(exclude)payload/**'))) {
+    $previousPreference = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = 'Continue'
+      $diagnostic = @(& git -C $Root @arguments 2>&1)
+      $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $previousPreference }
+    # git diff --quiet exits 1 when content differs even with benign stderr
+    # warnings; only other exit codes (including negative crash codes) mean
+    # inspection itself failed. Do not print filter stderr (may carry URLs).
+    if ($code -ne 0 -and $code -ne 1) {
+      throw 'Unable to inspect Windows runtime tracked content. Verify required Git filters, including git-lfs, then retry; do not update the lock to bypass an inspection failure.'
+    }
+    if ($code -eq 1) {
+      throw 'Windows runtime tracked content differs from HEAD. Verify required Git filters (including git-lfs) before committing intended changes and updating the main-repository lock.'
+    }
+  }
 }
 
 function Assert-RuntimeIdentity {
@@ -204,10 +608,7 @@ function Assert-RuntimeIdentity {
   if ($actualUrl -ne $expectedUrl) {
     throw "Windows runtime submodule origin URL mismatch. Expected $expectedUrl, found $actualUrl."
   }
-  $dirty = Get-GitOutput -Arguments @("status", "--porcelain", "--untracked-files=no")
-  if (-not [string]::IsNullOrWhiteSpace($dirty)) {
-    throw "Windows runtime submodule contains tracked local changes; commit and update the main-repository lock first."
-  }
+  Assert-RuntimeTrackedFilesClean -Root $RuntimeRoot
   return $actualCommit
 }
 
@@ -220,12 +621,23 @@ function Get-RuntimeManifestPath {
 function Read-CompatibleRuntimeManifest {
   param([string]$ManifestPath)
 
-  $manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-  $schemaVersion = [int]$manifest.schemaVersion
-  if ($schemaVersion -notin @(1, 2) -or [string]$manifest.target -ne [string]$lock.target) {
+  $manifestJson = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8
+  try {
+    $manifest = $manifestJson | ConvertFrom-Json
+  } catch {
+    throw "Windows runtime manifest could not be parsed ($($_.Exception.Message))."
+  }
+  if (
+    [int]$manifest.schemaVersion -ne 2 -or
+    [string]$manifest.target -ne [string]$lock.target -or
+    # @($null).Count is 1 in PowerShell, so a bare Count check would let a
+    # manifest with stagedFiles missing/null through to a late, expensive
+    # failure after full staging; -not covers $null/missing/empty up front.
+    -not $manifest.stagedFiles -or
+    @($manifest.stagedFiles).Count -eq 0
+  ) {
     throw "Windows runtime submodule manifest schema or target is incompatible."
   }
-  Assert-WindowsRuntimeStagedFilesDeclared -Manifest $manifest
   return $manifest
 }
 
@@ -260,7 +672,7 @@ function Get-VerifiedManifest {
       throw "Locked Windows runtime file is missing: $($entry.path)"
     }
     if (Test-LfsPointer -Path $sourcePath) {
-      throw "Git LFS object is not materialized: $($entry.path). Run 'git -C private-runtimes/windows lfs pull'."
+      throw "Runtime payload is not materialized: $($entry.path). Run 'npm run runtime:windows:init' to download the pinned Release assets."
     }
     $item = Get-Item -LiteralPath $sourcePath
     if ([long]$item.Length -ne [long]$entry.bytes) {
@@ -304,6 +716,10 @@ function Get-VerifiedOnnxManifest {
     throw "Windows runtime submodule manifest SHA-256 does not match the main-repository lock."
   }
   $manifest = Read-CompatibleRuntimeManifest -ManifestPath $manifestPath
+  # ONNX Runtime archive selector (path glob). Keep in sync with
+  # release-assets.ps1's -OnnxOnly selector, which instead requires exactly
+  # one entry whose component tag equals "onnxruntime"; a manifest satisfying
+  # only one selector passes init and fails staging with a confusing error.
   $entries = @($manifest.files | Where-Object { [string]$_.path -like "*/onnxruntime-win-x64-*-runtime.zip" })
   if ($entries.Count -ne 1) {
     throw "Windows runtime manifest must contain exactly one ONNX Runtime archive."
@@ -340,7 +756,6 @@ function Get-CachedVerifiedManifest {
   }
 
   $actualCommit = Assert-RuntimeIdentity
-
   $manifestPath = Get-RuntimeManifestPath
   if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
     return $null
@@ -378,18 +793,26 @@ function Get-CachedVerifiedManifest {
 function Get-StagedRelativePaths {
   param([string]$Root)
 
-  if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
-    return @()
-  }
-  $rootPrefix = [System.IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
+  # Normalize $Root once to canonical plain form (no \\?\, dot-folded) and pass
+  # that same plain root to enumeration and relativization: enumerated plain
+  # children and root then always share one namespace. Existence/container
+  # check lives inside Get-LongPathFiles via .NET on the extended root, never
+  # Test-Path on raw $Root (PS 5.1 provider mangles \\?\ roots to UNC server '?').
+  $plainRoot = ConvertTo-LexicalFullPath $Root
   $metadataPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
   [void]$metadataPaths.Add(".verified-lock")
   [void]$metadataPaths.Add(".stage-manifest.json")
+  # Walk through the \\?\ namespace: Get-ChildItem -Recurse plus per-file
+  # GetFullPath both normalize and throw past MAX_PATH on the staged node
+  # tree (self-hosted windows-heavy runner roots push npm's bundled tree to
+  # ~263 chars). Relativize with Get-RelativeStagePath (lexical normalization
+  # plus boundary-separator check) rather than slicing a raw root string's
+  # length: for an already-extended root or a './' root that length mismatches
+  # the walked plain paths.
   return @(
-    Get-ChildItem -LiteralPath $Root -Recurse -File -Force |
+    Get-LongPathFiles -Root $plainRoot |
       ForEach-Object {
-        $fullPath = [System.IO.Path]::GetFullPath($_.FullName)
-        $relativePath = $fullPath.Substring($rootPrefix.Length).Replace('\', '/')
+        $relativePath = Get-RelativeStagePath -Root $plainRoot -Path $_
         if (-not $metadataPaths.Contains($relativePath)) {
           $relativePath
         }
@@ -401,11 +824,16 @@ function Get-StagedRelativePaths {
 function Get-StagedRelativeFiles {
   param([string]$Root)
 
+  $plainRoot = ConvertTo-LexicalFullPath $Root
+  $rootSep = if ($plainRoot.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
+  $rootPrefix = $plainRoot.TrimEnd('\', '/') + $rootSep
   return @(
-    Get-StagedRelativePaths -Root $Root | ForEach-Object {
+    Get-StagedRelativePaths -Root $plainRoot | ForEach-Object {
       $relativePath = [string]$_
-      $fullPath = Join-Path $Root $relativePath.Replace('/', '\')
-      $item = Get-Item -LiteralPath $fullPath
+      $fullPath = $rootPrefix + $relativePath.Replace('/', $rootSep)
+      # FileInfo through the \\?\ namespace: Get-Item normalizes and throws
+      # past MAX_PATH (deep node tree on self-hosted runners).
+      $item = [System.IO.FileInfo]::new((Get-ExtendedPath $fullPath))
       [pscustomobject]@{
         path = $relativePath
         bytes = [long]$item.Length
@@ -426,8 +854,17 @@ function Test-StagedFilesAgainstTrustedManifest {
     if ($entries.Count -eq 0) {
       return $false
     }
+    $plainRoot = ConvertTo-LexicalFullPath $Root
+    $rootSep = if ($plainRoot.StartsWith('/', [System.StringComparison]::Ordinal)) { '/' } else { '\' }
+    $plainRootPrefix = $plainRoot.TrimEnd('\', '/') + $rootSep
 
     $expectedByPath = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    # Entries verified below are handed back so the caller can build the
+    # stage manifest from them without a second full hash pass of the tree.
+    # Accumulate in a List: `+=` on object[] reallocates and copies the whole
+    # array on every file (quadratic on staged trees with tens of thousands
+    # of files), and the reuse path pays that for a result it discards.
+    $verifiedEntries = [System.Collections.Generic.List[object]]::new()
     foreach ($entry in $entries) {
       $relativePath = ([string]$entry.path).Replace('\', '/')
       $sha256 = ([string]$entry.sha256).ToLowerInvariant()
@@ -444,16 +881,29 @@ function Test-StagedFilesAgainstTrustedManifest {
         return $false
       }
 
-      $fullPath = Join-Path $Root $relativePath.Replace('/', '\')
+      $fullPath = $plainRootPrefix + $relativePath.Replace('/', $rootSep)
       Assert-ChildPath -Root $Root -Path $fullPath
+      # Existence/size checks through the \\?\ namespace: Test-Path and
+      # Get-Item normalize their input and throw past MAX_PATH (deep staged
+      # node tree on self-hosted runners); the .NET device-path forms skip
+      # normalization instead.
+      $extendedPath = Get-ExtendedPath $fullPath
       if (
-        -not (Test-Path -LiteralPath $fullPath -PathType Leaf) -or
-        [long](Get-Item -LiteralPath $fullPath).Length -ne [long]$entry.bytes -or
-        (Get-Sha256 -Path $fullPath) -ne $sha256
+        -not [System.IO.File]::Exists($extendedPath) -or
+        [long]([System.IO.FileInfo]::new($extendedPath)).Length -ne [long]$entry.bytes
       ) {
         return $false
       }
+      $actualSha256 = Get-Sha256 -Path $fullPath
+      if ($actualSha256 -ne $sha256) {
+        return $false
+      }
       $expectedByPath.Add($relativePath, $entry)
+      $verifiedEntries.Add([pscustomobject]@{
+        path = $relativePath
+        bytes = [long]$entry.bytes
+        sha256 = $sha256
+      })
     }
 
     $actualPaths = @(Get-StagedRelativePaths -Root $Root)
@@ -465,32 +915,47 @@ function Test-StagedFilesAgainstTrustedManifest {
         return $false
       }
     }
-    return $true
+    # Success: non-empty (the entries.Count guard above rejects empty sets),
+    # so callers may keep using the result as a boolean.
+    return $verifiedEntries
   } catch {
     return $false
   }
 }
 
 function Get-StageManifestContent {
-  param([string]$Root)
+  param([string]$Root, [object[]]$KnownFiles = @())
 
   $identity = Get-VerificationMarkerState
+  # On the fresh-stage path the caller passes the entries the trusted-manifest
+  # verification just hashed, so building the manifest needs no second full
+  # hash pass; other callers enumerate and hash the tree here. @() around the
+  # if keeps the value an array: an if-statement assignment unrolls a
+  # single-element branch into a scalar (and an empty one into $null), which
+  # would serialize "files" as a non-array and break the reuse checks.
+  $files = @(if (@($KnownFiles).Count -gt 0) { @($KnownFiles) } else { @(Get-StagedRelativeFiles -Root $Root) })
   $manifest = [ordered]@{
     schemaVersion = $stageManifestSchemaVersion
     sourceCommit = $identity.sourceCommit
     manifestSha256 = $identity.manifestSha256
     lockFileSha256 = $identity.lockFileSha256
     target = $identity.target
-    files = @(Get-StagedRelativeFiles -Root $Root)
+    files = $files
   }
-  return (($manifest | ConvertTo-Json -Depth 6) + "`n")
+  $json = $null
+  try {
+    $json = $manifest | ConvertTo-Json -Depth 6
+  } catch {
+    throw "Stage manifest could not be serialized ($($_.Exception.Message))."
+  }
+  return ($json + "`n")
 }
 
 function Write-StageManifest {
-  param([string]$Root)
+  param([string]$Root, [object[]]$KnownFiles = @())
 
   $path = Join-Path $Root ".stage-manifest.json"
-  Write-Utf8WithoutBom -Path $path -Content (Get-StageManifestContent -Root $Root)
+  Write-Utf8WithoutBom -Path $path -Content (Get-StageManifestContent -Root $Root -KnownFiles $KnownFiles)
   return $path
 }
 
@@ -516,9 +981,13 @@ function Test-StageManifest {
       return $false
     }
 
+    # Both vocabularies are normalized to forward slashes before they become
+    # dictionary keys: the trusted snapshot is written with forward slashes
+    # (Test-StagedFilesAgainstTrustedManifest), so a raw backslash key here
+    # would decline reuse forever instead of matching it.
     $trustedByPath = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in @($TrustedEntries)) {
-      $relativePath = [string]$entry.path
+      $relativePath = ([string]$entry.path).Replace('\', '/')
       if ([string]::IsNullOrWhiteSpace($relativePath) -or $trustedByPath.ContainsKey($relativePath)) {
         return $false
       }
@@ -527,7 +996,7 @@ function Test-StageManifest {
 
     $cachedByPath = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in @($cached.files)) {
-      $relativePath = [string]$entry.path
+      $relativePath = ([string]$entry.path).Replace('\', '/')
       if (
         [string]::IsNullOrWhiteSpace($relativePath) -or
         $cachedByPath.ContainsKey($relativePath) -or
@@ -566,27 +1035,69 @@ function Expand-FlattenedRuntime {
     [string]$RequiredFile,
     [switch]$OnnxOnly
   )
+  # Claim record for the extraction root this call creates. The finally
+  # cleanup below degrades to a warning when it fails, so tests (and any
+  # future caller) claim leftover trees by this record instead of diffing
+  # names in shared TEMP -- a name diff can swallow a concurrent run's active
+  # extraction tree. Initialized here (rather than at the top level) so the
+  # value exists in every mode, including -ImportFunctionsOnly imports: the
+  # import-only early-return is the script's last statement, so the top-level
+  # statements above still run, but nothing top-level assigns this variable.
+  if (-not (Get-Variable -Name RuntimeExpandCleanupFailures -Scope Script -ErrorAction SilentlyContinue)) {
+    $script:RuntimeExpandCleanupFailures = @()
+  }
   $temporary = Join-Path ([System.IO.Path]::GetTempPath()) ("pinvou3-runtime-expand-" + [System.Guid]::NewGuid().ToString("N"))
   try {
-    [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $temporary)
-    $required = Get-ChildItem -LiteralPath $temporary -File -Recurse -Filter $RequiredFile | Select-Object -First 1
-    if ($null -eq $required) {
+    Expand-ZipArchiveLongPath -ZipPath $ZipPath -Destination $temporary
+    $requiredPath = Get-LongPathFiles -Root $temporary |
+      Where-Object { [System.IO.Path]::GetFileName($_) -eq $RequiredFile } |
+      Select-Object -First 1
+    if ($null -eq $requiredPath) {
       throw "Runtime archive does not contain ${RequiredFile}: $ZipPath"
     }
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
     if ($OnnxOnly) {
-      Copy-Item -LiteralPath $required.FullName -Destination $Destination -Force
-      $shared = Join-Path $required.DirectoryName "onnxruntime_providers_shared.dll"
+      Copy-Item -LiteralPath $requiredPath -Destination $Destination -Force
+      $shared = Join-Path ([System.IO.Path]::GetDirectoryName($requiredPath)) "onnxruntime_providers_shared.dll"
       if (Test-Path -LiteralPath $shared -PathType Leaf) {
         Copy-Item -LiteralPath $shared -Destination $Destination -Force
       }
     } else {
-      Get-ChildItem -LiteralPath $required.DirectoryName -Force | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination $Destination -Recurse -Force
+      # Copy-Item -Recurse (and every PS 5.1 provider cmdlet) enforces the
+      # 260-char MAX_PATH limit: the node component ships npm's full bundled
+      # node_modules, whose deepest files exceed 260 chars under the
+      # self-hosted windows-heavy workspace roots. robocopy is long-path
+      # native; /E copies the whole subtree including hidden entries, and
+      # without /MIR it only adds (the destination was just created). /R:3 /W:2
+      # bounds locked-file retries instead of hanging on robocopy's 1M default;
+      # /XJ skips junctions. Trailing separators are stripped so a closing
+      # quote on a native argument never sees a PS 5.1 \" escape.
+      $requiredDirectory = [System.IO.Path]::GetDirectoryName($requiredPath).TrimEnd('\', '/')
+      $robocopyDestination = $Destination.TrimEnd('\', '/')
+      # Reset LASTEXITCODE first so a failed launch cannot inherit an earlier
+      # process's 0; reject negative STATUS/crash codes as well as >=8.
+      $global:LASTEXITCODE = 0
+      $robocopyOutput = & robocopy $requiredDirectory $robocopyDestination /E /R:3 /W:2 /XJ /NFL /NDL /NJH /NJS /NP
+      $robocopyExitCode = $LASTEXITCODE
+      if ($robocopyExitCode -lt 0 -or $robocopyExitCode -ge 8) {
+        $robocopyTail = (@($robocopyOutput) | Select-Object -Last 5) -join ' | '
+        throw ("Robocopy failed with exit code {0} while copying '{1}' to '{2}' (tail: {3})" -f $robocopyExitCode, $requiredDirectory, $Destination, $robocopyTail)
       }
+      # Robocopy /E exits 0-7 on success (1 = files copied, 3 = copied plus
+      # extraneous destination entries); wrapper scripts forward $LASTEXITCODE
+      # as their process exit code, so clear it at the success boundary.
+      $global:LASTEXITCODE = 0
     }
   } finally {
-    Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction SilentlyContinue
+    # A throw here would replace the in-flight extraction/copy exception and
+    # hide the root cause from the operator, so cleanup failures degrade to a
+    # loud warning (the same policy the staging finally blocks below use).
+    try {
+      Remove-TreeLongPath -Path $temporary -MissingOk
+    } catch {
+      $script:RuntimeExpandCleanupFailures = @($script:RuntimeExpandCleanupFailures) + @{ Path = $temporary; Error = $_.Exception.Message }
+      Write-Warning ("Windows runtime expansion cleanup left a partial tree behind: {0} ({1})" -f $temporary, $_.Exception.Message)
+    }
   }
 }
 
@@ -597,7 +1108,7 @@ function Expand-ComponentRuntime {
     [string]$RequiredFile
   )
   New-Item -ItemType Directory -Path $Destination -Force | Out-Null
-  [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $Destination)
+  Expand-ZipArchiveLongPath -ZipPath $ZipPath -Destination $Destination
   $requiredPath = Join-Path $Destination $RequiredFile
   if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
     throw "Component archive is missing required runtime file '${RequiredFile}': $ZipPath"
@@ -615,17 +1126,21 @@ function Test-ManagedArchiveExpansion {
     throw "Managed component archive lock is missing or duplicated: $ArchiveManifestPath"
   }
   $archiveLock = $archiveLocks[0]
-  $actualFiles = @(Get-ChildItem -LiteralPath $Destination -File -Recurse -Force)
+  # Same long-path rules as the staged walk: count through the \\?\ namespace
+  # walk and verify each entry through the extended .NET forms, so a future
+  # archive that deepens its layout cannot reintroduce a MAX_PATH failure.
+  $actualFiles = @(Get-LongPathFiles -Root $Destination)
   if ($actualFiles.Count -ne [int]$archiveLock.files) {
     throw "Managed component archive file count mismatch after extraction: $ArchiveManifestPath"
   }
   foreach ($entry in $archiveLock.entries) {
     $entryPath = Join-Path $Destination ([string]$entry.path).Replace('/', '\')
     Assert-ChildPath -Root $Destination -Path $entryPath
-    if (-not (Test-Path -LiteralPath $entryPath -PathType Leaf)) {
+    $extendedEntryPath = Get-ExtendedPath $entryPath
+    if (-not [System.IO.File]::Exists($extendedEntryPath)) {
       throw "Managed component file is missing after extraction: $ArchiveManifestPath -> $($entry.path)"
     }
-    $item = Get-Item -LiteralPath $entryPath
+    $item = [System.IO.FileInfo]::new($extendedEntryPath)
     if ([long]$item.Length -ne [long]$entry.bytes -or (Get-Sha256 -Path $entryPath) -ne [string]$entry.sha256) {
       throw "Managed component file failed verification after extraction: $ArchiveManifestPath -> $($entry.path)"
     }
@@ -635,14 +1150,12 @@ function Test-ManagedArchiveExpansion {
 function Get-RuntimeDescriptorContent {
   param($Manifest, [string]$StageId)
   $relativeRoot = "target/windows-runtime/$StageId"
-  # Payload-retained staging exposes the verified VC++ bootstrapper in place;
-  # inventory-cleaned layouts fall back to the verified expanded copy.
+  # Keep this literal in sync with the component selector: Get-VerifiedManifest
+  # locates the redistributable by the manifest component tag ("vc_redist")
+  # while this descriptor reads it by the staged path. A manifest satisfying
+  # one selector but not the other passes staging and then fails here.
   $vcRedistRelativePath = "payload/vc_redist/VC_redist.x64.exe"
   $vcRedistPath = Join-Path $stagingRoot $vcRedistRelativePath.Replace('/', '\')
-  if (-not (Test-Path -LiteralPath $vcRedistPath -PathType Leaf)) {
-    $vcRedistRelativePath = "expanded/vc_redist/VC_redist.x64.exe"
-    $vcRedistPath = Join-Path $stagingRoot $vcRedistRelativePath.Replace('/', '\')
-  }
   if (-not (Test-Path -LiteralPath $vcRedistPath -PathType Leaf)) {
     throw "Staged VC++ runtime is missing while generating the runtime descriptor: $vcRedistPath"
   }
@@ -671,73 +1184,6 @@ function Get-RuntimeDescriptorContent {
 function Write-RuntimeDescriptor {
   param($Manifest, [string]$StageId)
   Write-Utf8Atomically -Path $runtimeDescriptorPath -Content (Get-RuntimeDescriptorContent -Manifest $Manifest -StageId $StageId)
-}
-
-function Get-StageInventoryContent {
-  param([string]$StageRoot)
-  $expandedRoot = Join-Path $StageRoot "expanded"
-  $files = @(
-    Get-ChildItem -LiteralPath $expandedRoot -File -Recurse -Force |
-      Sort-Object FullName |
-      ForEach-Object {
-        [ordered]@{
-          path = Get-RelativeStagePath -Root $StageRoot -Path $_.FullName
-          bytes = [long]$_.Length
-          sha256 = Get-Sha256 -Path $_.FullName
-        }
-      }
-  )
-  $inventory = [ordered]@{
-    schemaVersion = 1
-    stageId = $stageId
-    files = $files
-  }
-  return (($inventory | ConvertTo-Json -Depth 8) + "`n")
-}
-
-function Test-StageInventory {
-  param([string]$StageRoot)
-  $inventoryPath = Join-Path $StageRoot ".verified-stage.json"
-  if (-not (Test-Path -LiteralPath $inventoryPath -PathType Leaf)) {
-    return $false
-  }
-
-  try {
-    $inventory = Get-Content -LiteralPath $inventoryPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ([int]$inventory.schemaVersion -ne 1 -or [string]$inventory.stageId -ne $stageId) {
-      return $false
-    }
-    $entries = @($inventory.files)
-    $actualFiles = @(Get-ChildItem -LiteralPath (Join-Path $StageRoot "expanded") -File -Recurse -Force)
-    if ($entries.Count -ne $actualFiles.Count) {
-      return $false
-    }
-    $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($entry in $entries) {
-      $relativePath = ([string]$entry.path).Replace('\', '/')
-      if (-not $relativePath.StartsWith("expanded/", [System.StringComparison]::OrdinalIgnoreCase)) {
-        return $false
-      }
-      if (-not $seenPaths.Add($relativePath)) {
-        return $false
-      }
-      $entryPath = Join-Path $StageRoot $relativePath.Replace('/', '\')
-      Assert-ChildPath -Root $StageRoot -Path $entryPath
-      if (-not (Test-Path -LiteralPath $entryPath -PathType Leaf)) {
-        return $false
-      }
-      $item = Get-Item -LiteralPath $entryPath
-      if (
-        [long]$item.Length -ne [long]$entry.bytes -or
-        (Get-Sha256 -Path $entryPath) -ne [string]$entry.sha256
-      ) {
-        return $false
-      }
-    }
-    return $true
-  } catch {
-    return $false
-  }
 }
 
 function Get-TauriOverlayContent {
@@ -989,34 +1435,18 @@ function Test-VerifiedStageReusable {
   param($Manifest, [scriptblock]$PythonDependencyProbe)
 
   $stageMarkerPath = Join-Path $stagingRoot ".verified-lock"
-  if (Test-Path -LiteralPath $stageManifestPath -PathType Leaf) {
-    # Stage-manifest layout trusts the exact staged tree. The stage manifest
-    # and the marker are both rewritable, so the lock manifest's declared
-    # files are the only trust anchor: any tampering, missing/extra staged
-    # file, or rewritten manifest/marker pair invalidates reuse.
-    if ($null -eq $Manifest.stagedFiles) {
-      return $false
-    }
-    $stageManifestSha256 = Get-Sha256 -Path $stageManifestPath
-    if (-not (Test-VerificationMarker -Path $stageMarkerPath -StageManifestSha256 $stageManifestSha256)) {
-      return $false
-    }
-    if (-not (Test-StagedFilesAgainstTrustedManifest -Root $stagingRoot -TrustedEntries $Manifest.stagedFiles)) {
-      return $false
-    }
-    if (-not (Test-StageManifest -ManifestPath $stageManifestPath -TrustedEntries $Manifest.stagedFiles)) {
-      return $false
-    }
-  } else {
-    # Inventory layout (payload-cleaned staging) trusts the frozen
-    # .verified-stage.json snapshot instead.
-    if (-not (Test-VerificationMarker -Path $stageMarkerPath)) {
-      return $false
-    }
-
-    if (-not (Test-StageInventory -StageRoot $stagingRoot)) {
-      return $false
-    }
+  if (-not (Test-Path -LiteralPath $stageManifestPath -PathType Leaf)) {
+    return $false
+  }
+  $stageManifestSha256 = Get-Sha256 -Path $stageManifestPath
+  if (-not (Test-VerificationMarker -Path $stageMarkerPath -StageManifestSha256 $stageManifestSha256)) {
+    return $false
+  }
+  if (-not (Test-StagedFilesAgainstTrustedManifest -Root $stagingRoot -TrustedEntries $Manifest.stagedFiles)) {
+    return $false
+  }
+  if (-not (Test-StageManifest -ManifestPath $stageManifestPath -TrustedEntries $Manifest.stagedFiles)) {
+    return $false
   }
 
   $pythonRoot = Join-Path $stagingRoot "expanded\python"
@@ -1054,16 +1484,17 @@ function Stage-Submodule {
     [switch]$Rebuild
   )
   $markerPath = Join-Path $stagingRoot ".verified-lock"
-  $expectedMarker = Get-VerificationMarkerContent
   Assert-ChildPath -Root (Join-Path $tauriRoot "target") -Path $stagingRoot
 
-  $markerValid = Test-VerificationMarker -Path $markerPath
-  $needsRestage = $Force -or $Rebuild -or (-not $markerValid)
-  if (-not $needsRestage) {
-    # A forced rebuild never consults the existing tree, so skip the
-    # full-tree inventory hash pass that only the reuse path consumes.
-    $needsRestage = -not (Test-StageInventory -StageRoot $stagingRoot)
+  $markerValid = $false
+  if (Test-Path -LiteralPath $stageManifestPath -PathType Leaf) {
+    $existingStageManifestSha256 = Get-Sha256 -Path $stageManifestPath
+    $markerValid = Test-VerificationMarker -Path $markerPath -StageManifestSha256 $existingStageManifestSha256
   }
+  # Stage reuse is decided by Test-VerifiedStageReusable (which runs the full
+  # stagedFiles trust-anchor pass) before this function is called with
+  # -Rebuild; a marker alone never authorizes reuse of an unverified tree.
+  $needsRestage = $Force -or $Rebuild -or (-not $markerValid)
   if ($needsRestage) {
     New-Item -ItemType Directory -Path $stagingParent -Force | Out-Null
     $temporaryRoot = Join-Path $stagingParent (".tmp-" + [System.Guid]::NewGuid().ToString("N"))
@@ -1108,46 +1539,26 @@ function Stage-Submodule {
       Expand-FlattenedRuntime -ZipPath (Find-ComponentArchive -PayloadRoot $payloadRoot -Pattern "node-*-win-x64.zip" -Label "Node.js") -Destination (Join-Path $expandedRoot "node") -RequiredFile "node.exe"
       Expand-FlattenedRuntime -ZipPath (Find-ComponentArchive -PayloadRoot $payloadRoot -Pattern "pandoc-*-windows-x86_64.zip" -Label "Pandoc") -Destination (Join-Path $expandedRoot "pandoc") -RequiredFile "pandoc.exe"
       Expand-FlattenedRuntime -ZipPath (Find-ComponentArchive -PayloadRoot $payloadRoot -Pattern "onnxruntime-win-x64-*-runtime.zip" -Label "ONNX Runtime") -Destination (Join-Path $expandedRoot "onnxruntime") -RequiredFile "onnxruntime.dll" -OnnxOnly
-      $expandedRoot = $stageContext.ExpandedRoot
-      Write-Host ("Expanded all Windows runtime components: {0}" -f $expandedRoot)
-
-      # Schema 2 stagedFiles is the exact lifecycle snapshot after payload copy
-      # and component expansion, before derived files or payload cleanup.
-      Assert-WindowsRuntimeStagedFilesExact -Manifest $Manifest -StageRoot $stageContext.TemporaryRoot
-
-      # Resolver 只把 VC++ 组件放入通用 staging；是否供 NSIS 使用由 installer adapter 决定。
-      Write-Host "Preparing descriptor-owned VC++ runtime component."
-      $vcSourcePath = Join-Path $stageContext.TemporaryRoot "payload\vc_redist\VC_redist.x64.exe"
-      $vcStagedPath = Join-Path $expandedRoot "vc_redist\VC_redist.x64.exe"
-      New-Item -ItemType Directory -Path (Split-Path -Parent $vcStagedPath) -Force | Out-Null
-      Copy-Item -LiteralPath $vcSourcePath -Destination $vcStagedPath -Force
-      $vcActualBytes = [long](Get-Item -LiteralPath $vcStagedPath).Length
-      $vcActualSha256 = Get-Sha256 -Path $vcStagedPath
-      if (
-        $vcActualBytes -ne [long](Get-Item -LiteralPath $vcSourcePath).Length -or
-        $vcActualSha256 -ne (Get-Sha256 -Path $vcSourcePath)
-      ) {
-        throw "Staged VC++ runtime differs from its verified source: $vcStagedPath"
+      # The trust-anchor verification hashes every staged file; hand its
+      # result to the manifest writer so the tree is not hashed a second time.
+      $verifiedStagedFiles = Test-StagedFilesAgainstTrustedManifest -Root $temporaryRoot -TrustedEntries $Manifest.stagedFiles
+      if (-not $verifiedStagedFiles) {
+        throw "Generated Windows runtime staging does not match the locked private-runtime stagedFiles manifest."
       }
-
-      # Component archives have served their only purpose after extraction and
-      # verification. Removing them keeps the reusable stage minimal and avoids
-      # retaining a second copy of the first-download ASR model.
-      Assert-ChildPath -Root $stageContext.TemporaryRoot -Path $stageContext.PayloadRoot
-      Remove-Item -LiteralPath $stageContext.PayloadRoot -Recurse -Force
-      if (Test-Path -LiteralPath $stageContext.PayloadRoot) {
-        throw "Windows runtime payload cleanup failed: $($stageContext.PayloadRoot)"
-      }
-
-      Write-Utf8WithoutBom -Path (Join-Path $stageContext.TemporaryRoot ".verified-stage.json") -Content (Get-StageInventoryContent -StageRoot $stageContext.TemporaryRoot)
-      Write-Utf8WithoutBom -Path (Join-Path $stageContext.TemporaryRoot ".verified-lock") -Content $expectedMarker
+      $temporaryStageManifestPath = Write-StageManifest -Root $temporaryRoot -KnownFiles $verifiedStagedFiles
+      $temporaryStageManifestSha256 = Get-Sha256 -Path $temporaryStageManifestPath
+      Write-Utf8WithoutBom -Path (Join-Path $temporaryRoot ".verified-lock") -Content (Get-VerificationMarkerContent -StageManifestSha256 $temporaryStageManifestSha256)
 
       if (Test-Path -LiteralPath $stagingRoot) {
-        Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+        Remove-TreeLongPath -Path $stagingRoot
       }
       Move-Item -LiteralPath $stageContext.TemporaryRoot -Destination $stagingRoot
     } finally {
-      Remove-Item -LiteralPath $stageContext.TemporaryRoot -Recurse -Force -ErrorAction SilentlyContinue
+      try {
+        Remove-TreeLongPath -Path $stageContext.TemporaryRoot -MissingOk
+      } catch {
+        Write-Warning ("Windows runtime staging cleanup left a temporary tree behind: {0} ({1})" -f $stageContext.TemporaryRoot, $_.Exception.Message)
+      }
     }
   }
 
@@ -1208,13 +1619,17 @@ function Stage-OnnxRuntime {
       throw "ONNX Runtime staging did not produce onnxruntime.dll"
     }
     if (Test-Path -LiteralPath $onnxStageRoot) {
-      Remove-Item -LiteralPath $onnxStageRoot -Recurse -Force
+      Remove-TreeLongPath -Path $onnxStageRoot
     }
     Move-Item -LiteralPath $temporaryRoot -Destination $onnxStageRoot
     $finalDylib = Join-Path $onnxStageRoot "onnxruntime\onnxruntime.dll"
     Write-Utf8Atomically -Path $onnxDevDescriptorPath -Content (Get-OnnxDevDescriptorContent -StageId $stageId -DylibPath $finalDylib)
   } finally {
-    Remove-Item -LiteralPath $temporaryRoot -Recurse -Force -ErrorAction SilentlyContinue
+    try {
+      Remove-TreeLongPath -Path $temporaryRoot -MissingOk
+    } catch {
+      Write-Warning ("Windows ONNX staging cleanup left a temporary tree behind: {0} ({1})" -f $temporaryRoot, $_.Exception.Message)
+    }
   }
   Write-Host ("Staged Windows ONNX Runtime for development: {0}" -f $onnxStageRoot)
   Write-Host ("Generated ONNX development descriptor: {0}" -f $onnxDevDescriptorPath)
@@ -1247,12 +1662,9 @@ function Invoke-RuntimeResolution {
     Stage-OnnxRuntime -Manifest (Get-VerifiedOnnxManifest)
     return
   }
-
   $verifiedManifest = $null
   $sourceMetadataWasCached = $false
   if (-not $Force) {
-    # Stage trusts the cached source metadata and skips per-file SHA-256
-    # hashing; Validate always re-hashes every locked source file.
     $verifiedManifest = Get-CachedVerifiedManifest -VerifyContent:($Mode -eq "Validate")
     $sourceMetadataWasCached = $null -ne $verifiedManifest
   }
@@ -1274,8 +1686,6 @@ function Invoke-RuntimeResolution {
   }
 
   if ($sourceMetadataWasCached) {
-    # The staging rebuild copies bytes from the submodule, so the cheap
-    # size-only cache is not enough here: re-hash the source payloads first.
     Write-Host "Cached staging failed integrity checks; revalidating source payloads before rebuilding."
     $verifiedManifest = Get-VerifiedManifest
     Write-Utf8Atomically -Path $sourceVerificationMarkerPath -Content (Get-VerificationMarkerContent)

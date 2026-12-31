@@ -6,10 +6,13 @@
 ; dump_system_prompt.exe dev-tool exclusion (its file size still counts into
 ; the bundler-computed estimated size, a known minor overstatement), and the
 ; delete-app-data branch additionally removing the app's ~/.pinvou3 data
-; directory so it matches the MSI RemovePinvouUserData opt-in. Re-base on the
-; bundler version pinned by package.json before adding new deltas: the bundler
-; writes utils.nsh next to the rendered installer.nsi at build time and its
-; macros are part of the contract.
+; directory so it matches the MSI RemovePinvouUserData opt-in.
+; Locked @tauri-apps/cli: 2.13.0, content re-base pending: upstream refactored
+; installer.nsi between v2.12.6 and v2.13.0, so the Base label names the true
+; re-base source instead of the locked version. The locked bundler still
+; writes utils.nsh flat next to the rendered installer.nsi at build time and
+; its macros are part of the contract; re-base on the locked bundler before
+; adding new deltas.
 Unicode true
 ManifestDPIAware true
 ; Add in `dpiAwareness` `PerMonitorV2` to manifest for Windows 10 1607+ (note this should not affect lower versions since they should be able to ignore this and pick up `dpiAware` `true` set by `ManifestDPIAware true`)
@@ -951,6 +954,9 @@ Section Uninstall
     DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}"
     DeleteRegKey /ifempty HKCU "${MANUKEY}"
 
+    ; 社区 #873 回流:$APPDATA/$LOCALAPPDATA/$PROFILE 跟随提权 token
+    ; (over-the-shoulder 提权会误删管理员数据),改经 hooks 宏按交互会话
+    ; 属主解析路径删除;解析失败保留数据并提示手动清理。
     !insertmacro PinvouDeleteInteractiveUserData
   ${EndIf}
 

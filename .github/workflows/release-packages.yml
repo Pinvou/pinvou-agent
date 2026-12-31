@@ -37,7 +37,7 @@ name: release-packages
 # 签名:Windows nsis 不签名(config/platforms/windows 无证书配置);macOS ad-hoc
 # (signingIdentity="-",用户首次安装需 xattr -dr com.apple.quarantine)。
 # Windows 正式发布仍进入 windows-release Environment。运行时仓库已公开，
-# checkout 后不保留凭据，后续按锁定 gitlink 匿名拉取运行时和 Git LFS 对象。
+# checkout 后不保留凭据，后续按锁定 gitlink 匿名拉取运行时仓库（元数据经 git，载荷经 Release 附件，不经 Git LFS）。
 
 on:
   push:

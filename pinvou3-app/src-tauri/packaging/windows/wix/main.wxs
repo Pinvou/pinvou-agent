@@ -1,10 +1,12 @@
-<!-- Pinvou fork of the Tauri bundler MSI template. Base: tauri-cli-v2.12.6
-     (crates/tauri-bundler/src/bundle/windows/msi/main.wxs). Local deltas:
-     the dump_system_prompt dev-tool component exclusion and the opt-in
-     RemovePinvouUserData uninstall action. Re-base on the bundler version
-     pinned by package.json before adding new deltas; the bundler renders
-     this file as a handlebars template and its template data is part of
-     the contract. -->
+<!-- Pinvou fork of the Tauri bundler MSI template. Base: tauri-cli-v2.13.0
+     (crates/tauri-bundler/src/bundle/windows/msi/main.wxs; upstream did not
+     change main.wxs between v2.12.6 and v2.13.0, so this re-base is
+     content-neutral and the label tracks the version locked by
+     package-lock.json). Local deltas: the dump_system_prompt dev-tool
+     component exclusion and the opt-in RemovePinvouUserData uninstall
+     action. Re-base on the locked @tauri-apps/cli before adding new deltas;
+     the bundler renders this file as a handlebars template and its template
+     data is part of the contract. -->
 <?if $(sys.BUILDARCH)="x86"?>
     <?define Win64 = "no" ?>
     <?define PlatformProgramFilesFolder = "ProgramFilesFolder" ?>

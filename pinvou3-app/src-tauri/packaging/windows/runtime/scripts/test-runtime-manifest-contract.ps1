@@ -1,9 +1,8 @@
-# Windows runtime manifest contract suite. Scope note: production already
-# consumes the contract library directly -- resolve-runtime.ps1 runs
-# Assert-WindowsRuntimeStagedFilesDeclared on every manifest read and
-# Assert-WindowsRuntimeStagedFilesExact inside Stage-Submodule, and that
-# production wiring is itself pinned by tests/windows_runtime_packaging_
-# contract.test.js. This suite is the library's direct test home (per-throw-
+# Windows runtime manifest contract suite. Scope note: production staging now
+# validates via Test-StagedFilesAgainstTrustedManifest / Test-StageManifest
+# inside resolve-runtime.ps1 (pinned by tests/windows_runtime_packaging_
+# contract.test.js); this suite is the shared library's direct test home for
+# the Assert-WindowsRuntimeStagedFilesDeclared/Exact entry points (per-throw-
 # site negative cases), run via `npm run test:windows-runtime-manifest` in
 # pr-check's Windows job.
 #
@@ -53,6 +52,12 @@ function Assert-Throws {
 $fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("pinvou-runtime-manifest-fixture-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $fixtureRoot | Out-Null
 try {
+  # runtime-manifest-contract.ps1's Get-WindowsRuntimeRelativePath compares
+  # backslash-delimited Windows root prefixes, so the schema1/2 lifecycle cases
+  # run on Windows CI (where powershell is 5.1 and the separator is '\'). On
+  # non-Windows pwsh runs, skip only that Windows-path block and still execute
+  # Write-Utf8Atomically and Test-StageManifest below.
+  if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
   $schema1Root = Join-Path $fixtureRoot "schema1"
   Write-FixtureFile -Root $schema1Root -RelativePath "unmanaged/legacy.txt" -Content "legacy" | Out-Null
   Assert-WindowsRuntimeStagedFilesExact `
@@ -79,6 +84,28 @@ try {
       -Manifest ([pscustomobject]@{ schemaVersion = 2; stagedFiles = @() }) `
       -StageRoot $schema2Root
   }
+
+  # Missing per-entry metadata must be named (entry index + missing fields),
+  # not degraded into the generic verification failure or, for a missing
+  # path, a canonical-path error with an empty path.
+  $entryWithoutPath = [pscustomobject]@{ bytes = 1; sha256 = ("0" * 64) }
+  Assert-Throws -Name "schema2 missing path metadata" -MessagePattern "is missing metadata: path" -Action {
+    Assert-WindowsRuntimeStagedFilesExact `
+      -Manifest ([pscustomobject]@{ schemaVersion = 2; stagedFiles = @($entryWithoutPath) }) `
+      -StageRoot $schema2Root
+  }
+  $entryWithoutBytes = [pscustomobject]@{ path = "payload/archive.zip"; sha256 = ("0" * 64) }
+  Assert-Throws -Name "schema2 missing bytes metadata" -MessagePattern "is missing metadata: bytes" -Action {
+    Assert-WindowsRuntimeStagedFilesExact `
+      -Manifest ([pscustomobject]@{ schemaVersion = 2; stagedFiles = @($entryWithoutBytes) }) `
+      -StageRoot $schema2Root
+  }
+  $entryWithoutSha256 = [pscustomobject]@{ path = "payload/archive.zip"; bytes = 1 }
+  Assert-Throws -Name "schema2 missing sha256 metadata" -MessagePattern "is missing metadata: sha256" -Action {
+    Assert-WindowsRuntimeStagedFilesExact `
+      -Manifest ([pscustomobject]@{ schemaVersion = 2; stagedFiles = @($entryWithoutSha256) }) `
+      -StageRoot $schema2Root
+  }
   Assert-Throws -Name "schema2 missing lifecycle root" -MessagePattern "lifecycle root is missing" -Action {
     Assert-WindowsRuntimeStagedFilesExact `
       -Manifest $schema2Manifest `
@@ -86,11 +113,11 @@ try {
   }
 
   Write-FixtureFile -Root $schema2Root -RelativePath "payload/archive.zip" -Content "archive-tampered" | Out-Null
-  Assert-Throws -Name "schema2 byte mismatch" -MessagePattern "failed verification" -Action {
+  Assert-Throws -Name "schema2 byte mismatch" -MessagePattern "failed verification \(bytes:" -Action {
     Assert-WindowsRuntimeStagedFilesExact -Manifest $schema2Manifest -StageRoot $schema2Root
   }
   Write-FixtureFile -Root $schema2Root -RelativePath "payload/archive.zip" -Content "Archive" | Out-Null
-  Assert-Throws -Name "schema2 sha256 mismatch" -MessagePattern "failed verification" -Action {
+  Assert-Throws -Name "schema2 sha256 mismatch" -MessagePattern "failed verification \(sha256:" -Action {
     Assert-WindowsRuntimeStagedFilesExact -Manifest $schema2Manifest -StageRoot $schema2Root
   }
   Write-FixtureFile -Root $schema2Root -RelativePath "payload/archive.zip" -Content "archive" | Out-Null
@@ -180,12 +207,45 @@ try {
   Assert-Throws -Name "schema2 after payload cleanup" -MessagePattern "staged file is missing" -Action {
     Assert-WindowsRuntimeStagedFilesExact -Manifest $schema2Manifest -StageRoot $schema2Root
   }
+  }
 
   # Write-Utf8Atomically keeps shared-visibility descriptors continuously
   # present for the unlocked readers in scripts/tauri/windows-runtime.js:
   # replacement must swap the file in atomically, a failed replacement must
   # preserve the previous generation and leave no temp litter behind.
   . (Join-Path $PSScriptRoot "resolve-runtime.ps1") -ImportFunctionsOnly
+  # Production-reader schema-2 requirement, pinned directly. The schema-1
+  # pass-through in the Windows block above belongs to the legacy-tolerant
+  # Assert-WindowsRuntimeStagedFiles* helpers; production staging and reuse
+  # read the trusted manifest only through Read-CompatibleRuntimeManifest,
+  # which must demand schemaVersion 2 exactly (and a non-empty stagedFiles
+  # set), so a manifest shape the legacy helpers still accept fails closed
+  # here.
+  $readerManifestRoot = Join-Path $fixtureRoot "reader-schema"
+  New-Item -ItemType Directory -Path $readerManifestRoot | Out-Null
+  $readerManifestPath = Join-Path $readerManifestRoot "runtime-manifest.json"
+  $readerEntries = @([pscustomobject]@{ path = "payload/archive.zip"; bytes = 1; sha256 = ("0" * 64) })
+  foreach ($readerCase in @(
+    @{ Name = "reader accepts schema2"; SchemaVersion = 2; StagedFiles = $readerEntries; MustFail = $false }
+    @{ Name = "reader rejects legacy schema1"; SchemaVersion = 1; StagedFiles = $readerEntries; MustFail = $true }
+    @{ Name = "reader rejects schema3"; SchemaVersion = 3; StagedFiles = $readerEntries; MustFail = $true }
+    @{ Name = "reader rejects empty stagedFiles"; SchemaVersion = 2; StagedFiles = @(); MustFail = $true }
+  )) {
+    Write-Utf8WithoutBom -Path $readerManifestPath -Content (
+      [pscustomobject]@{
+        schemaVersion = $readerCase.SchemaVersion
+        target = [string]$lock.target
+        stagedFiles = $readerCase.StagedFiles
+      } | ConvertTo-Json -Depth 6
+    )
+    if ($readerCase.MustFail) {
+      Assert-Throws -Name $readerCase.Name -MessagePattern "schema or target is incompatible" -Action {
+        Read-CompatibleRuntimeManifest -ManifestPath $readerManifestPath
+      }
+    } elseif ($null -eq (Read-CompatibleRuntimeManifest -ManifestPath $readerManifestPath)) {
+      throw "reader fixture '$($readerCase.Name)' must return the parsed manifest."
+    }
+  }
   $atomicRoot = Join-Path $fixtureRoot "atomic"
   New-Item -ItemType Directory -Path $atomicRoot | Out-Null
   $atomicPath = Join-Path $atomicRoot "descriptor.json"
@@ -200,23 +260,26 @@ try {
     }
   }
   # A plain .NET reader opens the descriptor without FILE_SHARE_DELETE, which
-  # blocks ReplaceFile: the writer must fail loudly instead of deleting the
-  # destination first (Move-Item -Force semantics).
-  $sharingReader = [System.IO.File]::Open(
-    $atomicPath,
-    [System.IO.FileMode]::Open,
-    [System.IO.FileAccess]::Read,
-    [System.IO.FileShare]::Read
-  )
-  try {
-    Assert-Throws -Name "atomic replace under a sharing reader" -Action {
-      Write-Utf8Atomically -Path $atomicPath -Content "interrupted"
+  # blocks ReplaceFile on Windows: the writer must fail loudly instead of
+  # deleting the destination first (Move-Item -Force semantics). POSIX share
+  # modes are advisory, so this Windows locking witness runs on Windows CI only.
+  if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
+    $sharingReader = [System.IO.File]::Open(
+      $atomicPath,
+      [System.IO.FileMode]::Open,
+      [System.IO.FileAccess]::Read,
+      [System.IO.FileShare]::Read
+    )
+    try {
+      Assert-Throws -Name "atomic replace under a sharing reader" -Action {
+        Write-Utf8Atomically -Path $atomicPath -Content "interrupted"
+      }
+    } finally {
+      $sharingReader.Dispose()
     }
-  } finally {
-    $sharingReader.Dispose()
-  }
-  if ([System.IO.File]::ReadAllText($atomicPath) -ne "third") {
-    throw "a failed atomic replacement must preserve the previous descriptor"
+    if ([System.IO.File]::ReadAllText($atomicPath) -ne "third") {
+      throw "a failed atomic replacement must preserve the previous descriptor"
+    }
   }
   $tempLitter = @(Get-ChildItem -LiteralPath $atomicRoot -Filter ".descriptor.json.tmp-*" -Force)
   if ($tempLitter.Count -ne 0) {
@@ -225,6 +288,45 @@ try {
   Write-Utf8Atomically -Path $atomicPath -Content "fourth"
   if ([System.IO.File]::ReadAllText($atomicPath) -ne "fourth") {
     throw "atomic replacement must succeed again once the reader is gone"
+  }
+
+  # Test-StageManifest stage reuse must depend on identity + per-entry
+  # path/bytes/sha256 comparison, never on a hand-written manifest byte-size
+  # refusal: PS 5.1's ConvertFrom-Json raises MaxJsonLength to Int32.MaxValue,
+  # so a manifest larger than the 2 MB standalone JavaScriptSerializer default
+  # both serializes and deserializes cleanly and must be reusable (a size-based
+  # refusal rebuilt the entire multi-GB runtime on every run).
+  $largeStageRoot = Join-Path $fixtureRoot "large-stage"
+  New-Item -ItemType Directory -Path $largeStageRoot | Out-Null
+  $largeEntries = @(1..9000 | ForEach-Object {
+    [pscustomobject]@{
+      path = ("runtime/node/node_modules/pkg-{0}/lib/" -f $_) + ("x" * 140) + "/index.js"
+      bytes = 12345
+      sha256 = ("0123456789abcdef" * 4)
+    }
+  })
+  $largeManifestContent = Get-StageManifestContent -Root $largeStageRoot -KnownFiles $largeEntries
+  $largeManifestPath = Join-Path $largeStageRoot ".stage-manifest.json"
+  Write-Utf8WithoutBom -Path $largeManifestPath -Content $largeManifestContent
+  $largeManifestBytes = [long]([System.IO.FileInfo]::new($largeManifestPath)).Length
+  if ($largeManifestBytes -le 2MB) {
+    throw "fixture sanity: the >2 MB stage manifest must exceed 2 MB on disk, got $largeManifestBytes bytes"
+  }
+  if (-not (Test-StageManifest -ManifestPath $largeManifestPath -TrustedEntries $largeEntries)) {
+    throw "a valid >2 MB .stage-manifest.json ($largeManifestBytes bytes) must pass Test-StageManifest and be reused, not trigger a perpetual restage"
+  }
+
+  # Non-vacuity: with size refusal gone, tampered content and missing entries
+  # must still decline reuse.
+  $tamperedEntries = @(
+    [pscustomobject]@{ path = $largeEntries[0].path; bytes = 54321; sha256 = $largeEntries[0].sha256 }
+  ) + $largeEntries[1..($largeEntries.Count - 1)]
+  if (Test-StageManifest -ManifestPath $largeManifestPath -TrustedEntries $tamperedEntries) {
+    throw "Test-StageManifest must still decline reuse when a trusted file size differs"
+  }
+  $subsetEntries = $largeEntries[0..($largeEntries.Count - 2)]
+  if (Test-StageManifest -ManifestPath $largeManifestPath -TrustedEntries $subsetEntries) {
+    throw "Test-StageManifest must still decline reuse when a trusted entry is missing"
   }
 } finally {
   Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
