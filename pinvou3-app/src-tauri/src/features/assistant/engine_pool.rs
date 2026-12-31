@@ -3620,28 +3620,25 @@ impl EnginePool {
             },
         )
         .await;
-        match deleted {
-            // Same failed-delete backstop as `delete_eval_session`: the
-            // in-memory entry must not linger on a failed delete, and the
-            // late sweep retries the disk cleanup. The sweep is
-            // adoption-aware: the record SURVIVED the failed delete, so a
-            // GUI rename landing inside the sweep window turns the
-            // directory into a live session's workspace that must not be
-            // destroyed.
-            Err(error) => {
-                self.forget_session(session_id);
-                Self::schedule_late_sweep_unless_adopted(
-                    crate::platform::paths::sessions_root().join(session_id),
-                    failed_label,
-                    self.store.clone(),
-                    session_id.to_string(),
-                );
-                return Err(error);
-            }
-            // The deleted-outcome late sweep moved into the detached task's
-            // `after_deleted` leg.
-            Ok(_) => {}
+        // Same failed-delete backstop as `delete_eval_session`: the
+        // in-memory entry must not linger on a failed delete, and the
+        // late sweep retries the disk cleanup. The sweep is
+        // adoption-aware: the record SURVIVED the failed delete, so a
+        // GUI rename landing inside the sweep window turns the
+        // directory into a live session's workspace that must not be
+        // destroyed.
+        if let Err(error) = deleted {
+            self.forget_session(session_id);
+            Self::schedule_late_sweep_unless_adopted(
+                crate::platform::paths::sessions_root().join(session_id),
+                failed_label,
+                self.store.clone(),
+                session_id.to_string(),
+            );
+            return Err(error);
         }
+        // The deleted-outcome late sweep moved into the detached task's
+        // `after_deleted` leg.
         Ok(())
     }
 
