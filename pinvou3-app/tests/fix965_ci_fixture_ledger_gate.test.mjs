@@ -127,16 +127,9 @@ test('after-test rejects non-released, non-object, corrupt, or wrong-schema rece
   assert.equal(runGate(missingSchema, 'after-test').status, 1);
 });
 
-test('after-test fails on empty ledger, symlink receipt entries and leftover fixture files', (t) => {
+test('after-test fails on empty ledger and leftover fixture files', (t) => {
   const emptyLedger = makeSandbox(t);
   assert.equal(runGate(emptyLedger, 'after-test').status, 1);
-
-  const symlinkLedger = makeSandbox(t);
-  writeReceipt(symlinkLedger, 'a');
-  const outside = path.join(symlinkLedger.root, 'outside.json');
-  fs.writeFileSync(outside, JSON.stringify({ schema: 1, state: 'released' }));
-  fs.symlinkSync(outside, path.join(symlinkLedger.ledger, 'link.json'));
-  assert.equal(runGate(symlinkLedger, 'after-test').status, 1);
 
   const leftover = makeSandbox(t);
   writeReceipt(leftover, 'a');
@@ -147,6 +140,28 @@ test('after-test fails on empty ledger, symlink receipt entries and leftover fix
   writeReceipt(leftoverDir, 'a');
   fs.mkdirSync(path.join(leftoverDir.fixtureRoot, 'pinvou-vite-leak'));
   assert.equal(runGate(leftoverDir, 'after-test').status, 1);
+});
+
+test('after-test rejects a symlinked receipt entry when the host can create symlinks', (t) => {
+  // Split from the leftover assertions above (round-16 review P2): a default
+  // (file-type) symlink needs file-symlink privileges on Windows, and an
+  // unconditional symlinkSync threw EPERM there before the gate or the other
+  // assertions ever ran. The privilege unavailable path skips only this
+  // case; the rest of the default suite stays active on every platform.
+  const symlinkLedger = makeSandbox(t);
+  writeReceipt(symlinkLedger, 'a');
+  const outside = path.join(symlinkLedger.root, 'outside.json');
+  fs.writeFileSync(outside, JSON.stringify({ schema: 1, state: 'released' }));
+  try {
+    fs.symlinkSync(outside, path.join(symlinkLedger.ledger, 'link.json'));
+  } catch (error) {
+    if (['EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP', 'UNKNOWN'].includes(error?.code)) {
+      t.skip(`file symlink privileges unavailable on this host (${error?.code}); the symlink guard is covered on privilege-capable platforms`);
+      return;
+    }
+    throw error;
+  }
+  assert.equal(runGate(symlinkLedger, 'after-test').status, 1);
 });
 
 test('gate fails on missing, relative or non-matching expected env paths', (t) => {
