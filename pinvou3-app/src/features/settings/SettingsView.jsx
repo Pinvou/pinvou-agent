@@ -4525,13 +4525,13 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // list on success and keeps the degraded flag on failure (the banner
         // then stays for another try). The busy guard makes rapid double
         // clicks inert; reloadSavedModels is the exact post-save reload whose
-        // failure produced this state, loadModels is the older-bridge
-        // fallback. Without either wrapper there is nothing to wire, so the
-        // button stays disabled and the banner still explains the state.
+        // failure produced this state. Without that wrapper there is nothing
+        // to wire, so the button stays disabled and the banner still explains
+        // the state.
         if (!bridge.available || retryingSavedModelsLoad) return;
         const reload = typeof bridge.models?.reloadSavedModels === 'function'
           ? bridge.models.reloadSavedModels()
-          : (typeof bridge.models?.loadModels === 'function' ? bridge.models.loadModels() : null);
+          : null;
         if (!reload) return;
         setRetryingSavedModelsLoad(true);
         try { await reload; } catch { /* degraded reads ride the flag, not rejections; keep the banner */ }
@@ -4781,7 +4781,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                   <span className={`min-w-0 flex-1 text-[12px] leading-[17px] text-[#8A8A8E] dark:text-[#98989D]`}>{settingsCopy.savedListReadFailed}</span>
                   <button type="button" data-testid="settings-model-list-retry" onClick={handleRetrySavedModelsLoad}
                     disabled={retryingSavedModelsLoad || !bridge.available
-                      || (typeof bridge.models?.reloadSavedModels !== 'function' && typeof bridge.models?.loadModels !== 'function')}
+                      || typeof bridge.models?.reloadSavedModels !== 'function'}
                     className={`shrink-0 min-h-8 px-3 rounded-full text-[14px] font-medium disabled:opacity-45 ${actionButton('blue')}`}>
                     {retryingSavedModelsLoad ? settingsCopy.retryingSavedListLoad : settingsCopy.retrySavedListLoad}
                   </button>

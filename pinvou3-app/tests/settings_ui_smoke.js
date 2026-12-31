@@ -976,8 +976,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /const reload = typeof bridge\.models\?\.reloadSavedModels === 'function'\s*\?\s*bridge\.models\.reloadSavedModels\(\)\s*:\s*\(typeof bridge\.models\?\.loadModels === 'function' \? bridge\.models\.loadModels\(\) : null\);[\s\S]{0,600}await reload;/,
-  'the retry must reuse the shared loader path (reloadSavedModels → loadModels, the exact reload whose failure produced the state) and stay READ-ONLY — no save/delete call, so duplicate protection is untouched; a busy guard makes rapid clicks inert',
+  /const reload = typeof bridge\.models\?\.reloadSavedModels === 'function'\s*\?\s*bridge\.models\.reloadSavedModels\(\)\s*:\s*null;[\s\S]{0,600}await reload;/,
+  'the retry must reuse the shared loader path (reloadSavedModels, the exact reload whose failure produced the state) and stay READ-ONLY — no save/delete call, so duplicate protection is untouched; a busy guard makes rapid clicks inert',
 );
 {
   const retryNeedles = ['重试', 'Retry', '再試行'];
