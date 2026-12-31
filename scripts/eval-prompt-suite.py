@@ -133,6 +133,19 @@ def load_receipts(path, expected_revision=None):
                     raise ValueError(
                         f"{path}:{index + 1}: receipt row {field} must be an integer "
                         f"(got {value!r})")
+        for field in ("variant", "model_id", "scenario"):
+            if field in row:
+                value = row[field]
+                # Hashability alone admits type-skewed keys (42 beside
+                # "consult"): the resume done-set keys on these fields, so a
+                # wrong-typed row would silently re-run real model turns
+                # (spend) instead of failing closed with a file:line (r10
+                # 评审 P3-3). Same non-empty-string shape the summarizer
+                # readers enforce.
+                if not isinstance(value, str) or not value:
+                    raise ValueError(
+                        f"{path}:{index + 1}: receipt row {field} must be a "
+                        f"non-empty string (got {value!r})")
         if "passed" in row and type(row["passed"]) is not bool:
             raise ValueError(f"{path}:{index + 1}: receipt row passed must be a boolean")
         if "checks" in row:

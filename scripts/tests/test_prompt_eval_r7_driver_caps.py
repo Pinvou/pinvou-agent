@@ -13,6 +13,9 @@ Pin families (each proven RED against the un-fixed driver before its fix):
   previously enumerated one real model call per prompt (per-character spend
   vector); both drivers now reject over-budget prompt lists before any
   model spend (MAX_PROMPT_COUNT).
+- load_receipts identity typing: scenario/model_id/variant must be
+  non-empty strings (hashability alone admitted type-skewed keys that
+  silently re-ran real model turns on resume).
 
 The capture-cap pins drive the real child processes through the real
 driver path: they are the integration seam for sandbox.bounded_run (lane
@@ -315,6 +318,37 @@ class PromptTurnBudgetCapPins(unittest.TestCase):
         # have produced without tripping the driver-side budget first.
         self.assertEqual(suite_driver.MAX_PROMPT_COUNT, 1_000_000)
         self.assertEqual(community_driver.MAX_PROMPT_COUNT, 1_000_000)
+
+
+class ReceiptIdentityTypingPins(unittest.TestCase):
+    """Hashability alone admitted type-skewed identity keys: a resumed int
+    scenario would silently re-run real model turns (spend)."""
+
+    def _receipt(self, **overrides):
+        row = {"variant": "candidate", "model_id": "fixture", "model": "no-provider",
+               "repetition": 0, "scenario": "consult", "turn": 0}
+        row.update(overrides)
+        return row
+
+    def test_type_skewed_identity_fields_are_named_at_load_time(self):
+        for field, bad_value in (("scenario", 42), ("model_id", 42),
+                                 ("variant", ""), ("variant", None),
+                                 ("scenario", 5)):
+            with self.subTest(field=field, bad_value=bad_value), \
+                    tempfile.TemporaryDirectory() as directory:
+                receipt = Path(directory) / "results.jsonl"
+                receipt.write_text(json.dumps(self._receipt(**{field: bad_value})) + "\n",
+                                   encoding="utf-8")
+                with self.assertRaisesRegex(
+                        ValueError,
+                        rf"receipt row {field} must be a non-empty string"):
+                    suite_driver.load_receipts(receipt)
+
+    def test_well_typed_identity_rows_still_load(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "results.jsonl"
+            receipt.write_text(json.dumps(self._receipt()) + "\n", encoding="utf-8")
+            self.assertEqual(len(suite_driver.load_receipts(receipt)), 1)
 
 
 if __name__ == "__main__":
