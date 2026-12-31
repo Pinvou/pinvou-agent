@@ -298,15 +298,48 @@ def _spawn_failed(runner, exception):
 
 
 def _clean_child_env():
-    """Host subprocess environment without external path/bytecode overrides.
+    """Host child env with the proven override/injection channels stripped.
 
-    PYTHONPYCACHEPREFIX redirects .pyc reads/writes outside force_remove_pycache's
-    reach. PYTHONPATH is stripped because the -c verifier children import only
-    stdlib plus the cwd re-inserted after prebinding — no legitimate consumer
-    of host PYTHONPATH exists, and a PYTHONPATH entry naming the workspace via
-    a non-physical path alias (e.g. a symlink) would survive the in-child
-    ''/cwd purge and could shadow stdlib before the salt is consumed.
+    This is a denylist of the channels that were demonstrated to reach the
+    verifier child, not a claim that the environment surface is fully
+    closed. Stripped, with the channel each one carried:
+
+    - PYTHONPYCACHEPREFIX: redirects .pyc reads/writes outside
+      force_remove_pycache's reach (bytecode override).
+    - PYTHONDONTWRITEBYTECODE: same bytecode-cache family, kept consistent
+      with the -B flag and sys.pycache_prefix = None.
+    - PYTHONPATH: a controller-supplied sys.path alias. The -c verifier
+      children import only stdlib plus the cwd re-inserted after
+      prebinding, so no legitimate consumer of host PYTHONPATH exists, and
+      an entry naming the workspace via a non-physical path alias (e.g. a
+      symlink) would survive the in-child ''/cwd purge and could shadow
+      stdlib before the salt is consumed. Shadowing through this var is
+      closed outright by the strip (the child sees no PYTHONPATH at all);
+      the separate ''/cwd channel is closed by the in-child purge plus -P.
+    - PYTHONHOME: rewrites the child interpreter prefix; sys.path then
+      carries a prefix-derived entry (lib/python3.X under the named tree)
+      that neither the ''/cwd purge nor -P removes, so a planted stdlib
+      shadow there executes before the salt reader is bound (machine
+      proof: salt-valid forged PASS).
+    - PYTHONOPTIMIZE: sets the child's optimize level; graded modules are
+      compiled with `assert` stripped, silently flipping must-fail suites
+      into honest-looking salt-valid passes.
+    - LD_PRELOAD / LD_LIBRARY_PATH: with the child cwd inside the
+      model-owned workspace, a slash-relative preload makes glibc load
+      model-supplied machine code in the verdict child before the
+      interpreter starts; the library search path is the analogous .so
+      resolution redirect.
+
     (Sandboxed bwrap runs replace env via run_isolated/--clearenv anyway.)
+
+    Honest residual, not claimed away: none of this restricts what graded
+    code can do once it executes in the verifier interpreter itself — any
+    module executed in that same interpreter can read the per-run secret
+    via sys.modules['__main__']._salt (or a frame walk) at import time,
+    the irreducible same-interpreter trust boundary documented in
+    run_randomized_oracle. The strip removes controller-env channels that
+    run code or redirect imports before the graded module runs; it does
+    not eliminate that residual.
     """
     env = dict(os.environ)
     env.pop("PYTHONPYCACHEPREFIX", None)
@@ -333,15 +366,18 @@ def _clean_child_env():
 
 
 _UNITTEST_PROGRAM = r'''import sys
-# Shadow-import closure (see verifier_child_flags): the model-owned workspace
-# reaches sys.path as the leading '' entry on every -c/- child that runs
-# without -P, and a PYTHONPATH alias of the cwd would survive this purge —
-# which is why the parent strips PYTHONPATH in _clean_child_env. Purge ''
-# — and the literal cwd string as soon as os is bound — BEFORE any stdlib
-# name is bound, so a planted json.py cannot shadow the stdlib module that
-# reads the salt line below via the ''/cwd channel. -P only stops the
-# interpreter from prepending '' in the first place; the purge closes that
-# channel.
+# Shadow-import mitigation, ''/cwd channel only (see verifier_child_flags):
+# the model-owned workspace reaches sys.path as the leading '' entry on
+# every -c/- child that runs without -P, and a PYTHONPATH alias of the cwd
+# would survive this purge — which is why the parent also strips PYTHONPATH
+# (plus PYTHONHOME/PYTHONOPTIMIZE/LD_PRELOAD/LD_LIBRARY_PATH) in
+# _clean_child_env; that env strip, not this purge, owns the alias and
+# redirect channels. Purge '' — and the literal cwd string as soon as os is
+# bound — BEFORE any stdlib name is bound, so a planted json.py cannot
+# shadow the stdlib module that reads the salt line below via the ''/cwd
+# channel. -P only stops the interpreter from prepending '' in the first
+# place; the purge closes that ''/cwd channel. Code that does execute in
+# this interpreter stays inside the documented same-interpreter residual.
 sys.path[:] = [entry for entry in sys.path if entry != ""]
 sys.pycache_prefix = None
 import os
@@ -389,7 +425,10 @@ def child_supports_safe_path_flag(child):
     isolation_status): a spawn fault, timeout, or nonzero exit — including a
     flag-usage error — reads as unsupported, so the child keeps its pre-fix
     flag set (one stderr line notes the drop; the in-child sys.path purge
-    still closes the shadow-import channel — see verifier_child_flags)."""
+    still closes the ''/cwd shadow channel — see verifier_child_flags).
+    The probe child runs with _clean_child_env(), so a broken or hostile
+    host env (e.g. a PYTHONHOME naming a tree without encodings) cannot
+    fail the probe and permanently disable -P for this interpreter."""
     try:
         probe = subprocess.run([child, "-B", "-P", "-c", "pass"],
                                capture_output=True, timeout=15,
@@ -405,12 +444,13 @@ def child_supports_safe_path_flag(child):
 
 def _note_safe_path_flag_dropped(child, reason):
     # Observability (round-r2 P3): a silently dropped -P had no trace in the
-    # field. The in-child sys.path purge now closes the shadow-import channel
-    # on every interpreter, but the capability drop is still worth one
+    # field. The in-child sys.path purge now closes the ''/cwd shadow
+    # channel on every interpreter (the alias/redirect channels are the
+    # parent env strip's job), but the capability drop is still worth one
     # visible line per child interpreter (the caller is lru_cached, so this
     # fires at most once per child per process).
     print(f"[eval-ns] child interpreter {child} runs without -P ({reason}); "
-          f"the in-child sys.path purge still closes the shadow-import channel",
+          f"the in-child sys.path purge still closes the ''/cwd channel",
           file=sys.stderr)
 
 
@@ -418,18 +458,24 @@ def verifier_child_flags(child=None):
     """Interpreter flags for every verifier child (unittest/oracle/diagnostic).
 
     -B (ancient, accepted by every plausible child) keeps bytecode caches
-    out of the model-writable workspace. The shadow-import channel itself —
-    with plain ``-c`` a child starts with sys.path[0]='' pointing at the
-    model-owned workspace, so a planted json.py executed before the salt was
-    read could capture the real salt line and forge one PINVOU_UNITTEST
-    report — is closed at two layers: each child program purges '' and its
-    literal cwd from sys.path BEFORE binding any stdlib name (the ''/cwd
-    channel, on every interpreter version, no flag support needed), and
-    _clean_child_env strips PYTHONPATH plus the bytecode-cache overrides
-    from the child env so no controller-supplied sys.path alias reaches the
-    child (the sandboxed bwrap branch runs --clearenv instead). Each child
-    program re-inserts its cwd (sys.path.insert(0, os.getcwd())) only after
-    its stdlib imports, so graded-module imports keep working.
+    out of the model-writable workspace. The shadow-import channel — with
+    plain ``-c`` a child starts with sys.path[0]='' pointing at the
+    model-owned workspace, so a planted json.py executed before the salt
+    was read could capture the real salt line and forge one PINVOU_UNITTEST
+    report — is narrowed by two concrete layers; this is a description of
+    what the two layers each remove, not a total-closure claim (the
+    same-interpreter residual is documented in run_unittest_bounded and
+    run_randomized_oracle): each child program purges '' and its literal
+    cwd from sys.path BEFORE binding any stdlib name (the ''/cwd channel,
+    on every interpreter version, no flag support needed), and
+    _clean_child_env strips PYTHONPATH, the bytecode-cache overrides, and
+    the interpreter-redirect/injection vars (PYTHONHOME, PYTHONOPTIMIZE,
+    LD_PRELOAD, LD_LIBRARY_PATH) from the child env so no
+    controller-supplied sys.path alias, prefix redirect, optimize level,
+    or pre-main code reaches the child (the sandboxed bwrap branch runs
+    --clearenv instead). Each child program re-inserts its cwd
+    (sys.path.insert(0, os.getcwd())) only after its stdlib imports, so
+    graded-module imports keep working.
 
     -P (safe path, Python >= 3.11) is retained as belt-and-suspenders: it
     stops the interpreter from prepending '' in the first place. It is
@@ -462,13 +508,17 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     zero failures/errors. An import-time os._exit(0)/sys.exit(0)
     produces no report and fails. Same-interpreter code can still introspect
     the running frame to recover the salt (the irreducible trust boundary
-    already documented for visible_tests_pass); the separate shadow-import
-    channel — a planted workspace module executed before the stdlib salt
-    reader was bound — is closed at two layers: the child program purges
-    ''/cwd from sys.path before the stdlib salt reader is bound (the ''/cwd
-    channel, on every interpreter version), and _clean_child_env strips
-    PYTHONPATH plus the bytecode-cache overrides from the child env so no
-    controller-supplied sys.path alias reaches the child. The child's -P
+    already documented for visible_tests_pass); the separate pre-salt
+    shadow-import channel — a planted workspace module executed before the
+    stdlib salt reader was bound — is narrowed by two concrete layers,
+    stated here as what each layer removes, not as a total-closure claim:
+    the child program purges ''/cwd from sys.path before the stdlib salt
+    reader is bound (the ''/cwd channel, on every interpreter version), and
+    _clean_child_env strips PYTHONPATH, the bytecode-cache overrides, and
+    the interpreter-redirect/injection vars (PYTHONHOME, PYTHONOPTIMIZE,
+    LD_PRELOAD, LD_LIBRARY_PATH) from the child env so controller-supplied
+    sys.path aliases, prefix redirects, optimize flips, and pre-main code
+    do not reach the child. The child's -P
     flag (admitted per child interpreter by the verifier_child_flags probe)
     is retained as belt-and-suspenders only: on a child that rejects -P the
     purge alone still closes the ''/cwd channel (the sandboxed bwrap branch
@@ -574,9 +624,12 @@ def run_randomized_oracle(root, runner, module, function, sample, reference,
     calls.extend(list(sample(rng)) for _ in range(max(0, count - len(calls))))
     expected = [reference(arguments) for arguments in calls]
     program = r'''import sys
-# Shadow-import closure (see verifier_child_flags): purge the model-owned
-# workspace from sys.path before any stdlib name is bound (works on every
-# interpreter version, with or without -P).
+# Shadow-import mitigation, ''/cwd channel only (see verifier_child_flags):
+# purge the model-owned workspace's ''/cwd entries from sys.path before any
+# stdlib name is bound (works on every interpreter version; -P
+# independently stops '' from being prepended, and the parent env strip in
+# _clean_child_env owns the alias/redirect channels, e.g. PYTHONPATH and
+# PYTHONHOME).
 sys.path[:] = [entry for entry in sys.path if entry != ""]
 sys.pycache_prefix = None
 import os
