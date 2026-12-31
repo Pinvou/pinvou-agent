@@ -294,6 +294,7 @@ test('upsertRecoveryNotice cross-form closure fallback and equal-op scope indepe
   upsertRecoveryNotice({ operation_id: 'op-B', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline }, multi, multiAdd, 'en', 'T9');
   upsertRecoveryNotice({ state: 'interrupted', attempt: 1, max_attempts: 5, next_retry_at_ms: null }, multi, multiAdd, 'en', 'T9');
   assert.equal(visibleWaits(multi).length, 2, 'two distinct open op lineages never closed by ambiguous fallback');
+  assert.equal(multi.length, 2, 'no phantom interrupted card beside the two open lineages');
 });
 
 // ── Group A2: monotonicity, reopen rules, matchEntry closure safety ───────────
