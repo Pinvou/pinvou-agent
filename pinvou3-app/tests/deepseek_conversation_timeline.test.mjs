@@ -145,6 +145,35 @@ try {
   }).turns[0];
   assert.ok(!terminalOverWaitingProjection.presentation.some(item => item.legacyItem.id === 131));
 
+  // Terminal-vs-terminal identity preference on one outer turn: an op-less
+  // interrupted terminal (legacy/tool row) must never displace an op-bearing
+  // interrupted terminal, in either arrival order, or the record loses the
+  // operation_id that keys the typed rate_limit recoveryOperationId and the
+  // projection re-surfaces the legacy card. Waiting rows keep newest-wins
+  // (live heartbeat semantics), pinned by the terminal-over-waiting block.
+  const opLessTerminalRecovery = {
+    state: 'interrupted', attempt: 3, max_attempts: 20, next_retry_at_ms: elapsedRetryTime,
+  };
+  const terminalIdentityEvents = opBearingFirst => [
+    { event: 'user_start', turn_id: 'terminal-identity', timestamp: 1000 },
+    {
+      event: 'model_recovery', turn_id: 'terminal-identity', timestamp: 1001,
+      model_recovery: opBearingFirst ? interruptedRecovery : opLessTerminalRecovery,
+    },
+    { ...recoveryEvents[2], turn_id: 'terminal-identity' },
+    {
+      event: 'model_recovery', turn_id: 'terminal-identity', timestamp: 1002,
+      model_recovery: opBearingFirst ? opLessTerminalRecovery : interruptedRecovery,
+    },
+  ];
+  for (const opBearingFirst of [true, false]) {
+    const terminalIdentityRecord = pairDeepSeekTimeline(terminalIdentityEvents(opBearingFirst), { language: 'en' })[0];
+    assert.equal(terminalIdentityRecord.modelRecovery, interruptedRecovery,
+      'the op-bearing interrupted terminal must survive on the record in both arrival orders');
+    assert.equal(terminalIdentityRecord.userError.recoveryOperationId, 'foreground-operation');
+    assert.ok(terminalIdentityRecord.userError.message.includes('3/20'));
+  }
+
   const recoveryItems = [
     { id: 101, type: 'user', text: 'Request' },
     { id: 102, type: 'system', text: 'Foreground recovery', modelRecovery: interruptedRecovery },

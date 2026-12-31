@@ -204,9 +204,19 @@ export function pairDeepSeekTimeline(events = [], options = {}) {
       const receipt = event.model_recovery;
       // Prefer the non-waiting terminal receipt over a trailing lagging/replayed
       // waiting row on the same outer turn so Interrupted terminals keep their
-      // rate_limit recoveryOperationId and attempt wording.
+      // rate_limit recoveryOperationId and attempt wording. Between terminals,
+      // an op-less receipt (legacy/tool row) must not displace an op-bearing
+      // one in either arrival order, or the record loses the operation_id that
+      // keys the typed error; waiting rows keep newest-wins heartbeat.
       const foregroundReceipt = receipt && recoveryAgentId(receipt) === null;
-      if (foregroundReceipt && (!record.modelRecovery || receipt.state !== 'waiting' || record.modelRecovery.state === 'waiting')) {
+      const existingReceipt = record.modelRecovery;
+      const identityWouldRegress = receipt
+        && existingReceipt
+        && existingReceipt.state !== 'waiting'
+        && receipt.state !== 'waiting'
+        && existingReceipt.operation_id
+        && !receipt.operation_id;
+      if (foregroundReceipt && !identityWouldRegress && (!existingReceipt || receipt.state !== 'waiting' || existingReceipt.state === 'waiting')) {
         record.modelRecovery = receipt;
       }
       continue;
