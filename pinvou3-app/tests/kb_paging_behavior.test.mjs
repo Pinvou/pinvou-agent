@@ -110,6 +110,7 @@ const COMPONENT_DECLS = [
   'const allDocsGenerationRef = useRef(0);',
   'const loadDocs = async (cid) => {',
   'const loadMoreDocs = async () => {',
+  'const [receiptPending, setReceiptPending] = useState(false);',
   'const loadColls = useCallback(async () => {',
   'const loadMoreAllDocs = async () => {',
 ].map(statementAt);
