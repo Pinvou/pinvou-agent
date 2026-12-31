@@ -2533,7 +2533,7 @@ ${src}
   // an empty/null rejection floors to saveModelUnknownError exactly once (no
   // "Save failed: Failed to save the model..." double wrap), and a classified
   // refusal renders its localized copy without an extra wrapper.
-  assert.deepEqual(result.clear.notices[0], { ok: true, text: 'added 1' }, 'positive control: success notice unchanged');
+  assert.deepEqual(result.clear.notices[0], { ok: true, text: 'added 1', addedCount: 1 }, 'positive control: success notice unchanged');
   assert.equal(result.failure.notices[0].text, 'Save failed: pick failed', 'raw single-row failure wraps once');
   assert.equal(result.nullNotice.notices[0].text, 'save-unknown', 'a null single-row rejection renders the generic floor once, not double-wrapped');
   assert.equal(result.emptyNotice.notices[0].text, 'save-unknown', "an Error('') single-row rejection renders the generic floor once");
