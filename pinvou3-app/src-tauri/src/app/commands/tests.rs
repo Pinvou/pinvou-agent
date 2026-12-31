@@ -4058,6 +4058,43 @@ fn settings_file_write_failure_carries_settings_write_failed_token() {
     });
 }
 
+/// The interrupted-replacement save failure (live settings.json missing,
+/// recovery candidates preserved) must ride its own
+/// `settings_recovery_required` token: the write-failed copy promises "the
+/// saved configuration is unchanged" and advises a retry, which in this
+/// layout can rebuild settings.json from defaults (round-1014 review P2).
+/// Valve-driven, so it runs on every platform; the cfg(windows) fixture
+/// `windows_partial_replace_preserves_occupied_recovery_candidates` shows
+/// the real disk layout this valve mimics.
+#[test]
+fn settings_recovery_required_save_failure_carries_its_token() {
+    crate::platform::test_support::with_temp_home("save-settings-recovery-refusal", || {
+        let path = crate::platform::paths::settings_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        let model = model_deletion_test_model("m-recovery", false);
+        let error = {
+            let _fault = crate::platform::prefs::fail_settings_saves_recovery_required_for_test();
+            super::settings::save_model_inner(model, None, &store)
+                .expect_err("a recovery-required save failure must refuse the save")
+        };
+
+        assert!(
+            error.starts_with("save_model: [refusal:settings_recovery_required] "),
+            "the interrupted-replacement failure must carry settings_recovery_required, \
+             not the unchanged-configuration settings_write_failed: {error}"
+        );
+        assert!(error.contains("save settings failed:"), "{error}");
+        assert_single_refusal_wrap(&error);
+        assert!(
+            !error.contains("settings_write_failed"),
+            "the generic write-failed code must not ride alongside the recovery code: {error}"
+        );
+    });
+}
+
 #[tokio::test]
 async fn join_blocking_panic_returns_secret_redacted_error_without_panicking() {
     let secret_err = super::settings::join_blocking("join_panic_str", || -> Result<(), String> {

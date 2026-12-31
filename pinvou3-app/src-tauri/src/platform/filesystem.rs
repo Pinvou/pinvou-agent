@@ -205,9 +205,31 @@ impl ReplaceError {
         self.state
     }
 
+    /// Hides the typed error inside the returned `io::Error` as the custom
+    /// payload. The `Display` stays byte-identical to the previous
+    /// string-only payload (`"atomic replace {state:?}: {source}"`), so
+    /// log parsing is unaffected; the payload type change only ADDS the
+    /// ability to downcast the replacement state back out via
+    /// [`replace_state_from_io_error`] — callers that must distinguish "the
+    /// disk layout itself needs recovery" (live file missing, candidates
+    /// preserved) from an ordinary failed write classify on the state, not
+    /// on prose.
     pub(crate) fn into_io_error(self) -> io::Error {
-        io::Error::new(self.source.kind(), self.to_string())
+        let kind = self.source.kind();
+        io::Error::new(kind, self)
     }
+}
+
+/// Recovers the [`ReplaceState`] that [`ReplaceError::into_io_error`] hid
+/// inside the returned `io::Error`, or `None` for any other `io::Error`
+/// (plain staging failures, unrelated writers). Same crate as the payload
+/// type by design: the state is crate-internal, cross-crate consumers keep
+/// seeing only the unchanged `Display` string.
+pub(crate) fn replace_state_from_io_error(error: &io::Error) -> Option<ReplaceState> {
+    error
+        .get_ref()
+        .and_then(|payload| payload.downcast_ref::<ReplaceError>())
+        .map(|replace| replace.state())
 }
 
 impl std::fmt::Display for ReplaceError {
@@ -4016,6 +4038,19 @@ pub(crate) mod tests {
         assert!(!target.exists());
         assert!(replacement.exists());
         assert!(backup.exists());
+        // Round-1014 review (P2, extended through the classification): this
+        // is exactly the layout the settings save can leave behind on
+        // Windows — live file missing, backup retained, recovery still
+        // required. The io::Error the prefs transaction receives must still
+        // carry the state so the save refusal classifies as
+        // settings_recovery_required ("the file needs recovery") instead of
+        // settings_write_failed ("the saved configuration is unchanged").
+        let as_io = error.into_io_error();
+        assert_eq!(
+            super::replace_state_from_io_error(&as_io),
+            Some(super::ReplaceState::RecoveryRequired),
+            "the recovery-required state must survive into the io::Error payload the settings transaction classifies on"
+        );
         drop(occupied.borrow_mut().take());
 
         let recovered =
@@ -4024,6 +4059,58 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(&replacement).unwrap(), "new");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Cross-platform twin of the cfg(windows) fixture extension above: the
+    /// replacement state must survive `into_io_error` as a downcastable
+    /// payload with a byte-identical Display, and a plain io error must
+    /// classify as None. The settings transaction (platform/prefs) refuses
+    /// through `settings_recovery_required` on exactly this state, so a
+    /// payload regression would silently re-classify a broken disk layout as
+    /// "the saved configuration is unchanged".
+    #[test]
+    fn replace_state_survives_into_io_error_for_the_refusal_classifier() {
+        let recovery_required = super::ReplaceError::new(
+            super::ReplaceState::RecoveryRequired,
+            std::io::Error::other("boom"),
+        )
+        .into_io_error();
+        assert_eq!(
+            super::replace_state_from_io_error(&recovery_required),
+            Some(super::ReplaceState::RecoveryRequired),
+        );
+        // Display is byte-identical to the previous string-only payload:
+        // log parsers and the CLI keep seeing the same prose.
+        assert_eq!(
+            recovery_required.to_string(),
+            "atomic replace RecoveryRequired: boom",
+        );
+        assert_eq!(
+            recovery_required.kind(),
+            std::io::ErrorKind::Other,
+            "the source kind must ride through unchanged"
+        );
+
+        let rolled_back = super::ReplaceError::new(
+            super::ReplaceState::RolledBack,
+            std::io::Error::other("boom"),
+        )
+        .into_io_error();
+        assert_eq!(
+            super::replace_state_from_io_error(&rolled_back),
+            Some(super::ReplaceState::RolledBack),
+        );
+
+        assert_eq!(
+            super::replace_state_from_io_error(&std::io::Error::other("plain staging failure")),
+            None,
+            "a non-replacement io error must not classify as a recovery state",
+        );
+        assert_eq!(
+            super::replace_state_from_io_error(&std::io::Error::from_raw_os_error(13)),
+            None,
+            "an OS error from an unrelated writer must not classify as a recovery state",
+        );
     }
 
     #[cfg(windows)]

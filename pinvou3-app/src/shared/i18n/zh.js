@@ -1200,6 +1200,7 @@ Object.assign(dictZh.uiSettingsDetail, {
     credential_store_unavailable:'凭据存储不可用，无法安全保存凭据，本次保存已被拒绝，原有设置保持不变。请解锁或修复凭据存储（或切换至文件后端）后重试。',
     credential_write_failed:'凭据写入存储失败（可能是磁盘空间不足、权限不足，或凭据存储损坏、过大，或钥匙串格式/大小错误）。本次保存已被拒绝，已保存的配置保持不变。请检查磁盘空间和凭据存储目录权限后重试。',
     settings_write_failed:'设置文件写入失败（可能是锁文件无法创建、打开或加锁失败、磁盘空间不足或权限不足）。本次保存已被拒绝，已保存的配置保持不变。请检查磁盘空间以及 settings.json 及其锁文件的权限后重试。',
+    settings_recovery_required:'设置文件无法安全替换：settings.json 本体当前缺失，本次写入未完成提交。写入中断的恢复副本（写入的新内容与/或原内容的备份，文件名形如 .settings.json.tmp-… 和 .settings.json.bak-…）可能仍保留在其旁边，因此不能保证原设置未变——现在重试可能会从默认值重建 settings.json，而原设置只存在于这些副本中。请先不要重试：将最新的 .settings.json.bak-… 副本恢复为 settings.json（或先查看这些副本并保留所需内容），然后再重试。',
     record_removed_during_edit:'正在编辑的模型已被删除（例如被其他窗口或进程删除）。本次保存已被拒绝，没有写入任何内容。模型列表已尽力刷新：请关闭当前编辑器或弹层并查看列表，在其中编辑需要的记录，或用相同信息将模型作为新模型重新添加。如果仍显示已删除的记录，或列表加载失败导致模型无法重新添加，请重启应用以重新加载模型列表；加载成功后即可重新添加该模型。',
     converted_stock_identity_occupied:'规范化后，默认模型的身份已被另一个模型占用。请改用不同的服务地址或模型 ID。',
     destination_identity_occupied:'规范化后的目标身份已被另一个模型占用。请改用不同的服务地址或模型 ID。',

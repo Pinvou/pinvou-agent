@@ -117,6 +117,22 @@ pub enum SettingsRefusal {
     /// Persisting `settings.json` failed (settings lock acquisition failure
     /// or `save_unlocked` disk write failure such as ENOSPC/EACCES).
     SettingsWriteFailed,
+    /// Persisting `settings.json` failed in the interrupted-replacement
+    /// layout: the live file is MISSING while the write's recovery
+    /// candidates (the staged new content and/or a backup of the previous
+    /// content, preserved next to where settings.json was) still exist and
+    /// recovery is still required (`ReplaceState::RecoveryRequired`, see
+    /// `platform::filesystem`). Distinct from
+    /// [`SettingsRefusal::SettingsWriteFailed`] because the honest remediation
+    /// differs: the saved configuration is NOT guaranteed unchanged here —
+    /// "check permissions, then retry" would let a retry rebuild
+    /// settings.json from defaults while the previous settings remain only
+    /// in the preserved candidates. The copy must direct the user to restore
+    /// the backup copy instead of retrying (round-1014 review P2). This code
+    /// also wins over [`SettingsRefusal::CredentialRecoveryFailed`] on the
+    /// save-failure arm: the credential mismatch warning must not mask the
+    /// file-recovery guidance (the credential clause stays in the message).
+    SettingsRecoveryRequired,
     /// The save was refused and restoring or deleting the previously stored
     /// credential (the commit-failure rollback) also failed. Settings and
     /// the credential store may be out of sync: the failed save's value may
@@ -169,6 +185,7 @@ impl SettingsRefusal {
             Self::CredentialStoreUnavailable => "credential_store_unavailable",
             Self::CredentialWriteFailed => "credential_write_failed",
             Self::SettingsWriteFailed => "settings_write_failed",
+            Self::SettingsRecoveryRequired => "settings_recovery_required",
             Self::CredentialRecoveryFailed => "credential_recovery_failed",
             Self::RecordRemovedDuringEdit => "record_removed_during_edit",
             Self::ConvertedStockIdentityOccupied => "converted_stock_identity_occupied",
@@ -184,7 +201,10 @@ impl SettingsRefusal {
 /// migration failure codes (by `CredentialErrorKind` through
 /// `From<CredentialErrorKind>`: keyring-unreachable, store-unavailable, or
 /// write-failed), settings lock acquisition failure, `save_unlocked` commit
-/// failures (`SettingsWriteFailed`), and failed credential rollback on either
+/// failures (`SettingsWriteFailed`, or `SettingsRecoveryRequired` when the
+/// interrupted-replacement layout left the live file missing — that code
+/// also wins over the rollback failure on this arm, see the save-failure
+/// classification below), and failed credential rollback on either
 /// the mutate-error or `save_unlocked`-failure path
 /// (`CredentialRecoveryFailed`, which overrides the generic
 /// `SettingsWriteFailed` and carries the `; credential recovery failed: ...`
@@ -255,6 +275,15 @@ static USER_PREFS_LOCK: Mutex<()> = Mutex::new(());
 static FAIL_SETTINGS_SAVES_FOR_TEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Test valve for the interrupted-replacement layout: `save_unlocked`
+/// fails with the exact `io::Error` shape `atomic_write` produces when the
+/// Windows replacement ends in `ReplaceState::RecoveryRequired` (live file
+/// missing, recovery candidates preserved). Platform-independent, so the
+/// `settings_recovery_required` classification is testable on every OS.
+#[cfg(test)]
+static FAIL_SETTINGS_SAVES_RECOVERY_REQUIRED_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(test)]
 pub(crate) struct SettingsSaveFailureGuard;
 
@@ -262,12 +291,24 @@ pub(crate) struct SettingsSaveFailureGuard;
 impl Drop for SettingsSaveFailureGuard {
     fn drop(&mut self) {
         FAIL_SETTINGS_SAVES_FOR_TEST.store(false, std::sync::atomic::Ordering::SeqCst);
+        FAIL_SETTINGS_SAVES_RECOVERY_REQUIRED_FOR_TEST
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 #[cfg(test)]
 pub(crate) fn fail_settings_saves_for_test() -> SettingsSaveFailureGuard {
     FAIL_SETTINGS_SAVES_FOR_TEST.store(true, std::sync::atomic::Ordering::SeqCst);
+    SettingsSaveFailureGuard
+}
+
+/// Arms the recovery-shaped save failure (see
+/// [`FAIL_SETTINGS_SAVES_RECOVERY_REQUIRED_FOR_TEST`]); takes precedence
+/// over [`fail_settings_saves_for_test`] while armed. The same guard type
+/// clears both valves, so either arming helper restores cleanliness.
+#[cfg(test)]
+pub(crate) fn fail_settings_saves_recovery_required_for_test() -> SettingsSaveFailureGuard {
+    FAIL_SETTINGS_SAVES_RECOVERY_REQUIRED_FOR_TEST.store(true, std::sync::atomic::Ordering::SeqCst);
     SettingsSaveFailureGuard
 }
 
@@ -2622,6 +2663,20 @@ impl UserPrefs {
 
     fn save_unlocked(&self) -> std::io::Result<()> {
         #[cfg(test)]
+        if FAIL_SETTINGS_SAVES_RECOVERY_REQUIRED_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // The exact io::Error shape the interrupted-replacement layout
+            // produces: a ReplaceError payload carrying
+            // ReplaceState::RecoveryRequired (live settings.json missing,
+            // recovery candidates preserved next to it) — the state the
+            // transaction must classify as settings_recovery_required.
+            return Err(crate::platform::filesystem::ReplaceError::new(
+                crate::platform::filesystem::ReplaceState::RecoveryRequired,
+                std::io::Error::other("injected interrupted settings replacement"),
+            )
+            .into_io_error());
+        }
+        #[cfg(test)]
         if FAIL_SETTINGS_SAVES_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(std::io::Error::other("injected settings save failure"));
         }
@@ -2853,21 +2908,53 @@ impl UserPrefs {
         }
         prefs.normalize_credential_pointers();
         if let Err(error) = prefs.save_unlocked() {
+            // Classify the DISK state first (round-1014 review P2): an
+            // interrupted replacement (`ReplaceState::RecoveryRequired`)
+            // leaves the live settings.json MISSING with the recovery
+            // candidates preserved, so the write-failed copy's promises —
+            // "the saved configuration is unchanged" and "check permissions,
+            // then retry" — are both lies in that layout: a retry can
+            // rebuild settings.json from defaults while the previous
+            // settings remain only in the preserved backup. The
+            // file-recovery code therefore also wins over
+            // CredentialRecoveryFailed on this arm (the credential mismatch
+            // warning must not mask the recovery guidance); a failed
+            // rollback still rides the message clause and the logs.
+            let file_recovery = crate::platform::filesystem::replace_state_from_io_error(&error)
+                == Some(crate::platform::filesystem::ReplaceState::RecoveryRequired);
             // In-lock recovery (review P2): the caller's failure rollback
             // runs BEFORE either lock is released — a restore executed
             // after release races a concurrent writer that may commit a
             // newer secret for the same reference, and the stale restore
             // would silently undo it. Recovery errors are appended to the
-            // save error, never swallowed, and classify the refusal as
-            // CredentialRecoveryFailed so the UI does not claim the saved
-            // configuration is unchanged.
+            // save error, never swallowed.
             let recovery = on_commit_failure();
-            return Err(match recovery {
-                Ok(()) => TransactionError {
+            return Err(match (file_recovery, recovery) {
+                (true, Ok(())) => TransactionError {
+                    message: format!(
+                        "save settings failed: {error:#}; the settings file itself needs recovery: \
+                         the live settings.json is missing while the interrupted replacement's \
+                         recovery candidates (the staged new content and/or a backup of the \
+                         previous content) are preserved next to it — retrying now would rebuild \
+                         settings.json from defaults while the previous settings remain only in \
+                         those candidates; restore the backup first"
+                    ),
+                    refusal: Some(SettingsRefusal::SettingsRecoveryRequired),
+                },
+                (true, Err(recovery_error)) => TransactionError {
+                    message: format!(
+                        "save settings failed: {error:#}; the settings file itself needs recovery \
+                         (the live settings.json is missing and the recovery candidates are \
+                         preserved next to it — restore the backup first); credential recovery \
+                         failed: {recovery_error}"
+                    ),
+                    refusal: Some(SettingsRefusal::SettingsRecoveryRequired),
+                },
+                (false, Ok(())) => TransactionError {
                     message: format!("save settings failed: {error:#}"),
                     refusal: Some(SettingsRefusal::SettingsWriteFailed),
                 },
-                Err(recovery_error) => TransactionError {
+                (false, Err(recovery_error)) => TransactionError {
                     message: format!(
                         "save settings failed: {error:#}; credential recovery failed: {recovery_error}"
                     ),
@@ -5590,6 +5677,94 @@ mod tests {
                 clean_error.refusal,
                 Some(SettingsRefusal::SettingsWriteFailed),
                 "successful recovery must keep settings_write_failed"
+            );
+        });
+    }
+
+    /// An interrupted replacement (`ReplaceState::RecoveryRequired`: the live
+    /// settings.json is MISSING while the recovery candidates — the staged
+    /// new content and/or a backup of the previous content — are preserved
+    /// next to it) must classify as `SettingsRecoveryRequired`, never as the
+    /// generic `SettingsWriteFailed`: the write-failed copy promises "the
+    /// saved configuration is unchanged" and advises a retry, but in this
+    /// layout a retry can rebuild settings.json from defaults while the
+    /// previous settings remain only in the preserved candidates (round-1014
+    /// review P2; the Windows fixture
+    /// `windows_partial_replace_preserves_occupied_recovery_candidates` shows
+    /// the exact disk layout). The injected failure rides the exact io::Error
+    /// shape `atomic_write` produces for that state, so the classification is
+    /// exercised on every platform.
+    #[test]
+    fn classified_transaction_marks_recovery_required_save_failure() {
+        with_temp_home("prefs-classified-recovery-required", || {
+            let path = crate::platform::paths::settings_path();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+
+            // Successful credential rollback + recovery-shaped write failure:
+            // the file-recovery code must win over the generic write code.
+            let error = {
+                let _fault = fail_settings_saves_recovery_required_for_test();
+                UserPrefs::update_transaction_with_recovery_classified(
+                    |_prefs| Ok(()),
+                    || (),
+                    || Ok(()),
+                )
+            }
+            .expect_err("a recovery-required save failure must fail the transaction");
+            assert_eq!(
+                error.refusal,
+                Some(SettingsRefusal::SettingsRecoveryRequired),
+                "the interrupted-replacement layout must carry settings_recovery_required, \
+                 not the unchanged-configuration promise: {:?}",
+                error.refusal
+            );
+            assert!(
+                error.message.contains("save settings failed"),
+                "the transaction message must keep the save-failure shape: {}",
+                error.message
+            );
+            assert!(
+                error
+                    .message
+                    .contains("injected interrupted settings replacement"),
+                "the underlying replacement error must stay in the message: {}",
+                error.message
+            );
+            assert!(
+                error.message.contains("recovery"),
+                "the message must say the settings FILE needs recovery, not merely that \
+                 the write failed: {}",
+                error.message
+            );
+
+            // The file-recovery code also wins when the credential rollback
+            // fails on top of it: the credential mismatch warning must not
+            // mask the recovery guidance (the clause stays in the message and
+            // the logs).
+            let combined = {
+                let _fault = fail_settings_saves_recovery_required_for_test();
+                UserPrefs::update_transaction_with_recovery_classified(
+                    |_prefs| Ok(()),
+                    || (),
+                    || Err("keyring restore failed".to_string()),
+                )
+            }
+            .expect_err("a recovery-required save failure plus a failed rollback must fail");
+            assert_eq!(
+                combined.refusal,
+                Some(SettingsRefusal::SettingsRecoveryRequired),
+                "file-recovery guidance must not be masked by the credential rollback \
+                 failure: {:?}",
+                combined.refusal
+            );
+            assert!(
+                combined
+                    .message
+                    .contains("credential recovery failed: keyring restore failed"),
+                "the credential rollback failure must stay visible next to the file \
+                 recovery classification: {}",
+                combined.message
             );
         });
     }

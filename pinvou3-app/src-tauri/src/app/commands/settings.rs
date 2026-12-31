@@ -991,7 +991,13 @@ pub(super) fn save_model_inner(
     // credential rollback (`CredentialRecoveryFailed`) overrides any
     // closure-side code (e.g. duplicate_identity) because the store may hold
     // the failed save's value while the configuration was not updated — the
-    // localized copy must surface that warning. The code rides the command
+    // localized copy must surface that warning. The transaction's own
+    // save-commit classification (`SettingsRecoveryRequired` for an
+    // interrupted replacement that left the live settings.json missing,
+    // round-1014 review P2) arrives through `error.refusal` on the same
+    // channel and needs no special casing here: no closure-side code can
+    // co-occur with it (the closure already succeeded), and the recovery
+    // guidance must not be masked. The code rides the command
     // error as a `[refusal:<code>]` token the frontend maps to localized copy.
     // The English sentence after it is unchanged (logs and the CLI-facing
     // prefs paths never see the token — only this GUI command layer emits it).
@@ -2672,6 +2678,10 @@ mod tests {
             (
                 SettingsRefusal::SettingsWriteFailed,
                 "settings_write_failed",
+            ),
+            (
+                SettingsRefusal::SettingsRecoveryRequired,
+                "settings_recovery_required",
             ),
             (
                 SettingsRefusal::CredentialRecoveryFailed,
