@@ -228,6 +228,10 @@ class SharedGroupsAreValueAnchoredTests(unittest.TestCase):
             "Credential redaction unit-test corpus uses deliberately synthetic Slack token shapes": [
                 r'''^xox[ar]-shortexample$''',
             ],
+            "Marketplace redaction unit-test corpus uses deliberately synthetic Google-key and JWT shapes": [
+                r'''^AIzaSyA1234567890abcdefghijklmnopqrstuv$''',
+                r'''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U$''',
+            ],
             "Audited evaluation content digests, never arbitrary manifest values": [
                 r'''^(?:32de7566388daa48cd7c10625c59c6bff98c12a95b9d44388a40cfbdf656b6cd|4ab992b92fa5ac8d2b4862571340651186860f8ce7bb02d2b3e2555db04b7a03|1821d16da48d4d847156cbe3a0fad28a41be4ed922f786403bf065166550d37c|70dbb8b69ae34adc421157c749c0ac4e2a03d1fffe1a36256a4dee5eb049678b)$''',
             ],
@@ -288,6 +292,10 @@ class SharedGroupScopeCensusTests(unittest.TestCase):
             "Credential redaction unit-test corpus uses deliberately synthetic Slack token shapes": [
                 r'''^pinvou3-app/src-tauri/src/platform/credential_store\.rs$''',
             ],
+            "Marketplace redaction unit-test corpus uses deliberately synthetic Google-key and JWT shapes": [
+                r'''^pinvou3-app/src-tauri/src/platform/credential_store\.rs$''',
+                r'''^pinvou3-app/src-tauri/src/features/marketplace/connectors\.rs$''',
+            ],
             "Audited evaluation content digests, never arbitrary manifest values": [
                 r'''^docs/prompt-optimization-evaluation/(?:extension-manifest-v2\.4\.5-(?:ornith-local|glm-cloud)|manifest-community-(?:ornith-local|glm-cloud)|manifest-v2\.4\.5-(?:ornith-local|glm-cloud)|source-manifest-v2\.4\.5|supplemental-api-v2\.3-manifest)\.json$''',
             ],
@@ -302,6 +310,10 @@ class SharedGroupScopeCensusTests(unittest.TestCase):
         ]
         expected_rules["Credential redaction unit-test corpus uses deliberately synthetic Slack token shapes"] = [
             "slack-legacy-workspace-token",
+        ]
+        expected_rules["Marketplace redaction unit-test corpus uses deliberately synthetic Google-key and JWT shapes"] = [
+            "gcp-api-key",
+            "jwt",
         ]
         shared = [
             g for g in load_groups() if g.get("targetRules") != ["private-key"]

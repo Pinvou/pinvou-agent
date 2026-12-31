@@ -268,6 +268,14 @@ pub fn assets_cli_dir(name: &str, version: &str) -> PathBuf {
     assets_root().join("cli").join(name).join(version)
 }
 
+/// `~/.pinvou3/assets/cli/<name>/` — one connector's whole version tree (the
+/// parent directory of every `assets_cli_dir` result); used by maintenance
+/// walks that must also cover superseded version directories, not only the
+/// lock's current one.
+pub fn assets_cli_connector_dir(name: &str) -> PathBuf {
+    assets_root().join("cli").join(name)
+}
+
 /// `~/.pinvou3/assets/.staging/` — download/unpack staging (absorbing the retired `cache/connectors/`).
 pub fn assets_staging_dir() -> PathBuf {
     assets_root().join(".staging")

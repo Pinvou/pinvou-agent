@@ -608,14 +608,17 @@ pub(crate) fn recycle_upload_package(
 /// reachable — the lock narrows, it does not close, that race.
 /// Symmetric with the uninstall side's recycle preflight: lock first, then
 /// touch directories.
-/// Boundary note (review R14-minor #9, stated honestly): this function holds
-/// import_lock across `install_upload` → the global transaction lock, while
-/// the uninstall side's companion cleanup takes import_lock INSIDE the
-/// transaction lock — the TRANSACTION↔import_lock pair has **no global
-/// ordering** (the theoretical same-instance crossing is documented on
-/// `MARKETPLACE_TRANSACTION_LOCK`; the second crossing, `import_plugin_package`,
-/// is named there too — round-21 minor 4). Only this function's internal
-/// order is claimed here, not global consistency with the uninstall path.
+/// Boundary note (review R14-minor #9, updated for the R4-1 sweep deferral):
+/// this function holds import_lock across `install_upload` → the global
+/// transaction lock. The reverse crossing this note used to warn about —
+/// the uninstall side's companion cleanup taking import_lock INSIDE the
+/// transaction lock — no longer exists: the physical companion sweep is
+/// deferred past the transaction scope and runs in
+/// `teardown_deferred_companion_skills` after the transaction guard drops
+/// (see `MARKETPLACE_TRANSACTION_LOCK` — the surviving
+/// import_lock-across-TRANSACTION edges are import-first directions, not
+/// inversions). Only this function's internal order is claimed here, not a
+/// settled global lock order.
 /// Round-52 review M2: what this function DID gain is the cross-process
 /// marketplace write lock (`.imports.lock`), taken right after the import
 /// lock and held across `take_back` + `install_upload` + the registration

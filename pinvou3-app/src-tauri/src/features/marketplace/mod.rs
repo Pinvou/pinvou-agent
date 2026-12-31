@@ -67,20 +67,28 @@ use crate::platform::paths;
 /// not reentrant — round-11 B1).
 ///
 /// Scope of the claim (round-13 m5): this settles **only** the
-/// TRANSACTION↔FILE edge. The pre-existing TRANSACTION↔import_lock pairing
-/// is not ordered: uninstall nests TRANSACTION → import_lock (companion
-/// cleanup), while `restore_plugin` holds import_lock across `install_upload`
-/// → TRANSACTION (round-21 minor 4: `import_plugin_package` in plugin_import.rs
-/// is a second import_lock → TRANSACTION crossing of the same shape; round-32
-/// minor 4 adds a third, same-direction crossing in this PR — extraction.rs's
-/// retired-tool cleanup holds import_lock(id) across its residue
-/// `uninstall(id)`, so the family is no longer exclusively pre-existing). A
-/// theoretical same-instance inversion exists at their cross (review R14
-/// minor): pack X sits in the recycle bin while also being a declared
-/// companion of a tool being uninstalled — cleanup's `uninstall(X)` waits on
-/// import_lock(X) under TRANSACTION while `restore_plugin(X)` holds
-/// import_lock(X) waiting on TRANSACTION. Known, unresolved; this doc must
-/// not be cited as proof of a settled global lock order.
+/// TRANSACTION↔FILE edge. The TRANSACTION↔import_lock pairing (round-4
+/// review R4-1): the uninstall and Python-repair-downgrade companion sweeps
+/// no longer take per-id import locks under the transaction — the physical
+/// sweep is deferred past the transaction scope
+/// (`teardown_deferred_companion_skills`), so the companion teardown's order
+/// is the skill lane's own (import_lock → market write lock). This also
+/// dissolves the R14-minor same-instance inversion (cleanup's
+/// `uninstall(X)` under TRANSACTION vs `restore_plugin(X)` holding
+/// import_lock(X) waiting on TRANSACTION). Residuals of the pairing: (a)
+/// `restore_plugin` and `import_plugin_package` hold import_lock across
+/// `install_upload` → TRANSACTION — that is the same import_lock-first
+/// direction the import lane already documents, not an inversion; (b) the
+/// retired-tool residue sweep in runtime_bundle/platform/extraction.rs holds
+/// import_lock(tool) AND its own `MarketplaceWriteLock` across
+/// `uninstall_leased`, so the deferred companion sweep still runs inside a
+/// caller-held market write lock there — a startup-only residual (retired
+/// catalog tool + residue manifest declaring companions + concurrent
+/// same-companion skill import) that needs either extraction.rs releasing
+/// its market lock before the uninstall or a lock-skipping skill-lane entry
+/// (`uninstall_locked` is module-private in skill_marketplace.rs); both are
+/// outside this file. This doc must not be cited as proof of a settled
+/// global lock order.
 ///
 /// Cross-process marketplace write lock (`.imports.lock`, round-52 review
 /// M1): this lock sits ABOVE the transaction lock, and the order is uniform.
@@ -274,22 +282,119 @@ static TEST_TRUSTED_DEPENDENCY_MANIFESTS: std::sync::LazyLock<
 #[cfg(test)]
 #[derive(Clone)]
 struct InstallPause {
-    entered: std::sync::Arc<std::sync::Barrier>,
-    release: std::sync::Arc<std::sync::Barrier>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>,
+    tool_id: Option<String>,
+}
+
+#[cfg(test)]
+impl InstallPause {
+    fn new() -> (Self, std::sync::mpsc::Receiver<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        (
+            Self {
+                entered: entered_tx,
+                release: std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+                tool_id: None,
+            },
+            entered_rx,
+        )
+    }
+
+    fn arm(&self) {
+        *INSTALL_PAUSE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.clone());
+    }
+
+    fn arm_for_tool(&self, tool_id: &str) {
+        let mut pause = self.clone();
+        pause.tool_id = Some(tool_id.to_string());
+        *INSTALL_PAUSE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
+    }
+
+    fn release(&self) {
+        let (lock, cvar) = &*self.release;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
 }
 
 #[cfg(test)]
 static INSTALL_PAUSE: Mutex<Option<InstallPause>> = Mutex::new(None);
 
+/// Serializes tests that arm the process-global `INSTALL_PAUSE` slot so parallel
+/// pause tests cannot overwrite or clear one another's registration.
 #[cfg(test)]
-fn pause_install_after_environment_for_test() {
+static INSTALL_PAUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+fn pause_install_after_environment_for_test(tool_id: &str) {
     let pause = INSTALL_PAUSE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     if let Some(pause) = pause {
-        pause.entered.wait();
-        pause.release.wait();
+        if pause
+            .tool_id
+            .as_deref()
+            .is_some_and(|target| target != tool_id)
+        {
+            return;
+        }
+        let _ = pause.entered.send(());
+        let (lock, cvar) = &*pause.release;
+        let mut released = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !*released {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = cvar
+                .wait_timeout(released, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            released = guard;
+        }
+    }
+}
+
+#[cfg(test)]
+type LandingLeaseParkSlot = (
+    String,
+    std::sync::mpsc::Sender<String>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+/// Test-only handshake slot for deterministic landing-lease race tests.
+#[cfg(test)]
+static LANDING_LEASE_PARK: Mutex<Option<LandingLeaseParkSlot>> = Mutex::new(None);
+
+/// Test-only deterministic handshake placed immediately before a caller blocks
+/// on the per-tool landing lease (after the manifest/material pre-check or
+/// repair Phase-1a pre-pass). No-op outside tests so production ordering is
+/// unchanged.
+fn test_park_before_landing_lease(_tool_id: &str) {
+    #[cfg(test)]
+    {
+        let mut slot = LANDING_LEASE_PARK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches = slot
+            .as_ref()
+            .is_some_and(|(target, _, _)| target == _tool_id);
+        if matches {
+            let (_, reached, release) = slot.take().expect("matched park slot must exist");
+            drop(slot);
+            let _ = reached.send(_tool_id.to_string());
+            let _ = release.recv();
+        }
     }
 }
 
@@ -537,8 +642,14 @@ fn recover_marketplace_transaction() -> Result<(), String> {
 }
 
 /// 「市场写锁 → 事务锁 → 日志恢复」前导的单一实现（原 install_inner /
-/// uninstall_leased / repair_installed_python_tools[_with_python] /
+/// uninstall_leased / repair_installed_python_tools_inner /
 /// reconcile_installed_mcp_entries 五处逐字重复的前导）。
+///
+/// Dependency resolution/install runs BEFORE this transaction: `install_inner`
+/// and `repair_installed_python_tools_inner` stage pip/wheel work outside the
+/// lock (guarding prepared environments with a pending reservation), then
+/// acquire this transaction only for state mutations. The transaction is never
+/// held across package-network I/O.
 ///
 /// 锁序（round-52 review M1）：先持跨进程市场写锁，再进事务锁。临界区内的
 /// release_package / 技能卸载 / 回收搬移都会重入市场写锁；若允许
@@ -575,6 +686,22 @@ struct MarketplaceStateTransaction {
     finished: bool,
 }
 
+/// Companion skills of one uninstalled tool whose physical teardown is
+/// deferred past the market write transaction (R4-1, review #1038 M3/M6).
+/// Produced by [`MarketplaceManager::strip_uninstalled_scope_state`] while
+/// the transaction is held, consumed by
+/// [`MarketplaceManager::teardown_deferred_companion_skills`] after its guard
+/// drops.
+#[derive(Debug)]
+struct DeferredCompanionTeardown {
+    /// The tool whose uninstall produced this sweep (for diagnostics and
+    /// the owner-row strip).
+    tool_id: String,
+    /// (skill_id, owner) pairs from the pre-transaction owner snapshot,
+    /// filtered to the physical-uninstall candidates.
+    companions: Vec<(String, String)>,
+}
+
 #[derive(Debug)]
 enum ManagedDependencyError {
     /// Network, interpreter, download, extraction, and probe failures may recover on restart.
@@ -585,6 +712,38 @@ enum ManagedDependencyError {
     Untrusted(String),
     /// Transaction journal/rollback/commit failure leaves persistent-state integrity uncertain.
     Integrity(String),
+}
+
+struct RepairToolSnapshot {
+    provenance: String,
+    manifest_state: String,
+}
+
+fn repair_provenance_key(result: &Result<Option<store::BundleRecord>, String>) -> String {
+    match result {
+        Ok(Some(record)) => match serde_json::to_string(record) {
+            Ok(json) => format!("record:{json}"),
+            Err(error) => format!("record-serialize-error:{error}"),
+        },
+        Ok(None) => "record:none".to_string(),
+        Err(_) => "record:unavailable".to_string(),
+    }
+}
+
+fn repair_manifest_state_key(
+    result: &Result<Option<ToolManifest>, ManagedDependencyError>,
+) -> String {
+    match result {
+        Ok(Some(manifest)) => match serde_json::to_string(manifest) {
+            Ok(json) => format!("manifest:{json}"),
+            Err(error) => format!("manifest-serialize-error:{error}"),
+        },
+        Ok(None) => "manifest:none".to_string(),
+        Err(ManagedDependencyError::Transient(message)) => format!("transient:{message}"),
+        Err(ManagedDependencyError::Permanent(message)) => format!("permanent:{message}"),
+        Err(ManagedDependencyError::Untrusted(message)) => format!("untrusted:{message}"),
+        Err(ManagedDependencyError::Integrity(message)) => format!("integrity:{message}"),
+    }
 }
 
 impl ManagedDependencyError {
@@ -1045,6 +1204,25 @@ pub(crate) fn unknown_tool_error(tool_id: &str) -> String {
     format!("工具 '{tool_id}' 不存在")
 }
 
+/// Shared lease id derivation for install and uninstall: the landing lease
+/// file name must be identical for both sides so they contend on one flock.
+fn landing_lease_key(tool_id: &str) -> Result<String, String> {
+    let lease_id = tool_id.strip_prefix("skill:").unwrap_or(tool_id);
+    // Windows keeps `:` in the hostile set (drive-relative paths / ADS).
+    // Unix filenames allow it, and legacy custom-MCP pack ids derived
+    // verbatim from such directory names must stay removable. `/` and
+    // NUL escape the journal path on every platform; `\` rides along as
+    // path-separator paranoia.
+    #[cfg(windows)]
+    let hostile = lease_id.is_empty() || lease_id.contains(&['/', '\\', ':', '\0'][..]);
+    #[cfg(not(windows))]
+    let hostile = lease_id.is_empty() || lease_id.contains(&['/', '\\', '\0'][..]);
+    if hostile {
+        return Err(format!("invalid tool id '{tool_id}'"));
+    }
+    Ok(lease_id.to_string())
+}
+
 impl MarketplaceManager<SystemCredentialStore> {
     pub fn new() -> Self {
         Self::with_store(SystemCredentialStore::new())
@@ -1437,7 +1615,13 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         tool_id: &str,
         user_config: &std::collections::HashMap<String, String>,
     ) -> Result<(), String> {
-        self.install_inner(tool_id, user_config, store::BundleSource::Preset, None)
+        self.install_inner(
+            tool_id,
+            user_config,
+            store::BundleSource::Preset,
+            None,
+            false,
+        )
     }
 
     /// 上传/导入包的 MCP 供给（plugin_import 统一上传路径）：与 `install` 同一管线，
@@ -1446,12 +1630,20 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// `source` 即上传来源（`Upload(zip 展示名)`）：镜像写必须直接带正确来源，
     /// 不能依赖调用方事后补写（补写仅 log::warn，失败会让 source 停在 Preset，
     /// 下次卸载误删用户唯一副本 —— 四轮评审 BLOCKER 1）。
+    /// Every production caller (`plugin_import` landing and `recycle_bin`
+    /// restore) already holds this tool's landing lease before calling here.
     pub(crate) fn install_upload(
         &self,
         tool_id: &str,
         source: store::BundleSource,
     ) -> Result<(), String> {
-        self.install_inner(tool_id, &std::collections::HashMap::new(), source, None)
+        self.install_inner(
+            tool_id,
+            &std::collections::HashMap::new(),
+            source,
+            None,
+            true,
+        )
     }
 
     fn install_inner(
@@ -1461,14 +1653,15 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         source: store::BundleSource,
         // test seam: only install_with_python (cfg(test)) passes Some
         python_override: Option<&str>,
+        landing_lease_held: bool,
     ) -> Result<(), String> {
-        let _write_txn = MarketplaceWriteTxn::begin()?;
-        // A corrupt mcp.json must fail the install with the actionable refusal
-        // (backup + fix-or-remove guidance, the same message every writer
-        // refuses with) instead of the plaintext migration's bare parse error.
-        // A healthy or absent file passes through untouched.
-        connectors::load_mcp_json_for_reconcile()?;
-        self.migrate_mcp_plaintext_secrets()?;
+        // Dependency resolution/install runs BEFORE MarketplaceWriteTxn: pip and
+        // wheel downloads may do network I/O for up to PIP_INSTALL_TOTAL_BUDGET,
+        // and holding the global marketplace write transaction across that lane
+        // would queue every install/uninstall/import/repair behind a wedged
+        // download. The prepared environment carries a pending reservation, so
+        // a concurrent uninstall's prune cannot reclaim it before the
+        // registration transaction below commits.
         // A case-variant spelling of a BUILTIN id (direct-IPC
         // install("Session-Reader")) canonicalizes to the catalog id before
         // any write: every write path below (release_package,
@@ -1485,7 +1678,50 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         } else {
             tool_id
         };
-        // 内嵌目录工具的安装只能信任编译进应用的 manifest——磁盘副本可能来自旧
+        // Hold the per-tool cross-process landing lease from before manifest
+        // resolution/dependency preparation until after the registration
+        // commit: an uninstall or import that started after this install must
+        // serialize behind the lease instead of removing/replacing the package
+        // mid-prep and being undone by this install's commit.
+        // Lock order is landing lease → pip lane / MarketplaceWriteTxn, matching
+        // uninstall (`landing lease → MarketplaceWriteTxn`); neither the pip
+        // lane nor the write txn ever acquires a landing lease. `install_upload`
+        // callers already hold the lease, and the lease is an flock on a fresh
+        // fd so re-locking it here would self-block the calling process.
+        let lease_id = landing_lease_key(tool_id)?;
+        // Cheap side-effect-free pre-check: an id with neither an embedded
+        // manifest nor any package material (current bundle layout dir, live
+        // import landing) fails with `unknown_tool_error` without planting a
+        // lease file. A package whose manifest is transiently absent during a
+        // rename gap still has its directory, so it proceeds to wait on the
+        // lease and re-resolve below instead of failing spuriously.
+        let has_material = mcp_catalog::embedded_manifest(tool_id)?.is_some()
+            || mcp_catalog::package_mcp_dir(tool_id).exists()
+            || plugin_import::landing_in_progress(tool_id);
+        if !has_material {
+            return Err(unknown_tool_error(tool_id));
+        }
+        test_park_before_landing_lease(tool_id);
+        let mut install_landing_lease = if landing_lease_held {
+            // Caller already holds the lease on another fd; opening/re-locking
+            // here would self-block and planting the lock file is unnecessary.
+            None
+        } else {
+            Some(
+                plugin_import::open_landing_lease(&lease_id)
+                    .map_err(|error| format!("open the landing lease for {lease_id}: {error}"))?,
+            )
+        };
+        let _install_landing_guard = match install_landing_lease.as_mut() {
+            Some(lease) => Some(
+                file_lock::lock_write_with_transient_retry!(lease)
+                    .map_err(|error| format!("lock the landing lease for {lease_id}: {error}"))?,
+            ),
+            None => None,
+        };
+        // Resolve the manifest FRESH under the lease: an uninstall or import
+        // that held the lease before us may have removed or replaced the
+        // package. 内嵌目录工具的安装只能信任编译进应用的 manifest——磁盘副本可能来自旧
         // 版本或已被修改，不得改写安装期写入 mcp.json 的任何内容（含 command/
         // args 与 secret 声明）。无内嵌 spec 的上传/自定义包仍从自身包目录读取。
         // The lookup keys the exact id: the content lane never case-folds
@@ -1502,10 +1738,17 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         let dependency_manifest = self
             .trusted_dependency_manifest(tool_id, Some(&source))
             .map_err(|error| error.message().to_string())?;
-        let python_environment = if let Some(dependency_manifest) = dependency_manifest {
+        let python_environment = if let Some(dependency_manifest) = dependency_manifest.as_ref() {
+            // Refuse a corrupt mcp.json before pip side effects touch user
+            // site-packages; the authoritative re-check stays in the commit txn.
+            connectors::preflight_mcp_json_for_reconcile()?;
             // UI installs are explicit user actions and bypass the startup repair retry cooldown.
-            self.install_python_deps(&dependency_manifest, python_override, false)
-                .map_err(|error| error.message().to_string())?
+            let environment = self
+                .install_python_deps(dependency_manifest, python_override, false)
+                .map_err(|error| error.message().to_string())?;
+            #[cfg(test)]
+            pause_install_after_environment_for_test(tool_id);
+            environment
         } else if !manifest.pip_dependencies.is_empty() || manifest.python_dependencies.is_some() {
             if let Some(error) = untrusted_preset_deps_error(
                 tool_id,
@@ -1519,8 +1762,57 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         } else {
             None
         };
-        #[cfg(test)]
-        pause_install_after_environment_for_test();
+
+        let _write_txn = MarketplaceWriteTxn::begin()?;
+        // Re-validate mcp.json under the commit write txn (TOCTOU recheck of the
+        // pre-pip preflight); the mutating plaintext migration stays in-txn.
+        // A corrupt mcp.json fails with the actionable refusal (backup +
+        // fix-or-remove guidance) instead of the migration's bare parse error.
+        connectors::load_mcp_json_for_reconcile()?;
+        if let Some(environment) = python_environment.as_ref() {
+            if !environment.site_packages.exists() {
+                return Err(format!(
+                    "prepared Python environment for '{tool_id}' is missing ({} no longer exists); retry install",
+                    environment.site_packages.display()
+                ));
+            }
+        }
+        if let Some(expected_manifest) = dependency_manifest.as_ref() {
+            let current_manifest = self
+                .trusted_dependency_manifest(tool_id, Some(&source))
+                .map_err(|error| error.message().to_string())?;
+            let unchanged = match (
+                serde_json::to_value(expected_manifest),
+                current_manifest.as_ref().map(serde_json::to_value),
+            ) {
+                (Ok(expected), Some(Ok(current))) => expected == current,
+                _ => false,
+            };
+            if !unchanged {
+                return Err(format!(
+                    "dependency provenance for '{tool_id}' is no longer trusted after dependency preparation; retry install"
+                ));
+            }
+        } else if mcp_catalog::embedded_manifest(tool_id)?.is_none() {
+            // Disk-manifest packages get no dependency provenance check above;
+            // re-read the manifest under the commit transaction so a package
+            // rename/edit after lease acquisition can never land stale
+            // command/args into mcp.json.
+            let current = self.load_manifest(tool_id);
+            let unchanged = match (
+                serde_json::to_value(&manifest),
+                current.as_ref().map(serde_json::to_value),
+            ) {
+                (Ok(expected), Some(Ok(current))) => expected == current,
+                _ => false,
+            };
+            if !unchanged {
+                return Err(format!(
+                    "manifest for '{tool_id}' changed during install; retry install"
+                ));
+            }
+        }
+        self.migrate_mcp_plaintext_secrets()?;
 
         // 按需释放包资源到 bundles/<id>/mcp/（§4：安装时释放，非启动全量）。
         // 自定义工具（无内嵌 spec）已由强制迁移 `migrate_custom_mcp_layout` 搬到
@@ -1647,21 +1939,10 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         // Windows drive colon, NUL) so legit legacy ids pass, and the lease
         // keys on the same stripped id the import pipeline uses, so the
         // exclusion still pairs with the import it serializes against.
-        let lease_id = tool_id.strip_prefix("skill:").unwrap_or(tool_id);
-        // Windows keeps `:` in the hostile set (drive-relative paths / ADS).
-        // Unix filenames allow it, and legacy custom-MCP pack ids derived
-        // verbatim from such directory names must
-        // stay removable. `/` and
-        // NUL escape the journal path on every platform; `\` rides along as
-        // path-separator paranoia.
-        #[cfg(windows)]
-        let hostile = lease_id.is_empty() || lease_id.contains(&['/', '\\', ':', '\0'][..]);
-        #[cfg(not(windows))]
-        let hostile = lease_id.is_empty() || lease_id.contains(&['/', '\\', '\0'][..]);
-        if hostile {
-            return Err(format!("invalid tool id '{tool_id}'"));
-        }
-        let mut landing_lease = plugin_import::open_landing_lease(lease_id)
+        // Derived by `landing_lease_key` (validated before opening any path)
+        // so install and uninstall share one lease id derivation.
+        let lease_id = landing_lease_key(tool_id)?;
+        let mut landing_lease = plugin_import::open_landing_lease(&lease_id)
             .map_err(|error| format!("open the landing lease for {lease_id}: {error}"))?;
         let _landing_lease_guard = file_lock::lock_write_with_transient_retry!(&mut landing_lease)
             .map_err(|error| format!("lock the landing lease for {lease_id}: {error}"))?;
@@ -1681,6 +1962,47 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         tool_id: &str,
         upload_preflight: impl FnOnce() -> Result<G, String>,
     ) -> Result<bool, String> {
+        // R4-1 (review #1038 M3/M6, P2 ABBA): the post-commit companion sweep
+        // calls `SkillMarketplaceManager::uninstall`, which parks on the
+        // per-id `import_lock` BEFORE joining the market write lock (the
+        // skill lane's documented order). Running that call inside this
+        // function's `MarketplaceWriteTxn` is the LOCK_SECTION↔import_lock
+        // ABBA: a standalone skill install/zip-import/display-edit of the
+        // same companion id holds `import_lock(X)` first and then queues on
+        // `LOCK_SECTION` (plugin_import.rs), which the uninstaller held
+        // across the strip — both waits are unbounded std mutexes, so the
+        // pairing hangs both UI commands (three shipped catalog tools
+        // declare companion skills, and the skill lane takes no landing
+        // lease, so the pair is reachable).
+        // Option B (chosen): the sweep is DEFERRED past the transaction
+        // scope. Options A/C (pre-acquire the companion import locks with a
+        // held-guard handoff, or a market-lock-subsuming uninstall entry)
+        // both need a lock-skipping entry point in skill_marketplace.rs —
+        // `uninstall_locked` is module-private there — which is outside this
+        // file's ownership; a naive pre-acquire self-deadlocks on the
+        // non-reentrant std mutex at the strip's own `.lock()`. With the
+        // sweep outside the transaction its lock order is exactly the skill
+        // lane's own (import_lock → market lock), so no cycle can form.
+        // The sweep's residual windows are documented on
+        // `teardown_deferred_companion_skills`.
+        let (removed_install_record, deferred_companion_sweep) =
+            self.uninstall_registration_under_write_txn(tool_id, upload_preflight)?;
+        if let Some(sweep) = deferred_companion_sweep {
+            self.teardown_deferred_companion_skills(vec![sweep]);
+        }
+        Ok(removed_install_record)
+    }
+
+    /// The registration teardown of [`Self::uninstall_leased_with_upload_preflight`],
+    /// under one `MarketplaceWriteTxn`. Returns whether THIS call removed the
+    /// install record plus the companion sweep the caller must run AFTER this
+    /// transaction guard drops (R4-1: the sweep takes per-id import locks and
+    /// must never run under the market write transaction).
+    fn uninstall_registration_under_write_txn<G>(
+        &self,
+        tool_id: &str,
+        upload_preflight: impl FnOnce() -> Result<G, String>,
+    ) -> Result<(bool, Option<DeferredCompanionTeardown>), String> {
         // 并发守护（M2）由事务锁承担：卸载全程持 MARKETPLACE_TRANSACTION_LOCK，
         // 同 id 并发卸载时后到者等先到者卸完再重读登记，看到的是「已回收」终态，
         // 回收失败回滚不会把先删的记录复活成幽灵 installed；顺带串行化跨 id 的
@@ -1885,18 +2207,27 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         // 预置 companion 物理删除沿用既有语义（可重获得）。
         self.cleanup_uninstalled_tool_state(tool_id, &secret_targets);
         // The gate follows `strip_uninstalled_scope_state`'s vacuous-uninstall doctrine.
-        if removed_install_record {
-            self.strip_uninstalled_scope_state(tool_id, false, &companion_owners, recycles_upload);
-        }
+        // The physical companion sweep is NOT run here (R4-1): the strip only
+        // strips consent rows and returns the deferred sweep, which the
+        // caller runs after this transaction guard drops.
+        let deferred_companion_sweep = if removed_install_record {
+            self.strip_uninstalled_scope_state(tool_id, false, &companion_owners, recycles_upload)
+        } else {
+            None
+        };
 
         // Environments and wheel caches are garbage-collected by reference to the still-installed MCPs.
         // A failed cleanup never rolls back the finished uninstall; the next uninstall retries, so a held file cannot leave the tool stuck in a half state where the config is gone but uninstall keeps erroring.
         // Re-read the just-committed installed.json inside the transaction lock; a snapshot taken before the lock may be stale.
+        // (The prune stays inside the transaction — its registry read is the
+        // writer variant. It only touches MCP-managed Python environments, so
+        // running it before the deferred companion sweep, which touches
+        // skill dirs and consent rows, is order-free.)
         if let Err(error) = self.prune_from_committed_state() {
             log::warn!("[marketplace] prune Python dependencies failed: {error}");
         }
 
-        Ok(removed_install_record)
+        Ok((removed_install_record, deferred_companion_sweep))
     }
 
     fn active_python_locks_from_committed_state(
@@ -2021,10 +2352,15 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// registered the entries but whose record has not landed yet) must
     /// leave the entries alone, or it would re-enable the package as it
     /// lands. Only the scope legs are gated; secrets of a provisioned
-    /// manifest still belong to this teardown. The strips here run under
+    /// manifest still belong to this teardown. The row strips here run under
     /// MARKETPLACE_TRANSACTION_LOCK — a registration a concurrent install
-    /// makes after this point survives; there is no
-    /// post-return strip.
+    /// makes after this point survives. The companion-skill PHYSICAL
+    /// teardown is not run here anymore (R4-1, review #1038 M3/M6): the
+    /// skill lane's uninstall parks on the per-id `import_lock` before
+    /// joining the market write lock, so taking it under the transaction is
+    /// the LOCK_SECTION↔import_lock ABBA — the sweep is returned to the
+    /// caller and runs after the transaction guard drops (see
+    /// [`Self::teardown_deferred_companion_skills`]).
     ///
     /// `preserve_companion_skills`：跳过 companion 技能物理删除 —— 修复降级路径
     /// 上 Upload 整包回收失败（技能目录仍在盘上）时由调用方置位：宁可留下残留
@@ -2038,13 +2374,17 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// undeclared `skills/<name>/`, letting the exact removal erase THAT
     /// pack's consent rows. Callers snapshot with claims alive and thread the
     /// pairs in; the best-effort swallow stays per this leg's policy.
+    ///
+    /// Returns the deferred physical sweep, or `None` when nothing needs a
+    /// physical teardown (vacuous uninstall, preserved companions,
+    /// Upload-recycle rows-only arm, or no unavailable companions).
     fn strip_uninstalled_scope_state(
         &self,
         tool_id: &str,
         preserve_companion_skills: bool,
         companion_owners: &[(String, String)],
         recycles_upload_or_equivalent: bool,
-    ) {
+    ) -> Option<DeferredCompanionTeardown> {
         // Round-26 MAJOR 1 (review #455): `tool_id` is a pack id and this
         // cleanup runs after the dir is deleted/redeliverable-stripped — the
         // normalized form's gating fallback could re-own the absent id onto a
@@ -2059,13 +2399,12 @@ impl<S: CredentialStore> MarketplaceManager<S> {
                 "[marketplace] persisting the post-uninstall switch/visibility cleanup for {tool_id} failed (stale entries would be inherited by a same-id reinstall): {e}"
             );
         }
-        // No companion needs disposition → the cleanup loop below iterates
-        // nothing, so the registry read + bundles walk computing `unavailable`
-        // would be discarded work; skip both. Log-only delta: the
-        // "skipping the ... cleanup" warn no longer fires when there is
-        // nothing to clean.
+        // No companion needs disposition → no sweep, and the registry read +
+        // bundles walk computing `unavailable` would be discarded work; skip
+        // both. Log-only delta: the "skipping the ... cleanup" warn no longer
+        // fires when there is nothing to clean.
         if preserve_companion_skills || companion_owners.is_empty() {
-            return;
+            return None;
         }
         let unavailable: std::collections::HashSet<String> =
             // Round-17 minor 5: the read is try-style; on Err the companion
@@ -2077,7 +2416,7 @@ impl<S: CredentialStore> MarketplaceManager<S> {
                     log::warn!(
                         "[marketplace] skipping the post-uninstall companion-skill cleanup for {tool_id} (prefer keeping entries over deleting while the install set is unreadable): {e}"
                     );
-                    return;
+                    return None;
                 }
             }
             .into_iter()
@@ -2087,6 +2426,7 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         // manifest (and with it the live companion list) is gone by the time
         // this cleanup runs — the snapshot is the only record of which
         // companions existed.
+        let mut physical_companions = Vec::new();
         for (skill_id, owner) in companion_owners.iter() {
             let skill_id = skill_id.as_str();
             let owner = owner.as_str();
@@ -2097,7 +2437,9 @@ impl<S: CredentialStore> MarketplaceManager<S> {
             // retired-tool sweep already holds across `uninstall_leased` —
             // a non-reentrant std Mutex on the boot thread, i.e. a boot
             // hang. The tool's own teardown is this very call, so a
-            // self-companion entry is garbage: skip it loudly.
+            // self-companion entry is garbage: skip it loudly. (The same
+            // exclusion keeps the deferred sweep from pre-touching an import
+            // lock the calling thread may already hold.)
             if skill_id == tool_id {
                 log::warn!(
                     "[marketplace] residue manifest of {tool_id} declares itself as its own companion skill; skipping the self-companion cleanup entry"
@@ -2126,23 +2468,101 @@ impl<S: CredentialStore> MarketplaceManager<S> {
             if !unavailable.contains(skill_id) {
                 continue;
             }
-            // Keep the deny entry when the skill teardown fails: the skill is
-            // still on disk, and clearing its entry here would silently
-            // re-enable it in initialized DenyAll scopes (same fail-closed
-            // policy as ima_logout's failed-uninstall branch and the eager
-            // twin's abort-on-failure). A vacuous uninstall (never installed)
-            // keeps them too.
-            match skill_marketplace::SkillMarketplaceManager::new().uninstall(&skill_id) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(error) => {
-                    log::warn!(
-                        "[marketplace] companion skill '{skill_id}' cleanup failed while uninstalling {tool_id}; keeping its deny entry (fail-closed): {error}"
-                    );
+            // Defer the physical teardown (R4-1): it goes through the skill
+            // lane's uninstall, which parks on the per-id import lock before
+            // joining the market write lock — running it under the
+            // transaction is the confirmed ABBA. The candidate set is fixed
+            // HERE (under the transaction, while the deny-first landing of a
+            // same-id skill is still blocked by the market lock); the sweep
+            // re-checks claimants fresh outside it.
+            physical_companions.push((skill_id.to_string(), owner.to_string()));
+        }
+        if physical_companions.is_empty() {
+            return None;
+        }
+        Some(DeferredCompanionTeardown {
+            tool_id: tool_id.to_string(),
+            companions: physical_companions,
+        })
+    }
+
+    /// Run the companion sweeps collected while holding the market write
+    /// transaction (R4-1, Option B). MUST be called with NO
+    /// `MarketplaceWriteTxn` and NO `MarketplaceWriteLock` held: every
+    /// teardown below parks on the per-id `import_lock` first and joins the
+    /// market write lock second (the skill lane's documented order), so with
+    /// zero market locks held the sweep's lock order is exactly the skill
+    /// lane's own and no LOCK_SECTION↔import_lock cycle can form.
+    ///
+    /// Trade-offs (the cost of not taking the import locks up front, which
+    /// needs a lock-skipping entry in skill_marketplace.rs outside this
+    /// file's ownership):
+    /// - Landing race: a standalone skill import of a swept companion id
+    ///   that lands between the transaction drop and the sweep's
+    ///   `uninstall(X)` is torn down by the sweep (pre-defer it was blocked
+    ///   behind the transaction until the strip finished). The fresh
+    ///   claimant re-check below narrows the window to the recheck→teardown
+    ///   gap; the residual is microsecond scale and the same fail-open class
+    ///   already disclosed for `uninstall_and_strip_scope`
+    ///   (capability-governance §3.2).
+    /// - Crash window: a crash between the registration commit and this
+    ///   sweep leaves the companion installed but orphaned (its claimant is
+    ///   gone) with consent rows intact — fail-closed, and the pre-defer
+    ///   code had the same window between commit and its in-transaction
+    ///   strip.
+    /// - Benefit over the pre-defer behavior: a companion whose claimant was
+    ///   re-established between the commit and the sweep (another tool that
+    ///   declares the same id was installed once the transaction dropped) is
+    ///   now KEPT instead of being torn down under the previous
+    ///   transaction's stale snapshot.
+    fn teardown_deferred_companion_skills(&self, sweeps: Vec<DeferredCompanionTeardown>) {
+        if sweeps.is_empty() {
+            return;
+        }
+        // Fresh claimant re-check OUTSIDE the transaction, through the
+        // read-only registry variant (the writer variant's corrupt-recovery
+        // persistence is only legal under MARKETPLACE_TRANSACTION_LOCK). On
+        // Err the whole sweep is skipped: deleting leftovers based on an
+        // unknown installed set would garbage-collect live skills (round-17
+        // minor 5 discipline).
+        let unavailable: std::collections::HashSet<String> = match self
+            .unavailable_companion_skills_without_market_txn()
+        {
+            Ok(unavailable) => unavailable.into_iter().collect(),
+            Err(error) => {
+                log::warn!(
+                    "[marketplace] skipping the deferred companion-skill sweep (prefer keeping entries over deleting while the install set is unreadable): {error}"
+                );
+                return;
+            }
+        };
+        for sweep in sweeps {
+            for (skill_id, owner) in &sweep.companions {
+                if !unavailable.contains(skill_id.as_str()) {
+                    // A claimant re-appeared between the in-transaction
+                    // snapshot and this sweep: keep the skill and its consent
+                    // rows for the live claimant.
                     continue;
                 }
+                // Keep the deny entry when the skill teardown fails: the skill is
+                // still on disk, and clearing its entry here would silently
+                // re-enable it in initialized DenyAll scopes (same fail-closed
+                // policy as ima_logout's failed-uninstall branch and the eager
+                // twin's abort-on-failure). A vacuous uninstall (never installed)
+                // keeps them too.
+                match skill_marketplace::SkillMarketplaceManager::new().uninstall(skill_id) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => {
+                        log::warn!(
+                            "[marketplace] companion skill '{skill_id}' cleanup failed while uninstalling {}; keeping its deny entry (fail-closed): {error}",
+                            sweep.tool_id
+                        );
+                        continue;
+                    }
+                }
+                Self::strip_companion_rows(&sweep.tool_id, skill_id, owner);
             }
-            Self::strip_companion_rows(tool_id, skill_id, owner);
         }
     }
 
@@ -2180,7 +2600,11 @@ impl<S: CredentialStore> MarketplaceManager<S> {
             .collect()
     }
 
-    fn mark_tool_uninstalled_locked(&self, tool_id: &str) -> Result<(), DowngradeError> {
+    fn mark_tool_uninstalled_locked(
+        &self,
+        tool_id: &str,
+        deferred_companion_sweeps: &mut Vec<DeferredCompanionTeardown>,
+    ) -> Result<(), DowngradeError> {
         let secret_targets = self
             .load_manifest(tool_id)
             .map(|manifest| secrets::manifest_secret_targets(&manifest))
@@ -2237,12 +2661,17 @@ impl<S: CredentialStore> MarketplaceManager<S> {
                 self.cleanup_uninstalled_tool_state(tool_id, &secret_targets);
                 // The repair path always removes the install record, so the
                 // scope strip runs unconditionally (no vacuous-uninstall gate).
-                self.strip_uninstalled_scope_state(
+                // The physical companion sweep is NOT run here (R4-1): it is
+                // collected and executed after the caller's write-transaction
+                // guard drops — see `teardown_deferred_companion_skills`.
+                if let Some(sweep) = self.strip_uninstalled_scope_state(
                     tool_id,
                     preserve_companions,
                     &companion_owners,
                     companions_moved_with_package,
-                );
+                ) {
+                    deferred_companion_sweeps.push(sweep);
+                }
                 if let Err(error) = store::BundleStore::new().remove(tool_id) {
                     log::warn!(
                         "[marketplace] bundles.json mirror cleanup failed during Python repair ({tool_id}): {error}"
@@ -2264,11 +2693,12 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         tool_id: &str,
         message: &str,
         repair_errors: &mut Vec<String>,
+        deferred_companion_sweeps: &mut Vec<DeferredCompanionTeardown>,
     ) -> Result<(), String> {
         let diagnostic = format!(
             "tool '{tool_id}' has a permanently invalid embedded dependency declaration: {message}"
         );
-        match self.mark_tool_uninstalled_locked(tool_id) {
+        match self.mark_tool_uninstalled_locked(tool_id, deferred_companion_sweeps) {
             Ok(()) => repair_errors.push(format!("{diagnostic}; registration was downgraded")),
             Err(DowngradeError::StatePreserved(state_error)) => repair_errors.push(format!(
                 "{diagnostic}; downgrade failed and was rolled back: {state_error}"
@@ -2286,123 +2716,7 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// Transient failures preserve the committed registration for automatic startup retry. Only a
     /// permanently invalid trusted lock is downgraded, and every state transition is transactional.
     pub fn repair_installed_python_tools(&self) -> Result<Vec<String>, String> {
-        // 修复/降级路径会经 recycle_package（回收搬移）与
-        // ensure_package_released（release_package）重入市场写锁
-        // （锁序见 MarketplaceWriteTxn）。
-        let _write_txn = MarketplaceWriteTxn::begin()?;
-        self.repair_installed_python_tools_locked(None)
-    }
-
-    fn repair_installed_python_tools_locked(
-        &self,
-        python_override: Option<&str>,
-    ) -> Result<Vec<String>, String> {
-        // An unknown registry (installed.json unreadable, or corrupt with an
-        // unverifiable mcp.json rebuild) must not abort startup: this runs from
-        // bundle extraction on every boot, and its Err propagates into
-        // "no engine pool" (round-12 self-review). Gating already fails closed
-        // through the DenyAll fallback, and skipping the pass is the safe
-        // degradation — the recorded error also defers the environment prune
-        // below, which an empty set would otherwise turn into "delete every
-        // managed environment".
-        let installed = match self.try_installed_ids_for_writer() {
-            Ok(installed) => installed,
-            Err(error) => {
-                return Ok(vec![format!(
-                    "python dependency repair skipped: installed registry unavailable: {error}"
-                )]);
-            }
-        };
-        let mut repair_errors = Vec::new();
-        for tool_id in installed {
-            let manifest = match self.trusted_dependency_manifest(&tool_id, None) {
-                Ok(Some(manifest)) => manifest,
-                Ok(None) => continue,
-                Err(ManagedDependencyError::Permanent(message)) => {
-                    self.downgrade_permanently_invalid_dependency(
-                        &tool_id,
-                        &message,
-                        &mut repair_errors,
-                    )?;
-                    continue;
-                }
-                Err(error) => {
-                    repair_errors.push(format!(
-                        "tool '{tool_id}' dependency repair skipped: {}",
-                        error.message()
-                    ));
-                    continue;
-                }
-            };
-            if manifest.python_dependencies.is_none() || !manifest.servers.is_empty() {
-                continue;
-            }
-
-            let repair: Result<(), ManagedDependencyError> = (|| {
-                let environment = self.install_python_deps(&manifest, python_override, true)?;
-                let Some(environment) = environment else {
-                    return Ok(());
-                };
-                mcp_catalog::ensure_package_released(&tool_id)
-                    .map_err(ManagedDependencyError::Transient)?;
-                let server_dir = mcp_catalog::package_mcp_dir(&tool_id);
-                let transaction = MarketplaceStateTransaction::begin(&self.installed_file)
-                    .map_err(ManagedDependencyError::Integrity)?;
-                let result =
-                    self.patch_managed_python_runtime(&manifest, &server_dir, &environment);
-                match result {
-                    Ok(()) => transaction
-                        .commit()
-                        .map_err(ManagedDependencyError::Integrity),
-                    Err(error) => {
-                        transaction.rollback().map_err(|rollback| {
-                            ManagedDependencyError::Integrity(format!(
-                                "{error}; marketplace state rollback failed: {rollback}"
-                            ))
-                        })?;
-                        Err(ManagedDependencyError::Transient(error))
-                    }
-                }
-            })();
-
-            if let Err(error) = repair {
-                match error {
-                    ManagedDependencyError::Transient(message)
-                    | ManagedDependencyError::Untrusted(message) => {
-                        repair_errors.push(format!(
-                            "tool '{tool_id}' dependency repair will retry: {message}"
-                        ));
-                    }
-                    ManagedDependencyError::Permanent(message) => {
-                        self.downgrade_permanently_invalid_dependency(
-                            &tool_id,
-                            &message,
-                            &mut repair_errors,
-                        )?;
-                    }
-                    ManagedDependencyError::Integrity(message) => {
-                        return Err(format!(
-                            "tool '{tool_id}' dependency repair integrity failure: {message}"
-                        ));
-                    }
-                }
-            }
-        }
-        // Once repair/downgrade persistent state is committed, physically removing unreferenced caches is retryable maintenance.
-        // Orphan processes, antivirus, or indexers can briefly hold .pyd files on Windows; that must never block assistant startup.
-        // Skip cleanup while transient failures exist: this round's active lock set may have shifted with a catalog upgrade while existing
-        // mcp.json entries still target the old environment — pruning then would turn working tools permanently broken (review 2026-08-28).
-        if repair_errors.is_empty() {
-            if let Err(error) = self.prune_from_committed_state() {
-                log::warn!("[marketplace] prune Python dependencies after repair failed: {error}");
-            }
-        } else {
-            log::warn!(
-                "[marketplace] {} python tool(s) await dependency repair retry; environment prune deferred to a clean startup",
-                repair_errors.len()
-            );
-        }
-        Ok(repair_errors)
+        self.repair_installed_python_tools_inner(None)
     }
 
     #[cfg(test)]
@@ -2410,8 +2724,446 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         &self,
         python_command: &str,
     ) -> Result<Vec<String>, String> {
-        let _write_txn = MarketplaceWriteTxn::begin()?;
-        self.repair_installed_python_tools_locked(Some(python_command))
+        self.repair_installed_python_tools_inner(Some(python_command))
+    }
+
+    fn repair_installed_python_tools_inner(
+        &self,
+        python_override: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        // Phase 0: recover the transaction journal and take a writer registry
+        // snapshot under the marketplace write transaction, then release it
+        // before any slow dependency resolution/download starts. Corrupt
+        // installed.json recovery stays writer-owned under the lock (round-11
+        // B1); only the read snapshot crosses into the preparation phase.
+        let installed = {
+            let _write_txn = MarketplaceWriteTxn::begin()?;
+            // An unknown registry (installed.json unreadable, or corrupt with
+            // an unverifiable mcp.json rebuild) must not abort startup: this
+            // runs from bundle extraction on every boot, and its Err
+            // propagates into "no engine pool" (round-12 self-review). Gating
+            // already fails closed through the DenyAll fallback, and skipping
+            // the pass is the safe degradation — the recorded error also
+            // defers the environment prune below, which an empty set would
+            // otherwise turn into "delete every managed environment".
+            match self.try_installed_ids_for_writer() {
+                Ok(installed) => installed,
+                Err(error) => {
+                    return Ok(vec![format!(
+                        "python dependency repair skipped: installed registry unavailable: {error}"
+                    )]);
+                }
+            }
+        };
+
+        // Phase 1 (outside the marketplace write transaction): resolve each
+        // tool's trusted dependency manifest and run the slow install lane.
+        // A pip attempt may perform network I/O for up to
+        // PIP_INSTALL_TOTAL_BUDGET; holding the global write transaction
+        // across it queued every other marketplace writer behind a wedged
+        // download. Prepared environments keep a pending reservation, so a
+        // concurrent uninstall's prune cannot collect them before phase 2.
+        enum ScreenedRepair {
+            Skip,
+            ManifestError(ManagedDependencyError, RepairToolSnapshot),
+            InvalidLock {
+                message: String,
+                snapshot: RepairToolSnapshot,
+            },
+            Candidate {
+                manifest: Box<ToolManifest>,
+                snapshot: RepairToolSnapshot,
+            },
+        }
+        enum PreparedRepair {
+            Skip,
+            ManifestError(ManagedDependencyError, RepairToolSnapshot),
+            InvalidLock {
+                message: String,
+                snapshot: RepairToolSnapshot,
+            },
+            PreflightSkipped {
+                error: String,
+                snapshot: RepairToolSnapshot,
+            },
+            Prepared {
+                manifest: Box<ToolManifest>,
+                install: Result<
+                    Option<python_dependencies::InstalledPythonEnvironment>,
+                    ManagedDependencyError,
+                >,
+                snapshot: RepairToolSnapshot,
+            },
+        }
+
+        // Phase 1a (side-effect-free pre-pass): resolve each tool's trusted
+        // dependency manifest, capture provenance/manifest snapshots, and
+        // classify lock validity. Nothing here performs pip/wheel/mcp.json
+        // side effects, so the preflight below can run once before ANY
+        // preparation and a later failure can never drop an earlier prepared
+        // entry or an invalid-lock downgrade.
+        let mut screened: Vec<(String, ScreenedRepair)> = Vec::with_capacity(installed.len());
+        for tool_id in &installed {
+            let record_result = store::BundleStore::new().get(tool_id);
+            let provenance = repair_provenance_key(&record_result);
+            let manifest_result = match &record_result {
+                Ok(record) => self.trusted_dependency_manifest_with(
+                    tool_id,
+                    None,
+                    record.as_ref(),
+                    Some(&installed),
+                ),
+                Err(error) => Err(ManagedDependencyError::Untrusted(format!(
+                    "dependency provenance for '{tool_id}' is unavailable: {error}"
+                ))),
+            };
+            let snapshot = RepairToolSnapshot {
+                provenance,
+                manifest_state: repair_manifest_state_key(&manifest_result),
+            };
+            let manifest = match manifest_result {
+                Ok(Some(manifest)) => manifest,
+                Ok(None) => {
+                    screened.push((tool_id.clone(), ScreenedRepair::Skip));
+                    continue;
+                }
+                Err(error) => {
+                    screened.push((
+                        tool_id.clone(),
+                        ScreenedRepair::ManifestError(error, snapshot),
+                    ));
+                    continue;
+                }
+            };
+            if manifest.python_dependencies.is_none() || !manifest.servers.is_empty() {
+                screened.push((tool_id.clone(), ScreenedRepair::Skip));
+                continue;
+            }
+            match manifest
+                .python_dependencies
+                .as_ref()
+                .and_then(|lock| python_dependencies::validate_lock(lock).err())
+            {
+                Some(message) => {
+                    // Invalid trusted lock: deterministic Permanent verdict
+                    // with no side effects; Phase 2 downgrades it regardless of
+                    // the mcp.json preflight result.
+                    screened.push((
+                        tool_id.clone(),
+                        ScreenedRepair::InvalidLock { message, snapshot },
+                    ));
+                }
+                None => screened.push((
+                    tool_id.clone(),
+                    ScreenedRepair::Candidate {
+                        manifest: Box::new(manifest),
+                        snapshot,
+                    },
+                )),
+            }
+        }
+
+        // One side-effect-free mcp.json preflight before the first pip/wheel
+        // preparation: a corrupt/malformed file refuses the whole preparation
+        // round up front instead of stopping mid-loop (which used to skip
+        // earlier prepared entries silently and gate invalid-lock downgrades).
+        let has_candidates = screened
+            .iter()
+            .any(|(_, entry)| matches!(entry, ScreenedRepair::Candidate { .. }));
+        let preflight_error = if has_candidates {
+            connectors::preflight_mcp_json_for_reconcile().err()
+        } else {
+            None
+        };
+
+        // Phase 1b (outside the marketplace write transaction): prepare each
+        // valid candidate. The per-tool landing lease is held across the
+        // installed-membership re-check and dependency preparation, matching
+        // `install_inner`: a concurrent uninstall either wins the lease first
+        // (the re-check skips preparation with zero pip/wheel side effects) or
+        // waits until preparation finishes. The lease drops before the test
+        // pause so the anti-resurrection tests can uninstall during the pause.
+        let mut prepared: Vec<(String, PreparedRepair)> = Vec::with_capacity(screened.len());
+        for (tool_id, entry) in screened {
+            let entry = match entry {
+                ScreenedRepair::Skip => PreparedRepair::Skip,
+                ScreenedRepair::ManifestError(error, snapshot) => {
+                    PreparedRepair::ManifestError(error, snapshot)
+                }
+                ScreenedRepair::InvalidLock { message, snapshot } => {
+                    PreparedRepair::InvalidLock { message, snapshot }
+                }
+                ScreenedRepair::Candidate { manifest, snapshot } => {
+                    if let Some(error) = preflight_error.as_ref() {
+                        PreparedRepair::PreflightSkipped {
+                            error: error.clone(),
+                            snapshot,
+                        }
+                    } else {
+                        let preparation = (|| -> Option<
+                            Result<
+                                Option<python_dependencies::InstalledPythonEnvironment>,
+                                ManagedDependencyError,
+                            >,
+                        > {
+                            test_park_before_landing_lease(&tool_id);
+                            let lease_id = match landing_lease_key(&tool_id) {
+                                Ok(lease_id) => lease_id,
+                                Err(error) => {
+                                    return Some(Err(ManagedDependencyError::Transient(format!(
+                                        "repair landing lease for '{tool_id}' refused: {error}"
+                                    ))));
+                                }
+                            };
+                            let mut lease = match plugin_import::open_landing_lease(&lease_id) {
+                                Ok(lease) => lease,
+                                Err(error) => {
+                                    return Some(Err(ManagedDependencyError::Transient(format!(
+                                        "open the landing lease for {lease_id}: {error}"
+                                    ))));
+                                }
+                            };
+                            let _guard = match file_lock::lock_write_with_transient_retry!(&mut lease)
+                            {
+                                Ok(guard) => guard,
+                                Err(error) => {
+                                    return Some(Err(ManagedDependencyError::Transient(format!(
+                                        "lock the landing lease for {lease_id}: {error}"
+                                    ))));
+                                }
+                            };
+                            let current_installed = match self.try_installed_ids() {
+                                Ok(current) if current.iter().any(|id| id == &tool_id) => current,
+                                Ok(_) => return None,
+                                Err(error) => {
+                                    return Some(Err(ManagedDependencyError::Transient(format!(
+                                        "installed registry unavailable before preparing '{tool_id}': {error}"
+                                    ))));
+                                }
+                            };
+                            // The Phase-1a snapshot may be stale after waiting
+                            // on the lease: a peer Upload reinstall or a
+                            // manifest change can commit in between. Recompute
+                            // provenance and the trusted manifest under the
+                            // lease and skip preparation on any mismatch so a
+                            // stale Preset declaration (including the legacy
+                            // pip --user fallback) never runs.
+                            let record_result = store::BundleStore::new().get(&tool_id);
+                            if repair_provenance_key(&record_result) != snapshot.provenance {
+                                return None;
+                            }
+                            let manifest_result = match &record_result {
+                                Ok(record) => self.trusted_dependency_manifest_with(
+                                    &tool_id,
+                                    None,
+                                    record.as_ref(),
+                                    Some(&current_installed),
+                                ),
+                                Err(error) => Err(ManagedDependencyError::Untrusted(format!(
+                                    "dependency provenance for '{tool_id}' is unavailable: {error}"
+                                ))),
+                            };
+                            if repair_manifest_state_key(&manifest_result)
+                                != snapshot.manifest_state
+                            {
+                                return None;
+                            }
+                            let manifest_matches = match &manifest_result {
+                                Ok(Some(current_manifest)) => match (
+                                    serde_json::to_value(current_manifest),
+                                    serde_json::to_value(&*manifest),
+                                ) {
+                                    (Ok(current), Ok(expected)) => current == expected,
+                                    _ => false,
+                                },
+                                _ => false,
+                            };
+                            if !manifest_matches {
+                                return None;
+                            }
+                            Some(self.install_python_deps(&manifest, python_override, true))
+                        })();
+                        match preparation {
+                            Some(install) => {
+                                #[cfg(test)]
+                                pause_install_after_environment_for_test(&tool_id);
+                                PreparedRepair::Prepared {
+                                    manifest,
+                                    install,
+                                    snapshot,
+                                }
+                            }
+                            None => PreparedRepair::Skip,
+                        }
+                    }
+                }
+            };
+            prepared.push((tool_id, entry));
+        }
+
+        // Phase 2 (under the marketplace write transaction): apply the fast
+        // state transitions (downgrade, runtime patch, prune). The deferred
+        // companion sweeps are collected under the transaction and executed
+        // right after its guard drops (R4-1, review #1038 M3/M6 — same
+        // rationale as the uninstall path: the skill lane's uninstall parks
+        // on the per-id import lock before joining the market write lock, so
+        // it must never run under the transaction). An integrity `return`
+        // below drops the not-yet-run sweeps: their consent rows are kept
+        // (fail-closed), matching a crash between commit and sweep.
+        let (repair_errors, deferred_companion_sweeps) = {
+            let _write_txn = MarketplaceWriteTxn::begin()?;
+            let current_installed: std::collections::HashSet<String> = match self
+                .try_installed_ids_for_writer()
+            {
+                Ok(installed) => installed.into_iter().collect(),
+                Err(error) => {
+                    return Ok(vec![format!(
+                        "python dependency repair skipped: installed registry unavailable: {error}"
+                    )]);
+                }
+            };
+            let mut repair_errors = Vec::new();
+            let mut deferred_companion_sweeps = Vec::new();
+            for (tool_id, prepared_repair) in prepared {
+                let snapshot = match &prepared_repair {
+                    PreparedRepair::Skip => continue,
+                    PreparedRepair::ManifestError(_, snapshot)
+                    | PreparedRepair::InvalidLock { snapshot, .. }
+                    | PreparedRepair::PreflightSkipped { snapshot, .. }
+                    | PreparedRepair::Prepared { snapshot, .. } => snapshot,
+                };
+                if !self.repair_snapshot_still_valid(
+                    &tool_id,
+                    current_installed.contains(&tool_id),
+                    snapshot,
+                ) {
+                    continue;
+                }
+                match prepared_repair {
+                    PreparedRepair::Skip => continue,
+                    PreparedRepair::ManifestError(error, _) => match error {
+                        ManagedDependencyError::Permanent(message) => {
+                            self.downgrade_permanently_invalid_dependency(
+                                &tool_id,
+                                &message,
+                                &mut repair_errors,
+                                &mut deferred_companion_sweeps,
+                            )?;
+                        }
+                        error => {
+                            repair_errors.push(format!(
+                                "tool '{tool_id}' dependency repair skipped: {}",
+                                error.message()
+                            ));
+                        }
+                    },
+                    PreparedRepair::InvalidLock { message, .. } => {
+                        // Never gated on the mcp.json preflight: no preparation ran
+                        // for an invalid lock, and the deterministic Permanent
+                        // downgrade must still commit.
+                        self.downgrade_permanently_invalid_dependency(
+                            &tool_id,
+                            &message,
+                            &mut repair_errors,
+                            &mut deferred_companion_sweeps,
+                        )?;
+                    }
+                    PreparedRepair::PreflightSkipped { error, .. } => {
+                        repair_errors.push(format!(
+                            "tool '{tool_id}' dependency repair skipped before dependency preparation: {error}"
+                        ));
+                    }
+                    PreparedRepair::Prepared {
+                        manifest, install, ..
+                    } => {
+                        let repair: Result<(), ManagedDependencyError> = (|| {
+                            let environment = install?;
+                            let Some(environment) = environment else {
+                                return Ok(());
+                            };
+                            if !environment.site_packages.exists() {
+                                return Err(ManagedDependencyError::Transient(format!(
+                                    "prepared Python environment for '{tool_id}' is missing after dependency preparation"
+                                )));
+                            }
+                            connectors::load_mcp_json_for_reconcile()
+                                .map_err(ManagedDependencyError::Transient)?;
+                            mcp_catalog::ensure_package_released(&tool_id)
+                                .map_err(ManagedDependencyError::Transient)?;
+                            let server_dir = mcp_catalog::package_mcp_dir(&tool_id);
+                            let transaction =
+                                MarketplaceStateTransaction::begin(&self.installed_file)
+                                    .map_err(ManagedDependencyError::Integrity)?;
+                            let result = self.patch_managed_python_runtime(
+                                &manifest,
+                                &server_dir,
+                                &environment,
+                            );
+                            match result {
+                                Ok(()) => transaction
+                                    .commit()
+                                    .map_err(ManagedDependencyError::Integrity),
+                                Err(error) => {
+                                    transaction.rollback().map_err(|rollback| {
+                                        ManagedDependencyError::Integrity(format!(
+                                            "{error}; marketplace state rollback failed: {rollback}"
+                                        ))
+                                    })?;
+                                    Err(ManagedDependencyError::Transient(error))
+                                }
+                            }
+                        })(
+                        );
+
+                        if let Err(error) = repair {
+                            match error {
+                                ManagedDependencyError::Transient(message)
+                                | ManagedDependencyError::Untrusted(message) => {
+                                    repair_errors.push(format!(
+                                        "tool '{tool_id}' dependency repair will retry: {message}"
+                                    ));
+                                }
+                                ManagedDependencyError::Permanent(message) => {
+                                    self.downgrade_permanently_invalid_dependency(
+                                        &tool_id,
+                                        &message,
+                                        &mut repair_errors,
+                                        &mut deferred_companion_sweeps,
+                                    )?;
+                                }
+                                ManagedDependencyError::Integrity(message) => {
+                                    return Err(format!(
+                                        "tool '{tool_id}' dependency repair integrity failure: {message}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Once repair/downgrade persistent state is committed, physically removing unreferenced caches is retryable maintenance.
+            // Orphan processes, antivirus, or indexers can briefly hold .pyd files on Windows; that must never block assistant startup.
+            // Skip cleanup while transient failures exist: this round's active lock set may have shifted with a catalog upgrade while existing
+            // mcp.json entries still target the old environment — pruning then would turn working tools permanently broken (review 2026-08-28).
+            // (The prune stays inside the transaction — its registry read is
+            // the writer variant; the deferred sweeps below only touch skill
+            // dirs and consent rows.)
+            if repair_errors.is_empty() {
+                if let Err(error) = self.prune_from_committed_state() {
+                    log::warn!(
+                        "[marketplace] prune Python dependencies after repair failed: {error}"
+                    );
+                }
+            } else {
+                log::warn!(
+                    "[marketplace] {} python tool(s) await dependency repair retry; environment prune deferred to a clean startup",
+                    repair_errors.len()
+                );
+            }
+            (repair_errors, deferred_companion_sweeps)
+        };
+        self.teardown_deferred_companion_skills(deferred_companion_sweeps);
+        Ok(repair_errors)
     }
 
     /// Startup reconciliation between the installed registry (`installed.json`) and the
@@ -2806,6 +3558,7 @@ impl<S: CredentialStore> MarketplaceManager<S> {
             user_config,
             store::BundleSource::Preset,
             Some(python_command),
+            false,
         )
     }
 
@@ -2826,8 +3579,23 @@ impl<S: CredentialStore> MarketplaceManager<S> {
     /// is the wrong read here; the writer variant fails loudly and the caller
     /// skips the deletion pass.
     pub fn unavailable_companion_skills(&self) -> Result<Vec<String>, String> {
-        let installed: std::collections::HashSet<String> =
-            self.try_installed_ids_for_writer()?.into_iter().collect();
+        self.unavailable_companion_skills_with_installed(self.try_installed_ids_for_writer())
+    }
+
+    /// [`Self::unavailable_companion_skills`] for callers OUTSIDE the market
+    /// write transaction (the deferred companion sweep): the same computation
+    /// through the read-only registry variant — the writer variant's
+    /// corrupt-recovery persistence is only legal while
+    /// MARKETPLACE_TRANSACTION_LOCK is held.
+    fn unavailable_companion_skills_without_market_txn(&self) -> Result<Vec<String>, String> {
+        self.unavailable_companion_skills_with_installed(self.try_installed_ids())
+    }
+
+    fn unavailable_companion_skills_with_installed(
+        &self,
+        installed: Result<Vec<String>, String>,
+    ) -> Result<Vec<String>, String> {
+        let installed: std::collections::HashSet<String> = installed?.into_iter().collect();
         let mut declared = std::collections::HashSet::new();
         let mut active = std::collections::HashSet::new();
         for manifest in self.available_tools() {
@@ -2896,9 +3664,35 @@ impl<S: CredentialStore> MarketplaceManager<S> {
         Ok(None)
     }
 
+    /// Under the commit write transaction, verify the tool is still installed
+    /// with the exact Phase-1 Preset provenance record and trusted manifest.
+    /// ABA swaps (uninstall + Upload landing or Preset reinstall), `installed_at`
+    /// or fingerprint changes, and manifest changes all fail closed by skipping.
+    fn repair_snapshot_still_valid(
+        &self,
+        tool_id: &str,
+        is_currently_installed: bool,
+        snapshot: &RepairToolSnapshot,
+    ) -> bool {
+        if !is_currently_installed {
+            return false;
+        }
+        let current_provenance = store::BundleStore::new().get(tool_id);
+        if repair_provenance_key(&current_provenance) != snapshot.provenance {
+            return false;
+        }
+        let current_manifest = self.trusted_dependency_manifest(tool_id, None);
+        repair_manifest_state_key(&current_manifest) == snapshot.manifest_state
+    }
+
     /// Initial preset installation is anchored directly by the embedded catalog because its
     /// mirror record does not exist yet. Every later installed-state operation additionally
     /// requires an intact Preset mirror and fails closed for Upload or unknown provenance.
+    ///
+    /// Uses the read-only installed registry snapshot (`try_installed_ids`) when the
+    /// provenance record is absent: this preflight runs BEFORE `MarketplaceWriteTxn`
+    /// is acquired so dependency resolution can stay outside the global write lock;
+    /// corrupt-registry persistence remains owned by the transaction-holding writer.
     fn trusted_dependency_manifest(
         &self,
         tool_id: &str,
@@ -2909,7 +3703,23 @@ impl<S: CredentialStore> MarketplaceManager<S> {
                 "dependency provenance for '{tool_id}' is unavailable: {error}"
             ))
         })?;
-        self.trusted_dependency_manifest_with(tool_id, install_source, record.as_ref(), None)
+        if record.is_some() {
+            return self.trusted_dependency_manifest_with(
+                tool_id,
+                install_source,
+                record.as_ref(),
+                None,
+            );
+        }
+        let installed = self
+            .try_installed_ids()
+            .map_err(ManagedDependencyError::Integrity)?;
+        self.trusted_dependency_manifest_with(
+            tool_id,
+            install_source,
+            None,
+            Some(installed.as_slice()),
+        )
     }
 
     /// [`Self::trusted_dependency_manifest`] with the provenance record and
@@ -3148,7 +3958,7 @@ pub(crate) mod tests {
     /// this pin guards the Drop half of that contract.)
     #[test]
     fn write_transaction_drops_the_market_lock_last() {
-        let source = include_str!("mod.rs");
+        let source = include_str!("mod.rs").replace("\r\n", "\n");
         let struct_start = source
             .find("struct MarketplaceWriteTxn {")
             .expect("MarketplaceWriteTxn struct must exist");
@@ -3196,18 +4006,24 @@ pub(crate) mod tests {
                 .unwrap();
 
             // Phase 1: broken store -> skill uninstall aborts fail-closed ->
-            // the deny entry must survive.
+            // the deny entry must survive. (The deferred-sweep split: the
+            // strip's `unavailable` read only touches installed.json, so it
+            // succeeds despite the broken store and the sweep IS returned;
+            // the deferred teardown then runs and its
+            // SkillMarketplaceManager::uninstall aborts fail-closed inside
+            // uninstall_locked's bundles.json store read.)
             let store_path = paths::pinvou3_home()
                 .join("marketplace")
                 .join("bundles.json");
             std::fs::create_dir_all(&store_path).unwrap();
             let mgr = MarketplaceManager::with_store(MemoryCredentialStore::default());
-            mgr.strip_uninstalled_scope_state(
+            let deferred = mgr.strip_uninstalled_scope_state(
                 "tencent-docs",
                 false,
                 &[("tencent-docs-skill".to_string(), "tencent-docs".to_string())],
                 false,
             );
+            mgr.teardown_deferred_companion_skills(deferred.into_iter().collect());
             assert!(
                 load_disabled_bundles_for(ConnectorScope::Plain)
                     .contains(&"tencent-docs-skill".to_string()),
@@ -3217,18 +4033,291 @@ pub(crate) mod tests {
             // Phase 2: store readable again -> teardown succeeds -> the entry
             // is removed with the skill actually gone.
             std::fs::remove_dir_all(&store_path).unwrap();
-            mgr.strip_uninstalled_scope_state(
+            let deferred = mgr.strip_uninstalled_scope_state(
                 "tencent-docs",
                 false,
                 &[("tencent-docs-skill".to_string(), "tencent-docs".to_string())],
                 false,
             );
+            mgr.teardown_deferred_companion_skills(deferred.into_iter().collect());
             assert!(
                 !load_disabled_bundles_for(ConnectorScope::Plain)
                     .contains(&"tencent-docs-skill".to_string()),
                 "a successful companion uninstall removes the deny entry as before"
             );
         });
+    }
+
+    /// R4-1 ABBA regression (review #1038 M3/M6, P2). The deferred companion
+    /// sweep must park on the per-id `import_lock` with NO market write
+    /// transaction held: pre-fix, the in-transaction strip called
+    /// `SkillMarketplaceManager::uninstall` while holding
+    /// `LOCK_SECTION` + `MARKETPLACE_TRANSACTION_LOCK` (held by
+    /// `MarketplaceWriteTxn` across the whole strip), so a standalone skill
+    /// install/zip-import/display-edit of the same companion id — which takes
+    /// `import_lock(X)` first and then queues on `LOCK_SECTION`
+    /// (plugin_import.rs) — deadlocked both sides with zero timeouts. Three
+    /// shipped catalog tools declare companion skills and the skill lane
+    /// takes no landing lease, so the pairing is reachable in production.
+    ///
+    /// Bounded on purpose: pre-fix this test FAILS at the market-lock probe
+    /// after ~5s (the probe's `MarketplaceWriteTxn::begin()` cannot complete
+    /// within its 3s bound because the parked uninstaller holds the locks);
+    /// it does NOT hang CI — every wait is `recv_timeout`, all workers are
+    /// joined before the verdict, and the fixture releases the import lock so
+    /// the parked uninstaller always finishes. Post-fix the probe acquires
+    /// immediately while the sweep waits on the import lock, and everything
+    /// completes once the fixture releases it.
+    #[test]
+    fn companion_sweep_parks_on_the_import_lock_without_holding_the_market_lock() {
+        use crate::features::marketplace::ConnectorScope;
+        use crate::features::marketplace::scope::{
+            load_disabled_bundles_for, save_disabled_bundles_for,
+        };
+        with_temp_home(|| {
+            write_tool_manifest_fixture(
+                "abba-tool",
+                "AbbaTool",
+                r#""mcp_tools":[],"command":"python","args":["server.py"],
+                    "companion_skills":["abba-comp"]"#,
+            );
+            let skill_dir =
+                crate::platform::paths::bundles_root().join("abba-tool/skills/abba-comp");
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(skill_dir.join("SKILL.md"), "---\nname: abba-comp\n---\n").unwrap();
+            store::plant_installed_record("abba-tool", store::BundleSource::Preset);
+            write_installed_ids(&["abba-tool".to_string()]);
+            save_disabled_bundles_for(
+                ConnectorScope::Plain,
+                &["abba-tool".to_string(), "abba-comp".to_string()],
+            )
+            .unwrap();
+
+            // The peer skill-lane writer's shape: hold the companion id's
+            // per-id import lock (the lock a standalone skill install of
+            // `abba-comp` holds while it queues on the market write lock).
+            let import_lock = plugin_import::import_lock_for("abba-comp");
+            let import_guard = import_lock.lock().unwrap_or_else(|p| p.into_inner());
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let mgr = MarketplaceManager::with_store(MemoryCredentialStore::default());
+                let result = mgr.uninstall("abba-tool");
+                let _ = tx.send(result);
+            });
+            // Both pre-fix and post-fix the uninstaller must be parked here
+            // (pre-fix: inside the in-transaction strip; post-fix: in the
+            // deferred sweep) — the park itself proves the sweep reaches the
+            // companion teardown.
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_secs(2)).is_err(),
+                "the uninstall must block while the fixture holds the companion import lock"
+            );
+
+            // The discriminator: a bounded market write transaction
+            // acquisition while the uninstaller is parked. Pre-fix the parked
+            // uninstaller holds the transaction + section locks through the
+            // strip, so this times out (the ABBA evidence); post-fix the
+            // parked sweep holds no market lock and the probe acquires at
+            // once. The probe drops its guard inside the closure before
+            // sending, so it never holds the transaction across the wait.
+            let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+            let probe = std::thread::spawn(move || {
+                let acquired = MarketplaceWriteTxn::begin().is_ok();
+                let _ = probe_tx.send(acquired);
+            });
+            let market_lock_acquirable = probe_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap_or_else(|_| {
+                    // Pre-fix this is the ABBA: record it, clean up, and fail
+                    // with the verdict below so the test never hangs CI.
+                    false
+                });
+
+            // Cleanup FIRST (release the import lock so the parked uninstaller
+            // — and, pre-fix, the blocked probe — can finish), then join every
+            // worker, and only then render the verdict.
+            drop(import_guard);
+            let removed = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the uninstall completes once the companion import lock is released")
+                .expect("the uninstall succeeds after waiting out the peer skill lane");
+            worker.join().expect("uninstall worker should finish");
+            probe.join().expect("market-lock probe should finish");
+            assert!(
+                market_lock_acquirable,
+                "pre-fix ABBA evidence: the market write transaction stayed \
+                 locked for the whole 3s probe while the uninstaller parked on \
+                 the companion import lock — the sweep ran under the \
+                 transaction (R4-1); post-fix the parked sweep must hold no \
+                 market lock"
+            );
+            assert!(
+                removed,
+                "the uninstall must remove the tool's install record"
+            );
+            assert!(
+                !skill_dir.exists(),
+                "the deferred sweep must physically tear the companion skill down"
+            );
+            let disabled = load_disabled_bundles_for(ConnectorScope::Plain);
+            assert!(
+                !disabled.contains(&"abba-comp".to_string()),
+                "the successful companion uninstall strips its deny entry"
+            );
+            assert!(
+                !disabled.contains(&"abba-tool".to_string()),
+                "the tool's own row is stripped by the in-transaction strip"
+            );
+        });
+    }
+
+    /// The deferred sweep's fresh claimant re-check: a companion whose
+    /// claimant re-appeared between the in-transaction candidate snapshot and
+    /// the sweep (another tool that declares the same id was installed once
+    /// the transaction dropped) must be KEPT — its directories and its
+    /// consent rows belong to the live claimant now. Direct `Vec` input keeps
+    /// this deterministic (no mid-uninstall interleaving to arrange).
+    #[test]
+    fn deferred_companion_sweep_keeps_a_companion_that_gained_a_live_claimant() {
+        use crate::features::marketplace::ConnectorScope;
+        use crate::features::marketplace::scope::{
+            load_disabled_bundles_for, save_disabled_bundles_for,
+        };
+        with_temp_home(|| {
+            write_tool_manifest_fixture(
+                "sweep-claimant",
+                "SweepClaimant",
+                r#""mcp_tools":[],"command":"python","args":["server.py"],
+                    "companion_skills":["shared-comp"]"#,
+            );
+            let skill_dir =
+                crate::platform::paths::bundles_root().join("sweep-claimant/skills/shared-comp");
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(skill_dir.join("SKILL.md"), "---\nname: shared-comp\n---\n").unwrap();
+            store::plant_installed_record("sweep-claimant", store::BundleSource::Preset);
+            write_installed_ids(&["sweep-claimant".to_string()]);
+            save_disabled_bundles_for(ConnectorScope::Plain, &["shared-comp".to_string()]).unwrap();
+
+            // The sweep a `sweep-gone` uninstall would have returned while its
+            // claim was still alive: by now `sweep-gone` is uninstalled, but
+            // `sweep-claimant` (installed) declares the same companion id, so
+            // the fresh re-check must see it as available and skip it.
+            let mgr = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            mgr.teardown_deferred_companion_skills(vec![DeferredCompanionTeardown {
+                tool_id: "sweep-gone".to_string(),
+                companions: vec![("shared-comp".to_string(), "sweep-gone".to_string())],
+            }]);
+
+            assert!(
+                skill_dir.exists(),
+                "a companion with a live claimant must not be torn down by a stale sweep"
+            );
+            // The loader folds the row onto the live claimant at read time,
+            // so the kept row may surface under either the raw skill id or
+            // its normalized owner id — either form still gates the skill.
+            let disabled = load_disabled_bundles_for(ConnectorScope::Plain);
+            let owner = crate::features::marketplace::scope::resolve_pack_owner_id("shared-comp");
+            assert!(
+                disabled.contains(&"shared-comp".to_string()) || disabled.contains(&owner),
+                "a skipped companion keeps its consent rows (fail-closed for the live claimant); \
+                 rows: {disabled:?}, owner: {owner}"
+            );
+        });
+    }
+
+    /// R4-1 ordering pin (source-shape, same style as
+    /// `write_transaction_drops_the_market_lock_last`): the companion sweep
+    /// must live OUTSIDE the market write transaction on both paths — the
+    /// uninstall entry runs it after the registration function (which owns
+    /// the transaction) returns, and neither the strip nor the repair
+    /// downgrade may call the skill lane under the transaction. A refactor
+    /// that moves the sweep back inside the transaction scope re-opens the
+    /// confirmed LOCK_SECTION↔import_lock ABBA with clean tests.
+    #[test]
+    fn companion_sweep_runs_outside_the_market_write_transaction() {
+        let source = include_str!("mod.rs").replace("\r\n", "\n");
+        let production = &source[..source
+            .find("#[cfg(test)]\n// Tests borrow platform::paths::tests::ENV_LOCK")
+            .expect("production/test split marker must exist")];
+        let compact =
+            |text: &str| -> String { text.chars().filter(|ch| !ch.is_whitespace()).collect() };
+        let window = |start_marker: &str, end_marker: &str| -> String {
+            let start = production
+                .find(start_marker)
+                .unwrap_or_else(|| panic!("{start_marker} must exist"));
+            let end = production[start..]
+                .find(end_marker)
+                .map(|offset| start + offset)
+                .unwrap_or_else(|| panic!("{end_marker} must follow {start_marker}"));
+            compact(&production[start..end])
+        };
+
+        // The strip itself must not take the per-id import locks: no
+        // skill-lane uninstall call inside `strip_uninstalled_scope_state`.
+        // (End marker is the sweep fn that follows it; using
+        // strip_companion_rows would swallow the sweep — which legitimately
+        // calls the skill lane — into the window.)
+        let strip_window = window(
+            "fn strip_uninstalled_scope_state(",
+            "fn teardown_deferred_companion_skills(",
+        );
+        assert!(
+            !strip_window.contains("SkillMarketplaceManager::new().uninstall("),
+            "strip_uninstalled_scope_state must not call the skill lane under \
+             the write transaction (R4-1); the physical sweep is deferred"
+        );
+
+        // Uninstall path: the transaction lives in the registration function;
+        // the sweep runs in the entry AFTER it returns.
+        let entry_window = window(
+            "fn uninstall_leased_with_upload_preflight<",
+            "fn uninstall_registration_under_write_txn<",
+        );
+        assert!(
+            entry_window.contains("self.teardown_deferred_companion_skills(")
+                && !entry_window.contains("MarketplaceWriteTxn::begin()"),
+            "the uninstall entry must run the companion sweep with no write \
+             transaction of its own (the registration function owns the \
+             transaction and returns before the sweep)"
+        );
+        let registration_window = window(
+            "fn uninstall_registration_under_write_txn<",
+            "fn active_python_locks_from_committed_state(",
+        );
+        assert!(
+            registration_window.contains("MarketplaceWriteTxn::begin()?")
+                && registration_window.contains("self.strip_uninstalled_scope_state(")
+                && !registration_window.contains("self.teardown_deferred_companion_skills("),
+            "the registration function must hold the transaction across the \
+             row strip and NOT run the companion sweep under it"
+        );
+
+        // Repair path: the sweeps are collected under the Phase-2 transaction
+        // and executed after its scope closes (after the last begin()).
+        let repair_window = window(
+            "fn repair_installed_python_tools_inner(",
+            "pub fn reconcile_installed_mcp_entries(",
+        );
+        let last_txn = repair_window
+            .rfind("MarketplaceWriteTxn::begin()?")
+            .expect("repair Phase 2 must acquire the write transaction");
+        let sweep_at = repair_window
+            .find("self.teardown_deferred_companion_skills(")
+            .expect("repair must run the deferred companion sweeps");
+        assert!(
+            last_txn < sweep_at,
+            "repair must run the companion sweeps only after its Phase-2 \
+             write transaction scope closes"
+        );
+        assert_eq!(
+            repair_window
+                .matches("&mutdeferred_companion_sweeps")
+                .count(),
+            3,
+            "every repair downgrade call site must thread the sweeps out to \
+             the post-transaction runner, not run them in place"
+        );
     }
 
     /// Shared body of the two temp-home harnesses (`with_temp_home` /
@@ -5814,6 +6903,96 @@ pub(crate) mod tests {
         }
     }
 
+    static LEASE_PARK_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
+    struct LandingLeaseParkReset {
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Drop for LandingLeaseParkReset {
+        fn drop(&mut self) {
+            *LANDING_LEASE_PARK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            let _ = self.release.send(());
+        }
+    }
+
+    /// Deterministic lease-race handshake: waits until the worker reaches
+    /// `test_park_before_landing_lease` (after its pre-check/pre-pass) before
+    /// the test mutates state and releases the held lease.
+    struct LandingLeasePark {
+        reached: std::sync::mpsc::Receiver<String>,
+        reset: Option<LandingLeaseParkReset>,
+    }
+
+    impl LandingLeasePark {
+        fn arm(tool_id: &str) -> Self {
+            let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *LANDING_LEASE_PARK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((tool_id.to_string(), reached_tx, release_rx));
+            Self {
+                reached: reached_rx,
+                reset: Some(LandingLeaseParkReset {
+                    release: release_tx,
+                }),
+            }
+        }
+
+        fn wait_reached(&self) -> String {
+            self.reached
+                .recv_timeout(Duration::from_secs(10))
+                .expect("worker must reach the landing-lease handshake")
+        }
+
+        fn release(mut self) {
+            drop(self.reset.take());
+        }
+    }
+
+    fn write_pip_fallback_python_tool(tool_id: &str, python_version: &str) {
+        let manifest = serde_json::json!({
+            "id": tool_id,
+            "name": tool_id,
+            "description": "fixture",
+            "version": "1.0.0",
+            "icon": "fixture",
+            "category": "fixture",
+            "mcp_tools": [format!("mcp_{tool_id}_run")],
+            "command": "python",
+            "args": ["server.py"],
+            "pip_dependencies": ["pinvou3-test-only-dependency"],
+            "python_dependencies": {
+                "schema_version": 1,
+                "targets": [{
+                    "platform": "plan9-x64",
+                    "python": python_version,
+                    "imports": ["fallback_fixture"],
+                    "wheels": [{
+                        "name": "fallback-fixture",
+                        "version": "1.0.0",
+                        "filename": "fallback_fixture-1.0.0-py3-none-any.whl",
+                        "url": "https://files.pythonhosted.org/packages/fallback_fixture-1.0.0-py3-none-any.whl",
+                        "sha256": "0".repeat(64)
+                    }]
+                }]
+            }
+        });
+        let manifest = serde_json::to_string_pretty(&manifest).unwrap();
+        write_tool_manifest(tool_id, &manifest);
+        MarketplaceManager::<MemoryCredentialStore>::trust_dependency_manifest_for_test(
+            serde_json::from_str(&manifest).unwrap(),
+        );
+        std::fs::write(
+            mcp_catalog::package_mcp_dir(tool_id).join("server.py"),
+            "print('pip fallback fixture')\n",
+        )
+        .unwrap();
+    }
+
     fn write_legacy_python_state(tool_id: &str) {
         write_installed_ids(&[tool_id.to_string()]);
         store::plant_installed_record(tool_id, store::BundleSource::Preset);
@@ -6074,7 +7253,7 @@ pub(crate) mod tests {
             // 无主孤儿环境：活跃锁集合不含它，只有干净启动的 prune 才允许清掉。
             let stale_env = python_dependencies::environments_root_for_test().join("a".repeat(64));
             std::fs::create_dir_all(&stale_env).unwrap();
-            python_dependencies::fail_next_download_for_test();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
 
             let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
             let errors = manager
@@ -6102,7 +7281,7 @@ pub(crate) mod tests {
             );
 
             // 冷却期内不再触达下载器，只上报延期；下个冷却窗口外的启动重试。
-            python_dependencies::fail_next_download_for_test();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
             let deferred = manager
                 .repair_installed_python_tools_with_python(&python)
                 .unwrap();
@@ -6522,7 +7701,7 @@ pub(crate) mod tests {
                 &version,
                 false,
             );
-            python_dependencies::fail_next_download_for_test();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
             let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
             manager
                 .install_upload(
@@ -6720,7 +7899,7 @@ pub(crate) mod tests {
         with_temp_home(|| {
             let (python, version) = test_python();
             write_locked_python_tool("trusted-upload-lock", "trusted_upload_fixture", &version);
-            python_dependencies::fail_next_download_for_test();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
             let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
             manager
                 .install_upload(
@@ -6765,7 +7944,7 @@ pub(crate) mod tests {
             store::BundleStore::new().remove("missing-mirror").unwrap();
             let installed_before = manager_installed_bytes();
             let mcp_before = std::fs::read(paths::mcp_config_path()).unwrap();
-            python_dependencies::fail_next_download_for_test();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
 
             let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
             let errors = manager
@@ -6789,7 +7968,7 @@ pub(crate) mod tests {
             std::fs::write(store::BundleStore::new().file_path(), b"{not-json").unwrap();
             let installed_before = manager_installed_bytes();
             let mcp_before = std::fs::read(paths::mcp_config_path()).unwrap();
-            python_dependencies::fail_next_download_for_test();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
 
             let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
             let errors = manager
@@ -6908,6 +8087,9 @@ pub(crate) mod tests {
     #[test]
     fn concurrent_uninstall_reloads_liveness_after_install_commit() {
         with_temp_home(|| {
+            let _pause_serial = INSTALL_PAUSE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let (python, version) = test_python();
             write_locked_python_tool("old-doc", "old_fixture", &version);
             write_locked_python_tool("new-doc", "new_fixture", &version);
@@ -6919,35 +8101,41 @@ pub(crate) mod tests {
                 PathBuf::from(old_mcp["servers"]["old-doc"]["args"][4].as_str().unwrap());
             assert!(old_environment.is_dir());
 
-            let entered = Arc::new(std::sync::Barrier::new(2));
-            let release = Arc::new(std::sync::Barrier::new(2));
-            *INSTALL_PAUSE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(InstallPause {
-                entered: Arc::clone(&entered),
-                release: Arc::clone(&release),
-            });
+            let (pause, entered_rx) = InstallPause::new();
+            pause.arm();
+            let _clear_pause = ClearInstallPause;
 
             let install_python = python.clone();
+            let (install_tx, install_rx) = std::sync::mpsc::channel();
             let install = std::thread::spawn(move || {
-                MarketplaceManager::with_store(MemoryCredentialStore::default())
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
                     .install_with_python(
                         "new-doc",
                         &std::collections::HashMap::new(),
                         &install_python,
-                    )
+                    );
+                let _ = install_tx.send(result);
             });
-            entered.wait();
-            let uninstall = std::thread::spawn(|| {
-                MarketplaceManager::with_store(MemoryCredentialStore::default())
-                    .uninstall("old-doc")
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("install must reach the post-preparation pause");
+            let (uninstall_tx, uninstall_rx) = std::sync::mpsc::channel();
+            let uninstall = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .uninstall("old-doc");
+                let _ = uninstall_tx.send(result);
             });
-            release.wait();
-            install.join().unwrap().unwrap();
-            uninstall.join().unwrap().unwrap();
-            *INSTALL_PAUSE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            pause.release();
+            install_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("install must finish after the pause is released")
+                .unwrap();
+            uninstall_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("uninstall must finish after the pause is released")
+                .unwrap();
+            install.join().unwrap();
+            uninstall.join().unwrap();
 
             let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
             assert_eq!(manager.installed_ids(), vec!["new-doc".to_string()]);
@@ -6968,6 +8156,1090 @@ pub(crate) mod tests {
             assert!(
                 new_environment.is_dir(),
                 "the concurrently installed environment must remain live"
+            );
+        });
+    }
+
+    struct ClearInstallPause;
+    impl Drop for ClearInstallPause {
+        fn drop(&mut self) {
+            let pause = INSTALL_PAUSE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(pause) = pause {
+                pause.release();
+            }
+        }
+    }
+
+    /// Dependency preparation must run outside `MarketplaceWriteTxn`: while the
+    /// install thread is paused in the preparation phase, a peer marketplace
+    /// writer must be able to commit instead of queueing behind a wedged
+    /// network download. The pending environment reservation then keeps the
+    /// prepared environment alive through the peer's prune.
+    #[test]
+    fn dependency_preparation_runs_outside_the_marketplace_write_lock() {
+        with_temp_home(|| {
+            let _pause_serial = INSTALL_PAUSE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (python, version) = test_python();
+            write_locked_python_tool("lock-free-install", "lock_free_fixture", &version);
+            write_tool_manifest_fixture(
+                "lock-free-peer",
+                "Peer",
+                r#""mcp_tools":[],"command":"node","args":["server.js"]"#,
+            );
+            let (pause, entered_rx) = InstallPause::new();
+            pause.arm();
+            let _clear_pause = ClearInstallPause;
+
+            let install_python = python.clone();
+            let (install_tx, install_rx) = std::sync::mpsc::channel();
+            let install = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .install_with_python(
+                        "lock-free-install",
+                        &std::collections::HashMap::new(),
+                        &install_python,
+                    );
+                let _ = install_tx.send(result);
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("install must reach the dependency-preparation pause");
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let peer = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .install("lock-free-peer", &std::collections::HashMap::new());
+                let _ = tx.send(result);
+            });
+            let peer_before_release = rx.recv_timeout(std::time::Duration::from_secs(15));
+            let peer_completed_before_release = peer_before_release.is_ok();
+            pause.release();
+            let install_result = install_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("install must finish after the pause is released");
+            install.join().unwrap();
+            let peer_result = match peer_before_release {
+                Ok(result) => result,
+                Err(_) => rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("peer install must finish after the pause is released"),
+            };
+            peer.join().unwrap();
+            assert!(
+                peer_completed_before_release,
+                "a peer marketplace writer must complete while dependency preparation is paused; \
+                 the global marketplace write lock is still held during preparation"
+            );
+            peer_result.unwrap();
+            install_result.unwrap();
+            assert!(
+                read_mcp_json()["servers"]
+                    .get("lock-free-install")
+                    .is_some()
+            );
+        });
+    }
+
+    /// An install paused after Python dependency preparation must still hold
+    /// the per-tool cross-process landing lease, so a concurrent uninstall of
+    /// the same id blocks on the lease until the install commits, then removes
+    /// the committed install and wins the final state.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn install_holds_landing_lease_across_prep_and_orders_uninstall() {
+        with_temp_home(|| {
+            let _pause_serial = INSTALL_PAUSE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (python, version) = test_python();
+            let tool_id = "install-lease-order";
+            write_locked_python_tool(tool_id, "install_lease_fixture", &version);
+            let lease_key =
+                landing_lease_key(tool_id).expect("fixture tool id must have a valid lease key");
+
+            let (pause, entered_rx) = InstallPause::new();
+            pause.arm();
+            let _clear_pause = ClearInstallPause;
+
+            let install_python = python.clone();
+            let (install_tx, install_rx) = std::sync::mpsc::channel();
+            let install = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .install_with_python(
+                        tool_id,
+                        &std::collections::HashMap::new(),
+                        &install_python,
+                    );
+                let _ = install_tx.send(result);
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("install must reach the dependency-preparation pause");
+
+            // The lease is an flock on a fresh open description (fd-lock), so a
+            // second open in this process contends the same way another process
+            // would. try_write is non-blocking and the probe fd drops at once.
+            let lease_held_during_prep = {
+                let mut probe = plugin_import::open_landing_lease(&lease_key)
+                    .expect("fixture: probe landing lease must open");
+                matches!(
+                    probe.try_write(),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                )
+            };
+
+            let (uninstall_tx, uninstall_rx) = std::sync::mpsc::channel();
+            let uninstall_tool = tool_id;
+            let uninstall = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .uninstall(uninstall_tool);
+                let _ = uninstall_tx.send(result);
+            });
+            let uninstall_before_release =
+                uninstall_rx.recv_timeout(std::time::Duration::from_millis(300));
+            let uninstall_completed_before_release = uninstall_before_release.is_ok();
+
+            // Disarm before releasing so no later preparation can pause, then
+            // collect and join both workers before asserting so a regressed
+            // ordering fails cleanly without leaving blocked worker threads.
+            *INSTALL_PAUSE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            pause.release();
+
+            let install_result = install_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("install must finish after the pause is released");
+            install.join().expect("install thread must join");
+            let uninstall_result = match uninstall_before_release {
+                Ok(result) => result,
+                Err(_) => uninstall_rx
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .expect("uninstall must finish after the lease is released"),
+            };
+            uninstall.join().expect("uninstall thread must join");
+
+            assert!(
+                lease_held_during_prep,
+                "install must hold the landing lease while dependency preparation is paused"
+            );
+            assert!(
+                !uninstall_completed_before_release,
+                "uninstall must wait on the landing lease held by the paused install"
+            );
+            install_result.expect("install must succeed");
+            assert!(
+                uninstall_result.expect("uninstall must succeed"),
+                "uninstall after the install commit must remove the install record"
+            );
+            let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            assert!(
+                !manager.installed_ids().contains(&tool_id.to_string()),
+                "the uninstall serialized after install must win the final installed state"
+            );
+            assert!(
+                read_mcp_json()["servers"].get(tool_id).is_none(),
+                "the uninstall serialized after install must remove the mcp.json entry"
+            );
+        });
+    }
+
+    /// P1-1 regression: a disk-manifest install resolves the manifest AFTER
+    /// acquiring the landing lease. A peer holding the lease can replace the
+    /// manifest before install proceeds; install must commit the fresh content.
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn install_resolves_disk_manifest_under_the_landing_lease() {
+        with_temp_home(|| {
+            let tool_id = "disk-manifest-fresh";
+            write_tool_manifest_fixture(
+                tool_id,
+                "Disk Fresh",
+                r#""mcp_tools":[],"command":"node","args":["v1.js"]"#,
+            );
+            let lease_key =
+                landing_lease_key(tool_id).expect("fixture tool id must have a valid lease key");
+            let mut lease =
+                plugin_import::open_landing_lease(&lease_key).expect("open fixture landing lease");
+            let guard = lease.write().expect("test holds the landing lease");
+            let _park_serial = LEASE_PARK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let park = LandingLeasePark::arm(tool_id);
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let installer = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .install(tool_id, &std::collections::HashMap::new());
+                let _ = result_tx.send(result);
+            });
+            assert_eq!(
+                park.wait_reached(),
+                tool_id,
+                "install must reach the lease wait after its material pre-check"
+            );
+            write_tool_manifest_fixture(
+                tool_id,
+                "Disk Fresh",
+                r#""mcp_tools":[],"command":"node","args":["v2.js"]"#,
+            );
+            drop(guard);
+            drop(lease);
+            park.release();
+            installer.join().expect("installer thread must join");
+            result_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("install must finish after the lease releases")
+                .expect("install must succeed");
+            let mcp = read_mcp_json();
+            let entry = &mcp["servers"][tool_id];
+            assert_eq!(
+                entry["args"][0], "v2.js",
+                "install must resolve the manifest fresh under the lease: {entry}"
+            );
+            assert!(!format!("{entry}").contains("v1.js"));
+        });
+    }
+
+    /// P1-1 regression: if a peer removes the package while install waits for
+    /// the landing lease, install fails with unknown_tool_error and commits no
+    /// ghost mcp.json/installed.json entry (pre-fix committed stale args).
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn install_rejects_disk_manifest_removed_while_waiting_for_lease() {
+        with_temp_home(|| {
+            let tool_id = "disk-manifest-removed";
+            write_tool_manifest_fixture(
+                tool_id,
+                "Disk Removed",
+                r#""mcp_tools":[],"command":"node","args":["v1.js"]"#,
+            );
+            let lease_key =
+                landing_lease_key(tool_id).expect("fixture tool id must have a valid lease key");
+            let mut lease =
+                plugin_import::open_landing_lease(&lease_key).expect("open fixture landing lease");
+            let guard = lease.write().expect("test holds the landing lease");
+            let _park_serial = LEASE_PARK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let park = LandingLeasePark::arm(tool_id);
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let installer = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .install(tool_id, &std::collections::HashMap::new());
+                let _ = result_tx.send(result);
+            });
+            assert_eq!(
+                park.wait_reached(),
+                tool_id,
+                "install must reach the lease wait after its material pre-check"
+            );
+            std::fs::remove_dir_all(mcp_catalog::package_mcp_dir(tool_id))
+                .expect("remove fixture package dir");
+            drop(guard);
+            drop(lease);
+            park.release();
+            installer.join().expect("installer thread must join");
+            let error = result_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("install must finish after the lease releases")
+                .expect_err("removed package must fail the install");
+            assert!(
+                error.contains("不存在"),
+                "expected unknown_tool_error after re-resolving under the lease: {error}"
+            );
+            let mcp_path = paths::mcp_config_path();
+            if mcp_path.is_file() {
+                assert!(
+                    read_mcp_json()["servers"].get(tool_id).is_none(),
+                    "no ghost mcp.json entry may be committed"
+                );
+            } else {
+                assert!(
+                    !mcp_path.exists(),
+                    "failed install must not create an mcp.json entry"
+                );
+            }
+            let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            assert!(
+                !manager.installed_ids().contains(&tool_id.to_string()),
+                "no ghost installed.json entry may be committed"
+            );
+        });
+    }
+
+    /// P2 residual regression: a peer Upload reinstall committed while repair
+    /// Phase 1b waits on the landing lease must make repair skip the stale
+    /// Preset preparation (zero legacy pip activity) instead of running pip.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn repair_skips_upload_swap_while_waiting_for_landing_lease() {
+        if crate::platform::capabilities::is_windows() {
+            return;
+        }
+        with_temp_home(|| {
+            let _park_serial = LEASE_PARK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (python, version) = test_python();
+            let tool_id = "repair-lease-upload-swap";
+            write_pip_fallback_python_tool(tool_id, &version);
+            write_legacy_python_state(tool_id);
+            let mcp_before = std::fs::read(paths::mcp_config_path()).unwrap();
+            let lease_key =
+                landing_lease_key(tool_id).expect("fixture tool id must have a valid lease key");
+            let mut lease =
+                plugin_import::open_landing_lease(&lease_key).expect("open fixture landing lease");
+            let guard = lease.write().expect("test holds the landing lease");
+            connectors::set_next_pip_install_result_for_test(2);
+            let park = LandingLeasePark::arm(tool_id);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repair_python = python.clone();
+            let worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .repair_installed_python_tools_with_python(&repair_python);
+                let _ = tx.send(result);
+            });
+            assert_eq!(
+                park.wait_reached(),
+                tool_id,
+                "repair must reach the landing-lease wait after Phase-1a screening"
+            );
+            store::plant_installed_record(
+                tool_id,
+                store::BundleSource::Upload("upload-swap.zip".to_string()),
+            );
+            drop(guard);
+            drop(lease);
+            park.release();
+            let errors = rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("repair must finish after the lease releases")
+                .expect("skipping a swapped provenance must not return Err");
+            worker.join().unwrap();
+            assert!(
+                errors.is_empty(),
+                "swapped Upload must be skipped cleanly: {errors:?}"
+            );
+            assert_eq!(
+                connectors::take_pending_pip_install_result_for_test(),
+                2,
+                "stale Preset preparation must not reach the legacy pip lane after an Upload swap"
+            );
+            assert_eq!(std::fs::read(paths::mcp_config_path()).unwrap(), mcp_before);
+            let record = store::BundleStore::new().get(tool_id).unwrap().unwrap();
+            assert!(matches!(record.source, store::BundleSource::Upload(_)));
+        });
+    }
+
+    /// P2 residual regression: a changed trusted manifest committed while
+    /// repair Phase 1b waits on the landing lease must skip preparation
+    /// (zero pip activity) rather than run the stale manifest snapshot.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn repair_skips_manifest_swap_while_waiting_for_landing_lease() {
+        if crate::platform::capabilities::is_windows() {
+            return;
+        }
+        with_temp_home(|| {
+            let _park_serial = LEASE_PARK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (python, version) = test_python();
+            let tool_id = "repair-lease-manifest-swap";
+            write_pip_fallback_python_tool(tool_id, &version);
+            write_legacy_python_state(tool_id);
+            let mcp_before = std::fs::read(paths::mcp_config_path()).unwrap();
+            let lease_key =
+                landing_lease_key(tool_id).expect("fixture tool id must have a valid lease key");
+            let mut lease =
+                plugin_import::open_landing_lease(&lease_key).expect("open fixture landing lease");
+            let guard = lease.write().expect("test holds the landing lease");
+            connectors::set_next_pip_install_result_for_test(2);
+            let park = LandingLeasePark::arm(tool_id);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repair_python = python.clone();
+            let worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .repair_installed_python_tools_with_python(&repair_python);
+                let _ = tx.send(result);
+            });
+            assert_eq!(
+                park.wait_reached(),
+                tool_id,
+                "repair must reach the landing-lease wait after Phase-1a screening"
+            );
+            let mut changed = MarketplaceManager::<MemoryCredentialStore>::with_store(
+                MemoryCredentialStore::default(),
+            )
+            .load_manifest(tool_id)
+            .expect("fixture manifest must load");
+            changed.version = "9.9.9-changed".to_string();
+            MarketplaceManager::<MemoryCredentialStore>::trust_dependency_manifest_for_test(
+                changed,
+            );
+            drop(guard);
+            drop(lease);
+            park.release();
+            let errors = rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("repair must finish after the lease releases")
+                .expect("skipping a changed manifest must not return Err");
+            worker.join().unwrap();
+            assert!(
+                errors.is_empty(),
+                "changed manifest must be skipped cleanly: {errors:?}"
+            );
+            assert_eq!(
+                connectors::take_pending_pip_install_result_for_test(),
+                2,
+                "stale manifest preparation must not reach the legacy pip lane"
+            );
+            assert_eq!(std::fs::read(paths::mcp_config_path()).unwrap(), mcp_before);
+        });
+    }
+
+    /// A failed install must release both the marketplace write transaction and
+    /// the pending environment reservation, so a peer writer is not blocked and
+    /// the next prune can reclaim the never-registered environment.
+    #[test]
+    fn failed_install_releases_lock_and_pending_environment_reservation() {
+        with_temp_home(|| {
+            let (python, version) = test_python();
+            write_locked_python_tool("rollback-env", "rollback_env_fixture", &version);
+            write_tool_manifest_fixture(
+                "rollback-peer",
+                "Peer",
+                r#""mcp_tools":[],"command":"node","args":["server.js"]"#,
+            );
+            let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            let _fail_next_installed_write = fail_next_installed_write_for_test();
+            let error = manager
+                .install_with_python("rollback-env", &std::collections::HashMap::new(), &python)
+                .unwrap_err();
+            assert!(
+                error.contains("installed.json"),
+                "install must reach the injected rollback path: {error}"
+            );
+            assert!(manager.installed_ids().is_empty());
+            assert!(!marketplace_transaction_journal().exists());
+
+            let environment_root = paths::pinvou3_home()
+                .join("marketplace")
+                .join("python-envs");
+            let prepared_environments: Vec<PathBuf> = std::fs::read_dir(&environment_root)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .map(|entry| entry.path())
+                .collect();
+            assert_eq!(
+                prepared_environments.len(),
+                1,
+                "dependency preparation must have staged exactly one environment"
+            );
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let peer = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .install("rollback-peer", &std::collections::HashMap::new());
+                let _ = tx.send(result);
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("a peer writer must acquire the lock immediately after a failed install")
+                .unwrap();
+            peer.join().unwrap();
+
+            assert!(manager.repair_installed_python_tools().unwrap().is_empty());
+            assert!(
+                !prepared_environments[0].exists(),
+                "the failed install must drop its pending reservation so repair's prune reclaims the environment"
+            );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn dependency_install_lanes_sit_before_marketplace_write_lock() {
+        let source = include_str!("mod.rs").replace("\r\n", "\n");
+        let production = &source[..source
+            .find("#[cfg(test)]\n// Tests borrow platform::paths::tests::ENV_LOCK")
+            .expect("production/test split marker must exist")];
+        let compact =
+            |text: &str| -> String { text.chars().filter(|ch| !ch.is_whitespace()).collect() };
+
+        let install_start = production
+            .find("    fn install_inner(\n")
+            .expect("install_inner must exist");
+        let install_end = production[install_start..]
+            .find("    pub fn uninstall(")
+            .map(|offset| install_start + offset)
+            .expect("uninstall must follow install_inner");
+        assert!(install_start < install_end);
+        let install_window = compact(&production[install_start..install_end]);
+        let install_deps = install_window
+            .find(".install_python_deps(")
+            .expect("install_inner must resolve dependencies");
+        let install_lock = install_window
+            .find("MarketplaceWriteTxn::begin()?")
+            .expect("install_inner must acquire the write transaction");
+        assert!(
+            install_deps < install_lock,
+            "install_inner must prepare Python dependencies before acquiring MarketplaceWriteTxn"
+        );
+
+        let repair_start = production
+            .find("    fn repair_installed_python_tools_inner(\n")
+            .expect("repair_installed_python_tools_inner must exist");
+        let repair_end = production[repair_start..]
+            .find("    pub fn reconcile_installed_mcp_entries(")
+            .map(|offset| repair_start + offset)
+            .unwrap_or(production.len());
+        let repair_window = compact(&production[repair_start..repair_end]);
+        assert_eq!(
+            repair_window
+                .matches("MarketplaceWriteTxn::begin()?")
+                .count(),
+            2,
+            "repair must take a short snapshot lock, prepare dependencies outside it, then re-acquire for commit"
+        );
+        let repair_first_lock = repair_window
+            .find("MarketplaceWriteTxn::begin()?")
+            .expect("repair must take the Phase 0 snapshot write transaction");
+        let repair_deps = repair_window
+            .find("self.install_python_deps(&manifest,python_override,true)")
+            .expect("repair must resolve dependencies");
+        let repair_commit_lock = repair_window
+            .rfind("MarketplaceWriteTxn::begin()?")
+            .expect("repair must re-acquire the write transaction for commit");
+        assert!(
+            repair_first_lock < repair_deps
+                && repair_deps < repair_commit_lock
+                && repair_first_lock < repair_commit_lock,
+            "repair must snapshot under the first write lock, run install_python_deps between the two locks, and commit under the second"
+        );
+        let guard_at = repair_window
+            .find(
+                "self.repair_snapshot_still_valid(&tool_id,current_installed.contains(&tool_id),snapshot,)",
+            )
+            .expect("repair commit must check the per-tool snapshot guard");
+        let downgrade_at = repair_window
+            .find("downgrade_permanently_invalid_dependency(")
+            .expect("repair downgrade branch must exist");
+        let patch_at = repair_window
+            .find("patch_managed_python_runtime(")
+            .expect("repair runtime patch branch must exist");
+        assert!(
+            guard_at < downgrade_at && guard_at < patch_at,
+            "repair snapshot guard must run before every downgrade and runtime patch"
+        );
+    }
+
+    /// Anti-resurrection regression: if a peer uninstalls a Python tool while
+    /// repair Phase 1 is preparing its environment outside `MarketplaceWriteTxn`,
+    /// Phase 2 must skip it (`!current_installed.contains(&tool_id)`), never
+    /// re-adding its registration to `installed.json` or `mcp.json`.
+    #[test]
+    fn repair_does_not_resurrect_tool_uninstalled_during_preparation() {
+        with_temp_home(|| {
+            let _pause_serial = INSTALL_PAUSE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (python, version) = test_python();
+            let tool_id = "repair-uninstall-race";
+            write_locked_python_tool(tool_id, "repair_race_fixture", &version);
+            write_legacy_python_state(tool_id);
+
+            let (pause, entered_rx) = InstallPause::new();
+            pause.arm();
+            let _clear_pause = ClearInstallPause;
+
+            let repair_python = python.clone();
+            let (repair_tx, repair_rx) = std::sync::mpsc::channel();
+            let repair_worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .repair_installed_python_tools_with_python(&repair_python);
+                let _ = repair_tx.send(result);
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("repair phase 1 must pause after preparing the target tool");
+
+            // Phase 1 holds no write txn: a real uninstall on a peer thread
+            // must commit while the worker is still paused.
+            let (uninstall_tx, uninstall_rx) = std::sync::mpsc::channel();
+            let uninstall_worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .uninstall(tool_id);
+                let _ = uninstall_tx.send(result);
+            });
+            let removed = uninstall_rx
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("peer uninstall must complete while repair phase 1 is paused")
+                .expect("peer uninstall must succeed");
+            assert!(removed, "uninstall must remove the live install record");
+            uninstall_worker.join().unwrap();
+            assert!(read_mcp_json()["servers"].get(tool_id).is_none());
+
+            // Disarm before releasing so no later preparation can pause.
+            *INSTALL_PAUSE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            pause.release();
+
+            let repair_errors = repair_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("repair must finish after the pause is released")
+                .expect("repair must skip the uninstalled tool cleanly");
+            repair_worker.join().unwrap();
+            assert!(
+                repair_errors.is_empty(),
+                "skipping an uninstalled tool must not record a repair error: {repair_errors:?}"
+            );
+
+            let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            assert!(
+                !manager.installed_ids().contains(&tool_id.to_string()),
+                "repair must not resurrect the uninstalled tool in installed.json"
+            );
+            let mcp = read_mcp_json();
+            assert!(
+                mcp["servers"].get(tool_id).is_none(),
+                "repair must not restore the uninstalled tool's runtime entry in mcp.json: {mcp}"
+            );
+        });
+    }
+
+    /// P1-3 regression: when a tool is uninstalled while repair Phase 1 is
+    /// still processing an earlier tool, repair must re-check installed
+    /// membership under its landing lease before preparing it — zero
+    /// pip/wheel side effects may run for the uninstalled (legacy pip-fallback)
+    /// tool.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn repair_skips_preparation_for_tool_uninstalled_before_its_turn() {
+        if crate::platform::capabilities::is_windows() {
+            // Windows never takes the legacy pip fallback; the fixture's
+            // platform-mismatched lock would be a Permanent verdict instead.
+            return;
+        }
+        with_temp_home(|| {
+            let _pause_serial = INSTALL_PAUSE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (python, version) = test_python();
+            let first_tool = "repair-order-a";
+            let second_tool = "repair-order-b";
+            write_locked_python_tool(first_tool, "repair_order_fixture", &version);
+            write_legacy_python_state(first_tool);
+            write_pip_fallback_python_tool(second_tool, &version);
+            write_installed_ids(&[first_tool.to_string(), second_tool.to_string()]);
+            store::plant_installed_record(second_tool, store::BundleSource::Preset);
+            let mut mcp = read_mcp_json();
+            mcp["servers"][second_tool] = serde_json::json!({
+                "command": "python",
+                "args": [mcp_catalog::package_mcp_dir(second_tool).join("server.py")]
+            });
+            connectors::write_json_pretty(&paths::mcp_config_path(), &mcp).unwrap();
+
+            connectors::set_next_pip_install_result_for_test(2);
+            let (pause, entered_rx) = InstallPause::new();
+            pause.arm();
+            let _clear_pause = ClearInstallPause;
+            let repair_python = python.clone();
+            let (repair_tx, repair_rx) = std::sync::mpsc::channel();
+            let repair_worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .repair_installed_python_tools_with_python(&repair_python);
+                let _ = repair_tx.send(result);
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("repair must pause after preparing the first tool");
+
+            let (uninstall_tx, uninstall_rx) = std::sync::mpsc::channel();
+            let uninstall_worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .uninstall(second_tool);
+                let _ = uninstall_tx.send(result);
+            });
+            let removed = uninstall_rx
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("peer uninstall must complete while repair phase 1 is paused")
+                .expect("peer uninstall must succeed");
+            assert!(removed, "uninstall must remove the second tool's record");
+            uninstall_worker.join().unwrap();
+
+            clear_install_pause_for_test(&pause);
+            let repair_errors = repair_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("repair must finish after release")
+                .expect("skipping an uninstalled tool must not return Err");
+            repair_worker.join().unwrap();
+            assert!(
+                repair_errors.is_empty(),
+                "skipping the uninstalled tool must not record a repair error: {repair_errors:?}"
+            );
+            assert_eq!(
+                connectors::take_pending_pip_install_result_for_test(),
+                2,
+                "repair must not invoke the legacy pip lane for an uninstalled tool"
+            );
+            let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            assert!(manager.installed_ids().contains(&first_tool.to_string()));
+            assert!(!manager.installed_ids().contains(&second_tool.to_string()));
+            assert!(read_mcp_json()["servers"].get(second_tool).is_none());
+        });
+    }
+
+    fn clear_install_pause_for_test(pause: &InstallPause) {
+        *INSTALL_PAUSE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        pause.release();
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn repair_skips_preset_swap_to_upload_during_preparation() {
+        with_temp_home(|| {
+            let _pause_serial = INSTALL_PAUSE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (python, version) = test_python();
+            let tool_id = "repair-upload-swap-race";
+            write_locked_python_tool(tool_id, "repair_upload_fixture", &version);
+            write_legacy_python_state(tool_id);
+
+            let (pause, entered_rx) = InstallPause::new();
+            pause.arm_for_tool(tool_id);
+            let _clear_pause = ClearInstallPause;
+
+            let (repair_tx, repair_rx) = std::sync::mpsc::channel();
+            let repair_worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .repair_installed_python_tools_with_python(&python);
+                let _ = repair_tx.send(result);
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("repair must reach the post-preparation pause");
+
+            // Bounded peer uninstall: a regression that holds the marketplace
+            // write lock across *preparation* would block uninstall until the
+            // pause auto-releases (~30 s) and the test would still pass. The
+            // 15 s recv_timeout fails instead, and completion while the pause
+            // is still armed proves Phase 1 is lock-free.
+            let (uninstall_tx, uninstall_rx) = std::sync::mpsc::channel();
+            let uninstall_tool = tool_id;
+            let uninstall_worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .uninstall(uninstall_tool);
+                let _ = uninstall_tx.send(result);
+            });
+            let removed = uninstall_rx
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("peer uninstall must complete while repair phase 1 is paused")
+                .expect("peer uninstall must succeed");
+            assert!(removed, "uninstall must remove the live install record");
+            uninstall_worker.join().unwrap();
+            assert!(
+                INSTALL_PAUSE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some(),
+                "the pause must still be armed when uninstall completes"
+            );
+            let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
+
+            // Same-id Upload landing replaces provenance, registry presence,
+            // mcp.json command/args, and package payload.
+            store::plant_installed_record(
+                tool_id,
+                store::BundleSource::Upload("upload-pkg.zip".to_string()),
+            );
+            write_installed_ids(&[tool_id.to_string()]);
+            let upload_mcp = serde_json::json!({
+                "servers": {
+                    tool_id: {
+                        "command": "/custom/upload-python",
+                        "args": ["upload_entry.py"]
+                    }
+                }
+            });
+            connectors::write_json_pretty(&paths::mcp_config_path(), &upload_mcp).unwrap();
+            let upload_marker = mcp_catalog::package_mcp_dir(tool_id).join("upload-owned.txt");
+            std::fs::create_dir_all(upload_marker.parent().unwrap()).unwrap();
+            std::fs::write(&upload_marker, b"upload payload").unwrap();
+            let before_mcp = read_mcp_json();
+            let before_installed = manager.installed_ids();
+
+            clear_install_pause_for_test(&pause);
+            let repair_errors = repair_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("repair must finish after release")
+                .expect("repair skip must not return Err");
+            repair_worker.join().unwrap();
+
+            assert!(
+                repair_errors.is_empty(),
+                "swapped Upload must be skipped cleanly"
+            );
+            assert_eq!(
+                read_mcp_json(),
+                before_mcp,
+                "Upload mcp.json entry must not be patched"
+            );
+            assert_eq!(manager.installed_ids(), before_installed);
+            assert!(
+                upload_marker.is_file(),
+                "Upload package payload must remain"
+            );
+            let record = store::BundleStore::new()
+                .get(tool_id)
+                .unwrap()
+                .expect("Upload record must remain");
+            assert!(matches!(record.source, store::BundleSource::Upload(_)));
+        });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn repair_skips_reinstalled_preset_with_changed_generation_during_preparation() {
+        with_temp_home(|| {
+            let _pause_serial = INSTALL_PAUSE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (python, version) = test_python();
+            let tool_id = "repair-preset-generation-race";
+            write_locked_python_tool(tool_id, "repair_generation_fixture", &version);
+            write_legacy_python_state(tool_id);
+
+            let (pause, entered_rx) = InstallPause::new();
+            pause.arm_for_tool(tool_id);
+            let _clear_pause = ClearInstallPause;
+
+            let (repair_tx, repair_rx) = std::sync::mpsc::channel();
+            let repair_worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .repair_installed_python_tools_with_python(&python);
+                let _ = repair_tx.send(result);
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("repair must reach the post-preparation pause");
+
+            // Bounded peer uninstall: a regression that holds the marketplace
+            // write lock across *preparation* would block uninstall until the
+            // pause auto-releases (~30 s) and the test would still pass. The
+            // 15 s recv_timeout fails instead, and completion while the pause
+            // is still armed proves Phase 1 is lock-free.
+            let (uninstall_tx, uninstall_rx) = std::sync::mpsc::channel();
+            let uninstall_tool = tool_id;
+            let uninstall_worker = std::thread::spawn(move || {
+                let result = MarketplaceManager::with_store(MemoryCredentialStore::default())
+                    .uninstall(uninstall_tool);
+                let _ = uninstall_tx.send(result);
+            });
+            let removed = uninstall_rx
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("peer uninstall must complete while repair phase 1 is paused")
+                .expect("peer uninstall must succeed");
+            assert!(removed, "uninstall must remove the live install record");
+            uninstall_worker.join().unwrap();
+            assert!(
+                INSTALL_PAUSE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some(),
+                "the pause must still be armed when uninstall completes"
+            );
+            store::plant_installed_record(tool_id, store::BundleSource::Preset);
+            write_installed_ids(&[tool_id.to_string()]);
+            let mut record = store::BundleStore::new().get(tool_id).unwrap().unwrap();
+            record.installed_at = "2099-01-01T00:00:00Z".to_string();
+            record.content_fingerprint = Some("new-generation-fingerprint".to_string());
+            store::BundleStore::new().upsert(record).unwrap();
+            let reinstalled_mcp = serde_json::json!({
+                "servers": {
+                    tool_id: {
+                        "command": "python",
+                        "args": ["reinstalled_entry.py"]
+                    }
+                }
+            });
+            connectors::write_json_pretty(&paths::mcp_config_path(), &reinstalled_mcp).unwrap();
+            let before_mcp = read_mcp_json();
+
+            clear_install_pause_for_test(&pause);
+            let repair_errors = repair_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("repair must finish after release")
+                .expect("repair skip must not return Err");
+            repair_worker.join().unwrap();
+
+            assert!(
+                repair_errors.is_empty(),
+                "reinstalled Preset must be skipped cleanly"
+            );
+            assert_eq!(
+                read_mcp_json(),
+                before_mcp,
+                "reinstalled mcp entry must stay untouched"
+            );
+            let current = store::BundleStore::new().get(tool_id).unwrap().unwrap();
+            assert_eq!(current.installed_at, "2099-01-01T00:00:00Z");
+        });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn repair_snapshot_guard_rejects_manifest_provenance_and_presence_changes() {
+        with_temp_home(|| {
+            let (_python, version) = test_python();
+            let tool_id = "repair-snapshot-helper-unit";
+            write_locked_python_tool(tool_id, "repair_guard_fixture", &version);
+            write_legacy_python_state(tool_id);
+
+            let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            let record = store::BundleStore::new().get(tool_id).unwrap().unwrap();
+            let manifest_result = manager.trusted_dependency_manifest(tool_id, None);
+            let snapshot = RepairToolSnapshot {
+                provenance: repair_provenance_key(&Ok(Some(record))),
+                manifest_state: repair_manifest_state_key(&manifest_result),
+            };
+            assert!(manager.repair_snapshot_still_valid(tool_id, true, &snapshot));
+            assert!(!manager.repair_snapshot_still_valid(tool_id, false, &snapshot));
+
+            let mut changed_manifest = match manifest_result {
+                Ok(Some(manifest)) => manifest,
+                _ => panic!("fixture manifest must be trusted"),
+            };
+            changed_manifest.version = "9.9.9-changed".to_string();
+            MarketplaceManager::<MemoryCredentialStore>::trust_dependency_manifest_for_test(
+                changed_manifest,
+            );
+            assert!(
+                !manager.repair_snapshot_still_valid(tool_id, true, &snapshot),
+                "changed trusted manifest must invalidate the snapshot"
+            );
+
+            TEST_TRUSTED_DEPENDENCY_MANIFESTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(tool_id);
+            assert!(
+                !manager.repair_snapshot_still_valid(tool_id, true, &snapshot),
+                "removed trusted manifest must invalidate the snapshot"
+            );
+
+            store::plant_installed_record(
+                tool_id,
+                store::BundleSource::Upload("swapped.zip".to_string()),
+            );
+            assert!(
+                !manager.repair_snapshot_still_valid(tool_id, true, &snapshot),
+                "Upload provenance must invalidate the snapshot"
+            );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn repair_preflights_non_object_mcp_servers_before_dependency_preparation() {
+        with_temp_home(|| {
+            let (_python, version) = test_python();
+            let tool_id = "repair-mcp-preflight";
+            write_locked_python_tool(tool_id, "repair_preflight_fixture", &version);
+            write_legacy_python_state(tool_id);
+            let mcp_path = paths::mcp_config_path();
+            std::fs::write(&mcp_path, br#"{"servers":[]}"#).unwrap();
+            let before_bytes = std::fs::read(&mcp_path).unwrap();
+
+            let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            let errors = manager.repair_installed_python_tools().unwrap();
+            assert_eq!(errors.len(), 1, "preflight must report one skip reason");
+            assert!(
+                errors[0].contains("servers must be an object"),
+                "preflight reason must identify the non-object servers shape"
+            );
+            assert_eq!(std::fs::read(&mcp_path).unwrap(), before_bytes);
+            let environment_root = python_dependencies::environments_root_for_test();
+            let env_dirs = std::fs::read_dir(&environment_root)
+                .map(|entries| entries.flatten().count())
+                .unwrap_or(0);
+            assert_eq!(
+                env_dirs, 0,
+                "mcp.json preflight failure must prevent environment prep side effects"
+            );
+        });
+    }
+
+    /// P1-2 regression: a corrupt mcp.json stops preparation once for the
+    /// whole round, but an invalid-lock entry still reaches its deterministic
+    /// downgrade outcome and every skipped candidate is reported per tool
+    /// (pre-fix, the mid-loop preflight break silently dropped earlier
+    /// `Prepared`/`Err(Permanent)` entries, including the invalid-lock
+    /// downgrade, and left no per-tool error).
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn repair_invalid_lock_downgrade_not_gated_on_mcp_preflight_error() {
+        with_temp_home(|| {
+            let (_python, version) = test_python();
+            let invalid_tool = "repair-invalid-gate";
+            let valid_tool = "repair-valid-gated";
+            write_locked_python_tool(invalid_tool, "invalid_gate_fixture", &version);
+            write_locked_python_tool(valid_tool, "valid_gate_fixture", &version);
+            let manager = MarketplaceManager::with_store(MemoryCredentialStore::default());
+            let mut invalid = manager.load_manifest(invalid_tool).unwrap();
+            invalid.python_dependencies.as_mut().unwrap().schema_version = 999;
+            MarketplaceManager::<MemoryCredentialStore>::trust_dependency_manifest_for_test(
+                invalid,
+            );
+            write_installed_ids(&[invalid_tool.to_string(), valid_tool.to_string()]);
+            for tool_id in [invalid_tool, valid_tool] {
+                store::plant_installed_record(tool_id, store::BundleSource::Preset);
+            }
+            let corrupt_mcp = br#"{"servers":[]}"#;
+            std::fs::write(paths::mcp_config_path(), corrupt_mcp).unwrap();
+            let _fail_next_download = python_dependencies::fail_next_download_for_test();
+
+            let errors = manager
+                .repair_installed_python_tools_with_python(&_python)
+                .unwrap();
+            assert!(
+                errors.iter().any(|error| error.contains(invalid_tool)
+                    && error.contains("downgrade failed and was rolled back")),
+                "invalid-lock tool must still reach its attempted downgrade and report the rollback: {errors:?}"
+            );
+            assert!(
+                errors.iter().any(|error| error.contains(valid_tool)
+                    && error.contains("servers must be an object")),
+                "valid candidate must report the per-tool preflight skip: {errors:?}"
+            );
+            assert!(
+                python_dependencies::take_pending_download_failure_for_test(),
+                "preflight failure must prevent any candidate dependency preparation"
+            );
+            let environment_root = python_dependencies::environments_root_for_test();
+            let env_dirs = std::fs::read_dir(&environment_root)
+                .map(|entries| entries.flatten().count())
+                .unwrap_or(0);
+            assert_eq!(env_dirs, 0, "no prepared environment may exist");
+            let installed_after = manager.installed_ids();
+            assert!(
+                installed_after.contains(&invalid_tool.to_string())
+                    && installed_after.contains(&valid_tool.to_string()),
+                "failed downgrade rollback must preserve the registry: {installed_after:?}"
+            );
+            assert_eq!(
+                std::fs::read(paths::mcp_config_path()).unwrap(),
+                corrupt_mcp,
+                "failed downgrade rollback must preserve the corrupt mcp.json bytes"
             );
         });
     }
@@ -10004,7 +12276,9 @@ pub(crate) mod tests {
             )
             .unwrap();
 
-            mgr.mark_tool_uninstalled_locked("up-repair").unwrap();
+            let mut deferred_sweeps = Vec::new();
+            mgr.mark_tool_uninstalled_locked("up-repair", &mut deferred_sweeps)
+                .unwrap();
 
             assert!(
                 !mgr.installed_ids().contains(&"up-repair".to_string()),
@@ -10074,7 +12348,13 @@ pub(crate) mod tests {
             .unwrap();
 
             let mgr = MarketplaceManager::new();
-            mgr.mark_tool_uninstalled_locked("preset-repair").unwrap();
+            // The downgrade collects the companion sweep under the caller's
+            // write transaction; the physical teardown runs after its guard
+            // drops (R4-1) — run the collected sweep here.
+            let mut deferred_sweeps = Vec::new();
+            mgr.mark_tool_uninstalled_locked("preset-repair", &mut deferred_sweeps)
+                .unwrap();
+            mgr.teardown_deferred_companion_skills(deferred_sweeps);
 
             assert!(
                 !skill_dir.exists(),

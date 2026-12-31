@@ -480,15 +480,16 @@ impl SystemCredentialStore {
         // 快路径:命中进程级缓存(含"已知不存在"的 None)即直接返回,不触碰 Keychain —— 这是
         // macOS ad-hoc 签名下避免反复弹窗的关键(见 VALUE_CACHE 注释)。
         if !bypass_cache {
-            if let Ok(cache) = value_cache().lock() {
-                if let Some(cached) = cache.get(&cache_key) {
-                    log::info!(
-                        "[credential_store] get cache hit service={} account={}",
-                        reference.service,
-                        reference.account
-                    );
-                    return Ok(cached.clone());
-                }
+            let cache = value_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = cache.get(&cache_key) {
+                log::info!(
+                    "[credential_store] get cache hit service={} account={}",
+                    reference.service,
+                    reference.account
+                );
+                return Ok(cached.clone());
             }
         }
         // 未命中:取 per-key 锁,在持锁临界区内"再次检查缓存(double-check)→ 访问 Keychain
@@ -497,15 +498,16 @@ impl SystemCredentialStore {
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         // double-check:另一线程可能刚把结果写入缓存,命中即避免重复访问 Keychain/重复弹窗。
         if !bypass_cache {
-            if let Ok(cache) = value_cache().lock() {
-                if let Some(cached) = cache.get(&cache_key) {
-                    log::info!(
-                        "[credential_store] get cache hit (double-check) service={} account={}",
-                        reference.service,
-                        reference.account
-                    );
-                    return Ok(cached.clone());
-                }
+            let cache = value_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = cache.get(&cache_key) {
+                log::info!(
+                    "[credential_store] get cache hit (double-check) service={} account={}",
+                    reference.service,
+                    reference.account
+                );
+                return Ok(cached.clone());
             }
         }
         let started_at = Instant::now();
@@ -533,9 +535,10 @@ impl SystemCredentialStore {
         // 文件回退中的 None 可能只是 OS keyring 不可达,不能用它覆盖
         // 进程里仍可用的旧凭据。
         if let Ok(value) = &result {
-            if (value.is_some() || !self.os_keyring_unreachable(reference))
-                && let Ok(mut cache) = value_cache().lock()
-            {
+            if value.is_some() || !self.os_keyring_unreachable(reference) {
+                let mut cache = value_cache()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 cache.insert(cache_key, value.clone());
             }
         }
@@ -601,12 +604,13 @@ impl CredentialStore for SystemCredentialStore {
         );
         // 写入成功后同步更新缓存(仍在同一 per-key 临界区内),后续 get 命中即不再访问 Keychain。
         if result.is_ok() {
-            if let Ok(mut cache) = value_cache().lock() {
-                cache.insert(
-                    (reference.service.clone(), reference.account.clone()),
-                    Some(value.to_string()),
-                );
-            }
+            let mut cache = value_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.insert(
+                (reference.service.clone(), reference.account.clone()),
+                Some(value.to_string()),
+            );
         }
         result
     }
@@ -645,13 +649,20 @@ impl CredentialStore for SystemCredentialStore {
         // effects could reorder); a leftover registration converges on the
         // next delete.
         if result.is_ok() {
-            if let Ok(mut cache) = value_cache().lock() {
-                cache.remove(&(reference.service.clone(), reference.account.clone()));
-            }
-            if let Ok(mut locks) = key_locks().lock() {
-                if Arc::strong_count(&lock) == 2 {
-                    locks.remove(&(reference.service.clone(), reference.account.clone()));
-                }
+            // Poison recovery is load-bearing here: a silent skip would leave
+            // the DELETED credential's cached value in place, and every later
+            // `get` would serve it from the cache until restart even though
+            // the backend no longer has it.
+            let mut cache = value_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.remove(&(reference.service.clone(), reference.account.clone()));
+            drop(cache);
+            let mut locks = key_locks()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if Arc::strong_count(&lock) == 2 {
+                locks.remove(&(reference.service.clone(), reference.account.clone()));
             }
         }
         result
@@ -790,7 +801,109 @@ fn aws_key_shape(trimmed: &str, prefix: &str) -> bool {
             .is_some_and(|tail| tail.chars().all(|c| !c.is_ascii_alphanumeric()))
 }
 
-fn is_secret_like(value: &str) -> bool {
+fn has_prefixed_token_shape(
+    trimmed: &str,
+    prefix: &str,
+    min_len: usize,
+    allow_separators: bool,
+) -> bool {
+    if trimmed.len() < min_len {
+        return false;
+    }
+    let Some(head) = trimmed.get(..prefix.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    let Some(body) = trimmed.get(prefix.len()..) else {
+        return false;
+    };
+    body.chars()
+        .all(|c| c.is_ascii_alphanumeric() || (allow_separators && matches!(c, '-' | '_')))
+}
+
+/// PyPI API tokens are long base64url strings (`pypi-...`); requiring a
+/// digit/uppercase/separator (or a long lower-case body) keeps ordinary
+/// lowercase package specs such as `pypi-attestations` visible.
+fn is_pypi_token_shape(trimmed: &str) -> bool {
+    if trimmed.len() < 12 {
+        return false;
+    }
+    let Some(head) = trimmed.get(..5) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("pypi-") {
+        return false;
+    }
+    let Some(body) = trimmed.get(5..) else {
+        return false;
+    };
+    body.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && (body
+            .chars()
+            .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase() || matches!(c, '-' | '_'))
+            || body.len() >= 16)
+}
+
+/// npm legacy tokens are `npm_` + an alphanumeric body; requiring a digit or a
+/// long body keeps env-var names (`npm_config_registry`) and ordinary words
+/// such as `npm_install` visible.
+fn is_npm_token_shape(trimmed: &str) -> bool {
+    if trimmed.len() < 8 {
+        return false;
+    }
+    let Some(head) = trimmed.get(..4) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("npm_") {
+        return false;
+    }
+    let Some(body) = trimmed.get(4..) else {
+        return false;
+    };
+    body.chars().all(|c| c.is_ascii_alphanumeric())
+        && (body.chars().any(|c| c.is_ascii_digit()) || body.len() >= 16)
+}
+
+/// Google API keys start `AIza`; the length floor and body charset avoid
+/// redacting ordinary words that merely begin with those letters.
+fn is_google_api_key_shape(trimmed: &str) -> bool {
+    trimmed.len() >= 12
+        && trimmed.starts_with("AIza")
+        && trimmed.get(4..).is_some_and(|body| {
+            body.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        })
+}
+
+/// A bare JWT: three base64url segments with a `eyJ` header and enough length
+/// per segment to avoid matching package/wheel names that happen to start
+/// `eyJ`. Trailing sentence punctuation is not part of the shape.
+fn is_jwt_shape(value: &str) -> bool {
+    let trimmed = value.trim_end_matches('.');
+    if trimmed.len() < 24 || !trimmed.starts_with("eyJ") {
+        return false;
+    }
+    let mut segments = trimmed.split('.');
+    let (Some(header), Some(payload), Some(signature), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return false;
+    };
+    header.len() >= 8
+        && payload.len() >= 8
+        && signature.len() >= 8
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_known_secret_shape(value: &str) -> bool {
     let trimmed = value.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';');
     if trimmed.len() < 8 {
         return false;
@@ -802,10 +915,10 @@ fn is_secret_like(value: &str) -> bool {
         || lower.starts_with("tvly-")
         || lower.starts_with("mgp")
         // Token shapes with fixed, low-false-positive prefixes (GitHub
-        // PATs/app tokens, GitLab PATs, AWS access keys, Slack tokens). A
-        // glued `?api_key=sk-...` in a URL is still missed — the tokenizer
-        // only splits on whitespace transitions — but a bare leaked token
-        // in an error chain is now caught regardless of length.
+        // PATs/app tokens, GitLab PATs, AWS access keys, Slack tokens,
+        // HuggingFace/npm/PyPI/Google API keys, bare JWTs). Prefix families
+        // are shape/length gated so ordinary package specs, wheel names and
+        // traceback paths survive.
         || lower.starts_with("ghp_")
         || lower.starts_with("gho_")
         || lower.starts_with("ghs_")
@@ -832,9 +945,138 @@ fn is_secret_like(value: &str) -> bool {
         // review: the family claimed Slack shapes but skipped it).
         || lower.starts_with("xoxr-")
         || lower.starts_with("xapp-")
-        || (trimmed.len() >= 24
-            && trimmed.chars().any(|c| c.is_ascii_digit())
-            && trimmed.chars().any(|c| c.is_ascii_alphabetic()))
+        || has_prefixed_token_shape(trimmed, "hf_", 8, false)
+        || is_npm_token_shape(trimmed)
+        || is_pypi_token_shape(trimmed)
+        || is_google_api_key_shape(trimmed)
+        || is_jwt_shape(trimmed)
+}
+
+/// The generic length+digit heuristic (a >=24-char word with both a digit and
+/// a letter) is appropriate for short credential-bearing error fields, but far
+/// too blunt for diagnostic logs: it redacts package specs
+/// (`opencv-python-headless==4.10.0.84`), wheel filenames and traceback paths.
+fn is_generic_secret_like(value: &str) -> bool {
+    let trimmed = value.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';');
+    trimmed.len() >= 24
+        && trimmed.chars().any(|c| c.is_ascii_digit())
+        && trimmed.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+fn is_secret_like(value: &str) -> bool {
+    is_known_secret_shape(value) || is_generic_secret_like(value)
+}
+
+/// Redacts bare JWT tokens before the boundary tokenizer splits on `.` (a
+/// JWT's own segment separator).
+fn redact_jwt_shapes(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let mut search = 0;
+    while let Some(relative) = input[search..].find("eyJ") {
+        let start = search + relative;
+        let boundary = start == 0
+            || input[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|prev| !prev.is_ascii_alphanumeric() && !matches!(prev, '_' | '-'));
+        if !boundary {
+            search = start + 3;
+            continue;
+        }
+        let end = input[start..]
+            .char_indices()
+            .find_map(|(index, ch)| {
+                (!(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')))
+                    .then_some(start + index)
+            })
+            .unwrap_or(input.len());
+        let mut token_end = end;
+        while token_end > start && input.as_bytes()[token_end - 1] == b'.' {
+            token_end -= 1;
+        }
+        if is_jwt_shape(&input[start..token_end]) {
+            output.push_str(&input[cursor..start]);
+            output.push_str("[REDACTED]");
+            cursor = token_end;
+            search = token_end;
+        } else {
+            search = start + 3;
+        }
+    }
+    output.push_str(&input[cursor..]);
+    output
+}
+
+/// Like [`redact_secret`], but applies only fixed-prefix/shape and `Bearer`
+/// token rules (never the generic length+digit heuristic), and tokenizes on
+/// punctuation boundaries too so a secret glued after a delimiter — e.g.
+/// `https://host/simple,ghp_...`, `foo=ghp_...`, `path:ghp_...`,
+/// `Authorization:Bearer token` — is still caught. A bare JWT is recognized
+/// before the `.` boundary split. Intended for diagnostic text (pip output)
+/// where ordinary package names, wheel filenames and paths must stay legible;
+/// use [`redact_secret`] for credential-bearing error fields that need the
+/// broad fallback.
+pub(crate) fn redact_secret_known_shapes(input: &str) -> String {
+    fn is_boundary(ch: char) -> bool {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                ',' | ';'
+                    | '\''
+                    | '"'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '='
+                    | '/'
+                    | ':'
+                    | '?'
+                    | '&'
+                    | '|'
+                    | '.'
+            )
+    }
+
+    let jwt_redacted = redact_jwt_shapes(input);
+    let mut output = String::with_capacity(jwt_redacted.len());
+    let mut word_start: Option<usize> = None;
+    let mut redact_next = false;
+    let flush = |word: &str, output: &mut String, redact_next: &mut bool| {
+        if word.eq_ignore_ascii_case("redacted") && *redact_next {
+            // Preserve an existing `[REDACTED]` marker after `Bearer` so a
+            // second pass stays idempotent.
+            output.push_str(word);
+            *redact_next = false;
+        } else if *redact_next || is_known_secret_shape(word) {
+            output.push_str("[REDACTED]");
+            *redact_next = false;
+        } else {
+            output.push_str(word);
+            *redact_next = word
+                .trim_matches(|character: char| matches!(character, '"' | '\'' | ',' | ';' | ':'))
+                .eq_ignore_ascii_case("bearer");
+        }
+    };
+    for (index, ch) in jwt_redacted.char_indices() {
+        if is_boundary(ch) {
+            if let Some(start) = word_start.take() {
+                flush(&jwt_redacted[start..index], &mut output, &mut redact_next);
+            }
+            output.push(ch);
+        } else if word_start.is_none() {
+            word_start = Some(index);
+        }
+    }
+    if let Some(start) = word_start {
+        flush(&jwt_redacted[start..], &mut output, &mut redact_next);
+    }
+    output
 }
 
 #[cfg(test)]
@@ -989,17 +1231,20 @@ mod tests {
         let count_before_delete = backend.get_count();
         // After the delete the cache entry is removed rather than left as a None placeholder.
         store.delete(&reference).unwrap();
+        // Poison-tolerant reads: a sibling test in this binary poisons the
+        // globals to simulate a panicking guard holder, and these assertions
+        // must hold on the recovered map regardless of execution order.
         assert!(
             !value_cache()
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains_key(&(reference.service.clone(), reference.account.clone())),
             "after delete the cache entry must be removed, not kept as a None placeholder"
         );
         assert!(
             !key_locks()
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains_key(&(reference.service.clone(), reference.account.clone())),
             "after delete the per-key lock registration must be removed"
         );
@@ -1012,6 +1257,87 @@ mod tests {
         );
         // A second delete still succeeds (idempotent; the backend no longer has the entry).
         store.delete(&reference).unwrap();
+    }
+
+    /// A poisoned `VALUE_CACHE`/`KEY_LOCKS` guard holder (e.g. a panicking
+    /// custom log impl under the lock) must not silently disable the cache:
+    /// every site follows the module's poisoned-lock recovery convention, so
+    /// a poisoned cache keeps working (get/set/delete + `delete`'s
+    /// `cache.remove`). Before the fix the six `if let Ok(...)` sites skipped
+    /// silently — worst case, `delete` left the cached value in place and
+    /// every later `get` served a DELETED credential until restart.
+    #[test]
+    fn poisoned_value_cache_lock_recovers_and_delete_still_removes_entry() {
+        let backend = Arc::new(FakeKeyringStore::new());
+        backend.seed("model:poison-cache-probe", "sk-poison-1234567890");
+        let store = SystemCredentialStore::new();
+        inject_fake_secrets(
+            &store,
+            MODEL_API_KEY_SERVICE,
+            Arc::new(Secrets::new(backend.clone())),
+        );
+
+        // Simulate a panic unwinding through the value-cache lock: the guard
+        // drops during unwind, which poisons the mutex (same recipe as the
+        // EnvVarGuard unwind test in platform::paths).
+        let cache = value_cache();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            panic!("simulate a panic while the value cache lock is held");
+        }));
+        assert!(panicked.is_err(), "the simulation must actually panic");
+        assert!(
+            cache.is_poisoned(),
+            "the unwound guard must poison the cache"
+        );
+
+        let reference = CredentialReference::for_model("poison-cache-probe");
+        // With recovery, the first get misses the cache (nothing cached yet),
+        // reads the backend, and writes the value back through the poisoned
+        // lock; pre-fix the insert was skipped silently.
+        assert_eq!(
+            store.get(&reference).unwrap().as_deref(),
+            Some("sk-poison-1234567890")
+        );
+        assert_eq!(backend.get_count(), 1);
+        // The recovered cache now serves the value without touching the
+        // backend again — the prompt-avoidance cache survives the poison.
+        assert_eq!(
+            store.get(&reference).unwrap().as_deref(),
+            Some("sk-poison-1234567890")
+        );
+        assert_eq!(
+            backend.get_count(),
+            1,
+            "second get must hit the recovered cache, not the backend"
+        );
+
+        // delete must still remove the cache entry under the poisoned lock:
+        // the next get misses the cache and reaches the backend (pre-fix it
+        // served the cached value forever, without ever touching the
+        // backend again). The fake backend's delete removes the value, so
+        // the confirming get observes absence — what matters is that it
+        // RE-TOUCHES the backend instead of serving the stale cache entry.
+        store.delete(&reference).unwrap();
+        assert_eq!(store.get(&reference).unwrap(), None);
+        assert_eq!(
+            backend.get_count(),
+            2,
+            "post-delete get must miss the cache and touch the backend"
+        );
+
+        // Leave no residue for sibling tests (the mutex itself stays poisoned
+        // for the rest of the process — reads recover via into_inner).
+        value_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(reference.service.clone(), reference.account.clone()));
+        key_locks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&(reference.service.clone(), reference.account.clone()));
     }
 
     /// 缓存按 `(service, account)` 隔离:一个凭据的缓存不影响另一凭据的后端访问。
@@ -1285,6 +1611,80 @@ mod tests {
             "akiaIOSFODNN7EXAMPLExy",
             "an alphanumeric tail past the 20-char shape is not a key"
         );
+    }
+
+    #[test]
+    fn known_shape_redactor_scans_subtokens_after_separators() {
+        let ghp = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let hf = "hf_abcdefghijklmnopqrstuvwxyz0123456789";
+        let google = "AIzaSyA1234567890abcdefghijklmnopqrstuv";
+        let pypi = "pypi-AgEIcHlwaS5vcmc1234567890abcdef";
+        let npm = "npm_abcdefghijklmnopqrstuvwxyz0123456789";
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let cases = [
+            (format!("foo={ghp}"), ghp),
+            (format!("path:{ghp}"), ghp),
+            (format!("Authorization:Bearer {ghp}"), ghp),
+            (
+                "Authorization:Bearer tokenvalue123".to_string(),
+                "tokenvalue123",
+            ),
+            (format!("a/{ghp}"), ghp),
+            (format!("x?{ghp}"), ghp),
+            (format!("a&{ghp}"), ghp),
+            (format!("a|{ghp}"), ghp),
+            (format!("a.{ghp}"), ghp),
+            (format!("foo={hf}"), hf),
+            (format!("foo={google}"), google),
+            (format!("foo={pypi}"), pypi),
+            (format!("foo={npm}"), npm),
+            ("foo=hf_abc12345".to_string(), "hf_abc12345"),
+            ("foo=AIzaSyDummy12345".to_string(), "AIzaSyDummy12345"),
+            ("foo=pypi-secret123".to_string(), "pypi-secret123"),
+            ("foo=npm_abc12345".to_string(), "npm_abc12345"),
+            (format!("foo={jwt}"), jwt),
+            (format!("path:{jwt}."), jwt),
+        ];
+        for (case_index, (input, forbidden)) in cases.into_iter().enumerate() {
+            let redacted = super::redact_secret_known_shapes(&input);
+            assert!(
+                !redacted.contains(forbidden),
+                "known-shape redactor leaked a fixture value in case {case_index}"
+            );
+            assert!(
+                redacted.contains("[REDACTED]"),
+                "case {case_index} must emit the redaction marker"
+            );
+            assert_eq!(
+                super::redact_secret_known_shapes(&redacted),
+                redacted,
+                "known-shape redaction must be idempotent in case {case_index}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_shape_redactor_preserves_ordinary_diagnostics() {
+        for (case_index, benign) in [
+            "ERROR: No matching distribution found for opencv-python-headless==4.10.0.84",
+            "Could not find a version that satisfies the requirement sentence-transformers==3.0.1",
+            "Using cached torch-2.5.1-cp312-cp312-manylinux_2_17_aarch64.whl",
+            "File \"/home/alice/.venv/lib/python3.12/site-packages/pip/_internal/resolution/resolvelib/resolver.py\", line 123, in resolve",
+            "pypi-attestations==1.0.0",
+            "npm_config_registry=https://registry.npmjs.org",
+            "hf_hub_offline=1",
+            "https://files.pythonhosted.org/packages/ab/cd/demo-1.0-py3-none-any.whl",
+            "eyJexample-1.0.0-py3-none-any.whl",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                super::redact_secret_known_shapes(benign),
+                benign,
+                "ordinary diagnostic content must survive in case {case_index}"
+            );
+        }
     }
 
     #[test]
