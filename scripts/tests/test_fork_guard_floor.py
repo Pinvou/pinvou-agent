@@ -40,9 +40,9 @@ FORK_GUARD = ROOT / "scripts" / "fork-guard.sh"
 REGISTERED_FLOOR = 64
 
 # Fingerprint-layer total floor: #963 review-fix waves raised it from 364 to
-# the current exact registered count 459 (kept in sync across the
+# the current exact registered count 465 (kept in sync across the
 # fork-guard.sh literal, this constant and docs/fork-modifications.md).
-REGISTERED_FINGERPRINT_FLOOR = 459
+REGISTERED_FINGERPRINT_FLOOR = 465
 
 
 def _extract_array_block(text):

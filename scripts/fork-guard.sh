@@ -712,6 +712,20 @@ fingerprints=(
   "APP|Symlinked session dirs announce their skip        |pinvou3-app/scripts/engine-startup-report.mjs|line:      console.error(\`engine startup report: skipping symlinked session directory \${entry.name}\`);"
   "APP|Guard syntax self-check keeps corruption loud     |scripts/fork-guard.sh|line:if ! bash -n \"\$BASH_SOURCE\" 2>/dev/null; then"
   "APP|Guard self-check top-level block verified   |scripts/fork-guard.sh|self_check_needle=\$'# Self-check:"
+  # Round-11 (2026-12-31): the #963 validated-staging final wave. The
+  # on-disk NSIS staging verify gained the byte-for-byte installer-hooks
+  # regeneration parity (expected-buffer recomputation plus Buffer.equals
+  # byte compare), the authority-config source cross-check
+  # (readResourceSources + expectedMappingPairs), the resource byte-count
+  # pin, and the post-double-dash cargo-target refusal. Six anchors pin
+  # the behavior-carrying source lines; the byte-count pin is a substring
+  # anchor because its source line contains a "||" operator.
+  "APP|Installer hooks expected bytes recomputed exactly   |pinvou3-app/scripts/tauri/build.js|line:function expectedNsisStagingHooksBuffer({"
+  "APP|Generated hooks byte-compared against expected      |pinvou3-app/scripts/tauri/build.js|line:  if (!actualHooks.equals(expectedHooks)) {"
+  "APP|Authority config sources read from both configs     |pinvou3-app/scripts/tauri/build.js|line:  const readResourceSources = (configPath, label) => {"
+  "APP|Expected mapping pairs built from authority sets    |pinvou3-app/scripts/tauri/build.js|line:  const expectedMappingPairs = expectedEntries"
+  "APP|Manifest byte size pinned to the staged tree        |pinvou3-app/scripts/tauri/build.js|manifest.resourceBytes !== stagedSummary.bytes"
+  "APP|Post-double-dash cargo target option detected       |pinvou3-app/scripts/tauri/build.js|line:function postDoubleDashCargoTarget(args) {"
 )
 
 for fp in "${fingerprints[@]}"; do
@@ -765,15 +779,15 @@ done
 # cross-checks len(fingerprints) == literal through this script's own bash
 # array parsing, so new anchors must advance that literal too.
 fingerprint_total="${#fingerprints[@]}"
-if [[ "$fingerprint_total" -ge 459 ]]; then
-  green "  ✓ fingerprint layer keeps at least 459 registered anchors (actual ${fingerprint_total})"
+if [[ "$fingerprint_total" -ge 465 ]]; then
+  green "  ✓ fingerprint layer keeps at least 465 registered anchors (actual ${fingerprint_total})"
 else
   # Worded deliberately differently from the forkguard name floor's pinned
   # failure phrase: the consistency test
   # (scripts/tests/test_fork_guard_floor.py) pairs each floor's condition
   # and message by phrase, and sharing one phrase across both floors would
   # make its search match the wrong entry.
-  red "  ✗ fingerprint layer has only ${fingerprint_total:-0} anchors, below the registered floor of 459"
+  red "  ✗ fingerprint layer has only ${fingerprint_total:-0} anchors, below the registered floor of 465"
   fail=1
 fi
 
