@@ -954,3 +954,43 @@ test('A3 control: a hidden recovered prior stays final against a newer waiting r
   const cards = lane.items.filter(item => item?.modelRecovery?.operation_id === 'op-x');
   assert.equal(cards.length, 0, 'recovered/interrupted episodes never reopen on hydration');
 });
+
+// ── Round-8 A16 P3-1: numeric turn_id must not bypass the regressive guard ──
+// isRegressiveForegroundWaitingRow compared the persisted row's turn_id with
+// the owning turn id using strict !==, while the analyzer normalizes ids with
+// String(): a settled prior row whose turn_id is a NUMBER equal to the owning
+// string ("42" vs 42 — hand-edited session JSON or a backend writer bug) was
+// skipped, and the late regressive waiting replay passed the guard and was
+// recorded into lane.timeline.
+
+test('A16 fix: a numeric turn_id settled prior row still fires the regressive guard', () => {
+  const regressiveWaiting = { operation_id: 'op-num', state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline };
+  const numericPriorLane = createNativeLane();
+  numericPriorLane.timeline.push(
+    { turn_id: '42', event: 'user_start', timestamp: 1000 },
+    // The settled prior row carries a NUMERIC turn_id equal to the owning
+    // string; its card is long gone (hydration drops settled terminal cards).
+    { turn_id: 42, event: 'model_recovery', timestamp: 1010,
+      model_recovery: { operation_id: 'op-num', state: 'recovered', attempt: 1, max_attempts: 5, next_retry_at_ms: null } },
+  );
+  applyNativeChatEvent(numericPriorLane, 'chat:transient_error', { session_id: 's',
+    model_recovery: regressiveWaiting }, { language: 'en' });
+  assert.equal(numericPriorLane.timeline.filter(event => (
+    event.event === 'model_recovery' && event.model_recovery?.state === 'waiting'
+  )).length, 0, 'the regressive waiting replay must be refused (not recorded) despite the numeric turn_id');
+  assert.equal(numericPriorLane.items.some(item => item?.modelRecovery?.state === 'waiting'), false,
+    'no waiting card may materialize from the regressive replay');
+
+  // Control: the identical string-typed prior keeps firing the guard.
+  const stringPriorLane = createNativeLane();
+  stringPriorLane.timeline.push(
+    { turn_id: '43', event: 'user_start', timestamp: 1000 },
+    { turn_id: '43', event: 'model_recovery', timestamp: 1010,
+      model_recovery: { operation_id: 'op-num', state: 'recovered', attempt: 1, max_attempts: 5, next_retry_at_ms: null } },
+  );
+  applyNativeChatEvent(stringPriorLane, 'chat:transient_error', { session_id: 's',
+    model_recovery: { ...regressiveWaiting, turn_id: 1000 } }, { language: 'en' });
+  assert.equal(stringPriorLane.timeline.filter(event => (
+    event.event === 'model_recovery' && event.model_recovery?.state === 'waiting'
+  )).length, 0, 'the string-typed control keeps refusing the regressive replay');
+});

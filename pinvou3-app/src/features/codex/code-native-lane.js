@@ -1151,12 +1151,20 @@ function isPreservableLiveRecoveryNotice(item) {
     && item.modelRecovery.state === 'waiting');
 }
 
+// Regressive foreground-wait classifier for the chat:transient_error arm.
+// turn_id is compared through String() exactly like the shared analyzer's
+// normalization (model-recovery.js applyEvent): a persisted row whose turn_id
+// is a NUMBER equal to the owning string id used to fail the strict compare,
+// be skipped, and let the regressive waiting receipt pass the guard
+// (round-8 A16 P3-1). Byte-faithful twin of the classic port in
+// src/shared/bridge-shared-helpers.js — keep both bodies identical (the
+// parity drift guard in tests/classic_recovery_parity.test.mjs compares them).
 function isRegressiveForegroundWaitingRow(timeline, turnId, receipt) {
   if (receipt.state !== 'waiting') return false;
   const operationId = stringOrNull(receipt.operation_id);
   for (let index = timeline.length - 1; index >= 0; index -= 1) {
     const row = timeline[index];
-    if (!row || row.event !== 'model_recovery' || row.turn_id !== turnId || !row.model_recovery) continue;
+    if (!row || row.event !== 'model_recovery' || String(row.turn_id) !== turnId || !row.model_recovery) continue;
     const prev = row.model_recovery;
     const prevOp = stringOrNull(prev.operation_id);
     if (operationId && prevOp && operationId !== prevOp) continue;
