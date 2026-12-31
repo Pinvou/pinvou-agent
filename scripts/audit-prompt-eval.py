@@ -534,7 +534,11 @@ def audit(directory, unsandboxed_verifier=False):
         # and the historical writer shape are identical). Requiring completed
         # here rejected exactly those records and aborted the batch after
         # earlier rows had already been emitted.
-        skipped_turn = row.get("status") == "dependency_not_run"
+        # 收紧（round-10 评审）：承认跳过记录还需报告为空——suite 对真实跳过
+        # 总是写 response-"{turn}.json" = "{}"（eval-prompt-suite 的跳过写入
+        # 分支）。产品把 status 字符串回显到带真实报告的行上时，该行按普通
+        # 行审计，而不是索要跳过检查并中止整批。
+        skipped_turn = row.get("status") == "dependency_not_run" and not report
         if skipped_turn:
             # A record that claims the turn never ran must carry the
             # dependency check false. Grader-only check values are carried

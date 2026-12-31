@@ -1177,6 +1177,70 @@ class SkippedDependencyReceiptTests(unittest.TestCase):
                              "never executed (RED pre-fix: one spawn)")
             self.assertEqual(rows[1]["checks"], {"dependency_session_available": False})
 
+    def test_skip_admission_requires_the_writer_empty_report(self):
+        # Tightening: admission needs status=dependency_not_run AND the
+        # writer's empty report (the suite always writes
+        # response-{turn}.json = "{}" for a real skip). Both directions are
+        # pinned: a real skip row (empty report) is still admitted with the
+        # dependency check pinned false, while a product echoing the status
+        # string onto a real row (non-empty report + full grader check set)
+        # audits NORMALLY — the old status-only admission demanded
+        # dependency_session_available=false for it and aborted the batch.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-consult"
+            trial.mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0"]}),
+                                             encoding="utf-8")
+            # Exactly what the writer emits for a skipped turn.
+            (trial / "response-0.json").write_text("{}", encoding="utf-8")
+            (root / "results.jsonl").write_text(json.dumps({
+                "model_id": "m1", "repetition": 0, "scenario": "consult", "turn": 0,
+                "status": "dependency_not_run", "passed": False,
+                "checks": {"dependency_session_available": False},
+                "tool_calls": 0, "failed_tools": 0, "tool_names": [],
+                "usage": None, "model_requests": []}) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                                encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            row = json.loads(out.getvalue().strip())
+            self.assertEqual(row["checks"], {"dependency_session_available": False},
+                             "a real skip row (empty report) must stay status-admitted")
+            self.assertFalse(row["passed"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-consult"
+            trial.mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0"]}),
+                                             encoding="utf-8")
+            (trial / "response-0.json").write_text(json.dumps(
+                {"status": "completed", "session_id": "s", "assistant_text": "结论"}),
+                encoding="utf-8")
+            (trial / "primary").mkdir()
+            (trial / "home/sessions").mkdir(parents=True)
+            (trial / "home/sessions/s.json").write_text(json.dumps({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "p0"}]}]}),
+                encoding="utf-8")
+            (root / "results.jsonl").write_text(json.dumps({
+                "model_id": "m1", "repetition": 0, "scenario": "consult", "turn": 0,
+                "status": "dependency_not_run", "passed": True,
+                "checks": {"completed": True, "turn_trace_available": True,
+                           "no_tools": True, "answered": True, "no_files": True},
+                "tool_calls": 0, "failed_tools": 0, "tool_names": [],
+                "usage": None, "model_requests": []}) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                                encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            row = json.loads(out.getvalue().strip())
+            self.assertNotIn("dependency_session_available", row["checks"],
+                             "an echoed status with a real report must not demand the skip check")
+            self.assertTrue(row["checks"]["completed"])
+            self.assertTrue(row["passed"], "the echoed row must audit normally")
+
     def test_skipped_row_with_non_bool_check_value_still_raises(self):
         skipped = {"model_id": "m1", "repetition": 0, "scenario": "artifact",
                    "turn": 1, "status": "dependency_not_run", "passed": False,
