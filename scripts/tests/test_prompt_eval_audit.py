@@ -1222,5 +1222,81 @@ class SuiteModuleLazyResolutionTests(unittest.TestCase):
         self.assertTrue(callable(getattr(suite, "safe_report_fields", None)))
 
 
+class AuditReentryMarkerGuardTests(unittest.TestCase):
+    """P2-4 (round-h review P2, seal-B2 C1 live repro): audit's own output
+    markers (automated_passed / audit_version / tool_accounting_changed —
+    exactly the set adjudication's OUTPUT_MARKERS comment names for this
+    tool) flowing back into audit() re-baseline automated_passed to the
+    re-audit's carried passed — a False→True edit on the circulating audited
+    JSONL is silently adopted and the original automatic record becomes
+    unrecoverable. Adjudication already rejects rows carrying audit markers;
+    this is the sibling-direction mirror: audit applies to raw automatic
+    receipts only."""
+
+    @staticmethod
+    def _write_raw_run(root):
+        trial = root / "m0-r0-consult"
+        trial.mkdir(parents=True)
+        (trial / "case.json").write_text(json.dumps({"prompts": ["p0"]}),
+                                         encoding="utf-8")
+        (trial / "response-0.json").write_text(json.dumps(
+            {"status": "completed", "session_id": "s", "assistant_text": "结论"}),
+            encoding="utf-8")
+        (trial / "home/sessions").mkdir(parents=True)
+        (trial / "home/sessions/s.json").write_text(json.dumps({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "p0"}]}]}),
+            encoding="utf-8")
+        (trial / "primary").mkdir()
+        (root / "results.jsonl").write_text(json.dumps({
+            "model_id": "m1", "repetition": 0, "scenario": "consult", "turn": 0,
+            "passed": False, "tool_calls": 0, "failed_tools": 0, "tool_names": [],
+            "checks": {"completed": True, "turn_trace_available": True,
+                       "no_tools": True, "answered": True, "no_files": True},
+            "usage": None, "model_requests": []}) + "\n", encoding="utf-8")
+        (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                            encoding="utf-8")
+
+    def test_audited_output_rows_are_rejected_not_re_baselined(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_raw_run(root)
+            first = io.StringIO()
+            with contextlib.redirect_stdout(first):
+                audit.audit(root)
+            audited = json.loads(first.getvalue().strip())
+            # automated_passed carries the raw automatic record (False); the
+            # recomputed verdict may legitimately differ (True here).
+            self.assertFalse(audited["automated_passed"])
+            self.assertTrue(audited["passed"])
+            # Feed the audited output back as input (the circulating audited
+            # JSONL shape): the re-audit must name-reject the row instead of
+            # overwriting automated_passed with the recomputed value.
+            (root / "results.jsonl").write_text(json.dumps(audited) + "\n",
+                                                encoding="utf-8")
+            with self.assertRaisesRegex(
+                    ValueError,
+                    r"results\.jsonl:1: input rows already carry audit markers "
+                    r"\['audit_version', 'automated_passed', 'tool_accounting_changed'\]; "
+                    r"audit applies to raw automatic receipts only "
+                    r"\(re-auditing would silently re-baseline the automatic record\)"):
+                audit.audit(root)
+
+    def test_each_audit_marker_alone_rejects_the_row(self):
+        for marker, value in (("automated_passed", False),
+                              ("audit_version", "turn-boundary-v1"),
+                              ("tool_accounting_changed", True)):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self._write_raw_run(root)
+                lines = (root / "results.jsonl").read_text(encoding="utf-8")
+                row = json.loads(lines)
+                row[marker] = value
+                (root / "results.jsonl").write_text(json.dumps(row) + "\n",
+                                                    encoding="utf-8")
+                with self.assertRaisesRegex(
+                        ValueError, r"input rows already carry audit markers"):
+                    audit.audit(root)
+
+
 if __name__ == "__main__":
     unittest.main()

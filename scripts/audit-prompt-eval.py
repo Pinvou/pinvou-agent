@@ -348,6 +348,16 @@ def expected_check_names(scenario, turn):
     return names
 
 
+# 本工具写进行内的全部判定标记（audit 循环内 automated_passed /
+# tool_accounting_changed / audit_version 三处赋值）：重入守卫按此集合拒绝，
+# 与 apply-prompt-adjudication 的 OUTPUT_MARKERS 同一收口——那边注释点名本
+# 工具的这三个标记与同一危险（round-h 评审 P2，live 复现），裁决侧守卫已
+# 拒绝携带本工具标记的行，这里是兄弟方向的镜像。不借用裁决工具的集合：那
+# 边一半标记本工具并不写。
+AUDIT_OUTPUT_MARKERS = frozenset(
+    {"automated_passed", "audit_version", "tool_accounting_changed"})
+
+
 def audit(directory, unsandboxed_verifier=False):
     receipt_file = directory / "results.jsonl"
     try:
@@ -393,6 +403,16 @@ def audit(directory, unsandboxed_verifier=False):
         raise ValueError(f"{manifest_path}: run manifest run_id must be a non-empty string when present")
     for original, number in zip(rows, receipt_numbers):
         row = dict(original)
+        # 审计输入必须是原始自动回执（见 AUDIT_OUTPUT_MARKERS 注释）：携带
+        # 本工具标记的行是已审计输出，再审计会把 automated_passed 重基线到
+        # 本次重算的 carried passed（False→True 被静默改写），原始自动记录
+        # 从此不可考——点名肇行拒绝。
+        markers = AUDIT_OUTPUT_MARKERS & set(row)
+        if markers:
+            raise ValueError(
+                f"{receipt_file}:{number}: input rows already carry audit markers "
+                f"{sorted(markers)}; audit applies to raw automatic receipts only "
+                f"(re-auditing would silently re-baseline the automatic record)")
         # round-8 评审 minor：行内字段此前裸 KeyError、model_id 不在 manifest
         # 时 models.index 裸 ValueError（… is not in list），都不带路径。在
         # 推导 trial 目录前即点名回执文件与行号。
