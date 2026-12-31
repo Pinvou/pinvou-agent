@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 // Round-6 review P2: the browser smoke scripts start an owned HTTP fixture
@@ -52,7 +53,7 @@ test('a launch failure after the http fixture started releases its receipt when 
     'a started-but-unused http fixture must be released by the failure path, not left registered to defeat the retry');
 });
 
-test('a genuinely unconfirmed teardown still files a blocking receipt', async () => {
+test('a genuinely unconfirmed teardown still files a blocking receipt', async t => {
   const { FixtureScope } = await import('./helpers/fixture-scope.mjs');
   const ledger = path.join(root, 'ledger-unconfirmed');
   fs.mkdirSync(ledger);
@@ -63,6 +64,16 @@ test('a genuinely unconfirmed teardown still files a blocking receipt', async ()
     id: 'wedged-http',
     close() { throw closeError; },
     verify: () => false,
+  });
+  // An unconfirmed close keeps its ID claim reserved by design; retire this
+  // test's own claim file after the assertions so the shared claims root
+  // stays clean (round-16 review P3).
+  const claimsDirectory = path.join(os.tmpdir(), 'pinvou-fixture-claims',
+    createHash('sha256').update(fs.realpathSync(ledger)).digest('hex'));
+  const claimPath = path.join(claimsDirectory, `${createHash('sha256').update('wedged-http').digest('hex')}.claim`);
+  t.after(() => {
+    fs.rmSync(claimPath, { force: true });
+    try { fs.rmdirSync(claimsDirectory); } catch { /* a sibling claim may still be live */ }
   });
   await assert.rejects(scope.close(), error => error.errors.includes(closeError));
   assert.equal(onlyReceiptState(ledger), 'unconfirmed',
