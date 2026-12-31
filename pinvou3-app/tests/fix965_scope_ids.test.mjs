@@ -341,7 +341,7 @@ test('persistent claim-directory disappearance still fails after the bounded ret
   }
 });
 
-test('a symbolic-link claim directory is still rejected while the retry covers ENOENT', t => {
+test('a symbolic-link claim directory is still rejected while the retry covers ENOENT', async t => {
   const root = makeRoot(t);
   const ledger = path.join(root, 'ledger');
   fs.mkdirSync(ledger);
@@ -351,10 +351,35 @@ test('a symbolic-link claim directory is still rejected while the retry covers E
   fs.mkdirSync(outside);
   fs.mkdirSync(path.dirname(claimsDirectory), { recursive: true });
   fs.symlinkSync(outside, claimsDirectory, process.platform === 'win32' ? 'junction' : 'dir');
-  t.after(() => fs.rmSync(path.dirname(claimsDirectory), { recursive: true, force: true }));
+  // The shared pinvou-fixture-claims root also carries other workers' live
+  // reservations (one hashed subdirectory per ledger). Teardown may remove
+  // only this test's own link; recursively deleting the root would drop
+  // sibling claims (round-16 review P2).
+  const siblingLedger = path.join(root, 'sibling-ledger');
+  fs.mkdirSync(siblingLedger);
+  const siblingScope = new FixtureScope({ ledger: siblingLedger });
+  const siblingRelease = siblingScope.register({ kind: 'probe', id: 'sibling-claim', close() {}, remove() {} });
+  const siblingClaimDirectory = claimsDirectoryFor(siblingLedger);
+  const siblingClaimFile = path.join(siblingClaimDirectory,
+    fs.readdirSync(siblingClaimDirectory).find(name => name.endsWith('.claim')));
+  t.after(() => {
+    fs.rmSync(claimsDirectory, { force: true });
+    siblingRelease();
+  });
 
-  assert.throws(() => scope.register({ kind: 'probe', id: 'symlinked-claims', close() {} }),
-    /fixture claim directory is not a plain directory/u,
-    'the identity guard must keep rejecting non-plain claim directories');
-  assert.equal(fs.readdirSync(outside).length, 0, 'no claim file escaped into the symlink target');
+  try {
+    assert.throws(() => scope.register({ kind: 'probe', id: 'symlinked-claims', close() {} }),
+      /fixture claim directory is not a plain directory/u,
+      'the identity guard must keep rejecting non-plain claim directories');
+    assert.equal(fs.readdirSync(outside).length, 0, 'no claim file escaped into the symlink target');
+  } finally {
+    fs.rmSync(claimsDirectory, { force: true });
+  }
+
+  // After this test retired only its own link, a sibling ledger's live claim
+  // must be untouched and releasable.
+  assert.ok(fs.existsSync(siblingClaimFile), 'a sibling ledger live claim must survive this test teardown');
+  await siblingRelease();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(siblingLedger, 'sibling-claim.json'), 'utf8')).state, 'released',
+    'the sibling claim stays reserved until its own owner releases it');
 });
