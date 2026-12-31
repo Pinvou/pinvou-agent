@@ -1,4 +1,4 @@
-import { analyzeRecoveryTimeline, recoveryAgentId, recoveryNotice, sameRecoveryReceiptIdentity, upsertRecoveryNotice, settleRecoveryNotices } from '../conversation/model-recovery.js';
+import { analyzeRecoveryTimeline, numericRetryAt, recoveryAgentId, recoveryNotice, sameRecoveryReceiptIdentity, upsertRecoveryNotice, settleRecoveryNotices } from '../conversation/model-recovery.js';
 // 代码模块原生（品悟 Engine）会话的本地会话车道。
 //
 // ACP 会话由后端维护 timeline（get_codex_acp_timeline）；原生会话复用主聊天的
@@ -1415,8 +1415,16 @@ function rebindForegroundRecoveryTurnIds(combined, localToFetchedTurnId) {
     if (event.event !== 'model_recovery' || !event.model_recovery || recoveryAgentId(event.model_recovery) !== null) continue;
     const turnId = event.turn_id ? String(event.turn_id) : '';
     const mappedId = localToFetchedTurnId.get(turnId);
-    if (mappedId) event.turn_id = mappedId;
-    else if ((!turnId || !startIds.has(turnId)) && lastOpenStartId) event.turn_id = lastOpenStartId;
+    if (mappedId) {
+      event.turn_id = mappedId;
+      // The row now belongs to a fetched (hydrated) turn, so the merge-time
+      // localOnly marker (stamped on surviving local extras) must go: timeline
+      // record consumers (pairDeepSeekTimeline/assignDeepSeekTimelines) would
+      // otherwise exclude the record from hydrated-turn assignment.
+      delete event.localOnly;
+    } else if ((!turnId || !startIds.has(turnId)) && lastOpenStartId) {
+      event.turn_id = lastOpenStartId;
+    }
   }
 }
 
@@ -1674,6 +1682,9 @@ function collectPersistedRecoveryCandidates(priorItems, context) {
 // to the bridge contract so the native hydration collapse cannot resolve the
 // ambiguity the bridge refuses: ceiling-only op-less identity cannot tell a
 // same-wait lag/progression from two DISTINCT waits at different attempts.
+// numericRetryAt itself is NOT ported: it is the shared export from
+// model-recovery.js (imported above), so the deadline parsing cannot drift
+// between the analyzer and this gate.
 // - cached-wins (persisted attempt < cached attempt): attempt progression
 //   within one wait moves the retry deadline monotonically forward, so the
 //   persisted row can only be an earlier attempt of the cached card's wait
@@ -1685,12 +1696,6 @@ function collectPersistedRecoveryCandidates(priorItems, context) {
 //   NEW wait's live card on attempt ordering alone.
 // - Equal attempts collapse only on equal deadlines; missing/degenerate
 //   deadlines on either side carry no ordering evidence and render both.
-function numericRetryAt(receipt) {
-  if (!receipt || receipt.next_retry_at_ms == null || receipt.next_retry_at_ms === '') return null;
-  const value = Number(receipt.next_retry_at_ms);
-  return Number.isFinite(value) ? value : null;
-}
-
 function hasOpLessDeadlineContinuity(cached, persisted) {
   const cachedRetryAt = numericRetryAt(cached);
   const persistedRetryAt = numericRetryAt(persisted);
@@ -1766,7 +1771,13 @@ function mergeReducedForegroundGroups(reduced) {
     const opCandidates = list.filter(candidate => stringOrNull(candidate.receipt.operation_id) !== null);
     if (opCandidates.length === 1 && list.length > 1) {
       const merged = reduceCandidateGroup(list);
-      merged.receipt = list.reduce((acc, candidate) => preferCandidateReceipt(acc, candidate.receipt), opCandidates[0].receipt);
+      // The op-bearing receipt is the lineage identity (live upsert matches
+      // XOR-equal operation_id, and the analyzer keys the same way), so the
+      // merged card keeps it even when preferCandidateReceipt let a strictly
+      // newer op-less twin win the recency comparison: identity is strictly
+      // richer than recency here. recoveryNotice never reads operation_id, so
+      // the receipt swap cannot desync the rendered bubble copy.
+      merged.receipt = opCandidates[0].receipt;
       result.push(merged);
     } else {
       result.push(...list);
@@ -2834,7 +2845,12 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
   // the local start survived as an extra (never a fetched start), and the
   // rollback busy/thinking baseline becomes the hydrated state.
   if (priorUndo) {
-    const rekeyedNotices = priorUndo.notices.map(snap => {
+    // Notice snapshots survive only non-authoritative hydrations, mirroring the
+    // transientSourceItems/placementsPriorItems/priorTimeline gating: a
+    // rewind/undo authoritative reload intentionally drops prior live state,
+    // so carrying the pre-send snapshots would let removeLocalUserMessage
+    // resurrect cards the reload already dropped.
+    const rekeyedNotices = authoritative ? [] : priorUndo.notices.map(snap => {
       const matched = lane.items.find(item => item && item.id === snap.id)
         || (snap.modelRecovery && lane.items.find(item => item?.modelRecovery
           && sameRecoveryReceiptIdentity(item.modelRecovery, snap.modelRecovery)));

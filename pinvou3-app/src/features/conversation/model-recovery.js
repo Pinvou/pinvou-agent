@@ -44,7 +44,7 @@ function numericAttempt(receipt) {
   return Number.isFinite(value) ? value : null;
 }
 
-function numericRetryAt(receipt) {
+export function numericRetryAt(receipt) {
   if (!receipt || receipt.next_retry_at_ms == null || receipt.next_retry_at_ms === '') return null;
   const value = Number(receipt.next_retry_at_ms);
   return Number.isFinite(value) ? value : null;
@@ -84,7 +84,9 @@ function selectBestMatch(items, predicate, scoreOf) {
 
 function receiptFallbackScore(entry, innerTurn, expectedAttempt, useInnerTurn) {
   let score = 0;
-  if (useInnerTurn && innerTurn && nonEmptyStringOrNull(entry.receipt.turn_id) === innerTurn) score += 4;
+  // Canonical alias-aware reader (turn_id || turnId): a stored camelCase
+  // receipt keeps the +4 inner-turn score exactly like its snake_case twin.
+  if (useInnerTurn && innerTurn && recoveryTurnId(entry.receipt) === innerTurn) score += 4;
   if (expectedAttempt != null && recoveryAttempt(entry.receipt) === expectedAttempt) score += 2;
   if (!entry.closed && entry.receipt.state === 'waiting') score += 1;
   return score;
@@ -291,7 +293,12 @@ export function analyzeRecoveryTimeline(events = []) {
         || (isReopenableTerminalState(entry.closedState)
           && nextAttempt != null && terminalAttempt != null && nextAttempt > terminalAttempt);
       if (turnBlocked || !reopenable) return false;
-    } else if (turnBlocked) {
+    } else if (turnBlocked && recoveryAgentId(entry.receipt) === null) {
+      // Open-entry turn termination only settles FOREGROUND waits. An
+      // agent-scoped entry is exempt (mirroring applyAssistantDone, which
+      // deliberately leaves children open): a detached child outlives the
+      // foreground turn, so its next receipt adopts in place — newer state
+      // wins instead of closing the entry and dropping the heartbeat.
       closeEntryState(entry, 'turn_closed', true);
       return false;
     } else {

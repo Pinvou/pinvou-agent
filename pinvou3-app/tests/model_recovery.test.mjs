@@ -13,8 +13,18 @@ import {
   analyzeRecoveryTimeline,
   filterUnclosedRecoveryItems,
   isRecoveryNoticeClosedInTimeline,
+  recoveryAgentId,
 } from '../src/features/conversation/model-recovery.js';
 import { conversationItemsForMode } from '../src/features/conversation/deepseek-conversation.js';
+import {
+  appendLocalUserMessage,
+  applyNativeChatEvent,
+  createNativeLane,
+  hydrateNativeLane,
+  removeLocalUserMessage,
+} from '../src/features/codex/code-native-lane.js';
+
+const userRow = text => ({ role: 'user', content: [{ type: 'text', text }] });
 
 const now = Date.now();
 const nextRetry = new Date(now + 60_000);
@@ -372,4 +382,176 @@ for (const lane of ['web', 'tauriMain']) {
   );
   assert.equal(genuineAnchors.anchored, true, 'a re-keyed genuine local start stays a real clock anchor');
   assert.equal(genuineAnchors.offsetMs, 3000);
+}
+
+// Round-7 fix pins: the code-native hydration helpers stay extractable through
+// the vm pattern so each pin below holds without importing lane module state;
+// hydrate-level behavior uses the public lane API directly.
+{
+  const laneSource = fs.readFileSync(new URL('../src/features/codex/code-native-lane.js', import.meta.url), 'utf8');
+  const extractFunction = name => {
+    const match = laneSource.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`));
+    assert.ok(match, `${name} must stay extractable for this guard pin`);
+    return match[0];
+  };
+  const slot = (receipt, turnId) => ({
+    item: null,
+    receipt,
+    turnId,
+    recoveryScopeTurnId: turnId,
+    sliceIndex: 2,
+    boundaryUserIndex: null,
+    slotPriority: 0,
+  });
+
+  // Finding 1 (merge op-displacement): a turn group with exactly one
+  // op-bearing candidate plus a strictly-newer op-less twin must keep the
+  // op-bearing receipt on the merged card. operation_id is the lineage
+  // identity (live upsert requires XOR-equal operation_id), and
+  // recoveryNotice never reads operation_id so the rendered copy cannot
+  // desync when the receipt keeps the op-bearing form.
+  {
+    const sandbox = {
+      recoveryAgentId,
+      stringOrNull: value => (value == null || value === '' ? null : String(value)),
+    };
+    vm.runInNewContext([
+      extractFunction('preferNewerRecoveryReceipt'),
+      extractFunction('preferCandidateReceipt'),
+      extractFunction('candidateSlotScore'),
+      extractFunction('reduceCandidateGroup'),
+      extractFunction('mergeReducedForegroundGroups'),
+    ].join('\n'), sandbox);
+    const opReceipt = { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 5000, operation_id: 'merge-op-1' };
+    const newerOpLess = { state: 'waiting', attempt: 3, max_attempts: 20, next_retry_at_ms: 6000 };
+    const merged = sandbox.mergeReducedForegroundGroups([
+      slot(opReceipt, 'turn-merge-1'),
+      slot(newerOpLess, 'turn-merge-1'),
+    ]);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].receipt.operation_id, 'merge-op-1',
+      'the merged card must keep the op-bearing receipt identity even when an op-less twin is strictly newer');
+    assert.equal(merged[0].recoveryScopeTurnId, 'turn-merge-1');
+  }
+
+  // Finding 2 (localOnly stamp survives rebind): a surviving local
+  // model_recovery row stamped localOnly by mergeRecoveryTimeline must lose
+  // the marker when rebindForegroundRecoveryTurnIds re-keys it onto a fetched
+  // turn id, so merged-timeline records treat it as hydrated-turn evidence;
+  // rows without a fetched mapping keep the marker.
+  {
+    const sandbox = { recoveryAgentId };
+    vm.runInNewContext(extractFunction('rebindForegroundRecoveryTurnIds'), sandbox);
+    const reboundRow = {
+      event: 'model_recovery', turn_id: 'ui_native_2', timestamp: 10,
+      model_recovery: { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: 5000 },
+    };
+    const keptRow = {
+      event: 'model_recovery', turn_id: 'ui_native_9', timestamp: 11,
+      model_recovery: { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 4000 },
+    };
+    for (const row of [reboundRow, keptRow]) {
+      Object.defineProperty(row, 'localOnly', { value: true, enumerable: false, configurable: true });
+    }
+    sandbox.rebindForegroundRecoveryTurnIds([
+      { event: 'user_start', turn_id: 'turn-fetched-1', timestamp: 0 },
+      { event: 'assistant_done', turn_id: 'turn-fetched-1', timestamp: 5 },
+      { event: 'user_start', turn_id: 'ui_native_9', timestamp: 6 },
+      reboundRow,
+      keptRow,
+    ], new Map([['ui_native_2', 'turn-fetched-1']]));
+    assert.equal(reboundRow.turn_id, 'turn-fetched-1', 'the explicit local-to-fetched mapping re-keys the row');
+    assert.equal(reboundRow.localOnly, undefined,
+      'a row re-keyed onto a fetched turn id must drop its merge-time localOnly marker');
+    assert.equal(keptRow.turn_id, 'ui_native_9', 'a row with its own surviving start keeps its turn id');
+    assert.equal(keptRow.localOnly, true, 'rows without a fetched mapping keep the localOnly marker');
+  }
+
+  // Finding 3 (removeLocalUserMessage resurrect): the optimistic undo carries
+  // notice snapshots only across non-authoritative hydrations. A rewind/undo
+  // authoritative reload intentionally drops prior live state, so its re-key
+  // must not keep stale notice snapshots around for a later rollback to
+  // resurrect (mirror the transient preserve gating doctrine).
+  {
+    const lane = createNativeLane();
+    const priorReceipt = {
+      operation_id: 'prior-op', state: 'waiting', attempt: 2, max_attempts: 20,
+      next_retry_at_ms: Date.now() + 120_000,
+    };
+    applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: priorReceipt }, { language: 'en' });
+    const optimisticId = appendLocalUserMessage(lane, 'authoritative reload prompt');
+    assert.equal(lane.optimisticRecoveryUndo.notices.length, 1,
+      'precondition: the undo snapshots the prior running card');
+    hydrateNativeLane(lane, { messages: [userRow('authoritative reload prompt')] }, [], { authoritative: true });
+    assert.equal(lane.items.some(item => item?.modelRecovery?.operation_id === 'prior-op'), false,
+      'precondition: the authoritative reload dropped the prior live card');
+    assert.equal(lane.optimisticRecoveryUndo.notices.length, 0,
+      'an authoritative reload must not carry stale notice snapshots');
+    removeLocalUserMessage(lane, optimisticId);
+    assert.equal(lane.items.some(item => item?.modelRecovery?.operation_id === 'prior-op'), false,
+      'the rollback must not resurrect the dropped card after an authoritative reload');
+  }
+
+  // Finding 4a (numericRetryAt dedup): the helper lives once in
+  // model-recovery.js and the native lane imports it instead of carrying a
+  // drifting local copy (hasOpLessDeadlineContinuity stays a deliberate local
+  // port of the bridge contract).
+  {
+    assert.doesNotMatch(laneSource, /function numericRetryAt\(/,
+      'code-native-lane must not carry a local numericRetryAt copy');
+    assert.match(laneSource, /import \{[^}]*numericRetryAt[^}]*\} from '\.\.\/conversation\/model-recovery\.js'/,
+      'code-native-lane must import numericRetryAt from model-recovery.js');
+    const recoverySource = fs.readFileSync(new URL('../src/features/conversation/model-recovery.js', import.meta.url), 'utf8');
+    assert.match(recoverySource, /export function numericRetryAt\(/,
+      'model-recovery.js must export numericRetryAt');
+  }
+
+  // Finding 4b (receiptFallbackScore alias drift): the +4 inner-turn score
+  // reads the canonical recoveryTurnId (turn_id || turnId), so an entry whose
+  // stored receipt carries the camelCase alias scores identically to its
+  // snake_case twin and still wins the unambiguous fallback match.
+  {
+    const t4b = Date.now() - 90_000;
+    const childReceipt = (innerKey, innerValue) => ({
+      state: 'waiting', attempt: 2, max_attempts: 10, next_retry_at_ms: t4b + 120_000,
+      [innerKey]: innerValue,
+    });
+    // Entry A (outer-a) is closed by the later user_start while entry B
+    // (outer-b) stays open, so only the +4 inner-turn score can make A win.
+    const timeline4b = aliasKey => ([
+      { event: 'user_start', turn_id: 'outer-a', timestamp: t4b },
+      { event: 'model_recovery', turn_id: 'outer-a', timestamp: t4b + 1, model_recovery: childReceipt(aliasKey, 'inner-9') },
+      { event: 'user_start', turn_id: 'outer-b', timestamp: t4b + 2 },
+      { event: 'model_recovery', turn_id: 'outer-b', timestamp: t4b + 3, model_recovery: childReceipt('turn_id', 'inner-8') },
+    ]);
+    const query4b = { state: 'waiting', attempt: 2, max_attempts: 10, next_retry_at_ms: t4b + 120_000, turn_id: 'inner-9' };
+    assert.equal(analyzeRecoveryTimeline(timeline4b('turn_id')).matchEntry(query4b)?.turnId, 'outer-a',
+      'control: a snake_case stored receipt scores the +4 inner-turn match');
+    assert.equal(analyzeRecoveryTimeline(timeline4b('turnId')).matchEntry(query4b)?.turnId, 'outer-a',
+      'a camelCase alias stored receipt must score the +4 inner-turn match identically');
+  }
+
+  // Finding 4c (child-close latent): an open agent-scoped entry is not closed
+  // by a terminated foreground turn — applyAssistantDone deliberately leaves
+  // children open, so the next child receipt adopts in place (newer state
+  // wins) instead of closing the entry and dropping the newer heartbeat.
+  {
+    const t4c = Date.now() - 60_000;
+    const childWait = attempt => ({
+      state: 'waiting', attempt, max_attempts: 10, next_retry_at_ms: t4c + 120_000, agent_id: 0,
+    });
+    const childTimeline = [
+      { event: 'user_start', turn_id: 'turn-child-9', timestamp: t4c },
+      { event: 'model_recovery', turn_id: 'turn-child-9', timestamp: t4c + 1, model_recovery: childWait(1) },
+      { event: 'assistant_done', turn_id: 'turn-child-9', timestamp: t4c + 2, status: 'Completed' },
+      { event: 'model_recovery', turn_id: 'turn-child-9', timestamp: t4c + 3, model_recovery: childWait(2) },
+    ];
+    const childAnalysis = analyzeRecoveryTimeline(childTimeline);
+    assert.equal(childAnalysis.entries.length, 1, 'the newer child heartbeat adopts the existing entry');
+    assert.equal(childAnalysis.entries[0].closed, false,
+      'a terminated foreground turn does not close an open child entry');
+    assert.equal(childAnalysis.entries[0].receipt.attempt, 2, 'the newer receipt wins');
+    assert.equal(childAnalysis.isReceiptClosed(childWait(2), 'turn-child-9'), false,
+      'the adopted child wait stays open for closure queries');
+  }
 }
