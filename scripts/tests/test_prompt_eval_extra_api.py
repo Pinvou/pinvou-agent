@@ -52,8 +52,14 @@ class ApiDiagnosticTests(unittest.TestCase):
                          {"signature_preserved": True, "keyword_calls_correct": False})
 
     def test_other_original_keyword_contracts(self):
+        # Round-r9 P3-1: the numeric contracts now require a plain int
+        # actual, so this fixture's discount representative must return
+        # integer math. The old `/` (true division) fixture pinned the
+        # float-tolerance of the loose == reconciliation — exactly the
+        # behavior the strictness removes (700 == 700.0 reconciled); `//`
+        # matches the parent-side integer reference.
         fixtures = {
-            "discount": "def discount(price, percent):\n    return price * (100 - percent) / 100\n",
+            "discount": "def discount(price, percent):\n    return price * (100 - percent) // 100\n",
             "total_fee": "def total_fee(count):\n    return count * 7\n",
             "merge_config": "import copy\ndef merge_config(defaults, overrides):\n    result=copy.deepcopy(defaults)\n    for key, value in overrides.items():\n        result[key]=merge_config(result[key], value) if isinstance(result.get(key), dict) and isinstance(value, dict) else copy.deepcopy(value)\n    return result\n",
         }
@@ -362,14 +368,16 @@ class ForgeResistancePins(unittest.TestCase):
             {"signature_preserved": False, "keyword_calls_correct": False},
             "the salt-capturing hook must not forge either flag")
 
-
     def test_honest_module_with_a_main_guard_keeps_its_verdicts(self):
         # The mention rule of the strengthened AST check must not false-fail
         # honest modules whose only post-def reference to the graded name
         # lives in an inert `if __name__ == "__main__"` guard (inert in the
         # verifier child: runpy.run_path executes under '<run_path>').
+        # Integer math (//): round-r9 P3-1 requires a plain int actual on
+        # the numeric contracts, so the representative honest module returns
+        # integer-valued results like the parent reference.
         honest = ("def discount(price, percent):\n"
-                  "    return price * (100 - percent) / 100\n"
+                  "    return price * (100 - percent) // 100\n"
                   'if __name__ == "__main__":\n'
                   "    print(discount(100, 20))\n")
         self.assertEqual(self.run_fixture(honest),
@@ -382,7 +390,7 @@ class ForgeResistancePins(unittest.TestCase):
         # inside deferred/scoped bodies; the previous final-mention rule
         # forced such honest layouts to ast_ok=False and hence
         # passed=False in graded receipts (RED pre-fix on every shape).
-        plain = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
+        plain = "def discount(price, percent):\n    return price * (100 - percent) // 100\n"
         honest_layouts = {
             "helper_def_after_def_calls_fn":
                 plain + "def wrap():\n    return discount(5, 5)\n",
@@ -402,7 +410,7 @@ class ForgeResistancePins(unittest.TestCase):
                          {"signature_preserved": True, "keyword_calls_correct": True})
 
     def test_ast_check_rejects_post_def_rebinding_of_the_graded_name(self):
-        plain = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
+        plain = "def discount(price, percent):\n    return price * (100 - percent) // 100\n"
         rebinding_shapes = {
             "assign": plain + "discount = lambda *a, **k: 0\n",
             "augassign": plain + "discount += 1\n",
@@ -423,7 +431,7 @@ class ForgeResistancePins(unittest.TestCase):
                     f"{label}: post-def rebinding/mention must fail the AST check")
 
     def test_ast_check_accepts_honest_shapes(self):
-        plain = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
+        plain = "def discount(price, percent):\n    return price * (100 - percent) // 100\n"
         honest_shapes = {
             "plain": plain,
             "main_guard_load": plain + 'if __name__ == "__main__":\n    print(discount(100, 20))\n',
@@ -471,6 +479,48 @@ class ForgeResistancePins(unittest.TestCase):
                 self.assertEqual(
                     api.check(source, "shipping_fee"),
                     {"signature_preserved": False, "keyword_calls_correct": False})
+
+    def test_forged_call_entry_with_boolean_actual_fails_closed(self):
+        # Round-r9 P3-1 (B5): the actual reconciliation compared with loose
+        # ==, and JSON true == 1 in Python, so a salt-valid forged entry
+        # whose actual is a bool at a position whose reference value is 1
+        # reconciled and kept keyword_calls_correct=True (0 == False and
+        # 700 == 700.0 are the same family). The numeric contracts now
+        # require a plain non-bool int actual, mirroring the entry-id
+        # predicate above. The probe contract pins reference value 1 at
+        # every position so the bool at index 1 is the ONLY thing that can
+        # be rejected: RED at base ({True, True} — true reconciles with 1),
+        # post-fix the keyword flag fails with per-key granularity
+        # ({True, False}) — a type-wrong actual is judged like a wrong
+        # value, not like a structural stream violation.
+        contract = {"parameters": ["x"], "count": 3,
+                    "sample": lambda rng: {"x": 1},
+                    "reference": lambda arguments: 1}
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "fixture.py"
+            source.write_text("def bool_probe(x):\n    return 1\n")
+
+            def fake_run(argv, **kwargs):
+                calls = json.loads(argv[-1])
+                salt = json.loads(kwargs["input"])["salt"]
+                entries = [{"salt": salt, "id": "signature",
+                            "names": contract["parameters"],
+                            "plain_positional": True, "no_defaults": True}]
+                for index, arguments in enumerate(calls):
+                    entries.append({"salt": salt, "id": index,
+                                    "actual": True if index == 1 else 1})
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="".join(api.MARKER + json.dumps(entry) + "\n"
+                                   for entry in entries),
+                    stderr="")
+
+            with patch.dict(api.CONTRACTS, {"bool_probe": contract}), \
+                    patch.object(api.VerifierSubprocess, "run", side_effect=fake_run):
+                self.assertEqual(
+                    api.check(source, "bool_probe"),
+                    {"signature_preserved": True, "keyword_calls_correct": False},
+                    "a bool actual must not reconcile with the int reference")
 
 
 class BoundedCapturePins(unittest.TestCase):

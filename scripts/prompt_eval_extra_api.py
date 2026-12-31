@@ -121,8 +121,11 @@ def _random_pairs(rng, count):
 # 符的条目）挡住了零成本的 import 期伪造；残差收敛为已披露的同解释器
 # __main__ 帧内省类（模块运行期仍能看到自己的 argv 与运行帧）——盐值
 # 协议与 AST 绑定核对的目标是把伪造门槛从平凡抬升到残差级，而非根除。
-# discount 域取 100 的倍数价与 5 的倍数百分比，保证参照值是精确整数，
-# floor 与四舍五入语义分歧不会误伤诚实实现。
+# discount 域取 100 的倍数价与 5 的倍数百分比，保证参照值是精确整数：
+# 数值契约（discount/shipping_fee/total_fee）回报的 actual 必须是普通
+# int——bool/float 一律判负（round-r9 P3-1，与条目 id 同一谓词）——以
+# // 或 round 返回整数的诚实实现不受误伤，真除 / 返回浮点的实现不再
+# 通过核对。
 CONTRACTS = {
     "discount": {"parameters": ["price", "percent"], "count": 8,
                  "sample": lambda rng: {"price": 100 * rng.randint(1, 10),
@@ -178,17 +181,20 @@ def _ast_signature_ok(source, function, parameters, root=None):
     caught. That coverage is not exhaustive: constant-keyed runtime
     rebinding that produces no AST binding node (globals()["<name>"] =
     decoy) and a decorator on the graded def itself are NOT AST-visible to
-    this diagnostic. Both remain caught by the behavioral output gate
-    (keyword_calls_correct), which fails the forged runtime on the
-    reference calls — this check is diagnostic-only and never promotes a
-    source past that gate. The tail scan additionally rejects IMPORT-TIME-
-    EXECUTABLE mentions: a module-level statement after the final def that
-    uses/calls the graded name is exactly the stub-def import-time forgery
-    shape — except for an inert `if __name__ == "__main__":` guard, whose
-    body is unreached at import and in the verifier child (runpy.run_path
-    runs the module under '<run_path>') unless the module rebinds
-    `__name__` first (the disclosed same-interpreter residual class, where
-    forged entries still need the stdin salt or the __main__ frame). Names
+    this diagnostic. In an HONEST marker stream both are still caught by
+    the behavioral output gate (keyword_calls_correct), which fails the
+    forged runtime on the reference calls — the honesty of the stream
+    itself is the child program's emission-prebind guarantee, not
+    something this AST check provides; this check is diagnostic-only and
+    never promotes a source past that gate. The tail scan additionally
+    rejects IMPORT-TIME-EXECUTABLE mentions: a module-level statement
+    after the final def that uses/calls the graded name is exactly the
+    stub-def import-time forgery shape — except for an inert
+    `if __name__ == "__main__":` guard, whose body is unreached at import
+    and in the verifier child (runpy.run_path runs the module under
+    '<run_path>') unless the module rebinds `__name__` first (the
+    disclosed same-interpreter residual class, where forged entries still
+    need the __main__ frame to recover the stdin salt). Names
     merely referenced inside helper def/class bodies defined after the
     graded def are honest: their loads cannot rebind the vouched binding
     and call only the def this check just inspected (round-r6 P2-2 — the
@@ -249,9 +255,9 @@ def _ast_signature_ok(source, function, parameters, root=None):
         # (runpy.run_path uses '<run_path>') UNLESS the module rebinds
         # `__name__` first — a rebinding module is the disclosed
         # same-interpreter residual class, and even then its forged entries
-        # still need the stdin salt or the __main__ frame. Anything else
-        # (an inequality test, a non-"__main__" constant, or a non-empty
-        # else that DOES run in the child) is not exempt.
+        # still need the __main__ frame to recover the stdin salt. Anything
+        # else (an inequality test, a non-"__main__" constant, or a
+        # non-empty else that DOES run in the child) is not exempt.
         if not isinstance(node, ast.If) or node.orelse or not isinstance(node.test, ast.Compare):
             return False
         compare = node.test
@@ -429,16 +435,22 @@ def check(source, function, root=None):
     Each diagnostic run carries a fresh capability secret on the child's
     stdin FIRST line; the child program reads it before the module executes
     and binds it into every marker line, and the parent rejects entries whose
-    secret differs. The randomized raw call arguments still ride the child
-    argv and the reference is public, so a hostile module that introspects
-    the running __main__ frame to recover the secret can still forge a
-    report — that __main__-introspection class is the documented residual,
-    and the salt protocol plus the AST binding check in _ast_signature_ok
-    raise the bar from trivial import-time forgery to that residual class,
-    not to perfection. This module's boundary remains that it never REPLACES
-    the score with such a report (the frozen primary record stays untouched)
-    and that the parent still reconciles every reported actual against its
-    own reference values. A module that exits early or omits calls fails
+    secret differs. The child also prebinds its emission names
+    (json.dumps/json.loads/sys.stdout) before the secret is consumed, so a
+    graded module cannot capture the secret from the child's own marker
+    emission or silence its report lines. The randomized raw call arguments
+    still ride the child argv and the reference is public, so a hostile
+    module that introspects the running __main__ frame to recover the secret
+    can still forge a report — that __main__-introspection class remains the
+    dominant documented residual, not the only conceivable one; the salt
+    protocol, the emission prebind, and the AST binding check in
+    _ast_signature_ok raise the bar from trivial import-time forgery to that
+    residual class, not to perfection. This module's boundary remains that
+    it never REPLACES the score with such a report (the frozen primary
+    record stays untouched) and that the parent still reconciles every
+    reported actual against its own reference values, type-strictly for the
+    numeric contracts (a plain non-bool int actual). A module that exits
+    early or omits calls fails
     both flags regardless. The child's captured stdout/stderr are drained
     through capped pipes: output beyond MAX_CHILD_CAPTURE_BYTES per stream
     breaks the pipe, kills the flooding child, and fails the diagnostic
@@ -532,7 +544,23 @@ def check(source, function, root=None):
             # or a forged salt-valid call entry at index 0 slips through the
             # identity check (round-r4 review follow-up).
             return failed
-        if payload['actual'] != _expected(function, arguments):
+        actual = payload['actual']
+        if (function != "merge_config"
+                and (not isinstance(actual, int) or isinstance(actual, bool))):
+            # Round-r9 P3-1 (B5): the numeric contracts' reference values are
+            # exact ints, so the reported actual must be a plain non-bool int
+            # — JSON true == 1, 0 == False and 700 == 700.0 must not
+            # reconcile (same predicate as the entry-id check above).
+            # merge_config's expected values are deep-merged dicts, which no
+            # bool/float can equal, so its comparison has no confusion
+            # family. A type-wrong actual fails keyword_calls_correct like a
+            # wrong value — the diagnostic's per-key granularity is kept for
+            # complete but failing reports (including the child's honest
+            # {'error_kind': ...} markers), and whole-report fail-closed
+            # stays reserved for structural stream violations (salt gate,
+            # entry shape, ids, counts).
+            keyword_ok = False
+        elif actual != _expected(function, arguments):
             keyword_ok = False
     return {"signature_preserved": signature_ok and not forged,
             "keyword_calls_correct": keyword_ok and not forged}

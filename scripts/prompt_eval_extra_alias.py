@@ -21,9 +21,14 @@ from prompt_eval_sandbox import VerifierSubprocess, verifier_child_argv
 
 PROGRAM = r'''
 import sys
-# Shadow-import closure (see sandbox.verifier_child_flags): purge the
-# model-owned workspace from sys.path before any stdlib name is bound
-# (works on every interpreter version, with or without -P).
+# Shadow-import hygiene (see sandbox.verifier_child_flags): purge the
+# model-owned workspace from sys.path before any stdlib name is bound, so
+# a planted workspace module cannot shadow the child's stdlib imports
+# through that ''/cwd channel. This closes one shadowing channel, not the
+# tool's forgery class: this tool stays diagnostic-only, with the
+# marker-forgery residual disclosed in the module docstring above and
+# judgement-bearing graders directed to the parent-side reconciliation in
+# extra_api/merge_oracle.
 sys.path[:] = [entry for entry in sys.path if entry != ""]
 import os
 sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]
@@ -84,7 +89,7 @@ def check(path):
         # Round-r2 P3: migrated to the shared verifier-child spawn (same -B/-P
         # flags and the same in-child stdlib prebind as every other verifier
         # child) so a planted workspace module cannot shadow the child's
-        # stdlib imports on any interpreter.
+        # stdlib imports through the ''/cwd channel.
         result = VerifierSubprocess.run(verifier_child_argv(PROGRAM, str(path.resolve())),
                                         capture_output=True, text=True, errors="replace", timeout=10)
         return result.returncode == 0 and "EXTRA_ORACLE_OK" in result.stdout
