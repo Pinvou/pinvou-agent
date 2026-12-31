@@ -2381,6 +2381,25 @@ class AdditionalHardeningPins(unittest.TestCase):
             drifted.unsandboxed_verifier = False
             with self.assertRaisesRegex(ValueError, "same frozen binary"):
                 suite.run(drifted)
+            # Reverse leg: recorded False, resume with True must drift the
+            # same way. The manifest comparison is a bool inequality (both
+            # directions reject), so this leg pins the symmetric half of
+            # the "both directions" resume-drift claim.
+            plain_output = root / "output-plain"
+            plain_args = SimpleNamespace(output=plain_output, home_template=template,
+                                         model_id=["fixture"], binary=binary, variant="candidate",
+                                         cases="untrusted_data", repetitions=1,
+                                         unsandboxed_verifier=False)
+            with patch.object(suite.subprocess, "run", return_value=result), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                suite.run(plain_args)
+            plain_manifest = json.loads(
+                (plain_output / "manifest.json").read_text(encoding="utf-8"))
+            self.assertFalse(plain_manifest["unsandboxed_verifier"])
+            resumed = SimpleNamespace(**vars(plain_args))
+            resumed.unsandboxed_verifier = True
+            with self.assertRaisesRegex(ValueError, "same frozen binary"):
+                suite.run(resumed)
 
             audit_dir = root / "audit"
             audit_dir.mkdir()
