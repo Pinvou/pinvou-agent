@@ -1198,7 +1198,7 @@ Object.assign(dictZh.uiSettingsDetail, {
     duplicate_identity:'已存在模型 ID 和服务地址相同的模型。请编辑那条记录，或改用不同的模型 ID 或服务地址。',
     credential_read_failed:'无法从凭据存储中读取已存储的凭据，已拒绝保存，已保存的配置保持不变。',
     keyring_unreachable:'系统钥匙串不可用，无法确认或写入凭据，已拒绝保存，已保存的配置保持不变。',
-    credential_store_unavailable:'凭据存储不可用，无法安全保存凭据，本次保存已被拒绝，原有设置保持不变。请解锁或修复凭据存储（或切换至文件后端）后重试。',
+    credential_store_unavailable:'凭据存储不可用，无法安全保存凭据，本次保存已被拒绝，原有设置保持不变。请解锁或修复凭据存储（或切换至文件后端）；若已选择文件后端，请检查其存储路径，路径缺失或不可写时请先修复。然后再重试。',
     credential_write_failed:'凭据写入存储失败（可能是磁盘空间不足、权限不足，或凭据存储损坏、过大，或钥匙串格式/大小错误）。本次保存已被拒绝，已保存的配置保持不变。请检查磁盘空间和凭据存储目录权限后重试。',
     settings_write_failed:'设置文件写入失败（可能是锁文件无法创建、打开或加锁失败、磁盘空间不足或权限不足）。本次保存已被拒绝，已保存的配置保持不变。请检查磁盘空间以及 settings.json 及其锁文件的权限后重试。',
     settings_recovery_required:'设置文件无法安全替换：settings.json 本体当前缺失，本次写入未完成提交。写入中断的恢复副本（写入的新内容与/或原内容的备份，文件名形如 .settings.json.tmp-… 和 .settings.json.bak-…）可能仍保留在其旁边，因此不能保证原设置未变——现在重试可能会从默认值重建 settings.json，而原设置只存在于这些副本中。请先不要重试：将最新的 .settings.json.bak-… 副本恢复为 settings.json（或先查看这些副本并保留所需内容），然后再重试。',
