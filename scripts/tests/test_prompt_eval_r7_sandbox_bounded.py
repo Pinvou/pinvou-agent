@@ -28,11 +28,18 @@ Machine-sealed findings this file pins:
   graded as zero unexpected successes. The shipped child always writes the
   key; the parent now requires it like ran/failed/errors.
 
-- B1 P3s: LD_AUDIT (glibc audit modules execute before main — pre-main
-  code channel, machine-proven by lane B1) and PYTHONUSERBASE (redirects
-  the per-user site-packages tree; site imports usercustomize from it
-  before the child program runs — pre-salt shadow) survived
+- B1 P3s: LD_AUDIT (glibc audit modules execute before main — a pre-main
+  code-execution channel, machine-proven by lane B1) and PYTHONUSERBASE
+  (redirects the per-user site-packages tree; site imports usercustomize
+  from it before the child program runs — a pre-salt shadow) survived
   _clean_child_env.
+
+- M13 (fail-safe seal): no pin covered the probe-under-clean-env half of
+  child_supports_safe_path_flag — every other env-hostility injection
+  stubs the probe, and capability tests ran under the ambient env only.
+  This file runs the REAL probe under a hostile PYTHONHOME; the RED proof
+  is mutant-based because the clean-env fix itself already shipped (see
+  the pin comment).
 """
 
 import contextlib
@@ -478,6 +485,41 @@ class ChildEnvAuditChannelPins(unittest.TestCase):
                     "an honest failing workspace must still fail with "
                     "inert LD_AUDIT/PYTHONUSERBASE present "
                     "(behavior-neutral control)")
+
+
+class HostileEnvProbePins(unittest.TestCase):
+    """M13 (fail-safe seal): no pin covered the probe-under-clean-env
+    half of child_supports_safe_path_flag — every other env-hostility
+    injection stubbed the probe, and the capability pins ran under the
+    ambient env only. The real probe must keep reporting the child's TRUE
+    -P capability under a hostile PYTHONHOME, because it probes with
+    _clean_child_env() (which strips PYTHONHOME); a raw-env probe fails
+    to boot (exit 1) and the lru_cache would keep a permanent purge-only
+    downgrade (defense-in-depth loss: the ''/cwd purge still closes the
+    alias channel, but -P is dropped for the process lifetime)."""
+
+    def test_probe_reports_true_capability_under_hostile_pythonhome(self):
+        expected = sys.version_info >= (3, 11)
+        probe = sandbox.child_supports_safe_path_flag
+        try:
+            with patch.dict(os.environ,
+                            {"PYTHONHOME": "/nonexistent/garbage"}):
+                probe.cache_clear()
+                self.assertEqual(
+                    probe(sys.executable), expected,
+                    "under a hostile PYTHONHOME the probe must still "
+                    "report the child's true -P capability because it "
+                    "probes with _clean_child_env() (raw-env mutant RED: "
+                    "the probe child fails to boot and caches False)")
+        finally:
+            probe.cache_clear()
+            probe(sys.executable)  # re-warm under the ambient env
+        # Control leg: the same probe under the ambient env agrees with
+        # the interpreter's real capability.
+        self.assertEqual(
+            probe(sys.executable), expected,
+            "the probe must agree with the ambient-env capability "
+            "(control leg)")
 
 
 if __name__ == "__main__":
