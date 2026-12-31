@@ -19,6 +19,9 @@ Pin families (each proven RED against the un-fixed driver before its fix):
 - resume request shape: saved["request"] must be an object with an integer
   timeout_secs before any use (bare TypeError/KeyError previously escaped
   even the CLI ValueError wrap).
+- atomic write tmp hardening: the predictable <name>.write-tmp staging path
+  followed a planted symlink out of the output directory; mkstemp staging
+  does not.
 
 The capture-cap pins drive the real child processes through the real
 driver path: they are the integration seam for sandbox.bounded_run (lane
@@ -433,6 +436,29 @@ class ResumeRequestShapePins(unittest.TestCase):
                         community_runtime(community_driver):
                     with self.assertRaisesRegex(ValueError, r"case\.json request"):
                         community_driver.run(args)
+
+
+class AtomicWriteSymlinkPins(unittest.TestCase):
+    """The predictable <name>.write-tmp staging path followed a planted
+    symlink: write() must stage through an unpredictable mkstemp file and
+    never write through an attacker-planted link."""
+
+    def test_planted_tmp_symlink_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = root / "outside"
+            outside.mkdir()
+            victim = outside / "victim.txt"
+            victim.write_text("VICTIM", encoding="utf-8")
+            target = root / "manifest.json"
+            target.write_text("ORIGINAL", encoding="utf-8")
+            os.symlink(victim, target.with_name(target.name + ".write-tmp"))
+            suite_driver.write(target, "NEW CONTENT")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "VICTIM",
+                             "the planted symlink must not be followed")
+            self.assertFalse(target.is_symlink(),
+                             "the target must end as a regular file, not the moved link")
+            self.assertEqual(target.read_text(encoding="utf-8"), "NEW CONTENT")
 
 
 if __name__ == "__main__":

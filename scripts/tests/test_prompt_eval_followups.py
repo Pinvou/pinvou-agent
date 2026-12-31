@@ -2519,7 +2519,7 @@ class DriverRobustnessFollowupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "manifest.json"
             target.write_text("ORIGINAL", encoding="utf-8")
-            real_open = Path.open
+            real_fdopen = os.fdopen
 
             class PartialThenFail:
                 def __init__(self, handle):
@@ -2536,13 +2536,14 @@ class DriverRobustnessFollowupTests(unittest.TestCase):
                     self._handle.write(data[:3])
                     raise OSError(28, "simulated ENOSPC after a partial write")
 
-            def crashing_open(self, *args, **kwargs):
-                handle = real_open(self, *args, **kwargs)
-                if self.name.endswith(".write-tmp"):
-                    return PartialThenFail(handle)
-                return handle
+            def crashing_fdopen(fd, *args, **kwargs):
+                # round-10: write() stages through tempfile.mkstemp +
+                # os.fdopen (the predictable <name>.write-tmp path was
+                # symlink-hijackable), so the fault injection moved with it.
+                # Inside this block suite.write is the only fdopen caller.
+                return PartialThenFail(real_fdopen(fd, *args, **kwargs))
 
-            with patch.object(Path, "open", crashing_open):
+            with patch.object(os, "fdopen", crashing_fdopen):
                 with self.assertRaises(OSError):
                     suite.write(target, "NEW MANIFEST CONTENT")
             self.assertEqual(target.read_text(encoding="utf-8"), "ORIGINAL",

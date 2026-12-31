@@ -21,6 +21,7 @@ import re
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -309,18 +310,29 @@ def run_trusted(argv, **kwargs):
 
 
 def write(path, text):
-    """Atomic write (tmp file + os.replace in the target directory).
+    """Atomic write (unpredictable tmp file + os.replace in the target dir).
 
     Consumers include manifest.json (the run_id binding a torn overwrite
     would destroy unrecoverably), fixture case.json, the wrapper snapshot
     files, and per-turn request/stdout files: a crash mid-write must leave
     the previous content intact and at most a residue-free tmp behind, the
-    same contract as load_receipts' repair-tmp rewrite."""
+    same contract as load_receipts' repair-tmp rewrite.
+
+    The staging name must NOT be the predictable "<name>.write-tmp"
+    (round-r10 review): trial directories are reached by model-controlled
+    paths, so a symlink planted at that exact name made open("w") follow
+    the link and overwrite a host file outside the output directory before
+    os.replace even ran. tempfile.mkstemp creates an O_EXCL regular file
+    with an unguessable name; the fd is consumed via os.fdopen so there is
+    no second path lookup to race, and os.replace moves the fresh file onto
+    the target, replacing (never following) any planted link."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".write-tmp")
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".",
+                                    suffix=".write-tmp")
+    tmp = Path(tmp_name)
     try:
-        with tmp.open("w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
         os.replace(tmp, path)
     except BaseException:
