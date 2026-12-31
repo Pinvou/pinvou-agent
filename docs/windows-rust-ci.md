@@ -15,13 +15,20 @@ legs must pass:
 - `regression` links the `pinvou3_lib` test executable and runs everything
   that needs it (steps 11-16 below).
 
-Routing is job level and identical for both legs. The job runs on every push
-to `main` (cumulative Windows coverage plus cache warm-up) and on ready,
-non-draft pull requests matching the `rust_full` or `cli_rust` paths filters,
-or `rust_code` plus the explicit `ci:full-rust` label; Merge Queue does not
-repeat these legs (Linux validates the combined tree), and drafts, closed,
-and non-Rust pull requests are skipped. The matrix changes scheduling, not
-the set or failure semantics of the checks.
+Routing is job level and identical for both legs. Since the 2026-10 CI cost
+restructuring, the job runs once per day on the `schedule` trigger (UTC
+20:41, cumulative Windows coverage plus cache warm-up) and via
+`workflow_dispatch` for manual re-runs; it no longer runs on pushes to
+`main` or on pull requests (per-push native legs were the dominant Actions
+cost driver — see the `windows-rust-test` job comment in `pr-check.yml`).
+Merge Queue validates the combined tree on Linux only; Windows-specific
+regressions are caught by the nightly sweep at the latest. The matrix
+changes scheduling, not the set or failure semantics of the checks.
+
+The historical path-based routing (`rust_full` / `cli_rust` filters and the
+explicit `ci:full-rust` label on ready PRs) was removed together with the
+per-push trigger; the `rust_full` filter still drives the Linux
+`rust-test` on the Merge Queue:
 
 `rust_full` fails closed: all of `pinvou3-app/src-tauri/**/*.rs` plus shared
 manifests (`**/Cargo.toml`, `**/Cargo.lock`, `**/deny.toml`, `**/build.rs`,
@@ -348,9 +355,9 @@ Each run emits only aggregate, non-sensitive diagnostics:
   tests.
 
 No environment values, credentials, or cache keys are printed. Compare at
-least three high-risk PR or `main` runs using these lines; if the legs do not
-overlap, or the check leg becomes the slower path, revert the matrix
-scheduling while keeping the metrics.
+least three nightly (or manual `workflow_dispatch`) runs using these lines;
+if the legs do not overlap, or the check leg becomes the slower path, revert
+the matrix scheduling while keeping the metrics.
 
 Passing runs historically took 85-87 minutes; since 2026-09 several died at
 the previous 90-minute cap during the link step, and run 34802015051 was

@@ -683,22 +683,14 @@ _CLI_LEG_JOB_IF = (
     "needs.changes.outputs.cli_rust == 'true' ||\n"
     "needs.changes.outputs.rust_full == 'true'\n"
     ")\n"
-    ") ||\n"
-    "(\n"
-    "github.event_name == 'pull_request' &&\n"
-    "github.event.pull_request.draft == false &&\n"
-    "(\n"
-    "needs.changes.outputs.cli_rust == 'true' ||\n"
-    "needs.changes.outputs.rust_full == 'true'\n"
-    ")\n"
     ")\n"
     ")\n"
     "}}"
 )
-# cli-lint 与 cli-test 同形,外加 cli_dependencies 腿:dependency-policy-only
-# PR(deny.toml/guard 脚本/pr-check.yml)必须在合并前到达 cargo-deny 步,
-# 与 rust-lint 的"deny.toml 策略改动不静默漏检"契约同构(2026-12-11 评审:
-# 此前 job 触发落后于步级门)。
+# cli-lint 与 cli-test 同形,外加 cli_dependencies 腿:dependency-policy 变更
+# (deny.toml/guard 脚本/pr-check.yml)必须在合并前到达 cargo-deny 步——在
+# 2026-10 成本重构后该合并前门禁点是 Merge Queue 组合树(2026-12-11 评审的
+# step-gate 契约由 Queue 腿承接)。PR 阶段零编译:clippy 编译腿不在 PR 触发。
 _CLI_LINT_JOB_IF = (
     "${{\n"
     "!cancelled() &&\n"
@@ -712,28 +704,18 @@ _CLI_LINT_JOB_IF = (
     "needs.changes.outputs.rust_full == 'true' ||\n"
     "needs.changes.outputs.cli_dependencies == 'true'\n"
     ")\n"
-    ") ||\n"
-    "(\n"
-    "github.event_name == 'pull_request' &&\n"
-    "github.event.pull_request.draft == false &&\n"
-    "(\n"
-    "needs.changes.outputs.cli_rust == 'true' ||\n"
-    "needs.changes.outputs.rust_full == 'true' ||\n"
-    "needs.changes.outputs.cli_dependencies == 'true'\n"
-    ")\n"
     ")\n"
     ")\n"
     "}}"
 )
-# rust-loongarch64-check 的路由与 cli-test/macos-cli-check 同形(push 无条件、
-# merge_group/ready PR 按 rust_full/cli_rust/knowledge_rust),差异只在输出
-# 集合:该 leg 交叉检查三个 workspace,所以知识库变更也触发它。
+# rust-loongarch64-check 是重型交叉编译腿(冷编译三个 workspace):2026-10
+# 成本重构后 PR 与 main push 不再触发,Queue 按 rust_full/cli_rust/knowledge_rust
+# 路径触发,夜间心跳(workflow_dispatch 可补跑)做累计回归。
 _LOONGARCH64_JOB_IF = (
     "${{\n"
     "!cancelled() &&\n"
     "github.event.action != 'closed' &&\n"
     "(\n"
-    "github.event_name == 'push' ||\n"
     "(\n"
     "github.event_name == 'merge_group' &&\n"
     "(\n"
@@ -742,35 +724,32 @@ _LOONGARCH64_JOB_IF = (
     "needs.changes.outputs.knowledge_rust == 'true'\n"
     ")\n"
     ") ||\n"
-    "(\n"
-    "github.event_name == 'pull_request' &&\n"
-    "github.event.pull_request.draft == false &&\n"
-    "(\n"
-    "needs.changes.outputs.rust_full == 'true' ||\n"
-    "needs.changes.outputs.cli_rust == 'true' ||\n"
-    "needs.changes.outputs.knowledge_rust == 'true'\n"
-    ")\n"
-    ")\n"
+    "github.event_name == 'schedule' ||\n"
+    "github.event_name == 'workflow_dispatch'\n"
     ")\n"
     "}}"
 )
-_RUST_FULL_JOB_IF = (
+# windows-rust-test 与 macos-rust-check 同形:2026-10 成本重构后原生平台腿
+# 只在每日夜间调度(或 workflow_dispatch 手动补跑)触发,PR 与 main push
+# 不再消耗原生计费分钟。
+_NIGHTLY_NATIVE_JOB_IF = (
+    "${{ !cancelled() && (github.event_name == 'schedule' || "
+    "github.event_name == 'workflow_dispatch') }}"
+)
+_MACOS_CLI_JOB_IF = (
     "${{\n"
     "!cancelled() &&\n"
+    "github.event.action != 'closed' &&\n"
     "(\n"
-    "github.event_name == 'push' ||\n"
     "(\n"
-    "github.event_name == 'pull_request' &&\n"
-    "github.event.pull_request.draft == false &&\n"
+    "github.event_name == 'merge_group' &&\n"
     "(\n"
-    "needs.changes.outputs.rust_full == 'true' ||\n"
     "needs.changes.outputs.cli_rust == 'true' ||\n"
-    "(\n"
-    "needs.changes.outputs.rust_code == 'true' &&\n"
-    "contains(github.event.pull_request.labels.*.name, 'ci:full-rust')\n"
+    "needs.changes.outputs.rust_full == 'true'\n"
     ")\n"
-    ")\n"
-    ")\n"
+    ") ||\n"
+    "github.event_name == 'schedule' ||\n"
+    "github.event_name == 'workflow_dispatch'\n"
     ")\n"
     "}}"
 )
@@ -799,10 +778,10 @@ GATE_JOB_LEVEL_IFS = {
         "(github.event_name != 'pull_request' || "
         "github.event.pull_request.draft == false) }}"
     ),
-    # knowledge-rust/cli-test share the push-unconditional shape since
-    # 2026-10: main push refreshes the cache namespace even on
-    # non-knowledge merges (PRs never save; a paths-gated writer ages out).
-    # Drafts skip like every other heavy leg.
+    # knowledge-rust keeps a PR leg, but the 2026-10 cost restructuring
+    # downgraded it to zero-compile (fmt + shell syntax only; the compile
+    # steps gate themselves on the event name): PR 门禁强度不再随 Draft/Ready
+    # 切换,PR 腿不再携带 draft == false 子句。
     "knowledge-rust": (
         "${{\n"
         "!cancelled() &&\n"
@@ -818,7 +797,6 @@ GATE_JOB_LEVEL_IFS = {
         ") ||\n"
         "(\n"
         "github.event_name == 'pull_request' &&\n"
-        "github.event.pull_request.draft == false &&\n"
         "(\n"
         "needs.changes.outputs.knowledge_rust == 'true' ||\n"
         "needs.changes.outputs.knowledge_dependencies == 'true'\n"
@@ -827,9 +805,9 @@ GATE_JOB_LEVEL_IFS = {
         ")\n"
         "}}"
     ),
-    # rust-lint got the same main-push refresh, but keeps its draft
-    # fmt-only fast pass: no draft clause here (RUN_HEAVY_RUST_CHECKS
-    # degrades drafts instead).
+    # rust-lint got the same main-push refresh, and keeps a PR leg with
+    # the fmt-only fast pass: no draft clause here (RUN_HEAVY_RUST_CHECKS
+    # degrades every pull_request to fmt under the 2026-10 cost policy).
     "rust-lint": (
         "${{\n"
         "!cancelled() &&\n"
@@ -841,6 +819,8 @@ GATE_JOB_LEVEL_IFS = {
         ")\n"
         "}}"
     ),
+    # 2026-10 成本重构:PR 腿整体移除(PR 阶段零编译),ci:full-rust 标签随
+    # 之退役;Queue 组合树按 rust_full 触发,main push 累计编译验证。
     "rust-test": (
         "${{\n"
         "!cancelled() &&\n"
@@ -850,45 +830,40 @@ GATE_JOB_LEVEL_IFS = {
         "(\n"
         "github.event_name == 'merge_group' &&\n"
         "needs.changes.outputs.rust_full == 'true'\n"
-        ") ||\n"
-        "(\n"
-        "github.event_name == 'pull_request' &&\n"
-        "github.event.pull_request.draft == false &&\n"
-        "(\n"
-        "needs.changes.outputs.rust_full == 'true' ||\n"
-        "(\n"
-        "needs.changes.outputs.rust_code == 'true' &&\n"
-        "contains(github.event.pull_request.labels.*.name, 'ci:full-rust')\n"
-        ")\n"
-        ")\n"
         ")\n"
         ")\n"
         "}}"
     ),
+    # 2026-10 成本重构:原生平台腿不在 PR/push 触发——windows-rust-test 与
+    # macos-rust-check 只挂夜间调度与手动补跑;codex runtime / rustup-repair /
+    # macos-cli-check / loongarch 交叉检查保留 Queue 路径腿 + 夜间心跳。
     "cli-test": _CLI_LEG_JOB_IF,
     "cli-lint": _CLI_LINT_JOB_IF,
-    "windows-rust-test": _RUST_FULL_JOB_IF,
-    "macos-rust-check": _RUST_FULL_JOB_IF,
+    "windows-rust-test": _NIGHTLY_NATIVE_JOB_IF,
+    "macos-rust-check": _NIGHTLY_NATIVE_JOB_IF,
     "macos-codex-runtime-test": (
         "${{ !cancelled() && github.event.action != 'closed' && "
-        "needs.changes.outputs.acp_runtime == 'true' && "
-        "(github.event_name != 'pull_request' || "
-        "github.event.pull_request.draft == false) }}"
+        "((github.event_name == 'merge_group' && "
+        "needs.changes.outputs.acp_runtime == 'true') || "
+        "github.event_name == 'schedule' || "
+        "github.event_name == 'workflow_dispatch') }}"
     ),
-    "macos-cli-check": _CLI_LEG_JOB_IF,
+    "macos-cli-check": _MACOS_CLI_JOB_IF,
     "rust-loongarch64-check": _LOONGARCH64_JOB_IF,
     "windows-codex-runtime-test": (
         "${{ !cancelled() && github.event.action != 'closed' && "
+        "((github.event_name == 'merge_group' && "
         "(needs.changes.outputs.windows_codex == 'true' || "
-        "needs.changes.outputs.acp_runtime == 'true') && "
-        "(github.event_name != 'pull_request' || "
-        "github.event.pull_request.draft == false) }}"
+        "needs.changes.outputs.acp_runtime == 'true')) || "
+        "github.event_name == 'schedule' || "
+        "github.event_name == 'workflow_dispatch') }}"
     ),
     "windows-rustup-repair-test": (
         "${{ !cancelled() && github.event.action != 'closed' && "
-        "needs.changes.outputs.windows_rustup_repair == 'true' && "
-        "(github.event_name != 'pull_request' || "
-        "github.event.pull_request.draft == false) }}"
+        "((github.event_name == 'merge_group' && "
+        "needs.changes.outputs.windows_rustup_repair == 'true') || "
+        "github.event_name == 'schedule' || "
+        "github.event_name == 'workflow_dispatch') }}"
     ),
 }
 
@@ -935,15 +910,14 @@ PINNED_GATE_STEP_NAMES = {
     ),
     "macos-rust-check": (
         "macOS Rust all-targets check",
-        "macOS computer_use unit tests",
-        "macOS full lib tests (native regression, push only)",
-        "Install both targets (universal bundle smoke, push only)",
-        "Node.js (universal bundle smoke, push only)",
-        "Install frontend deps (universal bundle smoke, push only)",
-        "Cargo build (release-fast smoke, push only)",
-        "Tauri bundle smoke (verify dmg/app packaging, bundle-chain changes only)",
-        "Prune release artifacts before the cache save (push only)",
-        "Verify script (plist/usage-key/bundle targets checks, push only)",
+        "macOS full lib tests (native regression)",
+        "Install both targets (universal bundle smoke)",
+        "Node.js (universal bundle smoke)",
+        "Install frontend deps (universal bundle smoke)",
+        "Cargo build (release-fast smoke)",
+        "Tauri bundle smoke (verify dmg/app packaging)",
+        "Prune release artifacts before the cache save",
+        "Verify script (plist/usage-key/bundle targets checks)",
         "Probe and export the macOS lld link flags",
     ),
     # Round-28 review MINOR-6b (translated, round-29): the two gated-test steps were not in
@@ -967,15 +941,22 @@ class CiGatePolicyTests(unittest.TestCase):
         cls.pr_workflow = PR_WORKFLOW.read_text(encoding="utf-8")
         cls.release_workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
 
-    def test_full_release_only_runs_for_version_or_manual_trigger(self):
+    def test_full_release_only_runs_for_tag_or_manual_trigger(self):
+        # 2026-10 CI 成本重构:全平台安装包只挂 release tag(或人工触发)。
+        # main 上 VERSION bump 的 push 不再自动构建,发布动作 = 打 tag。
         trigger = self.release_workflow.split("\non:", maxsplit=1)[1].split(
             "\npermissions:", maxsplit=1
         )[0]
         self.assertNotIn("pull_request:", trigger)
-        self.assertIn("push:", trigger)
-        self.assertIn("paths:\n      - 'VERSION'", trigger)
+        self.assertNotIn("branches:", trigger)
+        self.assertNotIn("paths:", trigger)
+        self.assertIn("tags:", trigger)
+        self.assertIn("- 'v*'", trigger)
         self.assertIn("workflow_dispatch:", trigger)
         self.assertIn("cancel-in-progress: false", self.release_workflow)
+        # tag 触发时 tag 名必须与 VERSION 一致(fail closed)。
+        self.assertIn('TAG="${GITHUB_REF#refs/tags/}"', self.release_workflow)
+        self.assertIn('!= "v$V"', self.release_workflow)
 
     def test_release_workflow_does_not_reference_retired_web_template(self):
         for retired_reference in (
@@ -1032,20 +1013,51 @@ class CiGatePolicyTests(unittest.TestCase):
             if not line.lstrip().startswith("#")
         )
         self.assertNotIn("branches:", active_pull_request_trigger)
-        self.assertIn("ready_for_review", pull_request_trigger)
-        self.assertIn("converted_to_draft", pull_request_trigger)
+        # 2026-10 成本重构:PR 门禁强度不再随 Ready/Draft 或 ci:full-rust
+        # 标签切换——PR 阶段一律轻量,ready_for_review/labeled 事件随策略退役。
+        self.assertNotIn("ready_for_review", active_pull_request_trigger)
+        self.assertNotIn("labeled", active_pull_request_trigger)
+        self.assertNotIn("unlabeled", active_pull_request_trigger)
+        self.assertIn("converted_to_draft", active_pull_request_trigger)
+        # 2026-10 成本重构:原生平台编译验证统一由夜间调度承接,pr-check
+        # 必须携带 schedule + workflow_dispatch 触发。
+        self.assertIn("schedule:", trigger)
+        self.assertIn("cron: '41 20 * * *'", trigger)
+        self.assertIn("workflow_dispatch:", trigger)
 
         frontend = self.pr_workflow.split(
             "\n  frontend-test:", maxsplit=1
         )[1].split("\n  relay-test:", maxsplit=1)[0]
-        self.assertIn("github.event.pull_request.draft == false", frontend)
-        self.assertIn("Ready PR 定向浏览器 smoke", frontend)
+        # PR 阶段禁止构建:Vite build / web build / 兼容审计 / 浏览器 smoke
+        # 全部收口到 Merge Queue;PR 只保留零构建的 lint + 逻辑测试。
+        self.assertNotIn("Ready PR 定向浏览器 smoke", frontend)
+        self.assertNotIn("github.event.pull_request.draft == false", frontend)
         self.assertIn("Merge Queue diff-selected browser smoke", frontend)
         self.assertIn("github.event.merge_group.base_sha", frontend)
         self.assertIn("github.event.merge_group.head_sha", frontend)
-        self.assertEqual(frontend.count("select-frontend-smokes.mjs"), 2)
+        self.assertEqual(frontend.count("select-frontend-smokes.mjs"), 1)
         self.assertNotIn("npm run test:browser-smoke", frontend)
         self.assertEqual(frontend.count("npm run test:markdown"), 0)
+        for build_step in (
+            "npm run build:ui",
+            "npm run build:web",
+            "npm run audit:compat",
+        ):
+            step = frontend.split(f"run: {build_step}", maxsplit=1)[0]
+            gate = step.rsplit("if: ${{", maxsplit=1)[1]
+            self.assertIn(
+                "github.event_name == 'merge_group'",
+                gate,
+                f"{build_step} 必须挂在 merge_group 条件下(PR 阶段禁止构建)",
+            )
+        # PR/Queue 共用的逻辑测试仍保留(零构建反馈)。
+        self.assertIn("- name: 前端逻辑测试 (pet 全套 + diff parser + markdown)", frontend)
+        self.assertNotIn(
+            "if:",
+            frontend.split("run: npm test", maxsplit=1)[0].rsplit(
+                "- name: 前端逻辑测试", maxsplit=1
+            )[1],
+        )
 
     def test_static_analysis_gate_configs_route_to_frontend_test(self):
         # The static-analysis gates (oxlint/Biome/knip/jsconfig/audit-compat)
@@ -1662,7 +1674,7 @@ class CiGatePolicyTests(unittest.TestCase):
             "relay",
             "acp_runtime",
             "windows_codex",
-            "bundle_chain",
+            "windows_rustup_repair",
         ):
             self.assertIn(
                 f"{output}: ${{{{ steps.filter.outputs.{output} }}}}",
@@ -1721,14 +1733,15 @@ class CiGatePolicyTests(unittest.TestCase):
         # -D-warnings clippy on PRs while the command pin above stays
         # green. Pin the name+`if` pair end-anchored (trailing newline),
         # the same pattern as the cli-test step pins.
+        # 2026-10 成本重构:PR 阶段零编译,硬门 clippy 只在 Queue/main 跑
+        # (`!= 'pull_request'`,不再区分 draft)。
         self.assertIn(
             "- name: cargo clippy (hard gate, lib/bins/tests + server)\n"
-            "        if: ${{ github.event_name != 'pull_request' || "
-            "github.event.pull_request.draft == false }}\n",
+            "        if: ${{ github.event_name != 'pull_request' }}\n",
             knowledge,
             "the -D-warnings hard-gate step's routing drifted; an `if` "
-            "rewritten to never fire skips the clippy hard gate on PRs "
-            "while the run-command pins stay green",
+            "rewritten to never fire skips the clippy hard gate on the "
+            "queue while the run-command pins stay green",
         )
         self.assertNotIn("cargo clippy pinvou-knowledge", self.pr_workflow)
         self.assertIn(
@@ -2073,20 +2086,22 @@ class CiGatePolicyTests(unittest.TestCase):
             "            knowledge_rust:", maxsplit=1
         )[1].split("            knowledge_dependencies:", maxsplit=1)[0]
         assert_group_paths_reachable(knowledge_rust_paths, "knowledge_rust")
-        # Round-49 review: bundle_chain — the changes block's terminal group —
-        # gets its own explicit sweep. The standalone windows_codex slice used
-        # to split at `pet:` — a job declared BEFORE it — so the slice ran to
-        # EOF and bundle_chain's coverage was an accident of that unbounded
-        # sweep. Round-51 review: this explicit sweep is bounded at the next
-        # job header (fast-gate) instead of running to EOF of the whole file,
-        # so the slice stays a pure filter-entry list and the extractor's
+        # Round-49 review: the changes block's terminal group gets its own
+        # explicit sweep. The standalone windows_codex slice used to split at
+        # `pet:` — a job declared BEFORE it — so the slice ran to EOF and the
+        # terminal group's coverage was an accident of that unbounded sweep.
+        # (bundle_chain held that slot until the 2026-10 cost restructuring
+        # retired the per-push native legs and removed the group.) Round-51
+        # review: this explicit sweep is bounded at the next job header
+        # (fast-gate) instead of running to EOF of the whole file, so the
+        # slice stays a pure filter-entry list and the extractor's
         # fail-closed entry-shape check applies to it; a whole-file slice
         # would need the lenient extractor and could hide a folded-scalar
         # exclusion from this sweep.
-        bundle_chain_paths = self.pr_workflow.split(
-            "            bundle_chain:", maxsplit=1
+        windows_codex_paths = self.pr_workflow.split(
+            "            windows_codex:", maxsplit=1
         )[1].split("\n  fast-gate:", maxsplit=1)[0]
-        assert_group_paths_reachable(bundle_chain_paths, "bundle_chain")
+        assert_group_paths_reachable(windows_codex_paths, "windows_codex")
 
         # Round-42 review: the sweep now covers EVERY filter group in the
         # changes block, not just the three that originally motivated it —
@@ -2097,11 +2112,13 @@ class CiGatePolicyTests(unittest.TestCase):
         # declaration order, so a NEW group appended without updating this
         # list still gets covered as long as it sits between two known
         # neighbors. Round-49 review: the terminal group's own entries are
-        # swept explicitly to EOF (see bundle_chain above) instead of riding
-        # the old unbounded windows_codex slice; a group appended after
-        # bundle_chain is likewise inside that terminal sweep, but add its
-        # pair here anyway so the reachability message names the right
-        # group. The pairs mirror the workflow's order.
+        # swept explicitly to EOF (see windows_codex above) instead of riding
+        # an unbounded slice; a group appended after windows_codex is
+        # likewise inside that terminal sweep, but add its pair here anyway
+        # so the reachability message names the right group. The pairs
+        # mirror the workflow's order (bundle_chain was removed with the
+        # 2026-10 per-push native-leg retirement; windows_rustup_repair took
+        # the second-to-last slot).
         group_bounds = [
             ("rust_code", "rust_dependencies"),
             ("rust_dependencies", "rust_full"),
@@ -2113,7 +2130,7 @@ class CiGatePolicyTests(unittest.TestCase):
             ("frontend", "relay"),
             ("relay", "acp_runtime"),
             ("acp_runtime", "windows_codex"),
-            ("windows_codex", "bundle_chain"),
+            ("windows_codex", "windows_rustup_repair"),
         ]
         for group, next_group in group_bounds:
             block = changes.split(f"            {group}:", maxsplit=1)[1].split(
@@ -2125,10 +2142,11 @@ class CiGatePolicyTests(unittest.TestCase):
             _extract_job_block(self.pr_workflow, "cli-test")
         )
         self.assertIn("needs.changes.outputs.cli_rust == 'true'", cli_test)
-        self.assertIn(
-            "github.event.pull_request.draft == false",
-            cli_test,
-            "draft PRs must skip the heavy CLI leg like the other rust jobs",
+        # 2026-10 成本重构:PR 阶段一律不触发 CLI 编译腿(不再区分 draft)。
+        self.assertNotIn(
+            "pull_request",
+            cli_test.split("\n    runs-on:", maxsplit=1)[0],
+            "the CLI leg must never run on pull_request events (PR 阶段禁止构建)",
         )
         self.assertIn("- name: Set up zram and swap", cli_test)
         self.assertIn("scripts/ci-memory-setup.sh", cli_test)
@@ -2190,11 +2208,13 @@ class CiGatePolicyTests(unittest.TestCase):
         windows_rust_test = _extract_job_block(
             self.pr_workflow, "windows-rust-test"
         )
-        self.assertIn(
-            "needs.changes.outputs.cli_rust == 'true'",
+        # 2026-10 成本重构:cli_rust 不再路由原生 Windows 腿(夜间心跳统一
+        # 执行);本测试改为钉住 Windows CLI 编译/测试步骤本身仍在腿上。
+        self.assertNotIn(
+            "needs.changes.outputs",
             windows_rust_test,
-            "windows-rust-test must be triggered by cli_rust: its pinvou-cli "
-            "compile check is the only Windows leg for CLI code",
+            "the native Windows leg must not consume paths-filter outputs "
+            "(schedule 触发不依赖 paths-filter)",
         )
         windows_rust_steps = _without_yaml_comments(windows_rust_test)
         self.assertIn(
@@ -2384,10 +2404,20 @@ class CiGatePolicyTests(unittest.TestCase):
             macos_cli,
             "macos-cli-check must cover rust_full like cli-test does",
         )
-        self.assertIn(
-            "github.event.pull_request.draft == false",
+        # 2026-10 成本重构:原生 macOS 腿只在 Queue 路径命中或夜间心跳触发,
+        # PR 与 main push 不再消耗 macOS 计费分钟。
+        self.assertIn("github.event_name == 'schedule'", macos_cli)
+        self.assertIn("github.event_name == 'workflow_dispatch'", macos_cli)
+        self.assertNotIn(
+            "github.event_name == 'push'",
             macos_cli,
-            "draft PRs must skip the macOS compile leg like the other rust jobs",
+            "the macOS compile leg must not run on main pushes (夜间心跳兜住)",
+        )
+        self.assertNotIn(
+            "pull_request",
+            macos_cli.split("\n    runs-on:", maxsplit=1)[0],
+            "macos-cli-check must never run on pull_request events "
+            "(PR 阶段禁止构建)",
         )
         macos_cli_steps = _without_yaml_comments(macos_cli)
         self.assertIn(
@@ -3026,6 +3056,8 @@ class CiGatePolicyTests(unittest.TestCase):
         # == 'true'`) stayed green. Pin the full value line, end-anchored
         # by its trailing newline so an appended tail fails too, and keep
         # the definition unique.
+        # 2026-10 成本重构:PR 只跑零编译的 fmt 快检;clippy/doc 等重检查仅在
+        # Queue/main——开关值不再区分 draft。
         self.assertEqual(
             len(
                 re.findall(
@@ -3041,12 +3073,16 @@ class CiGatePolicyTests(unittest.TestCase):
         rust_lint = _extract_job_block(self.pr_workflow, "rust-lint")
         self.assertIn(
             "      RUN_HEAVY_RUST_CHECKS: "
-            "${{ github.event_name != 'pull_request' || "
-            "github.event.pull_request.draft == false }}\n",
+            "${{ github.event_name != 'pull_request' }}\n",
             rust_lint,
             "RUN_HEAVY_RUST_CHECKS's value drifted: a draft-gated or "
             "constant-false rewrite silently disables the clippy/doc hard "
             "gates while the step pins still name the switch",
+        )
+        self.assertNotIn(
+            "github.event.pull_request.draft == false",
+            rust_lint,
+            "PR 门禁强度不得随 Draft/Ready 切换(2026-10 成本重构)",
         )
 
     def test_benchmark_jobs_stay_out_of_product_pr_workflow(self):
@@ -3126,21 +3162,35 @@ class CiGatePolicyTests(unittest.TestCase):
             "rust_full must not enumerate internal feature files",
         )
 
-    def test_rust_modes_run_combined_full_regression_only_for_high_risk(self):
+    def test_rust_regression_runs_on_queue_and_main_only(self):
         self.assertIn("merge_group:", self.pr_workflow)
-        self.assertIn("ci:full-rust", self.pr_workflow)
+        # 2026-10 成本重构:ci:full-rust 标签随"PR 阶段禁止构建"一并退役——
+        # PR 门禁强度不再可切换,编译类验证只看 Merge Queue 与 main push
+        # (只扫非注释文本;头部的迁移说明允许提到旧策略名)。
+        self.assertNotIn("ci:full-rust", _without_yaml_comments(self.pr_workflow))
         rust_lint = _extract_job_block(self.pr_workflow, "rust-lint")
         self.assertIn("timeout-minutes: 60", rust_lint)
         self.assertIn("RUN_HEAVY_RUST_CHECKS", rust_lint)
-        self.assertIn("github.event.pull_request.draft == false", rust_lint)
+        # PR 只跑零编译的 fmt 快检;clippy/deny/doc 等重检查仅在 Queue/main。
+        self.assertIn(
+            "RUN_HEAVY_RUST_CHECKS: ${{ github.event_name != 'pull_request' }}",
+            rust_lint,
+        )
+        self.assertNotIn("github.event.pull_request.draft == false", rust_lint)
         self.assertIn("needs.changes.outputs.rust_dependencies == 'true'", rust_lint)
         self.assertNotIn("headless_bridge_contract_tests", rust_lint)
 
         rust_test = _extract_job_block(self.pr_workflow, "rust-test")
-        # rust-test's job-level routing (push, merge_group+rust_full, ready
-        # non-draft PRs, rust_full/rust_code+ci:full-rust) is pinned verbatim
-        # by GATE_JOB_LEVEL_IFS["rust-test"]; the asserts below keep the
-        # step-level pins that `if:` cannot cover.
+        # rust-test's job-level routing (push, merge_group+rust_full) is
+        # pinned verbatim by GATE_JOB_LEVEL_IFS["rust-test"]; the asserts
+        # below keep the step-level pins that `if:` cannot cover.
+        # PR 腿已整体移除:rust-test 的 job 条件不得再引用 pull_request。
+        rust_test_if = rust_test.split("\n    runs-on:", maxsplit=1)[0]
+        self.assertNotIn(
+            "pull_request",
+            rust_test_if,
+            "rust-test must never run on pull_request events (PR 阶段禁止构建)",
+        )
         self.assertIn(
             "cargo test --manifest-path pinvou3-app/src-tauri/Cargo.toml --lib "
             "--features benchmark-hooks --locked -- --test-threads=1",
@@ -3251,8 +3301,10 @@ class CiGatePolicyTests(unittest.TestCase):
         # points merged into pr-check.yml must stay wired. Each assertion
         # pins one merged point: routing (script-only PRs must reach the legs
         # that execute them), test-thread stack shape, CLI apt build inputs,
-        # the document-anchor gate, and the PR-time macOS scheduled spool
-        # regression. Written against the open workflow's merged shape.
+        # the document-anchor gate, and the macOS scheduled spool starvation
+        # surface (executed by the nightly full lib-test leg since the
+        # 2026-10 cost restructuring retired PR-time native legs). Written
+        # against the open workflow's merged shape.
         changes = _changes_block(self.pr_workflow)
         # (1) scripts/ci-memory-setup.sh is executed by seven filter groups'
         # legs; a script-only edit must route to every leg that runs it
@@ -3455,23 +3507,22 @@ class CiGatePolicyTests(unittest.TestCase):
                 job_block,
                 f"the {job} apt install must stay non-interactive",
             )
-        # (7) a scheduled spool regression runs at PR time on macOS (the
-        # surface previously only executed after merge), with a hard
-        # exactly-once guard. The non-UTF-8 premise is Linux-only by
-        # construction (APFS EILSEQ; #819) — the Linux rust-test leg and the
-        # test-registry guard cover it — so the macOS step pins the closest
-        # macOS-runnable sibling of the same starvation surface instead.
+        # (7) the scheduled spool starvation surface keeps a macOS
+        # execution point. The former PR-time filtered step was removed
+        # together with PR routing in the 2026-10 cost restructuring; the
+        # nightly full lib-test leg now executes the whole suite (including
+        # the vanished-ghost/dangling-link sibling) with a hard 0-match
+        # guard, so the guard — not the retired step name — is the pin.
         macos_block = _extract_job_block(self.pr_workflow, "macos-rust-check")
-        spool_step = _step_named(
-            macos_block, "macOS scheduled spool entry-handling regression"
+        self.assertNotIn(
+            "- name: macOS scheduled spool entry-handling regression",
+            macos_block,
+            "the PR-only filtered spool step must stay retired; its surface "
+            "is covered by the nightly full lib-test leg",
         )
-        self.assertIn(
-            "features::scheduled::tasks::creation_requests::tests::"
-            "vanished_ghost_skipped_and_dangling_link_answered_terminally",
-            spool_step,
-        )
-        self.assertIn("github.event_name == 'pull_request'", spool_step)
-        self.assertIn("test result: ok. 1 passed; 0 failed;", spool_step)
+        lib_step = _step_named(macos_block, "macOS full lib tests (native regression)")
+        self.assertIn("cargo test --lib --features benchmark-hooks --locked -- --test-threads=1", lib_step)
+        self.assertIn("running [1-9][0-9]* tests?", lib_step)
 
     def test_memory_setup_wrapped_at_every_call_site(self):
         # The wrapper contract is repo-wide, not just pr-check.yml: every
@@ -3603,8 +3654,14 @@ class CiGatePolicyTests(unittest.TestCase):
         self.assertIn("max-parallel: 2", windows_rust_test)
         self.assertIn("phase: [all-targets-check, regression]", windows_rust_test)
         # Routing is job level, so it applies to both legs unchanged.
-        job_if = windows_rust_test.split("\n    if: >-", 1)[1].split("\n    strategy:", 1)[0]
+        job_if = windows_rust_test.split("\n    if: ${{", 1)[1].split("}}", 1)[0]
         self.assertNotIn("matrix.phase", job_if)
+        # 2026-10 成本重构:原生 Windows 腿只在每日夜间调度(或手动补跑)触发。
+        self.assertIn("github.event_name == 'schedule'", job_if)
+        self.assertIn("github.event_name == 'workflow_dispatch'", job_if)
+        self.assertNotIn("pull_request", job_if)
+        self.assertNotIn("event_name == 'push'", job_if)
+        self.assertNotIn("needs.changes.outputs", job_if)
 
         steps = re.split(r"\n      - name: ", windows_rust_test)[1:]
         phase_of = {}
@@ -4079,14 +4136,22 @@ df() { :; }
         self.assertIn('verify_file "$archive" "$expected" >/dev/null 2>&1', source)
 
     def test_windows_rust_test_cumulative_main_push_is_path_independent(self):
-        # Main's Windows regression must remain independent of adjacent diff paths.
+        # 2026-10 成本重构:原生 Windows 回归只在每日夜间调度(或手动补跑)
+        # 触发,与相邻 diff 路径无关;PR 与 main push 不再消耗 Windows 分钟。
         windows_rust_test = _extract_job_block(
             self.pr_workflow, "windows-rust-test"
         )
-        # The job-level routing (unconditional push, rust_full/cli_rust PR
-        # legs, draft gate, label fallback, and the absence of merge_group)
+        # The job-level routing (nightly schedule + workflow_dispatch only)
         # is pinned verbatim by GATE_JOB_LEVEL_IFS["windows-rust-test"]; the
         # asserts below keep the non-if pins.
+        self.assertIn("github.event_name == 'schedule'", windows_rust_test)
+        self.assertIn("github.event_name == 'workflow_dispatch'", windows_rust_test)
+        self.assertNotIn("github.event_name == 'merge_group'", windows_rust_test)
+        self.assertNotIn(
+            "needs.changes.outputs", windows_rust_test,
+            "schedule 触发不依赖 paths-filter 输出",
+        )
+        self.assertNotIn("github.event.pull_request", windows_rust_test)
         # Cold Windows compile plus the lib link check recently died at the
         # 90-minute cap while passing runs already took 85-87 minutes; the
         # 2026-10-01 stable rollover to 1.99.0 invalidated the rust-cache key
@@ -4449,41 +4514,20 @@ df() { :; }
         )
         self.assertIn(match.group(1), secret_scan)
 
-    def test_mac_bundle_smoke_is_gated_on_bundle_chain_paths(self):
-        # mac-build.yml's bundle_chain filter (before its 2026-10 fold into
-        # pr-check's macos-rust-check) decided when to append the universal
-        # bundle smoke. After the fold the filter moved into pr-check's
-        # changes job, and the smoke step runs only on push with a
-        # bundle_chain hit; this test pins: the filter entries are complete
-        # (one missing = packaging-chain changes silently skip the smoke),
-        # the smoke step consumes that output, and the PR/Queue side does not
-        # run it (the PR side gets the lightweight contract from
-        # release-contract-test, and a VERSION bump gets full dmg builds from
-        # release-packages). VERSION is deliberately absent from the filter:
-        # a real version-sync commit always touches
-        # tauri.conf.json/package.json, entering bundle_chain through them.
+    def test_mac_bundle_smoke_runs_on_the_nightly_macos_heartbeat(self):
+        # 2026-10 成本重构:bundle_chain paths 过滤随 per-push 原生腿一并退役
+        # (mac-build 时代的 filter → pr-check changes 组 → 夜间心跳无条件腿)。
+        # schedule 事件下 changes outputs 本就为空,路径门无法工作;一天一次
+        # 的全量打包冒烟(~8.6min)是可接受的成本,换取打包链路每晚真实验证。
+        # PR/Queue 侧仍不跑冒烟(PR 侧轻量契约由 release-contract-test 承接,
+        # 正式发版由 release-packages 的 release tag 构建产出全量 dmg)。
         changes = _without_yaml_comments(_changes_block(self.pr_workflow))
-        self.assertIn("bundle_chain:", changes)
-        bundle_chain_paths = _extract_quoted_paths(
-            changes.split("            bundle_chain:", maxsplit=1)[1]
+        self.assertNotIn(
+            "bundle_chain:",
+            changes,
+            "the bundle_chain filter group is retired; the nightly bundle "
+            "smoke must not depend on paths-filter outputs",
         )
-        self.assertTrue(bundle_chain_paths, "bundle_chain parsed to an empty path list")
-        for entry in (
-            "pinvou3-app/scripts/tauri/**",
-            "pinvou3-app/src-tauri/tauri.conf.json",
-            "pinvou3-app/src-tauri/config/**",
-            "pinvou3-app/src-tauri/packaging/**",
-            "pinvou3-app/src-tauri/resources/**",
-            "pinvou3-app/package.json",
-            "pinvou3-app/package-lock.json",
-            "pinvou3-app/vite.config.mjs",
-        ):
-            self.assertIn(
-                entry,
-                bundle_chain_paths,
-                f"bundle_chain is missing the packaging-chain entry; this path "
-                f"changing would silently skip the bundle smoke: {entry}",
-            )
 
         macos_job = _extract_job_block(self.pr_workflow, "macos-rust-check")
         smoke_step = _without_yaml_comments(
@@ -4491,11 +4535,13 @@ df() { :; }
                 "- name: Tauri bundle smoke", maxsplit=1
             )[1].split("\n      - name:", maxsplit=1)[0]
         )
-        self.assertIn(
-            "github.event_name == 'push' && needs.changes.outputs.bundle_chain == 'true'",
+        self.assertNotIn(
+            "if:",
             smoke_step,
-            "the bundle smoke must run only on push and only for packaging-chain changes",
+            "the nightly bundle smoke must run unconditionally on the "
+            "macos-rust-check heartbeat",
         )
+        self.assertNotIn("needs.changes.outputs", smoke_step)
         self.assertIn(
             "node scripts/tauri/build.js build --target universal-apple-darwin",
             smoke_step,
@@ -4503,58 +4549,52 @@ df() { :; }
         self.assertNotIn(
             "continue-on-error",
             smoke_step,
-            "the universal bundle smoke must be able to fail main "
+            "the universal bundle smoke must be able to fail the heartbeat "
             "(a broken macos packaging chain must be red)",
         )
+        # Provisioning steps for the smoke carry no event gate either: on the
+        # nightly schedule there is no push event to key on.
+        for provision_step in (
+            "Install both targets (universal bundle smoke)",
+            "Node.js (universal bundle smoke)",
+            "Install frontend deps (universal bundle smoke)",
+        ):
+            body = _without_yaml_comments(
+                macos_job.split(provision_step, maxsplit=1)[1].split(
+                    "\n      - name:", maxsplit=1
+                )[0]
+            )
+            self.assertNotIn("github.event_name", body, provision_step)
+            self.assertNotIn("needs.changes.outputs", body, provision_step)
 
     def test_macos_rust_check_routes_by_rust_filters_not_frontend_paths(self):
-        # PR/MQ-side routing is pinned verbatim by
-        # GATE_JOB_LEVEL_IFS["macos-rust-check"]: the job's `if:` must not
-        # consume the frontend/pet outputs (it is a rust gate; frontend
-        # changes are validated by frontend-test), main push stays
-        # unconditional (the cumulative main-push contract, frontend-only
-        # pushes included), and the PR branch keeps the rust_full/cli_rust
-        # routing. This test keeps what the job-level `if:` cannot cover:
-        # the bundle_chain filter must not treat pure-frontend src/** as a
-        # packaging-chain change — but package.json/package-lock.json must
-        # stay bundle_chain triggers (the lockfile affects the build).
-        # Formerly pinned the standalone mac-build.yml trigger; the workflow
-        # was folded into pr-check's macos-rust-check in 2026-10.
-        changes = _without_yaml_comments(_changes_block(self.pr_workflow))
-        bundle_tail = changes.split("            bundle_chain:", maxsplit=1)[1]
-        # bundle_chain is the last filter group and the extraction below has
-        # no lower bound: a group appended after it would leak into the
-        # extracted paths (the exact-entry pins would keep passing until a
-        # negation false-fails). Pin the boundary instead.
-        leaked_groups = [
-            line
-            for line in bundle_tail.splitlines()[1:]
-            if re.fullmatch(r"            [A-Za-z0-9_-]+:", line)
-        ]
-        self.assertEqual(
-            [], leaked_groups,
-            "a new filter group after bundle_chain must re-bound this extraction",
-        )
-        bundle_chain_paths = _extract_quoted_paths(bundle_tail)
+        # 2026-10 成本重构后路由 = 每日夜间调度 + workflow_dispatch 手动补跑
+        # (GATE_JOB_LEVEL_IFS["macos-rust-check"] verbatim pin)。本测试保留
+        # `if:` 覆盖不到的部分:job 条件不得引用 frontend/pet 或任何
+        # paths-filter 输出(夜间心跳不消费它们);changes 过滤器不得再包含
+        # bundle_chain 组(该输出已无消费者)。
+        macos_job = _extract_job_block(self.pr_workflow, "macos-rust-check")
+        macos_if = macos_job.split("\n    runs-on:", maxsplit=1)[0]
+        self.assertNotIn("frontend", macos_if)
         self.assertNotIn(
-            "pinvou3-app/src/**",
-            bundle_chain_paths,
-            "pure-frontend src/** must not enter bundle_chain (avoids needless native builds)",
+            "needs.changes.outputs", macos_if,
+            "schedule 触发不依赖 paths-filter 输出",
         )
-        self.assertIn("pinvou3-app/package.json", bundle_chain_paths)
-        self.assertIn("pinvou3-app/package-lock.json", bundle_chain_paths)
+        changes = _without_yaml_comments(_changes_block(self.pr_workflow))
+        self.assertNotIn("bundle_chain:", changes)
 
     def test_macos_native_regression_legs_survived_the_mac_build_fold(self):
-        # mac-build.yml was deleted in 2026-10 and its push-only coverage was
-        # folded into macos-rust-check. Its old failure mode was silent: the
+        # mac-build.yml was deleted in 2026-10 and its coverage was folded
+        # into macos-rust-check; the 2026-10 cost restructuring then moved
+        # the whole job to the nightly schedule (PR and main push no longer
+        # trigger native macOS legs). Its old failure mode was silent: the
         # workflow kept "running" (cancel-failing) for weeks with zero
         # coverage. Pin each folded leg so removing one cannot go unnoticed.
         macos_job = _extract_job_block(self.pr_workflow, "macos-rust-check")
         # mac-build died inside its own 50-minute cap; the fold replaced it
-        # with 180 and the 2026-10-15 re-scoping (release-fast smoke gated to
-        # bundle_chain/rust_full/cli_rust pushes + release artifacts pruned
-        # from the cache save) raised it to 240: the push legs had become the
-        # merge-throughput bottleneck (p90 at 99% of the 180 cap, three
+        # with 180 and the 2026-10-15 re-scoping (release artifacts pruned
+        # from the cache save) raised it to 240: the push legs had become
+        # the merge-throughput bottleneck (p90 at 99% of the 180 cap, three
         # timeout kills in 13 days). Reverting to the default (360) or
         # deleting the cap burns a hung runner for hours — the exact waste
         # this PR removes. Anchored on the 4-space job-level line: a bare
@@ -4565,107 +4605,86 @@ df() { :; }
             "the macos-rust-check job cap must stay 240 at job level",
         )
 
-        # Full native lib regression: push-only, serial threads, locked.
-        # Comment-stripped: an if-line deleted but kept "alive" in a YAML
-        # comment must not satisfy the gate.
+        # Full native lib regression: nightly, serial threads, locked.
+        # Comment-stripped: an if-line kept "alive" in a YAML comment must
+        # not satisfy the gate, and the step must not carry an event gate at
+        # all (the nightly job runs it unconditionally).
         test_step = _without_yaml_comments(
             macos_job.split(
                 "- name: macOS full lib tests", maxsplit=1
             )[1].split("\n      - name:", maxsplit=1)[0]
         )
-        self.assertIn(
-            "if: ${{ github.event_name == 'push' }}", test_step
-        )
+        self.assertNotIn("if:", test_step)
+        self.assertNotIn("github.event_name", test_step)
         self.assertIn(
             "cargo test --lib --features benchmark-hooks --locked -- --test-threads=1",
             test_step,
         )
-        # Same silent-no-op guard as the PR leg's computer_use run: a
-        # filterless suite that somehow runs zero tests must fail the push.
+        # Same silent-no-op guard as the retired PR leg's computer_use run:
+        # a filterless suite that somehow runs zero tests must fail the run.
         self.assertIn("running [1-9][0-9]* tests?", test_step)
 
         # The universal build needs both darwin targets installed; dropping
-        # this step resurfaces as MODULE/target errors on the first
-        # bundle_chain push, weeks after the fold (same class as the npm
-        # provisioning miss the review caught). The raw slice is computed
-        # once here; the bundle_chain gate pin further down reuses it.
+        # this step resurfaces as MODULE/target errors on the nightly bundle
+        # smoke (same class as the npm provisioning miss the review caught).
+        # The raw slice is computed once here; the provisioning pins further
+        # down reuse it.
         dual_target_step = macos_job.split(
-            "- name: Install both targets (universal bundle smoke, push only)",
+            "- name: Install both targets (universal bundle smoke)",
             maxsplit=1,
         )[1].split("\n      - name:", maxsplit=1)[0]
         targets_step = _without_yaml_comments(dual_target_step)
-        self.assertIn("github.event_name == 'push'", targets_step)
+        self.assertNotIn(
+            "if:", targets_step,
+            "nightly provisioning steps must not carry an event gate",
+        )
+        self.assertNotIn("needs.changes.outputs", targets_step)
         self.assertIn(
             "rustup target add aarch64-apple-darwin x86_64-apple-darwin",
             targets_step,
         )
 
-        # The release-fast compile smoke and the verify script stay push-only.
-        # Since 2026-10-15 the smoke additionally requires one of the
-        # bundle_chain/rust_full/cli_rust/knowledge_rust buckets:
-        # bundle_chain is load-bearing (the bundle smoke below reuses this
-        # step's aarch64 release-fast artifacts), rust_full/cli_rust mirror
-        # the job's own PR-leg Rust routing, and knowledge_rust closes the
-        # path-dep hole (src-tauri path-depends on pinvou-knowledge, whose
-        # sources never match rust_full) — without them the smoke either
-        # runs on every push (the merge-throughput bottleneck this
-        # re-scoping removed) or stops running on merges that can break the
-        # release-path compile. Extractions anchor on the EXACT pinned step
-        # name line via _step_named: a decoy step whose name merely contains
-        # a pinned name cannot capture the slice, and gutting or renaming
-        # the real step fails closed (see PINNED_GATE_STEP_NAMES for the
-        # paired line-exact uniqueness pin).
+        # The release-fast compile smoke and the universal bundle smoke run
+        # unconditionally on the nightly heartbeat. The 2026-10-15 push-path
+        # gating (bundle_chain/rust_full/cli_rust/knowledge_rust buckets)
+        # existed to protect per-push latency and is superseded by the
+        # once-daily cadence: on schedule there is no diff base for
+        # paths-filter, so any path gate would be silently dead. Extractions
+        # anchor on the EXACT pinned step name line via _step_named: a decoy
+        # step whose name merely contains a pinned name cannot capture the
+        # slice, and gutting or renaming the real step fails closed (see
+        # PINNED_GATE_STEP_NAMES for the paired line-exact uniqueness pin).
         release_fast = _without_yaml_comments(
-            _step_named(macos_job, "Cargo build (release-fast smoke, push only)")
+            _step_named(macos_job, "Cargo build (release-fast smoke)")
         )
-        self.assertIn("github.event_name == 'push'", release_fast)
-        # Pin the WHOLE gate expression, not its parts: bare-substring
-        # bucket pins stay green when a never-matching conjunct (or a
-        # typo'd ref pin) is appended to the folded if — the smoke would
-        # silently stop running while every bucket substring is still
-        # present. Normalize the value's whitespace and require the exact
-        # token stream, accepting both the folded and the inline spelling
-        # so a pure YAML reformat does not false-fail the pin.
-        smoke_if = _step_if_tokens(release_fast)
-        # Parens are padded before comparison: the folded scalar and an
-        # inline one-liner tokenize parens differently while meaning the
-        # same thing, and the exactness that matters is the conjunction
-        # structure, not paren spacing.
-        self.assertEqual(
-            " ".join(
-                smoke_if.replace("(", " ( ").replace(")", " ) ").split()
-            ),
-            "${{ github.event_name == 'push' && ( "
-            "needs.changes.outputs.bundle_chain == 'true' || "
-            "needs.changes.outputs.rust_full == 'true' || "
-            "needs.changes.outputs.cli_rust == 'true' || "
-            "needs.changes.outputs.knowledge_rust == 'true' ) }}",
-            "the release-fast smoke gate must be exactly push && the four "
-            "buckets — anything appended here silently skips the smoke",
+        self.assertNotIn(
+            "if:", release_fast,
+            "the nightly release-fast smoke must run unconditionally",
         )
+        self.assertNotIn("needs.changes.outputs", release_fast)
         self.assertIn(
             "cargo build --profile release-fast --target aarch64-apple-darwin --lib",
             release_fast,
         )
         # The release-profile artifacts must be pruned from the cache save:
         # they were the bulk of the namespace's measured 3.1GB standing
-        # footprint (30% of the whole 10GB repo quota) and dead weight for
-        # every PR leg. The prune must run under always() — cache-on-failure
-        # saves failed runs too, so a failed run must not re-save the stale
-        # release dirs. target/release-fast is the host-side dir cargo pairs
-        # with every --target build; rust-cache keeps external-package units
-        # there, so it needs pruning with the per-target dirs.
+        # footprint (30% of the whole 10GB repo quota). The prune must run
+        # under always() — cache-on-failure saves failed runs too, so a
+        # failed run must not re-save the stale release dirs.
+        # target/release-fast is the host-side dir cargo pairs with every
+        # --target build; rust-cache keeps external-package units there, so
+        # it needs pruning with the per-target dirs.
         prune_step = _without_yaml_comments(
             _step_named(
                 macos_job,
-                "Prune release artifacts before the cache save (push only)",
+                "Prune release artifacts before the cache save",
             )
         )
         # Exact-line if pin: a bare assertIn stays green when a
         # never-matching conjunct is appended (the prune silently stops
         # running and the release dirs re-land in the saved cache).
         self.assertIn(
-            "if: ${{ always() && github.event_name == 'push' }}",
+            "if: ${{ always() }}",
             [line.strip() for line in prune_step.splitlines()],
         )
         # Pin the deletion itself, not just the directory names: replacing
@@ -4709,58 +4728,53 @@ df() { :; }
         verify_step = _without_yaml_comments(
             _step_named(
                 macos_job,
-                "Verify script (plist/usage-key/bundle targets checks, push only)",
+                "Verify script (plist/usage-key/bundle targets checks)",
             )
         )
         self.assertIn(
-            "if: ${{ always() && github.event_name == 'push' }}",
+            "if: ${{ always() }}",
             [line.strip() for line in verify_step.splitlines()],
         )
         self.assertIn("./scripts/run-mac-verify.sh --skip-test", verify_step)
         # The prune must run AFTER the verify step: run-mac-verify §7's
         # universal-bundle checks hard-fail on plist/ATS/locale/lipo defects
         # only when the bundle smoke's artifact exists (warn-only otherwise),
-        # so a prune before verify silently disables them on every
-        # bundle_chain push. The order reads the exact step-name lines: a
-        # decoy step whose name merely contains a pinned name neither
-        # satisfies nor disturbs the lookup, and a missing pinned name
-        # fails closed.
+        # so a prune before verify silently disables them on the nightly
+        # run. The order reads the exact step-name lines: a decoy step whose
+        # name merely contains a pinned name neither satisfies nor disturbs
+        # the lookup, and a missing pinned name fails closed.
         step_names = [name for name, _ in _steps_of(macos_job)]
         self.assertLess(
             step_names.index(
-                "Verify script (plist/usage-key/bundle targets checks, push only)"
+                "Verify script (plist/usage-key/bundle targets checks)"
             ),
             step_names.index(
-                "Prune release artifacts before the cache save (push only)"
+                "Prune release artifacts before the cache save"
             ),
         )
 
-        # The computer_use filtered run yields to the full leg on push (the
-        # full suite executes the same tests) and keeps guarding PR legs.
-        computer_use = _without_yaml_comments(
-            macos_job.split(
-                "- name: macOS computer_use unit tests", maxsplit=1
-            )[1].split("\n      - name:", maxsplit=1)[0]
+        # The former PR-only filtered computer_use step was removed together
+        # with PR routing; the nightly full lib-test leg executes the same
+        # tests (plus the rest of the suite) on the same artifacts.
+        self.assertNotIn(
+            "- name: macOS computer_use unit tests",
+            macos_job,
+            "the PR-only filtered computer_use leg must stay retired; the "
+            "nightly full lib suite covers its surface",
         )
-        self.assertIn("github.event_name != 'push'", computer_use)
 
         # The bundle smoke consumes node_modules (build.js resolves
-        # @tauri-apps/cli from it and the beforeBuildCommand runs vite), so the
-        # push-gated Node.js setup + npm ci steps must survive alongside it.
-        # The 2026-10 review round caught the fold initially dropping them:
-        # the first bundle_chain push would have died MODULE_NOT_FOUND while
-        # every lock test stayed green.
+        # @tauri-apps/cli from it and the beforeBuildCommand runs vite), so
+        # the Node.js setup + npm ci steps must survive alongside it. The
+        # 2026-10 review round caught the fold initially dropping them: the
+        # first bundle build would have died MODULE_NOT_FOUND while every
+        # lock test stayed green. Nightly runs carry no event gate.
         node_step = _without_yaml_comments(
             macos_job.split(
-                "- name: Node.js (universal bundle smoke, push only)", maxsplit=1
+                "- name: Node.js (universal bundle smoke)", maxsplit=1
             )[1].split("\n      - name:", maxsplit=1)[0]
         )
-        self.assertIn(
-            "github.event_name == 'push' && needs.changes.outputs.bundle_chain == 'true'",
-            node_step,
-            "node setup is only consumed by the bundle_chain-gated smoke; "
-            "gating it the same way stops paying npm ci on unrelated pushes",
-        )
+        self.assertNotIn("github.event_name", node_step)
         # 2026-12-11 (#973): the bundle smoke moved to node 26 alongside every
         # other frontend leg; the pin tracks the workflow quoting exactly.
         self.assertIn('node-version: "26"', node_step)
@@ -4769,35 +4783,27 @@ df() { :; }
         )
         npm_step = _without_yaml_comments(
             macos_job.split(
-                "- name: Install frontend deps (universal bundle smoke, push only)",
+                "- name: Install frontend deps (universal bundle smoke)",
                 maxsplit=1,
             )[1].split("\n      - name:", maxsplit=1)[0]
         )
-        self.assertIn(
-            "github.event_name == 'push' && needs.changes.outputs.bundle_chain == 'true'",
-            npm_step,
-        )
+        self.assertNotIn("github.event_name", npm_step)
         # The r8 wave routed the bounded install through
         # scripts/ci/npm-ci-bounded.sh — on this macOS leg a bare `timeout`
         # prefix exits 127 (the image ships no GNU timeout), so the helper
-        # call IS the npm ci invocation; both forms satisfy the fold pin.
+        # call IS the npm ci invocation; both forms satisfy the pin.
         self.assertRegex(npm_step, r"(npm ci|npm-ci-bounded\.sh)")
         # The dual rustup targets feed the same universal build (lipo needs
-        # both arches); they are smoke-only provisioning too, so they carry
-        # the identical gate — otherwise unrelated pushes pay rustup while
-        # node/npm skip. `dual_target_step` is the same step's raw slice,
-        # already extracted above for the darwin-targets pin.
-        self.assertIn(
-            "github.event_name == 'push' && needs.changes.outputs.bundle_chain == 'true'",
-            dual_target_step,
-        )
+        # both arches); they are smoke-only provisioning too.
+        # `dual_target_step` is the same step's raw slice, already extracted
+        # above for the darwin-targets pin.
         self.assertIn(
             "rustup target add aarch64-apple-darwin x86_64-apple-darwin",
             dual_target_step,
         )
         # Provisioning must precede the smoke step in the job body.
         self.assertLess(
-            macos_job.index("- name: Node.js (universal bundle smoke, push only)"),
+            macos_job.index("- name: Node.js (universal bundle smoke)"),
             macos_job.index("- name: Tauri bundle smoke"),
         )
 
@@ -4958,12 +4964,13 @@ df() { :; }
         self.assertNotIn("CARGO_PROFILE_DEV_LTO", job_env)
         self.assertNotIn("RUSTFLAGS", job_env)
 
-        # Per-step application to the three dev-profile test legs, identical
+        # Per-step application to the dev-profile test legs, identical
         # across them so target/debug artifacts stay incrementally reusable.
+        # (The former PR-only computer_use filtered leg was removed together
+        # with PR routing; the full lib-test leg covers its surface.)
         test_leg_names = (
             "- name: macOS Rust all-targets check",
-            "- name: macOS computer_use unit tests",
-            "- name: macOS full lib tests (native regression, push only)",
+            "- name: macOS full lib tests (native regression)",
         )
         for step_name in test_leg_names:
             body = macos_job.split(step_name, maxsplit=1)[1].split(
@@ -5263,17 +5270,17 @@ df() { :; }
 
     def test_wrapper_smoke_routes_merge_groups_before_platform_matrix(self):
         # rustc-wrapper-smoke must first pass the paths-filter gate before
-        # entering the three-platform matrix, so wrapper-unrelated PRs do not
-        # run the full three-platform smoke.
+        # entering the three-platform matrix, so wrapper-unrelated queue
+        # entries do not run the full three-platform smoke.
+        # 2026-10 成本重构:pull_request 触发随"PR 阶段禁止构建"一并移除;
+        # wrapper 改动由 Merge Queue 组合树与 main push(事件级 paths 保留)
+        # 验证,workflow 串行(无 PR ref 可互相同类取消)。
         # Folded in from scripts/tests/test_ci_trigger_routing_policy.py.
         workflow = (
             ROOT / ".github/workflows/rustc-wrapper-smoke.yml"
         ).read_text(encoding="utf-8")
         trigger = workflow.split("\non:", maxsplit=1)[1].split(
             "\npermissions:", maxsplit=1
-        )[0]
-        pull_request = trigger.split("\n  pull_request:", maxsplit=1)[1].split(
-            "\n  merge_group:", maxsplit=1
         )[0]
         push = trigger.split("\n  push:", maxsplit=1)[1]
         changes = workflow.split("\n  changes:", maxsplit=1)[1].split(
@@ -5284,8 +5291,8 @@ df() { :; }
         self.assertIn("merge_group:", trigger)
         self.assertIn("push:", trigger)
         self.assertIn("paths:", trigger)
+        self.assertNotIn("pull_request:", trigger)
         workflow_path = "'.github/workflows/rustc-wrapper-smoke.yml'"
-        self.assertIn(workflow_path, pull_request)
         self.assertIn(workflow_path, push)
         self.assertIn(workflow_path, changes)
         self.assertIn("uses: dorny/paths-filter@v4", changes)
@@ -5293,14 +5300,11 @@ df() { :; }
         self.assertIn("needs: changes", smoke)
         self.assertIn("if: ${{ needs.changes.outputs.wrapper == 'true' }}", smoke)
         self.assertIn("os: [macos-15, ubuntu-22.04, windows-latest]", smoke)
-        # The 2026-10 concurrency fix: only PR runs cancel each other; queue
-        # entries and main pushes must never cancel (queue entries carry the
-        # required-check contexts the merge queue waits on). Both jobs get
-        # explicit caps instead of the 360-minute workflow default.
-        self.assertIn(
-            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
-            workflow,
-        )
+        # No PR runs remain: nothing may legitimately cancel, so the
+        # workflow is serial. Both jobs get explicit caps instead of the
+        # 360-minute workflow default.
+        self.assertIn("cancel-in-progress: false", workflow)
+        self.assertNotIn("pull-requests: read", workflow)
         self.assertIn("timeout-minutes: 10", changes)
         self.assertIn("timeout-minutes: 20", smoke)
 

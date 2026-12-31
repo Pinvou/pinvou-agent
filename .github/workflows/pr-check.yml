@@ -1,5 +1,19 @@
 name: PR Check
 
+# 事件分层(2026-10 CI 成本重构,应对 Actions 账单 8→9 月 2.7 倍暴涨):
+# - pull_request:只跑零编译的静态/逻辑检查(秒级~分钟级,ubuntu)。
+#   PR 不再触发任何 cargo 编译、原生平台构建、Vite build 与浏览器 smoke——
+#   这些统一由 Merge Queue(Linux 全量)与 schedule(原生平台)承接。
+# - merge_group:真实组合树跑 Linux 全量门禁(rust-test/cli-test/rust-lint
+#   clippy/前端 build+smoke/打包契约/原生 codex runtime 路径门),是合并前
+#   唯一的安全网,不省略。
+# - push(main):Linux 编译验证暖 cache(--no-run)+基础检查;不再触发
+#   原生 Windows/macOS 腿。
+# - schedule(每日 UTC 20:41):windows-rust-test/macos-rust-check/macos-cli-
+#   check/loongarch 交叉检查与两平台 codex runtime 冒烟的累计回归心跳,
+#   取代此前"每次 ready PR push + 每次 main push 全量原生腿"的模式
+#   (9 月实测:macOS 7.7 万分钟/月,占毛成本 63%)。
+#
 # Jobs:
 # - commit-message: enforce the Git commit convention on pull requests and pushes.
 # - version-consistency:强制校验 VERSION 单一事实来源与 SemVer 规则。
@@ -7,20 +21,22 @@ name: PR Check
 #   compliance linkage + actionlint + Python determinism tests.
 # - changes: detect whether a PR touches Rust code, release contracts, or
 #   frontend files; used as the paths filter for later jobs.
-# - frontend-test: Draft runs lint/build/logic tests. Ready PRs and Merge Queue
-#   select browser smokes from their actual base/head diff and fail closed for
-#   unknown or shared paths.
+# - frontend-test: PR 与 Queue 共用 lint/逻辑测试;Vite build 与浏览器
+#   smoke 仅在 Merge Queue 按真实 base/head 组合 diff 选取,unknown/shared
+#   paths fail closed。
 # - release-contract-test:发布链路改动只跑配置/脚本契约,不在 PR 构建安装包。
 # - relay-test:remote-control-relay 回归套件(纯 Node,单依赖,10 分钟上限);
 #   relay 路径的 PR(含 draft)与 Merge Queue 运行,直推 main 不跑(MQ 是
 #   main 侧唯一 relay 执行点)。
-# - knowledge-rust:独立 pinvou-knowledge crate/部署入口改动跑 fmt/clippy/test 与 shell
-#   语法检查；依赖或策略改动时追加 cargo-deny，不依赖 Tauri workspace 间接覆盖。
-#   main push 无条件运行刷新 knowledge-rust-v2 存档(同 cli-test);draft 跳过。
-# - rust-test: Draft and explicitly low-risk Rust changes skip the large test
-#   binary. Ready high-risk PRs and their combined Merge Queue tree run Linux
-#   regressions; Windows runs once on the ready PR. main push 无条件累计编译
-#   验证并写暖 cache(--no-run,不执行测试;MQ 已对同一组合树跑过全量测试)。
+# - knowledge-rust:独立 pinvou-knowledge crate/部署入口改动;PR 只跑 fmt 与
+#   shell 语法检查,clippy/test 收口到 Queue/main;依赖或策略改动时追加
+#   cargo-deny,不依赖 Tauri workspace 间接覆盖。
+#   main push 无条件运行刷新 knowledge-rust-v2 存档(同 cli-test)。
+# - rust-test: Merge Queue 组合树跑 Linux 全量回归;main push 无条件累计
+#   编译验证并写暖 cache(--no-run,不执行测试)。2026-10 成本重构:PR 阶段
+#   不再编译 Rust——每个 ready PR push 都全量编译是 9 月 Actions 成本暴涨
+#   的主因之一;编译反馈由入队后的 MQ 组合树运行承接(clippy 编译反馈在
+#   rust-lint 的 Queue/main 腿)。
 # - cli-test: pinvou-cli workspace contract suite (fmt + all-target tests),
 #   triggered by cli_rust/rust_full changes; follows the rust-test push and
 #   cache policies (memory setup, --no-run on push, ~/.cargo-only cache).
@@ -30,36 +46,37 @@ name: PR Check
 #   measured debt cleanup land; fails closed on compile errors either way.
 #   cargo-deny 仅在 cli 依赖或策略路径变化时追加（cli 图经 src-tauri path
 #   依赖是 app/knowledge 图的超集），共享 deny.toml 与 webpki 锁图守卫。
-# - rust-lint:Draft 只跑 fmt；Ready/Queue 跑 clippy；main push 无条件跑(刷新
+# - rust-lint:PR 只跑 fmt；Queue/main 跑 clippy；main push 无条件跑(刷新
 #   rust-lint-v2 存档)；cargo-deny 仅在依赖或策略路径变化时追加，三项均无
 #   continue-on-error。
 #   与 rust-test 并行,各自独立 cache。clippy 规则见 Cargo.toml [lints] 表:
 #   只启用实测零欠账的 lint(deny),有欠账的 lint/group 显式 allow,
 #   欠账由清理 PR(#35 及后续)消化后逐个升 deny。
-# - windows-rust-test: Native Windows coverage runs for ready high-risk paths or
-#   ci:full-rust. Merge Queue does not repeat it; main retains cumulative coverage.
-#   The all-target check and the linked native regressions run as two parallel
-#   matrix legs under the same routing; both must pass.
-# - macos-rust-check: Native macOS compile check mirrors windows-rust-test gating; the Linux
-#   leg cannot expose platform-specific type errors. On main push it also runs the coverage
-#   folded in from the deleted mac-build.yml (full lib tests, release-fast smoke on
-#   bundle_chain/rust_full/cli_rust/knowledge_rust pushes, bundle_chain-gated
-#   universal bundle smoke, mac verify script).
-# - windows-codex-runtime-test:Relevant PRs exercise the browser-wrapper lifecycle,
-#   prepare Node + ACP Bridge, and verify packaged resources on native Windows.
-# - windows-rustup-repair-test: Relevant PRs corrupt a copied toolchain in an
-#   isolated RUSTUP_HOME and verify download-source fallback and reinstall.
+# - windows-rust-test: Native Windows coverage（全部目标编译 + 链接态回归）,
+#   每日 schedule 累计回归;PR 与 main push 不再触发。The all-target check
+#   and the linked native regressions run as two parallel matrix legs; both
+#   must pass.
+# - macos-rust-check: Native macOS compile check + computer_use 测试执行,
+#   每日 schedule 累计回归;PR 与 main push 不再触发(the Linux leg cannot
+#   expose platform-specific type errors — 原生平台问题由次日心跳兜住)。
+#   schedule 腿还运行自 mac-build.yml 折叠进来的覆盖(full lib tests、
+#   release-fast smoke、universal bundle smoke、mac verify script)。
+# - windows-codex-runtime-test / macos-codex-runtime-test:Queue 按路径触发
+#   的原生打包冒烟 + 每日 schedule 累计回归;PR 不再触发。
+# - windows-rustup-repair-test: Queue 按路径触发 + 每日 schedule 累计回归;
+#   在隔离 RUSTUP_HOME 中破坏工具链副本,验证下载源回退与重装。PR 不再触发。
 # - macos-cli-check:macOS-gated pinvou-cli code (#[cfg(target_os = "macos")]) must
 #   type-check somewhere; mostly-compile-only leg (the one gated production pin runs
-#   via a filtered cargo test) mirroring the Windows CLI compile check
-#   for ready cli_rust/rust_full PRs, the matching Merge Queue combined tree, and
-#   main push (cumulative; Linux cannot type-check macOS-gated code).
+#   via a filtered cargo test)。Queue 按路径触发 + 每日 schedule 累计回归;
+#   PR 与 main push 不再触发(Linux cannot type-check macOS-gated code)。
 # - rust-loongarch64-check:交叉 compile-only leg:用发布 job 同一套钉死 loong64
 #   工具链 + deepin glibc-2.38 sysroot 对三个 workspace 做
 #   cargo check --target loongarch64-unknown-linux-gnu,防止目标专属 cfg/依赖
 #   静默破坏 loongarch64 构建(GitHub 无 loong64 runner,发布侧交叉构建太重)。
+#   Queue 按路径触发 + 每日 schedule 累计回归;PR 与 main push 不再触发。
 # - Benchmarks stay outside product PR/MQ gates and run manually in an isolated environment.
-# - required-gate:PR 阶段汇总所有适用检查，作为唯一 required check。
+# - required-gate:PR 阶段汇总所有适用检查，作为唯一 required check;重型
+#   job 在 PR 上一律 skipped,聚合脚本将 skipped 视为通过。
 # - merge_group:按 base/head 的真实组合 diff 运行适用门禁，保证验证对象就是
 #   最新 main + 入队 PR；因此无冲突 PR 不需要为主线日常前进反复人工 rebase。
 #
@@ -78,20 +95,26 @@ name: PR Check
 
 on:
   pull_request:
-    # 不限制 base 分支:堆叠 PR(base 为功能分支而非 main)同样必须跑完整
-    # lint + test gate。此前 `branches: [main]` 使栈中段 PR(base=功能分支)
+    # 不限制 base 分支:堆叠 PR(base 为功能分支而非 main)同样必须跑轻量
+    # 静态/逻辑 gate。此前 `branches: [main]` 使栈中段 PR(base=功能分支)
     # 只触发无 base 过滤的 DCO/Gitleaks/dependency-review,整条 pr-check
-    # (含 lint:ui / npm test / 浏览器 smoke / required-gate)被静默跳过,
-    # 导致 no-undef 与签名回归在栈中段漏检(见 #166/#168 评审)。changes
-    # job 已按路径短路无关 job(rust-test 默认跳过等),不会无差别烧 CI 分钟。
-    # ready/converted 事件用于切换 Draft 快检与 Ready 定向门禁；标签事件用于
-    # 按需开启/关闭 ci:full-rust。
+    # 被静默跳过,导致 no-undef 与签名回归在栈中段漏检(见 #166/#168 评审)。
+    # 2026-10 成本重构:ready_for_review/labeled/unlabeled 事件随"PR 阶段
+    # 禁止构建"策略一并移除——Ready 切换与 ci:full-rust 标签不再切换 PR
+    # 侧门禁强度,编译类验证只看 Merge Queue 与夜间调度。
     # closed 事件会进入同一个 concurrency group，及时取消已合并/关闭 PR 的旧任务。
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled, closed]
+    types: [opened, synchronize, reopened, converted_to_draft, closed]
   merge_group:
     types: [checks_requested]
   push:
     branches: [main]   # 暖 cache:见上方 Cache 策略
+  schedule:
+    # 每日原生平台回归心跳(UTC 20:41 = UTC+8 04:41):windows-rust-test、
+    # macos-rust-check、macos-cli-check、loongarch 交叉检查与两平台 codex
+    # runtime 冒烟从 PR/main push 收口至此,一天一次累计覆盖(此前每次 push
+    # 全量原生腿是 Actions 成本暴涨主因)。
+    - cron: '41 20 * * *'
+  workflow_dispatch:   # 手动触发夜间原生回归腿(等价 schedule,用于补跑/验证)
 
 permissions:
   contents: read
@@ -101,7 +124,7 @@ permissions:
 # main push 保留当前正在运行的暖缓存任务；GitHub 同一 concurrency group 最多保留
 # 一个 running 和一个 pending，新 push 会替换旧 pending。为避免被替换的 pending
 # 恰好包含 Rust 变更、而保留下来的后续 push 只看相邻非 Rust diff，main 的 Rust
-# 累计验证不依赖单次 push 的 paths-filter(见 rust-test/windows-rust-test)。
+# 累计验证不依赖单次 push 的 paths-filter(见 rust-test)。
 concurrency:
   group: pr-check-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -189,17 +212,18 @@ jobs:
   # concurrency pending 替换盲区，有意不依赖单次 push 的相邻 diff。
   changes:
     name: changes
-    if: ${{ (github.event_name == 'pull_request' && github.event.action != 'closed') || github.event_name == 'merge_group' || github.event_name == 'push' }}
+    # schedule 也运行(只做 checkout,跳过 paths-filter):outputs 留空即可,
+    # 夜间原生腿在各自 if 里按事件短路,不读 outputs;让 changes 在 schedule
+    # 上保持 success,避免下游 needs 传播出现 skipped 歧义。
+    if: ${{ (github.event_name == 'pull_request' && github.event.action != 'closed') || github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'schedule' }}
     runs-on: ubuntu-22.04
     # 10min: fetch-depth:0 checkout plus the memory-setup wrapper's worst case
     # (240s + 15s kill grace) must not turn the intended non-fatal degradation
-    # into a hard job timeout. Since 2026-10 the fold makes this job's
-    # bundle_chain output load-bearing for the macos-rust-check bundle
-    # smoke on main pushes, and since 2026-10-15 the release-fast smoke
-    # needs the bundle_chain/rust_full/cli_rust/knowledge_rust outputs as
-    # well (a timed-out or failed changes job = silently skipped smokes),
-    # so this job now carries the same cap the folded mac-build changes
-    # job used for the identical step set.
+    # into a hard job timeout. Since 2026-10 the fold has made this job's
+    # outputs load-bearing for the macos-rust-check legs on main pushes
+    # (a timed-out or failed changes job = silently skipped smokes), so this
+    # job carries the same cap the folded mac-build changes job used for the
+    # identical step set.
     timeout-minutes: 10
     outputs:
       rust_code: ${{ steps.filter.outputs.rust_code }}
@@ -215,16 +239,19 @@ jobs:
       relay: ${{ steps.filter.outputs.relay }}
       acp_runtime: ${{ steps.filter.outputs.acp_runtime }}
       windows_codex: ${{ steps.filter.outputs.windows_codex }}
-      bundle_chain: ${{ steps.filter.outputs.bundle_chain }}
       windows_rustup_repair: ${{ steps.filter.outputs.windows_rustup_repair }}
     steps:
       - uses: actions/checkout@v7
+        if: ${{ github.event_name != 'schedule' }}
         with:
           fetch-depth: 0
       - name: Set up zram and swap
         # Best effort: timeouts or failures only warn and never block (falls back to stock runner memory).
+        # schedule 下无 checkout,无脚本可跑,直接跳过(本 job 仅保持 success)。
+        if: ${{ github.event_name != 'schedule' }}
         run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
       - uses: dorny/paths-filter@v4
+        if: ${{ github.event_name != 'schedule' }}
         id: filter
         with:
           predicate-quantifier: some-with-excludes
@@ -689,16 +716,6 @@ jobs:
               - 'pinvou3-app/tests/windows_rust_toolchain_contract.test.js'
               - 'pinvou3-app/src-tauri/rust-toolchain.toml'
               - 'pinvou3-app/package.json'
-            bundle_chain:
-              - 'pinvou3-app/scripts/tauri/**'
-              - 'pinvou3-app/src-tauri/tauri.conf.json'
-              - 'pinvou3-app/src-tauri/config/**'
-              - 'pinvou3-app/src-tauri/packaging/**'
-              - 'pinvou3-app/src-tauri/resources/**'
-              - 'pinvou3-app/package.json'
-              - 'pinvou3-app/package-lock.json'
-              - 'pinvou3-app/vite.config.mjs'
-              - '.github/workflows/pr-check.yml'
 
   fast-gate:
     name: fast-gate
@@ -831,9 +848,9 @@ jobs:
     # 合并原 diff-viewer-test + pet-frontend-test:两者各自 npm ci + build:ui 纯重复,
     # pet 跑 npm test(链尾含 test:diff-parser)与 diff-viewer 的 test:diff-parser 也重复,
     # 且 pet 缺 lint:ui。统一为一个 job 后:依赖/build 各装一次、lint 全覆盖。
-    # Draft runs lint/build/logic tests. Ready PRs and merge groups select browser
-    # smokes from their actual base/head diff. Shared, unknown, test-infrastructure,
-    # and empty diffs fail closed to the complete smoke set. Each selected smoke is
+    # 2026-10 成本重构:PR 只跑零构建的 lint + 逻辑测试;Vite build、web build、
+    # WebView 兼容审计与浏览器 smoke 全部收口到 Merge Queue,按真实 base/head
+    # 组合 diff 选取,unknown/shared paths fail closed。Each selected smoke is
     # retried once to absorb transient hosted-runner flakes; the 25-minute cap
     # covers setup plus one full pass and a single rerun of the biggest smoke,
     # while a run with several independent flakes hits the cap and fails.
@@ -869,8 +886,9 @@ jobs:
 
       # test:webui smoke (本 job 末尾) 会 spawn remote-control-relay/server.js,
       # 其顶层 require('ws') 解析自 remote-control-relay/node_modules,故必须装 relay 依赖。
+      # 仅 Merge Queue 需要(smoke 已收口到 Queue)。
       - name: 安装 Remote relay 依赖 (供 test:webui smoke)
-        if: ${{ github.event_name == 'merge_group' || github.event.pull_request.draft == false }}
+        if: ${{ github.event_name == 'merge_group' }}
         run: |
           # Same wedged-registry class as the lane above; the relay tree is
           # small, so 300s stays far under the job cap.
@@ -896,29 +914,33 @@ jobs:
       - name: madge (circular imports)
         run: npm run lint:cycles
 
+      # ── 以下构建/浏览器步骤仅在 Merge Queue 运行(PR 阶段禁止构建) ──
       - name: Vite build
+        if: ${{ github.event_name == 'merge_group' }}
         run: npm run build:ui
 
       # Web (relay) build: the startup-bundle layer and the web index contract
       # test (tests/vite_static_assets_contract.test.mjs) only cover the web
-      # dist when it exists, so build it unconditionally here instead of
-      # relying on the diff-selected test:webui smoke. That smoke reuses this
+      # dist when it exists, so build it unconditionally on the queue instead
+      # of relying on the diff-selected test:webui smoke. That smoke reuses this
       # dist via PINVOU_WEBUI_SKIP_BUILD=1 (smoke steps below) instead of
       # running a second identical vite build.
       - name: Vite web build (remote relay)
+        if: ${{ github.event_name == 'merge_group' }}
         run: npm run build:web
 
       # Dist-layer compatibility audit (a marked@16-style lookbehind parse
       # regression is caught by exactly this layer); build:ui above already
       # produced dist/, while the contract test only covers static/inline layers.
       - name: WebView compatibility audit (Safari 14 baseline)
+        if: ${{ github.event_name == 'merge_group' }}
         run: npm run audit:compat
 
       - name: 前端逻辑测试 (pet 全套 + diff parser + markdown)
         run: npm test
 
       - name: 准备浏览器
-        if: ${{ github.event_name == 'merge_group' || github.event.pull_request.draft == false }}
+        if: ${{ github.event_name == 'merge_group' }}
         run: |
           chrome="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
           test -n "$chrome"
@@ -929,25 +951,13 @@ jobs:
       # window) cannot evict a healthy PR from the merge queue; it fails
       # closed on an empty selection, which also covers a masked upstream
       # pipeline failure (select-frontend-smokes never emits an empty set).
-      - name: Ready PR 定向浏览器 smoke
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false }}
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          # dist was already built unconditionally above; skip the identical
-          # in-smoke rebuild (see scripts/run-webui-smoke.mjs).
-          PINVOU_WEBUI_SKIP_BUILD: "1"
-        run: |
-          git diff --name-only "$BASE_SHA" "$HEAD_SHA" \
-            | node ../scripts/select-frontend-smokes.mjs \
-            | node ../scripts/run-frontend-smokes.mjs --selected
-
       - name: Merge Queue diff-selected browser smoke
         if: ${{ github.event_name == 'merge_group' }}
         env:
           BASE_SHA: ${{ github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.merge_group.head_sha }}
-          # Same dist reuse as the PR smoke step above.
+          # dist was already built unconditionally above; skip the identical
+          # in-smoke rebuild (see scripts/run-webui-smoke.mjs).
           PINVOU_WEBUI_SKIP_BUILD: "1"
         run: |
           git diff --name-only "$BASE_SHA" "$HEAD_SHA" \
@@ -1041,7 +1051,9 @@ jobs:
     # next knowledge PR pays a full cold run). The push arm reads no changes
     # outputs, so it also covers a push where the changes job itself fails
     # (same cumulative-verification trade as rust-test/cli-test). Merge Queue
-    # and ready PRs stay paths-driven; drafts skip, like every other heavy leg.
+    # and PRs stay paths-driven.
+    # 2026-10 成本重构:PR 只跑零编译的 fmt 与 shell 语法检查;clippy/test
+    # 收口到 Merge Queue 与 main push(编译类验证不在 PR 阶段触发)。
     if: >-
       ${{
         !cancelled() &&
@@ -1057,7 +1069,6 @@ jobs:
           ) ||
           (
             github.event_name == 'pull_request' &&
-            github.event.pull_request.draft == false &&
             (
               needs.changes.outputs.knowledge_rust == 'true' ||
               needs.changes.outputs.knowledge_dependencies == 'true'
@@ -1082,6 +1093,7 @@ jobs:
         run: timeout --kill-after=15 240 sudo --preserve-env=GITHUB_ACTIONS,PINVOU3_CI_DISABLE_ZRAM,RUNNER_ENVIRONMENT bash "${{ github.workspace }}/scripts/ci-memory-setup.sh" || echo "::warning::ci-memory-setup did not finish; continuing with stock runner memory"
 
       - name: Rust toolchain
+        if: ${{ github.event_name != 'pull_request' }}
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -1093,10 +1105,12 @@ jobs:
       # stable). The file is the single source of truth: the version is not
       # re-hardcoded in the workflow, upgrades only touch rust-toolchain.toml.
       - name: Align the toolchain resolved by rust-toolchain.toml
+        if: ${{ github.event_name != 'pull_request' }}
         working-directory: pinvou-knowledge
         run: rustup default "$(rustup show active-toolchain | awk '{print $1}')"
 
       - name: Cargo cache
+        if: ${{ github.event_name != 'pull_request' }}
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: pinvou-knowledge
@@ -1115,21 +1129,23 @@ jobs:
         run: cargo fmt --manifest-path pinvou-knowledge/Cargo.toml -- --check
 
       - name: cargo clippy (all targets, all features)
+        if: ${{ github.event_name != 'pull_request' }}
         run: cargo clippy --manifest-path pinvou-knowledge/Cargo.toml --all-targets --all-features --no-deps --locked
 
       # Same hard gate rust-lint applies to src-tauri: deny every warning on
-      # lib/bins/tests with the server feature, only outside Drafts. This lives
+      # lib/bins/tests with the server feature. This lives
       # here instead of rust-lint so the standalone workspace is compiled once
       # per knowledge change in one job and one shared cache (-D warnings on
       # --all-targets --all-features is not viable: test code legitimately uses
       # unwrap/expect beyond the [lints] table).
       - name: cargo clippy (hard gate, lib/bins/tests + server)
-        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+        if: ${{ github.event_name != 'pull_request' }}
         run: |
           cargo clippy --manifest-path pinvou-knowledge/Cargo.toml --lib --bins --no-deps --features server --locked -- -D warnings
           cargo clippy --manifest-path pinvou-knowledge/Cargo.toml --lib --bins --tests --no-deps --features server --locked
 
       - name: cargo test
+        if: ${{ github.event_name != 'pull_request' }}
         run: cargo test --manifest-path pinvou-knowledge/Cargo.toml --all-features --locked
 
       # feature-off 桩契约：--no-default-features 时嵌入走显式 unsupported 桩
@@ -1137,6 +1153,7 @@ jobs:
       # 该变体）。先编译测试目标保证桩分支不腐坏，再运行桩契约测试（过滤
       # stub_tests：其余测试可能假设 server feature）。
       - name: cargo check + test (feature-off embedder stub)
+        if: ${{ github.event_name != 'pull_request' }}
         run: |
           cargo check --manifest-path pinvou-knowledge/Cargo.toml --tests --no-default-features --features client --locked
           cargo test --manifest-path pinvou-knowledge/Cargo.toml --lib --no-default-features --features client --locked -- embedding::stub_tests
@@ -1148,6 +1165,7 @@ jobs:
       # into only one side of the client/server split breaks here instead
       # of in an app build.
       - name: cargo check (app combo client,discovery)
+        if: ${{ github.event_name != 'pull_request' }}
         run: cargo check --manifest-path pinvou-knowledge/Cargo.toml --tests --no-default-features --features client,discovery --locked
       - name: 部署脚本 shell 语法
         run: bash -n pinvou-knowledge/deploy/install.sh
@@ -1204,7 +1222,7 @@ jobs:
     # rust-lint-v2 namespace must keep refreshing on non-rust merges, which a
     # paths-gated writer cannot do. The push arm reads no changes outputs, so
     # it also covers a push where the changes job itself fails. PR routing
-    # stays paths-driven, and drafts keep the fmt-only fast pass via
+    # stays paths-driven, and PRs keep the fmt-only fast pass via
     # RUN_HEAVY_RUST_CHECKS below.
     if: >-
       ${{
@@ -1227,8 +1245,9 @@ jobs:
     # 冷跑至少需要 30m 以上,60m 留出余量。
     timeout-minutes: 60
     env:
-      # Draft 只跑无系统依赖的 fmt 快检；Ready PR、Queue 与 main 跑 clippy。
-      RUN_HEAVY_RUST_CHECKS: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+      # PR 只跑无系统依赖的 fmt 快检（2026-10 成本重构:PR 阶段零编译）；
+      # Queue、main push 与夜间调度跑 clippy。
+      RUN_HEAVY_RUST_CHECKS: ${{ github.event_name != 'pull_request' }}
       # clippy 编译依赖(codewhale-tui)时同样可能触发 rustc/LLVM 栈溢出
       # (v0.9.5 升级后 O2 同源风险,与闭源 pinvou3 pr-check 保持一致)。
       # 正式入口按平台注入 RUSTC_WRAPPER(见 config.toml 注释);必须用
@@ -1410,10 +1429,11 @@ jobs:
   rust-test:
     name: rust-test
     needs: changes
-    # Ready high-risk PRs and matching merge groups run the full Linux regression.
-    # Explicitly low-risk leaf changes stay on compile/lint feedback; unknown Rust
-    # paths fail closed through rust_full. main push 无条件执行累计编译验证并写暖
-    # cache(防 concurrency pending 替换盲区),但只编译不执行测试(见下方 --no-run)。
+    # Merge Queue 组合树跑全量 Linux 回归;main push 无条件执行累计编译验证
+    # 并写暖 cache(防 concurrency pending 替换盲区),但只编译不执行测试
+    # (见下方 --no-run)。2026-10 成本重构:PR 阶段不再编译 Rust——每个
+    # ready PR push 都全量编译是 9 月 Actions 成本暴涨的主因之一;编译反馈
+    # 由入队后的 MQ 组合树运行承接( clippy 编译反馈在 rust-lint 的 Queue/main 腿)。
     if: >-
       ${{
         !cancelled() &&
@@ -1423,17 +1443,6 @@ jobs:
           (
             github.event_name == 'merge_group' &&
             needs.changes.outputs.rust_full == 'true'
-          ) ||
-          (
-            github.event_name == 'pull_request' &&
-            github.event.pull_request.draft == false &&
-            (
-              needs.changes.outputs.rust_full == 'true' ||
-              (
-                needs.changes.outputs.rust_code == 'true' &&
-                contains(github.event.pull_request.labels.*.name, 'ci:full-rust')
-              )
-            )
           )
         )
       }}
@@ -1722,6 +1731,8 @@ jobs:
   cli-test:
     name: cli-test
     needs: changes
+    # 2026-10 成本重构:PR 阶段一律不触发 CLI 编译腿;Queue 组合树按路径触发,
+    # main push 无条件累计编译验证并写暖 cache。
     if: >-
       ${{
         !cancelled() &&
@@ -1730,14 +1741,6 @@ jobs:
           github.event_name == 'push' ||
           (
             github.event_name == 'merge_group' &&
-            (
-              needs.changes.outputs.cli_rust == 'true' ||
-              needs.changes.outputs.rust_full == 'true'
-            )
-          ) ||
-          (
-            github.event_name == 'pull_request' &&
-            github.event.pull_request.draft == false &&
             (
               needs.changes.outputs.cli_rust == 'true' ||
               needs.changes.outputs.rust_full == 'true'
@@ -1927,13 +1930,14 @@ jobs:
   cli-lint:
     name: cli-lint
     needs: changes
-    # Same trigger set as cli-test: ready cli_rust/rust_full PRs, the
-    # matching Merge Queue combined tree, and main push (cumulative
-    # verification independent of a single push's paths-filter), plus
-    # cli_dependencies: a dependency-policy-only PR (deny.toml / guard
-    # scripts / pr-check.yml) must reach the cargo-deny steps pre-merge,
-    # mirroring rust-lint's "deny.toml 策略改动不静默漏检" contract
-    # (2026-12-11 review: the job trigger previously lagged the step gate).
+    # Same trigger set as cli-test (no PR leg): the matching Merge Queue
+    # combined tree and main push (cumulative verification independent of a
+    # single push's paths-filter), plus cli_dependencies: a dependency-policy
+    # change (deny.toml / guard scripts / pr-check.yml) must reach the
+    # cargo-deny steps pre-merge — under the 2026-10 cost restructuring that
+    # gate point is the Merge Queue combined tree, mirroring rust-lint's
+    # "deny.toml 策略改动不静默漏检" contract. PR 阶段零编译:clippy 编译腿
+    # 不再在 PR 上触发(2026-12-11 review 的 step-gate 契约由 Queue 腿承接)。
     if: >-
       ${{
         !cancelled() &&
@@ -1942,15 +1946,6 @@ jobs:
           github.event_name == 'push' ||
           (
             github.event_name == 'merge_group' &&
-            (
-              needs.changes.outputs.cli_rust == 'true' ||
-              needs.changes.outputs.rust_full == 'true' ||
-              needs.changes.outputs.cli_dependencies == 'true'
-            )
-          ) ||
-          (
-            github.event_name == 'pull_request' &&
-            github.event.pull_request.draft == false &&
             (
               needs.changes.outputs.cli_rust == 'true' ||
               needs.changes.outputs.rust_full == 'true' ||
@@ -2098,28 +2093,12 @@ jobs:
   windows-rust-test:
     name: windows-rust-test (${{ matrix.phase }})
     needs: changes
-    # Native Windows coverage runs once on ready high-risk/explicit PRs and on main.
-    # Merge Queue does not repeat these legs (each capped at its own
-    # timeout-minutes below); Linux validates the combined tree.
-    if: >-
-      ${{
-        !cancelled() &&
-        (
-          github.event_name == 'push' ||
-          (
-            github.event_name == 'pull_request' &&
-            github.event.pull_request.draft == false &&
-            (
-              needs.changes.outputs.rust_full == 'true' ||
-              needs.changes.outputs.cli_rust == 'true' ||
-              (
-                needs.changes.outputs.rust_code == 'true' &&
-                contains(github.event.pull_request.labels.*.name, 'ci:full-rust')
-              )
-            )
-          )
-        )
-      }}
+    # Native Windows coverage(全目标编译 + 链接态回归)每日 schedule 累计回归,
+    # workflow_dispatch 可手动补跑。2026-10 成本重构:此前"每次 ready 高危 PR
+    # push + 每次 main push"全量原生腿(冷编译 85-240 分钟/腿)是 9 月 Windows
+    # 计费分钟(14.4 万/月)的来源;Merge Queue 本就不重复这些腿,Linux 组合树
+    # 验证是合并前唯一门禁,平台特定回归由次日心跳兜住。
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     # `cargo check --all-targets --features dev-tools` (plus the pinvou-cli
     # check) produces metadata-only graphs, while `cargo test --lib --no-run`
     # must codegen and link the default-feature test harness; a prior check
@@ -2747,79 +2726,53 @@ jobs:
   macos-rust-check:
     name: macos-rust-check
     needs: changes
-    # Native macOS compile coverage plus computer_use test execution for ready
-    # high-risk/explicit PRs and main; same gate as windows-rust-test. Type
-    # errors in platform-specific code (e.g. computer_use/platform/macos.rs)
-    # are only caught by a native cargo check; the Linux leg (ubuntu) never
-    # compiles the macOS target. Round-17: this leg also RUNS the
-    # computer_use unit tests — macOS-only tests previously executed on no CI
-    # leg at all (check does not run tests; the Windows leg runs Windows
-    # filters; the Linux leg runs Linux tests), leaving macOS runtime behavior
-    # author-machine-only. The Merge Queue does not repeat this leg; the Linux
-    # rust-test verifies the combined tree; check does not link, so no
-    # signing/packaging/frontend artifacts are needed on PR legs (verified
-    # empirically on macOS in 2026-08 that cargo check --all-targets does not
-    # depend on node_modules).
+    # Native macOS compile coverage plus computer_use test execution,每日
+    # schedule 累计回归(workflow_dispatch 可手动补跑)。Type errors in
+    # platform-specific code (e.g. computer_use/platform/macos.rs) are only
+    # caught by a native cargo check; the Linux leg (ubuntu) never compiles
+    # the macOS target. Round-17: this leg also RUNS the computer_use unit
+    # tests — macOS-only tests previously executed on no CI leg at all. The
+    # Merge Queue does not repeat this leg; the Linux rust-test verifies the
+    # combined tree; check does not link, so no signing/packaging/frontend
+    # artifacts are needed (verified empirically on macOS in 2026-08 that
+    # cargo check --all-targets does not depend on node_modules).
+    # 2026-10 成本重构:此前每次 ready 高危 PR push + 每次 main push 全量
+    # 原生腿是 9 月 macOS 计费分钟(7.7 万/月,占毛成本 63%)的主因;PR 与
+    # main push 不再触发,平台回归由次日心跳兜住。
     #
     # 2026-10-02: the standalone mac-build.yml workflow was folded into this
-    # job as push-only steps. mac-build had been cycling dead for its entire
-    # existence pattern: quota evictions kept its cache cold, the cold build
-    # exceeded its own 50-minute timeout (142/142 runs cancelled in 30d,
-    # zero green), and rust-cache's default save-on-success-only meant a
-    # failed run never warmed the next one. Folding removes the second
-    # concurrency group (mac-build's group covered every main push and its
-    # pending-slot replacement cancelled queued runs under push bursts), keeps
-    # one cache namespace, and puts the native regression under the same
-    # path-independent cumulative main-push contract as the other legs. The
-    # folded push-only legs are: full `cargo test --lib` (native arm64 —
-    # supersedes mac-build's check+test core), the release-fast compile smoke,
-    # the bundle_chain-gated universal bundle smoke, and the mac verify
-    # script. PR legs are unchanged (check + computer_use only), so PR wall
-    # time does not regress. 2026-10-15: the release-fast smoke and the
-    # release-profile artifacts were re-scoped (the smoke runs only on
-    # bundle_chain/rust_full/cli_rust/knowledge_rust pushes; the release
-    # target dirs are pruned from the cache save) after this job's push legs became the
-    # merge-throughput bottleneck — push p90 sat at 99% of the 180-minute
-    # cap with three timeout kills in 13 days, and the shared namespace
-    # (3.1GB) was 30% of the whole cache quota. See the gated step and the
-    # prune step for the respective contracts.
-    if: >-
-      ${{
-        !cancelled() &&
-        (
-          github.event_name == 'push' ||
-          (
-            github.event_name == 'pull_request' &&
-            github.event.pull_request.draft == false &&
-            (
-            needs.changes.outputs.rust_full == 'true' ||
-              needs.changes.outputs.cli_rust == 'true' ||
-              (
-                needs.changes.outputs.rust_code == 'true' &&
-                contains(github.event.pull_request.labels.*.name, 'ci:full-rust')
-              )
-            )
-          )
-        )
-      }}
+    # job (mac-build had been cycling dead for its entire existence pattern:
+    # quota evictions kept its cache cold, the cold build exceeded its own
+    # 50-minute timeout (142/142 runs cancelled in 30d, zero green), and
+    # rust-cache's default save-on-success-only meant a failed run never
+    # warmed the next one). Folding keeps one cache namespace. The folded
+    # legs are: full `cargo test --lib` (native arm64 — supersedes
+    # mac-build's check+test core), the release-fast compile smoke, the
+    # universal bundle smoke, and the mac verify script; under the nightly
+    # schedule they run unconditionally once per day (the 2026-10-15
+    # push-path gating — release-fast smoke only on
+    # bundle_chain/rust_full/cli_rust/knowledge_rust pushes, release target
+    # dirs pruned from the cache save — existed to protect per-push latency
+    # (push p90 at 99% of the 180-minute cap) and is superseded by the
+    # once-daily cadence). The former PR-only filtered legs (computer_use
+    # unit tests, scheduled spool regression) were removed together with PR
+    # routing: the nightly full lib-test leg executes the same tests.
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     runs-on: macos-15
     # A cold check build is slow (macOS runners slower still); same rationale
     # as windows-rust-test's 240 (its 90-minute cap was once killed at the
     # link phase, see that job): a hang does not burn runner minutes
-    # indefinitely. Since 2026-10-15 the release-fast smoke only runs on
-    # bundle_chain/rust_full/cli_rust/knowledge_rust pushes (see that
-    # step), so non-Rust
-    # merges run check + full lib tests only and stay far below the cap;
-    # the cap absorbs the warm p90 of the measured 180-cap window (178.3),
-    # the three observed cap kills (181.0/183.4/183.7 minutes, censored at
-    # the cap — true durations at least that long), the shared-key
-    # rotation's one fully-cold replay of the folded sequence, and the
-    # cold-ish release-fast compile on triggered pushes now that its
-    # artifacts are pruned from
-    # the cache save (see the prune step below). A bust is not a death
-    # spiral — cache-on-failure
-    # below saves the partial target state and the next push converges
-    # (mac-build's 50m cap had no such path: save-on-success-only).
+    # indefinitely. The nightly run includes the release-fast smoke and the
+    # universal bundle smoke unconditionally (see the folded legs below), so
+    # a cold-ish nightly can approach this cap; the cap absorbs the warm p90
+    # of the measured 180-cap window (178.3), the three observed cap kills
+    # (181.0/183.4/183.7 minutes, censored at the cap — true durations at
+    # least that long), the shared-key rotation's one fully-cold replay of
+    # the folded sequence, and the cold-ish nightly release-fast compile now
+    # that its artifacts are pruned from the cache save (see the prune step
+    # below). A bust is not a death spiral — cache-on-failure below saves
+    # the partial target state and the next night converges (mac-build's
+    # 50m cap had no such path: save-on-success-only).
     timeout-minutes: 240
     env:
       # Same as mac-build: inject the sh stack wrapper per platform (the rustc/LLVM stack
@@ -2862,15 +2815,15 @@ jobs:
       # linked test binary executes on the runner.
       #
       # Deliberately scoped, not job-level: the linker env (dev thin LTO
-      # + the probe's ld64.lld RUSTFLAGS) is applied per step to the three
-      # dev-profile test legs below (all-targets check, computer_use tests,
-      # full lib tests) — the compile + test-binary link + execution shape
-      # validated on #646. This job folds push-only release legs (the
-      # release-fast compile smoke and the bundle_chain-gated universal
-      # bundle smoke) that ship artifacts: they keep the platform-default
-      # Apple ld, the linker this repo has always used for the
-      # framework-heavy bundling path; moving them to lld would be a
-      # separate change with its own validation.
+      # + the probe's ld64.lld RUSTFLAGS) is applied per step to the
+      # dev-profile test legs below (all-targets check, full lib tests) —
+      # the compile + test-binary link + execution shape validated on
+      # #646. This job folds release legs from the former mac-build.yml
+      # (the release-fast compile smoke and the universal bundle smoke)
+      # that ship artifacts: they keep the platform-default Apple ld, the
+      # linker this repo has always used for the framework-heavy bundling
+      # path; moving them to lld would be a separate change with its own
+      # validation.
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Checkout
@@ -3037,73 +2990,25 @@ jobs:
           cargo check --manifest-path pinvou3-app/src-tauri/Cargo.toml
           --all-targets --features dev-tools --locked
 
-      # Round-17: execute the computer_use unit tests on this leg — macOS-only
-      # tests (macos.rs, screen_capture_kit.rs) ran on no CI leg before. The
-      # 0-match guard keeps a test rename from silently skipping the suite.
-      # push(main) skips this filtered run: the folded full lib-test leg below
-      # executes the same tests (plus the rest of the suite) on the same
-      # artifacts.
-      - name: macOS computer_use unit tests
-        if: ${{ github.event_name != 'push' }}
-        env:
-          # [lld linker] Same scoped pair as the all-targets check above;
-          # identical flags keep the target/debug artifacts incrementally
-          # reusable between the test legs.
-          CARGO_PROFILE_DEV_LTO: "thin"
-          RUSTFLAGS: ${{ steps.mac_lld_probe.outputs.flags }}
-        run: |
-          set -euo pipefail
-          cd pinvou3-app/src-tauri
-          cargo test --lib --features benchmark-hooks --locked computer_use -- --test-threads=1 2>&1 | tee /tmp/macos_computer_use.log
-          grep -qE 'running [1-9][0-9]* tests?' /tmp/macos_computer_use.log || {
-            echo "FAIL: the computer_use filter matched 0 tests (silent no-op guard)" >&2
-            exit 1
-          }
+      # Round-17: the computer_use unit tests and the scheduled spool
+      # regression are executed by the full lib-test leg below (the former
+      # PR-only filtered steps were removed together with PR routing).
 
-      # The affected scheduled-creation regression previously ran only
-      # after merge. The exact non-UTF-8 spool-name premise is unconstructible
-      # on macOS (APFS rejects such names at the syscall layer with EILSEQ;
-      # #819), so that regression is Linux-only by construction: the Linux
-      # rust-test leg runs it on every PR and the test-registry guard pins it
-      # against renames and re-gating. This step instead exercises the
-      # closest macOS-runnable sibling of the same starvation surface — spool
-      # directory entries that cannot become records (vanished ghosts,
-      # dangling symlinks) must be answered terminally without starving
-      # tracked requests — before main can inherit a filesystem-specific
-      # failure; a zero-match filter is a hard failure.
-      - name: macOS scheduled spool entry-handling regression
-        if: ${{ github.event_name == 'pull_request' }}
-        env:
-          CARGO_PROFILE_DEV_LTO: "thin"
-          RUSTFLAGS: ${{ steps.mac_lld_probe.outputs.flags }}
-        run: |
-          set -euo pipefail
-          cd pinvou3-app/src-tauri
-          cargo test --lib --features benchmark-hooks --locked \
-            features::scheduled::tasks::creation_requests::tests::vanished_ghost_skipped_and_dangling_link_answered_terminally \
-            -- --exact --test-threads=1 2>&1 | tee /tmp/macos_scheduled_spool.log
-          grep -qF 'test result: ok. 1 passed; 0 failed;' /tmp/macos_scheduled_spool.log || {
-            echo "FAIL: the scheduled spool regression did not run exactly once" >&2
-            exit 1
-          }
-
-      # ── Push(main)-only folded legs below (the core coverage of the former
-      # mac-build.yml) ──────
+      # ── Folded legs from the former mac-build.yml, nightly ──────
       # Full native arm64 lib regression (without --target, the host triple on
       # an arm64 runner is aarch64-apple-darwin). Shares target/debug/ with the
       # check above, but check builds dev-tools rmeta while this step codegens
       # benchmark-hooks test code, so the compile graph rebuilds — cross-step
-      # reuse comes mainly from the restored cache. Unlike rust-test's push
-      # leg, this executes the full suite: macOS native behavior has no other
-      # execution leg, so main is its only regression window (the MQ does not
-      # repeat this job, and the MQ already covers the combined tree on
+      # reuse comes mainly from the restored cache. This executes the full
+      # suite: macOS native behavior has no other execution leg (the MQ does
+      # not repeat this job, and the MQ already covers the combined tree on
       # Linux). e2e dependencies (relay/Chrome) are not installed, so real e2e
       # auto-skips (same silent-skip semantics as mac-build;
-      # PINVOU_REQUIRE_REMOTE_E2E is not set). Carries the same 0-match guard
-      # as the PR leg's computer_use filtered run: a full lib suite that
-      # silently runs zero tests (e.g. a cfg/attr accident) must fail.
-      - name: macOS full lib tests (native regression, push only)
-        if: ${{ github.event_name == 'push' }}
+      # PINVOU_REQUIRE_REMOTE_E2E is not set). Carries a 0-match guard: a full
+      # lib suite that silently runs zero tests (e.g. a cfg/attr accident)
+      # must fail.
+      - name: macOS full lib tests (native regression)
+        env:
         env:
           # [lld linker] Same scoped pair as the all-targets check above;
           # this dev-profile leg shares its build shape (and target/debug
@@ -3121,31 +3026,26 @@ jobs:
 
       # The universal bundle smoke needs both the arm64 and x86_64 targets,
       # installed into the toolchain resolved from rust-toolchain.toml (the
-      # alignment step above has already set it as default). Needed only on
-      # push when the bundle chain changed (PR legs have no release-fast or
-      # bundle steps), same condition as the node/npm steps below and the
-      # bundle smoke itself.
-      - name: Install both targets (universal bundle smoke, push only)
-        if: ${{ github.event_name == 'push' && needs.changes.outputs.bundle_chain == 'true' }}
+      # alignment step above has already set it as default). Nightly runs it
+      # unconditionally (the 2026-10-15 push-path gating was superseded by
+      # the once-daily cadence), same condition as the node/npm steps below
+      # and the bundle smoke itself.
+      - name: Install both targets (universal bundle smoke)
         working-directory: pinvou3-app/src-tauri
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
-      # Frontend deps serve only the push-only universal bundle smoke
+      # Frontend deps serve only the universal bundle smoke
       # (build.js does require.resolve("@tauri-apps/cli/tauri.js") and
-      # beforeBuildCommand runs vite build — both need node_modules). The
-      # PR legs (check + computer_use) are verified not to need
-      # node_modules, so they skip the install to save time. Same two
+      # beforeBuildCommand runs vite build — both need node_modules). Same two
       # steps as the old mac-build.yml.
-      - name: Node.js (universal bundle smoke, push only)
-        if: ${{ github.event_name == 'push' && needs.changes.outputs.bundle_chain == 'true' }}
+      - name: Node.js (universal bundle smoke)
         uses: actions/setup-node@v7
         with:
           node-version: "26"
           cache: 'npm'
           cache-dependency-path: pinvou3-app/package-lock.json
 
-      - name: Install frontend deps (universal bundle smoke, push only)
-        if: ${{ github.event_name == 'push' && needs.changes.outputs.bundle_chain == 'true' }}
+      - name: Install frontend deps (universal bundle smoke)
         working-directory: pinvou3-app
         # Wedged-registry bound (job cap is 240 minutes; 600s always fires
         # first), through the guarded helper: the macos-15 image ships no
@@ -3173,60 +3073,27 @@ jobs:
       # artifacts directly instead of recompiling the whole graph under two
       # profiles.
       #
-      # 2026-10-15 gating: this smoke used to run on EVERY main push and, at
-      # 44-66 minutes, made this job the merge-throughput bottleneck (push
-      # p90 sat at 99% of the old 180-minute cap with three timeout kills in
-      # 13 days; push legs serialize per main). It now runs only when the
-      # push actually touched the Rust or packaging surface:
-      #   - bundle_chain: REQUIRED — the bundle smoke below reuses this
-      #     step's aarch64 release-fast artifacts;
-      #   - rust_full / cli_rust: the same Rust buckets that run this job's
-      #     PR legs (the label-gated rust_code PR leg can also run the job,
-      #     but rust_code-only paths outside the buckets are not src-tauri
-      #     compile inputs);
-      #   - knowledge_rust: src-tauri path-depends on pinvou-knowledge
-      #     (Cargo.toml), so a knowledge-only merge can break the
-      #     release-path compile even though it never runs this job's PR
-      #     legs.
-      # Together these make "every merge that could break the release-path
-      # compile still smoke-tests it" exact per push, with three known,
-      # separately-covered gaps: compile inputs outside all four buckets
-      # (tauri capabilities, the rustc-stack-wrapper, the include_str!'d
-      # JS asset — rebindErrors.js, embedded by src-tauri from the
-      # frontend tree) break the dev-profile compile too and are caught
-      # by this job's push-unconditional check/lib-test legs — NOT by
-      # bundle_chain or release builds; and a
-      # pending Rust push replaced by a docs-only push (push concurrency
-      # replaces pending runs) never runs its own smoke — the next Rust
-      # push re-runs it. Non-Rust merges skip it (their release-path
-      # breakage is still caught by bundle_chain pushes and by the full
-      # dmg/nsis/deb builds that every VERSION bump runs in
-      # release-packages).
-      - name: Cargo build (release-fast smoke, push only)
-        if: >-
-          ${{
-            github.event_name == 'push' &&
-            (
-              needs.changes.outputs.bundle_chain == 'true' ||
-              needs.changes.outputs.rust_full == 'true' ||
-              needs.changes.outputs.cli_rust == 'true' ||
-              needs.changes.outputs.knowledge_rust == 'true'
-            )
-          }}
+      # 2026-10-15 gating (superseded): this smoke used to run on EVERY main
+      # push and, at 44-66 minutes, made this job the merge-throughput
+      # bottleneck (push p90 sat at 99% of the old 180-minute cap), so it was
+      # narrowed to pushes touching the Rust or packaging surface. The
+      # 2026-10 nightly restructuring removed the per-push legs entirely; on
+      # the once-daily schedule the smoke runs unconditionally again (the
+      # cadence that made it affordable is gone, so the path gating has
+      # nothing left to protect — a daily 44-66 minute smoke is the accepted
+      # price of a real release-path heartbeat). The bundle smoke below
+      # still reuses this step's aarch64 release-fast artifacts.
+      - name: Cargo build (release-fast smoke)
         working-directory: pinvou3-app/src-tauri
         run: cargo build --profile release-fast --target aarch64-apple-darwin --lib
 
       # tauri bundle smoke: exercises the real dmg/app packaging chain
-      # (Info.plist/entitlements/resource bundling). Runs only on
-      # packaging-chain (bundle_chain) changes (the dominant cost of the
-      # folded legs; before a packaging-chain PR merges, pr-check's
-      # release-contract-test runs the lightweight release contract, and a
-      # VERSION bump gets full dmg builds from release-packages). A universal
-      # packaging failure fails this job, so main cannot show green without
-      # publishable arm64 + x86_64 artifacts. If the changes job itself
-      # fails, its outputs are empty and this step skips along with them
-      # (that push is already visibly red via changes; the next healthy push
-      # re-derives bundle_chain).
+      # (Info.plist/entitlements/resource bundling). Nightly runs it
+      # unconditionally (before a packaging-chain PR merges, pr-check's
+      # release-contract-test still runs the lightweight release contract,
+      # and a release tag gets full dmg builds from release-packages). A
+      # universal packaging failure fails this job, so main cannot ship
+      # without publishable arm64 + x86_64 artifacts.
       # universal-apple-darwin is a Tauri-specific target (internally it runs
       # cargo twice, aarch64 + x86_64, then lipos the results) and is not a
       # valid rustc target triple; cargo check/test/build therefore stay on
@@ -3238,52 +3105,47 @@ jobs:
       # target/<triple>/release-fast/ artifacts). Same profile as the smoke
       # above: the aarch64 leg reuses its artifacts, and the x86_64 leg is
       # the only new compilation.
-      - name: Tauri bundle smoke (verify dmg/app packaging, bundle-chain changes only)
-        if: ${{ github.event_name == 'push' && needs.changes.outputs.bundle_chain == 'true' }}
+      - name: Tauri bundle smoke (verify dmg/app packaging)
         working-directory: pinvou3-app
         run: node scripts/tauri/build.js build --target universal-apple-darwin -- --profile release-fast
 
       # Verify script: lightweight probes (brew/connector CLIs) + core checks
       # (plist/usage-key/bundle targets). A core-check failure exits 1 and
-      # blocks this job. Push-only (the PR-side plist/packaging contract is
-      # covered on Linux by release-contract-test, keeping the per-second
-      # macOS runner cost for the actual release path). if: always(): verify
-      # still runs when an upstream folded leg failed, so the core checks
-      # cannot be skipped (verify runs --skip-test internally; it has no
-      # ordering dependency on the steps above, but its universal-bundle
-      # checks read the bundle smoke's artifact when that exists — the
-      # prune below must stay after this step for exactly that reason).
-      - name: Verify script (plist/usage-key/bundle targets checks, push only)
-        if: ${{ always() && github.event_name == 'push' }}
+      # blocks this job. if: always(): verify still runs when an upstream
+      # folded leg failed, so the core checks cannot be skipped (verify runs
+      # --skip-test internally; it has no ordering dependency on the steps
+      # above, but its universal-bundle checks read the bundle smoke's
+      # artifact when that exists — the prune below must stay after this
+      # step for exactly that reason).
+      - name: Verify script (plist/usage-key/bundle targets checks)
+        if: ${{ always() }}
         run: ./scripts/run-mac-verify.sh --skip-test
 
       # The cache namespace above (restored by every PR leg) must carry
       # dev-profile check/test artifacts only. The release-fast/universal
       # target dirs are two full release-profile dependency graphs — the
       # bulk of this namespace's measured 3.1GB standing footprint (30% of
-      # the whole 10GB repo quota, the single largest consumer) — and dead
-      # weight for every PR leg, which never runs release-profile steps.
-      # Prune them before rust-cache's post-job save (cache-on-failure
-      # saves on failed runs too, so the prune runs under always()) and
-      # after every consumer of those artifacts — including the verify
-      # script above, whose universal-bundle checks hard-fail on
-      # plist/ATS/locale/lipo defects only when the bundle smoke's artifact
-      # exists and are warn-only otherwise; an earlier prune would silently
-      # disable them on every bundle_chain push. target/release-fast is the
-      # host-side dir cargo pairs with every --target build (build scripts
-      # and proc macros); rust-cache retains external-package units there,
-      # so it needs pruning with the rest. Cost: the next triggered
-      # release-fast smoke recompiles cold instead of restoring warm
-      # artifacts — accepted, the smoke exists to prove the release path
-      # compiles, not to be fast. This step is `if: always()`: even a run
-      # cancelled at the timeout cap prunes before rust-cache's post-save,
-      # so the snapshot that save takes is already pruned. The cache
-      # janitor's A3 size-threshold rule insures the residual window where
-      # a save lands without this step having run (runner forced down
-      # mid-prune), which an exact-key hit would otherwise pin until the
-      # next natural key rotation.
-      - name: Prune release artifacts before the cache save (push only)
-        if: ${{ always() && github.event_name == 'push' }}
+      # the whole 10GB repo quota, the single largest consumer). Prune them
+      # before rust-cache's post-job save (cache-on-failure saves on failed
+      # runs too, so the prune runs under always()) and after every consumer
+      # of those artifacts — including the verify script above, whose
+      # universal-bundle checks hard-fail on plist/ATS/locale/lipo defects
+      # only when the bundle smoke's artifact exists and are warn-only
+      # otherwise; an earlier prune would silently disable them on the
+      # nightly run. target/release-fast is the host-side dir cargo pairs
+      # with every --target build (build scripts and proc macros);
+      # rust-cache retains external-package units there, so it needs
+      # pruning with the rest. Cost: the next nightly release-fast smoke
+      # recompiles cold instead of restoring warm artifacts — accepted, the
+      # smoke exists to prove the release path compiles, not to be fast.
+      # This step is `if: always()`: even a run cancelled at the timeout cap
+      # prunes before rust-cache's post-save, so the snapshot that save
+      # takes is already pruned. The cache janitor's A3 size-threshold rule
+      # insures the residual window where a save lands without this step
+      # having run (runner forced down mid-prune), which an exact-key hit
+      # would otherwise pin until the next natural key rotation.
+      - name: Prune release artifacts before the cache save
+        if: ${{ always() }}
         working-directory: pinvou3-app/src-tauri
         run: >-
           rm -rf target/release-fast target/aarch64-apple-darwin/release-fast
@@ -3292,7 +3154,9 @@ jobs:
   windows-codex-runtime-test:
     name: windows-codex-runtime-test
     needs: changes
-    if: ${{ !cancelled() && github.event.action != 'closed' && (needs.changes.outputs.windows_codex == 'true' || needs.changes.outputs.acp_runtime == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    # 2026-10 成本重构:PR 阶段不再触发原生构建;Queue 按真实路径触发,
+    # 夜间心跳(workflow_dispatch 可补跑)做累计回归。
+    if: ${{ !cancelled() && github.event.action != 'closed' && ((github.event_name == 'merge_group' && (needs.changes.outputs.windows_codex == 'true' || needs.changes.outputs.acp_runtime == 'true')) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -3360,7 +3224,9 @@ jobs:
   macos-codex-runtime-test:
     name: macos-codex-runtime-test
     needs: changes
-    if: ${{ !cancelled() && github.event.action != 'closed' && needs.changes.outputs.acp_runtime == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    # 2026-10 成本重构:PR 阶段不再触发原生构建;Queue 按真实路径触发,
+    # 夜间心跳(workflow_dispatch 可补跑)做累计回归。
+    if: ${{ !cancelled() && github.event.action != 'closed' && ((github.event_name == 'merge_group' && needs.changes.outputs.acp_runtime == 'true') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -3381,7 +3247,9 @@ jobs:
   windows-rustup-repair-test:
     name: windows-rustup-repair-test
     needs: changes
-    if: ${{ !cancelled() && github.event.action != 'closed' && needs.changes.outputs.windows_rustup_repair == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    # 2026-10 成本重构:PR 阶段不再触发原生构建;Queue 按真实路径触发,
+    # 夜间心跳(workflow_dispatch 可补跑)做累计回归。
+    if: ${{ !cancelled() && github.event.action != 'closed' && ((github.event_name == 'merge_group' && needs.changes.outputs.windows_rustup_repair == 'true') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     runs-on: windows-latest
     # The smoke keeps the engine's production 1500 s repair budget; a
     # pathological all-sources-stall run must clip after the engine's own
@@ -3460,12 +3328,14 @@ jobs:
   macos-cli-check:
     name: macos-cli-check
     needs: changes
+    # 2026-10 成本重构:PR 与 main push 不再触发原生 macOS 腿;Queue 按真实
+    # 路径触发,夜间心跳(workflow_dispatch 可补跑)做累计回归(Linux cannot
+    # type-check macOS-gated code — 平台特定回归由次日心跳兜住)。
     if: >-
       ${{
         !cancelled() &&
         github.event.action != 'closed' &&
         (
-          github.event_name == 'push' ||
           (
             github.event_name == 'merge_group' &&
             (
@@ -3473,14 +3343,8 @@ jobs:
               needs.changes.outputs.rust_full == 'true'
             )
           ) ||
-          (
-            github.event_name == 'pull_request' &&
-            github.event.pull_request.draft == false &&
-            (
-              needs.changes.outputs.cli_rust == 'true' ||
-              needs.changes.outputs.rust_full == 'true'
-            )
-          )
+          github.event_name == 'schedule' ||
+          github.event_name == 'workflow_dispatch'
         )
       }}
     runs-on: macos-15
@@ -3600,12 +3464,14 @@ jobs:
   rust-loongarch64-check:
     name: rust-loongarch64-check
     needs: changes
+    # 2026-10 成本重构:交叉检查是重型编译腿(冷编译三个 workspace),PR 与
+    # main push 不再触发;Queue 按真实路径触发,夜间心跳(workflow_dispatch
+    # 可补跑)做累计回归。
     if: >-
       ${{
         !cancelled() &&
         github.event.action != 'closed' &&
         (
-          github.event_name == 'push' ||
           (
             github.event_name == 'merge_group' &&
             (
@@ -3614,15 +3480,8 @@ jobs:
               needs.changes.outputs.knowledge_rust == 'true'
             )
           ) ||
-          (
-            github.event_name == 'pull_request' &&
-            github.event.pull_request.draft == false &&
-            (
-              needs.changes.outputs.rust_full == 'true' ||
-              needs.changes.outputs.cli_rust == 'true' ||
-              needs.changes.outputs.knowledge_rust == 'true'
-            )
-          )
+          github.event_name == 'schedule' ||
+          github.event_name == 'workflow_dispatch'
         )
       }}
     runs-on: ubuntu-22.04
