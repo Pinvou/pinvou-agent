@@ -931,7 +931,7 @@ class ProxyBoundsTests(unittest.TestCase):
                     except OSError:
                         pass
             elapsed = time.monotonic() - started
-            self.assertLess(elapsed, 3.0,
+            self.assertLess(elapsed, 1.8,
                             f"header slowloris held handler slots past wall-clock deadline ({elapsed:.2f}s)")
             stop.set()
             for worker in workers:
