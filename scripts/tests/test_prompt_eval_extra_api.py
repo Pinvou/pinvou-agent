@@ -1,6 +1,7 @@
 """Trusted fixtures exercise post-freeze signature/keyword diagnostics."""
 
 import importlib.util
+import errno
 import json
 import os
 from pathlib import Path
@@ -680,6 +681,32 @@ class BoundedCapturePins(unittest.TestCase):
         self.assertFalse(control.capture_exceeded)
         self.assertEqual(control.returncode, 0)
         self.assertIn("PINVOU_API_DIAGNOSTIC:", control.stdout)
+
+    def test_second_pipe_failure_closes_the_first_pair_and_reraises(self):
+        # Round-r7 P3 hardening: _run_bounded creates its stdout and stderr
+        # pipe pairs back to back. If the second os.pipe() raises (EMFILE
+        # under fd pressure), the first pair leaked, and check()'s OSError
+        # catch meant every repeated diagnostic attempt accumulated one more
+        # leaked pair. The first pair must be closed (both ends) and the
+        # fault re-raised to the caller unchanged.
+        closed = []
+
+        def recording_close(fd):
+            closed.append(fd)
+
+        def failing_pipe():
+            if failing_pipe.called:
+                raise OSError(errno.EMFILE, "Too many open files")
+            failing_pipe.called = True
+            return 4242, 4243  # sentinel fds; the recorder swallows the close
+
+        failing_pipe.called = False
+        with patch.object(api.os, "pipe", side_effect=failing_pipe), \
+                patch.object(api.os, "close", side_effect=recording_close):
+            with self.assertRaises(OSError):
+                api._run_bounded(["true"], cwd=".", input_text="", timeout=5)
+        self.assertEqual(sorted(closed), [4242, 4243],
+                         "a failing second pipe must not leak the first pair")
 
 
 if __name__ == "__main__":

@@ -390,7 +390,20 @@ def _run_bounded(argv, *, cwd, input_text, timeout):
     ``capture_exceeded`` and ``capture_reason`` (the named
     _CHILD_CAPTURE_EXCEEDED reason when the cap tripped, else None)."""
     stdout_read, stdout_write = os.pipe()
-    stderr_read, stderr_write = os.pipe()
+    try:
+        stderr_read, stderr_write = os.pipe()
+    except BaseException:
+        # Round-r7 P3: if the second os.pipe() fails (EMFILE under fd
+        # pressure), the first pair would leak — and check()'s OSError
+        # catch means every repeated diagnostic attempt accumulates one
+        # more leaked pair. Close both ends of the first pair and re-raise
+        # the spawn fault unchanged.
+        for fd in (stdout_read, stdout_write):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
     exceeded = threading.Event()
     captured = {}
 
