@@ -357,12 +357,36 @@ pub struct AgenticTaskReport {
 /// Run one agentic task in the windowed Tauri host and return a structured
 /// report.
 ///
+/// A caller-provided `model_id` is preflighted against the raw settings
+/// state before the host boots (see the in-function note), so a corrupt or
+/// quarantined-absent settings.json fails as `agent_config_unreadable`
+/// instead of spending the whole host bootstrap to answer
+/// `agent_model_not_found` from freshly written defaults.
+///
 /// Host bootstrap reuses
 /// [`run_windowless_host`](super::headless_bridge::run_windowless_host) (the
 /// same implementation as the eval backend); the only difference is that the
 /// work closure receives `EnginePool` + `SessionStore` instead of the eval
 /// backend.
 pub fn run_agentic_task_headless(request: AgenticTaskRequest) -> Result<AgenticTaskReport> {
+    // Round-16 review P2-1: validate an explicit model against the RAW
+    // settings state BEFORE the windowless host boots. The host's bridge
+    // boot runs the persisting `UserPrefs::load()` plus the boot-defaults
+    // save (`platform/bridge.rs` → `save_boot_defaults_if_absent`), and with
+    // a writable settings directory and an available lock that pair
+    // quarantines a corrupt settings.json (or accepts a missing file when a
+    // quarantine backup already exists) and writes fresh defaults — so the
+    // same check after boot would read a healthy defaulted snapshot and
+    // misreport a custom id as `agent_model_not_found` instead of the
+    // documented `agent_config_unreadable`. The preflight uses the
+    // non-persisting validation read, so it neither consumes the quarantine
+    // nor writes anything; the in-task check below stays because this
+    // function is not the only `run_agentic_task` caller (the eval example
+    // drives it directly) and a file that degrades between here and boot
+    // must still be diagnosed engine-side.
+    if let Some(model_id) = request.model_id.as_deref() {
+        ensure_model_exists(model_id)?;
+    }
     run_windowless_host(|pool, store| run_agentic_task(pool, store, request))
 }
 
@@ -2882,6 +2906,120 @@ mod tests {
         assert!(
             error.contains("agent_model_not_found"),
             "a missing model keeps its own error: {error}"
+        );
+        // `_tmp_cleanup` removes the scratch dir on return or panic;
+        // `_env` restores the captured PINVOU3_HOME.
+    }
+
+    /// Round-16 review P2-1: the headless entry point must preflight an
+    /// explicit model against the RAW settings state BEFORE the windowless
+    /// host boots. The host's bridge boot runs the persisting
+    /// `UserPrefs::load()` plus `save_boot_defaults_if_absent`, which
+    /// quarantines a corrupt settings.json (or accepts a missing file beside
+    /// an existing quarantine backup) and writes fresh defaults — so a check
+    /// placed only inside the work closure would read the defaulted snapshot
+    /// and misreport a custom id as `agent_model_not_found`. Both degraded
+    /// shapes must fail as `agent_config_unreadable` with the settings tree
+    /// untouched (no quarantine copy, no defaults write, no store boot — the
+    /// preflight is read-only and pre-boot), and a healthy file keeps the
+    /// missing-model diagnosis at the same entry point.
+    #[test]
+    fn headless_entry_preflights_the_model_before_the_host_boots() {
+        let (_lock, _env) = locked_env(&["PINVOU3_HOME"]);
+        let tmp = std::env::temp_dir().join(format!(
+            "pinvou3-agentic-model-preflight-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _tmp_cleanup = TempDirGuard::new(tmp.clone());
+        // SAFETY: ENV_LOCK held; env writes are serialized across tests.
+        unsafe { std::env::set_var("PINVOU3_HOME", &tmp) };
+        let settings = crate::platform::paths::settings_path();
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let request_for = |model: Option<&str>| super::AgenticTaskRequest {
+            prompt: "ping".to_owned(),
+            workspace: None,
+            timeout_secs: 1,
+            session_id: None,
+            mode: None,
+            model_id: model.map(str::to_owned),
+            attachments: Vec::new(),
+        };
+
+        // Corrupt file: the documented degraded diagnosis, file intact, no
+        // quarantine side effect, no host boot (no sessions/ tree).
+        std::fs::write(&settings, "{ broken json !!").unwrap();
+        let error = super::run_agentic_task_headless(request_for(Some("my-custom-model")))
+            .expect_err("a corrupt settings.json must refuse the model preflight");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("agent_config_unreadable") && !error.contains("agent_model_not_found"),
+            "the pre-boot preflight must keep the degraded diagnosis: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{ broken json !!",
+            "the read-only preflight must not touch the corrupt file"
+        );
+        assert!(
+            !std::fs::read_dir(settings.parent().unwrap())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt-")),
+            "no quarantine copy may appear: the preflight consumed no load() quarantine"
+        );
+        assert!(
+            !tmp.join("sessions").exists(),
+            "the windowless host must not boot for a preflight refusal"
+        );
+
+        // Quarantined-absent: a missing main file beside an existing
+        // quarantine backup is the same degraded shape (the host would have
+        // written fresh defaults here and answered agent_model_not_found).
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::write(
+            settings
+                .parent()
+                .unwrap()
+                .join("settings.json.corrupt-20261231T000000000"),
+            b"{",
+        )
+        .unwrap();
+        let error = super::run_agentic_task_headless(request_for(Some("my-custom-model")))
+            .expect_err("a quarantined-absent settings.json must refuse the model preflight");
+        assert!(
+            format!("{error:#}").contains("agent_config_unreadable"),
+            "the quarantined-absent shape keeps the degraded diagnosis: {error}"
+        );
+        assert!(
+            !settings.exists(),
+            "the preflight must not write boot defaults over the absent file"
+        );
+
+        // Healthy file, unknown id: the missing-model diagnosis still fires
+        // at the same entry point — before any host boot.
+        std::fs::remove_file(
+            settings
+                .parent()
+                .unwrap()
+                .join("settings.json.corrupt-20261231T000000000"),
+        )
+        .unwrap();
+        std::fs::write(&settings, "{}").unwrap();
+        let error = super::run_agentic_task_headless(request_for(Some("my-custom-model")))
+            .expect_err("an unknown model id must refuse the run");
+        assert!(
+            format!("{error:#}").contains("agent_model_not_found"),
+            "a healthy file keeps the missing-model diagnosis: {error}"
+        );
+        assert!(
+            !tmp.join("sessions").exists(),
+            "the model preflight refuses before the windowless host boots"
         );
         // `_tmp_cleanup` removes the scratch dir on return or panic;
         // `_env` restores the captured PINVOU3_HOME.

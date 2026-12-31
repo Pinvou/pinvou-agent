@@ -1679,6 +1679,92 @@ fn agent_run_refuses_an_oversized_prompt_file_before_any_host_boot() {
     );
 }
 
+/// Round-16 review P2-1: an explicit `--model` must be validated against the
+/// RAW settings state BEFORE the windowless host boots. The host's bridge
+/// boot runs the persisting settings load plus the boot-defaults save, which
+/// quarantines a corrupt settings.json and writes fresh defaults — so
+/// validating only after boot misreported a custom id as
+/// `agent_model_not_found` instead of the documented
+/// `agent_config_unreadable`, and destroyed the evidence (the corrupt file
+/// moved aside, defaults written) in the same stroke. The refusal must
+/// predate the boot: exit 1 with the degraded diagnosis, the corrupt bytes
+/// intact, and no quarantine copy anywhere.
+#[cfg(feature = "product-backend")]
+#[test]
+fn agent_run_preflights_an_explicit_model_against_the_raw_settings_state() {
+    let _env = common::env_lock();
+    let home = HomeGuard::new("misc", "agent-model-preflight", Isolation::ProductHome);
+    let settings = home.path().join("settings.json");
+    std::fs::write(&settings, "{ broken json !!").unwrap();
+    let prompt = home.path().join("prompt.txt");
+    std::fs::write(&prompt, "summarize the report").unwrap();
+
+    let error = run(&[
+        "pinvou",
+        "agent",
+        "run",
+        "--prompt-file",
+        prompt.to_str().unwrap(),
+        "--model",
+        "my-custom-model",
+    ])
+    .expect_err("a corrupt settings.json must refuse the model preflight");
+    assert_eq!(error.exit_code(), ExitCode::Failed);
+    let message = error.to_string();
+    assert!(
+        message.contains("agent_config_unreadable") && !message.contains("agent_model_not_found"),
+        "the degraded diagnosis must win over the missing-model refusal: {message}"
+    );
+    assert_eq!(
+        std::fs::read(&settings).unwrap(),
+        b"{ broken json !!",
+        "the preflight is read-only: the corrupt file stays byte-identical"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(home.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !leftovers
+            .iter()
+            .any(|name| name.starts_with("settings.json.corrupt-")),
+        "no quarantine copy may appear: the host never booted: {leftovers:?}"
+    );
+    assert!(
+        !home.path().join("sessions").exists(),
+        "the windowless host must not boot for a preflight refusal"
+    );
+
+    // Quarantined-absent: a missing main file beside an existing quarantine
+    // backup is the same degraded shape — the boot would have written fresh
+    // defaults here and answered `agent_model_not_found`.
+    std::fs::remove_file(&settings).unwrap();
+    std::fs::write(
+        home.path().join("settings.json.corrupt-20261231T000000000"),
+        b"{",
+    )
+    .unwrap();
+    let error = run(&[
+        "pinvou",
+        "agent",
+        "run",
+        "--prompt-file",
+        prompt.to_str().unwrap(),
+        "--model",
+        "my-custom-model",
+    ])
+    .expect_err("a quarantined-absent settings.json must refuse the model preflight");
+    assert!(
+        error.to_string().contains("agent_config_unreadable"),
+        "the quarantined-absent shape keeps the degraded diagnosis: {error}"
+    );
+    assert!(
+        !settings.exists(),
+        "the preflight must not write boot defaults over the absent file"
+    );
+}
+
 /// Round-28 review: the `agent run --attach` credential gate (the same
 /// `check_sensitive_path` rule `feedback --attach` applies) had no contract
 /// test — the identical gap round-27 closed for `feedback --body-file`.
