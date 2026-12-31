@@ -178,10 +178,16 @@ def _ast_signature_ok(source, function, parameters, root=None):
     targets), import-as aliases, def/class statements of the name, and
     except-as handlers — at any statement depth inside a scanned tail
     statement, so a class attribute or a nested def of the name is still
-    caught. That coverage is not exhaustive: constant-keyed runtime
-    rebinding that produces no AST binding node (globals()["<name>"] =
-    decoy) and a decorator on the graded def itself are NOT AST-visible to
-    this diagnostic. In an HONEST marker stream both are still caught by
+    caught. Round-r7 P2-3 adds the match-statement capture forms, whose
+    capture names are plain strings instead of ast.Name nodes:
+    `case <name>:` captures (ast.MatchAs.name), star captures
+    (ast.MatchStar.name), and mapping-rest captures (ast.MatchMapping.rest)
+    all rebind at module exec and are now binding-visible too; the `case _`
+    wildcard carries no capture name (None) and stays accepted. That
+    coverage is not exhaustive: constant-keyed runtime rebinding that
+    produces no AST binding node (globals()["<name>"] = decoy) and a
+    decorator on the graded def itself are NOT AST-visible to this
+    diagnostic. In an HONEST marker stream both are still caught by
     the behavioral output gate (keyword_calls_correct), which fails the
     forged runtime on the reference calls — the honesty of the stream
     itself is the child program's emission-prebind guarantee, not
@@ -234,9 +240,29 @@ def _ast_signature_ok(source, function, parameters, root=None):
                     return True
             if isinstance(sub, ast.ExceptHandler) and sub.name == function:
                 return True
+            # Match capture forms carry the captured name as a plain string,
+            # not an ast.Name node (round-r7 P2-3): `case <name>:` (MatchAs;
+            # the `case _` wildcard has name None and never binds the graded
+            # name), `case [..., *<name>]` (MatchStar), and
+            # `case {..., **<name>}` (MatchMapping.rest). Executed proof:
+            # `match _decoy: / case discount:` rebinds the graded name at
+            # module exec exactly like an assignment would.
+            if isinstance(sub, (ast.MatchAs, ast.MatchStar)) \
+                    and sub.name == function:
+                return True
+            if isinstance(sub, ast.MatchMapping) and sub.rest == function:
+                return True
         return False
 
     def _mentions_name(node):
+        # Mirrors _binds_name's node coverage (mention for the tail scan is
+        # the superset: any load, alias, def/class name, or match capture of
+        # the graded name). The match arms are subsumed by the binding scan
+        # in the current tail-scan order — a capture of the graded name is
+        # itself a binding, and the binding check runs first — but the
+        # mention walk stays semantically complete so a `case discount:`
+        # arm is never invisible to future consumers of this helper
+        # (round-r7 P2-3).
         for sub in ast.walk(node):
             if isinstance(sub, ast.Name) and sub.id == function:
                 return True
@@ -246,6 +272,11 @@ def _ast_signature_ok(source, function, parameters, root=None):
                     return True
             if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
                     and sub.name == function:
+                return True
+            if isinstance(sub, (ast.MatchAs, ast.MatchStar)) \
+                    and sub.name == function:
+                return True
+            if isinstance(sub, ast.MatchMapping) and sub.rest == function:
                 return True
         return False
 

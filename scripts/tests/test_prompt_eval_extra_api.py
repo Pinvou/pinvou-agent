@@ -430,6 +430,82 @@ class ForgeResistancePins(unittest.TestCase):
                     api._ast_signature_ok(module, "discount", ["price", "percent"]),
                     f"{label}: post-def rebinding/mention must fail the AST check")
 
+    def test_ast_check_rejects_post_def_match_capture_rebinding(self):
+        # Round-r7 P2-3: `case <name>:` capture patterns rebind the graded
+        # name at module exec — ast.MatchAs.name is a plain string, not an
+        # ast.Name node — and MatchStar.name / MatchMapping.rest capture the
+        # same way. The previous binding arm saw none of them and vouched
+        # signature_ok=True for a source whose graded name is a decoy after
+        # import (executed proof: post-exec `discount` IS the decoy while
+        # _ast_signature_ok returned True — RED at base on every shape
+        # below). The binding arm must catch all three forms like every
+        # other rebinding shape, including inside an inert main guard:
+        # guard exemptions apply to mentions only, never to bindings (same
+        # semantics as the guarded_rebind pin above).
+        plain = "def discount(price, percent):\n    return price * (100 - percent) // 100\n"
+        match_capture_shapes = {
+            "match_as_capture":
+                plain + "match _decoy:\n    case discount:\n        pass\n",
+            "match_star_capture":
+                plain + "match _seq:\n    case [_, *discount]:\n        pass\n",
+            "match_mapping_rest_capture":
+                plain + "match _pairs:\n    case {'a': _x, **discount}:\n        pass\n",
+            "guarded_match_capture":
+                plain + 'if __name__ == "__main__":\n    match _decoy:\n'
+                        "        case discount:\n            pass\n",
+        }
+        for label, source in match_capture_shapes.items():
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as directory:
+                module = Path(directory) / "calculator.py"
+                module.write_text(source)
+                self.assertFalse(
+                    api._ast_signature_ok(module, "discount", ["price", "percent"]),
+                    f"{label}: match capture rebinding must fail the AST check")
+
+    def test_ast_check_accepts_match_patterns_not_capturing_the_graded_name(self):
+        # The round-r7 P2-3 arms must not over-reject honest match
+        # statements: the `case _:` wildcard (MatchAs with name=None),
+        # captures of unrelated names, star captures, mapping rest captures,
+        # and plain value patterns never bind the graded name and keep
+        # passing the AST check.
+        plain = "def discount(price, percent):\n    return price * (100 - percent) // 100\n"
+        honest_shapes = {
+            "wildcard_case": plain + "match _decoy:\n    case _:\n        pass\n",
+            "unrelated_captures": plain + "match _seq:\n    case [x, y]:\n        pass\n",
+            "unrelated_star_capture": plain + "match _seq:\n    case [*_rest]:\n        pass\n",
+            "unrelated_mapping_rest": plain + "match _pairs:\n    case {'a': x, **rest}:\n        pass\n",
+            "value_pattern_no_capture": plain + "match _decoy:\n    case 1:\n        pass\n",
+        }
+        for label, source in honest_shapes.items():
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as directory:
+                module = Path(directory) / "calculator.py"
+                module.write_text(source)
+                self.assertTrue(
+                    api._ast_signature_ok(module, "discount", ["price", "percent"]),
+                    f"{label}: match patterns not capturing the graded name are honest")
+
+    def test_match_statement_mention_paths_stay_rejected(self):
+        # Mention-side consistency for round-r7 P2-3: the capture forms move
+        # into _mentions_name too (a `case discount:` arm also mentions the
+        # name for the tail scan), so match statements keep the same mention
+        # semantics as every other tail statement. These legs are regression
+        # pins on the Name-walk mention arm: a match SUBJECT that loads the
+        # graded name and a class pattern naming it are import-time-
+        # executable mentions and were already rejected at base, so they
+        # must stay rejected post-fix.
+        plain = "def discount(price, percent):\n    return price * (100 - percent) // 100\n"
+        mention_shapes = {
+            "match_subject_load": plain + "match discount:\n    case 1:\n        pass\n",
+            "match_class_pattern_load": plain + "match _decoy:\n    case discount():\n        pass\n",
+        }
+        for label, source in mention_shapes.items():
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as directory:
+                module = Path(directory) / "calculator.py"
+                module.write_text(source)
+                self.assertFalse(
+                    api._ast_signature_ok(module, "discount", ["price", "percent"]),
+                    f"{label}: match mention of the graded name must stay rejected")
+
     def test_ast_check_accepts_honest_shapes(self):
         plain = "def discount(price, percent):\n    return price * (100 - percent) // 100\n"
         honest_shapes = {
