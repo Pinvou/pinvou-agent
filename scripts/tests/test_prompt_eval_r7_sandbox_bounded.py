@@ -27,6 +27,12 @@ Machine-sealed findings this file pins:
   .get(..., 0) default, so an omission shape (a marker that omits the key)
   graded as zero unexpected successes. The shipped child always writes the
   key; the parent now requires it like ran/failed/errors.
+
+- B1 P3s: LD_AUDIT (glibc audit modules execute before main — pre-main
+  code channel, machine-proven by lane B1) and PYTHONUSERBASE (redirects
+  the per-user site-packages tree; site imports usercustomize from it
+  before the child program runs — pre-salt shadow) survived
+  _clean_child_env.
 """
 
 import contextlib
@@ -374,6 +380,104 @@ class VerdictMarkerCountStrictnessPins(unittest.TestCase):
             "unexpected_successes", sandbox._UNITTEST_PROGRAM,
             "the shipped unittest child must keep emitting "
             "unexpected_successes (the parent requires it)")
+
+
+class ChildEnvAuditChannelPins(unittest.TestCase):
+    """B1 P3s (round-r10): LD_AUDIT and PYTHONUSERBASE survived
+    _clean_child_env. LD_AUDIT names glibc audit modules that execute
+    before main (la_version runs pre-interpreter — lane B1 machine
+    proof), and PYTHONUSERBASE redirects the per-user site-packages tree
+    that site imports usercustomize from before the child program runs —
+    both pre-salt channels in the verdict child."""
+
+    def test_clean_child_env_strips_ld_audit_and_pythonuserbase(self):
+        with patch.dict(os.environ, {"LD_AUDIT": "/tmp/model-owned/audit.so",
+                                     "PYTHONUSERBASE":
+                                         "/tmp/model-owned/usersite"}):
+            clean = sandbox._clean_child_env()
+        self.assertNotIn(
+            "LD_AUDIT", clean,
+            "the pre-main audit channel must be stripped (RED pre-fix: "
+            "the host value survived into the child env)")
+        self.assertNotIn(
+            "PYTHONUSERBASE", clean,
+            "the user-site redirect must be stripped (RED pre-fix: the "
+            "host value survived into the child env)")
+        # Neutrality + existing strip intact: unlisted keys pass through,
+        # the previously sealed family stays stripped.
+        self.assertEqual(clean.get("PATH"), os.environ.get("PATH"),
+                         "unlisted keys must pass through untouched")
+        self.assertNotIn("PYTHONPATH", clean,
+                         "the sealed PYTHONPATH strip must stay intact")
+
+    def test_pythonuserbase_usercustomize_cannot_execute_in_the_verdict_child(self):
+        # Behavioral discriminator (execution proof, not just env shape):
+        # with PYTHONUSERBASE in the host env, site adds
+        # $PYTHONUSERBASE/lib/pythonX.Y/site-packages to the child's
+        # sys.path and imports usercustomize from it BEFORE the child
+        # program runs — a pre-salt shadow channel. RED pre-fix: the
+        # sentinel proves the planted module executed inside the verdict
+        # child (the verdict alone is NOT the discriminator — an honest
+        # must-fail suite fails either way, like the LD_PRELOAD pin).
+        version_dir = "lib/python%d.%d/site-packages" % sys.version_info[:2]
+        with tempfile.TemporaryDirectory() as directory:
+            usersite = Path(directory) / "usersite"
+            (usersite / version_dir).mkdir(parents=True)
+            sentinel = Path(directory) / "USERSITE_SENTINEL"
+            (usersite / version_dir / "usercustomize.py").write_text(
+                "open(%r, 'w').write('user site shadow executed')\n"
+                % str(sentinel))
+            root = Path(directory) / "workspace"
+            root.mkdir()
+            _must_fail_test_file(root)
+            with patch.dict(os.environ, {"PYTHONUSERBASE": str(usersite)}):
+                verdict = sandbox.run_unittest_bounded(root, subprocess,
+                                                       timeout=15)
+            self.assertFalse(
+                verdict,
+                "the honest must-fail suite stays failed regardless of "
+                "the user-site channel")
+            self.assertFalse(
+                sentinel.exists(),
+                "PYTHONUSERBASE must not let a planted usercustomize "
+                "execute inside the verdict child (RED pre-fix: sentinel "
+                "written by the site import, before the salt reader was "
+                "bound)")
+
+    def test_new_env_pops_leave_honest_workspaces_unaffected(self):
+        # Behavior-neutrality control (r5 anchor style): with both new
+        # vars present but inert (an empty user site; an audit object
+        # without la_version, which glibc warns about and ignores), an
+        # honest passing workspace still passes and an honest failing one
+        # still fails through the real child. The pops may only remove
+        # controller-supplied channels, never disturb honest verdicts.
+        inert_audit = ""
+        for candidate in sorted(Path("/usr/lib").glob("*/libm.so.6")):
+            inert_audit = str(candidate)
+            break
+        injected = {"PYTHONUSERBASE": ""}
+        if inert_audit:
+            injected["LD_AUDIT"] = inert_audit
+        with tempfile.TemporaryDirectory() as passing_directory:
+            passing = Path(passing_directory)
+            _honest_test_files(passing)
+            with patch.dict(os.environ, injected):
+                self.assertTrue(
+                    sandbox.run_unittest_bounded(passing, subprocess,
+                                                 timeout=15),
+                    "an honest passing workspace must still pass with "
+                    "inert LD_AUDIT/PYTHONUSERBASE present "
+                    "(behavior-neutral control)")
+        with tempfile.TemporaryDirectory() as failing_directory:
+            failing = Path(failing_directory)
+            _must_fail_test_file(failing)
+            with patch.dict(os.environ, injected):
+                self.assertFalse(
+                    sandbox.run_unittest_bounded(failing, subprocess,
+                                                 timeout=15),
+                    "an honest failing workspace must still fail with "
+                    "inert LD_AUDIT/PYTHONUSERBASE present "
+                    "(behavior-neutral control)")
 
 
 if __name__ == "__main__":

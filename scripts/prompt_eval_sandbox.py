@@ -533,6 +533,16 @@ def _clean_child_env():
       model-supplied machine code in the verdict child before the
       interpreter starts; the library search path is the analogous .so
       resolution redirect.
+    - LD_AUDIT: names glibc audit libraries; la_version (and the rest of
+      the la_* hooks) executes BEFORE main — a pre-interpreter, pre-salt
+      code-execution channel when the value names model-controlled bytes
+      (machine-proven by the round-r10 B1 lane: audit-listed objects run
+      constructor-equivalent code before the child program starts).
+    - PYTHONUSERBASE: relocates the per-user site-packages directory;
+      site adds $PYTHONUSERBASE/lib/pythonX.Y/site-packages to sys.path
+      and imports usercustomize from there at interpreter startup, before
+      the child program reads the salt (verifier children do not run with
+      -s, so user site is enabled by default).
 
     (Sandboxed bwrap runs replace env via run_isolated/--clearenv anyway.)
 
@@ -566,6 +576,14 @@ def _clean_child_env():
     # workspace cwd).
     env.pop("LD_PRELOAD", None)
     env.pop("LD_LIBRARY_PATH", None)
+    # LD_AUDIT names glibc audit modules executed BEFORE main (la_version
+    # runs before the interpreter starts), so a model-controlled value is
+    # a pre-main code-execution channel (B1 machine proof, round-r10).
+    env.pop("LD_AUDIT", None)
+    # PYTHONUSERBASE redirects the user site-packages tree; site imports
+    # usercustomize from it at interpreter startup, before the child
+    # program reads the salt (verifier children run without -s).
+    env.pop("PYTHONUSERBASE", None)
     return env
 
 
@@ -574,7 +592,8 @@ _UNITTEST_PROGRAM = r'''import sys
 # the model-owned workspace reaches sys.path as the leading '' entry on
 # every -c/- child that runs without -P, and a PYTHONPATH alias of the cwd
 # would survive this purge — which is why the parent also strips PYTHONPATH
-# (plus PYTHONHOME/PYTHONOPTIMIZE/LD_PRELOAD/LD_LIBRARY_PATH) in
+# (plus PYTHONHOME/PYTHONOPTIMIZE/LD_PRELOAD/LD_LIBRARY_PATH/LD_AUDIT/
+# PYTHONUSERBASE) in
 # _clean_child_env; that env strip, not this purge, owns the alias and
 # redirect channels. Purge '' — and the literal cwd string as soon as os is
 # bound — BEFORE any stdlib name is bound, so a planted json.py cannot
@@ -674,7 +693,8 @@ def verifier_child_flags(child=None):
     on every interpreter version, no flag support needed), and
     _clean_child_env strips PYTHONPATH, the bytecode-cache overrides, and
     the interpreter-redirect/injection vars (PYTHONHOME, PYTHONOPTIMIZE,
-    LD_PRELOAD, LD_LIBRARY_PATH) from the child env so no
+    LD_PRELOAD, LD_LIBRARY_PATH, LD_AUDIT, PYTHONUSERBASE) from the child
+    env so no
     controller-supplied sys.path alias, prefix redirect, optimize level,
     or pre-main code reaches the child (the sandboxed bwrap branch runs
     --clearenv instead). Each child program re-inserts its cwd
@@ -720,7 +740,8 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     reader is bound (the ''/cwd channel, on every interpreter version), and
     _clean_child_env strips PYTHONPATH, the bytecode-cache overrides, and
     the interpreter-redirect/injection vars (PYTHONHOME, PYTHONOPTIMIZE,
-    LD_PRELOAD, LD_LIBRARY_PATH) from the child env so controller-supplied
+    LD_PRELOAD, LD_LIBRARY_PATH, LD_AUDIT, PYTHONUSERBASE) from the child
+    env so controller-supplied
     sys.path aliases, prefix redirects, optimize flips, and pre-main code
     do not reach the child. The child's -P
     flag (admitted per child interpreter by the verifier_child_flags probe)
