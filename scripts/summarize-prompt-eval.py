@@ -31,34 +31,21 @@ import argparse
 from collections import defaultdict
 import json
 import importlib.util
-import math
 from pathlib import Path
 import sys
-
-
-def _reject_json_constant(value):
-    # 回执行里的 NaN/Infinity/-Infinity 不是运行器能产出的值（elapsed 是
-    # round 过的浮点）：按不可读行处理而不是流入统计（round-9 评审——
-    # NaN 经 median 传成 verdict=complete，且 json.dumps 落盘裸 NaN，
-    # 破坏下游严格 JSON 重读）。
-    raise ValueError(f"non-finite JSON constant {value}")
-
-def _reject_nonfinite_float(text):
-    # 1e400 形状的合法 JSON 数字词法不触发 parse_constant（json 只对
-    # NaN/Infinity/-Infinity 字面量调用它），却解析成 inf 流入统计、再以
-    # 裸 Infinity 落进汇总输出（round-10 评审）。逐 float 词法拒绝非有限
-    # 值，让溢出行走与 NaN 同一条「不可读行」收口。
-    value = float(text)
-    if value != value or value == float("inf") or value == float("-inf"):
-        raise ValueError(f"non-finite JSON number {text}")
-    return value
-
 
 
 _spec = importlib.util.spec_from_file_location(
     "prompt_family_stats", Path(__file__).with_name("summarize-prompt-community.py"))
 family_stats = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(family_stats)
+
+
+# 回执行里的 NaN/Infinity/-Infinity 与 1e400 形状的非有限数字词法按不可读
+# 行拒绝（round-9/-10 评审）：实现折叠进 family_stats
+# （summarize-prompt-community）单份维护，下方读取端经既有导入通道复用
+# family_stats._reject_*。audit/adjudication/calibration 的各自副本属其他
+# 文件，不在本折叠范围。
 
 # 写端命名契约（round-9 评审）：trial 目录名由驱动端 trial_id() 定义，读端
 # 反解调用同一函数而不是复写公式（漂移会静默错置完成度归账）。
@@ -69,19 +56,12 @@ _community_driver_spec.loader.exec_module(community_driver)
 
 
 def percentile(values, fraction):
-    values = sorted(value for value in values if family_stats.finite_number(value))
-    if not values:
-        return None
-    index = (len(values) - 1) * fraction
-    low = int(index)
-    high = min(low + 1, len(values) - 1)
-    try:
-        result = values[low] + (values[high] - values[low]) * (index - low)
-        if not math.isfinite(float(result)):
-            return None
-        return round(result, 3)
-    except (OverflowError, ValueError):
-        return None
+    # Folded delegate (round-10 review): the single percentile
+    # implementation lives in family_stats (summarize-prompt-community.py)
+    # with a digits parameter; this module keeps its historical 3-digit
+    # rounding for external callers. Internal call sites go through
+    # family_stats.percentile(..., digits=3) directly.
+    return family_stats.percentile(values, fraction, digits=3)
 
 
 def _observed_tokens_per_family(tokens, success):
@@ -146,11 +126,11 @@ def summarize(rows, require_complete_families=True):
         "families": len(families), "passed_families": success,
         "elapsed_total_secs": round(elapsed_total, 3) if elapsed_total is not None else None,
         "turn_median_secs": family_stats.safe_median(elapsed_values, 3),
-        "turn_p90_secs": percentile(elapsed_values, 0.9),
+        "turn_p90_secs": family_stats.percentile(elapsed_values, 0.9, digits=3),
         "family_median_secs": family_stats.safe_median(family_latencies, 3),
         "request_count": len(requests), "ttft_samples": len(ttft),
-        "request_ttft_median_ms": percentile(ttft, 0.5),
-        "request_ttft_p90_ms": percentile(ttft, 0.9),
+        "request_ttft_median_ms": family_stats.percentile(ttft, 0.5, digits=3),
+        "request_ttft_p90_ms": family_stats.percentile(ttft, 0.9, digits=3),
         "tool_calls": sum(family_stats._safe_count(row.get("tool_calls")) for row in rows),
         "failed_tools": sum(family_stats._safe_count(row.get("failed_tools")) for row in rows),
         "unsettled_tools": sum(family_stats._safe_count(row.get("unsettled_tools", 0)) for row in rows),
@@ -439,8 +419,8 @@ def main():
             raise ValueError(f"{path}: undecodable receipts ({error})") from error
         for number, line in enumerate(lines, 1):
             try:
-                row = json.loads(line, parse_constant=_reject_json_constant,
-                            parse_float=_reject_nonfinite_float)
+                row = json.loads(line, parse_constant=family_stats._reject_json_constant,
+                            parse_float=family_stats._reject_nonfinite_float)
             except (ValueError, RecursionError) as error:
                 raise ValueError(f"{path}:{number}: unreadable receipt line ({error})") from error
             if not isinstance(row, dict):

@@ -77,12 +77,14 @@ def finite_nonnegative(value):
 def safe_sum(values, nonnegative=True):
     """Sum finite numbers, returning None if the sum leaves float range.
 
-    Arbitrary-precision ints (for example two 10**308 token fields) stay ints
-    after addition, so checking isinstance(total, float) is insufficient;
-    convert/check after every addition and omit the field on overflow. A
-    field whose every supplied value was invalid (no valid samples) is also
-    omitted rather than reported as a misleading zero; genuinely missing
-    fields (None) still sum to zero to preserve the existing schema.
+    Per-value ints above MAX_SAFE_METRIC_INT (2**53) are already rejected
+    upstream by finite_number, so the running total cannot silently
+    overflow through the int path; the live overflow path is the float sum
+    (two ~1e308 samples), which is why the total is converted/checked after
+    every addition and the field is omitted on overflow. A field whose
+    every supplied value was invalid (no valid samples) is also omitted
+    rather than reported as a misleading zero; genuinely missing fields
+    (None) still sum to zero to preserve the existing schema.
     """
     total = 0
     seen = False
@@ -124,7 +126,10 @@ def safe_median(values, digits=3):
         return None
 
 
-def percentile(values, q):
+def percentile(values, q, digits=4):
+    """Single percentile implementation for both summarizers (round-10
+    review fold): the eval summarizer passes digits=3 at its call sites,
+    the community default stays 4 digits."""
     values = sorted(value for value in values if finite_number(value))
     if not values:
         return None
@@ -135,7 +140,7 @@ def percentile(values, q):
         result = values[low] + (values[high] - values[low]) * (index - low)
         if not math.isfinite(float(result)):
             return None
-        return round(result, 4)
+        return round(result, digits)
     except (OverflowError, ValueError):
         return None
 

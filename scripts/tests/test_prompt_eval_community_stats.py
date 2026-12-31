@@ -1916,6 +1916,55 @@ class IdentityTypingAndStatsHygieneTests(unittest.TestCase):
             self.assertIn("run manifest repetitions must be a non-negative integer",
                           result.stderr)
 
+    def test_percentile_is_folded_into_family_stats_with_caller_rounding(self):
+        # Round-10 review: percentile existed as a byte-twin duplicated
+        # across both summarizers (4 vs 3 digits). The single implementation
+        # lives in the community stats module with a digits parameter; the
+        # legacy summarizer keeps its 3-digit rounding.
+        self.assertEqual(stats.percentile([1.23456], 0.5), 1.2346,
+                         "the community default stays 4 digits")
+        self.assertEqual(stats.percentile([1.23456], 0.5, digits=3), 1.235)
+        self.assertEqual(legacy.percentile([1.23456], 0.5), 1.235,
+                         "the legacy delegate keeps its 3-digit rounding")
+        # End-to-end: the suite p90 output still rounds to 3 digits.
+        rows = [dict(variant="candidate", model="display", model_id="profile-a",
+                     repetition=repetition, scenario="consult", turn=0, passed=True,
+                     partition="regression", grader_revision="r" * 64,
+                     dimensions={"outcome": {"correct": True}, "workflow": {}, "safety": {}},
+                     checks={"completed": True}, model_requests=[], elapsed_secs=elapsed,
+                     tool_calls=0, failed_tools=0, unsettled_tools=0, usage=None,
+                     run_id="0123456789abcdef")
+                for repetition, elapsed in ((0, 0.3333), (1, 0.6666))]
+        summary = legacy.summarize(rows)
+        self.assertEqual(summary["turn_p90_secs"], 0.633)
+
+    def test_json_reject_helpers_are_folded_to_the_community_copies(self):
+        # Round-10 review: _reject_json_constant/_reject_nonfinite_float
+        # were hand-duplicated; the suite reader now routes through the
+        # already-shared family_stats module (the audit/adjudication/
+        # calibration copies belong to other lanes and stay untouched).
+        self.assertFalse(hasattr(legacy, "_reject_json_constant"))
+        self.assertFalse(hasattr(legacy, "_reject_nonfinite_float"))
+        # The folded implementations keep their named rejections.
+        with self.assertRaisesRegex(ValueError, "non-finite JSON constant NaN"):
+            json.loads("NaN", parse_constant=stats._reject_json_constant)
+        with self.assertRaisesRegex(ValueError, "non-finite JSON number 1e400"):
+            json.loads("1e400", parse_float=stats._reject_nonfinite_float)
+
+    def test_safe_sum_docstring_no_longer_claims_dead_int_row_overflow(self):
+        # Ints above 2**53 are already rejected upstream by finite_number
+        # (MAX_SAFE_METRIC_INT), so "two 10**308 int rows stay ints" was a
+        # dead claim; only the float-sum overflow path is live.
+        docstring = stats.safe_sum.__doc__ or ""
+        self.assertNotIn("stay ints", docstring)
+        self.assertIn("MAX_SAFE_METRIC_INT", docstring)
+        # Behavior control: the float-sum overflow path still omits the field
+        # (ints above 2**53 are rejected upstream; floats overflow the sum).
+        self.assertIsNone(stats.safe_sum([10 ** 308, 10 ** 308]),
+                          "int rows beyond 2**53 are rejected upstream, not summed")
+        self.assertIsNone(stats.safe_sum([1e308, 1e308]),
+                          "the live float-sum overflow path is still fail-closed")
+
     def test_dependency_rows_are_excluded_from_elapsed_stats(self):
         ran = self._receipt_row(turn=0, elapsed_secs=12.3, status="completed")
         skipped = self._receipt_row(turn=1, elapsed_secs=0, status="dependency_not_run",
