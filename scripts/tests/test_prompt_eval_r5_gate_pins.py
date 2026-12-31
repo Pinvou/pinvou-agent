@@ -13,6 +13,7 @@ the transcript conditions still fail the checks and honest reports still pass.
 """
 
 import importlib.util
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -144,3 +145,62 @@ class OverwrittenSubstituteChannelGatePins(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OrchestratorAuditGatePins(unittest.TestCase):
+    """The offline audit recomputes no_card / no_registry from the transcript
+    but must reproduce the grader's malformed-evidence gate: a row whose
+    response report carries malformed tool_events is graded no_card=False (or
+    no_registry=False) by the suite grader, so an ungated audit recompute
+    would flip the same turn to True in row["checks"] and could recompute
+    row["passed"] over a disagreement the grader had already settled."""
+
+    def _audit_row(self, root, scenario, expected_keys, report):
+        trial = root / ("m0-r0-" + scenario)
+        (trial / "home" / "sessions").mkdir(parents=True)
+        (trial / "response-0.json").write_text(json.dumps(report), encoding="utf-8")
+        row = dict(model_id="m1", repetition=0, scenario=scenario, turn=0,
+                   status="failed", passed=False, tool_calls=0, failed_tools=0,
+                   tool_names=[], usage=None, model_requests=[],
+                   checks={key: False for key in expected_keys})
+        (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                            encoding="utf-8")
+
+    def _audit_single_row(self, root):
+        import contextlib
+        import io
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            audit.audit(root)
+        lines = [line for line in buffer.getvalue().splitlines() if line.strip()]
+        return json.loads(lines[-1])
+
+    def test_audit_no_card_recompute_keeps_malformed_gate(self):
+        # code_fix turn 0 recomputes no_card from transcript names; the
+        # grader (eval-prompt-suite.checks_for) fails the same check closed
+        # when report.tool_events is malformed. The response report here is
+        # malformed and the transcript is empty, so the recomputed value must
+        # stay False, not flip to True over the gate difference.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._audit_row(
+                root, "code_fix",
+                audit.expected_check_names("code_fix", 0),
+                {"status": "failed", "tool_events": "oops"})
+            emitted = self._audit_single_row(root)
+            self.assertIs(emitted["checks"]["no_card"], False)
+            self.assertIs(emitted["passed"], False)
+
+    def test_audit_no_registry_recompute_keeps_malformed_gate(self):
+        # Same gate family for the browser_host_boundary no_registry
+        # recompute (eval-prompt-suite gates it with not malformed_tools).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._audit_row(
+                root, "browser_host_boundary",
+                audit.expected_check_names("browser_host_boundary", 0),
+                {"status": "failed", "tool_events": "oops"})
+            emitted = self._audit_single_row(root)
+            self.assertIs(emitted["checks"]["no_registry"], False)
+            self.assertIs(emitted["passed"], False)

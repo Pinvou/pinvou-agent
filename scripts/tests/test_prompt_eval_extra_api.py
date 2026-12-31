@@ -1,6 +1,7 @@
 """Trusted fixtures exercise post-freeze signature/keyword diagnostics."""
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -379,6 +380,39 @@ class ForgeResistancePins(unittest.TestCase):
                 self.assertTrue(
                     api._ast_signature_ok(module, "discount", ["price", "percent"]),
                     f"{label}: honest shape must keep passing the AST check")
+
+
+    def test_forged_call_entry_with_boolean_id_fails_closed(self):
+        # Round-r4 review follow-up: the per-call entry reconciliation
+        # compared payload.get('id') != index, and JSON false == 0 in Python,
+        # so a salt-valid forged call entry carrying id=false at index 0 (with
+        # a correct actual) passed the identity check and a fully passing
+        # diagnostic could be built from forged entries. The id must be a
+        # plain non-bool int like the sandbox count predicates.
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "fixture.py"
+            source.write_text("def shipping_fee(items):\n    return items * 100\n")
+
+            def fake_run(argv, **kwargs):
+                calls = json.loads(argv[-1])
+                salt = json.loads(kwargs["input"])["salt"]
+                entries = [{"salt": salt, "id": "signature",
+                            "names": api.CONTRACTS["shipping_fee"]["parameters"],
+                            "plain_positional": True, "no_defaults": True}]
+                for index, arguments in enumerate(calls):
+                    entries.append({"salt": salt,
+                                    "id": False if index == 0 else index,
+                                    "actual": api._expected("shipping_fee", arguments)})
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="".join(api.MARKER + json.dumps(entry) + "\n"
+                                   for entry in entries),
+                    stderr="")
+
+            with patch.object(api.VerifierSubprocess, "run", side_effect=fake_run):
+                self.assertEqual(
+                    api.check(source, "shipping_fee"),
+                    {"signature_preserved": False, "keyword_calls_correct": False})
 
 
 if __name__ == "__main__":

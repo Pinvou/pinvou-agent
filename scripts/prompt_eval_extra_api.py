@@ -384,7 +384,12 @@ def check(source, function, root=None):
     keyword_ok = True
     for index, arguments in enumerate(calls):
         payload = entries[1 + index]
-        if payload.get('id') != index or 'actual' not in payload:
+        entry_id = payload.get('id')
+        if (not isinstance(entry_id, int) or isinstance(entry_id, bool)
+                or entry_id != index or 'actual' not in payload):
+            # JSON false == 0 in Python: the id must be a plain non-bool int
+            # or a forged salt-valid call entry at index 0 slips through the
+            # identity check (round-r4 review follow-up).
             return failed
         if payload['actual'] != _expected(function, arguments):
             keyword_ok = False
