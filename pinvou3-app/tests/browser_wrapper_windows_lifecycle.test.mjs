@@ -433,18 +433,24 @@ function parseProcessStartTable(stdout) {
     .map((row) => ({ pid: Number(row.pid), startMs: Number(row.startMs) }));
 }
 
+const WINDOWS_PROCESS_QUERY_TIMEOUT_MS = 10_000;
+
 async function queryWindowsProcessStarts(pids, runExecFile = execFileAsync) {
   const uniquePids = [...new Set(pids)];
   assert.ok(uniquePids.every((pid) => Number.isInteger(pid) && pid > 0), 'process ids must be positive integers');
   if (!uniquePids.length) return [];
   const filter = uniquePids.map((pid) => `ProcessId = ${pid}`).join(' OR ');
-  const script = `Get-CimInstance Win32_Process -Filter "${filter}" | ` +
+  // Collect rows into an explicit array and only convert non-empty rows:
+  // Windows PowerShell 5.1 (powershell.exe) has no defined output for an
+  // empty pipeline into ConvertTo-Json, and already-exited PIDs produce zero
+  // rows. -InputObject keeps the array shape without pipeline invocation.
+  const script = `$rows = @(Get-CimInstance Win32_Process -Filter "${filter}" | ` +
     'ForEach-Object { if ($_.CreationDate) { [pscustomobject]@{ pid = [int]$_.ProcessId; ' +
-    'startMs = ([DateTimeOffset]$_.CreationDate.ToUniversalTime()).ToUnixTimeMilliseconds() } } } | ' +
-    'ConvertTo-Json -Compress';
+    'startMs = ([DateTimeOffset]$_.CreationDate.ToUniversalTime()).ToUnixTimeMilliseconds() } } }); ' +
+    'if ($rows.Count -gt 0) { ConvertTo-Json -InputObject $rows -Compress }';
   const { stdout } = await runExecFile('powershell.exe', [
     '-NoProfile', '-NonInteractive', '-Command', script,
-  ], { windowsHide: true, timeout: 4_000, maxBuffer: 4 * 1024 * 1024 });
+  ], { windowsHide: true, timeout: WINDOWS_PROCESS_QUERY_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 });
   return parseProcessStartTable(stdout);
 }
 
@@ -531,8 +537,13 @@ test('win32 process-start identity and bounded cleanup helpers are PID-reuse saf
   });
   assert.equal(capturedArgs.file, 'powershell.exe');
   assert.ok(capturedArgs.args.at(-1).includes('ProcessId = 4242'));
-  assert.equal(capturedOptions.timeout, 4_000);
+  assert.equal(capturedOptions.timeout, WINDOWS_PROCESS_QUERY_TIMEOUT_MS);
   assert.deepEqual(queried, [{ pid: 4242, startMs: 99_000 }]);
+  assert.match(capturedArgs.args.at(-1), /ConvertTo-Json -InputObject \$rows -Compress/, 'empty rows must bypass ConvertTo-Json on PS 5.1');
+  const emptyRows = await queryWindowsProcessStarts([4242], async () => ({ stdout: '' }));
+  assert.deepEqual(emptyRows, [], 'already-exited PIDs with empty JSON output parse as no rows');
+  const missingRows = await queryWindowsProcessStarts([4242], async () => ({ stdout: ' [] ' }));
+  assert.deepEqual(missingRows, [], 'an explicit empty JSON array parses as no rows');
 
   let remainingFailures = 2;
   let calls = 0;
@@ -613,6 +624,36 @@ test('bounded cleanup times out stalled predicates without re-querying in the ti
   }
 });
 
+test('cleanup retries transient Windows process query failures and reports persistent ones', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pinvou-windows-query-retry-test-'));
+  try {
+    const auditPath = join(root, 'audit.ndjson');
+    writeFileSync(auditPath, `${JSON.stringify({ kind: 'start', pid: 4242, at: 100_000 })}\n`);
+
+    let attempts = 0;
+    await waitForOwnedWindowsProcessesExit(auditPath, {
+      timeoutMs: 2_000,
+      query: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('Command failed: powershell.exe timed out');
+        return [];
+      },
+    });
+    assert.equal(attempts, 2, 'a transient query failure must be retried until a later poll succeeds');
+
+    await assert.rejects(
+      waitForOwnedWindowsProcessesExit(auditPath, {
+        timeoutMs: 200,
+        query: async () => { throw new Error('persistent WMI failure'); },
+      }),
+      (error) => /persistent WMI failure/.test(error.message) && /did not exit/.test(error.message),
+      'a persistent query failure still fails cleanup and surfaces the underlying error',
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 const POLL_TIMEOUT = Symbol('waitUntil predicate timeout');
 
 // Cross-process observables (host-request files, audit entries, counters
@@ -645,19 +686,33 @@ async function waitUntil(predicate, message, timeoutMs = 3_000) {
 
 async function waitForOwnedWindowsProcessesExit(auditPath, {
   query = queryWindowsProcessStarts,
-  timeoutMs = 5_000,
+  timeoutMs = 20_000,
 } = {}) {
   let lastQueryResult = null;
+  let lastQueryError = null;
   await waitUntil(
     async () => {
       const starts = readAudit(auditPath).filter(entry => entry.kind === 'start');
-      const rows = await query(starts.map(entry => entry.pid));
-      const survivors = findSurvivingAuditProcesses(starts, rows);
-      lastQueryResult = { survivors };
-      return survivors.length === 0;
+      try {
+        const rows = await query(starts.map(entry => entry.pid));
+        lastQueryError = null;
+        const survivors = findSurvivingAuditProcesses(starts, rows);
+        lastQueryResult = { survivors };
+        return survivors.length === 0;
+      } catch (error) {
+        // A slow or transient PowerShell/WMI failure (for example a cold
+        // Get-CimInstance past its own timeout under CI load) must not abort
+        // cleanup on the first poll; retry until the cleanup deadline and
+        // report the failure if it persists.
+        lastQueryError = error;
+        return false;
+      }
     },
     () => 'owned fake MCP children with matching start times did not exit; preserving fixture files: ' +
-      JSON.stringify(lastQueryResult?.survivors ?? null),
+      JSON.stringify({
+        survivors: lastQueryResult?.survivors ?? null,
+        queryError: lastQueryError ? (lastQueryError.message ?? String(lastQueryError)) : null,
+      }),
     timeoutMs,
   );
 }
