@@ -992,7 +992,11 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   // line (e.g. a variant temporarily commented out inside the enum) must
   // not inflate the variant census into a false alarm — same doctrine as
   // the composer positives below.
-  const prefsSource = stripComments(tauriSource('platform/prefs/mod.rs'));
+  // Normalize CRLF before slicing: the as_str body extraction below scans
+  // for a literal `'\n    }\n'` end marker, so a CRLF-checked-out source
+  // would silently miss it and drop every wire code out of the census
+  // (round-1014 review P3).
+  const prefsSource = stripComments(tauriSource('platform/prefs/mod.rs')).replace(/\r\n/g, '\n');
   const implAt = prefsSource.indexOf('impl SettingsRefusal {');
   assert.ok(implAt > 0, 'impl SettingsRefusal block must exist');
   const asStrAt = prefsSource.indexOf('pub const fn as_str', implAt);
@@ -1043,7 +1047,7 @@ assert.equal(connectorUiStep({ active: 'cli' }), 'cli');
   // code too: redact_secret blank-caps long tokens containing a digit, so a
   // digit-bearing wire code would render as [refusal:[REDACTED]] and the
   // frontend parser would never match it. Enforced here (not only in the
-  // Rust pin, which enumerates the current eleven by hand) so a further
+  // Rust pin, which enumerates the current codes by hand) so a further
   // variant cannot reintroduce the failure silently. Scope note (round-4-4
   // mutation-verified; honestly scoped at the round-5 review): the digit-free
   // check only sees CENSUS-VISIBLE spellings — a block-brace or otherwise

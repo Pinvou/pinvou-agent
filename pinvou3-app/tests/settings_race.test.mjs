@@ -2009,7 +2009,10 @@ test('composer effort-save failure: only a classified refusal drives the error l
   // against recording setters: an unclassified rejection — plain string,
   // Error, or null — must render the localized generic copy and never the
   // command prefix.
-  const composerSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'composer-shared.jsx'), 'utf8');
+  // Normalize CRLF before slicing: the literal end marker below embeds `\n`,
+  // so a CRLF-checked-out source would silently miss it (round-1014 review
+  // P3).
+  const composerSource = fs.readFileSync(path.join(here, '..', 'src', 'features', 'settings', 'composer-shared.jsx'), 'utf8').replace(/\r\n/g, '\n');
   const catchStart = composerSource.indexOf('bridge.models.saveModel(next, { editIntent: true })');
   assert.ok(catchStart > 0, 'the composer effort-save save call must stay extractable');
   const catchEndMarker = '|| t.saveModelFailed);\n          });';
