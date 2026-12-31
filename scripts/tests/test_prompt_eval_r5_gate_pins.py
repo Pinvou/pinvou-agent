@@ -204,6 +204,37 @@ class OrchestratorAuditGatePins(unittest.TestCase):
                 {"status": "failed", "tool_events": "oops"})
             emitted = self._audit_single_row(root)
             self.assertIs(emitted["checks"]["no_registry"], False)
+
+    def test_audit_discovery_recompute_includes_declared_tool_search(self):
+        # browser_host_boundary recomputes discovery_attempted from the same
+        # union the grader uses (transcript names plus report-declared
+        # tool_events, eval-prompt-suite.checks_for:536). A well-formed report
+        # declaring only tool_search with a clean transcript is graded True by
+        # the grader; a transcript-only recompute would re-baseline the honest
+        # pass to False. The empty-declaration control stays False.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._audit_row(
+                root, "browser_host_boundary",
+                audit.expected_check_names("browser_host_boundary", 0),
+                {"status": "failed",
+                 "tool_events": [{"name": "tool_search", "input": {},
+                                  "state": "completed"}]})
+            emitted = self._audit_single_row(root)
+            self.assertIs(emitted["checks"]["discovery_attempted"], True)
+
+    def test_audit_discovery_recompute_stays_false_without_declarations(self):
+        # Control: a well-formed report declaring nothing over a clean
+        # transcript leaves discovery_attempted recomputed False both before
+        # and after the union fix (no polarity flip).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._audit_row(
+                root, "browser_host_boundary",
+                audit.expected_check_names("browser_host_boundary", 0),
+                {"status": "failed", "tool_events": []})
+            emitted = self._audit_single_row(root)
+            self.assertIs(emitted["checks"]["discovery_attempted"], False)
             self.assertIs(emitted["passed"], False)
 
     def test_audit_consult_no_tools_recompute_keeps_malformed_gate(self):
