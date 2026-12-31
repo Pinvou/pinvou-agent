@@ -144,6 +144,16 @@ already closed. Foreground `waiting` bubbles deduplicate per owning turn and
 lineage (preferring the newer attempt/deadline), and terminal turn completion
 hides non-waiting foreground bubbles in both live and reloaded native lanes so
 presentation comes from one surface.
+On the DeepSeek conversation surface, the projection that pairs timing-log
+receipts with turns lets a foreground terminal receipt replace a waiting one in
+both arrival orders regardless of attempt direction — intentionally unlike the
+analyzer's attempt monotonicity, which refuses an attempt-regressing
+non-waiting receipt. A typed `rate_limit` error also hides the op-less legacy
+interrupted card beside it, while child notices (`agent_id` 0 included) stay
+visible. Records assembled only from local rows carry a local-only marker: they
+stay eligible for unpaired turns while hydrated records cannot fill them, and
+the local-only surplus is dropped once hydrated complete records fill every
+turn.
 Content-free recovery receipts are retained with the local timing timeline;
 the terminal event provides the end of cancelled or failed observations.
 A transport interruption notice only describes automatic recovery. A user
