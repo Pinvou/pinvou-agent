@@ -12070,7 +12070,7 @@ mod tests {
     #[test]
     fn stock_conversion_conflicting_identity_refuses_before_the_credential_write() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let home = TempHome::new("add-stock-conflict-precheck");
+        let _home = TempHome::new("add-stock-conflict-precheck");
         let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-conflict");
         let store = RecordingStore::new();
 
