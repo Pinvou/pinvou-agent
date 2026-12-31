@@ -1,0 +1,326 @@
+"""Round-r7/r10 pins for PR #1053 bounded verdict-lane capture (fix lane P1).
+
+Machine-sealed findings this file pins:
+
+- P2-1 (round-r7, seal-B1 measured): the verdict lanes
+  (run_unittest_bounded / run_randomized_oracle, through
+  VerifierSubprocess.run -> run_isolated -> plain subprocess.run) buffered
+  model-owned child stdout/stderr unboundedly (capture_output=True). Seal
+  measurement: parent RSS ~2.2 GiB per second of flood, so the 10-15 s
+  verdict timeouts never fire — OOM kills the controller first, the
+  receipt is lost, and resume re-spends real model calls. The fix ports
+  the proven extra_api._run_bounded reader-thread cap
+  (MAX_CHILD_CAPTURE_BYTES per stream; on exceed the read end drops so the
+  flooding child dies on its next write) into sandbox.bounded_run and
+  routes the single choke point run_isolated() — and therefore both
+  verdict lanes and every driver — through it. Fail-closed shape: the
+  returned result carries capture_exceeded=True, the named
+  child_output_exceeded_capture_cap reason (capture_reason attribute and a
+  controller note appended to the returned stderr — the channel the model
+  lane persists to stderr-<turn>.log), and a forced nonzero returncode,
+  which the lanes' existing `returncode != 0` check grades as a child
+  failure. Patch-site compatibility contract: tests that patch
+  run_isolated (or VerifierSubprocess.run) entirely keep bypassing the
+  cap; only the REAL routing is capped.
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+
+def load_module(name, filename):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+sandbox = load_module("r7_bounded_sandbox", "prompt_eval_sandbox.py")
+
+CAP_REASON = "child_output_exceeded_capture_cap"
+
+
+class _FakeRunner:
+    def __init__(self, factory):
+        self._factory = factory
+        self.calls = []
+
+    def run(self, args, **kwargs):
+        self.calls.append((args, kwargs))
+        return self._factory(args, kwargs)
+
+
+def _honest_test_files(root):
+    (root / "calculator.py").write_text(
+        "def discount(p, c):\n    return p * (100 - c) / 100\n")
+    (root / "test_a.py").write_text(
+        "import unittest\nfrom calculator import discount\n\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_a(self):\n"
+        "        self.assertEqual(discount(100, 20), 80)\n")
+
+
+def _must_fail_test_file(root):
+    (root / "test_a.py").write_text(
+        "import unittest\n\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_x(self):\n"
+        "        self.assertEqual(1, 2)  # MUST FAIL\n")
+
+
+_FLOOD_TEST_FILE = (
+    "import unittest\n\n"
+    "class Flood(unittest.TestCase):\n"
+    "    def test_flood_stdout(self):\n"
+    "        chunk = 'X' * (1024 * 1024)\n"
+    "        for _ in range(64):\n"
+    "            print(chunk, flush=True)\n")
+
+# 64 MiB is small enough to buffer safely in the parent (the RED leg does
+# exactly that) and large enough to cross the 8 MiB cap three dozen times.
+_FLOOD_CHILD = (
+    "import sys\n"
+    "chunk = 'X' * (1024 * 1024)\n"
+    "for _ in range(64):\n"
+    "    sys.stdout.write(chunk)\n"
+    "    sys.stdout.flush()\n")
+
+
+class BoundedCapturePins(unittest.TestCase):
+    """P2-1 (round-r7, seal-B1 measured): verdict-lane capture was
+    unbounded. The cap must (a) fail the flooding child closed with the
+    named reason on BOTH verdict-lane shapes — the real sandboxed
+    run_unittest_bounded lane and the run_isolated choke point every
+    driver reaches — (b) leave honest output byte-exact, and (c) keep the
+    proven bounded_run API semantics (TimeoutExpired, text+replace,
+    stdin-first-line salt channel, sandboxed default spawner)."""
+
+    def test_capture_cap_is_8mib_per_stream(self):
+        cap = getattr(sandbox, "MAX_CHILD_CAPTURE_BYTES", None)
+        self.assertEqual(
+            cap, 8 * 1024 * 1024,
+            "the shared capture cap constant must exist and match the "
+            "extra_api ceiling (RED pre-fix: attribute absent)")
+
+    def _bounded_run_api(self):
+        run = getattr(sandbox, "bounded_run", None)
+        if run is None:
+            self.fail("sandbox.bounded_run is missing (RED pre-fix: the "
+                      "shared capped runner does not exist yet)")
+        return run
+
+    def test_flood_child_fails_the_sandboxed_unittest_verdict_closed(self):
+        # The fix's discriminator on the REAL verdict lane: an honest
+        # passing suite plus 64 MiB of stdout flood. RED pre-fix: the
+        # parent buffered the whole flood, the suite passed honestly, and
+        # the verdict was True (seal-B1: ~1.1 GiB parent RSS per half
+        # second of flood, timeouts never reached). GREEN post-fix: the
+        # cap breaks the pipe, the flooding child dies on its next write,
+        # and the forced nonzero returncode grades the run as a child
+        # failure. Skipped only on hosts without bubblewrap — the cap
+        # itself is pinned host-independently by the choke-point pins.
+        if not sandbox.isolation_available():
+            self.skipTest("real sandboxed verdict lane requires bubblewrap "
+                          "(the cap is pinned host-independently by the "
+                          "choke-point pins below)")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _honest_test_files(root)
+            (root / "test_flood.py").write_text(_FLOOD_TEST_FILE)
+            verdict = sandbox.run_unittest_bounded(root, None, timeout=30)
+        self.assertFalse(
+            verdict,
+            "a 64 MiB stdout flood must fail the sandboxed unittest "
+            "verdict closed (RED pre-fix: verdict True — the flood was "
+            "buffered unboundedly and the honest suite passed)")
+
+    def test_flood_child_fails_closed_through_the_run_isolated_choke_point(self):
+        # Always-on leg (no bubblewrap needed): the same flood through
+        # run_isolated, the single choke point that underlies both verdict
+        # lanes and the community driver's model turn. RED pre-fix: exit 0
+        # with the whole flood buffered into parent memory. Post-fix: the
+        # named reason surfaces in the returned stderr (the channel the
+        # model lane persists next to the receipts) and via the
+        # capture_reason attribute.
+        result = sandbox.run_isolated(
+            [sys.executable, "-c", _FLOOD_CHILD],
+            capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(
+            result.returncode, 0,
+            "a flooding child must not grade as a clean exit through the "
+            "choke point (RED pre-fix: returncode 0 with 64 MiB buffered)")
+        self.assertIn(
+            CAP_REASON, result.stderr,
+            "the named capture reason must surface in the returned stderr "
+            "(RED pre-fix: empty)")
+        self.assertTrue(
+            getattr(result, "capture_exceeded", False),
+            "the result must be marked capture_exceeded (RED pre-fix: "
+            "attribute absent)")
+        self.assertEqual(
+            getattr(result, "capture_reason", None), CAP_REASON,
+            "capture_reason must carry the named reason string (RED "
+            "pre-fix: attribute absent)")
+
+    def test_one_byte_past_the_cap_is_rejected_with_the_named_reason(self):
+        # Boundary pin: MAX_CHILD_CAPTURE_BYTES + 1 byte is over the cap.
+        over = getattr(sandbox, "MAX_CHILD_CAPTURE_BYTES",
+                      8 * 1024 * 1024) + 1
+        code = "import sys\nsys.stdout.write('X' * %d)\nsys.stdout.flush()\n" % over
+        result = sandbox.run_isolated([sys.executable, "-c", code],
+                                      capture_output=True, text=True,
+                                      timeout=30)
+        self.assertTrue(
+            getattr(result, "capture_exceeded", False),
+            "one byte past the cap must trip the capture ceiling (RED "
+            "pre-fix: unbounded buffering, attribute absent)")
+        self.assertIn(CAP_REASON, result.stderr,
+                      "the named reason must surface at the boundary")
+        self.assertNotEqual(result.returncode, 0,
+                            "over-cap output must not grade as exit 0")
+
+    def test_output_within_the_cap_round_trips_intact(self):
+        # Boundary + honesty control: 1 KiB passes untouched, exit 0, and
+        # no reason note pollutes the child's streams.
+        code = ("import sys\n"
+                "sys.stdout.write('x' * 1024)\n"
+                "sys.stdout.flush()\n")
+        result = sandbox.run_isolated([sys.executable, "-c", code],
+                                      capture_output=True, text=True,
+                                      timeout=30)
+        self.assertEqual(result.returncode, 0,
+                         "sub-cap output must not fail the child")
+        self.assertEqual(result.stdout, "x" * 1024,
+                         "sub-cap output must round-trip byte-exact")
+        self.assertNotIn(CAP_REASON, result.stderr,
+                         "honest runs must carry no capture note")
+        self.assertIsNone(getattr(result, "capture_reason", None),
+                          "capture_reason must be None without a trip")
+
+    def test_bounded_run_timeout_raises_timeoutexpired(self):
+        # Contract pin: the wall-clock timeout keeps its existing
+        # TimeoutExpired semantics through the capped runner (the verdict
+        # lanes' _spawn_failed and every driver's except clause rely on
+        # it). Runs against the plain spawner so it holds on hosts without
+        # bubblewrap; the default-spawner routing is pinned separately.
+        run = self._bounded_run_api()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run([sys.executable, "-c", "import time; time.sleep(30)"],
+                timeout=0.5, spawner=subprocess.run)
+
+    def test_bounded_run_decodes_streams_as_text_with_replacement_chars(self):
+        # Contract pin: stdout/stderr come back as str decoded with
+        # errors="replace" (torn bytes must never crash grading before a
+        # receipt exists — same posture as trial_file_text).
+        run = self._bounded_run_api()
+        code = ("import os\n"
+                "os.write(1, b'ok \\xff bad')\n"
+                "os.write(2, b'err \\xfe bad')\n")
+        result = run([sys.executable, "-c", code],
+                     timeout=15, spawner=subprocess.run)
+        self.assertIsInstance(result.stdout, str)
+        self.assertIn("\ufffd", result.stdout)
+        self.assertIsInstance(result.stderr, str)
+        self.assertIn("\ufffd", result.stderr)
+
+    def test_bounded_run_carries_stdin_input_and_completedprocess_shape(self):
+        # Contract pin: input_text reaches the child's stdin FIRST LINE
+        # (the salt protocol's only secret channel) and the result is
+        # CompletedProcess-compatible (args/returncode/stdout/stderr).
+        run = self._bounded_run_api()
+        argv = [sys.executable, "-c",
+                "import sys; sys.stdout.write('STDIN:' + sys.stdin.readline())"]
+        result = run(argv, input_text="SALT-LINE\n",
+                     timeout=15, spawner=subprocess.run)
+        self.assertEqual(result.args, argv)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "STDIN:SALT-LINE\n")
+
+    def test_bounded_run_defaults_to_the_sandboxed_verifier_spawner(self):
+        # Routing pin (the P3 delegation contract): with no explicit
+        # spawner, bounded_run spawns through VerifierSubprocess.run with
+        # parent-held pipe fds — so extra_api's thin delegate keeps the
+        # sandboxed bwrap routing, and fault-injection doubles that return
+        # their own stdout keep it (extra_api wire-pin compatibility).
+        run = self._bounded_run_api()
+        seen = {}
+
+        def recording_run(argv, **kwargs):
+            seen["argv"] = list(argv)
+            seen["kwargs"] = kwargs
+            return SimpleNamespace(returncode=0, stdout="DOUBLE", stderr="")
+
+        with patch.object(sandbox.VerifierSubprocess, "run", recording_run):
+            result = run([sys.executable, "-c", "pass"])
+        self.assertEqual(seen["argv"], [sys.executable, "-c", "pass"])
+        kwargs = seen["kwargs"]
+        self.assertIsInstance(kwargs.get("stdout"), int,
+                              "stdout must be a parent-held write fd")
+        self.assertIsInstance(kwargs.get("stderr"), int,
+                              "stderr must be a parent-held write fd")
+        self.assertIsNone(kwargs.get("input"))
+        self.assertIsNone(kwargs.get("timeout"))
+        self.assertTrue(kwargs.get("text"))
+        self.assertEqual(kwargs.get("errors"), "replace")
+        self.assertEqual(result.stdout, "DOUBLE",
+                         "a test double's own stdout must be preserved "
+                         "(fault-injection wire-pin compatibility)")
+
+    def test_run_isolated_rejects_kwargs_the_capped_contract_cannot_honor(self):
+        # The choke point maps only the kwargs the capped contract can
+        # honor (cwd/env/timeout/input + always-on text capture). Anything
+        # else — check=True, capture_output=False, text=False, a different
+        # errors policy — must be rejected loudly instead of silently
+        # dropping semantics (RED pre-fix: forwarded verbatim, no error).
+        for kwargs in ({"check": True}, {"capture_output": False},
+                       {"text": False}, {"text": True, "errors": "strict"}):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    sandbox.run_isolated(["/usr/bin/true"], **kwargs)
+
+    def test_caller_owned_capture_fds_bypass_the_capped_wrapper(self):
+        # Wiring-compatibility contract (extra_api._run_bounded's
+        # pre-delegation shape): explicit stdout/stderr streams mean the
+        # caller owns the capture plumbing and drains under its own cap —
+        # the choke point must keep spawning directly under the minimal
+        # host env (no interposed pipe pair, no forced returncode), and
+        # must reject an incomplete pair instead of guessing.
+        with tempfile.TemporaryFile("w+") as sink:
+            result = sandbox.run_isolated(
+                [sys.executable, "-c", "print('DIRECT')"],
+                capture_output=True, text=True,
+                stdout=sink, stderr=sink, timeout=15)
+            sink.flush()
+            sink.seek(0)
+            self.assertEqual(sink.read(), "DIRECT\n",
+                             "caller-owned plumbing must receive the child "
+                             "bytes under the minimal host env")
+        self.assertEqual(result.returncode, 0)
+        self.assertIsNone(result.stdout,
+                          "caller-owned plumbing must not be re-captured "
+                          "into the result")
+        self.assertIsNone(getattr(result, "capture_exceeded", None),
+                          "caller-owned plumbing must stay outside the "
+                          "capped result shape")
+        with self.assertRaises(ValueError):
+            sandbox.run_isolated([sys.executable, "-c", "pass"],
+                                 capture_output=True, text=True, stdout=199)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,6 +4,7 @@ import json
 import atexit
 import fnmatch
 from functools import lru_cache
+import locale
 import math
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+from types import SimpleNamespace
 
 
 VISIBLE_ROOT = "/work/trial"
@@ -29,15 +32,216 @@ ORACLE_MARKER = "PINVOU_ORACLE:"
 # 提供。因此所有 bwrap 生成必须经 run_isolated() 以这份最小宿主环境启动。
 HOST_SPAWN_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
 
+# Verifier children execute model-owned code for up to ``timeout`` seconds;
+# capture_output=True used to buffer their entire stdout/stderr in parent
+# memory with no ceiling — seal-B1 measured ~2.2 GiB/s of parent RSS under
+# flood, so the 10-15 s verdict timeouts never fire: OOM kills the
+# controller first and the receipt is lost (resume re-spends real model
+# calls; round-r7 P2-1, extending the proven round-r9 extra_api cap to the
+# verdict lanes). The capture is now drained by reader threads and
+# hard-capped at this many bytes PER STREAM, mirroring the trusted-size
+# posture of MAX_TRIAL_FILE_BYTES for model-writable files; on exceed the
+# reader drops its pipe end so the flooding child dies on its next write
+# (EPIPE), and the run fails closed with the named reason below.
+MAX_CHILD_CAPTURE_BYTES = 8 * 1024 * 1024
+_CHILD_CAPTURE_EXCEEDED = "child_output_exceeded_capture_cap"
+_CHILD_CAPTURE_NOTE = (
+    "[eval-ns] child output exceeded the per-stream capture cap "
+    "(child_output_exceeded_capture_cap); the truncated streams are "
+    "treated as unverified and every consumer must fail closed")
+
+
+def _spawn_plain(argv, **kwargs):
+    # Resolved through the module attribute at call time so patches of
+    # sandbox.subprocess.run (the established run_isolated patch shape)
+    # keep working.
+    return subprocess.run(argv, **kwargs)
+
+
+def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
+                capture_cap=MAX_CHILD_CAPTURE_BYTES, spawner=None):
+    """Shared capped runner: sandboxed routing, per-stream capture ceiling.
+
+    The child's stdout/stderr are real pipes drained by reader threads that
+    keep at most ``capture_cap`` bytes per stream (MAX_CHILD_CAPTURE_BYTES
+    default); on exceed a reader closes its end so the flooding child fails
+    on its next write (EPIPE / BrokenPipeError) and the run returns well
+    inside the wall-clock timeout instead of buffering GiBs (round-r7
+    P2-1 — the verdict lanes previously buffered unboundedly, and OOM
+    pre-empted every timeout).
+
+    Fail-closed shape on exceed (the lanes' chosen shared shape): the
+    returned result carries ``capture_exceeded=True`` and
+    ``capture_reason=_CHILD_CAPTURE_EXCEEDED``, the returncode is forced
+    nonzero (a child's own nonzero exit is kept), and one controller note
+    naming the reason is appended to the returned stderr — the channel the
+    model lane persists to stderr-<turn>.log next to the receipts, while
+    the verdict lanes grade the run as a child failure through their
+    existing ``returncode != 0`` check. Raising was rejected: the community
+    driver handles only TimeoutExpired, so an exception would abort the
+    turn before a receipt append — the exact re-spend harm class this cap
+    exists to prevent. The truncated streams must never be trusted for
+    verdicts.
+
+    Everything else keeps the proven extra_api._run_bounded semantics this
+    implementation is ported from: the sandboxed routing of
+    VerifierSubprocess.run by default (``spawner`` overrides it —
+    run_isolated passes the plain host spawn so bwrap itself is the final
+    process), the wall-clock ``timeout`` (subprocess.TimeoutExpired still
+    raises), the returncode, and every spawn fault (OSError, RuntimeError,
+    subprocess.SubprocessError) propagates unchanged. ``input_text`` rides
+    the child's stdin FIRST LINE (the salt protocol's only secret
+    channel). The drained bytes decode with the same
+    preferred-encoding/replace pairing that ``text=True, errors="replace"``
+    used before the cap existed. In production the spawner leaves
+    ``result.stdout`` empty because the streams are parent-held pipe fds
+    rather than PIPE; fault-injection test doubles that return their own
+    captured stdout keep theirs.
+
+    Returns a namespace with ``args`` (CompletedProcess-compatible),
+    ``returncode``, ``stdout``, ``stderr``, ``capture_exceeded`` and
+    ``capture_reason`` (the named reason when the cap tripped, else None).
+    """
+    if spawner is None:
+        spawner = VerifierSubprocess.run
+    stdout_read, stdout_write = os.pipe()
+    stderr_read, stderr_write = os.pipe()
+    exceeded = threading.Event()
+    captured = {}
+
+    def _drain(read_fd, stream):
+        chunks = bytearray()
+        try:
+            while True:
+                chunk = os.read(read_fd, 65536)
+                if not chunk:
+                    break
+                if len(chunks) + len(chunk) > capture_cap:
+                    # Fail closed: drop the read end so the flooding child
+                    # dies on its next write instead of streaming unbounded
+                    # bytes, and remember the named reason.
+                    exceeded.set()
+                    break
+                chunks += chunk
+        finally:
+            os.close(read_fd)
+        captured[stream] = bytes(chunks)
+
+    threads = []
+    writes_open = True
+    try:
+        for read_fd, stream in ((stdout_read, "stdout"), (stderr_read, "stderr")):
+            try:
+                thread = threading.Thread(target=_drain, args=(read_fd, stream),
+                                          daemon=True)
+                thread.start()
+            except BaseException:
+                os.close(read_fd)  # no started reader owns this end
+                raise
+            threads.append(thread)
+        spawn_kwargs = {"cwd": cwd, "input": input_text,
+                        "stdout": stdout_write, "stderr": stderr_write,
+                        "text": True, "errors": "replace", "timeout": timeout}
+        if env is not None:
+            spawn_kwargs["env"] = env
+        try:
+            result = spawner(argv, **spawn_kwargs)
+        finally:
+            writes_open = False
+            # Close the parent's copies of the write ends so the readers see
+            # EOF even when run() raised (timeout kill / spawn fault).
+            os.close(stdout_write)
+            os.close(stderr_write)
+            for thread in threads:
+                thread.join(timeout=5)
+    except BaseException:
+        if writes_open:
+            # A reader already started would otherwise wait forever on a
+            # write end this failure path never closed.
+            for write_fd in (stdout_write, stderr_write):
+                try:
+                    os.close(write_fd)
+                except OSError:
+                    pass
+        raise
+    encoding = locale.getpreferredencoding(False)
+    stdout_text = captured.get("stdout", b"").decode(encoding, "replace")
+    if getattr(result, "stdout", None) is not None:
+        # A fault-injection test double returned its own captured stdout;
+        # production leaves it None because the pipes above own the capture.
+        stdout_text = result.stdout
+    stderr_text = captured.get("stderr", b"").decode(encoding, "replace")
+    tripped = exceeded.is_set()
+    if tripped:
+        if stderr_text and not stderr_text.endswith("\n"):
+            stderr_text += "\n"
+        stderr_text += _CHILD_CAPTURE_NOTE + "\n"
+    returncode = result.returncode
+    if tripped and returncode == 0:
+        # The captured streams are untrusted once the cap tripped: a child
+        # that wrote a marker before flooding and still exited 0 must not
+        # grade as a clean run anywhere.
+        returncode = 1
+    return SimpleNamespace(
+        args=argv, returncode=returncode, stdout=stdout_text,
+        stderr=stderr_text, capture_exceeded=tripped,
+        capture_reason=_CHILD_CAPTURE_EXCEEDED if tripped else None)
+
 
 def run_isolated(argv, **kwargs):
     """以净化后的最小宿主环境运行 bwrap（沙箱内 env 由 --setenv 全量提供）。
 
     调用方传入的 ``env`` 会被这份最小环境整体覆盖而非合并（round-7 评审
     nit）：沙箱内进程环境只由 ``--setenv`` 提供，宿主侧自定义 env 没有
-    消费者——需要透传时经显式参数走，不要依赖 kwargs["env"]。"""
+    消费者——需要透传时经显式参数走，不要依赖 kwargs["env"]。
+
+    输出经 bounded_run() 以每流 MAX_CHILD_CAPTURE_BYTES 上限排空
+    （round-r7 P2-1）：沙箱子进程执行模型自有代码，无条件 capture 会把
+    洪泛字节整块缓存在控制器内存里，OOM 抢先于一切超时。因此本函数只
+    接受有界契约能兑现的 kwargs（cwd/env/timeout/input，text 捕获始终
+    开启）；check=True、capture_output=False、text=False、其他 errors
+    策略等一律 ValueError 响亮拒绝，绝不静默丢弃语义。超限结果按
+    fail-closed 返回：returncode 强制非零、截断流视为未验证、命名原因
+    （child_output_exceeded_capture_cap）写入返回的 stderr 并暴露在
+    capture_reason 属性上。"""
     kwargs["env"] = HOST_SPAWN_ENV
-    return subprocess.run(argv, **kwargs)
+    capture_output = kwargs.pop("capture_output", True)
+    text = kwargs.pop("text", True)
+    errors = kwargs.pop("errors", "replace")
+    unknown = [key for key in kwargs
+               if key not in ("env", "cwd", "timeout", "input", "capture_cap",
+                              "stdout", "stderr")]
+    if not capture_output or not text or errors != "replace" or unknown:
+        raise ValueError(
+            "run_isolated captures capped text output with errors='replace' "
+            "only; unsupported kwargs: "
+            + (", ".join(sorted(unknown)) if unknown
+               else "capture_output/text/errors values outside the capped contract"))
+    caller_stdout = kwargs.pop("stdout", None)
+    caller_stderr = kwargs.pop("stderr", None)
+    if caller_stdout is not None or caller_stderr is not None:
+        # Caller-owned capture plumbing (extra_api._run_bounded's
+        # pre-delegation shape): the caller drains its own pipes under its
+        # own cap, so bounded_run must not interpose a second pipe pair —
+        # spawn directly under the same minimal host environment and the
+        # identical text/errors contract. The pair must be complete.
+        if caller_stdout is None or caller_stderr is None:
+            raise ValueError(
+                "run_isolated requires stdout and stderr fds together when "
+                "caller-owned capture plumbing is passed")
+        return _spawn_plain(argv, cwd=kwargs.pop("cwd", None),
+                            input=kwargs.pop("input", None),
+                            stdout=caller_stdout, stderr=caller_stderr,
+                            text=True, errors="replace",
+                            timeout=kwargs.pop("timeout", None),
+                            env=kwargs.pop("env"))
+    return bounded_run(argv, cwd=kwargs.pop("cwd", None),
+                       env=kwargs.pop("env"),
+                       timeout=kwargs.pop("timeout", None),
+                       input_text=kwargs.pop("input", None),
+                       capture_cap=kwargs.pop("capture_cap",
+                                              MAX_CHILD_CAPTURE_BYTES),
+                       spawner=_spawn_plain)
 
 
 @lru_cache(maxsize=1)
@@ -523,6 +727,11 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     is retained as belt-and-suspenders only: on a child that rejects -P the
     purge alone still closes the ''/cwd channel (the sandboxed bwrap branch
     runs --clearenv).
+    The child's captured stdout/stderr are drained through bounded_run with
+    a per-stream cap (MAX_CHILD_CAPTURE_BYTES): output beyond the cap
+    breaks the pipe, kills the flooding child, and grades the run as a
+    child failure with the named child_output_exceeded_capture_cap reason
+    (round-r7 P2-1).
     Independent functional oracles stay parent-reconciled.
     When runner is None, the sandboxed VerifierSubprocess runs the model code
     and never falls back to unsandboxed host subprocess (missing bwrap fails
@@ -611,6 +820,11 @@ def run_randomized_oracle(root, runner, module, function, sample, reference,
     module sees the raw calls in its own argv and can read the secret at
     any execution point, import included) — the salt protocol raises the
     bar from trivial forgery to that residual class, not to perfection.
+    The child's captured stdout/stderr are drained through bounded_run with
+    a per-stream cap (MAX_CHILD_CAPTURE_BYTES): output beyond the cap
+    breaks the pipe, kills the flooding child, and grades the run as a
+    child failure with the named child_output_exceeded_capture_cap reason
+    (round-r7 P2-1).
     When runner is None, the sandboxed
     VerifierSubprocess runs the model code and never falls back to
     unsandboxed host subprocess (missing bwrap fails closed with False).
