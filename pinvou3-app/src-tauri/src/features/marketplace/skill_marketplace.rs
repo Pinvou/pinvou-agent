@@ -21,9 +21,10 @@
 //! 为何不复用底座 `skills::install`:那条通路对 monorepo / 带 plugin.json / 超
 //! 5MiB 的仓库一律拒装,且选路逻辑私有硬编码。此处只做"已知来源的精确落盘",
 //! zip pass-1 的路径穿越/symlink/大小安全闸与统一插件包导入共用
-//! `plugin_import::checked_zip_entry_path`(大小闸已改复用底座
-//! `skills::install::add_entry_size`;穿越/symlink 判定保留 zip crate sanitizer
-//! 与 unix 位面,见 plugin_import 的等价性登记)。
+//! `plugin_import::checked_zip_entry_path` (the size cap now delegates to
+//! the foundation's `skills::install::add_entry_size`; the traversal/symlink
+//! verdicts keep the zip crate sanitizer and the unix-mode facet; see the
+//! equivalence pins registered in plugin_import).
 
 use std::path::{Path, PathBuf};
 
@@ -37,9 +38,12 @@ use crate::platform::paths;
 static MARKETPLACE_DIR: Dir<'static> =
     include_dir!("$CARGO_MANIFEST_DIR/resources/common/skill-marketplace");
 
-// 安装来源标记文件名：复用底座 `skills::install` 的公共常量（嵌入者契约：
-// 引用而非复述字面量，底座改名/换格式会在编译期暴露）。旧布局迁移/清扫
-// 逻辑用它识别历史市场技能，卸载时校验它存在,避免误删内置/手放的 skill。
+// Installed-from marker file name: reuses the foundation `skills::install`
+// public constant (embedder contract: reference it instead of restating the
+// literal, so a foundation rename/format change surfaces at compile time).
+// Legacy-layout migration/sweep logic uses it to recognize historical
+// marketplace skills; uninstall verifies it exists to avoid mistakenly
+// deleting builtin/manually placed skills.
 use deepseek_tui::skills::install::INSTALLED_FROM_MARKER;
 
 /// 底座每次启动会清掉的已下线 skill 名;安装时拒绝撞名,免得装了被清。
@@ -1159,8 +1163,8 @@ impl SkillMarketplaceManager {
 
         // pass1:逐 entry 安全校验 + 累计头部声明大小（真实解压字节由 pass2 兜底
         // 计量，声明可被伪造）+ 找最优 SKILL.md(定 skill_root)。安全闸与统一插件
-        // 包导入共用 `plugin_import::checked_zip_entry_path`（大小闸复用底座
-        // `skills::install::add_entry_size`）。
+        // 包导入共用 `plugin_import::checked_zip_entry_path` (the size cap
+        // delegates to the foundation's `skills::install::add_entry_size`).
         let mut best: Option<(usize, String)> = None; // (rank, skill_root)
         let mut total: u64 = 0;
         for i in 0..archive.len() {
@@ -2907,10 +2911,13 @@ mod tests {
     use crate::features::marketplace::mcp_catalog;
     use crate::platform::test_support::with_temp_home;
 
-    /// 标记常量已改引底座 `skills::install` 的公共常量；本钉把磁盘历史格式
-    /// （旧布局 `.installed-from` 明文 spec）钉在底座常量的现值上——底座换
-    /// 值时这里转红；底座改名则由 `use` 导入在编译期暴露（改名不需要独立
-    /// 断言，别名比较是恒真式）。
+    /// The marker constant now references the foundation `skills::install`
+    /// public constant; this pin anchors the on-disk historical format (the
+    /// legacy-layout `.installed-from` plaintext spec) to the foundation
+    /// constant's current value — a foundation value change turns this red,
+    /// while a foundation rename is exposed at compile time by the `use`
+    /// import (a rename needs no separate assertion; an aliased comparison
+    /// would be a tautology).
     #[test]
     fn forkguard_installed_from_marker_delegates_to_engine_constant() {
         assert_eq!(INSTALLED_FROM_MARKER, ".installed-from");
