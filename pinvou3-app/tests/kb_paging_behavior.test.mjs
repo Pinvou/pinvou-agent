@@ -75,6 +75,8 @@ const MODULE_DECLS = [
   'const capCachedAllDocs = (docs) =>',
   'const KB_DOCS_PAGE_SIZE = 200;',
   'const KB_SEARCH_PAGE_SIZE = 200;',
+  'const kbUnreadReceipts = new Map();',
+  'const mergedUnreadReceipt = () => {',
 ].map(statementAt);
 
 // Hook order must stay fixed across renders, exactly as in the component.
@@ -111,17 +113,19 @@ const COMPONENT_DECLS = [
   'const loadDocs = async (cid) => {',
   'const loadMoreDocs = async () => {',
   'const [receiptPending, setReceiptPending] = useState(false);',
+  'const [unreadNotice, setUnreadNotice] = useState(() => mergedUnreadReceipt());',
+  'const unreadNoticeRef = useRef(unreadNotice ? unreadNotice.jobId : null);',
   'const loadColls = useCallback(async () => {',
   'const loadMoreAllDocs = async () => {',
 ].map(statementAt);
 
 const moduleFactory = new Function(
-  `${MODULE_DECLS.join('\n')}\nreturn { kbCache, KB_DOCS_PAGE_SIZE, KB_SEARCH_PAGE_SIZE, capCachedAllDocs };`,
+  `${MODULE_DECLS.join('\n')}\nreturn { kbCache, KB_DOCS_PAGE_SIZE, KB_SEARCH_PAGE_SIZE, capCachedAllDocs, kbUnreadReceipts, mergedUnreadReceipt };`,
 );
 
 const componentFactory = new Function(
   'env',
-  `const { kbCache, KB_DOCS_PAGE_SIZE, KB_SEARCH_PAGE_SIZE, capCachedAllDocs, invokeTauri, t, useState, useRef, useCallback, useEffect } = env;
+  `const { kbCache, KB_DOCS_PAGE_SIZE, KB_SEARCH_PAGE_SIZE, capCachedAllDocs, mergedUnreadReceipt, invokeTauri, t, useState, useRef, useCallback, useEffect } = env;
 ${COMPONENT_DECLS.join('\n')}
 return {
   results, searched, searchPaging, runSearch, loadMoreSearch,
@@ -129,6 +133,7 @@ return {
   docs, allDocs, docsPaging, allDocsPaging, docsLoadError, allDocsLoadError, docsLoadedCollId,
   loadDocs, loadMoreDocs, loadColls, loadMoreAllDocs,
   searchGenerationRef, docsGenerationRef, allDocsGenerationRef,
+  unreadNotice, setUnreadNotice, unreadNoticeRef,
 };`,
 );
 
@@ -682,4 +687,64 @@ test('search lane: a continuation across an mtime tie keeps every row exactly on
 
   assert.equal(paths(h.view.results)[pageSize], files[200].path, 'the continuation resumes with the tied row, not the row after it');
   assert.deepEqual(paths(h.view.results), paths(files.slice(0, 400)), 'no row skipped or duplicated across the tie');
+});
+
+// ── round-17 review P2: unread receipts own the display until actually shown ──
+
+test('global read-back: an in-flight loadColls re-checks ownership before applying a stale global status', async () => {
+  const h = createHarness({ backend: makeBackend({}) });
+
+  // Park one loadColls invocation right before its ownership check: hold the
+  // four reads (collections, documents, embed info, model status) so the
+  // closure sits mid-await exactly like a loadColls that started before a
+  // pinned import landed its terminal receipt.
+  h.holdNext(4);
+  h.click('loadColls');
+  await h.settle();
+  const collections = lastCall(h, 'kb_collection_list');
+  assert.ok(collections.held, 'precondition: collection list parked mid-flight');
+  h.release(collections, []);
+  await h.settle();
+  const docsRead = lastCall(h, 'kb_documents');
+  assert.ok(docsRead.held, 'precondition: documents read parked next');
+  h.release(docsRead, []);
+  await h.settle();
+  const embed = lastCall(h, 'kb_embed_info');
+  assert.ok(embed.held, 'precondition: embed info parked');
+  h.release(embed, { enabled: true });
+  await h.settle();
+  const model = lastCall(h, 'kb_model_status');
+  assert.ok(model.held, 'precondition: model status parked — the closure now sits right before the ownership check');
+
+  // The pinned import lands its terminal receipt while loadColls is still in
+  // flight: the poll's terminal tick moves it into the unread store and flips
+  // the ownership marker (emulated here exactly as that tick does).
+  h.mod.kbUnreadReceipts.set('job-B', {
+    jobId: 'job-B', running: false, resumable: false, collectionId: 2,
+    done: 2, total: 2, failed: 0,
+    skippedFiles: [{ itemId: 9, name: 'refused.md', path: '/tmp/refused.md', error: 'refused partial replace' }],
+    failedFiles: [],
+  });
+  h.view.unreadNoticeRef.current = 'job-B';
+  h.view.setUnreadNotice(h.mod.mergedUnreadReceipt());
+
+  h.release(model, null);
+  await h.settle();
+
+  const globalReads = h.calls.filter((call) => call.command === 'kb_index_status');
+  assert.equal(globalReads.length, 0,
+    'the parked closure must re-check ownership at the point of applying and skip the global read-back');
+  assert.equal(h.view.unreadNotice && h.view.unreadNotice.jobId, 'job-B',
+    'the unread receipt must be untouched by the stale closure');
+
+  // Once the receipt has actually been displayed (store cleared, marker
+  // dropped — the hand-back tick / unread-notice effect in the real view),
+  // the global mirror applies again.
+  h.mod.kbUnreadReceipts.clear();
+  h.view.unreadNoticeRef.current = null;
+  h.view.setUnreadNotice(null);
+  h.click('loadColls');
+  await h.settle();
+  assert.equal(h.calls.filter((call) => call.command === 'kb_index_status').length, 1,
+    'with no receipt owed, the global read-back resumes');
 });

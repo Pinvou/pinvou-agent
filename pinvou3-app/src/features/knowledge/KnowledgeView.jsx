@@ -57,6 +57,49 @@ const KB_DOCS_PAGE_SIZE = 200;
 // 文件管理 kb_search 单页行数(首页+续页同值),超出走 (mtime, id) keyset 游标续页。
 const KB_SEARCH_PAGE_SIZE = 200;
 
+// Round-17 review P2: a terminal import receipt (e.g. a refused partial
+// replace over a complete index) must stay reachable until it has actually
+// been displayed. The pinned-progress state (pinnedJobId / receiptPending /
+// idx) is component state: it dies when the whole view unmounts (main
+// navigation, main.jsx renders the view per currentView) and every new
+// pinImportJob resets it, so a receipt that landed while the skipped-files
+// notice could not render (Files sub-tab, another top-level view) was
+// silently discarded. This module-level store keeps unread receipts keyed by
+// job id across unmounts and pin resets; entries are removed only once the
+// notice has actually rendered them (one visible tick), never by merely
+// starting another import.
+const kbUnreadReceipts = new Map();
+// Display payload across every unread receipt (a newer import can be pinned
+// while an older receipt is still unread): refusal reasons merge per skipped
+// item id, tail counts sum, and the newest receipt's metadata wins.
+const mergedUnreadReceipt = () => {
+  const entries = [...kbUnreadReceipts.values()];
+  if (entries.length === 0) return null;
+  const seen = new Set();
+  const skippedFiles = [];
+  let skippedFilesMore = 0;
+  for (const receipt of entries) {
+    for (const file of receipt.skippedFiles || []) {
+      if (seen.has(file.itemId)) continue;
+      seen.add(file.itemId);
+      skippedFiles.push(file);
+    }
+    skippedFilesMore += typeof receipt.skippedFilesMore === 'number' ? receipt.skippedFilesMore : 0;
+  }
+  const latest = entries[entries.length - 1];
+  return { ...latest, skippedFiles, skippedFilesMore };
+};
+// Round-17 review P2: the id of the most recent job this view started. A
+// receipt can only be written by the poll's terminal tick, which dies with
+// the component — an import that lands its refusal while the whole view is
+// unmounted (main navigation) would otherwise leave nothing to recover it
+// from. This marker survives the unmount, so the next mount re-pins the job
+// and its named status read recovers the receipt (a refusal counts as done,
+// so the global selector would surface an older failed job instead). It is
+// cleared when that job's receipt has been displayed (hand-back) or when the
+// named read proves the job is gone, and superseded by every pinImportJob.
+let kbLastStartedJobId = null;
+
 const MODEL_PROGRESS_RADIUS = 31;
 const MODEL_PROGRESS_CIRCUMFERENCE = 2 * Math.PI * MODEL_PROGRESS_RADIUS;
 
@@ -990,6 +1033,24 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       // poll's internal flag; this state makes the flip visible to earlier
       // closures. See the pin declarations below.
       const [receiptPending, setReceiptPending] = useState(false);
+      // Round-17 review P2: unread terminal receipts, independent of the
+      // pinned-progress state above. unreadNotice mirrors kbUnreadReceipts
+      // into render, so the skipped-files notice can show a held receipt even
+      // while a newer import owns the pinned progress display; the lazy
+      // initializer claims receipts that arrived while the whole view was
+      // unmounted. unreadNoticeRef is the closure-stable ownership marker:
+      // earlier callbacks (loadColls below) must check it at the point of
+      // applying asynchronous global reads — the receiptPending value a
+      // closure captured at creation time is stale by the time its awaits
+      // settle (round-17 scenario: an in-flight loadColls replaced the
+      // display with the older global state after the receipt landed).
+      const [unreadNotice, setUnreadNotice] = useState(() => mergedUnreadReceipt());
+      const unreadNoticeRef = useRef(unreadNotice ? unreadNotice.jobId : null);
+      const clearUnreadReceipts = useCallback(() => {
+        kbUnreadReceipts.clear();
+        unreadNoticeRef.current = null;
+        setUnreadNotice(null);
+      }, []);
       const loadColls = useCallback(async () => {
         try {
           const c = await invokeTauri('kb_collection_list') || [];
@@ -1032,7 +1093,12 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         // after the job finished away from the panel (this path also runs on
         // sub switches). Skip the display mirror while pending; the pin's
         // hand-back tick re-establishes the global display afterwards.
-        if (!receiptPending) {
+        // Round-17 review P2: receiptPending is captured at creation time —
+        // an invocation that started before the receipt landed still sees
+        // false here after its awaits settle. Ownership must therefore be
+        // re-checked at the point of applying against unreadNoticeRef, which
+        // always carries the current pending-receipt state.
+        if (!receiptPending && unreadNoticeRef.current == null) {
           try { replaceIndexState(await invokeTauri('kb_index_status')); } catch { /* silently degrade */ }
         }
       }, [replaceIndexState, receiptPending]);
@@ -1144,10 +1210,25 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       // until the panel can actually display it — the hand-back would
       // otherwise override it with A before it was ever shown (round-6
       // review P2).
-      const [pinnedJobId, setPinnedJobId] = useState(null);
-      const pinnedReturningRef = useRef(false);
+      // Round-17 review P2: after a full unmount (main navigation) a held
+      // receipt survives in kbUnreadReceipts and the newest started job id
+      // survives in kbLastStartedJobId; re-pin on mount so the existing
+      // hold/hand-back poll machinery drives the display and the post-display
+      // completion refresh exactly as it does in-session. The newest started
+      // job wins the pin (an older unread receipt keeps displaying via
+      // unreadNotice even while a newer import owns the progress panel); the
+      // returning hold applies only when the pin IS the receipt's job.
+      const [pinnedJobId, setPinnedJobId] = useState(() => kbLastStartedJobId || (unreadNotice ? unreadNotice.jobId : null));
+      const pinnedReturningRef = useRef(pinnedJobId != null && unreadNotice != null && unreadNotice.jobId === pinnedJobId);
       const pinImportJob = useCallback((jobId) => {
+        // Round-17 review P2: a previous job's terminal receipt may still be
+        // unread here (held in kbUnreadReceipts while the user was on the
+        // Files sub-tab or away from the view entirely). Starting another
+        // import must NOT discard it: the resets below clear only the
+        // pinned-progress machinery — the receipt stays in the store and the
+        // unread-notice effect displays (then clears) it independently.
         if (!jobId) return;
+        kbLastStartedJobId = jobId;
         pinnedReturningRef.current = false;
         setReceiptPending(false);
         setPinnedJobId(jobId);
@@ -1169,6 +1250,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               pinnedReturningRef.current = false;
               setReceiptPending(false);
               setPinnedJobId(null);
+              if (kbLastStartedJobId === pinnedId) kbLastStartedJobId = null;
               return;
             }
             if (s.jobId && s.jobId !== pinnedId) {
@@ -1181,6 +1263,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               pinnedReturningRef.current = false;
               setReceiptPending(false);
               setPinnedJobId(null);
+              if (kbLastStartedJobId === pinnedId) kbLastStartedJobId = null;
               return;
             }
             replaceIndexState(s);
@@ -1191,6 +1274,15 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               // tick, a review-P2 regression); the completion refresh moves to
               // the hand-back tick, by which time the receipt has been fully
               // displayed for one tick.
+              // Round-17 review P2: the receipt also moves into the
+              // unread-receipt store now, so it survives a full unmount and a
+              // pinImportJob reset that happen before the notice could render
+              // it; the store entry is dropped only on actual display (the
+              // hand-back tick below or the unread-notice effect).
+              kbUnreadReceipts.set(pinnedId, s);
+              const merged = mergedUnreadReceipt();
+              unreadNoticeRef.current = merged ? merged.jobId : null;
+              setUnreadNotice(merged);
               pinnedReturningRef.current = true;
               setReceiptPending(true);
             }
@@ -1210,7 +1302,14 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           const s = await invokeTauri('kb_index_status'); replaceIndexState(s);
           if (pinnedId) {
             // Hand-back tick: the global state takes over the display, and the
-            // poll gate resets as the pin is cleared.
+            // poll gate resets as the pin is cleared. This tick runs only when
+            // the notice's mount condition holds, so a still-unread receipt
+            // has now been actually displayed — drop it from the store, and
+            // drop the last-started marker with it so a later remount cannot
+            // re-pin an already-consumed job (round-17 review P2: cleared on
+            // display, never before).
+            if (unreadNoticeRef.current != null) clearUnreadReceipts();
+            if (kbLastStartedJobId === pinnedId) kbLastStartedJobId = null;
             pinnedReturningRef.current = false;
             setReceiptPending(false);
             setPinnedJobId(null);
@@ -1233,6 +1332,21 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           }
         } catch { /* silently degrade */ }
       }, 1000, indexing);
+
+      // Round-17 review P2: drop an unread receipt only after the skipped-files
+      // notice has actually rendered it for one visible tick. This covers the
+      // receipts whose pinned job is gone (another import re-pinned the poll,
+      // or the receipt outlived the pin across a remount), so no store entry
+      // can linger holding the notice open forever; the pinned hand-back path
+      // clears the same store, and whichever runs first wins (both idempotent).
+      useEffect(() => {
+        if (!unreadNotice || !(sub === 'kb' && modelUsable)) return;
+        const jobId = unreadNotice.jobId;
+        const timer = setTimeout(() => {
+          if (unreadNoticeRef.current === jobId) clearUnreadReceipts();
+        }, 1000);
+        return () => clearTimeout(timer);
+      }, [unreadNotice, sub, modelUsable, clearUnreadReceipts]);
 
       const resumeImport = async () => {
         if (!idx || !idx.jobId || failedFilesLoading) return;
@@ -1892,20 +2006,28 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                     invisible on a finished job. Standalone from the job panel
                     below: that panel hides once running/resumable/failed are
                     all cleared, which is exactly the finished-refusal shape. */}
-                {idx && Array.isArray(idx.skippedFiles) && idx.skippedFiles.length > 0 && (
-                  <div data-testid="kb-import-skipped-files" role="status" className="mb-3 rounded-xl border border-[#96600F]/30 bg-[#96600F]/10 px-4 py-3 text-[12px] text-[#96600F] dark:text-[#eab66f]">
-                    <div className="font-semibold">{t.kbSkippedFiles}</div>
-                    {idx.skippedFiles.map((file) => (
-                      <div key={file.itemId} className="mt-0.5">
-                        <span className="truncate font-medium" title={file.path}>{file.name}</span>
-                        <span className="ml-1" title={file.error}>{file.error}</span>
-                      </div>
-                    ))}
-                    {typeof idx.skippedFilesMore === 'number' && idx.skippedFilesMore > 0 && (
-                      <div className="mt-0.5">{t.kbImportPartialMore.replace('{count}', () => String(idx.skippedFilesMore))}</div>
-                    )}
-                  </div>
-                )}
+                {/* Round-17 review P2: an unread receipt displays even while
+                    idx carries a newer import's pinned progress (the receipt
+                    no longer rides the transient display state, so starting
+                    another import cannot consume it). */}
+                {(() => {
+                  const receiptSource = unreadNotice || idx;
+                  if (!receiptSource || !Array.isArray(receiptSource.skippedFiles) || receiptSource.skippedFiles.length === 0) return null;
+                  return (
+                    <div data-testid="kb-import-skipped-files" role="status" className="mb-3 rounded-xl border border-[#96600F]/30 bg-[#96600F]/10 px-4 py-3 text-[12px] text-[#96600F] dark:text-[#eab66f]">
+                      <div className="font-semibold">{t.kbSkippedFiles}</div>
+                      {receiptSource.skippedFiles.map((file) => (
+                        <div key={file.itemId} className="mt-0.5">
+                          <span className="truncate font-medium" title={file.path}>{file.name}</span>
+                          <span className="ml-1" title={file.error}>{file.error}</span>
+                        </div>
+                      ))}
+                      {typeof receiptSource.skippedFilesMore === 'number' && receiptSource.skippedFilesMore > 0 && (
+                        <div className="mt-0.5">{t.kbImportPartialMore.replace('{count}', () => String(receiptSource.skippedFilesMore))}</div>
+                      )}
+                    </div>
+                  );
+                })()}
                 {idx && (idx.running || idx.resumable || idx.failed > 0 || idx.skippedByExcluder > 0) && (
                   <div className={`mb-5 rounded-2xl border p-4 border-[#dfe3ee] bg-[#f8f9fd] dark:border-white/10 dark:bg-white/[0.04]`}>
                     <div className="flex flex-wrap items-start justify-between gap-3">
