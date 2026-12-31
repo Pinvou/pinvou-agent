@@ -606,6 +606,32 @@ fingerprints=(
   "APP|scheduled EngineCumulative accounting variant         |pinvou3-app/src-tauri/src/features/sessions/scheduled.rs|EngineCumulative {"
   "APP|shared scheduled lifetime-total encoding              |pinvou3-app/src-tauri/src/features/sessions/retention.rs|fn scheduled_lifetime_total(base_total_tokens: u64, engine_total_tokens: u64) -> u64"
   "APP|scheduled token-accounting contract regression       |pinvou3-app/src-tauri/src/features/sessions/tests.rs|fn scheduled_engine_token_accounting_preserves_persisted_totals_across_restarts"
+
+  # 2026-12-07 batch (2026-12-27 re-pin to the published face): CodeWhale #183
+  # registers the DeepSeek strict schema shaping face as fork-retained
+  # (docs/fork-modifications.md, "CodeWhale #183" section). This group was
+  # first pinned against the review head `604db98ed3` (25 entries: pair
+  # judge, coverage arms, round-43 pins, ...). The published #183 is the
+  # squash `c895b52d80bb` (merged into `pinvou3-clean` on 2026-12-23) and
+  # landed a drastically reduced face: none of those artifacts exist there —
+  # each was checked at the register head `feda3212085` (pins from earlier
+  # batches such as `forkguard_xai_root_union_*` excluded) — so the original
+  # 25 fingerprints stayed permanently red, and the
+  # run_pinned_strict_pattern_tests by-name runner was withdrawn with them
+  # (its 16 pinned names are likewise all absent). This group now pins
+  # anchors that really exist on the published face, each verified hit at
+  # the consumed head (source hit, raw-fetch check): a rename or deletion
+  # turns red immediately. The published face's behavioral regressions are
+  # not forkguard_-named, so the Layer 2 `forkguard_` filter does not select
+  # them; their existence is carried by the `mod strict_core_allowlist_tests`
+  # pin.
+  "T2|strict 闭集白名单 builder（发布面 #183）   |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn build_strict_tool_schema("
+  "T2|strict 九工具墙 STRICT_UNUSABLE_TOOLS      |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|const STRICT_UNUSABLE_TOOLS: &[&str] = &["
+  "T2|strict 五值 format 白名单                  |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|const STRICT_STRING_FORMATS: &[&str] = &["
+  "T2|strict 结果式白名单套件模块                |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|mod strict_core_allowlist_tests {"
+  "T2|strict all-or-nothing 原子回退回归         |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn strict_refusal_is_atomic_and_unusable_name_wall_preserves_schema"
+  "T2|strict ref 一跳解析完整性回归              |CodeWhale/crates/tui/src/tools/schema_sanitize.rs|fn strict_defs_rename_ref_integrity_and_recursive_refs"
+  "T2|DeepSeek canonical beta 激活门             |CodeWhale/crates/tui/src/client.rs|pub(crate) fn deepseek_strict_tools_route_ok(&self, flag: bool) -> bool"
 )
 
 for fp in "${fingerprints[@]}"; do
@@ -715,6 +741,16 @@ run_pinned_session_reader_tests() {
   done
 }
 run_pinned_session_reader_tests || fail=1
+
+# (2026-12-27 correction) run_pinned_strict_pattern_tests was withdrawn: its
+# 16 by-name pins were all verified against the never-published review head
+# `604db98ed3`, and none of them exist on the published #183 (squash
+# `c895b52d80bb`, contained in the consumed head `feda3212085`), so the
+# runner was dropped in the re-pin to the published reduced face. The check
+# itself was effective: it required the "1 passed" marker in each run's
+# output and returned 1 with a loud "did not run" error when the marker was
+# absent, so a missing name could never pass silently. The published-face
+# fingerprints are the 2026-12-27 re-pin group above.
 
 echo
 bold "── 第 3 层：pinvou3-app forkguard 回归 ──"

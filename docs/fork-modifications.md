@@ -345,6 +345,7 @@
 | Commit | 主题 | 说明 |
 |---|---|---|
 | `42a4a9833` | 限制审计 | fork 限制行为全量审计批次（squash `841fe98f` + 评审修复波，分支已 rebase 到 `pinvou3-clean` `687358f7e` 之上——#156 的 1.100 lint 适配与 #157 的 session-reader 只读分类保持为祖先）：放宽误伤真实使用的上限（MAX_SESSIONS 50→1000 且 archived 豁免清理改为只对非 archived 计数、宪法子句 280→2000 带幂等截断标记、routed-usage 64→2048 且分批持久化（16 条/批，批次仅在写盘落地后清除）、ACP 轮次 50→200、路由分类器超时 4s→15s、sandbox 钳制 600s→4h、cloud prompt 4k→64k 带标记、PR title/body 96/6000→200/60000、restored 拓扑 24→64 带省略注记、cargo-test/verifier 输出改保尾部、grep 120s/250、web 搜索 25/10、write 256KiB、file_search 1000、lsp lint 路径 16→64、finance 错误摘录 120→600、子代理证据 clip 改保头 2500+尾 1500 带截断标记、终端窗口 32KiB 且 prune_output 保真实尾部、dev-server 600s、pdftotext 300s、git 输出 100k、github 摘录阈值 32KB/64KB、fleet 证据 10MB、digest 1024、display_name 钳制不拒绝、插件安装 64MB、/workflow 8000、voice 录音 60s）；补齐缺失的活性边界（git/gh 子进程 120s/60s 且 git_history 共享 git 工具的有界 runner、hooks unix-socket emit 5s、录音管道 2s 空闲超时与 10s 启动宽限、gist（/share）300s、/update 15min、remote_env git 5s、config_bundles 120s、secrets 读/写两侧 16MiB、SKILL.md 发现读取 512KiB 与 audit 上限一致+符号链接拒绝）；删除死限制（TOOL_ACTIVATION_CACHE_MAX_* 的越界文案机制——sentinel-disabled 强制执行代码保留、cfg(test)-only WALK_DEPTH、config.example.toml 30s 陈旧注释、max_subagents=10 示例注释化）；扩展侧 vscode 10s/列表 50、verifiers harness 1800s fail-closed、computer-use exec 截断标记（UTF-8 字节真实计数）、facts-drift 200；修复波另含：retention 扫描移出 lifecycle-edit 保存路径（save 路径 janitor 以 60s 最小间隔节流）、零位截断标记按纯文本解析、删除过时的 grep/file_search 预算镜像注记、forge 上界钉改 const-assert；技能文档补续跑指引。父仓同批更新 T2 指纹（write 上限：随 CodeWhale#154 消费，钉面现行 256 KiB——`WRITE_FILE_MAX_CONTENT_BYTES`，见 §0 的 2026-12-10 批次与 guard 指纹）、会话/定时保留 500、检查点与回退备份 20→100、记忆 pending/organize 20→200 与 timed TTL 钳制 90→3650 天（字面量钉）、产物读取 50MiB 有界、archive ingest 50→200、review 与 voice 上限、CLI voice 裁剪披露、知识库 offset 分页与 skippedByExcluder 披露、vite 启动字节门曾随各轮 rebase 重测上调（492k→495k→496k→498k，web 129k 不变）；r17 评审裁定撤除——main 的 #912（2026-11-24）已删除同一机制并以测量-重构制替代每 PR 上调仪式，两文件已回到 main 的 #912 后形态（字节一致）、提交主题 72 字符（#154）；round-5 修复波（#154 评审 r5）：搜索超时改用 walk 本地 child token（不再取消共享 per-turn token 毒化整轮）、结算快照在 settles 之后同一 mutation 锁内重建（in-gap staged usage 存活）、PR 正文 summary 轴预算化（receipts 永不被截断）、updater drain 16MiB 捕获上限、remote_env 钻取测试重现真实 grandchild 场景并记录线程/fd 保留权衡、voice Disconnected 退出 kill + tick-cap 前置、证据 clip 不再物化整块、hooks emit 失败 debug 日志、dispatch show prompt 行有界、字面量钉（digest 1024/lint 64/github 32k+64k/宪法 12-13 位边界/secrets 读取侧 16MiB）、会话 save split 文档守卫；round-5 声称的消息改写（DCO 身份一致 + 描述 ≤50 字符）经 round-6 复核证实未落地——12 个提交保留非规范作者身份（`asto` ×11、`users.noreply.github.com` ×1）、20 个主题超 50 字符；全部签署与邮箱一致、仓 DCO 门通过，已在 #154 正文披露修正而不改写历史（避免搅动各节引用的 SHA），最终树字节同一 `03ca781265`；round-6 修复波（#154 评审 r6）：监控失败结算路径 `settle_claimed_turn_failure` 改在 settles 之后同一 mutation 锁内重建快照并保存（round-5 只修了 happy path 的同形缺口——失败路上 detached-child lease 维持注册的 sink 在间隙内投递的 staged usage 曾被陈旧快照写回加 stage 清除静默抹除，且 sink 返回 true 无 journal 兜底）+ 确定性 wiring 测试（在 item-failure emit 内经 event_emit 锁停驻、持 lease 经生产投递路径注入、旧序实证红/新序绿，钉存活/空 stage/无 journal 侧）、PR 正文 summary 截断标记仅在真截断时附加（原无条件附加使每条短摘要谎报截断）、`remove_turn` 经 `turn_mutation` 与 staged append 串行化（堵 append 慢路径载入-插入窗口的幽灵 stage 条目）、computer-use exec 原始块拼接单次解码且截断丢弃尾部不完整序列（不再在管道块接缝与切断处伪造替换符；CJK 测试钉精确保留前缀 33 字符/99 字节）、宪法 12 位天花板钉武装化（恰满上限的正文使 `<=`→`<` 变异可杀）、`save_session` 文档写明保留扫描副作用与 lifecycle 编辑必须走 `save_session_edit`；round-7 修复波（#154 评审 r7）：五个 stdout-as-result git 工具点位（git_status/git_diff/git_log/git_show/git_blame）把 drain_truncated OR 进 truncated 元数据（drain 截断的输出不再被报告为完整）、computer-use exec 的错误事件诊断移出捕获上限（超限 stderr 下 spawn 错误仍可见）、verifiers harness 补挂起预检钉（版本检查/安装两个 fail-closed 路径）、exec 捕获补块拆分 join 钉（单次解码契约）、四处过时边界注释修正 |
+| `c895b52d80bb`（#183 实际发布 squash，2026-12-23 合入 `pinvou3-clean`；消费头 `feda3212085` 所含） | T2/T11 | DeepSeek strict schema 整形收敛到已文档化子集（发布面）：closed-allowlist strict builder `build_strict_tool_schema`（`additionalProperties: false` + 排序全量 `required`，递归前剥离非必需属性并以有界中性化 note 披露，不跑通用 sanitize、不制造 `nullable`）、字符串 `const`→单元素 `enum`、数值 `enum`/`boolean const` 拒绝与数值 `default` 按 server 字段型收口、双含界共存、五值 `format` 白名单 `STRICT_STRING_FORMATS`、每条 `$ref` 一跳解析到具体非 `$ref` 定义（裸 `$ref` `$def` 环失败关闭）、九工具墙 `STRICT_UNUSABLE_TOOLS`（`bash`/`read`/`read_media`/`todo_write` 等运行时契约消费可选参数或发出自导向续跑指令的工具不入 strict）、`strict_tool_mode` 仅在 DeepSeek/DeepseekCN ChatCompletions 且 canonical `https://api.deepseek.com/beta`（无 path suffix）激活（`deepseek_strict_tools_route_ok` 读绑定 client 的 transport facts）、请求级 all-or-nothing 提交（任一活动工具拒绝/墙内/声明 `strict: false` 即整组不整形、不下发 wire `strict`）。**登记订正（2026-12-27）**：本行早先钉在从未发布的评审头 `604db98ed3`（宽面：配对判官 `schema_pair_satisfiable`、xAI 缺陷遍历三上限、strict gate memo、canonicalizer 前缀缓存修复、`strict_fixwave_r43_coverage` 模块 4 条 `forkguard_*` 覆盖率臂钉、16 条 round-43 结果式钉）；实际发布的 #183 是大幅缩减面，上述宽面产物均不在发布面内（在登记头 `feda3212085` 逐条核对全部不存在），相应 25 条 T2 指纹组与 `run_pinned_strict_pattern_tests` 按名运行块已撤销，guard 改钉发布面 7 条（每条在消费头逐条核对命中），详见「CodeWhale #183」节。**上游义务未关闭**：§2 判定表第 3 行（所有 CodeWhale embedder 都受益 → 从最新 upstream main 提上游 PR）仍适用于发布面闭集 builder 与工具墙的通用半边，详见「CodeWhale #183」节与 §12 减量顺序第 1 条 |
 | `cc2adf8ef` | T2 修复 | 工具 schema 收口（即 `builtin-toolset-contract.md` 的 T11 主题）：Moonshot 工具 schema 按已发布 MFJS 文档精确重写——advisory 关键字剥离（`strip_mfjs_advisory_keywords`）、空 items 修复（`remove_empty_mfjs_items_schemas`）、scalar const→enum 转换（string/number/integer 含类型推断；bool/null/object/array 仍失败关闭）、预算对齐 walle conf.go 默认值（anyOf 10→500 等），嵌套多分支 allOf 保持失败关闭（`UnsupportedNestedAllOf`）；pptx schema fixture 与 engine 测试随附。父仓同 PR 完成 close-out re-pin：guard 登记头/census、镜像与单元测试注记、gitlink 钉一并翻转至已发布面；[Pinvou/CodeWhale#147](https://github.com/Pinvou/CodeWhale/pull/147)（DeepSeek 面）上游已关闭未合并，不在本镜像范围 ([Pinvou/CodeWhale#143](https://github.com/Pinvou/CodeWhale/pull/143)) |
 | `e14f25733` | T2 修复 | Anthropic 输入 schema 原样下发（verbatim），Anthropic wire 不再经 Moonshot 面改写；provider 面收尾之一 ([Pinvou/CodeWhale#146](https://github.com/Pinvou/CodeWhale/pull/146)) |
 | `d39ebb862` | deps | rusqlite 0.43.0（soundness fixes 线；rust-version 1.89 地板同步）；父仓同 PR 抬 `pinvou3-app/src-tauri` 工作区的 `pinvou-knowledge` 声明并重锁（bundled libsqlite3-sys 带 links 键，双 major 不能共存）([Pinvou/CodeWhale#170](https://github.com/Pinvou/CodeWhale/pull/170)) |
@@ -647,6 +648,40 @@
 8. 父仓先迁移到明确 re-export API，再分批收窄当前 18 个 `pub mod` 兼容 facade。
 9. 上游提供完整 static-composer/explicit-skills-root 契约后删除 T3 patch。
 10. 每次上游 release 重新核对已吸收项，不保留兼容壳。
+
+### 2026-12-07 追加（2026-12-27 订正至发布面）：CodeWhale #183 的单文件软上限保留记录
+
+`crates/tui/src/tools/schema_sanitize.rs` 在实际发布的 #183（squash `c895b52d80bb`，
+2026-12-23 合入 `pinvou3-clean`）上为 20,338 行（#183 父提交 `189193a7fe` 上 18,532 行），
+本面对该文件 +2,226 / −420（净 +1,806 行）；PR 整体 18 个文件 +3,290 / −751，
+仍远超 §1.2 的单文件 fork-distinct 改动 200 行软上限。
+按 §1.2「超过不是自动拒绝，但必须记录保留原因和减量顺序」登记如下。
+（订正：本记录早先按从未发布的评审头 `604db98ed3` 测算——53,242 行、40 个文件
++50,333 / −14,010；该头从未进入 `pinvou3-clean`，相关数字随之作废。）
+
+保留原因（§1.1 第 5 档）：
+
+1. 整形必须与底座的请求提交原子完成：发布面的 all-or-nothing 提交要遍历整个活动工具集
+   （任一活动工具拒绝、落在 `STRICT_UNUSABLE_TOOLS` 墙内或声明 `strict: false` 即整组
+   不整形、不下发 wire `strict`），激活门 `deepseek_strict_tools_route_ok` 读绑定 client
+   的 transport facts（子代理重绑其他协议即不再整形）；拆到 app/Skill/MCP 会形成第二套
+   状态源，提交语义无法跨层一致。
+2. 失败关闭的方向必须在底座内生效：「闭集白名单之外的形状不 ship `strict: true`」是
+   逐工具 fail-closed 判定，app 层只能看到结果、无法在判定中途收口。
+3. 本面与已登记的 T11 Moonshot 面（#143）共用同一份 `schema_sanitize.rs`；拆成独立文件
+   会把同一 provider-schema 引擎切成两份可漂移的副本。
+
+减量顺序（按此顺序执行，不并行）：
+
+1. **上游化通用半边**：`strict_tool_mode_for_route` 路线门（DeepSeek canonical `/beta`
+   路由判定，fork 收口）之外的通用整形遍历（`build_strict_tool_schema` 闭集 builder 与
+   工具墙），按 §5 从最新 `upstream/main` 建净分支、一项通用语义一个 PR
+   提交 `Hmbown/CodeWhale`；提交前按 §5 扫描 `pinvou|qwen|vllm|gb10` 并清除私有 fixture 注释。
+   本 PR 未执行此步，因此 §2 第 3 行的上游义务**仍然开放**。
+2. 上游吸收后删除 fork 侧重复实现，仅保留 Pinvou 私有语义（若有）。
+3. 把 `schema_sanitize.rs` 按面（strict / xAI / Kimi / canonicalize）切成独立模块，
+   使单文件软上限重新可评估；本 PR 未做（属结构重构，不与行为修复同批）。
+4. 每次上游 release 复核已吸收项。
 
 ### 有意分歧登记
 
@@ -1066,3 +1101,91 @@ Official 的骨架拆分 composer、受限 AGENTS.md 注入链、无人值守 sh
 Rust 行为按 Official 现状手工落位：`tool_policy::PINVOU3_ALWAYS_LOADED_TOOLS` 增加 `mcp_pinvou3_present_artifact`（deny 仍优先；code 模式由 `SessionPolicy::unavailable_tools` 隐藏，不扩权）；`engine.rs` 的 `SCHEDULED_TURN_REMINDER` 换为三行无人值守契约（目标不改写、授权范围内直接推进且不发起等待用户确认的操作、缺条件或授权时如实报告阻塞后结束本轮），`unattended_disallowed_tools` 与对应 shield 测试增加 `request_user_input`（保留 Official 既有 MESSAGING/registry 条目）；`session_policy.rs` 的 `PLAN_REMINDER` 换为 todo_write 提交方案步骤契约并补三处文案断言；`bridge.rs` 在 project rules 注入后、execution root 已绑定时追加 `pinvou3:project-rule-scopes` inline 注入（已加载规则按来源路径作用域生效 + 附加根与更深层规则按需发现的 caveat，中英双语），新增 `project_rules_keep_additional_roots_for_on_demand_discovery` 并按来源改写 symlink/多根断言；`runtime_bundle/platform/mod.rs` 的 `MODE_EXECUTE_MD` 改为跟随本轮 `<turn_meta>` 权限/沙箱姿态、拒绝后仅在授权或运行时条件实际变化时重议且不换通道绕过，`MEMORY_SECTION_MD`/`MEMORY_OFF_NOTICE_MD` 改为「未取得保存结果前不断言已持久保存」，composer/canonical 测试随新语义改写（骨架占位顺序含「验证与交付」节、code 模式不再携带 auto-approval 宿主注、canonical 断言按新骨架）。
 
 行为回归：`artifact_delivery_is_loaded_without_widening_code_mode_tools`、`unattended_turn_denies_scheduled_task_write_family`（含 `request_user_input`）、`plan_reminder_is_same_text_for_both_modes_for_now`、`project_rules_keep_additional_roots_for_on_demand_discovery`、`code_session_project_rules_rejects_symlinked_agents_md`（含附加根不注入）、`shared_skeleton_keeps_mode_placeholder_rows_in_place`、`code_instructions_preserve_core_permissions_without_a_host_override`、`mode_execute_defers_to_read_only_turn_reminders`、`work_instructions_use_canonical_tools_without_hidden_bash_surface`、`work_instructions_include_browser_capability_section`。fork-guard 指纹层新增 10 条 T3（钉 CodeWhale 字符串，gitlink `f1eb10ef` 已含全部目标串）与 8 条 APP 指纹；来源的「Registry start preserves bounded fallback」needle Official 已有等价登记，未重复添加。不修改底座 gitlink 或底座行为。bundle 版本处置：instructions 四文件受 `BUNDLE_INSTRUCTIONS_HASH` 覆盖，`BUNDLE_VERSION` 哈希位随内容自动变化，已装机启动即整包刷新；`present_artifact_server.py` 与内置技能内容不参与哈希，但前者每次启动按 `write_if_changed` 内容比对重写（同 0.35 登记），后者随本次版本变化一并刷新，故不 bump 语义版本槽位（与来源 PR 及 mod.rs 版本登记惯例一致）。
+## CodeWhale #183 fork-retained face: DeepSeek strict schema shaping（2026-12-07 登记；2026-12-27 订正至发布面）
+
+本节登记 CodeWhale PR #183（`feat(tui): hold DeepSeek strict shaping to the documented subset`）
+**实际发布**的 squash `c895b52d80bb7ef30a077b5791094a024e0fc9e7`（2026-12-23 合入
+`pinvou3-clean`，父仓经 2026-12-24 消费批的 gitlink `feda3212085` 吸收）。
+PR 本身只改 CodeWhale 子模块；按 docs/fork-policy.md §6，gitlink 抬升、fork 文档、guard 与
+升级报告都在父仓侧，因此本节与 `scripts/fork-guard.sh` 的指纹更新与子模块合入同批落地。
+
+### 发布面与登记面的关系（如实订正）
+
+本节早先登记的 #183 是评审头 `604db98ed3` 上的**宽面**；该头从未进入 `pinvou3-clean`。
+实际发布的 #183 是**大幅缩减面**：宽面的以下产物均不在发布面内——在登记头 `feda3212085`
+逐条核对全部不存在（任何可消费头亦无）——因此**不在本登记范围**：
+
+- 配对可满足性判官 `schema_pair_satisfiable`（`STRICT_PAIR_JUDGE_MAX_DEPTH` /
+  `STRICT_PAIR_JUDGE_CALL_BUDGET` 双重有界、`$ref` 链解析、预算耗尽失败关闭）与
+  顶层字符串域不可判拒绝（`pair_sides_carry_unjudgeable_string_domains`）；
+- `strict_fixwave_r43_coverage` 模块及其 4 条 `forkguard_*` 覆盖率臂钉；
+- 16 条 round-43 结果式钉（wrapper 见证、悬空 `$recursiveRef`、ipv4/ipv6 判官、
+  配对判官预算等）及按名执行它们的 `run_pinned_strict_pattern_tests`（随本订正一并撤销）；
+- xAI union 缺陷遍历三上限（`XAI_DEFECT_BRANCH_CAP` / `XAI_DEFECT_PAIR_PROOF_CAP` /
+  `XAI_REHEARSAL_MAX_SCHEMA_BYTES`）与 strict gate 判定 memo（SipHash 键、
+  `STRICT_GATE_MEMO_MAX_ENTRIES`）；
+- `schema_sanitize/tests/schema_sanitize_forkguard.rs`（7 条 `forkguard_*` 钉）与
+  `restored_base_pins.rs`；
+- `schema_canonicalize.rs` 三处前缀缓存字节稳定性修复（发布 #183 未触碰该文件）。
+
+guard 侧随之订正：原 25 条 T2 指纹组改钉发布面 7 条（每条在消费头逐条核对命中），
+`run_pinned_strict_pattern_tests` 撤销。若宽面后续另行落地，届时按当批重新登记。
+
+### 处置变更：DeepSeek 面由「上游开放」改为 fork-retained
+
+§3 表与「CodeWhale baseline follow」两处原本记载「#147（DeepSeek 面）仍上游开放，不在本
+镜像范围」。#183 把该面落在 fork 内，处置因此变更。**这不是对 §2 判定表第 3 行的否决**：
+docs/fork-policy.md §2 仍把「所有 CodeWhale embedder 都受益」路由到「从最新 upstream main
+提上游 PR」，发布面闭集 builder 与工具墙的通用半边**仍然欠一个上游 PR**（见 §12 减量顺序
+第 1 条）。登记在此的理由是 §1.1 第 5 档与 §12 的保留记录，而不是判定该面不可上游化。
+
+### 保留内容（fork-distinct，按发布头 `c895b52d80bb` 实测并与消费头 `feda3212085` 同文件核对：所列 7 个文件中 6 个逐字节一致；`client.rs` 登记的激活门 `deepseek_strict_tools_route_ok` 两侧原文一致，但整文件内容不同——后续消费批在该文件无关的 rustls 测试助手行有 ring→aws_lc_rs 改动 17+/17−，指纹以消费头命中为准）
+
+- `crates/tui/src/tools/schema_sanitize.rs`：closed-allowlist strict builder
+  `build_strict_tool_schema`（`additionalProperties: false` + 排序全量 `required`，
+  递归前剥离非必需属性并以有界中性化 note 披露，不跑通用 sanitize、不制造 `nullable`）；
+  字符串 `const`→单元素 `enum`，数值 `enum` 与 `boolean const`/`enum` 拒绝，数值
+  `default` 仅在对 server 字段型合法时保留，双含界共存，五值 `format` 白名单
+  `STRICT_STRING_FORMATS`（email/hostname/ipv4/ipv6/uuid）；每条 `$ref` 一跳解析到
+  具体非 `$ref` 定义，裸 `$ref` `$def` 环失败关闭；九工具墙 `STRICT_UNUSABLE_TOOLS`
+  （`bash`、`read`、`read_media`、`todo_write` 等运行时契约消费可选参数或发出自导向
+  续跑指令的工具不入 strict）；全值深度上限 `STRICT_MAX_VALUE_DEPTH`=256。
+- `crates/tui/src/client.rs` / `crates/tui/src/config.rs`：`strict_tool_mode` 仅在
+  DeepSeek/DeepseekCN ChatCompletions 且 canonical `https://api.deepseek.com/beta`
+  （无 path suffix）激活——`strict_tool_mode_for_route` 扩为五参判定，client 侧
+  `deepseek_strict_tools_route_ok` 读绑定 client 的 transport facts，子代理重绑其他
+  协议或 base URL 即不再整形。
+- `crates/tui/src/client/chat.rs` / `crates/tui/src/core/engine.rs` /
+  `crates/tui/src/core/engine/turn_loop.rs` / `crates/tui/src/core/engine/tool_catalog.rs`：
+  请求级 all-or-nothing 提交——任一活动工具拒绝、墙内或声明 `strict: false` 时整组回退
+  不整形、不下发 wire `strict`（避免 mixed strict set 的 HTTP 400）；`tool_choice`
+  对齐在 thinking 启用时省略 `required` 与具名 choice
+  （`should_send_tool_choice_for_chat`），显式 `none` 照常下发；未收窄的 parent/child
+  目录走不整形回退并发往普通 `/v1/chat/completions`；收窄 `allowed_tools` 越过墙并
+  排除 `strict: false` 工具后才在合格活动工具上提交 strict。
+
+### guard 接线（按消费头实测）
+
+- **亚秒级指纹层**：7 条 T2 指纹（6 条钉 `schema_sanitize.rs`：builder、工具墙、format
+  白名单、`strict_core_allowlist_tests` 套件模块、all-or-nothing 原子回退回归、`$ref`
+  一跳完整性回归；1 条钉 `client.rs` 的 `deepseek_strict_tools_route_ok` 激活门）——
+  改名或删除立即响红。
+- **第 2 层执行面（如实登记已知差距）**：发布面的行为回归（本面在 `schema_sanitize.rs`
+  新增 24 条 `#[test]`，全部不以 `forkguard_` 命名）不被第 2 层
+  `cargo test ... forkguard_` 过滤器选取；原按名执行块随宽面撤销一并移除，其执行覆盖
+  与 #148 todo 钉曾登记的形态相同，属登记上限内的已知差距——如需恢复执行钉，必须以
+  发布面真实测试名按「1 passed」纪律重建，不得沿用宽面钉名。
+
+**登记订正记录**：本节早先版本的「关键测试与 guard 接线（按落地头实测）」「round-43 评审
+修复波次（`1734a69f52`）」「覆盖率臂单一共同见证（`604db98ed3`）」三小节登记的都是评审头
+`604db98ed3` 的产物（`schema_sanitize/tests/schema_sanitize_forkguard.rs` 7 条
+`forkguard_*` 钉、`restored_base_pins.rs`、`strict_fixwave_r43_coverage` 模块、16 条按名
+钉、覆盖率臂共同见证及其可用性代价权衡），已随发布面订正整体撤销；guard 指纹组与按名
+运行块的撤销记录见上方订正小节与 `scripts/fork-guard.sh` 内 2026-12-27 批次注释。
+
+### 上游义务（仍然开放）
+
+1. §2 判定表第 3 行仍适用：从最新 `upstream/main` 就发布面通用半边（闭集 builder 与
+   工具墙）提上游 PR（见 §12 减量顺序第 1 条）。
+2. 若评审期宽面（配对判官、覆盖率臂、round-43 钉、canonicalizer 修复等）后续另行落地，
+   按当批重新登记并重钉指纹。
