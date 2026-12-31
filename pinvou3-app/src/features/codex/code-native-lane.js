@@ -1705,12 +1705,36 @@ function sameLineageForSettledCheck(left, right) {
   return sameRecoveryReceiptIdentity(left, right);
 }
 
+// Whether a settled (non-waiting) prior item settles the lineage for an OPEN
+// waiting candidate. Attempt-aware, mirroring the shared rules the other two
+// layers already apply (round-8 A3): the analyzer reopens a cancelled/stopped
+// entry on a strictly newer attempt of an unblocked turn
+// (model-recovery.js applyReceiptState), the live upsert reopens the same
+// shape in place (model-recovery.js shouldSkipExistingUpsert —
+// "cancelled/stopped reopen on a strictly newer attempt"), and
+// recovered/interrupted are episode-final. Only a LAGGING disk waiting row
+// (attempt <= the settled prior's attempt, or attempts unknown so a reopen
+// cannot be proven) must stay suppressed. The candidate is always a
+// waitingForegroundEntries row (state 'waiting').
+function settledPriorSettlesWaitingRow(prior, receipt) {
+  if (prior.state === 'recovered' || prior.state === 'interrupted') return true;
+  const reopenable = prior.state === 'cancelled' || prior.state === 'stopped';
+  if (!reopenable) return true;
+  const priorAttempt = numberOrNull(prior.attempt);
+  const nextAttempt = numberOrNull(receipt.attempt);
+  const strictlyNewer = priorAttempt != null && nextAttempt != null && nextAttempt > priorAttempt;
+  return !strictlyNewer;
+}
+
 function hiddenPriorSettles(hiddenPrior, receipt, turnId, sliceIndex, allowOrdinalFallback) {
   return hiddenPrior.some(entry => {
     if (!sameLineageForSettledCheck(entry.item.modelRecovery, receipt)) return false;
-    if (entry.mappedItemTurn && turnId) return entry.mappedItemTurn === String(turnId);
-    if (entry.sliceIndex != null && sliceIndex != null) return entry.sliceIndex === sliceIndex;
-    return Boolean(allowOrdinalFallback && sliceIndex != null && entry.priorUserIndex === sliceIndex);
+    let inScope;
+    if (entry.mappedItemTurn && turnId) inScope = entry.mappedItemTurn === String(turnId);
+    else if (entry.sliceIndex != null && sliceIndex != null) inScope = entry.sliceIndex === sliceIndex;
+    else inScope = Boolean(allowOrdinalFallback && sliceIndex != null && entry.priorUserIndex === sliceIndex);
+    if (!inScope) return false;
+    return settledPriorSettlesWaitingRow(entry.item.modelRecovery, receipt);
   });
 }
 

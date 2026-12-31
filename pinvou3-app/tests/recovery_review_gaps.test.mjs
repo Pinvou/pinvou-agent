@@ -883,3 +883,74 @@ test('Review follow-up: agent_id 0 is a child in the native lane owning-turn sco
   assert.equal(lane.timeline.filter(event => event.event === 'model_recovery').length, 0,
     'child receipt with agent_id 0 stays off the foreground timeline');
 });
+
+// ── Round-8 A3: hiddenPriorSettles must be attempt-aware ────────────────────
+// The gate suppressed a persisted waiting candidate whenever ANY non-waiting
+// prior of the same lineage existed, never comparing attempts — so it also
+// suppressed a STRICTLY NEWER-attempt waiting row that the shared analyzer
+// (model-recovery.js:292-295) keeps open and the live upsert
+// (shouldSkipExistingUpsert:853-859) reopens in place. Mirror those exact
+// attempt semantics: cancelled/stopped settled priors only settle lagging
+// (<= attempt) rows; recovered/interrupted are episode-final and always
+// settle; unknown attempts cannot prove a reopen and stay suppressed.
+
+function hiddenPriorHydrationFixture(hiddenReceipt) {
+  const L = 1_000_000;
+  const lane = createNativeLane();
+  lane.items.push(
+    { id: 1, type: 'user', text: 'prompt one' },
+    {
+      id: 2, type: 'system', turnErrorNotice: true, legacyConversationOnly: true,
+      text: 'settled card copy',
+      recoveryTurnId: 'ui_t1',
+      modelRecovery: hiddenReceipt,
+    },
+  );
+  lane.timeline.push(
+    { turn_id: 'ui_t1', event: 'user_start', timestamp: L },
+    { turn_id: 'ui_t1', event: 'model_recovery', timestamp: L + 10, model_recovery: hiddenReceipt },
+  );
+  return { lane, L };
+}
+
+const fetchedNewerWaitingRow = L => ({
+  turn_id: 'turn_be_1', event: 'user_start', timestamp: L - 100,
+});
+
+test('A3 fix: a hidden cancelled attempt-1 prior no longer drops a strictly newer waiting row', () => {
+  const hidden = { operation_id: 'op-x', state: 'cancelled', attempt: 1, max_attempts: 5, next_retry_at_ms: null };
+  const { lane, L } = hiddenPriorHydrationFixture(hidden);
+  hydrateNativeLane(lane, { messages: [userMsg('prompt one')] }, [
+    fetchedNewerWaitingRow(L),
+    { turn_id: 'turn_be_1', event: 'model_recovery', timestamp: L + 20,
+      model_recovery: { operation_id: 'op-x', state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: L + 120_000 } },
+  ], { language: 'en', busy: true });
+  const cards = lane.items.filter(item => item?.modelRecovery?.operation_id === 'op-x');
+  assert.equal(cards.length, 1, `the attempt-2 waiting row of the cancelled lineage must materialize, got ${cards.length}`);
+  assert.equal(cards[0].modelRecovery.state, 'waiting', 'the materialized card carries the open wait');
+  assert.equal(cards[0].modelRecovery.attempt, 2, 'the materialized card carries the newer attempt');
+});
+
+test('A3 control: a hidden cancelled prior still settles an equal-attempt waiting row', () => {
+  const hidden = { operation_id: 'op-x', state: 'cancelled', attempt: 2, max_attempts: 5, next_retry_at_ms: null };
+  const { lane, L } = hiddenPriorHydrationFixture(hidden);
+  hydrateNativeLane(lane, { messages: [userMsg('prompt one')] }, [
+    fetchedNewerWaitingRow(L),
+    { turn_id: 'turn_be_1', event: 'model_recovery', timestamp: L + 20,
+      model_recovery: { operation_id: 'op-x', state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: L + 120_000 } },
+  ], { language: 'en', busy: true });
+  const cards = lane.items.filter(item => item?.modelRecovery?.operation_id === 'op-x');
+  assert.equal(cards.length, 0, 'an equal-attempt waiting row stays suppressed (cancelled needs a strictly newer attempt)');
+});
+
+test('A3 control: a hidden recovered prior stays final against a newer waiting row', () => {
+  const hidden = { operation_id: 'op-x', state: 'recovered', attempt: 1, max_attempts: 5, next_retry_at_ms: null };
+  const { lane, L } = hiddenPriorHydrationFixture(hidden);
+  hydrateNativeLane(lane, { messages: [userMsg('prompt one')] }, [
+    fetchedNewerWaitingRow(L),
+    { turn_id: 'turn_be_1', event: 'model_recovery', timestamp: L + 20,
+      model_recovery: { operation_id: 'op-x', state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: L + 120_000 } },
+  ], { language: 'en', busy: true });
+  const cards = lane.items.filter(item => item?.modelRecovery?.operation_id === 'op-x');
+  assert.equal(cards.length, 0, 'recovered/interrupted episodes never reopen on hydration');
+});
