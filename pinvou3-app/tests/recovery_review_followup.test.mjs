@@ -1950,6 +1950,13 @@ test('V-P1-4 CodexAcpView marks authority before rewind/undo backend mutation an
   const undoMark = source.lastIndexOf('markNativeLaneAuthoritativeReload', undoCall);
   assert.ok(undoCall > 0 && undoMark > 0 && undoMark < undoCall,
     'undo marks lane authoritative before invoking undo_last_rewind');
+  // Anchor presence first: the slice below is bounded by two source markers.
+  // If either marker is reworded, indexOf silently returns -1 and the slice
+  // degrades to a near-whole-file scan that could match almost anywhere.
+  assert.ok(source.includes('function guardedReload'),
+    'anchor "function guardedReload" must exist in CodexAcpView.jsx');
+  assert.ok(source.includes('// 打开回退确认弹窗'),
+    'anchor comment "// 打开回退确认弹窗" must exist in CodexAcpView.jsx');
   const guarded = source.slice(source.indexOf('function guardedReload'), source.indexOf('// 打开回退确认弹窗'));
   assert.match(guarded, /markNativeLaneAuthoritativeReload/,
     'guardedReload persists authority even when the immediate reload is skipped');
