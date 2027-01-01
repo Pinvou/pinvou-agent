@@ -2434,6 +2434,64 @@ try {
       'a stale empty-reasoning finalize inside the failed-pending window must not drop the persisted open wait');
   }
 
+  // ── r13 P3: a send armed before the loader starts must not keep
+  // liveChanged=true after its in-window rollback. startOptimisticActive was
+  // captured BEFORE the awaits and OR-ed unconditionally into liveChanged;
+  // when the send rejected mid-load, removeLocalUserMessage restored the
+  // epoch/turnSeq counters (to values the capture had already passed) and
+  // cleared the undo, yet the stale capture still forced liveChanged=true —
+  // with a quiet detector the conservative pending-failure busyOption
+  // flipped false and the persisted foreground wait was dropped. liveChanged
+  // now reads the POST-await undo state, and counters may only count as
+  // activity when they ADVANCED (a rollback restore can only lower them).
+  {
+    const rollbackLoad = rollback => new Promise(resolveCase => {
+      const lane = createNativeLane();
+      const optimisticId = appendLocalUserMessage(lane, 'r13 rollback q');
+      const timeline = [
+        { event: 'user_start', turn_id: 't1', timestamp: 1000 },
+        { event: 'assistant_done', turn_id: 't1', timestamp: 2000, status: 'Completed' },
+        { event: 'user_start', turn_id: 't2', timestamp: 3000 },
+        { event: 'model_recovery', turn_id: 't2', timestamp: 3100, model_recovery: { state: 'waiting', attempt: 1, max_attempts: 3 } },
+      ];
+      const saved = { messages: [
+        { role: 'user', content: [{ type: 'text', text: 'q1' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'a1' }] },
+        { role: 'user', content: [{ type: 'text', text: 'q2' }] },
+      ] };
+      let pendingCalls = 0;
+      const invoke = cmd => {
+        if (cmd === 'load_session') return Promise.resolve(saved);
+        if (cmd === 'get_session_timeline') return Promise.resolve(timeline);
+        if (cmd === 'get_pending_user_inputs') {
+          pendingCalls += 1;
+          if (pendingCalls === 1 && rollback) {
+            return new Promise((_resolve, reject) => {
+              setTimeout(() => {
+                // The send rejects while the loader's await is parked: the
+                // rollback clears the undo and restores the counters.
+                removeLocalUserMessage(lane, optimisticId);
+                reject(new Error('registry down'));
+              }, 20);
+            });
+          }
+          return Promise.reject(new Error('registry down'));
+        }
+        return Promise.resolve([]);
+      };
+      loadNativeSessionLaneSnapshot({ lane, sessionId: 'r13-optimistic-rollback', language: 'en', invoke })
+        .then(result => resolveCase({
+          pendingUnavailable: result.pendingUnavailable,
+          busy: result.lane.busy,
+          foregroundWaits: result.lane.items.filter(item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly).length,
+        }));
+    });
+    assert.deepEqual(await rollbackLoad(false), { pendingUnavailable: true, busy: true, foregroundWaits: 0 },
+      'control: the still-armed optimistic start keeps the lane live and supersedes the prior wait');
+    assert.deepEqual(await rollbackLoad(true), { pendingUnavailable: true, busy: true, foregroundWaits: 1 },
+      'an in-window send rollback restores quiet state and must not drop the persisted foreground wait');
+  }
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });

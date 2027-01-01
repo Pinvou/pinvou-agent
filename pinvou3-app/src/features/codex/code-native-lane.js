@@ -3425,7 +3425,6 @@ export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language,
   const startTurnSeq = lane.turnSeq || 0;
   const startTerminalSeq = lane.approvalReplayTerminalSeq || 0;
   const startEventEpoch = lane.eventEpoch || 0;
-  const startOptimisticActive = Boolean(lane.optimisticRecoveryUndo);
   const liveBaseline = captureNativeLaneLiveBaseline(lane);
   const [saved, sessionTimeline] = await Promise.all([
     invoke('load_session', { id: sessionId, setActive: false }),
@@ -3439,10 +3438,18 @@ export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language,
   const sampleLiveState = () => ({
     fenceChanged: (lane.approvalReplayTerminalSeq || 0) !== terminalFence,
     liveTerminalObserved: (lane.approvalReplayTerminalSeq || 0) !== startTerminalSeq,
-    liveChanged: startOptimisticActive
-      || (lane.turnSeq || 0) !== startTurnSeq
+    // liveChanged reads the POST-await optimistic-undo state, not a pre-await
+    // capture: a send armed before the load that rejects mid-load clears the
+    // undo and restores its pre-append counters (removeLocalUserMessage).
+    // A restore can only LOWER a counter below the pre-await capture, so a
+    // counter counts as activity only when it ADVANCED past the capture —
+    // the stale capture used to report the undone send as lane activity and
+    // drop the persisted foreground wait. approvalReplayTerminalSeq is never
+    // rollback-restored, so its strict compare stays exact.
+    liveChanged: Boolean(lane.optimisticRecoveryUndo)
+      || (lane.turnSeq || 0) > startTurnSeq
       || (lane.approvalReplayTerminalSeq || 0) !== startTerminalSeq
-      || (lane.eventEpoch || 0) !== startEventEpoch,
+      || (lane.eventEpoch || 0) > startEventEpoch,
     liveAfterTerminal: (lane.eventEpoch || 0) > (lane.lastTerminalEpoch || 0),
     liveStateActive: nativeLaneLiveStateActive(lane),
     liveBusyNow: Boolean(lane.busy || lane.streamId),
