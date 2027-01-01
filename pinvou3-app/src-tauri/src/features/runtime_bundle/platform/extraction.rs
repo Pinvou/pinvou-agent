@@ -108,12 +108,16 @@ impl Pinvou3Bundle {
         }
     }
 
-    /// 待刷新闩文件（round-32 review of PR #653 P2-3）：登记导入失败的升级
-    /// 启动仍会盖 VERSION（升级不得每启动重跑），恢复启动的 `bundle_changed`
-    /// 已为 false——闩使恢复启动（登记完成、延后搬移完成）重新施加连接器
-    /// 门控：被搬移的旧扁平缓存刷新为内嵌字节，而不是永远提供升级前的旧
-    /// 内容（headless 启动没有首屏探测来纠正门控）。内容无关紧要（存在即
-    /// 闩上），写入登记触发升级的版本仅便于诊断。
+    /// Pending-refresh latch file (round-32 review of PR #653 P2-3): an
+    /// upgrade boot whose registration import failed still stamps VERSION (an
+    /// upgrade must not rerun every start), so the recovery boot's
+    /// `bundle_changed` is already false — the latch makes the recovery boot
+    /// (registration complete, deferred moves complete) re-apply the
+    /// connector gates: the moved stale flat caches are refreshed to the
+    /// embedded bytes instead of serving pre-upgrade content forever
+    /// (headless starts have no first-screen probe to correct the gates).
+    /// The content does not matter (existence means latched); writing the
+    /// version that triggered the upgrade merely aids diagnosis.
     fn skills_refresh_pending_file() -> std::path::PathBuf {
         paths::pinvou3_home().join("skills_refresh_pending")
     }
@@ -265,13 +269,18 @@ impl Pinvou3Bundle {
         // move_skill_dir 的 target.exists()，每次启动都留下 warn 与双份物理拷贝；
         // 先迁移则 gates 的防御性重写天然幂等）。单个目录失败保留旧位置（读路径
         // find_skill_dir 回退）。
-        // 单次跨特性调用完成整段对账（cyclic-reference ratchet：可信与延后
-        // 两个分支合并为一个调用点，登记可信度作为参数传入，分支在 marketplace
-        // 侧执行）。登记不可信的本周期：依赖登记的搬移与清扫延后（见上方
-        // 注释），「确认无标记」缓存目录的按名退役与登记无关——断开连接器的
-        // 旧扁平缓存若留在原地，会经读路径回退（find_skill_dir）与会话技能
-        // 组合继续进入会话、指令照旧触达（round-32 review of PR #653 P2-2）。
-        // 带标记与分类不可读的目录一律保留。
+        // One cross-feature call performs the whole reconciliation
+        // (cyclic-reference ratchet: the trusted and deferred branches merged
+        // into a single call site, the registration trust flag passed as a
+        // parameter, the branching executed on the marketplace side). On a
+        // cycle whose registration is untrusted: registration-dependent moves
+        // and sweeps stay deferred (see the comment above), while retiring
+        // "confirmed unmarked" cache dirs by name is registration-independent
+        // — if a disconnected connector's stale flat cache stayed in place it
+        // would keep entering sessions via the read-path fallback
+        // (find_skill_dir) and session skill composition, its instructions
+        // still reaching them (round-32 review of PR #653 P2-2). Marked and
+        // classification-unreadable dirs are always preserved.
         let (migration, heal) =
             crate::features::marketplace::skill_marketplace::SkillMarketplaceManager::new()
                 .reconcile_flat_skill_layout(
@@ -370,11 +379,15 @@ impl Pinvou3Bundle {
             self.apply_tmeet_skills(tmeet_show)?;
         }
         crate::platform::startup::mark("bundle_extract:apply_skill_gates:done");
-        // 待刷新闩的消费（round-32 review of PR #653 P2-3）：门控已在本次启动
-        // 强制施加，仅登记恢复的本启动清除——登记仍失败时保留给下一启动周期
-        // （搬移未完成则下周期继续补刷）。
-        // round-37 review P2：闩只覆盖登记失败的本周期；登记恢复后仍失败的
-        // 搬移由 `moved_connector_cache` 在搬移真正完成的那次启动补刷门控。
+        // Pending-refresh latch consumption (round-32 review of PR #653
+        // P2-3): the gates have already been forced this boot; the latch is
+        // cleared only on the boot where registration recovered — if
+        // registration still fails it is kept for the next startup cycle
+        // (unfinished moves keep getting the refresh re-applied next cycle).
+        // round-37 review P2: the latch covers only the cycle in which
+        // registration failed; moves that still fail after registration
+        // recovers are backstopped by `moved_connector_cache`, which
+        // re-applies the gates on the boot where the move actually completes.
         if legacy_registration_ok && carried_refresh {
             let _ = std::fs::remove_file(Self::skills_refresh_pending_file());
         }
@@ -961,12 +974,18 @@ impl Pinvou3Bundle {
     /// 出处声明用 `NOTICE-wecom.md`(避开飞书的 `NOTICE.md`,两者解包到同一 skills_dir
     /// 不会互相覆盖)。
     pub fn apply_wecom_skills(&self, show: bool) -> std::io::Result<()> {
-        // 0.1.9 时代的旧目录（服务改名前）在旧扁平布局下清理，无论显示与否，
-        // 防残留技能教已死的命令(`msg`/`schedule`)。只清「确认无 `.installed-from`
-        // 标记」的缓存目录（round-32 review of PR #653 P2-1）：带标记的目录是
-        // 登记内容（独立上传），标记读不出时分类不可用——两者都留给布局迁移
-        // （登记恢复后的搬移保留内容）。登记导入失败的启动周期迁移延后，无条件
-        // 按名清理会把延后在旧位置的上传删掉、恢复也无法找回。
+        // The 0.1.9-era old dirs (before the services were renamed) are
+        // cleaned under the old flat layout regardless of visibility, so no
+        // residual skill keeps teaching dead commands (`msg`/`schedule`).
+        // Only cache dirs "confirmed without an `.installed-from` marker" are
+        // cleaned (round-32 review of PR #653 P2-1): a marked dir is
+        // registered content (an independent upload) and an unreadable marker
+        // means classification unavailable — both are left to the layout
+        // migration (the move after registration recovers preserves their
+        // content). On cycles whose registration import failed the migration
+        // is deferred; unconditional by-name cleanup would delete the uploads
+        // deferred at their old location, and recovery could not bring them
+        // back.
         for d in WECOM_LEGACY_SKILL_DIRS {
             let dir = self.skills_dir.join(d);
             if !crate::features::marketplace::skill_marketplace::flat_cache_retirement_confirmed(

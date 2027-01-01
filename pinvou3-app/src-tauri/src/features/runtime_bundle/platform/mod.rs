@@ -2803,11 +2803,15 @@ mod tests {
         }
     }
 
-    /// 0.1.9 时代的 legacy 目录(wecomcli-msg/schedule)无论显示与否都要被清掉,
-    /// 防残留技能教已死的命令(`msg`/`schedule` 服务)。round-32 review of
-    /// PR #653 P2-1:只清「确认无 `.installed-from` 标记」的缓存目录——带标记
-    /// 目录是登记内容(独立上传),标记读不出时分类不可用,两者都留给布局迁移;
-    /// 否则登记导入失败的启动周期里,迁移延后在旧位置的上传会被按名删掉。
+    /// The 0.1.9-era legacy dirs (wecomcli-msg/schedule) must be cleaned
+    /// regardless of visibility, so no residual skill keeps teaching dead
+    /// commands (`msg`/`schedule` services). round-32 review of PR #653
+    /// P2-1: only cache dirs "confirmed without an `.installed-from` marker"
+    /// are cleaned — a marked dir is registered content (an independent
+    /// upload) and an unreadable marker means classification unavailable;
+    /// both are left to the layout migration, otherwise on cycles whose
+    /// registration import failed the migration-deferred uploads at their
+    /// old location would be deleted by name.
     #[test]
     fn wecom_skill_gate_cleans_legacy_dirs() {
         crate::platform::test_support::with_temp_home(
@@ -2847,8 +2851,10 @@ mod tests {
                     );
                 }
 
-                // round-32 P2-1:带标记与标记读不出的 legacy 名目录不得按名清理
-                // (登记内容 / 分类不可用,留给布局迁移),无论门控显示与否。
+                // round-32 P2-1: legacy-name dirs that are marked or whose
+                // marker cannot be read must not be cleaned by name
+                // (registered content / classification unavailable, left to
+                // the layout migration), regardless of gate visibility.
                 let marker = deepseek_tui::skills::install::INSTALLED_FROM_MARKER;
                 let marked = bundle.skills_dir.join("wecomcli-msg");
                 std::fs::create_dir_all(&marked).unwrap();
@@ -2870,22 +2876,26 @@ mod tests {
                 bundle.apply_wecom_skills(false).unwrap();
                 assert!(
                     marked.join("SKILL.md").is_file(),
-                    "带标记的 legacy 名上传不得按名清理(独立上传留给布局迁移)"
+                    "a marked legacy-name upload must not be cleaned by name \
+                     (an independent upload left to the layout migration)"
                 );
                 #[cfg(unix)]
                 assert!(
                     unreadable.join("SKILL.md").is_file(),
-                    "标记读不出(分类不可用)的 legacy 名目录不得按名清理"
+                    "a legacy-name dir whose marker cannot be read \
+                     (classification unavailable) must not be cleaned by name"
                 );
                 bundle.apply_wecom_skills(true).unwrap();
                 assert!(
                     marked.join("SKILL.md").is_file(),
-                    "显示门控同样不得清理带标记的 legacy 名上传"
+                    "the shown gate must likewise not clean a marked \
+                     legacy-name upload"
                 );
                 #[cfg(unix)]
                 assert!(
                     unreadable.join("SKILL.md").is_file(),
-                    "显示门控同样不得清理标记读不出的 legacy 名目录"
+                    "the shown gate must likewise not clean a legacy-name dir \
+                     whose marker cannot be read"
                 );
             },
         );

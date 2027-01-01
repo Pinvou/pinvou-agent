@@ -1538,15 +1538,20 @@ impl SkillMarketplaceManager {
         Ok(())
     }
 
-    /// 启动期的技能布局对账统一入口（extraction 门控块的单次跨特性调用点，
-    /// cyclic-reference ratchet：两个分支合并为一个调用，登记可信度作为参数
-    /// 传入）。`records_trusted` = 本周期 legacy 登记导入是否可信：可信 →
-    /// 完整迁移（[`Self::migrate_flat_skills_layout`]）+ 自愈对账
-    /// （[`Self::self_heal_skills`]）；不可信 → 依赖登记的搬移与清扫延后
-    /// （round-31 review of PR #653），仅执行登记无关的「确认无标记」缓存
-    /// 退役腿（round-32 review of PR #653 P2-2，
-    /// [`Self::retire_unmarked_flat_cache_dirs`]；自愈报告恒空——其孤儿
-    /// 清扫/瘫记录/内置收敛都读登记）。
+    /// Unified startup entry point for the skill layout reconciliation (the
+    /// single cross-feature call site in extraction's gate block; the
+    /// cyclic-reference ratchet motive: the two branches merged into one call
+    /// with the registration trust flag passed as a parameter).
+    /// `records_trusted` = whether this cycle's legacy registration import is
+    /// trustworthy: trusted → full migration
+    /// ([`Self::migrate_flat_skills_layout`]) + self-heal reconciliation
+    /// ([`Self::self_heal_skills`]); untrusted → registration-dependent moves
+    /// and sweeps stay deferred (round-31 review of PR #653) and only the
+    /// registration-independent "confirmed unmarked" cache retirement leg
+    /// runs (round-32 review of PR #653 P2-2,
+    /// [`Self::retire_unmarked_flat_cache_dirs`]; the self-heal report stays
+    /// empty — its orphan sweep / stale-record removal / builtin convergence
+    /// all read the registration).
     pub fn reconcile_flat_skill_layout(
         &self,
         records_trusted: bool,
@@ -1562,15 +1567,21 @@ impl SkillMarketplaceManager {
         }
     }
 
-    /// 登记导入失败周期的记录无关退役腿（round-32 review of PR #653 P2-2）。
-    /// 完整迁移（[`Self::migrate_flat_skills_layout`]）的搬移与指纹补写依赖
-    /// 登记，随 `legacy_registration_ok` 延后；但「确认无标记」缓存目录的按名
-    /// 退役与登记无关——断开连接器的旧扁平缓存留在原地时，读路径回退
-    /// （`find_skill_dir`）与会话技能组合（`skill_source_dirs` 以旧扁平目录
-    /// 收尾）会继续把它送进会话、指令照旧触达。只删确认无标记的目录：带标记
-    /// （登记内容）与标记读不出（分类不可用）的目录保留给登记恢复后的完整
-    /// 迁移。锁序与迁移一致；返回报告供启动标记观测（moved 与
-    /// moved_connector_caches 恒空）。
+    /// Registration-independent retirement leg for cycles whose registration
+    /// import failed (round-32 review of PR #653 P2-2). The full migration's
+    /// ([`Self::migrate_flat_skills_layout`]) moves and fingerprint backfill
+    /// depend on the registration and stay deferred with
+    /// `legacy_registration_ok`; but retiring "confirmed unmarked" cache dirs
+    /// by name does not — when a disconnected connector's stale flat cache
+    /// stays in place, the read-path fallback (`find_skill_dir`) and session
+    /// skill composition (`skill_source_dirs` ends with the legacy flat dir)
+    /// keep feeding it into sessions and its instructions keep reaching
+    /// them. Only confirmed-unmarked dirs are deleted: marked dirs
+    /// (registered content) and dirs whose marker cannot be read
+    /// (classification unavailable) are preserved for the full migration
+    /// after registration recovers. Lock order matches the migration;
+    /// returns the report for startup-mark observation (`moved` and
+    /// `moved_connector_caches` stay empty).
     pub fn retire_unmarked_flat_cache_dirs(&self) -> SkillsMigrationReport {
         let _market_write_lock = match super::plugin_import::MarketplaceWriteLock::acquire() {
             Ok(lock) => lock,
@@ -1614,14 +1625,20 @@ impl SkillMarketplaceManager {
     ///
     /// - 市场技能（带 `.installed-from` 标记）→ 移动到所属包目录；预置技能迁移后
     ///   把目录指纹补写进既有 BundleStore 记录（update_available 的比对基准）；
-    /// - 标记在盘但读不出 → 分类不可用，整目录本周期保留并 warn（fail-closed，
-    ///   round-32 review of PR #653 P2-1：把读失败当「无标记」会在退役分支按名
-    ///   删掉登记内容，恢复无法找回）；
-    /// - 企微 0.1.9 退役目录（msg/schedule，确认无标记）→ 删除而非搬移：搬进
-    ///   `bundles/wecom/skills/` 后门控的 legacy 清理（只扫旧扁平目录）够不到，
-    ///   退役技能会永久残留并被物化进会话（五轮评审必修 3）；
-    /// - CLI companion（确认无标记，内置清单目录名）：连接器当前可见才移动；不可见 =
-    ///   断开后的残留，按门控语义删除（immutable 资源，重连重解包，无用户数据）；
+    /// - marker on disk but unreadable → classification unavailable, the
+    ///   whole dir is preserved this cycle with a warn (fail-closed, round-32
+    ///   review of PR #653 P2-1: treating the read failure as "unmarked"
+    ///   would delete registered content by name in the retirement branch,
+    ///   irrecoverably);
+    /// - wecom 0.1.9 retired dirs (msg/schedule, confirmed unmarked) →
+    ///   delete instead of moving: once moved into `bundles/wecom/skills/`
+    ///   the gate's legacy cleanup (which only scans the old flat dir) cannot
+    ///   reach them, so the retired skills would remain forever and be
+    ///   materialized into sessions (five-round review must-fix 3);
+    /// - CLI companion (confirmed unmarked, builtin manifest dir name): moved
+    ///   only while its connector is currently visible; invisible =
+    ///   post-disconnect residue, deleted per the gate semantics (immutable
+    ///   resource, re-extracted on reconnect, no user data);
     /// - other unmarked dirs (builtin-released skills like visual-design) →
     ///   untouched here; stale unmarked residue in `bundle/skills/` is
     ///   converged by self-heal step 4. `bundle/skills/` is not user storage —
@@ -1682,10 +1699,12 @@ impl SkillMarketplaceManager {
             };
             if marker.is_empty() {
                 match unmarked_cache_retirement_reason(&name) {
-                    // 企微 0.1.9 退役名（msg/schedule）与断开连接器的 companion
-                    // 缓存：不搬移、直接删除（immutable 资源，重连重解包，无
-                    // 用户数据；退役名搬进新布局后门控的 legacy 清理够不到，
-                    // 会永久残留——五轮评审必修 3）。
+                    // wecom 0.1.9 retired names (msg/schedule) and
+                    // disconnected connectors' companion caches: no move,
+                    // delete in place (immutable resource, re-extracted on
+                    // reconnect, no user data; retired names moved into the
+                    // new layout are unreachable by the gate's legacy cleanup
+                    // and would stay forever — five-round review must-fix 3).
                     Some(reason) => {
                         let _ = std::fs::remove_dir_all(&dir);
                         log::info!(
@@ -1694,17 +1713,21 @@ impl SkillMarketplaceManager {
                         report.removed_stale.push(name);
                     }
                     None => {
-                        // 无标记的 CLI companion 缓存：连接器可见才走到这里
-                        // （不可见 = 断开后的残留，上面按门控语义删除）。
-                        // 搬移成功计入 moved_connector_caches，供门控消费方
-                        // 在该启动强制重刷（round-37 review of PR #653 P2）。
+                        // Unmarked CLI companion cache: reached here only while
+                        // the connector is visible (invisible = post-disconnect
+                        // residue, deleted above per the gate semantics). A
+                        // successful move is recorded in moved_connector_caches
+                        // so the gate consumer forces a refresh on this boot
+                        // (round-37 review of PR #653 P2).
                         if let Some(cli) = super::bundle::cli_bundle_of_skill(&name)
                             && self.move_skill_dir(&dir, &name, &target, &mut report)
                         {
                             report.moved_connector_caches.push(cli.to_string());
                         }
-                        // 无标记且非 CLI companion（如内置释放技能 visual-design）→
-                        // 原地保留（读路径 find_skill_dir 回退；自愈第 4 步收敛残旧）。
+                        // Unmarked and not a CLI companion (e.g. the
+                        // builtin-released skill visual-design) → kept in place
+                        // (read-path find_skill_dir fallback; self-heal step 4
+                        // converges stale residue).
                     }
                 }
                 continue;
@@ -1800,11 +1823,14 @@ impl SkillMarketplaceManager {
     }
 }
 
-/// 扁平布局技能目录的 `.installed-from` 分类（启动路径加固读，round-32
-/// review of PR #653 P2-1/P2-2）。返回 `Some(marker)` = 分类可信（空串 =
-/// 确认无标记的缓存目录，非空 = 登记内容）；`None` = 分类不可用（标记在盘
-/// 但读不出：权限 / FIFO 等非 NotFound 失败）——调用方必须保留目录并留待
-/// 下个启动周期重试，退役/搬移决策只对可信分类执行。
+/// Classifies a flat-layout skill dir's `.installed-from` marker (hardened
+/// boot-path read, round-32 review of PR #653 P2-1/P2-2). Returns
+/// `Some(marker)` = classification trustworthy (empty string = confirmed
+/// unmarked cache dir, non-empty = registered content); `None` =
+/// classification unavailable (marker on disk but unreadable: permissions /
+/// FIFO and other non-NotFound failures) — the caller must preserve the dir
+/// and retry on a later startup cycle; retirement/move decisions run only on
+/// trustworthy classifications.
 pub(crate) fn read_flat_install_marker(dir: &Path) -> Option<String> {
     match crate::platform::filesystem::read_private_data_file(&dir.join(INSTALLED_FROM_MARKER)) {
         Ok(content) => Some(content.trim().to_string()),
@@ -1813,17 +1839,22 @@ pub(crate) fn read_flat_install_marker(dir: &Path) -> Option<String> {
     }
 }
 
-/// 「确认无标记」才允许按名退役缓存目录：带标记（登记内容）与标记读不出
-/// （分类不可用）一律 false——按名清理只针对连接器自释放的缓存，登记内容
-/// 与分类不可读的目录留给布局迁移（round-32 review of PR #653 P2-1）。
+/// Only "confirmed unmarked" cache dirs may be retired by name: marked dirs
+/// (registered content) and dirs whose marker cannot be read (classification
+/// unavailable) are always false — by-name cleanup targets only the caches a
+/// connector ships itself; registered content and classification-unreadable
+/// dirs are left to the layout migration (round-32 review of PR #653 P2-1).
 pub(crate) fn flat_cache_retirement_confirmed(dir: &Path) -> bool {
     matches!(read_flat_install_marker(dir), Some(marker) if marker.is_empty())
 }
 
-/// 确认无标记的扁平缓存目录的按名退役判定（与登记无关）：企微 0.1.9 退役名
-/// 恒残旧（已不在内置清单，门控的 legacy 清理只扫旧扁平目录）；CLI companion
-/// 在其连接器当前不可见时按门控语义残旧（immutable 资源，重连重解包，无用户
-/// 数据）。`Some(reason)` = 应删除，供日志与启动标记。
+/// By-name retirement verdict for confirmed-unmarked flat cache dirs
+/// (registration-independent): wecom 0.1.9 retired names are stale for good
+/// (no longer in the builtin manifest; the gate's legacy cleanup only scans
+/// the old flat dir); a CLI companion is stale per the gate semantics while
+/// its connector is currently invisible (immutable resource, re-extracted on
+/// reconnect, no user data). `Some(reason)` = should be deleted, for the log
+/// and the startup mark.
 fn unmarked_cache_retirement_reason(name: &str) -> Option<&'static str> {
     if crate::platform::connector_skills::WECOM_LEGACY_SKILL_DIRS.contains(&name) {
         return Some("retired 0.1.9 wecomcli skill");
@@ -1923,14 +1954,19 @@ pub struct SkillsMigrationReport {
     pub moved: Vec<String>,
     /// 连接器不可见而按门控语义删除的 CLI companion 残留
     pub removed_stale: Vec<String>,
-    /// 本启动真正搬移了扁平缓存的 CLI 连接器 id（round-37 review of PR #653
-    /// P2）。仅无标记 companion 且连接器当时可见的搬移会计入——断开连接器
-    /// 的缓存按门控语义退役（`removed_stale`），登记内容按属主搬移但不是
-    /// 连接器缓存，均不在此列。消费方（runtime_bundle 门控）以此在搬移
-    /// 完成的启动强制重刷连接器门控：被搬入包目录的旧扁平字节是升级前
-    /// 内容，若该启动跳过门控（版本已盖、待刷新闩已在登记恢复启动被
-    /// 消费），包目录会以「完整物化」形态永远供给旧字节——headless 启动
-    /// 没有首屏探测来纠正门控。
+    /// CLI connector ids whose flat caches this boot actually moved (round-37
+    /// review of PR #653 P2). Only moves of an unmarked companion whose
+    /// connector was visible at the time count — a disconnected connector's
+    /// cache is retired per the gate semantics (`removed_stale`), and
+    /// registered content is moved by owner but is not a connector cache, so
+    /// neither appears here. The consumer (runtime_bundle gates) uses this to
+    /// force a connector-gate refresh on the boot where the move completed:
+    /// the old flat bytes moved into the package dir are pre-upgrade content,
+    /// and if that boot skips the gates (version already stamped, the pending
+    /// refresh latch already consumed on the registration-recovery boot), the
+    /// package dir keeps serving the old bytes forever in fully-materialized
+    /// form — headless starts have no first-screen probe to correct the
+    /// gates.
     pub moved_connector_caches: Vec<String>,
 }
 
@@ -3384,10 +3420,12 @@ mod tests {
         dir
     }
 
-    /// round-32 review of PR #653 P2-1：标记读不出（分类不可用）时迁移必须
-    /// 保留目录——把读失败 fail-open 地当「无标记」会在退役分支把登记内容
-    /// 按退役名删掉（恢复无法找回）。0o000 标记的 wecomcli-msg（退役名 +
-    /// `upload:` 标记）原样保留，不进任何迁移分支。
+    /// round-32 review of PR #653 P2-1: when the marker cannot be read
+    /// (classification unavailable) the migration must preserve the dir —
+    /// treating the read failure fail-open as "unmarked" would delete
+    /// registered content by name in the retirement branch (irrecoverable).
+    /// wecomcli-msg with a 0o000 marker (retired name + an `upload:` marker)
+    /// is kept as-is and enters no migration branch.
     #[cfg(unix)]
     #[test]
     fn flat_migration_preserves_dir_with_unreadable_marker() {
@@ -3413,23 +3451,30 @@ mod tests {
             let report = mgr.migrate_flat_skills_layout();
             assert!(
                 dir.join("SKILL.md").is_file(),
-                "分类不可用的目录必须保留（本轮跳过，登记恢复后重试），不得按退役名删除"
+                "a classification-unavailable dir must be preserved (skipped \
+                 this cycle, retried after registration recovers), never \
+                 deleted under a retired name"
             );
             assert!(
                 report.moved.is_empty() && report.removed_stale.is_empty(),
-                "分类不可用的目录不得进任何迁移分支: {report:?}"
+                "a classification-unavailable dir must enter no migration \
+                 branch: {report:?}"
             );
         });
     }
 
-    /// round-32 review of PR #653 P2-2：登记导入失败周期可用的退役腿只动
-    /// 「确认无标记 + 确认残旧」的缓存目录——断开连接器的无标记 companion
-    /// 删（否则经读路径回退与会话技能组合继续触达会话）、连接中的 companion
-    /// 留（搬移随登记恢复）、带标记 / 非 companion 的目录全部保留。
+    /// round-32 review of PR #653 P2-2: the retirement leg available on
+    /// registration-import-failed cycles only touches cache dirs that are
+    /// "confirmed unmarked + confirmed stale" — a disconnected connector's
+    /// unmarked companion is deleted (otherwise the read-path fallback and
+    /// session skill composition keep reaching sessions), a connected
+    /// companion is kept (its move follows registration recovery), and
+    /// marked / non-companion dirs are all preserved.
     #[test]
     fn retire_unmarked_flat_cache_only_touches_confirmed_unmarked_stale() {
         with_temp_home("pinvou3-retire-unmarked-flat-cache", || {
-            // 飞书断开（feishu_disabled 标记在盘），钉钉连接中（无标记）。
+            // feishu disconnected (the feishu_disabled marker is on disk),
+            // dingtalk connected (no marker).
             std::fs::write(
                 crate::platform::paths::pinvou3_home().join("feishu_disabled"),
                 b"",
@@ -3446,36 +3491,45 @@ mod tests {
                 }
                 dir
             };
-            let disconnected = seed("lark-shared", None); // 无标记 + 断开 → 删
-            let connected = seed("dws", None); // 无标记 + 连接中 → 留
-            let non_companion = seed("visual-design", None); // 无标记 + 非 companion → 留
-            let marked = seed("wecomcli-msg", Some("upload:user.zip")); // 带标记 → 留
-            let retired_name = seed("wecomcli-schedule", None); // 无标记退役名 → 删
+            let disconnected = seed("lark-shared", None); // unmarked + disconnected → delete
+            let connected = seed("dws", None); // unmarked + connected → keep
+            let non_companion = seed("visual-design", None); // unmarked + non-companion → keep
+            let marked = seed("wecomcli-msg", Some("upload:user.zip")); // marked → keep
+            let retired_name = seed("wecomcli-schedule", None); // unmarked retired name → delete
             let report = mgr.retire_unmarked_flat_cache_dirs();
             assert!(
                 !disconnected.exists(),
-                "断开连接器的无标记缓存必须退役（登记无关），否则仍触达会话"
+                "a disconnected connector's unmarked cache must be retired \
+                 (registration-independent), otherwise it still reaches sessions"
             );
-            assert!(!retired_name.exists(), "无标记的退役名缓存必须退役");
+            assert!(
+                !retired_name.exists(),
+                "an unmarked retired-name cache must be retired"
+            );
             assert!(
                 connected.join("SKILL.md").is_file(),
-                "连接中 companion 不得退役（搬移是登记依赖，随恢复周期进行）"
+                "a connected companion must not be retired (its move is \
+                 registration-dependent and follows the recovery cycle)"
             );
             assert!(
                 non_companion.join("SKILL.md").is_file(),
-                "非 companion 的无标记目录不得退役"
+                "an unmarked non-companion dir must not be retired"
             );
             assert!(
                 marked.join("SKILL.md").is_file(),
-                "带标记的登记内容不得退役（留给完整迁移搬移）"
+                "marked registered content must not be retired (left for the \
+                 full migration to move)"
             );
-            assert!(report.moved.is_empty(), "退役腿不做搬移: {report:?}");
+            assert!(
+                report.moved.is_empty(),
+                "the retirement leg performs no moves: {report:?}"
+            );
             let mut stale = report.removed_stale.clone();
             stale.sort();
             assert_eq!(
                 stale,
                 vec!["lark-shared".to_string(), "wecomcli-schedule".to_string()],
-                "退役报告只含确认无标记的残旧目录"
+                "the retirement report contains only confirmed-unmarked stale dirs"
             );
         });
     }
