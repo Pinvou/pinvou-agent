@@ -436,6 +436,31 @@ class CommunitySummarizerReaderTests(unittest.TestCase):
             self.assertIn("receipt row repetition must be a non-negative "
                           "integer (got -1)", result.stderr)
 
+    def test_oversized_tool_counter_is_capped_to_the_safe_metric_range(self):
+        # _safe_count guarded type and sign but not magnitude: its sibling
+        # finite_number rejects ints beyond MAX_SAFE_METRIC_INT (2**53) so
+        # totals cannot leave float range, while _safe_count passed
+        # 10**400 straight through and the group sum surfaced the raw
+        # bignum in the JSON summary. An oversized counter is corrupt
+        # input (legit producers never write one): it takes the 0 path
+        # like every other invalid value, and the 2**53 boundary value
+        # stays accepted.
+        spec = importlib.util.spec_from_file_location(
+            "community_stats_reader", SCRIPTS / "summarize-prompt-community.py")
+        stats = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stats)
+        self.assertEqual(stats._safe_count(10**400), 0)
+        self.assertEqual(stats._safe_count(2**53), 2**53,
+                         "the cap admits the boundary value like finite_number")
+        self.assertEqual(stats._safe_count(2**53 + 1), 0)
+        # The paired aggregator requires both variants; both sides carry
+        # the oversized counter and neither group may sum it.
+        rows = [self._receipt_row(variant="baseline", tool_calls=10**400),
+                self._receipt_row(variant="candidate", tool_calls=10**400)]
+        summary = stats.summarize(rows, repetitions=1)
+        self.assertEqual({group["tool_calls"] for group in summary["groups"]}, {0},
+                         "the oversized counter must not be summed into any group total")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -406,7 +406,12 @@ def cross_check_manifest_repetitions(receipts, repetitions):
 
 
 def _safe_count(value):
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    # 与 sibling finite_number 同一条 2**53 安全整数上限（round-r12 评审
+    # P3）：超限计数是损坏输入（合法写端不会产出），按无效值走 0 口径，
+    # 防止组内求和把原始大数带进 JSON 汇总；2**53 边界值与 finite_number
+    # 同样放行。
+    if (isinstance(value, bool) or not isinstance(value, int) or value < 0
+            or value > MAX_SAFE_METRIC_INT):
         return 0
     return value
 
