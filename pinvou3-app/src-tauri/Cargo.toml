@@ -247,7 +247,7 @@ rand = "0.10"
 # after disabling fastembed's default hf-hub-native-tls feature, but the four
 # 0.22 edges above still keep base64 0.22.1 alongside 0.23.1. Revisit once
 # oauth2 and ureq realign on 0.23.
-base64 = "0.22"
+base64 = "0.23"
 tempfile = "3"
 # 0.13 把经典 x25519 身份挪到 legacy-decrypt 门后（native::x25519 顶层再导出）；
 # 应用既有共享知识备份与存量身份串就是该线格式（from_str 亦在 legacy 门），显式启用。
