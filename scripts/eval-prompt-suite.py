@@ -1139,13 +1139,20 @@ def main(argv=None):
     args.unsandboxed_verifier = not available
     try:
         run(args)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, KeyError) as error:
         # CLI 入口干净退出（r9 评审 B4-P3）：与 community 驱动入口同口径，
         # 守卫的 ValueError 以一行命名 SystemExit 收场，不再裸 traceback
         # （两侧本就都在花费前 fail-closed，此处只是输出形状对齐）。
         # TypeError 一并收纳（r10 评审）：持久化形状的 TypeError 家族
         # （如异形 request）与 ValueError 同为花费前的命名拒绝，裸
         # traceback 与邻座的干净退出口径不一致。
+        # KeyError 一并收纳（round-r8 评审 P3）：操作者 home-template 的
+        # settings.json 缺键（advanced / saved_models / m["id"]）此前以裸
+        # KeyError 出局且不带文件名——同样的持久化形状花费前拒绝，点名
+        # 收进同一行式退出（缺键 repr 本身点名了缺的是哪个键）。
+        # RuntimeError 刻意不收纳：spawn 故障 / 锁冲突 / 环境失败属于
+        # 运行环境问题，操作者需要完整 traceback 定位，不与「持久化形状
+        # 的花费前拒绝」同列。
         raise SystemExit(f"eval-prompt-suite: {error}") from error
 
 
