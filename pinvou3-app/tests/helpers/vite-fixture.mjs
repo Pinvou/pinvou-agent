@@ -186,17 +186,30 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
     throw primary;
   }
   // Observes the fixture's own HTTP listener without changing caller config
-  // semantics. Vite awaits configureServer hooks sequentially in plugin
-  // order, so a hook that binds a port and then rejects must already find
-  // this observer attached: it is enforced pre and placed first, ahead of
-  // every caller hook (review round 37). Middleware-mode fixtures have no
-  // httpServer and never listen, and the wrapper never listens on its own,
-  // so this can only fire for a port a caller-owned hook actually bound.
+  // semantics. Vite awaits configureServer hooks sequentially, so a hook that
+  // binds a port and then rejects must already find this observer attached.
+  // Plugin-level enforce:'pre' alone is not enough for that: Vite 8.4.2 sorts
+  // configureServer hooks by hook-level order AFTER plugin-level enforce
+  // (getSortedPluginsByHook), so a caller hook in the supported
+  // { order: 'pre', handler } ObjectHook form used to run ahead of a plain
+  // observer function, could bind a port and reject before the 'listening'
+  // handler attached, and Vite's unwind hides the shutdown outcome behind the
+  // setup error — a false released receipt (review round 42). The observer
+  // therefore registers its own configureServer with the same order:'pre'
+  // rank: equal ranks keep registration order and this observer is prepended
+  // ahead of every caller plugin, and no internal Vite plugin uses an
+  // order:'pre' configureServer hook, so nothing can attach ahead of it.
+  // Middleware-mode fixtures have no httpServer and never listen, and the
+  // wrapper never listens on its own, so this can only fire for a port a
+  // caller-owned hook actually bound (review round 37).
   const listeningObserver = {
     name: 'pinvou-vite-fixture-listen-observer',
     enforce: 'pre',
-    configureServer(observedServer) {
-      observedServer.httpServer?.once('listening', () => { reachedListening = true; });
+    configureServer: {
+      order: 'pre',
+      handler(observedServer) {
+        observedServer.httpServer?.once('listening', () => { reachedListening = true; });
+      },
     },
   };
   const callerPlugins = Array.isArray(config.plugins) ? config.plugins : config.plugins ? [config.plugins] : [];
