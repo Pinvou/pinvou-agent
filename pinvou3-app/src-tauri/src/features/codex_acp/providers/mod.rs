@@ -991,12 +991,14 @@ pub struct ProviderManager {
     /// per-agent 配置切换锁：apply 与 store 持久化之间互斥，防两个 switch 交错
     /// 导致 CLI 配置与 store.current 分裂（评审中危项）。按 agent 惰性建锁。
     switch_locks: Arc<parking_lot::Mutex<HashMap<String, Arc<parking_lot::Mutex<()>>>>>,
-    /// Round-48 test seam: when armed (tests only), `save` or `switch` parks here
-    /// between its pre-lock work and its under-lock fresh read — the
-    /// exact window the credential-divergence guard re-validates, which is
-    /// sub-millisecond in production and needs a rendezvous to inject a
-    /// peer store write into. Production construction leaves the gate idle
-    /// and the call is a no-op.
+    /// Round-48 test seam: when armed (tests only), `save` or `switch` parks
+    /// here before taking its locks — for `save` that is between the pre-lock
+    /// read and the lock acquisition (round-38 review item 4 moved the
+    /// divergence revalidation ahead of every write, so this pre-lock window
+    /// is what the fresh re-read under the lock re-checks), and for `switch`
+    /// between entry and the section lock. The window is sub-millisecond in
+    /// production and needs a rendezvous to inject a peer write into.
+    /// Production construction leaves the gate idle and the call is a no-op.
     #[cfg(test)]
     divergence_gate: Arc<DivergenceGate>,
     /// Round-32 test seam: when armed (tests only), `save`'s Replace lane
@@ -1011,8 +1013,14 @@ pub struct ProviderManager {
 
 /// Test-only rendezvous for the divergence-guard window (see the field doc
 /// on [`ProviderManager`]). Lifecycle: the test arms the gate, hands it to
-/// the worker's manager, awaits `Arrived` (the worker is now parked between
-/// the two reads), lands the peer write, then `Release`s.
+/// the worker's manager, awaits `Arrived` (the worker is parked inside the
+/// window), lands the peer write, then `Release`s. Each controlled worker
+/// gets its OWN gate instance — a shared gate let a second worker park on
+/// the Released state between the first worker's release and the test's
+/// next step, and the re-arm overwrote Arrived without waking the sleeping
+/// worker (round-38 review item 6); `re_arm` is gone and a timed-out
+/// `wait_until_arrived` resets the gate to Idle and wakes every parked
+/// worker instead.
 #[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct DivergenceGate {
@@ -1062,7 +1070,13 @@ impl DivergenceGate {
     }
 
     /// Test side: block until the worker reaches the parked window (or the
-    /// deadline passes).
+    /// deadline passes). On timeout the gate is reset to Idle and every
+    /// parked worker is woken (round-38 review item 6): an Armed write that
+    /// lands while a worker is already parked overwrites the Arrived state
+    /// without notifying the sleeping worker, so the bounded wait must never
+    /// leave it parked past the deadline — and Idle (unlike Released) also
+    /// lets a LATE arrival pass instead of parking it forever, which keeps
+    /// the two-writer test's joins bounded in every interleaving.
     fn wait_until_arrived(&self, timeout: std::time::Duration) -> bool {
         let (state, condvar) = &*self.state;
         let deadline = std::time::Instant::now() + timeout;
@@ -1076,6 +1090,8 @@ impl DivergenceGate {
                 .unwrap();
             state = woken;
             if wait.timed_out() {
+                *state = DivergenceGateState::Idle;
+                condvar.notify_all();
                 return false;
             }
         }
@@ -1087,14 +1103,6 @@ impl DivergenceGate {
         let (state, condvar) = &*self.state;
         *state.lock().unwrap() = DivergenceGateState::Released;
         condvar.notify_all();
-    }
-
-    /// Test side: arm the gate again for a second rendezvous on the same
-    /// instance (the Released state parks every later arrival, so a second
-    /// worker's arrival must be awaited against the Armed state, not probed
-    /// after the fact).
-    fn re_arm(&self) {
-        *self.state.0.lock().unwrap() = DivergenceGateState::Armed;
     }
 }
 
@@ -1205,11 +1213,13 @@ impl ProviderManager {
     }
 
     /// Round-48 test-only constructor: pairs the manager with an ARMED
-    /// divergence-window gate so a test can land a peer store write between
-    /// `save`'s pre-lock read and its under-lock fresh read. Returns the
-    /// gate for the test to await and release. (Constructs through
-    /// `Self::new` instead of re-spelling the field list, so a new field
-    /// cannot be forgotten here.)
+    /// divergence-window gate so a test can land a peer write between
+    /// `save`'s pre-lock read and its lock acquisition (round-38 review
+    /// item 4 moved the revalidation ahead of every write, so the parked
+    /// worker holds no lock and the peer's own save can complete fully).
+    /// Returns the gate for the test to await and release. (Constructs
+    /// through `Self::new` instead of re-spelling the field list, so a new
+    /// field cannot be forgotten here.)
     #[cfg(test)]
     pub(crate) fn new_with_armed_divergence_gate(
         credentials: SystemCredentialStore,
@@ -1824,6 +1834,14 @@ impl ProviderManager {
         // section, and a peer waiting longer than SECTION_LOCK_TIMEOUT
         // proceeds unlocked with a warning — the pre-lock shape had the same
         // degrade, only for a peer's whole credential window.
+        // Round-48 test seam (moved by round-38 review item 4): parks between
+        // the pre-lock read above and the lock acquisition below — the exact
+        // window the pre-write revalidation re-checks, and the only window
+        // where a peer's first-ever save for this record can complete while
+        // this call has already decided on stale state. No-op unless the
+        // gate was armed by a test.
+        #[cfg(test)]
+        self.divergence_gate.wait_while_armed();
         let lock = self.switch_lock(agent);
         let _switch_guard = lock.lock();
         // Round-37 review MAJOR: one flock across the fresh `current` read,
@@ -1831,6 +1849,45 @@ impl ProviderManager {
         // closure as `switch` (a peer switch landing between the read and
         // the persist used to leave config/store disagreeing).
         let _section = self.store.section_lock();
+        // Round-38 review item 4: revalidate BEFORE any keychain write. The
+        // pre-lock `existing` clone can be stale: a peer's first-ever save
+        // for this record can complete between that read and the lock
+        // acquisition (the gate above parks a test worker exactly there).
+        // Checking only AFTER the credential work let the stale editor write
+        // its value over the peer's committed one and then skip recovery —
+        // the surviving record owns the same deterministic reference, so the
+        // ownership gate kept the failed edit's value effective. These
+        // guards refuse the save before any keychain effect; the retry
+        // re-reads everything fresh. A KeepExisting edit that writes no key
+        // still carries the fresh pointer at `keep_existing_carry` below, so
+        // it reconciles instead of refusing.
+        let fresh_record = if provider_id.is_some() {
+            self.store.record_fresh_locked(agent, id.as_str())
+        } else {
+            None
+        };
+        if provider_id.is_some() && fresh_record.is_none() {
+            // Nothing has been written yet, so a plain honest bail suffices.
+            return Err(anyhow::anyhow!("Provider 不存在: {id}"));
+        }
+        if let Some(fresh) = fresh_record.as_ref() {
+            let fresh_pointer = fresh.validated_credential_pointer(agent);
+            // Only a lane that would write or clear the credential must
+            // refuse on a pointer move: Replace always writes the slot,
+            // Delete removes the stored entry, and KeepExisting writes only
+            // in its fresh-key arm (a keyless metadata edit carries the
+            // fresh pointer below instead of overwriting it).
+            let writes_credential = match api_key_action {
+                CredentialEditAction::Replace | CredentialEditAction::Delete => true,
+                CredentialEditAction::KeepExisting => api_key.is_some(),
+            };
+            if writes_credential && fresh_pointer != stored_pointer {
+                return Err(anyhow::anyhow!(
+                    "Provider {} 被并发修改（凭据已被另一端更改），请重试",
+                    id
+                ));
+            }
+        }
         let credential = match api_key_action {
             CredentialEditAction::Replace => {
                 let key = api_key
@@ -2031,13 +2088,16 @@ impl ProviderManager {
         // window used to be resurrected by `upsert_locked` — reporting
         // `has_credential: true` from the stale `existing` clone while the
         // real credential was already gone. Re-validate under the held lock:
-        // updating a record a peer removed fails honestly instead.
-        // Round-48 test seam: parks a test worker here — between the
-        // pre-lock read above and the fresh re-read below — so the test can
-        // land a peer store write inside the exact window this guard
-        // re-validates. No-op unless the gate was armed by a test.
-        #[cfg(test)]
-        self.divergence_gate.wait_while_armed();
+        // updating a record a peer removed fails honestly instead. The
+        // round-38 review moved the FIRST fresh read + divergence guards
+        // ahead of the credential work, so under a held lock this re-read
+        // cannot differ from the pre-write one; it remains as the second net
+        // for the degraded section-lock path (round-37's SECTION_LOCK_TIMEOUT
+        // valve), where a peer can land between the pre-write revalidation
+        // and the commit — the ownership-gated take-back below still applies
+        // to what this call wrote. The round-48 gate seam moved with the
+        // revalidation: it now parks between the pre-lock read and the lock
+        // acquisition.
         let fresh_record = if provider_id.is_some() {
             self.store.record_fresh_locked(agent, record.id.as_str())
         } else {
@@ -3067,12 +3127,21 @@ mod tests {
         );
 
         // Writer 2 (the CLI save of the same provider): must not be able to
-        // capture, write, or commit inside writer 1's critical section.
+        // capture, write, or commit inside writer 1's critical section. It
+        // gets its OWN rendezvous gate (round-38 review item 6): a shared
+        // gate let writer 2 park on the Released state after writer 1's
+        // locks dropped but before the test could re-arm, and the re-arm
+        // overwrote Arrived without waking the sleeping writer — the
+        // bounded wait expired, release was skipped and join hung forever.
+        // Distinct gates keep the two rendezvous independent; the wake on
+        // wait_until_arrived timeout below bounds the join even if a park
+        // is missed.
         let done = Arc::new(AtomicBool::new(false));
         let done_in = done.clone();
-        let writer2_manager = manager.clone();
         let writer2_id = created.id.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (writer2_manager, writer2_gate) =
+            ProviderManager::new_for_test_with_armed_snapshot_gate(&root, store_double.clone());
         let writer2 = std::thread::spawn(move || {
             ready_tx.send(()).unwrap();
             let result = writer2_manager.save(
@@ -3126,16 +3195,14 @@ mod tests {
             .expect("restore the data dir");
 
         // Writer 2 waited out writer 1's critical section and now runs its own
-        // snapshot→write→commit on top of the rolled-back state. Its Replace
-        // lane must not commit into the read-only window, so re-arm the gate:
-        // writer 2 parks again between its capture and its write and is only
-        // released once the data dir is writable. If writer 2 slipped past
-        // the re-arm the moment writer 1's locks dropped (its park exits on
-        // the Armed write), it completes on its own and the bounded wait
-        // times out harmlessly.
-        snapshot_gate.re_arm();
-        if snapshot_gate.wait_until_arrived(std::time::Duration::from_secs(3)) {
-            snapshot_gate.release();
+        // snapshot→write→commit on top of the rolled-back state, parked at its
+        // OWN rendezvous gate between its capture and its write (round-38
+        // review item 6). The bounded wait must observe it there; on timeout
+        // the gate wakes every parked worker, so the join below stays bounded
+        // even if writer 2 slipped past its park (it would then complete on
+        // its own once the data dir is writable).
+        if writer2_gate.wait_until_arrived(std::time::Duration::from_secs(3)) {
+            writer2_gate.release();
         }
         let writer2_record = writer2
             .join()
@@ -3163,6 +3230,35 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Round-38 review item 6 (the reviewer's condition-variable model): an
+    /// Armed write that lands while a worker is already parked overwrites the
+    /// Arrived state without notifying the sleeping worker, so the bounded
+    /// wait expires, the release is skipped and the worker's join has no
+    /// bound. `wait_until_arrived` must wake a parked worker when it times
+    /// out. On the pre-fix gate this test HANGS at the join (the model's
+    /// exact ordering), which is why the timeout below exists at all.
+    #[test]
+    fn wait_until_arrived_timeout_wakes_a_parked_worker() {
+        let gate = DivergenceGate::default();
+        gate.arm();
+        let worker_gate = gate.clone();
+        let worker = std::thread::spawn(move || worker_gate.wait_while_armed());
+        assert!(
+            gate.wait_until_arrived(std::time::Duration::from_secs(10)),
+            "the worker must reach the parked window"
+        );
+        // Re-arm while the worker is parked: the Armed write overwrites
+        // Arrived and the sleeping worker is not notified (no release fires).
+        gate.arm();
+        assert!(
+            !gate.wait_until_arrived(std::time::Duration::from_millis(300)),
+            "the state is Armed with the worker already parked, so the bounded wait must expire"
+        );
+        worker
+            .join()
+            .expect("the timeout must wake the parked worker instead of leaving it parked forever");
     }
 
     /// A first-ever mutation on a fresh home: the store's parent directory
@@ -4839,14 +4935,12 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
-    /// Round-52 regression pin: a Delete now participates in the divergence
-    /// guard (`written_credential` is None, so the old guard skipped it) — a
-    /// peer `--delete-key` clearing the pointer inside the parked window
-    /// must make the Delete bail honestly instead of overwriting the peer's
-    /// pointer-less record and resurrecting/stranding a key the surviving
-    /// record no longer names. The keychain entry is already gone (this
-    /// call's own pre-lock delete removed it), and the peer's keyless record
-    /// must survive untouched.
+    /// Round-52 regression pin, extended by round-38 review item 4: a Delete
+    /// participates in the divergence guard, and the revalidation runs BEFORE
+    /// any keychain effect — a peer `--delete-key` that completed between the
+    /// pre-lock read and the lock acquisition makes the Delete bail honestly
+    /// before it can destroy anything itself. The peer's keyless record and
+    /// the peer's emptied keychain stay exactly as the peer left them.
     #[cfg(unix)]
     #[test]
     fn save_delete_bails_when_a_peer_clears_the_pointer() {
@@ -4873,9 +4967,10 @@ mod tests {
         let created_id = created.id.clone();
         let (gate_tx, gate_rx) = std::sync::mpsc::channel::<Arc<DivergenceGate>>();
         let worker = std::thread::spawn(move || {
-            // The worker's Delete parks between its pre-lock read (which
-            // saw the keyed record) and the under-lock fresh read — after
-            // it already captured and destroyed the keychain entry.
+            // The worker's Delete parks between its pre-lock read (which saw
+            // the keyed record) and the lock acquisition — before ANY
+            // keychain effect (round-38 review item 4: the revalidation runs
+            // before any write).
             let (worker_manager, gate) =
                 ProviderManager::new_with_armed_divergence_gate(SystemCredentialStore::new());
             gate_tx.send(gate).unwrap();
@@ -4901,12 +4996,16 @@ mod tests {
             "the save must reach the divergence window within the deadline"
         );
         // The peer's `--delete-key` completes inside the window: the pointer
-        // is cleared on disk (the keychain entry is already gone — the
-        // worker's own delete removed it).
+        // is cleared on disk (the peer's keychain delete emptied the entry —
+        // the real command removes both). The worker holds no lock while
+        // parked, so the peer lands freely.
         let mut file: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
         file["agents"]["codex"]["providers"][0]["credential"] = serde_json::Value::Null;
         fs::write(&store_path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+        SystemCredentialStore::new()
+            .delete(&CredentialReference::for_acp_provider("codex", &created.id))
+            .expect("the peer's keychain delete");
         gate.release();
 
         let error = worker.join().unwrap().expect_err(
@@ -4922,7 +5021,7 @@ mod tests {
                 .get(&reference)
                 .expect("keychain read"),
             None,
-            "a peer-cleared pointer must not be resurrected by the Delete restore",
+            "the refused delete must not resurrect the entry its peer already removed",
         );
         let file: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
@@ -4935,20 +5034,20 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
-    /// Round-2 review M2 regression pin: the round-1 Delete restore was an
-    /// unconditional `set` — a peer Replace committing inside the parked
-    /// window (its write lands at the same deterministic reference, so the
-    /// pointer never moves and no divergence guard sees it) plus our
-    /// persist failure made the stale captured value silently revert the
-    /// peer's committed rotation. The restore must only fill a slot this
-    /// call's delete actually emptied (read-compare-write, the mirror of
-    /// the take-back's read-compare-delete).
-    #[cfg(unix)]
+    /// Round-2 review M2 regression pin, now direct (round-38 review item 4
+    /// moved the divergence revalidation ahead of the Delete's keychain work,
+    /// so the parked-divergence window can no longer interleave a peer
+    /// Replace between this call's delete and its persist — and a peer whose
+    /// commit precedes the locked capture is captured verbatim, making the
+    /// restore's refill the peer's own value). The restore must only fill a
+    /// slot this call's delete actually emptied: read-compare-write, the
+    /// mirror of the take-back's read-compare-delete. A value already at the
+    /// pointer is a peer's committed rotation and owns the slot; overwriting
+    /// it with the stale captured value would silently revert a completed
+    /// rotation the surviving record still advertises.
     #[test]
-    fn save_skips_the_delete_restore_when_a_peer_owns_the_slot() {
-        use std::os::unix::fs::PermissionsExt;
+    fn delete_restore_only_fills_a_slot_this_call_emptied() {
         let (_lock, _env, home) = locked_provider_env("peer-replace-delete-restore");
-        let store_path = home.join("acp-providers.json");
 
         let bootstrap = ProviderManager::new(SystemCredentialStore::new()).expect("manager");
         let created = bootstrap
@@ -4965,81 +5064,59 @@ mod tests {
                 CredentialEditAction::Replace,
             )
             .expect("keyed create saves");
-        assert!(created.credential.is_some());
-
-        let created_id = created.id.clone();
-        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<Arc<DivergenceGate>>();
-        let worker = std::thread::spawn(move || {
-            // The worker's Delete parks after capturing and destroying the
-            // keychain entry, before the under-lock fresh read.
-            let (worker_manager, gate) =
-                ProviderManager::new_with_armed_divergence_gate(SystemCredentialStore::new());
-            gate_tx.send(gate).unwrap();
-            worker_manager.save(
-                "codex",
-                Some(&created_id),
-                "Keyed Provider".into(),
-                "https://api.example.com/v1".into(),
-                None,
-                None,
-                None,
-                ProviderWireApi::Openai,
-                None,
-                CredentialEditAction::Delete,
-            )
-        });
-
-        let gate = gate_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("worker must hand over the gate");
-        assert!(
-            gate.wait_until_arrived(std::time::Duration::from_secs(10)),
-            "the save must reach the divergence window within the deadline"
-        );
-        // The peer's Replace completes inside the window: it writes its new
-        // key into the slot the worker's delete just emptied, and its
-        // successful save leaves the on-disk pointer unchanged (the same
-        // deterministic reference) — which is exactly why no divergence
-        // guard observes the peer.
         let reference = CredentialReference::for_acp_provider("codex", &created.id);
-        SystemCredentialStore::new()
+        let keychain = SystemCredentialStore::new();
+
+        // A peer Replace committed at the same deterministic reference before
+        // the restore runs: the slot is LIVE and its value owns the slot.
+        keychain
             .set(&reference, "sk-round2-peer-rotation")
             .expect("peer keychain write");
-        let original_mode = fs::metadata(&home).unwrap().permissions().mode();
-        fs::set_permissions(&home, fs::Permissions::from_mode(0o555)).unwrap();
-        let fault_induced = fs::write(home.join(".persist-fault-probe"), b"x").is_err();
-        gate.release();
-
-        let result = worker.join().unwrap();
-        fs::set_permissions(&home, fs::Permissions::from_mode(original_mode)).unwrap();
-        if !fault_induced {
-            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
-            let _ = fs::remove_dir_all(&home);
-            return;
-        }
-
-        result.expect_err("the persist-faulted delete must fail");
-        assert_eq!(
-            SystemCredentialStore::new()
-                .get(&reference)
-                .expect("keychain read")
-                .as_deref(),
-            Some("sk-round2-peer-rotation"),
-            "the restore must not clobber a peer's committed key",
+        assert!(
+            bootstrap
+                .restore_deleted_key_after_failed_save(
+                    Some(&reference),
+                    Some("sk-round2-stale-owner"),
+                    Some(&reference),
+                )
+                .is_none(),
+            "the restore must skip silently when a peer owns the slot",
         );
-        let file: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
-        let record = &file["agents"]["codex"]["providers"][0];
         assert_eq!(
-            record["credential"]["account"],
-            format!("codex:{}", created.id).as_str(),
-            "the surviving record keeps advertising the credential the peer owns",
+            keychain.get(&reference).expect("keychain read").as_deref(),
+            Some("sk-round2-peer-rotation"),
+            "the stale captured value must not revert the peer's committed rotation",
+        );
+
+        // The slot holds nothing (our delete emptied it): the captured value
+        // is the only copy left, so the restore refills it.
+        keychain.delete(&reference).expect("empty the slot");
+        assert!(
+            bootstrap
+                .restore_deleted_key_after_failed_save(
+                    Some(&reference),
+                    Some("sk-round2-stale-owner"),
+                    Some(&reference),
+                )
+                .is_none(),
+            "the restore must refill the slot this call's delete emptied",
+        );
+        assert_eq!(
+            keychain.get(&reference).expect("keychain read").as_deref(),
+            Some("sk-round2-stale-owner"),
+            "the captured value is the only copy left and must be restored",
         );
         let _ = fs::remove_dir_all(&home);
     }
 
+    /// Round-48 regression pin, updated by round-38 review item 4: the
+    /// revalidation runs BEFORE any keychain write, so a peer that clears the
+    /// pointer between the pre-lock read and the lock acquisition makes the
+    /// stale Replace refuse without writing its replacement at all — the
+    /// keychain keeps exactly the value the peer's pointer-clear left behind
+    /// (the old post-write shape wrote first and had to take its key back).
     #[test]
-    fn save_takes_back_the_written_key_when_a_peer_clears_the_pointer() {
+    fn save_refuses_a_stale_editor_before_it_writes_when_a_peer_clears_the_pointer() {
         let (_lock, _env, home) = locked_provider_env("peer-clear");
         let store_path = home.join("acp-providers.json");
 
@@ -5067,8 +5144,8 @@ mod tests {
         let worker = std::thread::spawn(move || {
             // The worker's manager carries an ARMED divergence gate, so its
             // save parks between the pre-lock read (which saw the keyed
-            // record) and the under-lock fresh read — the exact window the
-            // guard re-validates.
+            // record) and the lock acquisition — holding NO lock, before any
+            // keychain write (round-38 review item 4).
             let (worker_manager, gate) =
                 ProviderManager::new_with_armed_divergence_gate(SystemCredentialStore::new());
             gate_tx.send(gate).unwrap();
@@ -5090,7 +5167,7 @@ mod tests {
 
         // The peer lands its `--delete-key` inside the parked window: the
         // pointer is cleared on disk (the keychain entry the peer deleted
-        // is already gone).
+        // is already gone) while the worker holds no lock.
         let gate = gate_rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("worker must hand over the gate");
@@ -5102,8 +5179,11 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
         file["agents"]["codex"]["providers"][0]["credential"] = serde_json::Value::Null;
         fs::write(&store_path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
-        // Release only AFTER the rewrite is on disk: the worker's fresh
-        // re-read must observe it.
+        SystemCredentialStore::new()
+            .delete(&CredentialReference::for_acp_provider("codex", &created.id))
+            .expect("the peer's keychain delete");
+        // Release only AFTER the peer's writes are in place: the worker's
+        // under-lock re-read must observe them.
         gate.release();
 
         let result = worker.join().unwrap();
@@ -5119,20 +5199,23 @@ mod tests {
                 .get(&reference)
                 .expect("keychain read"),
             None,
-            "the save must take back the key it wrote"
+            "the refused edit must neither write its replacement nor resurrect anything: \
+             the keychain keeps exactly what the peer's delete-key left behind",
         );
         let _ = fs::remove_dir_all(&home);
     }
 
-    /// Round-49 review, the mirror direction of the peer-clear test: a peer
-    /// FIRST-KEY save landing in the same parked window moves the pointer
-    /// `None → Some`, so the entry at the deterministic reference is now the
-    /// PEER's committed, live pointer. The save must still refuse honestly,
-    /// but must NOT take back the key it wrote — deleting it would leave the
-    /// peer's record with `has_credential: true` over an empty keychain (our
-    /// value was clobbered by the peer's write anyway).
+    /// Round-49 review, upgraded by round-38 review item 4 into the true
+    /// first-save race: the peer's FIRST-KEY save completes ENTIRELY (its
+    /// keychain write AND its committed `Some(reference)` pointer) between
+    /// the stale editor's pre-lock read and the editor's lock acquisition —
+    /// the parked pre-lock window. The editor must refuse BEFORE writing its
+    /// own value: the old shape wrote first, detected the divergence only
+    /// after the fact, and skipped recovery because the surviving record
+    /// owns the same deterministic reference — leaving the failed edit's
+    /// value effective over the peer's committed key.
     #[test]
-    fn save_keeps_the_written_key_when_a_peer_commits_a_first_key() {
+    fn save_refuses_the_stale_editor_before_it_writes_when_a_peer_commits_a_first_key() {
         let (_lock, _env, home) = locked_provider_env("peer-first-key");
         let store_path = home.join("acp-providers.json");
 
@@ -5158,14 +5241,20 @@ mod tests {
         );
 
         let created_id = created.id.clone();
-        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<Arc<DivergenceGate>>();
+        // The worker's keychain is a RECORDING double so the test can prove
+        // the refused editor never issued a single write (round-38 review
+        // item 4): on the pre-fix shape the editor's own `set` ran first and
+        // the divergence was only detected afterwards.
+        let worker_double = Arc::new(RecordingCredentialStore::new());
+        let mut worker_manager = ProviderManager::new_with_credential_store(worker_double.clone());
+        let gate = Arc::new(DivergenceGate::default());
+        gate.arm();
+        worker_manager.divergence_gate = gate.clone();
         let worker = std::thread::spawn(move || {
             // Same parked window as the peer-clear test: the worker's save
-            // has written its key and read the keyless record, then parks
-            // before the under-lock fresh read.
-            let (worker_manager, gate) =
-                ProviderManager::new_with_armed_divergence_gate(SystemCredentialStore::new());
-            gate_tx.send(gate).unwrap();
+            // read the keyless record, then parks before the lock
+            // acquisition — it has NOT captured or written anything yet
+            // (round-38 review item 4).
             worker_manager.save(
                 "codex",
                 Some(&created_id),
@@ -5180,12 +5269,10 @@ mod tests {
             )
         });
 
-        // The peer lands its FIRST-KEY save inside the parked window: the
+        // The peer's FIRST-KEY save completes inside the parked window: the
         // keychain entry at the reference now holds the PEER's value and the
         // store file carries the peer's committed `Some(reference)` pointer.
-        let gate = gate_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("worker must hand over the gate");
+        // The editor holds no lock while parked, so the peer lands freely.
         assert!(
             gate.wait_until_arrived(std::time::Duration::from_secs(10)),
             "the save must reach the divergence window within the deadline"
@@ -5199,8 +5286,8 @@ mod tests {
         file["agents"]["codex"]["providers"][0]["credential"] =
             serde_json::to_value(&reference).unwrap();
         fs::write(&store_path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
-        // Release only AFTER the peer writes are on disk: the worker's fresh
-        // re-read must observe them.
+        // Release only AFTER the peer writes are in place: the worker's
+        // under-lock re-read must observe them.
         gate.release();
 
         let result = worker.join().unwrap();
@@ -5210,13 +5297,19 @@ mod tests {
             rendered.contains("被并发修改"),
             "the refusal must name the concurrent modification, got: {rendered}"
         );
+        assert!(
+            worker_double.ops().iter().all(|op| !op.starts_with("set:")),
+            "the refused editor must not write its value before refusing: {:?}",
+            worker_double.ops()
+        );
         assert_eq!(
             SystemCredentialStore::new()
                 .get(&reference)
                 .expect("keychain read")
                 .as_deref(),
             Some("sk-round49-peer-first-key"),
-            "the peer's live key must survive the refused save"
+            "the peer's live key must survive the refused save: the editor must have \
+             refused before writing its own value over it",
         );
         let _ = fs::remove_dir_all(&home);
     }
@@ -5384,9 +5477,10 @@ mod tests {
         let created_id = created.id.clone();
         let (gate_tx, gate_rx) = std::sync::mpsc::channel::<Arc<DivergenceGate>>();
         let worker = std::thread::spawn(move || {
-            // Armed gate: the save parks after its pre-lock credential work
-            // (which read the pre-lock value) and before its under-lock fresh
-            // record re-read.
+            // Armed gate: the save parks between its pre-lock read and the
+            // lock acquisition (round-38 review item 4), so the peer rotation
+            // below lands before the save takes the section lock and reads
+            // the value authoritatively under it.
             let (worker_manager, gate) =
                 ProviderManager::new_with_armed_divergence_gate(SystemCredentialStore::new());
             gate_tx.send(gate).unwrap();
