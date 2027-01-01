@@ -289,7 +289,12 @@ const EXPECTED_SURFACE = {
   // splitQueuedMentionParts — already bound). All three are base-local
   // helpers behind existing exported keys, so no cluster literal gains a
   // dep — count only.
-  sharedFnCount: 355,
+  // PR #940 round-36 review (+1 vs 355): stripCurrentDirSegments backs the
+  // exported sameResolvedWorkspaceFile (2027-01-01 finding 2, dot-prefixed
+  // relative forms of the same workspace file) and walks only its argument —
+  // sameResolvedWorkspaceFile's dep set is unchanged, so no cluster literal
+  // gains a dep — count only.
+  sharedFnCount: 356,
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement

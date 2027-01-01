@@ -5367,10 +5367,29 @@
   // migrates only on verbatim normalized identity. Fail-closed: an
   // unrecognized geometry keeps the record where it is (a possibly-missed
   // rescue) instead of moving it onto an unverified file.
+  //
+  // 2027-01-01 review P2: a current-directory segment is spelling noise —
+  // "./sub/notes.md" names the same workspace file as "sub/notes.md" — but
+  // every comparison here ran verbatim, so the dot-prefixed tracked form
+  // never matched the absolute form of the same file: the tracker swapped the
+  // entry to the absolute path while the draft stayed stranded under the old
+  // key (the draft cache is deliberately verbatim, round-13 F-12), and
+  // reopening by the absolute path showed the disk version. Both sides of
+  // every comparison below are therefore compared in the dot-stripped
+  // domain; the cache keys themselves stay verbatim (the rekey moves the
+  // record, nothing here rewrites stored paths). Parent-directory segments
+  // ("..") are NOT resolved: they change which file a path names and belong
+  // to the fail-closed unknown-geometry bucket.
+  function stripCurrentDirSegments(p) {
+    const parts = p.split("/");
+    if (!parts.includes(".")) return p;
+    return parts.filter(function (part) { return part !== "."; }).join("/");
+  }
+
   function sameResolvedWorkspaceFile(fromPath, toPath, sid) {
     if (!fromPath || !toPath) return false;
-    const from = normalizedPath(fromPath);
-    const to = normalizedPath(toPath);
+    const from = stripCurrentDirSegments(normalizedPath(fromPath));
+    const to = stripCurrentDirSegments(normalizedPath(toPath));
     if (from === to) return true;
     // Only the relative→absolute direction is ambiguous; absolute forms are
     // globally unique and migrate on verbatim identity only.
