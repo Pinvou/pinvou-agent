@@ -218,7 +218,11 @@ def _ast_signature_ok(source, function, parameters, root=None):
     graded def are honest: their loads cannot rebind the vouched binding
     and call only the def this check just inspected (round-r6 P2-2 — the
     previous final-mention rule false-failed helper/class layouts, feeding
-    passed=False into graded receipts).
+    passed=False into graded receipts). Lambda bodies defer the same way
+    (round-r8 review P2-2): `quick_quote = lambda price, percent:
+    discount(price, percent)` after the def is an honest alias, while a
+    lambda immediately CALLED in the tail still executes at import and
+    stays rejected.
 
     When root is supplied (the graded production path), the source is read
     through the same trusted-size capped reader as every other model-writable
@@ -311,6 +315,14 @@ def _ast_signature_ok(source, function, parameters, root=None):
         # executable mentions (the stub-def forgery shape), and any nested
         # store that reaches the module namespace (a `global <name>`
         # declaration) is the binding scan's rejection, never this scan's.
+        # Round-r8 review P2-2 adds lambda bodies to the deferral: a lambda
+        # body is a deferred scope exactly like a def body (binding an
+        # alias executes neither its body nor any rebinding), so an honest
+        # `quick_quote = lambda price, percent: discount(price, percent)`
+        # tail alias is not a mention — while a lambda IMMEDIATELY CALLED
+        # in the tail statement (the `(lambda: discount())()` forgery
+        # shape) executes its body at import and stays rejected through the
+        # Call arm, which walks that body non-deferred.
         # The match arms are subsumed by the binding scan in the current
         # tail-scan order — a capture of the graded name is itself a
         # binding, and the binding check runs first — but the mention walk
@@ -329,6 +341,29 @@ def _ast_signature_ok(source, function, parameters, root=None):
                 return not deferred
             if isinstance(current, ast.MatchMapping) and current.rest == function:
                 return not deferred
+            if isinstance(current, ast.Call):
+                if not deferred and isinstance(current.func, ast.Lambda):
+                    # An import-executable call of a lambda runs its body
+                    # NOW: walk the body (and the executed arguments)
+                    # non-deferred so the Lambda deferral below never
+                    # covers an executed call of the lambda in the
+                    # statement itself. Inside a deferred scope the whole
+                    # call is deferred anyway.
+                    if walk(current.func.body, False):
+                        return True
+                    return any(walk(child, False)
+                               for child in ast.iter_child_nodes(current)
+                               if child is not current.func)
+                return any(walk(child, deferred)
+                           for child in ast.iter_child_nodes(current))
+            if isinstance(current, ast.Lambda):
+                # The lambda body owns a deferred scope like a def body
+                # (round-r8 review P2-2): everything merely nested there
+                # runs only when the alias is later called. The parameter
+                # defaults are not part of the deferral's coverage, drawing
+                # the same boundary the def arm draws around its
+                # decorators/defaults.
+                return walk(current.body, True)
             if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef,
                                     ast.ClassDef)):
                 if current.name == function:

@@ -471,6 +471,64 @@ class ForgeResistancePins(unittest.TestCase):
                     api._ast_signature_ok(module, "discount", ["price", "percent"]),
                     f"{label}: branch-nested module-executable rebinding/mention stays rejected")
 
+    def test_ast_check_accepts_honest_tail_lambda_alias_referencing_the_api(self):
+        # Round-r8 review P2-2: an honest module-tail lambda alias whose
+        # BODY merely references the graded name (`quick_quote = lambda
+        # price, percent: discount(price, percent)` next to an honest
+        # discount def) false-failed both graded flags. The tail mention
+        # walk exempted only def/class bodies, so the deferred lambda-body
+        # load counted as an import-time-executable mention, ast_ok went
+        # False, and `forged = signature_ok and not ast_ok` forced both
+        # flags False on the honest runtime stream. Binding the alias
+        # executes neither its body nor any rebinding — a lambda body is a
+        # deferred scope like a def body (RED pre-fix: ast_ok False on
+        # every shape below and {False, False} end-to-end).
+        plain = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
+        honest_shapes = {
+            "module_tail_lambda_alias":
+                plain + "quick_quote = lambda price, percent: discount(price, percent)\n",
+            "branch_tail_lambda_alias":
+                plain + "if __debug__:\n"
+                        "    quick_quote = lambda price, percent: discount(price, percent)\n",
+            "stored_lambda_with_nested_iife":
+                plain + "_delayed = lambda: (lambda: discount())()\n",
+        }
+        for label, source in honest_shapes.items():
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as directory:
+                module = Path(directory) / "calculator.py"
+                module.write_text(source)
+                self.assertTrue(
+                    api._ast_signature_ok(module, "discount", ["price", "percent"]),
+                    f"{label}: a deferred lambda-body reference is honest")
+        # The alias layout also keeps its end-to-end verdicts: pre-fix
+        # ast_ok=False forced forged=True and failed both graded flags.
+        self.assertEqual(self.run_fixture(honest_shapes["module_tail_lambda_alias"]),
+                         {"signature_preserved": True, "keyword_calls_correct": True})
+
+    def test_lambda_call_shapes_stay_rejected(self):
+        # Regression guards bounding the lambda-body deferral: a lambda
+        # IMMEDIATELY CALLED in an import-executable tail statement (the
+        # `(lambda: discount())()` forgery shape) executes its body at
+        # import, so those loads stay import-time mentions — the exemption
+        # covers deferred lambda bodies only, never an executed call of the
+        # lambda in the statement itself, and an executed call's ARGUMENTS
+        # execute too. Every shape below was already rejected at base by
+        # the transparent walk; they must stay rejected post-fix.
+        plain = "def discount(price, percent):\n    return price * (100 - percent) // 100\n"
+        rejected_shapes = {
+            "iife_at_module_tail": plain + "(lambda: discount())()\n",
+            "iife_inside_branch": plain + "if __debug__:\n    (lambda: discount())()\n",
+            "iife_argument_load": plain + "(lambda *a, **k: 0)(discount)\n",
+            "iife_inside_plain_call": plain + "print((lambda: discount())())\n",
+        }
+        for label, source in rejected_shapes.items():
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as directory:
+                module = Path(directory) / "calculator.py"
+                module.write_text(source)
+                self.assertFalse(
+                    api._ast_signature_ok(module, "discount", ["price", "percent"]),
+                    f"{label}: an import-time-executed lambda body stays a mention")
+
     def test_ast_check_rejects_post_def_rebinding_of_the_graded_name(self):
         plain = "def discount(price, percent):\n    return price * (100 - percent) // 100\n"
         rebinding_shapes = {
