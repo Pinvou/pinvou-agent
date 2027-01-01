@@ -63,10 +63,42 @@ function bootTauriChatEventsListener(state) {
     currentStreamText: { value: '' },
     currentStreamId: { value: 0 },
   };
+  // Deps the chat-events factory reads that this recovery-parity harness
+  // intentionally leaves unwired. Each name is registered (as undefined) so
+  // the factory's own inline fallbacks apply; any access OUTSIDE this list
+  // fails loud below instead of silently resolving to a no-op (the old
+  // Proxy fallback hid renamed and newly added deps behind a () => {}).
+  for (const prop of [
+    'addAuthoritySyncNotice', 'addOrMergePruneCompaction', 'appendToolItemOutput',
+    'applyAuthoritativeModeState', 'artifactPathFromToolOutput', 'autoCreateScheduledTaskDraft',
+    'authoritySyncBufferSnapshot', 'basename', 'captureSteerPositions',
+    'ensureSessionBufferLoaded', 'extractArtifactPaths', 'fileMutationAction',
+    'findPresentedArtifact', 'finishBackgroundToolItem', 'flushAssistantMessageToHistory',
+    'flushPendingTextBlock', 'flushQueued', 'getBuffer',
+    'handleMemoryWrite', 'hasChatItemForTool', 'hasUnresolvedItem',
+    'hydratedMessageKey', 'isAbsPath', 'isBusyFor',
+    'isDeliverable', 'isInternalRuntimeUserMessage', 'isNotifySuppressed',
+    'isPresentArtifactTool', 'isScheduledRunSession', 'isShellExecutionTool',
+    'markBackgroundToolItem', 'markRemoteTurn', 'markScheduledInitialTurnTerminal',
+    'markTurnDirtyArtifact', 'mentionsShellTool', 'normalizedPath',
+    'noteArtifactChange', 'patchLastItem', 'persistMessagesFor',
+    'presentArtifactAbsPath', 'reconcileRemoteTurn', 'recordAuthoritySyncDiagnostic',
+    'recordSteeredMessages', 'refreshHistoryList', 'renderMarkdown',
+    'resetPendingAssistant', 'safeConsoleInfo', 'saveWorkingSetTo',
+    'scheduleScheduledRunRefresh', 'scheduleShellNotify', 'scheduleShellPoll',
+    'settleSteerCommitted', 'settleSteerDropped', 'shouldUseToolOutputAsArtifact',
+    'startThinking', 'stopThinking', 'thinkingIdle',
+    'thinkingTool', 'toolCallAlreadyFinished', 'toolCallAlreadyStarted',
+    'toolResultDisplayContent', 'trackArtifact', 'untrackArtifact',
+    'updatePresentedArtifact', 'updateToolItem', 'userMessageDisplayText',
+  ]) {
+    defaults[prop] = undefined;
+  }
   const context = new Proxy(defaults, {
     get(target, prop) {
+      if (typeof prop === 'symbol') return undefined;
       if (prop in target) return target[prop];
-      return () => {};
+      throw new Error('chat-events parity harness: missing context dep "' + String(prop) + '" — add it to the explicit harness surface');
     },
   });
   const sandbox = {
