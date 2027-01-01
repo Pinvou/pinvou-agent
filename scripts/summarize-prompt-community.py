@@ -657,9 +657,12 @@ if __name__ == "__main__":
                 # family_groups 里以裸无路径 ValueError（"incomplete task
                 # family"）出局（round-r9 评审 B7 探针：repetition -1）：
                 # 与 manifest_repetitions 同一条命名口径，在读取端点名文件
-                # 与行号。
-                if field == "repetition" and value < 0:
-                    raise ValueError(f"{path}:{number}: receipt row repetition must be a "
+                # 与行号。负 turn 此前被读取端放行、与 repetition 不对称
+                # （round-r12 评审 P3）：合法写端从不产出负 turn，放行只会
+                # 在计划对账/聚合深处以路径不清的形状出局——同一条命名口径
+                # 覆盖两个计数字段。
+                if value < 0:
+                    raise ValueError(f"{path}:{number}: receipt row {field} must be a "
                                      f"non-negative integer (got {value!r})")
             # Absurd turn values are rejected instead of driving the weak
             # partial check's expected cardinality (round-r2 P3; the

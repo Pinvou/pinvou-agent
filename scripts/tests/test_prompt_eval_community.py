@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -373,6 +374,67 @@ class CommunityNonDictReportTests(unittest.TestCase):
             rows = [json.loads(line) for line in
                     (args.output / "results.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertEqual([row["status"] for row in rows], ["host_error", "host_error"])
+
+
+class CommunitySummarizerReaderTests(unittest.TestCase):
+    """Reader pins for the community summarizer (round-r12 P3): the reader
+    admitted a negative turn, asymmetric against the existing negative-
+    repetition rejection. Legit producers never write negative turns; a
+    corrupt or hand-edited row is named at the read site (file and line,
+    same style as the repetition rejection). The pin runs the real CLI
+    end-to-end, mirroring the round-r9 repetition pins in the community-
+    stats battery."""
+
+    RUN_ID = "run-community-reader-pins"
+
+    def _receipt_row(self, **overrides):
+        row = {"model_id": "m1", "model": "fixture", "variant": "candidate",
+               "repetition": 0, "scenario": "consult", "turn": 0,
+               "passed": True, "partition": "regression",
+               "dimensions": {"outcome": {}, "workflow": {}, "safety": {}},
+               "checks": {"completed": True}, "run_id": self.RUN_ID}
+        row.update(overrides)
+        return row
+
+    def _write_run(self, directory, rows):
+        directory = Path(directory)
+        (directory / "results.jsonl").write_text(
+            "".join(json.dumps(row, ensure_ascii=True) + "\n" for row in rows),
+            encoding="utf-8")
+        (directory / "manifest.json").write_text(json.dumps({
+            "variant": "candidate", "scenarios": ["consult"],
+            "model_ids": ["m1"], "repetitions": 1,
+            "run_id": self.RUN_ID}), encoding="utf-8")
+        return directory
+
+    def _run_summarizer(self, directory):
+        return subprocess.run(
+            [sys.executable, str(SCRIPTS / "summarize-prompt-community.py"),
+             str(Path(directory) / "results.jsonl"), "--repetitions", "1"],
+            capture_output=True, text=True, timeout=120)
+
+    def test_negative_turn_receipt_row_is_named_at_read_time(self):
+        # RED pre-fix: the plain-int typing admits -1 and the CLI exits 0
+        # with a summary built from the negative turn.
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_run(directory, [self._receipt_row(turn=-1)])
+            result = self._run_summarizer(directory)
+            self.assertNotEqual(result.returncode, 0)
+            output = result.stdout + result.stderr
+            self.assertNotIn("exceeds the sanity cap", output,
+                             "a negative turn is out-of-range, not over-cap: "
+                             "the named non-negative rejection must fire")
+            self.assertIn("receipt row turn must be a non-negative integer "
+                          "(got -1)", result.stderr)
+
+    def test_negative_repetition_rejection_keeps_its_named_style(self):
+        # The sibling style this fix generalizes stays byte-identical.
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_run(directory, [self._receipt_row(repetition=-1)])
+            result = self._run_summarizer(directory)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("receipt row repetition must be a non-negative "
+                          "integer (got -1)", result.stderr)
 
 
 if __name__ == "__main__":
