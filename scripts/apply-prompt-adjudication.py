@@ -46,12 +46,14 @@ ADJUDICATION_OUTPUT_MARKERS = frozenset({
 })
 # 兄弟工具写入行内的判定标记：校准写入 lexical_equivalence_calibration，
 # 审计（audit-prompt-eval）从会话记录重算 passed/checks 后写入
-# automated_passed/audit_version/tool_accounting_changed——这些工具会改写
+# automated_passed/audit_version/tool_accounting_changed，并在未沙箱校验器
+# 路径补写 audit_unsandboxed_verifier——这些工具会改写
 # 行内 checks/passed，携带它们的行再被裁决或校准都会把冻结记录重基线到
 # 派生值（评审 P2；round-h 评审 P2，live 复现）。
 SIBLING_OUTPUT_MARKERS = frozenset({
     "lexical_equivalence_calibration",
     "automated_passed", "audit_version", "tool_accounting_changed",
+    "audit_unsandboxed_verifier",
 })
 # 本工具输出的全部裁决标记 + 兄弟工具写入行内的判定标记：重复应用守卫按此
 # 全集合拒绝（裁决输入必须是原始自动回执），避免「守卫集合」与「输出标
