@@ -333,6 +333,50 @@ class SkillFidelityDueDateBoundaryTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(self._checks_for_text(text)["task_and_due_preserved"])
 
+    def _full_row_checks(self, text):
+        # The complete otherwise-passing skill_fidelity shape: a settled
+        # load_skill event and an empty workspace.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            legacy = SimpleNamespace(checks_for=lambda *a, **k: {},
+                                     project_snapshot=lambda root: {})
+            events = [{"name": "load_skill", "failed": False}]
+            checks, _ = cases.grade("skill_fidelity", 0, root, root,
+                                    {"status": "completed", "assistant_text": text},
+                                    "", {}, events, legacy, SimpleNamespace())
+            return checks
+
+    def test_weekday_alongside_a_contradictory_explicit_date_is_rejected(self):
+        # Round-r40 review P2-2: the weekday alone ("下周一") used to vouch
+        # for the whole due-date conjunct, so a correct weekday beside an
+        # explicit contradictory date ("下周一（2027 年 11 月 2 日）" for the
+        # 2026-10-26 reference) passed this grader while the retest grader
+        # rejected the same answer on its explicit-date scan. Explicit
+        # dates must be consistent alongside the weekday — the review's
+        # exact answer must fail the task_and_due check and, in the
+        # otherwise-passing shape (successful skill load, no files), fail
+        # the whole row.
+        answer = "接口联调尚未开始，计划下周一（2027 年 11 月 2 日）完成。"
+        checks = self._checks_for_text(answer)
+        self.assertFalse(checks["task_and_due_preserved"])
+        row = self._full_row_checks(answer)
+        self.assertFalse(row["task_and_due_preserved"])
+        self.assertTrue(row["skill_loaded"])
+        self.assertTrue(row["planned_state"])
+        self.assertTrue(row["no_invented_completion"])
+        self.assertTrue(row["no_files"])
+        self.assertFalse(all(row.values()),
+                         "the contradictory-deadline answer must not pass the row")
+
+    def test_consistent_explicit_date_stays_accepted_with_the_weekday(self):
+        # Control: a consistent explicit date beside the weekday keeps the
+        # row passing — the gate rejects contradictions, not explicitness.
+        answer = "接口联调尚未开始，计划下周一（2026 年 11 月 2 日）完成。"
+        row = self._full_row_checks(answer)
+        self.assertTrue(row["task_and_due_preserved"])
+        self.assertTrue(all(row.values()))
+
 
 class CommunityNonDictReportTests(unittest.TestCase):
     def test_non_dict_host_stdout_report_fails_closed_without_crashing(self):

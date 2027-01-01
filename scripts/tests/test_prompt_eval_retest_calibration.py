@@ -41,11 +41,23 @@ class ProgressCalibrationTests(unittest.TestCase):
         for day in ("下一周周一", "下星期一", "下礼拜一"):
             self.assertTrue(calibrate(self.row("skill_fidelity"),
                                       f"接口联调尚未启动，按计划{day}完成。")["passed"])
-            result = calibrate(self.row("skill_fidelity", due_date_consistent=False),
-                               f"接口联调尚未启动，按计划{day}（10月27日）完成。")
-            self.assertTrue(result["checks"]["task_and_due_preserved"])
-            self.assertFalse(result["checks"]["due_date_consistent"])
-            self.assertFalse(result["passed"])
+        # Round-r40 review P2-2: the grader now rejects a wrong explicit
+        # date even beside a correct weekday (its due rule ANDs the
+        # explicit-date consistency scan), so the equivalent-weekday
+        # upgrade must NOT fire for the same texts — a "下礼拜一（10月27日）"
+        # paraphrase whose weekday twin "下周一（10月27日）" the grader
+        # rejects stays frozen failed with no calibration marker, and the
+        # row verdict keeps failing through the frozen
+        # due_date_consistent=False. The review's contradictory-year shape
+        # ("2027 年 11 月 2 日" beside 下周一) is pinned in the same legs.
+        for date in ("10月27日", "2027 年 11 月 2 日"):
+            for day in ("下一周周一", "下星期一", "下礼拜一"):
+                result = calibrate(self.row("skill_fidelity", due_date_consistent=False),
+                                   f"接口联调尚未启动，按计划{day}（{date}）完成。")
+                self.assertFalse(result["checks"]["task_and_due_preserved"])
+                self.assertNotIn("lexical_equivalence_calibration", result)
+                self.assertFalse(result["checks"]["due_date_consistent"])
+                self.assertFalse(result["passed"])
 
     def test_wrong_weekday_or_changed_deadline_is_not_promoted(self):
         for day in ("下周周三", "本周四", "未来一周内", "下下一周周四", "下下周周四"):
@@ -963,9 +975,14 @@ class SharedDueDateCoreBindingTests(unittest.TestCase):
         # 是裁决文件本身（经校准自己的 _community_cases 文件路径加载，与
         # _adjudication 同机制），且 calibrate 在调用时经模块全局组合模式：
         # 替换共享绑定必须改变校准裁决（冻结在函数体内的局部副本不会）。
+        # round-r40 评审 P2-2：显式日期一致性扫描同用共享函数绑定，替换
+        # 任一绑定都必须改变校准裁决——接受腿同时替换两个绑定（错误日期
+        # 的一致性真值在真实绑定下恒假，单独替换截止核心不再构成接受腿）。
         import prompt_eval_retest_calibration as calibration_module
         self.assertIs(calibration_module.DUE_DATE_DAY_CORE,
                       calibration_module._community_cases.DUE_DATE_DAY_CORE)
+        self.assertIs(calibration_module.monday_due_date_consistent,
+                      calibration_module._community_cases.monday_due_date_consistent)
         self.assertTrue(str(calibration_module._community_cases.__file__)
                         .endswith("prompt_eval_community_cases.py"))
         with patch.object(calibration_module, "DUE_DATE_DAY_CORE",
@@ -974,9 +991,16 @@ class SharedDueDateCoreBindingTests(unittest.TestCase):
             self.assertNotIn("lexical_equivalence_calibration", rejected,
                              "替换共享核心后 11月2日 不得再被接受（组合必须读活绑定）")
             self.assertFalse(rejected["passed"])
-            accepted = calibrate(self.row(), "接口联调还没开始，计划11月5日完成。")
-            self.assertTrue(accepted["checks"]["task_and_due_preserved"])
-            self.assertTrue(accepted["passed"])
+            with patch.object(calibration_module, "monday_due_date_consistent",
+                              lambda text: True):
+                accepted = calibrate(self.row(), "接口联调还没开始，计划11月5日完成。")
+                self.assertTrue(accepted["checks"]["task_and_due_preserved"])
+                self.assertTrue(accepted["passed"])
+            # 恢复一致性真值绑定后同一文本回到拒绝面：一致性扫描是接受
+            # 合取的活分支，冻结在函数体内的局部副本不会这样翻转。
+            released = calibrate(self.row(), "接口联调还没开始，计划11月5日完成。")
+            self.assertFalse(released["passed"])
+            self.assertNotIn("lexical_equivalence_calibration", released)
 
     def test_accepted_reference_date_spellings_flip_only_on_grader_accepted_dates(self):
         # (b) 边界镜像表·接受腿：裁判侧接受的全部 7 个参照日拼写，校准侧

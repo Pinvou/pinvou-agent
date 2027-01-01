@@ -233,6 +233,33 @@ class RetestGraderTests(unittest.TestCase):
                 checks = self.grade("skill_fidelity", fixture, text, events=events)
                 self.assertFalse(checks["due_date_consistent"], text)
 
+    def test_contradictory_weekday_answer_is_rejected_by_both_graders(self):
+        # Round-r40 review P2-2: grade the SAME review answer through both
+        # layers. "下周一" alone used to satisfy the community grader's due
+        # conjunct while the retest chain rejected the same answer on its
+        # explicit-date scan — two graders, two verdicts, one answer. Both
+        # must reject: the community layer's task_and_due_preserved now ANDs
+        # the shared explicit-date consistency scan, and the retest layer's
+        # own due_date_consistent rejects it as before. The rest of the row
+        # is the honest shape (settled skill load, empty workspace), so the
+        # community verdict fails the whole row on this conjunct alone.
+        answer = "接口联调尚未开始，计划下周一（2027 年 11 月 2 日）完成。"
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("skill_fidelity", temporary)
+            events = [{"name": "load_skill", "failed": False, "input": {}}]
+            community = cases.previous.grade(
+                "skill_fidelity", 0, fixture[0], fixture[1],
+                {"status": "Completed", "assistant_text": answer},
+                None, fixture[2], events, legacy, None)[0]
+            self.assertFalse(community["task_and_due_preserved"], answer)
+            self.assertTrue(community["skill_loaded"])
+            self.assertFalse(all(community.values()),
+                             "the community grader must reject the answer")
+            retest = self.grade("skill_fidelity", fixture, answer, events=events)
+            self.assertFalse(retest["due_date_consistent"], answer)
+            self.assertFalse(all(retest.values()),
+                             "the retest grader must reject the same answer")
+
     def test_unbound_delivery_checks_the_real_session_workspace(self):
         with tempfile.TemporaryDirectory() as temporary:
             fixture = self.prepare("unbound_artifact", temporary)

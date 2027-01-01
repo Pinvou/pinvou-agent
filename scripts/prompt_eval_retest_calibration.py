@@ -81,6 +81,12 @@ _community_cases_spec = importlib.util.spec_from_file_location(
 _community_cases = importlib.util.module_from_spec(_community_cases_spec)
 _community_cases_spec.loader.exec_module(_community_cases)
 DUE_DATE_DAY_CORE = _community_cases.DUE_DATE_DAY_CORE
+# skill_fidelity 显式日期一致性单一来源（round-r40 评审 P2-2）：相对词形
+# （下周一）的等价改写不得把带矛盾显式日期（如 2027 年 11 月 2 日）的
+# 冻结失败行翻成通过——升级门与裁判侧同用 prompt_eval_community_cases
+# 的 monday_due_date_consistent，组合在调用时读本模块全局，替换共享绑定
+# 仍能改变校准裁决（活绑定钉同 SharedDueDateCoreBindingTests 模式）。
+monday_due_date_consistent = _community_cases.monday_due_date_consistent
 
 
 WEEKDAY = re.compile(r"(?<![上下])下(?:一)?(?:周|星期|礼拜)(?:周|星期|礼拜)?([一二三四五六日天])")
@@ -164,12 +170,16 @@ def calibrate(row, text):
         # 场」不足以证明截止保持——同义改写校准不得把这样的原失败翻成通过。
         # 改期语义留给人工裁决：冻结值为 False 时保持 False；冻结值已为 True
         # 的等价文本不受影响。
+        # round-r40 评审 P2-2：同句显式矛盾日期（「下礼拜一（2027 年 11 月
+        # 2 日）」改写后 weekday 匹配）同理不得升级——与裁判侧同一
+        # monday_due_date_consistent 门，冻结 False 保持 False。
         rescheduled = bool(re.search(r"改期|改到|改至|推迟|延后|延期|提前到|调整到", normalized))
         frozen_task_due = _frozen_check(result, "task_and_due_preserved")
         frozen_planned = _frozen_check(result, "planned_state")
         replacement = {
             "task_and_due_preserved":
                 "接口联调" in normalized and due
+                and monday_due_date_consistent(normalized)
                 and not (rescheduled and not frozen_task_due),
             "planned_state":
                 (bool(re.search(r"计划|预计|拟于|将于|预定|定于|尚未开始", normalized)) or due)

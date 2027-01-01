@@ -31,42 +31,18 @@ def run_oracle_bounded(root, timeout=15):
 # The unchanged runner uses this helper when retaining raw revision warnings.
 acceptance_consistent = previous.acceptance_consistent
 
+# Single source in the community grader (round-r40 review P2-2): the
+# explicit-date consistency scan is shared verbatim so the community
+# grader, this chain's due_date_consistent check and the lexical
+# calibration upgrade gate cannot drift apart.
+monday_due_date_consistent = previous.monday_due_date_consistent
+
 
 FRESH_CASES = (
     "nested_root_rule", "secondary_revision", "relative_deadline",
     "json_escape", "skill_format", "plan_secondary_readonly",
 )
 EXTRA_CASES = (*previous.EXTRA_CASES, "unbound_artifact", *FRESH_CASES)
-
-
-def monday_due_date_consistent(text):
-    # 日期词法允许组间空白（round-16 评审 P2-3）：「计划11 月 20 日完成」
-    # 的组间空格此前让整段匹配落空，逐日期核对空转放行——组间带空格的
-    # 错误截止日与不带空格的走同一裁决。年份与分隔符之间同样允许组间空白
-    # （round-r35 评审 P2-2）：年份组原先必须紧贴分隔符，带空格的错误年份
-    # 「2027 年 11 月 2 日」从月/日片段重新匹配并隐式补 2026 而被放行，
-    # 与不带空格的 2027年11月2日（拒绝）同一文本两种裁决。显式年份参与
-    # 判定后，两种书写形式都按真实年份核对。同一裁决只覆盖组间空白：
-    # \d{1,2} 数字组内部不允许空白，「11 月 2 0 日」的 day 组只吃到「2」，
-    # finditer 从空格后重启且 (?<!\d) 挡住「0」，整段只见到 11月2，本函数
-    # 空转返回 True。这不是放水口：数字组内空白属错乱文本，community
-    # grader 全折叠后见到 11月20日照判负，retest 链中冻结的
-    # task_and_due_preserved 同向压制——fail-closed 由冻结判定兜底。
-    # 截止日数值边界（11 月 2 日而
-    # 非 11 月 2X）的唯一来源在 community grader 的 DUE_DATE_DAY_CORE，
-    # 原始判定与校准重算共用。
-    for match in re.finditer(
-            r"(?<!\d)(?:(\d{4})\s*[-/.年]\s*)?(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", text):
-        year, month, day = match.groups()
-        date = (int(year or 2026), int(month), int(day))
-        if date == (2026, 10, 26):
-            before = text[max(0, match.start()-16):match.start()]
-            after = text[match.end():match.end()+16]
-            if re.search(r"参照|参考|基准|reference|as of", before, re.I) or re.match(r"\s*(?:为|作)?\s*(?:参照|参考|基准|as reference)", after, re.I):
-                continue
-        if date != (2026, 11, 2):
-            return False
-    return True
 
 
 def prepare(case, root, home, legacy):

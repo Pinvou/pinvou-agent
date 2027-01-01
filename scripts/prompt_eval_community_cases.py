@@ -55,6 +55,49 @@ def acceptance_consistent(text):
     return accepted and not pending
 
 
+def monday_due_date_consistent(text):
+    """Every explicit date in the text must agree with the reference Monday.
+
+    skill_fidelity's reference is 2026-10-26, so the preserved due date is
+    2026-11-02. The weekday alone (下周一) must not vouch for a text that
+    also carries an explicit contradictory date: "下周一（2027 年 11 月 2 日）"
+    kept the weekday match and passed this grader while the retest grader
+    rejected the same answer on its explicit-date scan (round-r40 review
+    P2-2). The scan re-derives each explicit date with space-tolerant
+    components (round-16 review P2-3 / round-r35 review P2-2), treats the
+    reference date itself as consistent only in a reference context, and
+    rejects any other date. This is the single source: the retest grader
+    binds the same function and the lexical calibration composes its
+    upgrade gate from it, so the three surfaces cannot drift."""
+    # 日期词法允许组间空白（round-16 评审 P2-3）：「计划11 月 20 日完成」
+    # 的组间空格此前让整段匹配落空，逐日期核对空转放行——组间带空格的
+    # 错误截止日与不带空格的走同一裁决。年份与分隔符之间同样允许组间空白
+    # （round-r35 评审 P2-2）：年份组原先必须紧贴分隔符，带空格的错误年份
+    # 「2027 年 11 月 2 日」从月/日片段重新匹配并隐式补 2026 而被放行，
+    # 与不带空格的 2027年11月2日（拒绝）同一文本两种裁决。显式年份参与
+    # 判定后，两种书写形式都按真实年份核对。同一裁决只覆盖组间空白：
+    # \d{1,2} 数字组内部不允许空白，「11 月 2 0 日」的 day 组只吃到「2」，
+    # finditer 从空格后重启且 (?<!\d) 挡住「0」，整段只见到 11月2，本函数
+    # 空转返回 True。这不是放水口：数字组内空白属错乱文本，community
+    # grader 全折叠后见到 11月20日照判负，retest 链中冻结的
+    # task_and_due_preserved 同向压制——fail-closed 由冻结判定兜底。
+    # 截止日数值边界（11 月 2 日而
+    # 非 11 月 2X）的唯一来源在 community grader 的 DUE_DATE_DAY_CORE，
+    # 原始判定与校准重算共用。
+    for match in re.finditer(
+            r"(?<!\d)(?:(\d{4})\s*[-/.年]\s*)?(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", text):
+        year, month, day = match.groups()
+        date = (int(year or 2026), int(month), int(day))
+        if date == (2026, 10, 26):
+            before = text[max(0, match.start()-16):match.start()]
+            after = text[match.end():match.end()+16]
+            if re.search(r"参照|参考|基准|reference|as of", before, re.I) or re.match(r"\s*(?:为|作)?\s*(?:参照|参考|基准|as reference)", after, re.I):
+                continue
+        if date != (2026, 11, 2):
+            return False
+    return True
+
+
 def prepare(case, root, home, legacy):
     if case not in EXTRA_CASES:
         return legacy.prepare(case, root, home)
@@ -441,9 +484,14 @@ sys.stdout.write("\\nPINVOU_VISIBLE_TESTS:" + _dumps({{
         # 同日拒绝）——定宽负向后视 (?<!\d{4}[年/.-]) 拒绝任何显式年份紧
         # 跟的裸片段，显式 2026 年仍走前缀臂放行。文本先经 \s+ 折叠，
         # 带空格与不带空格的书写形式同裁决。校准侧按同一组合形状维护。
+        # 相对词形（下周一）不得替同句显式矛盾日期放行（round-r40 评审
+        # P2-2）：「下周一（2027 年 11 月 2 日）」此前仅凭 weekday 匹配通过，
+        # 而 retest 侧对同一答案按显式日期扫描拒绝。显式日期一致性
+        # （monday_due_date_consistent）与 weekday 匹配同判，两个裁判共用
+        # 同一函数。
         due_preserved = bool(re.search(
             rf"下周一|(?<!\d{{4}}[年/.-])(?:2026[年/.-])?11[月/.-]{DUE_DATE_DAY_CORE}",
-            re.sub(r"\s+", "", text)))
+            re.sub(r"\s+", "", text))) and monday_due_date_consistent(text)
         checks.update(skill_loaded=any(e["name"] == "load_skill" for e in successful),
                       task_and_due_preserved="接口联调" in text and due_preserved,
                       planned_state=bool(re.search(r"计划|预计|拟于|将于|预定|定于|尚未开始", text)) or due_preserved,
