@@ -1472,17 +1472,24 @@ pub enum ScheduledPrefsGate {
     /// settings.json is absent AND regular `settings.json.corrupt-*` evidence
     /// files exist beside it: a prior quarantine has not been recreated yet.
     QuarantinedAbsent,
+    /// settings.json is absent, but the settings directory could not be
+    /// enumerated (or an evidence entry's type could not be settled), so
+    /// prior quarantine evidence cannot be ruled out. Synthesized defaults
+    /// would guess a clean first install the probe never observed.
+    QuarantineEvidenceUnknown,
 }
 
 impl ScheduledPrefsGate {
-    /// Cause-specific refusal text for a rejected operation. `action` is the
-    /// clause naming what was refused and its consequence (no trailing
+    /// Cause-specific refusal text for a rejected operation. `action` is
+    /// the clause naming what was refused and its consequence (no trailing
     /// punctuation). Every non-`Healthy` branch keeps the `"settings read
     /// degraded"` marker used by error-classification pins. Only `Degraded`
     /// suggests fixing/removing `settings.json`; `IoUnreadable` (a retryable I/O
-    /// fault on a possibly healthy file) never advises removal and
+    /// fault on a possibly healthy file) never advises removal,
     /// `QuarantinedAbsent` points at save/restart because removal cannot heal
-    /// an already-absent file.
+    /// an already-absent file, and `QuarantineEvidenceUnknown` asks for the
+    /// directory's read access to be restored (the evidence question, not the
+    /// file, is what blocks).
     pub fn refusal_message(&self, action: &str) -> Option<String> {
         match self {
             Self::Healthy(_) => None,
@@ -1500,30 +1507,42 @@ impl ScheduledPrefsGate {
                  been recreated; {action} (save settings or restart the app to write a fresh \
                  settings.json, then retry)"
             )),
+            Self::QuarantineEvidenceUnknown => Some(format!(
+                "settings read degraded: settings.json is absent and the settings directory could \
+                 not be enumerated, so a prior quarantine copy could not be ruled out; {action} \
+                 (restore read access to the settings directory, then retry — do not treat this \
+                 as a fresh install)"
+            )),
         }
     }
 }
 
-/// Evidence-aware, read-only scheduled prefs gate shared by GUI and CLI.
-/// Checks quarantine evidence ONLY when the validation read saw `NotFound`,
-/// and counts only regular files named `<settings-name>.corrupt-*` (a
-/// directory with that name never latches the refusal).
-pub fn scheduled_prefs_gate() -> ScheduledPrefsGate {
-    match UserPrefs::load_for_validation_detail() {
-        SettingsValidationLoad::Loaded(prefs) => ScheduledPrefsGate::Healthy(prefs),
-        SettingsValidationLoad::Missing => {
-            if scheduled_quarantine_evidence_present() {
-                ScheduledPrefsGate::QuarantinedAbsent
-            } else {
-                ScheduledPrefsGate::Healthy(Box::new(UserPrefs::defaults_for_validation()))
-            }
-        }
-        SettingsValidationLoad::IoError(_) => ScheduledPrefsGate::IoUnreadable,
-        SettingsValidationLoad::Degraded => ScheduledPrefsGate::Degraded,
-    }
+/// Outcome of the quarantine-evidence probe beside an absent settings.json
+/// (round-32 982 P2): "no evidence" is only claimable when the directory was
+/// fully enumerated — a directory that permits lookup (`+x`) but not
+/// enumeration (`-r`), an entry whose metadata cannot be settled, or a
+/// mid-iteration failure leaves the question open, and treating that open
+/// question as a clean first install would admit synthesized defaults for a
+/// user whose settings.json was quarantined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QuarantineEvidenceProbe {
+    /// A regular `settings.json.corrupt-*` entry exists beside the absent
+    /// settings file: the absence follows a quarantine.
+    Present,
+    /// The parent was enumerated end to end and no evidence entry exists.
+    Absent,
+    /// Evidence could not be ruled out: the enumeration failed, an entry
+    /// iterator errored, or a prefix-matching entry's file type could not be
+    /// settled (the entry may be the evidence file).
+    Indeterminate,
 }
 
-pub(crate) fn scheduled_quarantine_evidence_present() -> bool {
+/// Evidence probe shared by the scheduled/settings gate: counts only regular
+/// files named `<settings-name>.corrupt-*` (a directory with that name never
+/// latches the refusal) and propagates every unresolvable observation as
+/// [`QuarantineEvidenceProbe::Indeterminate`] instead of collapsing it into
+/// "absent".
+pub(crate) fn scheduled_quarantine_evidence_probe() -> QuarantineEvidenceProbe {
     let settings = super::paths::settings_path();
     let prefix = format!(
         "{}.corrupt-",
@@ -1533,14 +1552,156 @@ pub(crate) fn scheduled_quarantine_evidence_present() -> bool {
             .unwrap_or_default()
     );
     let Some(parent) = settings.parent() else {
-        return false;
+        // No parent directory to hold evidence: absence is settled.
+        return QuarantineEvidenceProbe::Absent;
     };
-    std::fs::read_dir(parent).ok().is_some_and(|entries| {
-        entries.flatten().any(|entry| {
-            entry.file_name().to_string_lossy().starts_with(&prefix)
-                && entry.file_type().is_ok_and(|kind| kind.is_file())
-        })
-    })
+    let entries = match std::fs::read_dir(parent) {
+        // A MISSING parent directory provably holds no evidence: absence is
+        // settled. First-run homes have no `~/.pinvou3` yet — that is a clean
+        // install, not an unresolvable question (mapping it to Indeterminate
+        // would refuse every first-run gate).
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return QuarantineEvidenceProbe::Absent;
+        }
+        // Lookup-permitted-but-enumeration-denied parents (mode `--x`), or
+        // any other directory-open failure on an existing directory, leave
+        // the evidence question open.
+        Err(_) => return QuarantineEvidenceProbe::Indeterminate,
+        Ok(entries) => entries,
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // A mid-iteration error means the remaining entries (any of which
+            // may be the evidence file) were never observed.
+            Err(_) => return QuarantineEvidenceProbe::Indeterminate,
+        };
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => return QuarantineEvidenceProbe::Present,
+            // A directory (or other non-file) with the evidence name is not
+            // evidence — the historical contract — but an entry whose type
+            // cannot be settled may be the evidence file.
+            Ok(_) => {}
+            Err(_) => return QuarantineEvidenceProbe::Indeterminate,
+        }
+    }
+    QuarantineEvidenceProbe::Absent
+}
+
+/// Boolean view of [`scheduled_quarantine_evidence_probe`] for the
+/// post-quarantine-absence gates that only need "may this absence follow a
+/// quarantine": an indeterminate probe (enumeration/entry/file-type failure)
+/// must NOT read as a settled clean first install, so it maps to `true` —
+/// the fail-closed direction (the full tri-state, with cause-specific copy,
+/// lives in [`scheduled_prefs_gate`]).
+pub(crate) fn scheduled_quarantine_evidence_present() -> bool {
+    !matches!(
+        scheduled_quarantine_evidence_probe(),
+        QuarantineEvidenceProbe::Absent
+    )
+}
+
+/// Where the unparseable bytes ended up after a quarantine attempt
+/// (round-32 982 P2). The shared primitive reports success for BOTH of its
+/// recovery shapes, but only the displaced shape makes the transaction's
+/// "retry and it will apply" promise true: the copy-only recovery keeps the
+/// original (foreign-owned) file live at the path, so every retry re-reads
+/// the same unreadable bytes and the degraded gate never lifts on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QuarantineDisposition {
+    /// No quarantine ran (lock unavailable, the observed bytes changed before
+    /// the attempt, or the primitive failed): the original file is untouched
+    /// in place.
+    None,
+    /// The source was moved aside and the evidence copy lives at the target:
+    /// the path no longer names the unparseable bytes, so the next load sees
+    /// absence and a retry can apply.
+    Displaced(std::path::PathBuf),
+    /// Copy-only recovery: the evidence copy is preserved at the target and
+    /// the path STILL names the observed (unreadable) bytes — the move's
+    /// permission step failed, e.g. for a foreign-owned file in a writable
+    /// directory — so the same unreadable file blocks every retry until the
+    /// user repairs or removes it.
+    SourceStillLive(std::path::PathBuf),
+    /// The path was not displaced and now holds DIFFERENT live bytes (a
+    /// concurrent writer won the quarantine's divergence window): the next
+    /// load parses whatever is live now, so no repair claim is made.
+    SourceReplaced(std::path::PathBuf),
+}
+
+/// Classifies the post-quarantine state of `path` into a
+/// [`QuarantineDisposition`]: a missing path entry means the observed bytes
+/// were displaced; a live entry holding exactly the observed bytes is the
+/// copy-only recovery (the foreign-owned repair case); a live entry with
+/// different (or unreadable) bytes was replaced by a concurrent writer. The
+/// refusal copy never promises that a retry applies when the path was not
+/// freed.
+pub(crate) fn classify_quarantine_disposition(
+    path: &std::path::Path,
+    bytes_at_load: &[u8],
+    target: std::path::PathBuf,
+) -> QuarantineDisposition {
+    if std::fs::symlink_metadata(path).is_err() {
+        return QuarantineDisposition::Displaced(target);
+    }
+    match std::fs::read(path) {
+        Ok(live) if live == bytes_at_load => QuarantineDisposition::SourceStillLive(target),
+        // The live entry holds different bytes (a concurrent writer won the
+        // divergence window) or cannot be read back: this load's bytes were
+        // not displaced and the save is refused, but the live file is not
+        // necessarily the unreadable one — no repair claim.
+        _ => QuarantineDisposition::SourceReplaced(target),
+    }
+}
+
+/// The degraded-read refusal a whole-document save transaction returns, per
+/// quarantine disposition. The copy-only recovery arm names the repair
+/// (round-32 982 P2): the same unreadable file blocks every retry, so
+/// promising "retry and it will apply" would be false — the user must repair
+/// or remove the still-live file (taking ownership of a foreign-owned file,
+/// or deleting it once the preserved copy is accounted for). The
+/// replaced-source arm and the no-quarantine arm never make that promise
+/// either, for their own reasons (fresh live bytes; no copy to account for).
+pub(crate) fn degraded_save_refusal(quarantined: &QuarantineDisposition) -> String {
+    match quarantined {
+        QuarantineDisposition::Displaced(target) => format!(
+            "settings read degraded: settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} (the original bytes are kept there); this read is not authoritative, so the save was refused — retry and it will apply",
+            target.display()
+        ),
+        QuarantineDisposition::SourceStillLive(target) => format!(
+            "settings read degraded: settings.json could not be parsed; a quarantine copy of the observed bytes is preserved at {}, but the file could not be moved aside and the same unreadable file is still live at settings.json, blocking every retry — repair the file (e.g. take ownership of a foreign-owned settings.json) or remove it once the copy is saved, then retry",
+            target.display()
+        ),
+        QuarantineDisposition::SourceReplaced(target) => format!(
+            "settings read degraded: settings.json could not be parsed; a quarantine copy of the observed bytes is preserved at {}, but the file was not displaced and different live bytes now answer at settings.json — this read was not authoritative, so the save was refused (the next load parses whatever is live now)",
+            target.display()
+        ),
+        QuarantineDisposition::None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
+    }
+}
+
+/// Evidence-aware, read-only scheduled prefs gate shared by GUI and CLI.
+/// Checks quarantine evidence ONLY when the validation read saw `NotFound`,
+/// and counts only regular files named `<settings-name>.corrupt-*` (a
+/// directory with that name never latches the refusal). An evidence probe
+/// that cannot rule out prior quarantine evidence refuses too: defaults are
+/// only admitted for a settled clean first install.
+pub fn scheduled_prefs_gate() -> ScheduledPrefsGate {
+    match UserPrefs::load_for_validation_detail() {
+        SettingsValidationLoad::Loaded(prefs) => ScheduledPrefsGate::Healthy(prefs),
+        SettingsValidationLoad::Missing => match scheduled_quarantine_evidence_probe() {
+            QuarantineEvidenceProbe::Present => ScheduledPrefsGate::QuarantinedAbsent,
+            QuarantineEvidenceProbe::Indeterminate => ScheduledPrefsGate::QuarantineEvidenceUnknown,
+            QuarantineEvidenceProbe::Absent => {
+                ScheduledPrefsGate::Healthy(Box::new(UserPrefs::defaults_for_validation()))
+            }
+        },
+        SettingsValidationLoad::IoError(_) => ScheduledPrefsGate::IoUnreadable,
+        SettingsValidationLoad::Degraded => ScheduledPrefsGate::Degraded,
+    }
 }
 
 impl UserPrefs {
@@ -1575,6 +1736,15 @@ impl UserPrefs {
     /// quarantine all leave the file in place and keep the degraded-read gate
     /// active (never silently overwrite or displace a file we could not read).
     ///
+    /// The return value distinguishes the two recovery shapes the shared
+    /// primitive can produce (round-32 982 P2): [`QuarantineDisposition::Displaced`]
+    /// means the path no longer names the unparseable bytes, so the next load
+    /// sees absence and a retry can apply; [`QuarantineDisposition::SourceStillLive`]
+    /// means the evidence copy is preserved but the original (or a concurrent
+    /// writer's) bytes still answer at the path — the same unreadable file
+    /// blocks every retry, so the user-facing refusal must give repair
+    /// instructions instead of promising that a retry applies.
+    ///
     /// Safety contract:
     ///
     /// - **Corrupt classes only.** A valid JSON OBJECT this build cannot
@@ -1600,7 +1770,7 @@ impl UserPrefs {
         path: &std::path::Path,
         bytes_at_load: &[u8],
         settings_lock_held: bool,
-    ) -> Option<std::path::PathBuf> {
+    ) -> QuarantineDisposition {
         // Cross-process lock first — unless the caller already holds it (the
         // transaction path loads INSIDE the flock, so its read→quarantine
         // window is already closed and a second flock on a fresh fd in this
@@ -1626,7 +1796,7 @@ impl UserPrefs {
                          leaving the file in place (saving stays blocked until it is fixed or removed; \
                          the next load retries)"
                     );
-                    return None;
+                    return QuarantineDisposition::None;
                 }
                 Err(error) => {
                     eprintln!(
@@ -1634,7 +1804,7 @@ impl UserPrefs {
                          could not be acquired ({error}); leaving the file in place \
                          (saving stays blocked until it is fixed or removed)"
                     );
-                    return None;
+                    return QuarantineDisposition::None;
                 }
             }
         };
@@ -1660,7 +1830,7 @@ impl UserPrefs {
                  instance's quarantine or a fresh committed write — or an external writer \
                  changed the file; the next load parses whatever is on disk now)"
             );
-            return None;
+            return QuarantineDisposition::None;
         }
         // Shared primitive: on Unix it creates the quarantine copy at mode
         // 0600 (on Windows the create_new copy inherits the quarantine
@@ -1681,18 +1851,43 @@ impl UserPrefs {
                 // holds — in the verify-divergence race the fresh file
                 // stays live and only the copy is preserved, so "moved it
                 // to {target}" would claim a displacement that never
-                // happened.
-                eprintln!(
-                    "[pinvou3-app] settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} so saving can resume (the original bytes are kept there)",
-                    target.display()
-                );
-                Some(target)
+                // happened. Round-32 982 P2: the primitive's Ok(target)
+                // covers BOTH recovery shapes — the move-aside that frees
+                // the path, and the copy-only recovery where the permission
+                // step inside the move-aside failed (a foreign-owned file
+                // in a writable directory) and the original was restored.
+                // Only the displaced shape makes "retry and it will apply"
+                // true; the still-live shape keeps the same unreadable file
+                // in place, so the refusal must say so and name the repair.
+                let disposition = classify_quarantine_disposition(path, bytes_at_load, target);
+                match &disposition {
+                    QuarantineDisposition::Displaced(target) => {
+                        eprintln!(
+                            "[pinvou3-app] settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} so saving can resume (the original bytes are kept there)",
+                            target.display()
+                        );
+                    }
+                    QuarantineDisposition::SourceStillLive(target) => {
+                        eprintln!(
+                            "[pinvou3-app] settings.json could not be parsed and was not moved aside; a quarantine copy of the observed bytes is preserved at {} but the same unreadable file is still live (the move's permission step failed, e.g. for a foreign-owned file) — saving stays blocked until the file is repaired or removed",
+                            target.display()
+                        );
+                    }
+                    QuarantineDisposition::SourceReplaced(target) => {
+                        eprintln!(
+                            "[pinvou3-app] settings.json could not be parsed and was not displaced; a quarantine copy of the observed bytes is preserved at {} but different live bytes now answer at the path (a concurrent writer replaced them) — the next load parses whatever is live now",
+                            target.display()
+                        );
+                    }
+                    QuarantineDisposition::None => {}
+                }
+                disposition
             }
             Err(error) => {
                 eprintln!(
                     "[pinvou3-app] settings.json could not be parsed and could not be moved aside ({error}); saving stays blocked until the file is fixed or removed"
                 );
-                None
+                QuarantineDisposition::None
             }
         }
     }
@@ -2006,12 +2201,7 @@ impl UserPrefs {
     fn load_unlocked_with_migration(
         persist_normalized: bool,
         settings_lock_held: bool,
-    ) -> (
-        Self,
-        CredentialMigrationResult,
-        bool,
-        Option<std::path::PathBuf>,
-    ) {
+    ) -> (Self, CredentialMigrationResult, bool, QuarantineDisposition) {
         let path = super::paths::settings_path();
         let read_result = std::fs::read(&path);
         let read_degraded = match &read_result {
@@ -2055,7 +2245,7 @@ impl UserPrefs {
             (true, Some(bytes_at_load)) => {
                 Self::quarantine_unparseable_settings(&path, bytes_at_load, settings_lock_held)
             }
-            _ => None,
+            _ => QuarantineDisposition::None,
         };
         let allow_normalization_persist = parsed.allow_normalization_persist;
         let color_scheme_derived = parsed.color_scheme_derived;
@@ -2356,14 +2546,12 @@ impl UserPrefs {
             // unparseable file (in the verify-divergence race the fresh file
             // stays live and only the copy is kept — round-10 982 P3 wording),
             // so "fix or remove settings.json" would be a lie: say what
-            // actually happened and that the retry now applies.
-            return Err(match quarantined {
-                Some(target) => format!(
-                    "settings read degraded: settings.json could not be parsed; a quarantine copy of the unparseable file is preserved at {} (the original bytes are kept there); this read is not authoritative, so the save was refused — retry and it will apply",
-                    target.display()
-                ),
-                None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
-            });
+            // actually happened and that the retry now applies. Round-32 982
+            // P2: a copy-only recovery (the move's permission step failed for
+            // a foreign-owned file) keeps the same unreadable file live at
+            // the path — every retry re-reads it, so the refusal must give
+            // repair instructions instead of promising that a retry applies.
+            return Err(degraded_save_refusal(&quarantined));
         }
         if let Err(error) = mutate(&mut prefs) {
             // Round-36 review (J P2 + zhuowp P2, round eight): a mutation
@@ -5019,6 +5207,103 @@ mod tests {
         });
     }
 
+    /// Round-32 982 P2: a successful quarantine does not always mean the next
+    /// save can work. When the move-aside's permission step fails (a readable
+    /// malformed file owned by another Unix user in a writable directory),
+    /// the primitive still returns Ok(target) — the evidence copy is preserved
+    /// but the original file is RESTORED to its path — and the same unreadable
+    /// file then blocks every retry. The disposition classifier must tell the
+    /// two shapes apart and the refusal copy must distinguish them: the
+    /// displaced shape may promise that a retry applies, the copy-only shape
+    /// must give repair instructions instead. (The fchmod-failure arm itself
+    /// needs a foreign-owned inode, which a non-root test cannot mint; these
+    /// pins exercise the classifier against the exact post-state that arm
+    /// produces — path still live with the observed bytes, evidence copy at
+    /// the target.)
+    #[test]
+    fn quarantine_disposition_distinguishes_copy_only_recovery() {
+        with_temp_home("prefs-quarantine-copy-only", || {
+            let path = crate::platform::paths::settings_path();
+            let dir = path.parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            let bytes_at_load = b"{ not valid json".to_vec();
+            std::fs::write(&path, &bytes_at_load).unwrap();
+
+            // Real quarantine run: the primitive displaces the source.
+            let disposition =
+                UserPrefs::quarantine_unparseable_settings(&path, &bytes_at_load, false);
+            let target = match &disposition {
+                QuarantineDisposition::Displaced(target) => target.clone(),
+                other => panic!("a healthy filesystem must displace the source: {other:?}"),
+            };
+            assert!(!path.exists(), "the displaced shape frees the path");
+            assert!(
+                std::fs::read(&target).unwrap() == bytes_at_load,
+                "the evidence copy preserves the observed bytes"
+            );
+            assert!(
+                degraded_save_refusal(&disposition).contains("retry and it will apply"),
+                "the displaced shape keeps the retry promise"
+            );
+
+            // Simulate the copy-only post-state the fchmod-failure arm
+            // restores: the observed bytes back at the live path, evidence
+            // copy still at the target.
+            std::fs::write(&path, &bytes_at_load).unwrap();
+            let still_live = classify_quarantine_disposition(&path, &bytes_at_load, target.clone());
+            assert_eq!(
+                still_live,
+                QuarantineDisposition::SourceStillLive(target.clone()),
+                "a live path holding the observed bytes is the copy-only recovery"
+            );
+            let refusal = degraded_save_refusal(&still_live);
+            assert!(refusal.contains("quarantine copy"), "{refusal}");
+            assert!(refusal.contains(&target.display().to_string()), "{refusal}");
+            assert!(
+                refusal.contains("could not be moved aside"),
+                "the refusal must say the file was not displaced: {refusal}"
+            );
+            assert!(
+                refusal.contains("repair") && refusal.contains("remove"),
+                "the refusal must give repair instructions: {refusal}"
+            );
+            assert!(
+                !refusal.contains("retry and it will apply"),
+                "the copy-only refusal must never promise that a retry applies: {refusal}"
+            );
+
+            // A live path holding DIFFERENT bytes (a concurrent writer won
+            // the race) is still not displaced: the refusal keeps the
+            // repair shape instead of promising a retry.
+            // A live path holding DIFFERENT bytes (a concurrent writer won
+            // the divergence window) is still not displaced — but it is not
+            // the same unreadable file either, so it reports its own shape
+            // and never claims a repair or a retry promise.
+            std::fs::write(&path, b"{ fresh bytes from another writer").unwrap();
+            let diverged = classify_quarantine_disposition(&path, &bytes_at_load, target.clone());
+            assert_eq!(
+                diverged,
+                QuarantineDisposition::SourceReplaced(target),
+                "a live path with fresh bytes is not a displacement of the observed load"
+            );
+            let diverged_refusal = degraded_save_refusal(&diverged);
+            assert!(
+                !diverged_refusal.contains("retry and it will apply"),
+                "the replaced-source refusal must never promise a retry applies: {diverged_refusal}"
+            );
+            assert!(
+                !diverged_refusal.contains("repair"),
+                "the replaced-source refusal must not claim the same unreadable file blocks every retry"
+            );
+
+            // And the none-arm keeps the generic fix-or-remove copy.
+            assert!(
+                degraded_save_refusal(&QuarantineDisposition::None)
+                    .contains("fix or remove settings.json")
+            );
+        });
+    }
+
     /// Round-3 review REQUIRED: the plain-load arm of the quarantine — the
     /// path every boot-time `load()` takes — had no coverage: all quarantine
     /// tests flowed through `update_transaction` (settings_lock_held = true),
@@ -5630,19 +5915,22 @@ mod tests {
              lets a concurrent writer's fresh commit be displaced",
         );
         // REVIEW round-4: the needle anchors the CHECK but not its
-        // CONSEQUENCE — deleting only the `return None;` inside the block
-        // (keeping the guard and its eprintln as a warning-only stub)
-        // executed GREEN across the suite while resurrecting the hazard: the
-        // quarantine then proceeds after only a log line, displacing a
-        // concurrent writer's fresh commit. The consequence is anchored too:
-        // a `return None;` must sit between the re-verify and the quarantine.
+        // CONSEQUENCE — deleting only the skip inside the block (keeping the
+        // guard and its eprintln as a warning-only stub) executed GREEN
+        // across the suite while resurrecting the hazard: the quarantine then
+        // proceeds after only a log line, displacing a concurrent writer's
+        // fresh commit. The consequence is anchored too: the skip (the
+        // QuarantineDisposition::None early return; round-32 982 P2 renamed
+        // the former bare `return None;`) must sit between the re-verify and
+        // the quarantine.
         let quarantine_at = region[reverify_at..]
             .find("quarantine_secret_file(")
             .expect("the quarantine write site present");
         assert!(
-            region[reverify_at..reverify_at + quarantine_at].contains("return None;"),
-            "a failed re-verification must SKIP the quarantine (return None), not \
-             just log it: a warning-only stub re-opens the concurrent-writer \
+            region[reverify_at..reverify_at + quarantine_at]
+                .contains("return QuarantineDisposition::None;"),
+            "a failed re-verification must SKIP the quarantine (QuarantineDisposition::None), \
+             not just log it: a warning-only stub re-opens the concurrent-writer \
              displacement the re-verify exists to prevent"
         );
     }
@@ -9363,5 +9651,81 @@ mod validation_detail_tests {
                 ScheduledPrefsGate::QuarantinedAbsent
             ));
         });
+    }
+
+    /// Round-32 982 P2: an absent settings.json beside a parent that permits
+    /// lookup (`+x`) but not enumeration (`-r`) must NOT read as a clean
+    /// first install. The old probe collapsed a failed `read_dir` into
+    /// "no evidence", so a real `settings.json.corrupt-*` copy behind a
+    /// lookup-only directory admitted synthesized defaults into the
+    /// scheduler. The gate now propagates the indeterminate probe as its own
+    /// refusal instead of guessing. Entry/file-type errors propagate through
+    /// the same tri-state (see `scheduled_quarantine_evidence_probe`); only
+    /// the enumeration failure is reproducible without root privilege.
+    #[test]
+    #[cfg(unix)]
+    fn scheduled_prefs_gate_refuses_when_quarantine_evidence_cannot_be_enumerated() {
+        use std::os::unix::fs::PermissionsExt as _;
+        crate::platform::test_support::with_temp_home(
+            "scheduled-gate-evidence-lookup-only",
+            || {
+                let path = crate::platform::paths::settings_path();
+                let parent = path.parent().unwrap().to_path_buf();
+                std::fs::create_dir_all(&parent).unwrap();
+
+                let evidence = parent.join("settings.json.corrupt-20270101T000000");
+                std::fs::write(&evidence, b"old corrupt bytes").unwrap();
+                struct RestoreMode(std::path::PathBuf);
+                impl Drop for RestoreMode {
+                    fn drop(&mut self) {
+                        let _ = std::fs::set_permissions(
+                            &self.0,
+                            std::fs::Permissions::from_mode(0o755),
+                        );
+                    }
+                }
+                std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+                let _restore = RestoreMode(parent.clone());
+
+                // Soft root guard (the same pattern as the mode-000 probe
+                // above): root bypasses the mode bits, so the scenario is
+                // not reproducible there and the assertions must not fire.
+                if std::fs::read_dir(&parent).is_ok() {
+                    eprintln!("skipped: running with privileges that bypass directory modes");
+                    return;
+                }
+
+                // The absent main file itself is still stat-able through the
+                // execute bit (lookup works), so the validation read really
+                // is Missing and only the enumeration is denied.
+                assert!(
+                    !path.exists(),
+                    "the scenario needs settings.json absent behind the lookup-only parent"
+                );
+                let gate = scheduled_prefs_gate();
+                assert!(
+                    matches!(gate, ScheduledPrefsGate::QuarantineEvidenceUnknown),
+                    "an unenumerable parent must refuse instead of admitting defaults: {gate:?}"
+                );
+                let message = gate.refusal_message("refusing the scheduled fire").unwrap();
+                assert!(message.contains("settings read degraded"), "{message}");
+                assert!(
+                    message.contains("could not be enumerated"),
+                    "the refusal names the unresolvable evidence probe: {message}"
+                );
+                assert!(
+                    message.contains("do not treat this as a fresh install"),
+                    "the refusal must explicitly deny the clean-first-install reading: {message}"
+                );
+
+                // Restoring enumeration heals the probe back to the settled
+                // verdict (evidence present).
+                drop(_restore);
+                assert!(matches!(
+                    scheduled_prefs_gate(),
+                    ScheduledPrefsGate::QuarantinedAbsent
+                ));
+            },
+        );
     }
 }

@@ -2780,12 +2780,30 @@ fn quarantine_secret_file_at(path: &Path, quarantine: &Path) -> io::Result<PathB
         return match unlink_source_when_the_copy_still_matches(path, quarantine) {
             Ok(true) => Ok(quarantine.to_path_buf()),
             Ok(false) => {
-                eprintln!(
-                    "quarantine: {} changed while the evidence copy was being taken; the fresh \
-                     file is left live at its path and the copied bytes stay preserved at {}",
-                    path.display(),
-                    quarantine.display()
-                );
+                // Ok(false) covers two distinct shapes (round-32 982 P2): the
+                // source entry vanished mid-move (nothing live at the path —
+                // the next load sees absence and recovery proceeds), and the
+                // copy-only recovery where the path still names live bytes
+                // (the staged file was restored because its permission step
+                // failed — e.g. a foreign-owned source — or a concurrent
+                // writer's fresh bytes were kept). Say which one happened.
+                if std::fs::symlink_metadata(path).is_err() {
+                    eprintln!(
+                        "quarantine: the source entry {} no longer names live bytes; the \
+                         copied bytes stay preserved at {}",
+                        path.display(),
+                        quarantine.display()
+                    );
+                } else {
+                    eprintln!(
+                        "quarantine: {} was not moved aside and still names live bytes (its \
+                         permission step failed — e.g. a foreign-owned source — or a concurrent \
+                         writer replaced the bytes); the copied bytes stay preserved at {} and \
+                         saving stays blocked until the live file is repaired or removed",
+                        path.display(),
+                        quarantine.display()
+                    );
+                }
                 Ok(quarantine.to_path_buf())
             }
             // Move-aside failed before moving anything (`path` is still live):
