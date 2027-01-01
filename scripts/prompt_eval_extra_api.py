@@ -243,21 +243,43 @@ def _ast_signature_ok(source, function, parameters, root=None):
         return False
 
     def _global_declared(scope_body):
-        # `global <name>` rebinds the module namespace from ANY depth of the
-        # scope it is declared in: nested inside an if/try/for block of a
+        # `global <name>` rebinds the module namespace for stores in THE
+        # SCOPE THAT DECLARES IT: nested inside an if/try/for block of a
         # function or class body it still compiles and still retargets that
         # scope's name stores (round-r8 review P2-3 — the previous direct-
         # statement-only scan missed block-nested declarations and let a
-        # genuinely rebound graded name pass the binding check), and a
-        # nested def's declaration retargets its own scope, so the whole
-        # subtree of the inspected scope is scanned. nonlocal can never
-        # target module scope, so only ast.Global makes local stores reach
-        # it.
+        # genuinely rebound graded name pass the binding check). But a
+        # declaration inside a NESTED def/class body belongs to the nested
+        # scope alone (round-r40 review P2-4 — the previous whole-subtree
+        # ast.walk collected nested declarations as if they belonged to the
+        # inspected scope, so a class attribute named like the graded API
+        # was read as a module rebind whenever a sibling method declared the
+        # name global and only READ it; Python's symbol table keeps the
+        # class assignment a class attribute and the method's store-free
+        # global declaration touches nothing). Lambda bodies cannot contain
+        # global statements (SyntaxError), so skipping them drops nothing.
+        # nonlocal can never target module scope, so only ast.Global makes
+        # local stores reach it.
+        _scope_node_types = (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef, ast.Lambda)
         declared = set()
+
+        def visit(node):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.Global):
+                    declared.update(child.names)
+                    continue
+                if isinstance(child, _scope_node_types):
+                    continue
+                visit(child)
+
         for statement in scope_body:
-            for sub in ast.walk(statement):
-                if isinstance(sub, ast.Global):
-                    declared.update(sub.names)
+            if isinstance(statement, ast.Global):
+                declared.update(statement.names)
+                continue
+            if isinstance(statement, _scope_node_types):
+                continue
+            visit(statement)
         return declared
 
     def _binds_name(node):
@@ -307,9 +329,15 @@ def _ast_signature_ok(source, function, parameters, root=None):
                                     ast.ClassDef)):
                 # A def/class statement of the name binds its ENCLOSING
                 # namespace; its body stores bind the new scope unless the
-                # scope declares the name global.
-                if current.name == function and module_reachable:
-                    return True
+                # scope declares the name global. The scope-accurate
+                # _global_declared above attributes declarations to their
+                # own scope (round-r40 review P2-4): `declared` here is THIS
+                # scope's set, so a nested method's `global <name>` neither
+                # marks a sibling class attribute as a module rebind nor
+                # reaches this scope's stores — while the nested scope's
+                # own declaration still surfaces when the walk descends
+                # into the nested body (its arm recomputes from its own
+                # set), keeping every global-declared store rejected.
                 declared = function in _global_declared(current.body)
                 return any(walk(child, declared) for child in current.body)
             return any(walk(child, module_reachable)

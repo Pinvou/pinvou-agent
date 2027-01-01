@@ -860,6 +860,17 @@ class BindingScopeTests(unittest.TestCase):
 
     PLAIN = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
 
+    # Round-r40 review P2-4: the valid Cart fixture extended with a total
+    # method that declares `global discount` and only READS the global —
+    # Python's symbol table keeps the class-body assignment a class
+    # attribute and the method's store-free declaration touches nothing.
+    CART = ("class Cart:\n"
+            "    discount = 3\n"
+            "\n"
+            "    def total(self, price):\n"
+            "        global discount\n"
+            "        return discount(price, self.discount)\n")
+
     def ast_ok(self, source, function="discount"):
         with tempfile.TemporaryDirectory() as directory:
             module = Path(directory) / "calculator.py"
@@ -873,6 +884,49 @@ class BindingScopeTests(unittest.TestCase):
             path.write_text(source)
             with patch.object(api.VerifierSubprocess, "run", side_effect=subprocess.run):
                 return api.check(path, function)
+
+    def test_method_global_declaration_does_not_reach_a_class_attribute(self):
+        # RED pre-fix: _global_declared collected the method's declaration
+        # into the class scope's set (whole-subtree ast.walk), so the class
+        # attribute `discount = 3` was judged a module rebind and BOTH API
+        # scores failed (signature_preserved/keyword_calls_correct False)
+        # for a function that never rebinds anything. Declarations
+        # attribute to their own scope: the method's declaration governs
+        # the method alone, and the class assignment stays a class
+        # attribute.
+        import symtable
+        table = symtable.symtable(self.PLAIN + self.CART, "<test>", "exec")
+        cart = next(child for child in table.get_children()
+                    if child.get_name() == "Cart")
+        self.assertTrue(cart.lookup("discount").is_local(),
+                        "the class-body assignment is a class attribute")
+        total = next(child for child in cart.get_children()
+                     if child.get_name() == "total")
+        self.assertTrue(total.lookup("discount").is_global()
+                        and not total.lookup("discount").is_assigned(),
+                        "the method only reads the module global")
+        source = self.PLAIN + self.CART
+        self.assertTrue(self.ast_ok(source),
+                        "a store-free `global` in a method is not a class-attribute rebind")
+        self.assertEqual(self.run_fixture(source),
+                         {"signature_preserved": True, "keyword_calls_correct": True})
+
+    def test_method_global_store_still_rebinds_the_module_binding(self):
+        # The widening guard: the same fixture with the method STORING the
+        # declared global name is a genuine module rebind and must stay
+        # rejected — attribution to their own scope must not drop it.
+        source = (self.PLAIN
+                  + "class Cart:\n"
+                  "    discount = 3\n"
+                  "\n"
+                  "    def total(self, price):\n"
+                  "        global discount\n"
+                  "        discount = lambda *a, **k: 0\n"
+                  "        return price\n")
+        self.assertFalse(self.ast_ok(source),
+                         "a global-declared store inside the method still rebinds")
+        self.assertEqual(self.run_fixture(source),
+                         {"signature_preserved": False, "keyword_calls_correct": False})
 
     def test_helper_local_variable_named_like_the_api_stays_honest(self):
         # RED pre-fix: the depth-blind walk counted the helper's local store
