@@ -148,9 +148,11 @@ On the DeepSeek conversation surface, the projection that pairs timing-log
 receipts with turns lets a foreground terminal receipt replace a waiting one in
 both arrival orders regardless of attempt direction — intentionally unlike the
 analyzer's attempt monotonicity, which refuses an attempt-regressing
-non-waiting receipt. A typed `rate_limit` error also hides the op-less legacy
-interrupted card beside it, while child notices (`agent_id` 0 included) stay
-visible. Records assembled only from local rows carry a local-only marker: they
+non-waiting receipt. A typed `rate_limit` error hides the op-less legacy
+interrupted card beside it only when the typed error itself carries no
+`operation_id`; an op-bearing typed error keeps beside-cards whose
+`operation_id` differs from its own (op-less cards included), while child
+notices (`agent_id` 0 included) stay visible. Records assembled only from local rows carry a local-only marker: they
 stay eligible for unpaired turns while hydrated records cannot fill them, and
 the local-only surplus is dropped once hydrated complete records fill every
 turn.
