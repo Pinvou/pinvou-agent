@@ -2400,6 +2400,135 @@ test('custom DeepSeek k3.1-pro draft on the managed Kimi Code route offers no ef
     'a path neighbor that is not in the identification table is not the managed route');
 });
 
+// ── Round-38 982 P2: the form must not WRITE the route display default on
+// a rename-only save ──
+// The vendored record above DISPLAYS High on purpose (both pickers agree),
+// but its editable state initialized from that display default and doSave
+// wrote High even when the user only renamed the model — while the runtime
+// (assistant/platform/bridge.rs request_reasoning_effort) forwards the
+// stored Low verbatim on this vendor-redirected route, so the rename
+// silently changed real request behavior. The form state must start from
+// the STORED value and keep it until the user changes the effort or the
+// route; the picker highlight already derives separately
+// (reasoningEffortDisplayForTiers via useModelReasoningTierState).
+const settingsViewSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'SettingsView.jsx'), 'utf8');
+
+const VENDORED_RECORD = {
+  __new: false,
+  id: 'm-local',
+  preset: 'local_vllm',
+  model: 'llama3',
+  vendor: 'kimi',
+  base_url: 'http://127.0.0.1:8000/v1',
+  reasoning_effort: 'low',
+};
+
+// Extract the shipped reasoning-effort state initializer and run it against
+// the real model-catalog resolution.
+function runFormEffortInitializer(initial) {
+  const marker = 'const [reasoningEffort, setReasoningEffort] = useState(';
+  const start = settingsViewSource.indexOf(marker);
+  assert.ok(start > 0, 'the form reasoning-effort state initializer must stay extractable');
+  const valueStart = start + marker.length;
+  const valueEnd = settingsViewSource.indexOf(');', valueStart);
+  assert.ok(valueEnd > valueStart, 'the initializer expression must terminate');
+  const initSrc = settingsViewSource.slice(valueStart, valueEnd);
+  const initFn = new Function('normalizeStoredReasoningEffort', 'initial', `return (${initSrc});`);
+  return initFn(normalizeStoredReasoningEffort, initial);
+}
+
+// Extract the shipped doSave payload construction verbatim. `await onSave(`
+// is flattened so the sync harness can run the fragment; the stub onSave
+// captures the payload.
+function runDoSavePayloadFragment(env) {
+  const startMarker = 'const outcome = await onSave({';
+  const endMarker = '}, { editIntent: !initial.__new });';
+  const start = settingsViewSource.indexOf(startMarker);
+  const end = settingsViewSource.indexOf(endMarker, start);
+  assert.ok(start > 0 && end > start, 'the doSave payload fragment must stay extractable');
+  const fragment = settingsViewSource.slice(start, end + endMarker.length).replace('await onSave(', 'onSave(');
+  const noop = () => {};
+  const passThrough = new Set(['Object', 'Array', 'Number', 'String', 'Boolean', 'Symbol', 'Math', 'JSON', 'Promise', 'Set', 'Map', 'undefined', 'NaN', 'Infinity']);
+  const saved = [];
+  const scope = new Proxy({ ...env, onSave: (payload) => { saved.push(payload); return payload; } }, {
+    has: (_target, key) => key !== '__scope' && !passThrough.has(key),
+    get: (target, key) => (key === Symbol.unscopables ? undefined : (key in target ? target[key] : noop)),
+    set: (target, key, value) => { target[key] = value; return true; },
+  });
+  const outcome = new Function('__scope', `with (__scope) {\n${fragment}\nreturn outcome;\n}`)(scope);
+  assert.equal(outcome, saved[0], 'the stub onSave must receive the constructed payload');
+  return saved[0];
+}
+
+function baseSaveScope(formEffort) {
+  return {
+    id: VENDORED_RECORD.id,
+    saveName: 'my llama box',
+    preset: 'local_vllm',
+    alias: null,
+    showAliasField: false,
+    contextTokens: NaN,
+    outputTokens: NaN,
+    reasoningEffortTiers: ['off', 'high'],
+    reasoningEffort: formEffort,
+    model: 'llama3',
+    baseUrl: 'http://127.0.0.1:8000/v1',
+    nextApiKey: '',
+    nextKeyAction: 'keep_existing',
+    providerKind: 'official_api',
+    vendor: 'kimi',
+    endpointMode: '',
+    noAuth: false,
+    isLocalPreset: true,
+    isCodingPlan: false,
+    imageCapability: '',
+    visionModelId: null,
+    initial: VENDORED_RECORD,
+  };
+}
+
+test('rename-only save keeps the stored effort: form state starts raw, the payload carries it (round-38 982 P2)', () => {
+  const formEffort = runFormEffortInitializer(VENDORED_RECORD);
+  assert.strictEqual(formEffort, 'low',
+    'the editable effort state must initialize from the STORED value, not the route display default (the CLI can persist Low here and the runtime forwards it verbatim)');
+  // The picker display stays the round-32 contract: High (both pickers
+  // agree) even while the state preserves the out-of-tier stored Low.
+  assert.strictEqual(reasoningEffortDisplayForTiers(formEffort, ['off', 'high']), 'high',
+    'the display contract is unchanged: the out-of-tier stored value highlights the route default');
+  const payload = runDoSavePayloadFragment(baseSaveScope(formEffort));
+  assert.strictEqual(payload.reasoning_effort, 'low',
+    'a name-only rename must not write the route display default over the stored effort');
+  assert.strictEqual(payload.name, 'my llama box');
+  assert.strictEqual(payload.model, 'llama3');
+});
+
+test('new records keep the route default and explicit picks still reach the payload (controls)', () => {
+  // A NEW record has no stored value: the route default initializes, exactly
+  // like before (the local-form contract prefills the default tier).
+  const freshRecord = { ...VENDORED_RECORD, __new: true, reasoning_effort: undefined };
+  assert.strictEqual(runFormEffortInitializer(freshRecord), 'high',
+    'a new record keeps the route default prefill');
+  const freshPlainLocal = { preset: 'local_vllm', model: 'llama3', vendor: '', base_url: 'http://127.0.0.1:8000/v1', __new: true, reasoning_effort: undefined };
+  assert.strictEqual(runFormEffortInitializer(freshPlainLocal), 'low',
+    'a new un-stamped local record keeps the vllm lowest-thinking default prefill');
+  // An existing record with no stored value initializes unset (null), so a
+  // save does not invent a value the user never chose.
+  assert.strictEqual(runFormEffortInitializer({ ...VENDORED_RECORD, reasoning_effort: undefined }), null,
+    'an existing record without a stored effort stays unset');
+
+  // An explicit tier pick still lands in the payload verbatim.
+  const picked = runDoSavePayloadFragment(baseSaveScope('high'));
+  assert.strictEqual(picked.reasoning_effort, 'high',
+    'an explicit tier pick is written exactly as picked');
+  const pickedOff = runDoSavePayloadFragment(baseSaveScope('off'));
+  assert.strictEqual(pickedOff.reasoning_effort, 'off',
+    'an explicit off pick survives the payload construction');
+  // Models without tiers keep writing null (#209).
+  const noTiers = runDoSavePayloadFragment({ ...baseSaveScope('high'), reasoningEffortTiers: [] });
+  assert.strictEqual(noTiers.reasoning_effort, null,
+    'a tierless model persists null regardless of the state value');
+});
+
 // The summary prints AFTER the last test (review round-5: it used to run
 // before the final pin, undercounting the total).
 console.log(`\nmodel_catalog_grouping: ${pass} passed, ${fail} failed`);

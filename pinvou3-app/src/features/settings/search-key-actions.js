@@ -11,25 +11,53 @@
  * provider after adding one) fails even though the key itself never changed.
  * Consume only the EXACT committed intent; a newer in-flight edit (a
  * different action or a different draft) stays pending and is sent.
+ *
+ * Round-38 982 P2: a committed intent describes DISK, not merely the last
+ * save. The desktop CLI can clear the stored credential while an open
+ * session still holds the committed intent from its own earlier save —
+ * collapsing an explicit re-entry of the same key into keep_existing would
+ * silently drop it. The builder therefore also consults the live snapshot's
+ * credential evidence (bs.settings.search.credentials): an intent is only
+ * consumable while that evidence still agrees with what the committed
+ * action wrote.
+ *
+ * Overlapping submissions are a separate hazard with the same symptom: a
+ * payload built while the previous save is still pending compares against
+ * the PREVIOUS save's committed map, so a re-entry matching the older
+ * intent collapses and is lost once the newer save commits (both saves
+ * succeed; the stored key ends up different from the last submission), and
+ * two Replace payloads for the same draft can hit the unverified-replacement
+ * refusal (second save fails after the first landed). main.jsx serializes
+ * payload construction through the successful commit for that half.
  */
 
 const KEEP_EXISTING = 'keep_existing';
 
 // Whether a committed intent still describes the live one: the action AND
 // the draft text must both match (the draft trimmed, mirroring what the
-// payload carries). Anything else — an edited key, a delete→replace flip, a
-// re-added provider — is a genuine pending change and is sent.
-export function isCommittedSearchKeyIntent(committed, action, draft) {
+// payload carries), and the snapshot's credential evidence must still agree
+// with what the committed action wrote — a Replace implies a stored secret
+// (has_secret, or a stored credential_ref pointer under the file fallback),
+// a Delete implies none. Anything else — an edited key, a delete→replace
+// flip, a re-added provider, an externally cleared or rewritten credential —
+// is a genuine pending change and is sent.
+export function isCommittedSearchKeyIntent(committed, action, draft, snapshotCredential) {
   if (!committed) return false;
-  return committed.action === action && committed.draft === (draft || '').trim();
+  if (committed.action !== action || committed.draft !== (draft || '').trim()) return false;
+  const hasSecret = !!(snapshotCredential
+    && (snapshotCredential.has_secret || snapshotCredential.credential_ref));
+  if (committed.action === 'replace') return hasSecret;
+  if (committed.action === 'delete') return !hasSecret;
+  return true;
 }
 
 // The action that may be written into the next payload: an intent the last
-// successful save already committed (and that has not changed in flight)
-// collapses to keep_existing — the stored credential already holds exactly
-// what the field shows; anything else passes through unchanged.
-export function effectiveSearchKeyAction(committed, action, draft) {
-  if (isCommittedSearchKeyIntent(committed, action, draft)) return KEEP_EXISTING;
+// successful save already committed (and that has not changed in flight,
+// with the snapshot evidence still agreeing) collapses to keep_existing —
+// the stored credential already holds exactly what the field shows;
+// anything else passes through unchanged.
+export function effectiveSearchKeyAction(committed, action, draft, snapshotCredential) {
+  if (isCommittedSearchKeyIntent(committed, action, draft, snapshotCredential)) return KEEP_EXISTING;
   return action || KEEP_EXISTING;
 }
 

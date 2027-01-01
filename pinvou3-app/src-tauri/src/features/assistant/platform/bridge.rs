@@ -13145,6 +13145,50 @@ mod tests {
         assert_eq!(cfg.reasoning_effort.as_deref(), Some("low"));
     }
 
+    /// Round-38 982 P2 (rename side): a serialized record may legally carry
+    /// an effort that is out-of-tier for the vendor-redirected route — the
+    /// CLI can persist Low for a `local_vllm` llama3 record whose vendor
+    /// stamp (kimi) redirects the route to moonshot. The settings form used
+    /// to rewrite that stored Low into the route display default (High) on
+    /// a rename-only save; the fix preserves it in the form state. This
+    /// pins the runtime side the fix must preserve: the request forwards
+    /// the stored effort verbatim on this route (no local-route
+    /// normalization applies — the vendor owns the dispatch).
+    #[test]
+    fn vendored_local_vllm_keeps_the_stored_low_effort_on_the_redirected_route() {
+        let (_lock, _env) = locked_env(&[
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_PROVIDER",
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_API_KEY",
+        ]);
+        let mut bridge = fixture_bridge();
+        set_active_model(
+            &mut bridge,
+            ModelPreset::LocalVllm,
+            "llama3",
+            "http://127.0.0.1:8000/v1",
+            "",
+        );
+        bridge.prefs.advanced.saved_models[0].vendor = Some("kimi".to_string());
+        bridge.prefs.advanced.saved_models[0].reasoning_effort = Some("low".to_string());
+        assert_eq!(
+            bridge.provider(),
+            "moonshot",
+            "the vendor stamp redirects the route (vendor-first dispatch)"
+        );
+        assert_eq!(
+            bridge.request_reasoning_effort().as_deref(),
+            Some("low"),
+            "the runtime must keep forwarding the stored effort verbatim on the redirected route"
+        );
+        assert_eq!(
+            bridge.build_dt_config().reasoning_effort.as_deref(),
+            Some("low"),
+            "the DtConfig injection point passes the stored effort through"
+        );
+    }
+
     /// Tool surface at parity with mainline: no `workflow` ban may be added
     /// to the base config (a re-review pointed out that the global disable
     /// changed a capability the main branch already had). The disabled list

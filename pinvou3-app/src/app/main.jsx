@@ -1051,9 +1051,25 @@ const App = () => {
       // next payload makes every later save re-run the same credential
       // transaction (and, with the OS keyring unavailable + file fallback,
       // refuse the whole save as an "unverified replacement"). Consumed in
-      // buildSearchSettingsPayload; only recorded on a SUCCESSFUL save
+      // buildSearchSettingsPayload (together with the live snapshot's
+      // credential evidence — an externally cleared credential must not
+      // consume a re-entry); only recorded on a SUCCESSFUL save
       // (round-32 982 P2).
       const searchCommittedKeyIntentsRef = useRef({});
+      // Round-38 982 P2: payload construction must serialize through the
+      // successful commit. The search settings payload is built from live
+      // UI state compared against the committed-intent map — a payload
+      // built while the previous save is still pending compares against the
+      // PREVIOUS save's map: a re-entry matching the older intent collapses
+      // to keep_existing and is silently dropped once the newer save
+      // commits (both saves succeed while the final setting differs from
+      // the last submission), and two Replace submissions can hit the
+      // backend's unverified-replacement refusal (Later then Restart Now
+      // before the first save finishes). Both save handlers run through
+      // this gate: the second waits for the first to resolve (success
+      // merges the intents; a failure releases the gate without merging),
+      // so its payload is always built against the post-commit state.
+      const searchSaveGateRef = useRef(null);
       const searchConfigInitRef = useRef(false);
       const uiPrefsInitRef = useRef(false);
 
@@ -1385,14 +1401,18 @@ const App = () => {
         SEARCH_KEY_PROVIDERS.forEach(provider => {
           const pendingAction = searchProviderKeyAction(provider);
           const draft = searchKeyDrafts[provider] || '';
-          // Consume only the exact intent the last successful save committed:
-          // an unchanged committed action collapses to keep_existing, a
-          // newer in-flight edit (different action or draft) is still
-          // pending and is sent (round-32 982 P2).
+          // Consume only the exact intent the last successful save committed,
+          // and only while the snapshot evidence still agrees with it: an
+          // unchanged committed action collapses to keep_existing; a newer
+          // in-flight edit (different action or draft) is still pending and
+          // is sent; an externally changed credential (e.g. a CLI clear in
+          // an open desktop session) makes the committed map stale, so an
+          // explicit re-entry is sent too (round-32/38 982 P2).
           const action = effectiveSearchKeyAction(
             searchCommittedKeyIntentsRef.current[provider],
             pendingAction,
             draft,
+            baseSearch.credentials ? baseSearch.credentials[provider] : undefined,
           );
           if (action === 'delete' || (action === 'replace' && draft.trim())) {
             credentials[provider] = {
@@ -3393,40 +3413,64 @@ const App = () => {
         setSearchKeyActions(prev => ({ ...prev, [targetProvider]: k.trim() ? 'replace' : 'keep_existing' }));
       }
 
+      // Serialize search-save submissions through the successful commit
+      // (round-38 982 P2): the gate promise is latched synchronously at
+      // entry, so a submission that arrives while another save is pending
+      // always builds its payload only AFTER the previous save resolved —
+      // success merges the committed intents (the bridge snapshot is
+      // refreshed by then too), a failure releases the gate without
+      // merging. The gate itself never rejects, so a failed save never
+      // blocks the next submission.
+      async function runSerializedSearchSave(run) {
+        const previous = searchSaveGateRef.current;
+        let release;
+        searchSaveGateRef.current = new Promise((resolve) => { release = resolve; });
+        try {
+          if (previous) await previous;
+          return await run();
+        } finally {
+          release();
+        }
+      }
+
       async function handleConfirmSearchConfig() {
         if (!bridge.available) return;
-        const search = buildSearchSettingsPayload();
-        // 浏览器宿主没有重启桌面进程的权限；只保存，待桌面端下次重启后生效。
-        const saved = isWeb
-          ? await bridge.settings.saveSearchSettings(search)
-          : await bridge.settings.saveSearchSettingsAndRestart(search);
-        if (saved === false) {
-          setSettingsToast(t.uiMainApp.searchSaveFailed);
-          return;
-        }
-        // The commit landed: consume the credential actions this payload
-        // carried, so a later save never replays them (round-32 982 P2).
-        searchCommittedKeyIntentsRef.current = mergeCommittedSearchKeyIntents(
-          searchCommittedKeyIntentsRef.current,
-          committedSearchKeyIntents(search.credentials),
-        );
+        await runSerializedSearchSave(async () => {
+          const search = buildSearchSettingsPayload();
+          // 浏览器宿主没有重启桌面进程的权限；只保存，待桌面端下次重启后生效。
+          const saved = isWeb
+            ? await bridge.settings.saveSearchSettings(search)
+            : await bridge.settings.saveSearchSettingsAndRestart(search);
+          if (saved === false) {
+            setSettingsToast(t.uiMainApp.searchSaveFailed);
+            return;
+          }
+          // The commit landed: consume the credential actions this payload
+          // carried, so a later save never replays them (round-32 982 P2).
+          searchCommittedKeyIntentsRef.current = mergeCommittedSearchKeyIntents(
+            searchCommittedKeyIntentsRef.current,
+            committedSearchKeyIntents(search.credentials),
+          );
+        });
       }
 
       async function handleSaveSearchConfig() {
         if (!bridge.available) return true;
-        const search = buildSearchSettingsPayload();
-        const saved = await bridge.settings.saveSearchSettings(search);
-        if (saved === false) {
-          setSettingsToast(t.uiMainApp.searchSaveFailed);
-          return false;
-        }
-        // The commit landed: consume the credential actions this payload
-        // carried (round-32 982 P2).
-        searchCommittedKeyIntentsRef.current = mergeCommittedSearchKeyIntents(
-          searchCommittedKeyIntentsRef.current,
-          committedSearchKeyIntents(search.credentials),
-        );
-        return true;
+        return runSerializedSearchSave(async () => {
+          const search = buildSearchSettingsPayload();
+          const saved = await bridge.settings.saveSearchSettings(search);
+          if (saved === false) {
+            setSettingsToast(t.uiMainApp.searchSaveFailed);
+            return false;
+          }
+          // The commit landed: consume the credential actions this payload
+          // carried (round-32 982 P2).
+          searchCommittedKeyIntentsRef.current = mergeCommittedSearchKeyIntents(
+            searchCommittedKeyIntentsRef.current,
+            committedSearchKeyIntents(search.credentials),
+          );
+          return true;
+        });
       }
 
       function handleSetLanguage(lang) {

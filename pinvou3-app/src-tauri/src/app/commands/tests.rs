@@ -2943,6 +2943,63 @@ fn save_model_inner_commits_prefs_before_the_deferred_delete() {
     });
 }
 
+// ---- Round-38 982 P2: a rename-only save must not change the stored
+// reasoning effort of a vendored local record ----
+
+#[test]
+fn save_model_rename_keeps_the_stored_effort_of_a_vendored_local_record() {
+    use crate::platform::prefs::SavedModel;
+    // Round-38 982 P2: a `local_vllm` llama3 record stamped vendor kimi can
+    // carry a stored reasoning_effort (low) that is out-of-tier for the
+    // vendor-redirected moonshot route. A rename-only save must not change
+    // it: the record normalizer never rewrites the effort on this shape
+    // (only the K3.1 route contract clears effort, and llama3 is not a K3.1
+    // spelling), so whatever the frontend sends is what persists.
+    crate::platform::test_support::with_temp_home("save-model-rename-effort", || {
+        let stored: SavedModel = serde_json::from_value(serde_json::json!({
+            "id": "m-local",
+            "name": "llama3 server",
+            "preset": "local_vllm",
+            "model": "llama3",
+            "base_url": "http://127.0.0.1:8000/v1",
+            "vendor": "kimi",
+            "reasoning_effort": "low"
+        }))
+        .expect("deserialize the stored vendored local record");
+        seed_model_deletion_prefs(&[stored]);
+
+        // The rename-only save the fixed form sends: only `name` differs,
+        // the stored effort rides through unchanged.
+        let renamed: SavedModel = serde_json::from_value(serde_json::json!({
+            "id": "m-local",
+            "name": "my llama box",
+            "preset": "local_vllm",
+            "model": "llama3",
+            "base_url": "http://127.0.0.1:8000/v1",
+            "vendor": "kimi",
+            "reasoning_effort": "low",
+            "credential_action": "keep_existing"
+        }))
+        .expect("deserialize the rename-only save payload");
+        let store = crate::platform::credential_store::RecordingCredentialStore::new();
+        super::settings::save_model_inner(renamed, Some(true), &store)
+            .expect("the rename-only save must succeed");
+
+        let prefs = UserPrefs::load();
+        let saved = prefs
+            .model_by_id("m-local")
+            .expect("the renamed record must stay in prefs");
+        assert_eq!(saved.name, "my llama box", "the rename itself must persist");
+        assert_eq!(
+            saved.reasoning_effort.as_deref(),
+            Some("low"),
+            "the rename-only save must not rewrite the stored effort the runtime forwards verbatim"
+        );
+        assert_eq!(saved.vendor.as_deref(), Some("kimi"));
+        assert_eq!(saved.model, "llama3");
+    });
+}
+
 // ---- occupied-identity Add (review P2: a fresh Add must never be rewritten
 // into an edit of a record the user did not select) ----
 

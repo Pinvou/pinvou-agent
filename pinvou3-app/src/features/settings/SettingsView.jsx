@@ -749,13 +749,25 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       const [baseUrl, setBaseUrl] = useState(initial.base_url || '');
       const [contextWindow, setContextWindow] = useState(initial.context_window_tokens ? String(initial.context_window_tokens) : '');
       const [maxOutput, setMaxOutput] = useState(initial.max_output_tokens ? String(initial.max_output_tokens) : '');
-      // Thinking effort: initialize from the stored value (normalize first —
-      // legacy records may carry pre-normalization values such as deepseek's
-      // medium), otherwise fall back to the model default (vllm→low (lowest
-      // thinking tier), others→high; models without tiers have no default and
-      // stay null = not explicitly set, so saving does not pollute SavedModel).
+      // Thinking effort: new records prefill the route default (vllm→low
+      // (lowest thinking tier), others→high; models without tiers have no
+      // default and stay null = not explicitly set, so saving does not
+      // pollute SavedModel). EXISTING records initialize from the STORED
+      // value verbatim (round-38 982 P2): normalizing it here would make a
+      // rename-only save write the route display default over it — e.g. a
+      // local_vllm record stamped vendor kimi displays High on the
+      // vendor-redirected moonshot route while the CLI can persist Low,
+      // which the runtime (assistant/platform/bridge.rs
+      // request_reasoning_effort) forwards verbatim; the stored value must
+      // survive until the user actually changes the effort or the route.
+      // The picker highlight normalizes separately (reasoningEffortDisplay
+      // via useModelReasoningTierState), so the display contract is
+      // unchanged; route-affecting edits still renormalize through
+      // renormalizeReasoningEffort / the model-switch handlers.
       const [reasoningEffort, setReasoningEffort] = useState(
-        normalizeStoredReasoningEffort(initial, initial.reasoning_effort)
+        initial.__new
+          ? normalizeStoredReasoningEffort(initial, initial.reasoning_effort)
+          : (initial.reasoning_effort || null)
       );
       const [apiKey, setApiKey] = useState('');
       const [keyAction, setKeyAction] = useState(initial.__new ? 'replace' : 'keep_existing');
