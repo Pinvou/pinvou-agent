@@ -3570,8 +3570,12 @@ mod tests {
     #[test]
     fn unattended_delivery_carries_the_shield() {
         let pool_source = include_str!("../assistant/engine_pool.rs");
+        // Round-32 982 P2: the plain `deliver_messaging_turn` entry became a
+        // three-line delegate over `deliver_messaging_turn_with_prefs`, which
+        // carries the real body — anchor the span there (the shield, the
+        // flag guard, and the reservation all live in it).
         let deliver_start = pool_source
-            .find("fn deliver_messaging_turn")
+            .find("fn deliver_messaging_turn_with_prefs(")
             .expect("deliver must exist");
         let deliver_end = pool_source[deliver_start..]
             .find("\n    pub")
@@ -3657,9 +3661,24 @@ mod tests {
             messaging.contains("deliver_messaging_turn(&to_session, text.clone(), false)"),
             "the messaging tool delivery stays attended (closure seam)"
         );
-        let executor = include_str!("../scheduled/executor.rs");
+        // Round-32 982 P2: the scheduled cold dispatch carries the gated
+        // settings snapshot through the with-prefs delivery entry — same
+        // shared review track, same unshielded flag. Whitespace-normalized
+        // needle because the carried arguments wrap across lines; bounded to
+        // the production half so this pin's own literals cannot satisfy the
+        // negative arm (the round-34 self-match trap).
+        let executor_production = include_str!("../scheduled/executor.rs")
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("the executor production half present");
+        let executor_compact: String = executor_production
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
         assert!(
-            executor.contains("deliver_messaging_turn(target_session, message, false)"),
+            executor_compact.contains(
+                "deliver_messaging_turn_with_prefs(target_session,message,false,Some(prefs),)"
+            ) && !executor_compact.contains("deliver_messaging_turn(target_session,"),
             "the scheduled-message delivery stays on its own review track"
         );
         // Round-12 (#657) BLOCKER 1: the MARK moves after the delivered turn

@@ -225,14 +225,31 @@ impl ScheduledConversationRuntime for EngineScheduledRuntime {
                     // otherwise fall back to persisting `UserPrefs::load()`.
                     // Refuse read-only if settings degraded (including
                     // post-quarantine absence evidence) without changing the
-                    // permission/shield flags on this dispatch path.
-                    if let Some(message) = scheduled_prefs_gate()
-                        .refusal_message("refusing scheduled session_message cold delivery")
-                    {
-                        anyhow::bail!(message);
-                    }
+                    // permission/shield flags on this dispatch path. Round-32
+                    // 982 P2: the Healthy snapshot is CARRIED into the
+                    // cold spawn (`deliver_messaging_turn_with_prefs`) — the
+                    // re-check alone left a window where settings could
+                    // degrade during the spawn's marketplace/session-lock
+                    // wait and the post-lock persisting load would quarantine
+                    // the file behind an unattended fire even if the delivery
+                    // failed. Read-only preparation now rides the locks
+                    // independently of the dispatch's execution policy.
+                    let prefs = match scheduled_prefs_gate() {
+                        ScheduledPrefsGate::Healthy(prefs) => *prefs,
+                        ref gate => anyhow::bail!(
+                            gate.refusal_message("refusing scheduled session_message cold delivery")
+                                .unwrap_or_else(|| {
+                                    "settings read degraded: refusing scheduled session_message cold delivery".to_string()
+                                })
+                        ),
+                    };
                     self.pool
-                        .deliver_messaging_turn(target_session, message, false)
+                        .deliver_messaging_turn_with_prefs(
+                            target_session,
+                            message,
+                            false,
+                            Some(prefs),
+                        )
                         .await
                         .map_err(|dispatch_error| {
                             anyhow::anyhow!(dispatch_error)
@@ -1462,22 +1479,32 @@ mod tests {
     #[test]
     fn live_delivery_body_shape_is_pinned() {
         let source = include_str!("executor.rs");
+        // Bounded to the delivery fn itself (round-32 982 P2): the runtime
+        // impl's earlier arms (create_session / organize_memory) share the
+        // `match scheduled_prefs_gate()` shape, so the carried-snapshot
+        // needles must not be satisfiable from them.
         let body = source
             .split("impl ScheduledConversationRuntime for EngineScheduledRuntime")
             .nth(1)
-            .expect("live runtime impl present");
+            .expect("live runtime impl present")
+            .split("async fn deliver_session_message")
+            .nth(1)
+            .expect("live delivery body present")
+            .split("const SCHEDULED_MESSAGE_DELIVERY_TIMEOUT")
+            .next()
+            .expect("the delivery body is bounded by the timeout const");
         let gate = body
             .find("ensure_deliverable_target(&self.store, target_session)?;")
             .expect("the live delivery must gate the target first");
         let steer = body
             .find("self.pool.steer(target_session, message.clone())")
             .expect("steer-first delivery");
-        // Round-34 MAJOR 4: no or_else fallback — the loose needle matched
-        // this test's own string literals (3 hits in-file), so the pin
-        // survived flipping the production argument to true. The exact
-        // production-format needle only matches the runtime impl.
+        // Round-32 982 P2: the cold fallback dispatches through the
+        // with-prefs entry carrying the gated snapshot; a plain
+        // `deliver_messaging_turn` call here would re-open the persisting
+        // load behind the spawn locks.
         let dispatch = body
-            .find("self.pool\n                        .deliver_messaging_turn(target_session, message, false)")
+            .find(".deliver_messaging_turn_with_prefs(")
             .expect("dispatch fallback after steer failure");
         let timeout = body
             .find("SCHEDULED_MESSAGE_DELIVERY_TIMEOUT, async")
@@ -1490,14 +1517,23 @@ mod tests {
             .find("self.pool.steer(target_session,message.clone())")
             .expect("compact steer call");
         let cold_reprobe_c = compact
-            .find("scheduled_prefs_gate().refusal_message(")
+            .find("matchscheduled_prefs_gate()")
             .expect("cold dispatch fallback must re-probe the shared scheduled settings gate");
-        let dispatch_c = compact
-            .find("deliver_messaging_turn(target_session,message,false)")
-            .expect("compact dispatch fallback call");
+        let healthy_c = compact
+            .find("ScheduledPrefsGate::Healthy(prefs)=>*prefs")
+            .expect("the cold re-probe must capture the Healthy snapshot");
+        let carried_c = compact
+            .find("deliver_messaging_turn_with_prefs(target_session,message,false,Some(prefs),)")
+            .expect("cold dispatch must carry the gated snapshot into the spawn");
         assert!(
-            steer_c < cold_reprobe_c && cold_reprobe_c < dispatch_c,
-            "the cold settings re-probe must run between steer failure and cold dispatch"
+            steer_c < cold_reprobe_c && cold_reprobe_c < healthy_c && healthy_c < carried_c,
+            "the cold re-probe must run between steer failure and the carried-snapshot dispatch"
+        );
+        assert!(
+            compact
+                .find("deliver_messaging_turn(target_session,")
+                .is_none(),
+            "the cold arm must not call the plain (persisting-load) delivery entry"
         );
         assert!(steer < dispatch, "steer precedes the dispatch fallback");
         assert!(
