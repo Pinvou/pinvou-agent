@@ -2053,21 +2053,8 @@ pub fn restore_checkpoint(
         .join(RESTORE_KEEP_DIR)
         .join(&undo.id);
     ensure_private_dir(&keep_dir).context("创建恢复暂存目录失败（回退已中止，工作区未动）")?;
-    let staged_secrets =
-        stage_rescue_candidates(&repo, &execution_root, &keep_dir).map_err(|error| {
-            // 暂存中途失败：已落账本的明文副本此刻全是冗余（原件都还活着），
-            // 与 checkout 失败分支同向清理；清不掉就把目录位置写进错误
-            // （round-10 审：此前静默滞留到 600s reaper）。
-            let cleanup = fs::remove_dir_all(&keep_dir);
-            error.context(format!(
-                "暂存待保留的敏感文件失败（回退已中止，工作区未动；副本{}）",
-                if cleanup.is_ok() {
-                    "已清理"
-                } else {
-                    "清理失败，明文副本滞留"
-                }
-            ))
-        })?;
+    let rescue_candidates = collect_rescue_candidates(&repo, &execution_root)
+        .map_err(|error| error.context("枚举待保留的敏感文件失败（回退已中止，工作区未动）"))?;
     // 2026-12-31 review P1 (directory→regular-file replacement conflict must
     // be detected before write-back): when a snapshot tracked some path as a
     // regular file while the workspace holds a directory at the same path
@@ -2083,7 +2070,16 @@ pub fn restore_checkpoint(
     // survive, and the staged plaintext copies are cleaned up as redundant.
     // The probe itself is fail-closed: a listing failure also aborts before
     // write-back.
-    match find_tracked_conflict_with_staged(&repo, &execution_root, &staged_secrets) {
+    //
+    // 2027-01-01 review P1: the probe must see ALL rescue candidates, before
+    // the staging filter. A candidate judged ignored with no possible ignore
+    // flip is never staged, yet checkout-index replacing its ancestor
+    // directory destroys it exactly the same (the whole directory tree dies
+    // with the write-back, reviewed above); probing only the staged subset
+    // saw an empty set, passed, and the write-back destroyed the only data
+    // before any later check could run. Run the probe first, then stage the
+    // filtered subset.
+    match find_tracked_conflict_with_rescue_candidates(&repo, &execution_root, &rescue_candidates) {
         Ok(true) => {
             let cleanup = fs::remove_dir_all(&keep_dir);
             bail!(
@@ -2108,6 +2104,23 @@ pub fn restore_checkpoint(
             );
         }
     }
+    let staged_secrets =
+        stage_rescue_candidates(&repo, &execution_root, &keep_dir, &rescue_candidates).map_err(
+            |error| {
+                // 暂存中途失败：已落账本的明文副本此刻全是冗余（原件都还活着），
+                // 与 checkout 失败分支同向清理；清不掉就把目录位置写进错误
+                // （round-10 审：此前静默滞留到 600s reaper）。
+                let cleanup = fs::remove_dir_all(&keep_dir);
+                error.context(format!(
+                    "暂存待保留的敏感文件失败（回退已中止，工作区未动；副本{}）",
+                    if cleanup.is_ok() {
+                        "已清理"
+                    } else {
+                        "清理失败，明文副本滞留"
+                    }
+                ))
+            },
+        )?;
     if let Err(checkout_error) = git_ok(&repo, &execution_root, &["checkout-index", "-f", "-a"]) {
         // 原件仍在（clean 未执行），暂存副本是冗余明文：先尝试清理账本里的
         // 副本；清不掉就把目录位置写进错误——绝不让明文副本无披露地滞留
@@ -2234,9 +2247,12 @@ const RESTORE_KEEP_DIR: &str = "restore-keeps";
 /// 而副本此刻是敏感文件的仅存数据）。
 const RESTORE_KEEP_PRESERVED_DIR: &str = "restore-keeps-kept";
 
-/// 恢复改写前，把「可能被 clean -fd 波及的敏感排除文件」择出暂存到
-/// `keep_dir`，返回已暂存候选的相对路径清单（最终保留判断在写回后由
-/// [`partition_staged_secrets`] 完成）。
+/// 恢复改写前，枚举「可能被 clean -fd 波及的敏感排除文件」候选：返回**过滤
+/// （暂存）前的全集**——2027-01-01 评审 P1：替换冲突探测
+///（[`find_tracked_conflict_with_rescue_candidates`]）必须吃这个全集再交由
+/// [`stage_rescue_candidates`] 过滤暂存，只看已暂存子集会漏掉「ignored 且无
+/// 翻转可能 → 不暂存」候选的目录替换冲突（checkout-index 替换其祖先目录时
+/// 它们同样被物理消灭）。
 ///
 /// 枚举用 `ls-files --others -z`（**刻意不带 `--exclude-standard`**）：影子仓库的
 /// `info/exclude` 本身就列出全部敏感模式（`.env`、`*.pem` 等），一旦加
@@ -2244,24 +2260,11 @@ const RESTORE_KEEP_PRESERVED_DIR: &str = "restore-keeps-kept";
 /// 漏掉（git 2.54 实测确认）——既让初判 ignored 候选清空、惰性
 /// [`snapshot_ignore_flip_dirs`] 根本不触发，又会在快照 `.gitignore` 含 `!.env`
 /// 类放行规则、写回后忽略状态翻转时漏暂存，导致 `clean -fd` 销毁敏感文件。
-/// 因此忽略过滤统一交给下方 `check-ignore`（与 `clean` 同一规则引擎），忽略
-/// 翻转由 `flip_dirs` 补齐。清单经 [`git_listing_spilled`] 流出账本私有 spill
-/// 文件、由 [`for_each_listing_record`] 逐记录读回（`ls-files` 没有 `--output`
-/// 旗标，流读避免 4 MiB 捕获上限截断合法大清单）。
-///
-/// 「非 ignored」初判交给 `check-ignore`（clean 的同一套规则引擎）：
-/// .gitignore 的否定规则（`!.env`）优先级高于 info/exclude，被放行的
-/// `.env` 据此判非 ignored——这正是曾被误删的危险形态。初判 ignored 的
-/// 候选默认无需暂存（clean 不波及 ignored 文件），但若其所在目录链上有
-/// 快照跟踪的 `.gitignore` 与盘上内容不一致（[`snapshot_ignore_flip_dirs`]），
-/// 写回可能把它的 ignored 状态翻转为非 ignored——这类候选无论初判如何
-/// 一律暂存，交由写回后的最终判断裁决。`check-ignore` 执行失败或异常退出
-/// （非 0/1）返回 `Err` 按 fail-closed 中止恢复（发生在 checkout-index 之前，
-/// 工作区未动，明文原件全部留在原地），绝不按空 ignored 集静默继续。
-/// 翻转集按需计算：只有初判 ignored 的候选会消费它——判非 ignored 的候选
-/// 无条件暂存，与翻转集无关，没有（ignored）候选时不为无影响的比较付恢复
-/// 路径的失败面（2026-11-28 评审 P2：无条件执行曾让没有任何待保留文件的
-/// 工作区也中止在规则对象比较上）。
+/// 因此忽略过滤统一交给 [`stage_rescue_candidates`] 里的 `check-ignore`
+///（与 `clean` 同一规则引擎），忽略翻转由 `flip_dirs` 补齐。清单经
+/// [`git_listing_spilled`] 流出账本私有 spill 文件、由 [`for_each_listing_record`]
+/// 逐记录读回（`ls-files` 没有 `--output` 旗标，流读避免 4 MiB 捕获上限截断
+/// 合法大清单）。
 ///
 /// 路径含非 UTF-8 字节（unpaired surrogate、二进制杂散字节）时以 `PathBuf`
 /// 原始字节寻址：敏感模式匹配在 lossy 形态上做，但路径拼接、`check-ignore`
@@ -2271,13 +2274,7 @@ const RESTORE_KEEP_PRESERVED_DIR: &str = "restore-keeps-kept";
 ///
 /// 本函数的任何失败都发生在 checkout-index 之前，回退整体中止、工作区
 /// 未动（调用方给错误加上「工作区文件未动」语境）。
-fn stage_rescue_candidates(
-    repo: &Path,
-    execution_root: &Path,
-    keep_dir: &Path,
-) -> Result<Vec<StagedSecret>> {
-    // 翻转集惰性到「首个初判 ignored 的候选」才计算（见函数 doc）。
-    let mut flip_dirs: Option<Vec<String>> = None;
+fn collect_rescue_candidates(repo: &Path, execution_root: &Path) -> Result<Vec<StagedSecret>> {
     let spill = CheckpointSpill::create(repo)?;
     let output = git_listing_spilled(
         repo,
@@ -2323,9 +2320,40 @@ fn stage_rescue_candidates(
         });
         Ok(())
     })?;
-    let ignored_set = batch_check_ignored(repo, execution_root, &candidates)?;
+    Ok(candidates)
+}
+
+/// 对 [`collect_rescue_candidates`] 的全集做 ignored 初判与翻转补齐后，把需要
+/// 保留的子集暂存到 `keep_dir`，返回已暂存候选的清单（最终保留判断在写回后
+/// 由 [`partition_staged_secrets`] 完成）。
+///
+/// 「非 ignored」初判交给 `check-ignore`（clean 的同一套规则引擎）：
+/// .gitignore 的否定规则（`!.env`）优先级高于 info/exclude，被放行的
+/// `.env` 据此判非 ignored——这正是曾被误删的危险形态。初判 ignored 的
+/// 候选默认无需暂存（clean 不波及 ignored 文件），但若其所在目录链上有
+/// 快照跟踪的 `.gitignore` 与盘上内容不一致（[`snapshot_ignore_flip_dirs`]），
+/// 写回可能把它的 ignored 状态翻转为非 ignored——这类候选无论初判如何
+/// 一律暂存，交由写回后的最终判断裁决。`check-ignore` 执行失败或异常退出
+/// （非 0/1）返回 `Err` 按 fail-closed 中止恢复（发生在 checkout-index 之前，
+/// 工作区未动，明文原件全部留在原地），绝不按空 ignored 集静默继续。
+/// 翻转集按需计算：只有初判 ignored 的候选会消费它——判非 ignored 的候选
+/// 无条件暂存，与翻转集无关，没有（ignored）候选时不为无影响的比较付恢复
+/// 路径的失败面（2026-11-28 评审 P2：无条件执行曾让没有任何待保留文件的
+/// 工作区也中止在规则对象比较上）。
+///
+/// 本函数的任何失败都发生在 checkout-index 之前，回退整体中止、工作区
+/// 未动（调用方给错误加上「工作区文件未动」语境）。
+fn stage_rescue_candidates(
+    repo: &Path,
+    execution_root: &Path,
+    keep_dir: &Path,
+    candidates: &[StagedSecret],
+) -> Result<Vec<StagedSecret>> {
+    // 翻转集惰性到「首个初判 ignored 的候选」才计算（见函数 doc）。
+    let mut flip_dirs: Option<Vec<String>> = None;
+    let ignored_set = batch_check_ignored(repo, execution_root, candidates)?;
     let mut staged = Vec::new();
-    for entry in &candidates {
+    for entry in candidates {
         let path = entry.relative.as_path();
         let ignored = ignored_set.contains(path);
         if ignored {
@@ -2720,7 +2748,7 @@ fn snapshot_ignore_flip_dirs(repo: &Path, execution_root: &Path) -> Result<Vec<S
 /// (2026-12-31 review P1): the shadow index holds the restore target tree at
 /// this point (after read-tree plus sensitive-entry cleanup), and the tracked
 /// listing is streamed record by record to decide whether any tracked entry
-/// lands on an ancestor path of a staged candidate — or exactly equals the
+/// lands on an ancestor path of a rescue candidate — or exactly equals the
 /// candidate path (which cleanup should have removed; defensive fallback).
 /// Such entries make `checkout-index -f -a` replace the directory containing
 /// the candidate with a regular file/symlink: Git physically removes the
@@ -2728,21 +2756,29 @@ fn snapshot_ignore_flip_dirs(repo: &Path, execution_root: &Path) -> Result<Vec<S
 /// the keep-worthy originals die before the post-write-back keep judgment
 /// runs; afterwards the rule-based check-ignore can still report ignored for
 /// the now-missing subpaths, dropping the only copy while reporting success.
+///
+/// 2027-01-01 review P1: the caller must pass the FULL candidate set from
+/// [`collect_rescue_candidates`], before the staging filter. A candidate the
+/// rule engine judges ignored with no possible ignore flip is never staged,
+/// yet the directory-replacement destruction is identical for it — probing
+/// only the staged subset let such a conflict through and the write-back
+/// destroyed the only data.
+///
 /// Returns `Ok(true)` on a hit; a listing failure returns `Err`, and the
 /// caller aborts the whole rewind before write-back (fail-closed). One
 /// record at a time stays in memory and the conflict set is the candidates'
 /// few ancestors; errors carry no path (the candidates hold sensitive
 /// relative paths, same disclosure contract as the module's other errors).
-fn find_tracked_conflict_with_staged(
+fn find_tracked_conflict_with_rescue_candidates(
     repo: &Path,
     execution_root: &Path,
-    staged: &[StagedSecret],
+    candidates: &[StagedSecret],
 ) -> Result<bool> {
-    if staged.is_empty() {
+    if candidates.is_empty() {
         return Ok(false);
     }
     let mut conflict_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    for entry in staged {
+    for entry in candidates {
         let mut ancestor = entry.relative.parent();
         while let Some(dir) = ancestor {
             if dir.as_os_str().is_empty() {
@@ -4703,6 +4739,62 @@ mod tests {
         );
     }
 
+    /// 2027-01-01 评审 P1（替换冲突探测必须覆盖**全部**保留候选，而非仅已暂存
+    /// 子集）：候选 `item/.env` 由影子仓库 info/exclude 的默认敏感排除判为
+    /// ignored，且快照与工作区均无 `.gitignore`——翻转集为空，候选不满足
+    /// 「暂存」条件被跳过。旧探测只看已暂存集合，空集直接放行；随后
+    /// checkout-index 把快照跟踪的普通文件 `item` 写回，物理删除目录
+    /// `item/`（含 `item/.env`，POSIX 与 Windows Git 均实测如此）——原件死于
+    /// 任何后续保留判断之前。修复后探测在任何过滤之前对全部候选做文件/祖先
+    /// 冲突判定：检出冲突即中止整个回退，工作区未动、原件存活。本钉红：把
+    /// 探测改回只看已暂存集合（或把 ignored 候选重新排除出探测）即变红。
+    #[test]
+    fn restore_aborts_when_snapshot_entry_replaces_unstaged_rescue_directory() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("dir-replace-unstaged-ledger");
+        let exec = TestDir::new("dir-replace-unstaged-exec");
+        // turn 1：快照把 `item` 跟踪成普通文件；两侧都没有 .gitignore。
+        exec.write("ok.txt", "v1\n");
+        exec.write("item", "blob content\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+
+        // turn 2（不建快照）：`item` 变目录且只内含默认排除的敏感文件。
+        // 无 .gitignore → 候选写回前判 ignored 且翻转集为空 → 不暂存；
+        // 旧探测只看已暂存集合，看不到这条冲突。
+        fs::remove_file(exec.path().join("item")).unwrap();
+        fs::create_dir_all(exec.path().join("item")).unwrap();
+        exec.write("item/.env", "TOKEN=local\n");
+        exec.write("ok.txt", "v2-local\n");
+
+        let error = restore_checkpoint(ledger.path(), exec.path(), &first.id)
+            .expect_err("未暂存候选的目录替换冲突必须在写回前中止回退");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("替换冲突") && message.contains("工作区未动"),
+            "错误必须说明冲突与工作区未动: {message}"
+        );
+        // 中止在 checkout 之前：用户当前内容全部原样保留。
+        assert_eq!(
+            exec.read("item/.env").as_deref(),
+            Some("TOKEN=local\n"),
+            "未暂存的待保留文件必须在写回前中止下存活"
+        );
+        assert_eq!(
+            exec.read("ok.txt").as_deref(),
+            Some("v2-local\n"),
+            "checkout 不得执行（快照内容不得写回）"
+        );
+    }
+
     /// 2026-11-28 评审 P2（模板链接不阻断回退）：普通项目会把 `.gitignore`
     /// 做成指向目录的符号链接（模板链接），索引条目是 120000。旧实现把所有
     /// `.gitignore` 结尾条目当规则文本 `fs::read`——读目录必败（EISDIR），
@@ -5779,7 +5871,8 @@ mod tests {
 
         let repo = repo_dir(ledger.path());
         let keep = TestDir::new("rescue-batch-keep");
-        let staged = stage_rescue_candidates(&repo, exec.path(), keep.path()).unwrap();
+        let candidates = collect_rescue_candidates(&repo, exec.path()).unwrap();
+        let staged = stage_rescue_candidates(&repo, exec.path(), keep.path(), &candidates).unwrap();
         let staged_paths: Vec<&Path> = staged
             .iter()
             .map(|entry| entry.relative.as_path())
@@ -5829,7 +5922,8 @@ mod tests {
 
         let repo = repo_dir(ledger.path());
         let keep = TestDir::new("rescue-fifo-keep");
-        let staged = stage_rescue_candidates(&repo, exec.path(), keep.path()).unwrap();
+        let candidates = collect_rescue_candidates(&repo, exec.path()).unwrap();
+        let staged = stage_rescue_candidates(&repo, exec.path(), keep.path(), &candidates).unwrap();
         let staged_paths: Vec<&Path> = staged
             .iter()
             .map(|entry| entry.relative.as_path())
