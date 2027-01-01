@@ -1018,6 +1018,7 @@ def _run_locked(args, output):
                     write(request_file, json.dumps(request, ensure_ascii=True))
                     env = dict(os.environ, PINVOU3_HOME=str(home), PINVOU3_AGENT_TASK_KEEP_SESSION="1")
                     started = time.monotonic()
+                    raw = root / f"response-{turn}.json"
                     try:
                         # 经 sandbox.bounded_run 运行冻结产物（r10 评审 P2-1
                         # 驱动侧收口）：capture_output=True 的整段无界缓存会
@@ -1033,56 +1034,96 @@ def _run_locked(args, output):
                             [str(args.binary.resolve()), str(request_file)], env=env,
                             timeout=request["timeout_secs"] + 60,
                             spawner=sandbox._spawn_plain)
-                        raw = root / f"response-{turn}.json"
-                        stdout_text, stderr_text, cap_reason = capped_child_streams(result)
-                        write(root / f"stdout-{turn}.log", stdout_text)
-                        write(raw, stdout_text)
-                        write(root / f"stderr-{turn}.log", stderr_text)
-                        if cap_reason:
-                            # 洪泛子进程被截断杀死：截断流不参与判分（与
-                            # extra_api._run_bounded 同一口径），按 host_error
-                            # 显式落账——killed-child 行流入失败回执而不是崩
-                            # 溃或以洪泛文档冒充判分输入。
-                            report = {"status": "host_error", "tool_events": [],
-                                      "error_kind": cap_reason}
-                            write(raw, json.dumps(report))
-                        else:
-                            try:
-                                report = json.loads(stdout_text)
-                                report = sanitize_nonfinite(report)
-                            except (ValueError, RecursionError):
-                                report = None
-                            if not isinstance(report, dict):
-                                report = {"status": "host_error", "tool_events": []}
-                                write(raw, json.dumps(report))
-                        return_code = result.returncode
                     except subprocess.TimeoutExpired as error:
-                        for label, content in [("stdout", error.stdout), ("stderr", error.stderr)]:
-                            if isinstance(content, bytes):
-                                content = content.decode("utf-8", errors="replace")
-                            write(root / f"{label}-{turn}.log", content or "")
-                        report = {"status": "host_timeout", "timed_out": True, "tool_events": []}
-                        return_code = None
-                        write(root / f"response-{turn}.json", json.dumps(report))
-                    elapsed = time.monotonic() - started
+                        timed_out = error
+                    else:
+                        timed_out = None
+                    response_saved = False
+                    response_text = ""
+                    return_code = None
                     try:
+                        # 花费后的落盘与判分段（r13 评审 P2-3）：stdout/stderr
+                        # 日志、response 落盘、超时路径日志与 checks_for（其
+                        # report-turn-N.json 快照写在此前完全无守卫）统一置
+                        # 于下方 OSError 收容 try 内。花费调用本身不在其中：
+                        # spawn 故障保持响亮失败，不落任何回执行。
+                        if timed_out is not None:
+                            report = {"status": "host_timeout", "timed_out": True,
+                                      "tool_events": []}
+                            return_code = None
+                            response_text = json.dumps(report)
+                            for label, content in [("stdout", timed_out.stdout),
+                                                   ("stderr", timed_out.stderr)]:
+                                if isinstance(content, bytes):
+                                    content = content.decode("utf-8", errors="replace")
+                                write(root / f"{label}-{turn}.log", content or "")
+                            write(raw, response_text)
+                            response_saved = True
+                        else:
+                            stdout_text, stderr_text, cap_reason = capped_child_streams(result)
+                            response_text = stdout_text
+                            write(root / f"stdout-{turn}.log", stdout_text)
+                            write(raw, stdout_text)
+                            response_saved = True
+                            write(root / f"stderr-{turn}.log", stderr_text)
+                            if cap_reason:
+                                # 洪泛子进程被截断杀死：截断流不参与判分（与
+                                # extra_api._run_bounded 同一口径），按 host_error
+                                # 显式落账——killed-child 行流入失败回执而不是崩
+                                # 溃或以洪泛文档冒充判分输入。
+                                report = {"status": "host_error", "tool_events": [],
+                                          "error_kind": cap_reason}
+                                response_text = json.dumps(report)
+                                write(raw, response_text)
+                            else:
+                                try:
+                                    report = json.loads(stdout_text)
+                                    report = sanitize_nonfinite(report)
+                                except (ValueError, RecursionError):
+                                    report = None
+                                if not isinstance(report, dict):
+                                    report = {"status": "host_error", "tool_events": []}
+                                    response_text = json.dumps(report)
+                                    write(raw, response_text)
+                            return_code = result.returncode
+                        elapsed = time.monotonic() - started
                         checks = checks_for(case, turn, root, home, report, before, snapshot)
                     except (RecursionError, OSError, ValueError, KeyError,
-                            TypeError, AttributeError):
-                        # 判分在模型花费之后：这里崩溃会丢掉本回合回执行，
-                        # resume 按 done 对账找不到该回合就重发同一次已计费
-                        # 的模型调用（round-r40 评审 P2-3，artifact 的
-                        # report-turn-{turn}.json 快照写失败即复现）。与
-                        # eval-prompt-community 的 grade_contained 同一收口：
-                        # 降级为显式失败回执（回执就是可恢复结果），checks
-                        # 携带显式 completed=False 满足下游「每个 runner 形态
-                        # 都记录 completed」的契约，grade_contained=False 本身
-                        # 是假值检查，行永远不可能重算成通过；审计侧按生产端
-                        # 生成的一致失败行收口（anti-stripping floor 与场景
-                        # 重算对 contained 行折叠）。spawn 故障等 RuntimeError
-                        # 仍向上传播（环境问题需要完整 traceback，与 main 的
-                        # 显式收纳口径一致）。
-                        checks = {"grade_contained": False, "completed": False}
+                            TypeError, AttributeError) as error:
+                        # Post-spend containment (r13 review P2-3, family
+                        # unified with the round-r40 containment and the
+                        # community grade_contained catch): one failure in
+                        # the write/grading window above used to escape with
+                        # NO receipt row, and resume re-sent the already-paid
+                        # turn (the done set is built from receipts only).
+                        # Contain it so the receipt append + done.add below
+                        # still run and resume skips the turn (no re-pay).
+                        # The receipt append itself stays outside this guard
+                        # (torn-tail handling owns that failure).
+                        # RuntimeError still propagates (environment faults
+                        # need the full traceback). Cross-lane contract
+                        # (round-r40 audit floor): a contained receipt row
+                        # is one whose `checks` dict CONTAINS the key
+                        # `grade_contained` (value False) alongside
+                        # `completed: False`; it may lack every
+                        # scenario-specific grader key. The audit collapses
+                        # the floor and skips scenario recompute for such
+                        # rows, so the row can never recompute to a pass.
+                        if not response_saved:
+                            # Best-effort persist of the raw response: if the
+                            # response save itself was the failure the
+                            # evidence is lost, but the row below still
+                            # prevents a re-pay on resume.
+                            try:
+                                write(raw, response_text)
+                            except OSError:
+                                pass
+                        report = {"status": "host_error", "tool_events": []}
+                        elapsed = time.monotonic() - started
+                        checks = {"grade_contained": False, "completed": False,
+                                  "turn_trace_available": False}
+                        print(f"[prompt-eval] turn I/O failed; contained receipt row appended, "
+                              f"resume will skip this turn: {error}", file=sys.stderr)
                     _text, tools = safe_report_fields(report)
                     usage = event_audit.normalize_usage(report.get("usage"))
                     row = {"variant": args.variant, "model_id": model_id,

@@ -875,3 +875,135 @@ class ManifestRunIdTypePins(unittest.TestCase):
                                   "null stays legal at adoption: a fresh "
                                   "string identity is minted")
             self.assertNotEqual(rows[0]["run_id"], manifest["run_id"])
+
+
+class SuitePostSpendContainedRowPins(unittest.TestCase):
+    """P2-3 (r13 seal): the suite's post-spend I/O window (the stdout/
+    response/stderr writes through checks_for's per-turn snapshot
+    report-turn-N.json) was unguarded: one OSError escaped run() with NO
+    receipt row, and resume re-sent the already-PAID turn (the done set is
+    built from receipts only). A post-spend I/O failure must now land a
+    recoverable contained receipt row so the receipt append + done.add
+    still run and resume skips the turn (no re-pay).
+
+    Cross-lane contract (lane R2's audit floor; quoted verbatim): a
+    contained receipt row is one whose `checks` dict CONTAINS the key
+    `grade_contained` (value False) alongside `completed: False` and
+    `turn_trace_available` (bool); it may lack every scenario-specific
+    grader key. The audit floors such rows to {completed,
+    turn_trace_available} and skips scenario recompute."""
+
+    ARTIFACT_TRIAL = "m0-r0-artifact"
+
+    def _faulted_artifact_run(self, root, calls):
+        args = suite_args(root, cases="artifact", repetitions=1)
+
+        def counting_model(argv, **kwargs):
+            calls.append(argv)
+            return SimpleNamespace(stdout=json.dumps(scripted_report()),
+                                   stderr="", returncode=0)
+
+        real_write = suite_driver.write
+
+        def faulting_write(path, text):
+            if Path(path).name == "report-turn-1.json":
+                raise OSError("injected report-turn-1.json write fault")
+            return real_write(path, text)
+
+        with patch.object(sandbox_module, "bounded_run",
+                          side_effect=counting_model, create=True), \
+                patch.object(suite_driver, "write", faulting_write), \
+                contextlib.redirect_stdout(io.StringIO()):
+            suite_driver.run(args)
+        return args
+
+    def test_snapshot_write_fault_lands_contained_row_without_repay(self):
+        # The seal's prong 1: an injected OSError at the checks_for snapshot
+        # write (report-turn-1.json) AFTER the response saved must not crash
+        # the run; turn 1 must still land a receipt row.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls = []
+            args = self._faulted_artifact_run(root, calls)
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual([row["turn"] for row in rows], [0, 1],
+                             "both paid turns must land receipt rows "
+                             "(RED pre-fix: OSError escaped and turn 1 had "
+                             "no row)")
+            self.assertEqual(len(calls), 2,
+                             "each turn is paid exactly once in this run")
+            contained = rows[1]
+            checks = contained["checks"]
+            # Cross-lane contract (lane R2's audit floor; quoted verbatim):
+            # a contained receipt row is one whose `checks` dict CONTAINS
+            # the key `grade_contained` (value False) alongside
+            # `completed: False` and `turn_trace_available` (bool); it may
+            # lack every scenario-specific grader key. The audit floors such
+            # rows to {completed, turn_trace_available} and skips scenario
+            # recompute.
+            self.assertIs(checks.get("grade_contained"), False)
+            self.assertIs(checks.get("completed"), False)
+            self.assertIs(checks.get("turn_trace_available"), False)
+            self.assertNotIn("file_correct", checks,
+                             "the contained row must not fabricate scenario "
+                             "verdicts")
+            self.assertNotIn("presented", checks)
+            self.assertIs(contained["passed"], False)
+            self.assertTrue(
+                (args.output / self.ARTIFACT_TRIAL / "response-1.json").exists(),
+                "the paid turn's response evidence must survive the "
+                "containment (it was saved before the fault)")
+
+    def test_resume_after_contained_row_skips_the_paid_turn(self):
+        # The seal's prong 2: with the contained row in the receipt, resume
+        # must skip the turn (zero model calls) instead of re-sending the
+        # paid turn.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls = []
+            args = self._faulted_artifact_run(root, calls)
+            self.assertEqual(len(calls), 2)
+            resume_calls = []
+
+            def counting_resume(argv, **kwargs):
+                resume_calls.append(argv)
+                return SimpleNamespace(stdout=json.dumps(scripted_report()),
+                                       stderr="", returncode=0)
+
+            with patch.object(sandbox_module, "bounded_run",
+                              side_effect=counting_resume, create=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                suite_driver.run(args)
+            self.assertEqual(resume_calls, [],
+                             "resume must skip the contained turn (no "
+                             "re-pay; RED pre-fix: the missing row re-sent "
+                             "the paid turn)")
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual([row["turn"] for row in rows], [0, 1],
+                             "the resume must not append duplicate rows")
+
+    def test_honest_artifact_turns_keep_the_full_row_shape(self):
+        # Honest control: without the fault the receipt shape is unchanged
+        # (scenario grader keys present, no containment marker).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = suite_args(root, cases="artifact", repetitions=1)
+            calls = []
+
+            def counting_model(argv, **kwargs):
+                calls.append(argv)
+                return SimpleNamespace(stdout=json.dumps(scripted_report()),
+                                       stderr="", returncode=0)
+
+            with patch.object(sandbox_module, "bounded_run",
+                              side_effect=counting_model, create=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                suite_driver.run(args)
+            self.assertEqual(len(calls), 2)
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual([row["turn"] for row in rows], [0, 1])
+            for row in rows:
+                self.assertNotIn("grade_contained", row["checks"])
+                self.assertIn("file_correct", row["checks"],
+                              "the honest artifact row keeps its scenario "
+                              "grader keys")
