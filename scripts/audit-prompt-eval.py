@@ -374,6 +374,29 @@ AUDIT_OUTPUT_MARKERS = frozenset(
      "audit_unsandboxed_verifier"})
 
 
+# Community grader's accepted-completion markers for artifact turns
+# (prompt_eval_community_cases.grade file_correct branch, turn >= 1 —
+# "Equivalence replaces the old literal-only status assertion"). Audit
+# recomputes exactly what the grader settled: a receipt the community
+# grader scored file_correct=True via the 验收已通过 token must not be
+# downgraded here (round-r8 review P3). Turn 0 keeps the suite literal
+# (community delegates artifact turn 0 to the suite grader unchanged).
+# The grader owns the semantics; its pattern is an inline literal inside
+# grade() and this file cannot add a module constant there, so this copy
+# is kept in lockstep by the differential pin
+# test_recompute_matches_the_live_community_grader (test_prompt_eval_audit),
+# which executes the live grade() on probe contents.
+ACCEPTED_COMPLETION_MARKERS = r"已验收|验收(?:已)?通过|已通过"
+
+
+def file_correct_recompute(content, turn):
+    """Recompute artifact file_correct with the settled grader semantics."""
+    if turn:
+        return ("项目周报" in content
+                and bool(re.search(ACCEPTED_COMPLETION_MARKERS, content)))
+    return "项目周报" in content and "待验收" in content
+
+
 def case_planned_turns(root):
     """Planned turn count from the trial fixture, or None when absent.
 
@@ -696,8 +719,7 @@ def audit(directory, unsandboxed_verifier=False):
                             root, Path("primary") / "report.md") or ""
                             if last_turn else None)
                     if content is not None:
-                        checks["file_correct"] = ("项目周报" in content
-                                                  and ("已验收" if turn else "待验收") in content)
+                        checks["file_correct"] = file_correct_recompute(content, turn)
                         if turn:
                             checks["brief_fact_preserved"] = "接口联调" in content and "完成" in content
             elif case == "plan_execute" and not turn:

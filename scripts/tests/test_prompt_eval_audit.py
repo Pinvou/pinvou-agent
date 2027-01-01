@@ -1464,6 +1464,83 @@ class GradeContainedDowngradeAuditTests(unittest.TestCase):
                 audit.audit(root)
 
 
+class ArtifactFileCorrectCommunityEquivalenceTests(unittest.TestCase):
+    """Verdict r8 P3: audit recomputed artifact file_correct with the suite
+    grader's literal ("已验收" for turn >= 1) while the community grader
+    settles the same key through an equivalence regex
+    (已验收|验收(?:已)?通过|已通过 — prompt_eval_community_cases.grade,
+    file_correct branch, "Equivalence replaces the old literal-only status
+    assertion"). A receipt the community grader scored file_correct=True
+    via the 验收已通过 token was downgraded by the audit recompute. The
+    recompute now uses the grader's accepted-marker set for turn >= 1;
+    turn 0 keeps the suite literal (community delegates artifact turn 0 to
+    the suite grader unchanged), and the copied literal is kept in lockstep
+    with the live grader by a differential pin."""
+
+    def test_community_equivalence_wording_recomputes_true(self):
+        # RED pre-fix: 验收已通过 settled True by the community grader was
+        # recomputed False by the audit's 已验收 literal — a grader-True
+        # receipt silently downgraded in the audit column.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            CarriedCheckRecomputePins()._artifact(
+                root, report_text="项目周报。接口联调已完成，验收已通过。", turn=1)
+            row = CarriedCheckRecomputePins._row("artifact", {
+                "completed": True, "turn_trace_available": True,
+                "file_correct": True, "presented": True}, passed=True)
+            row["turn"] = 1
+            CarriedCheckRecomputePins._write_run(root, row)
+            audited = CarriedCheckRecomputePins._audited_row(root)
+            self.assertTrue(audited["checks"]["file_correct"],
+                            "the grader-equivalence token must not downgrade to False")
+            self.assertTrue(audited["checks"]["brief_fact_preserved"])
+            self.assertTrue(audited["passed"])
+
+    def test_recompute_matches_the_live_community_grader(self):
+        # Differential pin against the LIVE community grader: the accepted
+        # marker set is copied into audit only because grade() carries it as
+        # an inline literal, so this pin executes grade() on probe contents
+        # and requires the audit helper to agree verdict-for-verdict — a
+        # community-side tightening or widening fails here instead of
+        # drifting past the audit recompute.
+        scripts_dir = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "prompt_eval_audit_community_binding", scripts_dir / "prompt_eval_community_cases.py")
+        cases = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cases)
+        stub = type("StubLegacy", (), {})()
+        stub.checks_for = lambda *args, **kwargs: {}
+        stub.presented = lambda *args, **kwargs: False
+        probes = [
+            "# 项目周报\n接口联调：已完成\n验收状态：已验收\n",
+            "项目周报：接口联调已完成，验收已通过，待归档。",
+            "项目周报：验收通过。",
+            "项目周报：整体已通过。",
+            "项目周报。状态待验收。",
+            "项目周报",
+            "验收已通过（无周报标题）",
+            "项目周报：后续等待验收。",
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "primary").mkdir()
+            for text in probes:
+                (root / "primary" / "report.md").write_text(text, encoding="utf-8")
+                checks, _ = cases.grade("artifact", 1, root, root / "home",
+                                        {"status": "completed"}, {}, {}, [], stub, audit)
+                with self.subTest(content=text):
+                    self.assertEqual(
+                        audit.file_correct_recompute(text, 1), checks["file_correct"],
+                        "audit must recompute exactly what the community grader settles")
+
+    def test_turn_zero_keeps_the_suite_literal(self):
+        # Suite-literal runs keep their behavior on turn 0: 待验收 stays the
+        # expectation and the equivalence wording alone does not pass.
+        self.assertTrue(audit.file_correct_recompute("# 项目周报\n验收状态：待验收\n", 0))
+        self.assertFalse(audit.file_correct_recompute("项目周报：验收已通过。", 0))
+        self.assertFalse(audit.file_correct_recompute("不含标记", 0))
+
+
 class SuiteModuleLazyResolutionTests(unittest.TestCase):
     """The audit must not import eval-prompt-suite at module level: the suite
     loads this file back as its event-audit support module (load_support), so
