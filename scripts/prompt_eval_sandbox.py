@@ -760,7 +760,14 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     a per-stream cap (MAX_CHILD_CAPTURE_BYTES): output beyond the cap
     breaks the pipe, kills the flooding child, and grades the run as a
     child failure with the named child_output_exceeded_capture_cap reason
-    (round-r7 P2-1).
+    (round-r7 P2-1). The sandboxed lane reaches that cap inside
+    VerifierSubprocess.run (run_isolated); every OTHER runner — the
+    --allow-unsandboxed-verifier fallback lane where the drivers swap
+    subprocess for the plain stdlib module, and test doubles — is routed
+    through bounded_run here with the runner's own run as spawner: a bare
+    runner.run(capture_output=True) buffers flood bytes unbounded in the
+    parent (round-r8 P2-1, sealed: a 48 MiB flood graded tests_pass True
+    with +144 MiB parent VmHWM through the fallback lane).
     Independent functional oracles stay parent-reconciled.
     When runner is None, the sandboxed VerifierSubprocess runs the model code
     and never falls back to unsandboxed host subprocess (missing bwrap fails
@@ -771,10 +778,16 @@ def run_unittest_bounded(root, runner=None, timeout=15):
     runner = VerifierSubprocess if runner is None else runner
     salt = secrets.token_hex(16)
     try:
-        result = runner.run(verifier_child_argv(_UNITTEST_PROGRAM), cwd=root,
-                            input=json.dumps({"salt": salt}) + "\n",
-                            capture_output=True, text=True, errors="replace",
-                            timeout=timeout, env=_clean_child_env())
+        if runner is VerifierSubprocess:
+            result = runner.run(verifier_child_argv(_UNITTEST_PROGRAM), cwd=root,
+                                input=json.dumps({"salt": salt}) + "\n",
+                                capture_output=True, text=True, errors="replace",
+                                timeout=timeout, env=_clean_child_env())
+        else:
+            result = bounded_run(verifier_child_argv(_UNITTEST_PROGRAM), cwd=root,
+                                 input_text=json.dumps({"salt": salt}) + "\n",
+                                 timeout=timeout, env=_clean_child_env(),
+                                 spawner=runner.run)
     except BaseException as error:
         if _spawn_failed(runner, error):
             return False
@@ -857,7 +870,12 @@ def run_randomized_oracle(root, runner, module, function, sample, reference,
     a per-stream cap (MAX_CHILD_CAPTURE_BYTES): output beyond the cap
     breaks the pipe, kills the flooding child, and grades the run as a
     child failure with the named child_output_exceeded_capture_cap reason
-    (round-r7 P2-1).
+    (round-r7 P2-1). The sandboxed lane reaches that cap inside
+    VerifierSubprocess.run (run_isolated); every OTHER runner — the
+    --allow-unsandboxed-verifier fallback lane where the drivers swap
+    subprocess for the plain stdlib module, and test doubles — is routed
+    through bounded_run here with the runner's own run as spawner (the same
+    round-r8 P2-1 fallback-lane hole run_unittest_bounded closes).
     When runner is None, the sandboxed
     VerifierSubprocess runs the model code and never falls back to
     unsandboxed host subprocess (missing bwrap fails closed with False).
@@ -911,11 +929,18 @@ for index, arguments in enumerate(calls):
 _stdout.flush()
 '''
     try:
-        result = runner.run(
-            verifier_child_argv(program, module, function, json.dumps(calls)),
-            cwd=root, input=json.dumps({"salt": salt}) + "\n",
-            capture_output=True, text=True, errors="replace", timeout=timeout,
-            env=_clean_child_env())
+        if runner is VerifierSubprocess:
+            result = runner.run(
+                verifier_child_argv(program, module, function, json.dumps(calls)),
+                cwd=root, input=json.dumps({"salt": salt}) + "\n",
+                capture_output=True, text=True, errors="replace", timeout=timeout,
+                env=_clean_child_env())
+        else:
+            result = bounded_run(
+                verifier_child_argv(program, module, function, json.dumps(calls)),
+                cwd=root, input_text=json.dumps({"salt": salt}) + "\n",
+                timeout=timeout, env=_clean_child_env(),
+                spawner=runner.run)
     except BaseException as error:
         if _spawn_failed(runner, error):
             return False
