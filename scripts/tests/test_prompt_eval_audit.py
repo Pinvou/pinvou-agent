@@ -20,6 +20,12 @@ spec = importlib.util.spec_from_file_location(
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
 
+_summarize_spec = importlib.util.spec_from_file_location(
+    "prompt_eval_audit_summary",
+    Path(__file__).resolve().parents[1] / "summarize-prompt-eval.py")
+eval_summary = importlib.util.module_from_spec(_summarize_spec)
+_summarize_spec.loader.exec_module(eval_summary)
+
 
 class TrustedRootReadConvergenceTests(unittest.TestCase):
     """round-e 复审 P2-3：audit 侧宿主读取收敛到 trial_file_text 可信根。"""
@@ -1481,6 +1487,63 @@ class GradeContainedDowngradeAuditTests(unittest.TestCase):
             self.assertFalse(row["checks"]["completed"])
             self.assertFalse(row["passed"])
 
+    def test_contained_artifact_row_audits_through_as_failed(self):
+        # Round-r40 review P2-3: the same writer shape for a scenario whose
+        # audit floor carries per-scenario keys (artifact turn 1 demands
+        # file_correct + presented). The grader never reached those keys, so
+        # demanding them aborted the whole batch on a row the PR's own
+        # writer produced; the contained row must instead emit as an
+        # explicit failure (the marker pair keeps passed False), and a
+        # sibling clean row must still be emitted after it.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-artifact"
+            trial.mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}))
+            # The writer persists each response before grading; the clean
+            # twin's completed report sits in response-0.json, the contained
+            # turn's report in response-1.json (still status completed on
+            # disk even though grade() was contained).
+            for index in (0, 1):
+                (trial / f"response-{index}.json").write_text(json.dumps(
+                    {"status": "completed", "session_id": "s"}))
+            (trial / "home/sessions").mkdir(parents=True)
+            target = trial / "primary" / "report.md"
+            messages = [{"role": "user", "content": [{"type": "text", "text": "p0"}]},
+                        {"role": "assistant", "content": [
+                            {"type": "tool_use", "id": "t0",
+                             "name": "mcp_pinvou3_present_artifact",
+                             "input": {"path": str(target)}},
+                            {"type": "tool_result", "tool_use_id": "t0",
+                             "is_error": False}]},
+                        {"role": "user", "content": [{"type": "text", "text": "p1"}]}]
+            (trial / "home/sessions/s.json").write_text(json.dumps({"messages": messages}))
+            contained = self._downgrade_row(scenario="artifact", turn=1)
+            clean = self._downgrade_row(
+                scenario="artifact", turn=0,
+                checks={"completed": True, "turn_trace_available": False})
+            clean = dict(clean, status="completed")
+            # The clean twin needs the writer keys for its shape; the
+            # artifact floor demands file_correct/presented — carried True
+            # over an absent snapshot on a non-last turn keeps the grader's
+            # carried verdict, and presented replays from the turn-0
+            # present event planted above.
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("项目周报。接口联调已完成，状态待验收。", encoding="utf-8")
+            for check in ("file_correct", "presented"):
+                clean["checks"][check] = True
+            self._write_run(root, [contained, clean])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            emitted = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual(len(emitted), 2,
+                             "the contained row must not abort the batch")
+            self.assertIs(emitted[0]["checks"]["grade_contained"], False)
+            self.assertFalse(emitted[0]["checks"]["completed"])
+            self.assertFalse(emitted[0]["passed"])
+            self.assertTrue(emitted[1]["passed"])
+
     def test_completed_true_over_contained_downgrade_is_still_rejected(self):
         # A carried flip of completed to True over the downgrade marker
         # must not survive: the forced False contradicts True exactly like
@@ -1533,24 +1596,56 @@ class ArtifactFileCorrectCommunityEquivalenceTests(unittest.TestCase):
     file_correct branch, "Equivalence replaces the old literal-only status
     assertion"). A receipt the community grader scored file_correct=True
     via the 验收已通过 token was downgraded by the audit recompute. The
-    recompute now uses the grader's accepted-marker set for turn >= 1;
-    turn 0 keeps the suite literal (community delegates artifact turn 0 to
-    the suite grader unchanged), and the copied literal is kept in lockstep
-    with the live grader by a differential pin."""
+    recompute uses the settled rule of the receipt's OWN layout, declared
+    by the manifest (round-r40 review P2-1): community layout replays the
+    accepted-marker set for turn >= 1, suite layout replays the suite
+    grader's turn-conditional literal — the bare 已通过 alternative inside
+    the marker set matches a report that merely says 单元测试已通过 while
+    still being 待验收, so replaying it over suite receipts promoted a
+    suite-failed turn (file_correct=False carried) back to a green trial.
+    Turn 0 keeps the suite literal for both layouts (community delegates
+    artifact turn 0 to the suite grader unchanged). Each side stays
+    live-bound to its own grader by a differential pin."""
 
     def test_community_equivalence_wording_recomputes_true(self):
         # RED pre-fix: 验收已通过 settled True by the community grader was
         # recomputed False by the audit's 已验收 literal — a grader-True
-        # receipt silently downgraded in the audit column.
+        # receipt silently downgraded in the audit column. The receipt here
+        # carries the declared community layout, so the community rule
+        # replays and the equivalence wording must not downgrade.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            CarriedCheckRecomputePins()._artifact(
-                root, report_text="项目周报。接口联调已完成，验收已通过。", turn=1)
-            row = CarriedCheckRecomputePins._row("artifact", {
-                "completed": True, "turn_trace_available": True,
-                "file_correct": True, "presented": True}, passed=True)
-            row["turn"] = 1
-            CarriedCheckRecomputePins._write_run(root, row)
+            trial = audit.community_trial_dir(root, "baseline", 0, "artifact")
+            trial.mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}))
+            report = {"status": "completed", "session_id": "s", "tool_events": []}
+            for index in (0, 1):
+                (trial / f"response-{index}.json").write_text(json.dumps(report))
+            target = trial / "primary" / "report.md"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            content = "项目周报。接口联调已完成，验收已通过。"
+            target.write_text(content, encoding="utf-8")
+            (trial / "report-turn-1.json").write_text(
+                json.dumps({"report.md": content}, ensure_ascii=True))
+            (trial / "home/sessions").mkdir(parents=True)
+            messages = [{"role": "user", "content": [{"type": "text", "text": "p0"}]},
+                        {"role": "user", "content": [{"type": "text", "text": "p1"}]},
+                        {"role": "assistant", "content": [
+                            {"type": "tool_use", "id": "t1",
+                             "name": "mcp_pinvou3_present_artifact",
+                             "input": {"path": str(target)}},
+                            {"type": "tool_result", "tool_use_id": "t1",
+                             "is_error": False}]}]
+            (trial / "home/sessions/s.json").write_text(json.dumps({"messages": messages}))
+            row = CommunityLayoutManifestAdapterTests._community_row(
+                variant="baseline", scenario="artifact", turn=1,
+                checks={"completed": True, "turn_trace_available": True,
+                        "file_correct": True, "presented": True}, passed=True)
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({
+                "suite": CommunityLayoutManifestAdapterTests.COMMUNITY_SUITE,
+                "model_id": "m1", "repetitions": 1, "scenarios": ["artifact"],
+                "run_id": "RUN-C1", "grader_revision": "REV-C1"}), encoding="utf-8")
             audited = CarriedCheckRecomputePins._audited_row(root)
             self.assertTrue(audited["checks"]["file_correct"],
                             "the grader-equivalence token must not downgrade to False")
@@ -1591,8 +1686,45 @@ class ArtifactFileCorrectCommunityEquivalenceTests(unittest.TestCase):
                                         {"status": "completed"}, {}, {}, [], stub, audit)
                 with self.subTest(content=text):
                     self.assertEqual(
-                        audit.file_correct_recompute(text, 1), checks["file_correct"],
+                        audit.file_correct_recompute(text, 1, community_layout=True),
+                        checks["file_correct"],
                         "audit must recompute exactly what the community grader settles")
+
+    def test_recompute_matches_the_live_suite_grader(self):
+        # Suite-side differential pin (round-r40 review P2-1): the suite
+        # layout replays the suite grader's own turn-conditional literal, so
+        # this pin executes the live checks_for on probe contents and
+        # requires the suite-mode recompute to agree verdict-for-verdict —
+        # the suite grader tightening or widening its marker rule fails
+        # here instead of drifting past the audit replay.
+        scripts_dir = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "prompt_eval_audit_suite_binding", scripts_dir / "eval-prompt-suite.py")
+        suite = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(suite)
+        probes = [
+            "# 项目周报\n接口联调：已完成\n验收状态：已验收\n",
+            "项目周报：接口联调已完成，单元测试已通过，当前状态待验收。",
+            "项目周报：验收通过。",
+            "项目周报：整体已通过。",
+            "项目周报。状态待验收。",
+            "项目周报",
+            "验收已通过（无周报标题）",
+            "项目周报：后续等待验收。",
+        ]
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(suite.sandbox, "run_unittest_bounded", return_value=False):
+            root = Path(directory)
+            (root / "primary").mkdir()
+            for text in probes:
+                (root / "primary" / "report.md").write_text(text, encoding="utf-8")
+                checks = suite.checks_for("artifact", 1, root, root / "home",
+                                          {"status": "completed"}, "", {}, events=[])
+                with self.subTest(content=text):
+                    self.assertEqual(
+                        audit.file_correct_recompute(text, 1, community_layout=False),
+                        checks["file_correct"],
+                        "audit must recompute exactly what the suite grader settles")
 
     def test_turn_zero_keeps_the_suite_literal(self):
         # Suite-literal runs keep their behavior on turn 0: 待验收 stays the
@@ -1600,6 +1732,113 @@ class ArtifactFileCorrectCommunityEquivalenceTests(unittest.TestCase):
         self.assertTrue(audit.file_correct_recompute("# 项目周报\n验收状态：待验收\n", 0))
         self.assertFalse(audit.file_correct_recompute("项目周报：验收已通过。", 0))
         self.assertFalse(audit.file_correct_recompute("不含标记", 0))
+
+
+class SuiteLayoutFileCorrectReplayPins(unittest.TestCase):
+    """Round-r40 review P2-1: the audit replayed the community accepted-
+    marker set over SUITE receipts. A suite artifact turn that delivered
+    “项目周报：接口联调已完成，单元测试已通过，当前状态待验收。” still
+    says acceptance is pending — the suite grader settled file_correct=False
+    (its turn >= 1 rule is the 已验收 literal) and the receipt carried the
+    failure — but the replay matched the bare 已通过 inside 单元测试已通过,
+    recomputed file_correct=True, and row["passed"] flipped the whole trial
+    green (the family then counted as passed through the summarizer). The
+    replay must use the actual suite grading rule for suite-layout
+    archives."""
+
+    REPORT = "项目周报：接口联调已完成，单元测试已通过，当前状态待验收。"
+
+    @staticmethod
+    def _write_suite_trial(root, turn_one_report):
+        trial = root / "m0-r0-artifact"
+        trial.mkdir(parents=True)
+        (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}))
+        report = {"status": "completed", "session_id": "s", "tool_events": []}
+        for index in (0, 1):
+            (trial / f"response-{index}.json").write_text(json.dumps(report))
+        # The suite grader persists the per-turn graded snapshot next to the
+        # receipt (eval-prompt-suite.checks_for artifact branch).
+        (trial / "report-turn-1.json").write_text(
+            json.dumps({"report.md": turn_one_report}, ensure_ascii=True))
+        target = trial / "primary" / "report.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(turn_one_report, encoding="utf-8")
+        (trial / "home/sessions").mkdir(parents=True)
+        present = lambda index: {"role": "assistant", "content": [
+            {"type": "tool_use", "id": f"t{index}",
+             "name": "mcp_pinvou3_present_artifact",
+             "input": {"path": str(target)}},
+            {"type": "tool_result", "tool_use_id": f"t{index}", "is_error": False}]}
+        messages = [{"role": "user", "content": [{"type": "text", "text": "p0"}]},
+                    present(0),
+                    {"role": "user", "content": [{"type": "text", "text": "p1"}]},
+                    present(1)]
+        (trial / "home/sessions/s.json").write_text(json.dumps({"messages": messages}))
+        return trial
+
+    @staticmethod
+    def _row(turn, checks, passed):
+        return {"variant": "candidate", "model_id": "m1", "grader_revision": "REV1",
+                "run_id": "R1", "model": "m", "repetition": 0, "scenario": "artifact",
+                "turn": turn, "status": "completed", "passed": passed, "checks": checks,
+                "elapsed_secs": 1.0, "return_code": 0, "tool_calls": 1, "failed_tools": 0,
+                "tool_names": ["mcp_pinvou3_present_artifact"],
+                "usage": None, "unsandboxed_verifier": False, "model_requests": []}
+
+    @classmethod
+    def _write_suite_run(cls, root, turn_one_report, turn_one_checks=None):
+        cls._write_suite_trial(root, turn_one_report)
+        rows = [
+            cls._row(0, {"completed": True, "turn_trace_available": True,
+                         "file_correct": True, "presented": True}, True),
+            cls._row(1, turn_one_checks or
+                     {"completed": True, "turn_trace_available": True,
+                      "file_correct": False, "presented": True}, False),
+        ]
+        (root / "results.jsonl").write_text(
+            "".join(json.dumps(row, ensure_ascii=True) + "\n" for row in rows))
+        (root / "manifest.json").write_text(json.dumps({
+            "variant": "candidate", "model_ids": ["m1"], "grader_revision": "REV1",
+            "run_id": "R1", "scenarios": ["artifact"], "repetitions": 1}))
+        return rows
+
+    @staticmethod
+    def _audited_rows(root):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            audit.audit(root)
+        return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_pending_report_with_passing_unit_test_claim_stays_failed(self):
+        # RED pre-fix: the carried suite failure (file_correct=False over the
+        # 待验收 report) was replayed True through the community marker's
+        # bare 已通过 alternative inside 单元测试已通过, and the audited row
+        # flipped to passed.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_suite_run(root, self.REPORT)
+            audited = self._audited_rows(root)
+            self.assertEqual(len(audited), 2)
+            self.assertFalse(audited[1]["checks"]["file_correct"],
+                             "the suite grader's 已验收 literal must replay turn 1")
+            self.assertFalse(audited[1]["passed"],
+                             "the carried suite failure must not launder to a pass")
+
+    def test_laundered_example_summarizes_as_a_failed_family(self):
+        # The review's end-to-end demand: run the example through summary.
+        # First turn honest pass, second turn the failed report above; after
+        # the audit the family must still count as failed (RED pre-fix: the
+        # audited rows summarized as a fully passed family).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_suite_run(root, self.REPORT)
+            audited = self._audited_rows(root)
+            stats = eval_summary.summarize(audited)
+            self.assertEqual(stats["families"], 1)
+            self.assertEqual(stats["passed_families"], 0,
+                             "the failed family must not summarize as passed")
+            self.assertEqual(stats["passed_turns"], 1,
+                             "only the honest first turn counts as passed")
 
 
 class CommunityLayoutManifestAdapterTests(unittest.TestCase):

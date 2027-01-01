@@ -1065,7 +1065,24 @@ def _run_locked(args, output):
                         return_code = None
                         write(root / f"response-{turn}.json", json.dumps(report))
                     elapsed = time.monotonic() - started
-                    checks = checks_for(case, turn, root, home, report, before, snapshot)
+                    try:
+                        checks = checks_for(case, turn, root, home, report, before, snapshot)
+                    except (RecursionError, OSError, ValueError, KeyError,
+                            TypeError, AttributeError):
+                        # 判分在模型花费之后：这里崩溃会丢掉本回合回执行，
+                        # resume 按 done 对账找不到该回合就重发同一次已计费
+                        # 的模型调用（round-r40 评审 P2-3，artifact 的
+                        # report-turn-{turn}.json 快照写失败即复现）。与
+                        # eval-prompt-community 的 grade_contained 同一收口：
+                        # 降级为显式失败回执（回执就是可恢复结果），checks
+                        # 携带显式 completed=False 满足下游「每个 runner 形态
+                        # 都记录 completed」的契约，grade_contained=False 本身
+                        # 是假值检查，行永远不可能重算成通过；审计侧按生产端
+                        # 生成的一致失败行收口（anti-stripping floor 与场景
+                        # 重算对 contained 行折叠）。spawn 故障等 RuntimeError
+                        # 仍向上传播（环境问题需要完整 traceback，与 main 的
+                        # 显式收纳口径一致）。
+                        checks = {"grade_contained": False, "completed": False}
                     _text, tools = safe_report_fields(report)
                     usage = event_audit.normalize_usage(report.get("usage"))
                     row = {"variant": args.variant, "model_id": model_id,

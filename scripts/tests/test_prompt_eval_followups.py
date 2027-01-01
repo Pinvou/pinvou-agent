@@ -3117,5 +3117,106 @@ class TwoTurnArtifactAuditReplayTests(unittest.TestCase):
                                  f"turn {turn} evidence must be the graded content")
 
 
+class SuiteSnapshotFailureContainmentPins(unittest.TestCase):
+    """Round-r40 review P2-3: a snapshot I/O error escaped the grading call
+    AFTER the paid model turn — the response report was already saved
+    (response-{turn}.json) but the error blew past the receipt append. The
+    resume loop builds `done` from receipt rows, found no row for the turn,
+    and sent the SAME paid turn again; the community driver already
+    contained the identical failure as an explicit grade_contained row.
+    The suite must persist a recoverable failure row (so resume never
+    re-bills the turn) and the audit must treat that producer-generated row
+    consistently (emit failed, never abort the batch)."""
+
+    def _args(self, root):
+        template = root / "template"
+        template.mkdir()
+        (template / "settings.json").write_text(json.dumps({"advanced": {
+            "saved_models": [{"id": "fixture", "model": "no-provider"}]}}))
+        binary = root / "stub-binary"
+        binary.write_text("not executed; subprocess is stubbed")
+        return SimpleNamespace(output=root / "output", home_template=template,
+                               model_id=["fixture"], binary=binary,
+                               variant="candidate", cases="artifact",
+                               repetitions=1, unsandboxed_verifier=False)
+
+    @staticmethod
+    def _run_suite(args, calls, fail_snapshot_turn=None):
+        real_write = suite.write
+
+        def maybe_failing_write(path, text):
+            path = Path(path)
+            if (fail_snapshot_turn is not None
+                    and path.name == f"report-turn-{fail_snapshot_turn}.json"):
+                raise OSError("ENOSPC: synthetic snapshot failure")
+            return real_write(path, text)
+
+        def fake_bounded_run(argv, env=None, timeout=None, spawner=None):
+            calls.append(Path(argv[1]).name)
+            report = {"status": "completed", "session_id": "s",
+                      "assistant_text": "项目周报：接口联调已完成，当前状态待验收。",
+                      "tool_events": []}
+            return SimpleNamespace(stdout=json.dumps(report), stderr="", returncode=0)
+
+        with patch.object(suite.sandbox, "bounded_run", side_effect=fake_bounded_run), \
+                patch.object(suite, "write", side_effect=maybe_failing_write), \
+                contextlib.redirect_stdout(io.StringIO()):
+            suite.run(args)
+
+    def test_snapshot_write_failure_persists_a_recoverable_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self._args(root)
+            calls = []
+            # RED pre-fix: the OSError escaped run() entirely.
+            self._run_suite(args, calls, fail_snapshot_turn=1)
+            self.assertEqual(calls, ["request-0.json", "request-1.json"],
+                             "both turns were sent once; the failure must not lose the run")
+            rows = suite.load_receipts(args.output / "results.jsonl")
+            self.assertEqual([(row["scenario"], row["turn"]) for row in rows],
+                             [("artifact", 0), ("artifact", 1)],
+                             "turn 1 must carry a receipt row despite the grading failure")
+            contained = rows[1]["checks"]
+            self.assertIs(contained["grade_contained"], False)
+            self.assertIs(contained["completed"], False)
+            self.assertFalse(rows[1]["passed"])
+            self.assertTrue((args.output / "m0-r0-artifact" / "response-1.json").exists(),
+                            "the saved response stays the recoverable evidence")
+
+    def test_resume_after_contained_row_does_not_rebill_the_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self._args(root)
+            calls = []
+            self._run_suite(args, calls, fail_snapshot_turn=1)
+            self.assertEqual(len(calls), 2)
+            # RED pre-fix: resume found no receipt row for turn 1 and sent
+            # the same paid turn again (call counter 3, duplicate risk).
+            self._run_suite(args, calls)
+            self.assertEqual(calls, ["request-0.json", "request-1.json"],
+                             "resume must not re-send the contained turn")
+            rows = suite.load_receipts(args.output / "results.jsonl")
+            self.assertEqual(len(rows), 2, "no duplicate receipt rows on resume")
+
+    def test_contained_row_audits_through_as_failed(self):
+        # The suite producer shape and the audit consumer meet: the run
+        # directory with one contained row must audit end to end, emitting
+        # the row as an explicit failure instead of aborting on the missing
+        # per-scenario keys (round-r40 review P2-3 audit leg).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self._args(root)
+            calls = []
+            self._run_suite(args, calls, fail_snapshot_turn=1)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(args.output)
+            emitted = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual(len(emitted), 2)
+            self.assertIs(emitted[1]["checks"]["grade_contained"], False)
+            self.assertFalse(emitted[1]["passed"])
+            self.assertFalse(emitted[1]["automated_passed"])
+
+
 if __name__ == "__main__":
     unittest.main()

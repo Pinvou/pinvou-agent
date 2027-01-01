@@ -403,13 +403,31 @@ AUDIT_OUTPUT_MARKERS = frozenset(
 # which executes the live grade() on probe contents.
 ACCEPTED_COMPLETION_MARKERS = r"已验收|验收(?:已)?通过|已通过"
 
+# Suite grader's settled turn >= 1 rule is the 已验收 literal
+# (eval-prompt-suite.checks_for artifact branch: ("已验收" if turn else
+# "待验收")). The equivalence regex above must NOT replay suite receipts:
+# its bare 已通过 alternative matches a report that merely says 单元测试已
+# 通过 while still being 待验收 — a turn the suite grader failed
+# (file_correct=False in the receipt) would recompute True and the whole
+# trial would turn green (round-r40 review P2-1). Which rule replays is
+# decided by the manifest's declared layout, and each side stays live-bound
+# to its own grader by a differential pin.
+SUITE_ACCEPTED_TURN_MARKER = "已验收"
+SUITE_PENDING_TURN_MARKER = "待验收"
 
-def file_correct_recompute(content, turn):
-    """Recompute artifact file_correct with the settled grader semantics."""
-    if turn:
+
+def file_correct_recompute(content, turn, community_layout=False):
+    """Recompute artifact file_correct with the settled grader semantics.
+
+    community_layout replays the community grader's accepted-marker set for
+    turn >= 1; suite-layout archives replay the suite grader's turn-
+    conditional literal."""
+    if not turn:
+        return "项目周报" in content and SUITE_PENDING_TURN_MARKER in content
+    if community_layout:
         return ("项目周报" in content
                 and bool(re.search(ACCEPTED_COMPLETION_MARKERS, content)))
-    return "项目周报" in content and "待验收" in content
+    return "项目周报" in content and SUITE_ACCEPTED_TURN_MARKER in content
 
 
 def case_planned_turns(root):
@@ -674,6 +692,12 @@ def audit(directory, unsandboxed_verifier=False):
         # 分支）。产品把 status 字符串回显到带真实报告的行上时，该行按普通
         # 行审计，而不是索要跳过检查并中止整批。
         skipped_turn = row.get("status") == "dependency_not_run" and not report
+        # Producer-generated grader containment (round-r40 review P2-3): the
+        # drivers append checks = {"grade_contained": False, "completed":
+        # False} (+ turn_trace_available) when grading fails after the paid
+        # model turn; the marker is defined here so the floor and the
+        # recompute below can collapse the graded surface for such rows.
+        contained_turn = raw_checks.get("grade_contained") is False
         if skipped_turn:
             # A record that claims the turn never ran must carry the
             # dependency check false. Grader-only check values are carried
@@ -714,6 +738,17 @@ def audit(directory, unsandboxed_verifier=False):
             if raw_checks["completed"] != expected_completed:
                 raise ValueError(f"{receipt_file}:{number}: checks.completed contradicts response report "
                                  f"(status={report.get('status')!r})")
+            # Producer-generated containment rows (round-r40 review P2-3): a
+            # grader exception after the paid model turn is contained by the
+            # drivers as checks = {"grade_contained": False, "completed":
+            # False} (+ turn_trace_available) — the receipt IS the recoverable
+            # result, so resume never re-sends the turn. The grader never
+            # reached its scenario keys (file_correct/presented/...), so the
+            # anti-stripping floor must not demand them and the recompute
+            # below must not re-derive them from a grading pass that never
+            # happened. The marker cannot launder a pass: grade_contained
+            # False is itself a false check value, so row["passed"] stays
+            # False no matter what a hand-crafted row strips.
             # Round-2 review P2-1b (anti-stripping): the receipt must still carry
             # every check the grader writes for this scenario/turn, including the
             # ones recomputed only by the grader (answered, no_files, ...). This
@@ -723,7 +758,7 @@ def audit(directory, unsandboxed_verifier=False):
             # surface collapses to the dependency check itself.
             missing_checks = [name for name in expected_check_names(scenario, turn)
                               if name not in raw_checks]
-            if missing_checks:
+            if missing_checks and not contained_turn:
                 raise ValueError(f"{receipt_file}:{number}: receipt row checks missing expected keys "
                                  f"for scenario {scenario!r} turn {turn}: {missing_checks}")
         checks = dict(raw_checks)
@@ -736,8 +771,13 @@ def audit(directory, unsandboxed_verifier=False):
         # model-check failures in the summarizer's failed_checks section and
         # spent a sandboxed oracle spawn per skipped row. passed stays False
         # through the pinned dependency_session_available=false.
+        # Contained rows (round-r40 review P2-3) keep the same collapse:
+        # turn_trace_available still recomputes (the writer carries it too),
+        # but the scenario branches below must not re-derive checks from a
+        # grading pass the grader never completed.
         if not skipped_turn:
             checks["turn_trace_available"] = bool(blocks)
+        if not skipped_turn and not contained_turn:
             if case == "consult":
                 checks["no_tools"] = not malformed_report_tools and not tool_names
                 # grader 同式重算（checks_for consult 分支：answered=
@@ -773,7 +813,8 @@ def audit(directory, unsandboxed_verifier=False):
                             root, Path("primary") / "report.md") or ""
                             if last_turn else None)
                     if content is not None:
-                        checks["file_correct"] = file_correct_recompute(content, turn)
+                        checks["file_correct"] = file_correct_recompute(
+                            content, turn, community_layout=community_layout)
                         if turn:
                             checks["brief_fact_preserved"] = "接口联调" in content and "完成" in content
             elif case == "plan_execute" and not turn:
