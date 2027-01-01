@@ -67,6 +67,9 @@ function bootWebBridge(recoveryApi = modelRecovery) {
   const handlers = {};
   const listeners = {};
   const windowListeners = {};
+  // Counter-unique instead of a constant: id-keyed assertions must never be
+  // decided by uuid collisions across calls or boots.
+  let uuidSeq = 0;
   const commandAliases = {
     web_access_list_sessions: 'list_sessions',
     web_access_create_session: 'create_session',
@@ -91,7 +94,7 @@ function bootWebBridge(recoveryApi = modelRecovery) {
     },
     location: { search: '', href: 'https://example.test/pinvou3/remote/' },
     localStorage,
-    crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000000' },
+    crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(++uuidSeq).padStart(12, '0')}` },
     performance: { now: () => 0 },
     atob: value => Buffer.from(String(value), 'base64').toString('binary'),
     btoa: value => Buffer.from(String(value), 'binary').toString('base64'),
