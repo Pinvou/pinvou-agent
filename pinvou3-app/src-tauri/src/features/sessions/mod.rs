@@ -441,10 +441,12 @@ pub struct SessionStore {
     session_purged_hooks: Arc<RwLock<Vec<SessionPurgedHook>>>,
     /// Messages-shrunk hook registry (r21 M1): fired when an engine-state
     /// persist replaces the transcript with strictly fewer messages —
-    /// compaction is the only shrinking writer on that path. The checkpoint
-    /// ledger rides it to invalidate truncated-branch Turn entries so the
-    /// ledger-derived reconciliation count stays transcript-honest in the
-    /// idle-after-compaction window.
+    /// compaction is the only writer on that path expected to reduce the
+    /// USER-TURN count (edit-last re-sends also shrink the message list but
+    /// keep the user-turn count, so the checkpoint consumer no-ops on them).
+    /// The checkpoint ledger rides the hook to invalidate truncated-branch
+    /// Turn entries so the ledger-derived reconciliation count stays
+    /// transcript-honest in the idle-after-compaction window.
     messages_shrunk_hooks: Arc<RwLock<Vec<SessionMessagesShrunkHook>>>,
     /// Durable-session-deleted hook registry. This lifecycle point is separate
     /// from `session_purged_hooks`: the durable JSON can be committed as absent
@@ -497,11 +499,17 @@ pub type SessionPurgedHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Messages-shrunk hook (r21 M1): fired with the NEW (already persisted)
 /// message list when an engine-state persist replaces the transcript with
-/// strictly fewer messages (compaction). Injected for the same
-/// dependency-inversion reason as [`SessionPurgedHook`] — the checkpoint
-/// invalidation lives in `code_checkpoints`, which `sessions` must not
-/// import. Handlers run inside the persist lock: defer store re-entry and
-/// heavy IO to their own thread.
+/// strictly fewer messages — compaction is the only writer on that path
+/// expected to reduce the user-turn count (an edit-last re-send also shrinks
+/// the message list while keeping the user-turn count, so consumers keying on
+/// user-turn counts no-op on it). Injected for the same dependency-inversion
+/// reason as [`SessionPurgedHook`] — the checkpoint invalidation lives in
+/// `code_checkpoints`, which `sessions` must not import. Handlers run while
+/// the store's process-wide `scheduled_mutation` gate is held (acquired in
+/// `SessionStore::persist_chat_engine_state_with_commit`): like
+/// `scheduled_mutation` itself the gate is not reentrant, so a handler that
+/// re-enters a mutating store method self-deadlocks — defer store re-entry
+/// and heavy IO to their own thread.
 pub type SessionMessagesShrunkHook = Arc<dyn Fn(&str, &[ChatMessage]) + Send + Sync>;
 
 /// Durable-session-deleted hook: fired as soon as `<id>.json` is confirmed

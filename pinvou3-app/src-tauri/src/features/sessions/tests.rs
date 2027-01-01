@@ -5520,7 +5520,10 @@ fn retention_purge_also_updates_ask_on_guardrail_overrides() {
 }
 
 /// Messages-shrunk hook fires only when an engine-state persist shrinks the
-/// transcript (compaction); initial and growing persists must not fire it.
+/// transcript (compaction); initial, growing, and equal-count persists must
+/// not fire it. The equal-count arm pins the strict `<` boundary: an
+/// edit-last rewrite that keeps the message count is routine, and a `<=`
+/// regression there would fire checkpoint invalidation on every such save.
 #[test]
 fn messages_shrunk_hook_fires_on_compaction_shrink_only() {
     let (store, _g) = isolated_store();
@@ -5528,11 +5531,13 @@ fn messages_shrunk_hook_fires_on_compaction_shrink_only() {
         .create_new("/model".into(), None, std::env::temp_dir())
         .expect("create");
     let id = session.metadata.id.clone();
-    let fired: std::sync::Arc<std::sync::Mutex<Vec<usize>>> =
+    let fired: std::sync::Arc<std::sync::Mutex<Vec<(String, usize)>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = fired.clone();
-    store.register_messages_shrunk_hook(std::sync::Arc::new(move |_id, messages: &_| {
-        sink.lock().expect("sink").push(messages.len());
+    store.register_messages_shrunk_hook(std::sync::Arc::new(move |sid, messages: &_| {
+        sink.lock()
+            .expect("sink")
+            .push((sid.to_string(), messages.len()));
     }));
     let state = |n: usize| crate::features::sessions::scheduled::ChatEngineState {
         messages: (0..n)
@@ -5563,12 +5568,19 @@ fn messages_shrunk_hook_fires_on_compaction_shrink_only() {
         "growing persist must not trigger shrink hook"
     );
     store
+        .persist_chat_engine_state_with_commit(&id, &state(6), || true, |_| {})
+        .expect("equal-count persist");
+    assert!(
+        fired.lock().expect("f3").is_empty(),
+        "equal-count replacement must not trigger shrink hook"
+    );
+    store
         .persist_chat_engine_state_with_commit(&id, &state(2), || true, |_| {})
         .expect("shrink persist");
     assert_eq!(
-        fired.lock().expect("f3").as_slice(),
-        &[2usize],
-        "compaction shrink must trigger hook with the new message slice"
+        fired.lock().expect("f4").as_slice(),
+        &[(id.clone(), 2usize)],
+        "compaction shrink must trigger the hook with the session id and the new message slice"
     );
 }
 

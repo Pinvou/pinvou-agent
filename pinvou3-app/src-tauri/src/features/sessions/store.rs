@@ -942,9 +942,11 @@ impl SessionStore {
 
     /// Register a messages-shrunk hook (r21 M1 dependency inversion, see
     /// [`SessionMessagesShrunkHook`]): fires when an engine-state persist
-    /// REPLACES the transcript with strictly fewer messages (compaction is the
-    /// only shrinking writer on this path). Fired inside the persist lock —
-    /// handlers must defer store re-entry to their own thread.
+    /// REPLACES the transcript with strictly fewer messages (compaction is
+    /// the only writer on this path expected to reduce the user-turn count).
+    /// Fired while the process-wide `scheduled_mutation` gate is held —
+    /// handlers must defer store re-entry to their own thread (the gate is
+    /// not reentrant).
     pub fn register_messages_shrunk_hook(&self, hook: SessionMessagesShrunkHook) {
         self.messages_shrunk_hooks.write().push(hook);
     }
@@ -1655,9 +1657,13 @@ impl SessionStore {
             .manager
             .load_session_snapshot(id)
             .with_context(|| format!("load chat session {id} for engine persistence"))?;
-        // Notify shrunk hooks after persistence when compaction replaces the
-        // transcript with strictly fewer messages so checkpoint ledgers can
-        // invalidate truncated-branch turn entries asynchronously.
+        // Notify shrunk hooks after persistence when the transcript shrinks
+        // (compaction is the user-turn-reducing writer this guards; an
+        // edit-last re-send can also shrink the message list without changing
+        // the user-turn count, in which case turn-count consumers no-op) so
+        // checkpoint ledgers can invalidate truncated-branch turn entries
+        // asynchronously. Hooks fire only after the durable commit above has
+        // succeeded, and before the caller's `committed` callback.
         let messages_before = session.messages.len();
         let shrunk = state.messages.len() < messages_before;
         session.metadata.updated_at = Utc::now();

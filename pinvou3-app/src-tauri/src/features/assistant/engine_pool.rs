@@ -3853,8 +3853,11 @@ impl EnginePool {
     }
 
     /// Evict a resident engine entry only, without invalidating an unsubmitted
-    /// turn reservation when no engine is resident (used during pre-send
-    /// checkpoint reconciliation where the caller owns the reservation).
+    /// turn reservation when no engine is resident (reserved for the Wave 3/4
+    /// pre-send checkpoint reconciliation, where the caller owns the
+    /// reservation; no caller in this stack wave yet). With no resident entry
+    /// this still removes the watcher-shield mark, matching shared eviction
+    /// semantics — only the reservation invalidation is skipped.
     pub async fn evict_if_present(&self, session_id: &str) {
         self.evict_locked_inner(session_id, false).await;
     }
@@ -4166,15 +4169,6 @@ impl EnginePool {
     /// M2). The pool sets it when compact_now enqueues `Op::CompactContext`
     /// (closing the enqueue→CompactionStarted window) and the forwarder's
     /// compaction terminal events clear it.
-    /// Read-only probe of the execution-root rewind flag so compaction cannot
-    /// be enqueued inside a rewind critical section and overwrite a truncated
-    /// transcript with stale in-memory history.
-    pub fn is_execution_root_rewinding(&self, execution_root: &std::path::Path) -> bool {
-        self.execution_root_rewind_flag(execution_root)
-            .lock()
-            .clone()
-    }
-
     pub(crate) fn set_compaction_in_flight(&self, session_id: &str, in_flight: bool) {
         if in_flight {
             // Round-35 M1: re-set refreshes the timestamp — the forwarder's
@@ -4186,6 +4180,22 @@ impl EnginePool {
         } else {
             self.compacting_sessions.lock().remove(session_id);
         }
+    }
+
+    /// Probe of the execution-root rewind flag, reserved for the Wave 3/4
+    /// pre-send checkpoint gate: compaction must not be enqueued inside a
+    /// rewind critical section, where it would overwrite the truncated
+    /// transcript with stale in-memory history. No caller exists in this
+    /// stack wave yet.
+    ///
+    /// Not strictly side-effect-free: the flag is resolved via
+    /// `fs::canonicalize` and a missing entry is inserted (`or_default`), and
+    /// the parking_lot lock can briefly block while `reserve_turn` holds the
+    /// flag guard across its baseline load.
+    pub fn is_execution_root_rewinding(&self, execution_root: &std::path::Path) -> bool {
+        self.execution_root_rewind_flag(execution_root)
+            .lock()
+            .clone()
     }
 
     /// Whether this session has a manual compaction in flight (the

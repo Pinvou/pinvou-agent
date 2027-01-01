@@ -1490,28 +1490,32 @@ pub fn run() {
                     // Invalidate truncated-branch turn checkpoints when compaction
                     // shrinks the persisted transcript so ledger-derived counts
                     // stay transcript-honest in the idle-after-compaction window.
-                    // Runs asynchronously on its own thread per hook discipline,
-                    // capturing `fired_at` inside the persist lock to avoid racing
-                    // a subsequent turn's snapshot.
+                    // Best-effort by design: a skipped or failed invalidation is
+                    // retried only on the next shrink (no compaction-driven
+                    // repair sweep exists yet). Runs asynchronously on its own
+                    // thread per hook discipline; `kept` and `fired_at` are
+                    // computed inside the persist lock — `fired_at` so a
+                    // subsequent turn's snapshot is not raced, `kept` here so
+                    // the (potentially large) transcript is never cloned under
+                    // the process-wide mutation gate.
                     store_for_engine.register_messages_shrunk_hook(std::sync::Arc::new({
                         let store = store_for_engine.clone();
                         move |session_id: &str, messages: &[deepseek_tui::models::Message]| {
                             let sid = session_id.to_string();
-                            let messages = messages.to_vec();
                             let store = store.clone();
+                            let kept =
+                                crate::features::code_checkpoints::count_user_turns(messages);
                             let fired_at = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|value| value.as_secs() as i64)
                                 .unwrap_or_default();
                             std::thread::spawn(move || {
                                 let Ok(roots) = store.session_roots(&sid) else {
-                                    eprintln!(
+                                    log::warn!(
                                         "[pinvou3] rewind invalidate hook skipped for {sid}: session_roots resolution failed"
                                     );
                                     return;
                                 };
-                                let kept =
-                                    crate::features::code_checkpoints::count_user_turns(&messages);
                                 if let Err(error) = crate::features::code_checkpoints::invalidate_turn_checkpoints_after_created_until(
                                     &roots.ledger,
                                     kept,
