@@ -15334,6 +15334,16 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // The ambient environment must not answer the resolver (round-38
+        // review item 7): `resolve_search_key` short-circuits on the
+        // provider's `env_key_names`, and dropping the temporary override
+        // below restores whatever METASO_API_KEY the caller's shell exported
+        // — the end-to-end resolve could then fail or pass WITHOUT exercising
+        // the saved configuration. Hold an outer unset guard across the whole
+        // test (the same isolation the round-16 P2-2 resolver pins use), so
+        // the inner override's drop restores UNSET rather than the ambient
+        // value, and no ambient secret can leak into a failure message.
+        let _isolated_metaso = TempEnv::unset("METASO_API_KEY");
         let home = TempHome::new("search-stored-pointer");
         let store = RecordingStore::new();
         // The legacy writer's shape: same service, a NONCANONICAL account
@@ -15400,13 +15410,23 @@ mod tests {
             "the stored pointer must be kept"
         );
         // End to end: the resolver reads the STORED pointer, so the rotated
-        // value is what search would use (the env override is dropped first).
+        // value is what search would use (the env override is dropped first
+        // — the outer unset guard keeps the ambient environment from
+        // answering in its place). On failure, report only the result
+        // category: rendering {resolved:?} would print the resolved key,
+        // which under an ambient leak is the caller's real secret.
         drop(key);
         let resolved = resolve_search_key(&store, SearchProvider::Metaso)
             .expect("the resolver reads the stored pointer");
+        let resolved_category = match &resolved {
+            ResolvedSearchKey::Key(_) => "Key(..)",
+            ResolvedSearchKey::Absent => "Absent",
+            ResolvedSearchKey::LegacyUnmigrated => "LegacyUnmigrated",
+        };
         assert!(
             matches!(&resolved, ResolvedSearchKey::Key(key) if key == "sk-new"),
-            "search must resolve the key at the stored slot: {resolved:?}"
+            "search must resolve the key at the stored slot from the saved configuration \
+             (ambient env is unset), got category {resolved_category} with value redacted"
         );
 
         // Leg 2: a failed commit on a read-only data dir — the in-lock
