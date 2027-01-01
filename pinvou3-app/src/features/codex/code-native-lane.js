@@ -776,8 +776,13 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         const agentId = recoveryAgentId(p.model_recovery);
         const childReceipt = agentId !== null;
         const openTurn = openTimelineStart(lane);
+        // The owning id is String()-normalized exactly like the upsert scope
+        // below: timeline rows may carry NUMERIC turn ids, and the guard's
+        // strict row compare used to miss the settled lineage on an
+        // all-numeric turn, letting a late regressive waiting replay be
+        // recorded as fresh evidence.
         const regressiveWaiting = !childReceipt && openTurn
-          && isRegressiveForegroundWaitingRow(lane.timeline, openTurn.turn_id, p.model_recovery);
+          && isRegressiveForegroundWaitingRow(lane.timeline, String(openTurn.turn_id), p.model_recovery);
         if (!childReceipt && openTurn && !regressiveWaiting) {
           const timestamp = Date.now();
           lane.timeline.push({
@@ -1247,7 +1252,9 @@ function isPreservableLiveRecoveryNotice(item) {
 // normalization (model-recovery.js applyEvent): a persisted row whose turn_id
 // is a NUMBER equal to the owning string id used to fail the strict compare,
 // be skipped, and let the regressive waiting receipt pass the guard
-// (round-8 A16 P3-1). Byte-faithful twin of the classic port in
+// (round-8 A16 P3-1). Callers must pass the owning id through String() for
+// the same reason (the native arm does; an all-numeric owning turn used to
+// disable the guard the same way). Byte-faithful twin of the classic port in
 // src/shared/bridge-shared-helpers.js — keep both bodies identical (the
 // parity drift guard in tests/classic_recovery_parity.test.mjs compares them).
 function isRegressiveForegroundWaitingRow(timeline, turnId, receipt) {

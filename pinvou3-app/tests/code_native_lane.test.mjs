@@ -2306,6 +2306,46 @@ try {
     assert.equal(cards[0].modelRecovery.attempt, 3, 'the heartbeat receipt wins in place');
   }
 
+  // ── r13 P3: the regressive-wait guard must normalize the OWNING turn id.
+  // The classifier String()-compares each row's turn_id (round-8 A16 P3-1
+  // fixed the row side), but the chat:transient_error arm passed the raw
+  // open start's turn_id: an all-numeric timeline (turn_id 42 as a number on
+  // the start AND the settled prior row) failed the strict compare, the
+  // settled lineage was invisible to the guard, and the late regressive
+  // waiting replay was recorded as fresh timeline evidence plus a phantom
+  // retrying card. Mirror the arm's own owningTurnId normalization (the
+  // upsert scope already String()-normalizes the same id).
+  {
+    const regressiveReceipt = { operation_id: 'op-num-owner', state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: 1900000000000 };
+    const replayRowWaits = lane => lane.timeline.filter(event => (
+      event.event === 'model_recovery' && event.model_recovery?.state === 'waiting'
+    )).length;
+    const numericOwnerLane = createNativeLane();
+    numericOwnerLane.timeline.push(
+      { turn_id: 42, event: 'user_start', timestamp: 1000 },
+      { turn_id: 42, event: 'model_recovery', timestamp: 1010,
+        model_recovery: { operation_id: 'op-num-owner', state: 'recovered', attempt: 1, max_attempts: 5, next_retry_at_ms: null } },
+    );
+    applyNativeChatEvent(numericOwnerLane, 'chat:transient_error', { session_id: 's',
+      model_recovery: regressiveReceipt }, { language: 'en' });
+    assert.equal(replayRowWaits(numericOwnerLane), 0,
+      'a regressive waiting replay on an all-numeric owning turn must be refused (not recorded)');
+    assert.equal(numericOwnerLane.items.some(item => item?.modelRecovery?.state === 'waiting'), false,
+      'no waiting card may materialize from the regressive replay on a numeric owning turn');
+
+    // Control: the string-typed owner keeps firing the guard.
+    const stringOwnerLane = createNativeLane();
+    stringOwnerLane.timeline.push(
+      { turn_id: '43', event: 'user_start', timestamp: 1000 },
+      { turn_id: '43', event: 'model_recovery', timestamp: 1010,
+        model_recovery: { operation_id: 'op-num-owner', state: 'recovered', attempt: 1, max_attempts: 5, next_retry_at_ms: null } },
+    );
+    applyNativeChatEvent(stringOwnerLane, 'chat:transient_error', { session_id: 's',
+      model_recovery: { ...regressiveReceipt } }, { language: 'en' });
+    assert.equal(replayRowWaits(stringOwnerLane), 0,
+      'the string-typed owner control keeps refusing the regressive replay');
+  }
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });
