@@ -640,9 +640,11 @@ pub(super) async fn send_memory_llm_request(
     );
     // Route preservation (P2 review): the primary route mirrors the engine's
     // versioned join, and the pre-mirror unversioned `{base}/chat/completions`
-    // route stays reachable via one 404 retry — existing custom endpoints
-    // that only ever served the unversioned route keep working (same
-    // convention as the model-list probes' `models_probe_fallback_url`).
+    // route stays reachable via one 404/405 retry (round-39 review P2, same
+    // convention as the model-list probes and voice postprocess: for an
+    // unversioned custom service the `/v1` join is our own guess, so the
+    // explicit method refusal points at the configured route). Transport
+    // failures and 5xx stay distinct — neither is helped by switching paths.
     let fallback_url = crate::core::model_endpoint::chat_completions_fallback_url(&base_url);
     let build_request = |url: &str| {
         // A keyless-declared endpoint receives no Authorization header at all —
@@ -664,7 +666,7 @@ pub(super) async fn send_memory_llm_request(
         .send()
         .await
         .with_context(|| format!("post memory {label} chat/completions"))?;
-    if resp.status().as_u16() == 404 {
+    if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
         if let Some(fallback) = fallback_url.as_deref() {
             resp = build_request(fallback)
                 .send()

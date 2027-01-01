@@ -1038,9 +1038,11 @@ async fn model_review_with_client(
     apply_review_thinking_controls(&mut body, api, preset, &base_url, &model_name);
     // Route preservation (P2 review): the primary route mirrors the engine's
     // versioned join, and the pre-mirror unversioned `{base}/chat/completions`
-    // route stays reachable via one 404 retry — existing custom endpoints
-    // that only ever served the unversioned route keep working (same
-    // convention as the model-list probes' `models_probe_fallback_url`).
+    // route stays reachable via one 404/405 retry (round-39 review P2, same
+    // convention as the model-list probes and voice postprocess: for an
+    // unversioned custom service the `/v1` join is our own guess, so the
+    // explicit method refusal points at the configured route). Transport
+    // failures and 5xx stay distinct — neither is helped by switching paths.
     let fallback_url = crate::core::model_endpoint::chat_completions_fallback_url(&base_url);
     let build_request = |url: &str| {
         // A keyless-declared endpoint receives no Authorization header at all —
@@ -1062,7 +1064,7 @@ async fn model_review_with_client(
         .send()
         .await
         .context("post chat/completions")?;
-    if resp.status().as_u16() == 404 {
+    if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
         if let Some(fallback) = fallback_url.as_deref() {
             resp = build_request(fallback)
                 .send()
@@ -6182,6 +6184,44 @@ mod tests {
             .await
             .expect("unversioned-only endpoints keep serving model review");
         assert_eq!(review.trace, "legacy");
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
+    }
+
+    /// Round-39 review P2: the same 404/405 retry pair as the model-list
+    /// probes and voice postprocess. An unversioned custom service that
+    /// refuses the inferred `/v1` join with an explicit 405 keeps its working
+    /// configured route — the `/v1` is our own guess, so the method refusal
+    /// points at the configured route; stopping there made model review fail
+    /// on a service that works.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn model_review_falls_back_to_unversioned_route_on_405() {
+        use crate::core::model_endpoint::models_mock;
+
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+            "CODEWHALE_MAX_OUTPUT_TOKENS",
+            "DEEPSEEK_MAX_OUTPUT_TOKENS",
+            "PINVOU3_MAX_OUTPUT_TOKENS",
+        ]);
+        clear_review_env();
+        let response = json!({
+            "choices": [{"message": {"content": r#"{"personas":[],"trace":"legacy 405"}"#}}]
+        })
+        .to_string();
+        let mock = models_mock::spawn(&[
+            ("/v1/chat/completions", 405, "{}".into()),
+            ("/chat/completions", 200, response),
+        ]);
+        let bridge = review_test_bridge(&mock.base_url);
+        let review = model_review(&bridge, "prompt", "user")
+            .await
+            .expect("a 405 on the inferred route must not lose the configured route");
+        assert_eq!(review.trace, "legacy 405");
         assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
         assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
     }

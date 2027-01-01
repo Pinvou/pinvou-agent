@@ -2038,8 +2038,13 @@ async fn run_image_capability_probe_with_client(
     // Route preservation (P2 review): the versioned rewrite must not orphan
     // existing custom endpoints that only serve the unversioned
     // `{base}/chat/completions` (their pre-mirror route); retry it once on
-    // 404. Anthropic keeps its always-`/v1/messages` contract (unchanged
-    // pre/post mirror), so no fallback leg exists there.
+    // 404 or 405 (round-39 review P2, same convention as the model-list
+    // probes and voice postprocess: for an unversioned custom service the
+    // `/v1` join is our own guess, so the explicit method refusal points at
+    // the configured route, and stopping there made a working image model
+    // show an error). Transport failures and 5xx stay distinct — neither is
+    // helped by switching paths. Anthropic keeps its always-`/v1/messages`
+    // contract (unchanged pre/post mirror), so no fallback leg exists there.
     let fallback_url = (!is_anthropic)
         .then(|| crate::core::model_endpoint::chat_completions_fallback_url(base_url_stripped))
         .flatten();
@@ -2047,7 +2052,7 @@ async fn run_image_capability_probe_with_client(
         Ok(resp) => resp,
         Err(e) => return image_capability_transport_error(&e),
     };
-    if resp.status().as_u16() == 404 {
+    if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
         if let Some(fallback) = fallback_url.as_deref() {
             resp = match image_probe_request_builder_at(
                 client,
@@ -2770,6 +2775,59 @@ mod tests {
         assert!(result.verified);
         assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
         assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
+    }
+
+    /// Round-39 review P2: the same 404/405 retry pair as the model-list
+    /// probes and voice postprocess. An unversioned custom service that
+    /// refuses the inferred `/v1` join with an explicit 405 keeps its working
+    /// configured route — the `/v1` is our own guess, so the method refusal
+    /// points at the configured route, and stopping there made a working
+    /// image model show an error.
+    #[tokio::test]
+    async fn image_probe_openai_arm_falls_back_to_unversioned_route_on_405() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn(&[
+            ("/v1/chat/completions", 405, "{}".into()),
+            (
+                "/chat/completions",
+                200,
+                r#"{"choices":[{"message":{"content":"red"}}]}"#.into(),
+            ),
+        ]);
+        let result =
+            run_image_probe_arm(&mock.base_url, false, std::time::Duration::from_secs(2)).await;
+        assert_eq!(result.status, "supported");
+        assert!(result.verified);
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
+    }
+
+    /// Transport failures and 5xx stay distinct from the explicit 404/405
+    /// method refusal: a 500 on the primary route is a real server failure,
+    /// surfaced as-is without touching the configured route.
+    #[tokio::test]
+    async fn image_probe_openai_arm_surfaces_5xx_without_fallback() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn(&[
+            ("/v1/chat/completions", 500, "{}".into()),
+            (
+                "/chat/completions",
+                200,
+                r#"{"choices":[{"message":{"content":"red"}}]}"#.into(),
+            ),
+        ]);
+        let result =
+            run_image_probe_arm(&mock.base_url, false, std::time::Duration::from_secs(2)).await;
+        assert_eq!(result.status, "error");
+        assert_eq!(result.http_status, Some(500));
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(
+            mock.hits_for("/chat/completions"),
+            0,
+            "a 5xx must not retry the configured route"
+        );
     }
 
     #[tokio::test]

@@ -2112,6 +2112,43 @@ async fn send_memory_llm_request_falls_back_to_unversioned_route() {
     assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
 }
 
+/// Round-39 review P2: the same 404/405 retry pair as the model-list probes
+/// and voice postprocess. An unversioned custom service that refuses the
+/// inferred `/v1` join with an explicit 405 keeps its working configured
+/// route — the `/v1` is our own guess, so the method refusal points at the
+/// configured route; stopping there made the memory lane fail on a service
+/// that works. A 500 on the primary route stays surfaced as-is (transport
+/// failures and 5xx are distinct from the method refusal).
+#[tokio::test]
+async fn send_memory_llm_request_falls_back_to_unversioned_route_on_405() {
+    use crate::core::model_endpoint::models_mock;
+
+    let mock = models_mock::spawn(&[
+        ("/v1/chat/completions", 405, "{}".into()),
+        (
+            "/chat/completions",
+            200,
+            r#"{"choices":[{"message":{"content":"legacy 405 ok"}}]}"#.into(),
+        ),
+    ]);
+    let bridge = FakeMemoryReviewModel {
+        base_url: mock.base_url.clone(),
+    };
+    let content = send_memory_llm_request(
+        &bridge,
+        "review",
+        "prompt",
+        "user",
+        100,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .expect("a 405 on the inferred route must not lose the configured route");
+    assert_eq!(content, "legacy 405 ok");
+    assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+    assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
+}
+
 /// Wire-body parity for the memory lane: the shared helpers canonicalize the
 /// model, swap the token field on the engine's routes, and apply the exact
 /// paired K3/K3.1 low-tier shape.
