@@ -1245,7 +1245,13 @@ pub async fn probe_model_connection(
     };
     // Route preservation (P2 review): the versioned rewrite must not orphan
     // existing custom endpoints that only serve the unversioned `{base}/models`
-    // (their pre-mirror route); retry it once on 404.
+    // (their pre-mirror route); retry it once on 404 or 405 (round-34 review
+    // P2). Both are the signals that the rewritten path is not a GET listing
+    // route — the 405 comes from the `/v1` our own guess invented, and the
+    // configured route may still serve one. The discovery lanes already
+    // recover this way; leaving this lane 404-only kept a working service
+    // failing its connection test. Auth failures (401/403), transport errors
+    // and 5xx keep their own classifications.
     let fallback_url = crate::core::model_endpoint::models_probe_fallback_url(base_url)
         .and_then(|raw| reqwest::Url::parse(&raw).ok());
     let client = match reqwest::Client::builder()
@@ -1300,7 +1306,7 @@ pub async fn probe_model_connection(
         Ok(resp) => resp,
         Err(e) => return model_connection_error_result(&e),
     };
-    if resp.status().as_u16() == 404 {
+    if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
         if let Some(fallback) = fallback_url {
             request_url = fallback;
             resp = match build_request(request_url.clone()).send().await {
@@ -4302,6 +4308,40 @@ mod tests {
         );
         assert_eq!(mock.hits_for("/v1/models"), 1, "改写路由先试一次");
         assert_eq!(mock.hits_for("/models"), 1, "原始路由只补一发");
+    }
+
+    /// Round-34 review P2: a 405 on the rewritten route is the same "not a
+    /// GET listing path" signal as a 404 — the `/v1` is our own guess, and a
+    /// configured route answering `GET /models` may still serve one. While
+    /// this lane stayed 404-only, discovery and the CLI listing recovered on
+    /// the same fixture while the settings connection test reported a working
+    /// service broken.
+    #[tokio::test]
+    async fn connection_test_falls_back_to_unversioned_route_on_405() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 405, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"legacy-405"}]}"#.into()),
+        ]);
+        let result = probe_model_connection(&mock.base_url, "", None, false).await;
+        assert!(
+            result.ok,
+            "a 405 on the inferred route must not fail a working unversioned service: {result:?}"
+        );
+        assert_eq!(mock.hits_for("/v1/models"), 1, "改写路由先试一次");
+        assert_eq!(mock.hits_for("/models"), 1, "原始路由只补一发");
+
+        // A 405 that BOTH routes answer keeps the 405 classification — the
+        // retry surfaces the fallback's status, never a fabricated success.
+        let both = models_mock::spawn(&[
+            ("/v1/models", 405, "{}".into()),
+            ("/models", 405, "{}".into()),
+        ]);
+        let result = probe_model_connection(&both.base_url, "", None, false).await;
+        assert!(!result.ok);
+        assert_eq!(result.code, "method_not_allowed");
+        assert_eq!(both.hits_for("/models"), 1, "回退路由只补一发");
     }
 
     /// 版本化 base 的镜像钉:改写路由即唯一候选,404 时绝不再长出第二请求。

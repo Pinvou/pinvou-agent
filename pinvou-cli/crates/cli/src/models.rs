@@ -2353,6 +2353,7 @@ fn credential_state_str(state: CredentialState) -> &'static str {
 
 /// `GET {base}/models` result classification, mirroring
 /// `ModelConnectionTestResult` with the GUI's stable snake_case codes.
+#[derive(Debug)]
 struct ConnectionProbe {
     ok: bool,
     code: &'static str,
@@ -2479,7 +2480,13 @@ fn run_connection_probe(base_url: &str, key: &str) -> ConnectionProbe {
     // Route preservation (P2 review), mirroring the GUI `probe_model_connection`:
     // the versioned rewrite must not orphan endpoints that only serve the
     // unversioned `{base}/models` (their pre-mirror route); retry it once on
-    // 404.
+    // 404 or 405 (round-34 review P2). Both are the signals that the
+    // rewritten path is not a GET listing route — the 405 comes from the
+    // `/v1` our own guess invented, and a configured route that answers
+    // `GET /models` may still serve one (the discovery listing lane and the
+    // GUI probe recovered this way while this lane kept failing, making a
+    // working service report "endpoint not found"). Auth failures (401/403),
+    // transport errors and 5xx stay on their own classifications.
     let fallback_url = pinvou3_lib::model_probe::models_probe_fallback_url(base_url)
         .and_then(|raw| reqwest::Url::parse(&raw).ok());
     let Some(client) = connection_client() else {
@@ -2493,7 +2500,7 @@ fn run_connection_probe(base_url: &str, key: &str) -> ConnectionProbe {
     match connection_probe_request(client, &parsed_url, base_url, key).send() {
         Ok(response) => {
             let status = response.status();
-            if status.as_u16() == 404 {
+            if status.as_u16() == 404 || status.as_u16() == 405 {
                 return match fallback_url {
                     Some(fallback) => {
                         match connection_probe_request(client, &fallback, base_url, key).send() {
@@ -5226,12 +5233,12 @@ fn settings_set(
             },
             || (),
             || {
-                if let Some(journal) = lane_default_journal.borrow().as_ref() {
-                    if let Err(restore_error) = journal.restore() {
-                        eprintln!(
-                            "[pinvou-cli] restore lane-default sidecar after a failed save also failed: {restore_error}"
-                        );
-                    }
+                if let Some(journal) = lane_default_journal.borrow().as_ref()
+                    && let Err(restore_error) = journal.restore()
+                {
+                    eprintln!(
+                        "[pinvou-cli] restore lane-default sidecar after a failed save also failed: {restore_error}"
+                    );
                 }
                 Ok(())
             },
@@ -9732,6 +9739,65 @@ mod tests {
         assert!(
             log.hits_for("/models") >= 1,
             "the original configured route stays reachable"
+        );
+    }
+
+    /// Round-34 review P2: the `models test` connection probe takes the same
+    /// 405 recovery as the discovery ladder. While this lane stayed 404-only,
+    /// discovery listed the same endpoint (fixture above) while the probe
+    /// answered `method_not_allowed` — a working service failing its
+    /// connectivity check. Both statuses point at the rewritten route our own
+    /// `/v1` guess invented; the configured route is retried once, a retry
+    /// that answers 405 keeps the honest classification, and auth failures
+    /// are never helped by switching paths.
+    #[test]
+    fn connection_probe_falls_back_to_unversioned_route_on_405() {
+        let body = r#"{"data":[{"id":"legacy-405"}]}"#;
+        let (base, log) = spawn_discover_mock(&discover_routes(&[
+            ("/v1/models", vec![(405u16, "{}"), (405, "{}")]),
+            ("/models", vec![(200u16, body), (200, body)]),
+        ]));
+        let probe = run_connection_probe(&base, "");
+        assert!(
+            probe.ok,
+            "a 405 on the inferred route must not fail a working unversioned service: {probe:?}"
+        );
+        assert_eq!(probe.http_status, Some(200));
+        assert_eq!(log.hits_for("/v1/models"), 1, "the rewritten route leads");
+        assert_eq!(
+            log.hits_for("/models"),
+            1,
+            "the configured route is retried once"
+        );
+
+        // Both routes 405: the configured route is retried once and its
+        // classification is the final answer.
+        let (base, log) = spawn_discover_mock(&discover_routes(&[
+            ("/v1/models", vec![(405u16, "{}"), (405, "{}")]),
+            ("/models", vec![(405u16, "{}"), (405, "{}")]),
+        ]));
+        let probe = run_connection_probe(&base, "");
+        assert!(!probe.ok);
+        assert_eq!(probe.code, "method_not_allowed");
+        assert_eq!(probe.http_status, Some(405));
+        assert_eq!(
+            log.hits_for("/models"),
+            1,
+            "the configured route is retried once"
+        );
+
+        // Authentication failure: no path switching.
+        let (base, log) = spawn_discover_mock(&discover_routes(&[
+            ("/v1/models", vec![(401u16, "{}"), (401, "{}")]),
+            ("/models", vec![(200u16, body), (200, body)]),
+        ]));
+        let probe = run_connection_probe(&base, "wrong-key");
+        assert!(!probe.ok);
+        assert_eq!(probe.code, "auth_invalid");
+        assert_eq!(
+            log.hits_for("/models"),
+            0,
+            "an auth failure must leave the configured route untouched"
         );
     }
 

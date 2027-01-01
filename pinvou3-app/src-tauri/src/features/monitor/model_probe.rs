@@ -326,7 +326,13 @@ async fn snapshot_for_model_config(
     let models_url = models_probe_url(upstream);
     // Route preservation (P2 review): the versioned rewrite must not mark a
     // healthy unversioned-only endpoint offline; the original configured
-    // route is retried once on 404 (path absent; see `models_probe_fallback_url`).
+    // route is retried once on 404 or 405 (round-34 review P2; see
+    // `models_probe_fallback_url`). Both are the signals that the rewritten
+    // path is not a GET listing route — the 405 comes from the `/v1` our own
+    // guess invented, and a configured route answering `GET /models` may
+    // still serve one. Leaving this lane 404-only kept a working service
+    // showing offline while discovery and the connection tests passed. Auth
+    // failures, transport errors and 5xx keep their own verdicts.
     let models_fallback_url = models_probe_fallback_url(upstream);
     let build_models_request = |models_url: String| {
         let mut request = client.get(models_url).timeout(Duration::from_secs(3));
@@ -346,10 +352,12 @@ async fn snapshot_for_model_config(
         || declares_no_auth;
     let models_resp = if should_probe_models {
         Some(match build_models_request(models_url).send().await {
-            Ok(r) if r.status().as_u16() == 404 => match models_fallback_url {
-                Some(fallback) => build_models_request(fallback).send().await,
-                None => Ok(r),
-            },
+            Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 405 => {
+                match models_fallback_url {
+                    Some(fallback) => build_models_request(fallback).send().await,
+                    None => Ok(r),
+                }
+            }
             other => other,
         })
     } else {
@@ -1799,6 +1807,77 @@ mod tests {
         assert_eq!(
             snap.model, None,
             "a hostile declared-length listing must degrade to no served model, not panic"
+        );
+    }
+
+    /// Round-34 review P2: a 405 on the rewritten `/v1/models` is the same
+    /// "not a GET listing path" signal as a 404 — the `/v1` is our own guess,
+    /// and a configured route answering `GET /models` may still serve one.
+    /// While this lane stayed 404-only, a working local service (discovery
+    /// and the connection tests already recovered on the same fixture) showed
+    /// offline in the monitor. The fallback hit keeps the service healthy;
+    /// a 405 that BOTH routes answer stays the honest offline verdict with
+    /// its `models_http_error` diagnostic.
+    #[tokio::test]
+    async fn models_health_probe_falls_back_to_unversioned_route_on_405() {
+        use crate::core::model_endpoint::models_mock;
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 405, "{}".into()),
+            (
+                "/models",
+                200,
+                r#"{"data":[{"id":"legacy-405","max_model_len":8192}]}"#.into(),
+            ),
+        ]);
+        let snap = snapshot_for_model_config(
+            &mock.base_url,
+            Some("legacy-405".to_string()),
+            ModelPreset::LocalVllm,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("snapshot");
+        assert_eq!(
+            snap.health_status,
+            HealthStatus::Verified,
+            "a working unversioned-only endpoint must not show offline: {:?}",
+            snap.health_status
+        );
+        assert_eq!(mock.hits_for("/v1/models"), 1, "the rewritten route leads");
+        assert_eq!(
+            mock.hits_for("/models"),
+            1,
+            "the configured route is retried once"
+        );
+
+        // Both routes 405: the configured route is retried once and its 405
+        // keeps the offline verdict (no status laundering).
+        let both = models_mock::spawn(&[
+            ("/v1/models", 405, "{}".into()),
+            ("/models", 405, "{}".into()),
+        ]);
+        let snap = snapshot_for_model_config(
+            &both.base_url,
+            Some("m".to_string()),
+            ModelPreset::LocalVllm,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("snapshot");
+        assert_eq!(snap.health_status, HealthStatus::Offline);
+        let diag = snap.diagnostic.expect("offline carries its diagnostic");
+        assert_eq!(diag.code, "models_http_error");
+        assert_eq!(diag.http_status, Some(405));
+        assert_eq!(
+            both.hits_for("/models"),
+            1,
+            "the configured route is retried once"
         );
     }
 
