@@ -2646,6 +2646,28 @@
       // queue without any reference).
       const payloadBlock = splitQueuedMentionParts(originalPayload).blockPrefix;
       const originalBlock = payloadBlock || originalParts.blockPrefix;
+      // PR #940 round-36 review P2: a refs-only edit that STAYS refs-only
+      // (the reference swapped, body still empty) cannot go through the
+      // prompt-body rebuild — rebuildAutomaticPromptBody refuses an empty
+      // typed body — and the legacy whole-payload concat below appended the
+      // edited block after the payload that already carries the original
+      // one: two reference blocks with the stale reference riding along
+      // (unchanged saves are the lanes' no-op short-circuits' concern).
+      // Swap the block in place instead: the edited block is honored
+      // byte-for-byte at the payload head with its canonical trailing
+      // separator restored (the same terminator rule as the block-aware
+      // splice), and the automatic prompt body survives untouched. The
+      // fallback originalParts.blockPrefix only participates when the
+      // payload really starts with it; anything else keeps the legacy
+      // behavior (fail-closed).
+      if (originalBlock && editedParts.blockPrefix && !editedParts.body
+        && typeof originalPayload === "string" && originalPayload.startsWith(originalBlock)) {
+        let swappedBlock = editedParts.blockPrefix;
+        if (!swappedBlock.endsWith("\n\n")) {
+          swappedBlock += swappedBlock.endsWith("\n") ? "\n" : "\n\n";
+        }
+        return swappedBlock + originalPayload.slice(originalBlock.length);
+      }
       const rebuilt = rebuiltTypedAutoPromptPayload(originalPayload, originalBlock, editedParts.blockPrefix, editedParts.body);
       if (typeof rebuilt === "string") return rebuilt;
     }
@@ -5522,6 +5544,22 @@
       if (split && split.matched) {
         block = raw.slice(0, raw.length - split.text.length);
         body = split.text;
+        // PR #940 round-36 review P2: an edit-save stores the text trimmed,
+        // so clearing the body leaves the block without the trailing
+        // blank-line separator that buildSessionMentionBlock appends (the
+        // parser requires it whenever any line follows the JSON line; a
+        // matched block without it can only be the trimmed refs-only form).
+        // The block-aware payload slot always keeps content after the block
+        // (the scene scaffold, the provenance mark region, or the wrapper
+        // tail), so splicing the trimmed form glued that content directly
+        // onto the reference JSON line and the outgoing payload no longer
+        // parsed as a mention block — the reference silently dropped off the
+        // sent message and replay. Restore the canonical terminator at the
+        // splice; blocks that still carry it (a body edit keeps the
+        // separator) pass through byte-for-byte.
+        if (block && !block.endsWith("\n\n")) {
+          block += block.endsWith("\n") ? "\n" : "\n\n";
+        }
       }
       return (envelope.head || "") + block + envelope.before + body + envelope.after;
     }

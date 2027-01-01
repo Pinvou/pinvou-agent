@@ -4296,6 +4296,13 @@ function prefillComposer(text, append) { return pinvouSharedweb().prefillCompose
     if (!item) return false;
     const text = String(nextText == null ? "" : nextText).trim();
     if (!text && !(item.attachments || []).length) return false;
+    // PR #940 round-36 review P2: an unchanged save must be a no-op, matching
+    // the desktop bridge's mutateQueued short-circuit. Without this guard a
+    // saved-unchanged refs-only automatic entry went through the rebuild,
+    // where the empty typed body cannot rebuild the automatic prompt — the
+    // legacy whole-payload concat appended the stored block after the payload
+    // that already carries it, and the reference shipped twice.
+    if (text === item.text) return true;
     // PR #940 round-6 review P2: an automatic (attachment-only) entry carries
     // an empty composer text — a typed edit switches it to a composer-marked
     // payload, so the message and metadata envelopes must be rebuilt around
