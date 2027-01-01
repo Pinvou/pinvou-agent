@@ -720,7 +720,7 @@ assert.ok(
   // run's outcome and falsely converges while the new run is still going.
   assert.match(
     PROVIDERS_SECTION,
-    /installRunSeqRef\.current \+= 1;\s*\n\s*setInstallPhase\('installing'\)/,
+    /installRunSeqRef\.current \+= 1;\s*\n\s*applyInstallRecord\(payload\.agent, record => \(\{ \.\.\.record, phase: 'installing' \}\)\)/,
     'a new-run command event must bump the run sequence (invalidate pre-event freshness) before switching the card to installing'
   );
   // With a stale status.installing=false in hand, only the installing phase
@@ -1296,8 +1296,34 @@ assert.match(
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /catch \(e\) \{[\s\S]{0,400}if \(agent === activeAgentRef\.current\) \{\s*if \(String\(e\)\.includes\('install_cancelled'\)\) \{\s*setInstallPhase\('cancelled'\);/,
+  /catch \(e\) \{[\s\S]{0,400}if \(agent === activeAgentRef\.current\) \{\s*if \(String\(e\)\.includes\('install_cancelled'\)\) \{\s*applyInstallRecord\(agent, current => \(\{ \.\.\.current, phase: 'cancelled' \}\)\);/,
   'install failure/cancel handling must likewise be scoped to the initiating agent'
+);
+// Round-44 review item 1 (zhuowp): the install phase, result and log must be
+// stored TOGETHER PER AGENT. The shipped shared {log, phase} pair let a
+// parked failure consumed for agent A write its phase into the shared cache
+// still holding agent B's successful log, so B's completed card rendered
+// Failed with B's own command and output — and the status reconciliation
+// only repairs Installing, never Failed.
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const INSTALL_LOG_CACHE = new Map\(\);/,
+  'install progress records must be keyed per agent — a shared log+phase pair writes one agent\'s outcome into another agent\'s card'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const currentInstall = installRecords\.get\(activeAgent\) \|\| \{ phase: null, log: null \};/,
+  'the visible phase and log must derive from the active agent\'s own record'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /applyInstallRecord\(agent, \(\) => \(\{ phase: 'checking', log: null \}\)\);/,
+  'starting an install must reset phase and log inside the initiating agent\'s own record, never the shared slot'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const record = installRecords\.get\(activeAgent\);\s*\n\s*if \(record && record\.phase && record\.log\) \{\s*\n\s*return;\s*\n\s*\}/,
+  'the restore effect must trust the active agent\'s own observed run (log + phase) instead of re-reading a shared cached phase'
 );
 // Round-32 review P2-2 behavioral model: the queue + mounted-consumer flow
 // isolated from React (mirrors deliverPendingDeleteWarnings and the remove()
@@ -1406,6 +1432,143 @@ assert.match(
       model.queue.delete(section.agent);
       model.delivered.push({ agent: section.agent, message: parked.join('\n') });
     }
+  }
+}
+// Round-44 review item 1 (zhuowp) behavioral model: install progress state
+// must be keyed per agent, mirroring installOrUpdate's on/off-tab outcome
+// paths, the PENDING_INSTALL_OUTCOMES parking, and the [status, activeAgent]
+// restore effect — the shipped flow, isolated from React. Covers the
+// reviewer's order AND its inverse, asserting the final rendered phase on
+// BOTH tabs. Born-red proof: against the shared {log, phase} pair, order 1
+// rendered 'failed' on B (expected 'done') and the inverse rendered null on
+// B (B's done card vanished when A's run reset the shared slot).
+{
+  const makeInstallModel = () => {
+    // Fixed shape: per-agent records { phase, log } in a Map, hydrated from
+    // the module cache at mount; phase, result and log live together in the
+    // agent's own record.
+    const cache = new Map();
+    const pending = new Map(); // PENDING_INSTALL_OUTCOMES: agent -> { phase, error }
+    const records = new Map(cache);
+    let activeAgent = null;
+    let busy = '';
+    const recordFor = agent => records.get(agent) || { phase: null, log: null };
+    const setRecord = (agent, record) => {
+      records.set(agent, record);
+      cache.set(agent, record);
+    };
+    const startInstall = agent => {
+      busy = 'install:' + agent;
+      pending.delete(agent);
+      setRecord(agent, { phase: 'checking', log: null }); // reset + checking inside the agent's own record
+    };
+    const finishInstall = (agent, outcome, events) => {
+      let record = recordFor(agent);
+      (events || []).forEach(patch => {
+        record = { ...record, log: { ...(record.log || {}), ...patch } };
+      });
+      setRecord(agent, record);
+      if (outcome === 'done') {
+        if (agent === activeAgent) {
+          setRecord(agent, { ...recordFor(agent), phase: 'done' });
+        } else {
+          pending.set(agent, { phase: 'done', error: null });
+        }
+      } else {
+        const phase = outcome === 'cancelled' ? 'cancelled' : 'failed';
+        if (agent === activeAgent) {
+          setRecord(agent, { ...recordFor(agent), phase });
+        } else {
+          pending.set(agent, {
+            phase,
+            error: phase === 'failed' ? 'preflight failed' : null,
+          });
+        }
+      }
+      busy = ''; // finally: clearBusy()
+    };
+    const visit = agent => {
+      activeAgent = agent;
+      // Restore branch 1: this agent's own observed run (log + phase)
+      // restores itself — no cross-agent phase read.
+      const record = recordFor(agent);
+      if (record.phase && record.log) {
+        return;
+      }
+      const parked = pending.get(agent);
+      if (parked) {
+        pending.delete(agent);
+        setRecord(agent, { ...recordFor(agent), phase: parked.phase });
+      }
+    };
+    // showInstallLog + phaseLabel: the phase card renders only while the log
+    // belongs to the selected tab (or this tab's own install is busy); the
+    // label it shows is that agent's own record phase.
+    const renderedPhase = agent => {
+      const record = recordFor(agent);
+      return Boolean(record.phase) &&
+        (record.log ? record.log.agent === agent : busy === 'install:' + agent)
+        ? record.phase
+        : null;
+    };
+    return { cache, pending, startInstall, finishInstall, visit, renderedPhase };
+  };
+
+  // Order 1 (review): start installing A, switch to B before the first
+  // command; A's preflight fails; B completes a successful install WITH a
+  // log; visit A (consumes A's parked failure) then return to B. B's card
+  // must still render done with its own successful command/output.
+  {
+    const model = makeInstallModel();
+    model.visit('codex');
+    model.startInstall('codex');
+    model.visit('claude'); // switch before the first command event
+    model.finishInstall('codex', 'failed', []); // A's preflight fails off-tab
+    model.startInstall('claude');
+    model.finishInstall('claude', 'done', [
+      { agent: 'claude', command: 'npm install -g @anthropic-ai/claude-code' },
+      { agent: 'claude', line: 'added 1 package in 3s' },
+    ]);
+    model.visit('codex'); // A consumes its parked failure
+    model.visit('claude'); // return to B
+    assert.strictEqual(
+      model.renderedPhase('claude'),
+      'done',
+      'order 1: B must still render done with its own log — the parked A failure must not write its phase into the shared cache still holding B\'s log'
+    );
+    assert.strictEqual(
+      model.renderedPhase('codex'),
+      null,
+      'order 1: A has no log of its own (pre-progress failure), so no phase card renders there; the red error carries the failure'
+    );
+  }
+
+  // Inverse order: B completes a successful install WITH a log first; then
+  // A starts installing, the user switches back to B before the first
+  // command and A's preflight fails off-tab. B must STILL render done.
+  {
+    const model = makeInstallModel();
+    model.visit('claude');
+    model.startInstall('claude');
+    model.finishInstall('claude', 'done', [
+      { agent: 'claude', command: 'npm install -g @anthropic-ai/claude-code' },
+      { agent: 'claude', line: 'added 1 package in 3s' },
+    ]);
+    model.visit('codex');
+    model.startInstall('codex');
+    model.visit('claude'); // switch back to B mid-preflight
+    model.finishInstall('codex', 'failed', []);
+    assert.strictEqual(
+      model.renderedPhase('claude'),
+      'done',
+      'inverse order: B must keep rendering done while A\'s run parks its failure — resetting the shared slot for A must not erase B\'s card'
+    );
+    model.visit('codex'); // A consumes its parked failure
+    assert.strictEqual(
+      model.renderedPhase('codex'),
+      null,
+      'inverse order: A\'s pre-progress failure renders no phase card there'
+    );
   }
 }
 const codexAcpModSource = fs.readFileSync(

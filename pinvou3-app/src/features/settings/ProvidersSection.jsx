@@ -106,11 +106,14 @@ function TransferModalShell({ onClose, children }) {
 // 随后后台静默刷新。键 = agent id；仅在本次 app 运行期内有效。
 const PROVIDER_SECTION_CACHE = new Map();
 
-// 安装进度缓存：command 事件只在安装开始时发一次，设置面板/App 关闭重开后
-// 组件重新订阅事件流时已收不到 command——缓存让重开后面板仍能显示「执行
-// 命令」与「最新输出」，后续事件继续刷新最新行。log 含 agent；phase 同步
-// 缓存（结束态保留供重开查看，安装结束不再自动收起）。
-const INSTALL_LOG_CACHE = { log: null, phase: null };
+// 安装进度缓存（按 agent 记账，round-44 review item 1）：command 事件只在
+// 安装开始时发一次，设置面板/App 关闭重开后组件重新订阅事件流时已收不到
+// command——缓存让重开后面板仍能显示「执行命令」与「最新输出」，后续事件
+// 继续刷新最新行。旧实现是一份共享 {log, phase}：A 的 parked 失败消费进共享
+// phase 时，缓存里还留着 B 的成功日志，B 的卡片会把 B 自己的成功输出渲染成
+// Failed。phase 与 log 必须随同一 agent 的记录一起存取；结束态保留供重开
+// 查看，安装结束不再自动收起。
+const INSTALL_LOG_CACHE = new Map(); // agent -> { phase, log }
 
 // Delete-result parking queue (round-16 review P2-4, extended by round-32
 // review P2-2): the delete command may return only after the user has already
@@ -209,8 +212,14 @@ export function ProvidersSection({ t }) {
   // 一行，来自 acp:install-progress 事件）；installPhase = checking/installing/
   // done/failed/cancelled 阶段标签。结束态保留展示（不自动收起），下次安装
   // 或重开窗口从缓存恢复。
-  const [installLog, setInstallLog] = useState(INSTALL_LOG_CACHE.log);
-  const [installPhase, setInstallPhase] = useState(() => INSTALL_LOG_CACHE.phase);
+  // Per-agent install records: { phase, log } keyed by agent (round-44
+  // review item 1). The visible phase/log derive from the ACTIVE agent's own
+  // record, so a parked outcome consumed for one agent can never write its
+  // phase into another agent's still-displayed log.
+  const [installRecords, setInstallRecords] = useState(() => new Map(INSTALL_LOG_CACHE));
+  const currentInstall = installRecords.get(activeAgent) || { phase: null, log: null };
+  const installPhase = currentInstall.phase;
+  const installLog = currentInstall.log;
   // The status this instance last fetched itself after mount, as
   // { agent, seq }: the cross-mount heal trusts only self-fetched data — a
   // status snapshot restored from the module cache may predate the current
@@ -222,10 +231,13 @@ export function ProvidersSection({ t }) {
   // check, and the next dispatch after the event re-arms it.
   const fetchedStatusRef = useRef(null);
   const installRunSeqRef = useRef(0);
-  // 阶段同步进模块缓存：关设置窗口重开后恢复结束态/进行中态展示。
+  // 记录同步进模块缓存（按 agent）：关设置窗口重开后恢复结束态/进行中态展示。
   useEffect(() => {
-    INSTALL_LOG_CACHE.phase = installPhase;
-  }, [installPhase]);
+    INSTALL_LOG_CACHE.clear();
+    for (const [recordAgent, record] of installRecords) {
+      INSTALL_LOG_CACHE.set(recordAgent, record);
+    }
+  }, [installRecords]);
   // 安装中状态从 status 派生而非本地 busy：设置页关闭重开后仍能恢复进行中 UI。
   const installing = Boolean(status && status.installing);
 
@@ -462,6 +474,25 @@ export function ProvidersSection({ t }) {
     refresh(false, true);
   }, 2000, installInFlight);
 
+  // 安装记录写入（按 agent，round-44 review item 1）：phase、result、log 一并
+  // 存进该 agent 自己的记录，缓存同步交给 installRecords→INSTALL_LOG_CACHE
+  // 的 effect；设置面板关闭重开后「执行命令」行不丢（command 事件只在安装
+  // 开始时发一次，重挂载后收不到）。稳定回调：事件订阅 effect 依赖它们注册
+  // 一次，身份变化不得重建监听。
+  const applyInstallRecord = useCallback((agent, updater) => {
+    setInstallRecords(prev => {
+      const next = new Map(prev);
+      next.set(agent, updater(prev.get(agent) || { phase: null, log: null }));
+      return next;
+    });
+  }, []);
+  const applyInstallLog = useCallback((agent, patch) => {
+    applyInstallRecord(agent, record => ({
+      ...record,
+      log: { ...record.log, ...patch },
+    }));
+  }, [applyInstallRecord]);
+
   // 安装进度事件：后端逐行推送（kind=command 为实际执行的命令行，stdout/stderr
   // 为输出最新一行，80ms 限流）。只消费当前标签页 Agent 的事件，避免切页串扰。
   useEffect(() => {
@@ -480,10 +511,10 @@ export function ProvidersSection({ t }) {
           // with that outcome), and the next dispatch after this event
           // re-arms freshness for the new run.
           installRunSeqRef.current += 1;
-          setInstallPhase('installing');
-          applyInstallLog({ agent: payload.agent, command: payload.value }); // eslint-disable-line react-hooks/immutability -- applyInstallLog is declared below; the closure is ready by the time event callbacks run
+          applyInstallRecord(payload.agent, record => ({ ...record, phase: 'installing' }));
+          applyInstallLog(payload.agent, { agent: payload.agent, command: payload.value });
         } else if (payload.value) {
-          applyInstallLog({ agent: payload.agent, line: payload.value });
+          applyInstallLog(payload.agent, { agent: payload.agent, line: payload.value });
         }
       })
       .then(fn => {
@@ -496,40 +527,46 @@ export function ProvidersSection({ t }) {
       disposed = true;
       if (unlisten) unlisten();
     };
-  }, []);
+  }, [applyInstallLog, applyInstallRecord]);
 
-  // 设置面板/App 关闭重开后恢复安装进度卡：
-  // 1) 模块缓存里有（关设置窗口，App 未退出）→ 恢复缓存阶段（进行中/结束态）；
-  // 2) 缓存空但 status 带进度（App 重启且安装仍在进行）→ 恢复 installing，
+  // 设置面板/App 关闭重开后恢复安装进度卡（记录按 agent 记账，round-44
+  // review item 1——切标签页不会把一个 agent 的结束阶段写进另一个 agent 的
+  // 记录）：
+  // 1) 该 agent 自己的记录已带观察到的运行（log + phase）→ 已是最新，无需恢复；
+  // 2) 缓存空但有 parked 结束态（其他标签页上收尾的失败）→ 消费进该 agent
+  //    自己的记录；
+  // 3) 记录空但 status 带进度（App 重启且安装仍在进行）→ 恢复 installing，
   //    command/latest 行取自后端 status（installCommand/installLatestLine）。
   useEffect(() => {
-    const cachedLog = INSTALL_LOG_CACHE.log;
-    if (cachedLog && cachedLog.agent === activeAgent && INSTALL_LOG_CACHE.phase) {
-      setInstallPhase(INSTALL_LOG_CACHE.phase); // eslint-disable-line react-hooks/set-state-in-effect -- synchronously restore the cached install phase when the panel reopens
+    const record = installRecords.get(activeAgent);
+    if (record && record.phase && record.log) {
       return;
     }
     // Consume an outcome parked while another tab was selected (round-38
     // review item 3): a failed first install without progress has no log and
-    // no installing phase, so neither branch below can restore it.
+    // no installing phase, so neither branch above/below can restore it.
     const parkedOutcome = PENDING_INSTALL_OUTCOMES.get(activeAgent);
     if (parkedOutcome) {
       PENDING_INSTALL_OUTCOMES.delete(activeAgent);
-      setInstallPhase(parkedOutcome.phase);
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronously restore the parked outcome into this agent's own record when its tab is selected again
+      applyInstallRecord(activeAgent, current => ({ ...current, phase: parkedOutcome.phase }));
       if (parkedOutcome.error) {
         setError(parkedOutcome.error);
       }
       return;
     }
     if (status && status.installing && status.install_command) {
-      setInstallPhase('installing');
-      applyInstallLog(prev => ({
-        ...prev,
-        agent: activeAgent,
-        command: status.install_command,
-        line: status.install_latest_line || (prev && prev.line),
+      applyInstallRecord(activeAgent, current => ({
+        phase: 'installing',
+        log: {
+          ...current.log,
+          agent: activeAgent,
+          command: status.install_command,
+          line: status.install_latest_line || (current.log && current.log.line),
+        },
       }));
     }
-  }, [status, activeAgent]);
+  }, [status, activeAgent, installRecords, applyInstallRecord]);
 
   // Cross-mount install heal: while an install runs, this component can be
   // unmounted (settings panel closed / settings section switched), and
@@ -568,11 +605,14 @@ export function ProvidersSection({ t }) {
       ? null
       : String(outcome.error || '').trim() || null;
     // eslint-disable-next-line react-hooks/set-state-in-effect -- same cross-mount restore as the effect above: converge the stale in-progress phase with the outcome already recorded by the backend
-    setInstallPhase(outcome.cancelled ? 'cancelled' : outcome.ok ? 'done' : 'failed');
+    applyInstallRecord(activeAgent, current => ({
+      ...current,
+      phase: outcome.cancelled ? 'cancelled' : outcome.ok ? 'done' : 'failed',
+    }));
     if (failureDetail) {
       setError(failureDetail);
     }
-  }, [status, installPhase, busy, activeAgent, installLog]);
+  }, [status, installPhase, busy, activeAgent, installLog, applyInstallRecord]);
 
   useEffect(() => {
     return () => {
@@ -696,20 +736,6 @@ export function ProvidersSection({ t }) {
     }
   };
 
-  // 安装日志更新/清空同步模块级缓存：设置面板关闭重开后「执行命令」行不丢
-  //（command 事件只在安装开始时发一次，重挂载后收不到）。
-  const applyInstallLog = patch => {
-    setInstallLog(prev => {
-      const next = { ...prev, ...patch };
-      INSTALL_LOG_CACHE.log = next;
-      return next;
-    });
-  };
-  const resetInstallLog = () => {
-    INSTALL_LOG_CACHE.log = null;
-    setInstallLog(null);
-  };
-
   const installOrUpdate = async action => {
     // The agent that initiated the install is fixed for the duration of the
     // wait (round-32 review P2-3): completion is scoped to that agent, the
@@ -725,10 +751,11 @@ export function ProvidersSection({ t }) {
     // A new run for this agent supersedes any outcome a previous one parked
     // (round-38 review item 3).
     PENDING_INSTALL_OUTCOMES.delete(agent);
-    resetInstallLog();
     // 自检中：后端开始前跑预检（脚本源可达性/坏残留），通过后第一条
-    // acp:install-progress command 事件切换为「下载安装中」。
-    setInstallPhase('checking');
+    // acp:install-progress command 事件切换为「下载安装中」。重置与自检写入
+    // 该 agent 自己的记录（round-44 review item 1）：不触碰其他标签页正在
+    // 展示的日志与结束态。
+    applyInstallRecord(agent, () => ({ phase: 'checking', log: null }));
     try {
       // 安装命令要等装完才返回；先刷新一次让 status.installing 变 true
       // （取消按钮立即可见、安装中轮询启动），再收口安装结果。
@@ -739,7 +766,7 @@ export function ProvidersSection({ t }) {
         setError('');
         // Keep the final state on display (no auto-collapse): closing and
         // reopening the settings window still shows the result.
-        setInstallPhase('done');
+        applyInstallRecord(agent, current => ({ ...current, phase: 'done' }));
       } else {
         // Round-38 review item 3: the initiating tab is not selected. The
         // cross-mount heal cannot converge this terminal (it requires the
@@ -755,9 +782,9 @@ export function ProvidersSection({ t }) {
       // converge a pre-progress failure (no installing phase, no log).
       if (agent === activeAgentRef.current) {
         if (String(e).includes('install_cancelled')) {
-          setInstallPhase('cancelled');
+          applyInstallRecord(agent, current => ({ ...current, phase: 'cancelled' }));
         } else {
-          setInstallPhase('failed');
+          applyInstallRecord(agent, current => ({ ...current, phase: 'failed' }));
           setError(String(e));
         }
       } else {
@@ -778,7 +805,7 @@ export function ProvidersSection({ t }) {
     try {
       await invokeTauri('cancel_acp_agent_install', { agent: activeAgent });
       // 已取消阶段保留展示（不自动收起）：重开窗口仍能看到结果。
-      setInstallPhase('cancelled');
+      applyInstallRecord(activeAgent, current => ({ ...current, phase: 'cancelled' }));
       notify(copy.installCancelled);
       await refresh(true);
     } catch (e) {
