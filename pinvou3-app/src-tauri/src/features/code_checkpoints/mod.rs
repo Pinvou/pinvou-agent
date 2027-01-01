@@ -2203,7 +2203,8 @@ pub fn resolve_rewind_turn_snapshot(
     entries: &[CheckpointMeta],
     keep_turns: u32,
 ) -> RewindTurnSnapshot {
-    // 「回退到第 N 轮」= 恢复第 N+1 轮写入之前的快照；N=0 = 恢复第 1 轮快照。
+    // "Rewind to turn N" = restore the snapshot taken before turn N+1 was
+    // written; N=0 = restore the turn-1 snapshot.
     let target_turn = keep_turns + 1;
     let mut matches = entries
         .iter()

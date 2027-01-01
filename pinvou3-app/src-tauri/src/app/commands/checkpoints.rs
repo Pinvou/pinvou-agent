@@ -354,7 +354,7 @@ fn persist_retry_binding_evidence(
         store.record_pending_rewind_binding(session_id, keep_turns, &checkpoint.id, revision)
     {
         eprintln!(
-            "[checkpoints] 记录重试回退绑定失败（回滚点 {}）: {error:#}",
+            "[checkpoints] failed to record the retry rewind binding (rollback point {}): {error:#}",
             checkpoint.id
         );
     }
