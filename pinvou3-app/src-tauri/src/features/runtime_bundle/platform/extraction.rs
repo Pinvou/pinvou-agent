@@ -7,6 +7,8 @@
 
 use super::*;
 
+use deepseek_tui::skills::install::INSTALLED_FROM_MARKER;
+
 #[cfg(target_os = "linux")]
 fn find_webkit_webdriver() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PINVOU3_WEBKIT_WEBDRIVER_BIN")
@@ -106,6 +108,29 @@ impl Pinvou3Bundle {
         }
     }
 
+    /// Pending-refresh latch file (round-32 review of PR #653 P2-3): an
+    /// upgrade boot whose registration import failed still stamps VERSION (an
+    /// upgrade must not rerun every start), so the recovery boot's
+    /// `bundle_changed` is already false — the latch makes the recovery boot
+    /// (registration complete, deferred moves complete) re-apply the
+    /// connector gates: the moved stale flat caches are refreshed to the
+    /// embedded bytes instead of serving pre-upgrade content forever
+    /// (headless starts have no first-screen probe to correct the gates).
+    /// Round-38 review of PR #653 P2: the latch is also written on any boot
+    /// whose migration actually moves an enabled connector's cache, so the
+    /// refresh obligation survives that boot — a gate rewrite failing after
+    /// the move (e.g. a write-denied SKILL.md) must not strand the moved
+    /// pre-upgrade bytes once the in-memory move report dies with the boot.
+    /// The content does not matter (existence means latched); writing the
+    /// version that triggered the upgrade merely aids diagnosis.
+    fn skills_refresh_pending_file() -> std::path::PathBuf {
+        paths::pinvou3_home().join("skills_refresh_pending")
+    }
+
+    fn skills_refresh_pending() -> bool {
+        Self::skills_refresh_pending_file().is_file()
+    }
+
     /// 比对 `bundle/VERSION` 与 [`BUNDLE_VERSION`]：相同跳过；
     /// 不同则覆写 bundle 内文件并更新 VERSION。**不动 user/ 和 settings.json**。
     ///
@@ -183,7 +208,31 @@ impl Pinvou3Bundle {
         // 清单取自内嵌目录，不再依赖 write_mcp_servers 的落盘。必须在
         // `if !bundle_changed` 提前返回之前——bundle 版本不变的老用户首次跑到新版本时
         // 也要完成导入；`legacy_imported` 闸使后续启动成为读一次的廉价 no-op。
-        Self::import_legacy_bundle_store();
+        // 登记本周期是否可信：false = 首启导入失败（完整镜像未落盘，闸未锁存）。
+        // 依赖登记的技能布局迁移与自愈对账随其延后（见下方 gated 块），否则
+        // 孤儿清扫会把已搬移但未登记的独立上传判成残旧删除。
+        let legacy_registration_ok = Self::import_legacy_bundle_store();
+        // Round-32 review of PR #653 P2-3: the failed-registration boot below
+        // still stamps VERSION (the upgrade must not re-run every boot), so
+        // the recovery boot's `bundle_changed` is already false. Latch a
+        // pending connector-cache refresh: the recovery boot (registration
+        // completed, deferred moves done) then re-applies the gates even
+        // though nothing else changed — otherwise a moved flat cache keeps
+        // serving pre-upgrade bytes in headless starts, where no first-screen
+        // probe ever corrects the gates.
+        let carried_refresh = Self::skills_refresh_pending();
+        if bundle_changed
+            && !legacy_registration_ok
+            && let Err(e) = crate::platform::filesystem::write_private_data_file(
+                &Self::skills_refresh_pending_file(),
+                BUNDLE_VERSION.as_bytes(),
+            )
+        {
+            log::warn!(
+                "[runtime-bundle] 待刷新标记写入失败（恢复启动可能跳过连接器缓存刷新，下一次升级可重建）: {e}"
+            );
+        }
+        let mut force_connector_refresh = bundle_changed || carried_refresh;
         // Boot seed for default-installed preset MCP tools (session-reader
         // etc.): installs only when no BundleStore record exists; placed
         // before write_mcp_servers' embedded-content check of installed
@@ -215,41 +264,102 @@ impl Pinvou3Bundle {
                 Err(e) => log::warn!("[runtime-bundle] 自定义 MCP 迁移失败: {e}"),
             }
         }
-        // 扁平技能布局 → 按包聚合的一次性物理迁移（§9.1，刀十）。排在 import 之后
-        // （import 按旧布局反推登记，迁移随后把目录搬进 bundles/<pkg>/skills/ 并补写
-        // 预置技能指纹）、gates 之前：已连接 CLI 的存量用户首启时，若 gates 先把技能
-        // 解包到新布局，迁移会撞 move_skill_dir 的 target.exists()，每次启动都留下
-        // warn 与双份物理拷贝；先迁移则 gates 的防御性重写天然幂等。单个目录失败
-        // 保留旧位置（读路径 find_skill_dir 回退）。
-        let migration =
+        // 扁平技能布局 → 按包聚合的一次性物理迁移（§9.1，刀十）与自愈对账：两者
+        // 都依赖 legacy 登记完整（迁移按 import 的登记反推归属；自愈的孤儿清扫
+        // 按「无登记记录」删目录），import 失败的本周期必须延后——搬移 + 清扫
+        // 在未登记安装上运行 = 数据丢失（孤儿清扫删掉已搬移的独立上传；
+        // round-31 review of PR #653）。迁移幂等、自愈每周期重跑，下个启动周期
+        // import 重试成功后自然恢复。其余排序约束不变：迁移排在 gates 之前
+        // （已连接 CLI 的存量用户首启时，若 gates 先把技能解包到新布局，迁移会撞
+        // move_skill_dir 的 target.exists()，每次启动都留下 warn 与双份物理拷贝；
+        // 先迁移则 gates 的防御性重写天然幂等）。单个目录失败保留旧位置（读路径
+        // find_skill_dir 回退）。
+        // One cross-feature call performs the whole reconciliation
+        // (cyclic-reference ratchet: the trusted and deferred branches merged
+        // into a single call site, the registration trust flag passed as a
+        // parameter, the branching executed on the marketplace side). On a
+        // cycle whose registration is untrusted: registration-dependent moves
+        // and sweeps stay deferred (see the comment above), while retiring
+        // "confirmed unmarked" cache dirs by name is registration-independent
+        // — if a disconnected connector's stale flat cache stayed in place it
+        // would keep entering sessions via the read-path fallback
+        // (find_skill_dir) and session skill composition, its instructions
+        // still reaching them (round-32 review of PR #653 P2-2). Marked and
+        // classification-unreadable dirs are always preserved.
+        let (migration, heal) =
             crate::features::marketplace::skill_marketplace::SkillMarketplaceManager::new()
-                .migrate_flat_skills_layout();
-        crate::platform::startup::mark_with_detail(
-            "rust",
-            "bundle_extract:skills_migration:done",
-            &format!(
-                "moved={} stale={}",
-                migration.moved.len(),
-                migration.removed_stale.len()
-            ),
-        );
-        // 自愈对账：认领错位归位/去重、孤儿副本、瘫记录、内置释放目录残旧收敛。
-        // 名称无关（按归属证明判定，各发行版构建自动适配），排在布局迁移之后
-        // （旧扁平目录已搬完）、gates 之前（CLI 静态所有目录不受影响）。
-        let heal = crate::features::marketplace::skill_marketplace::SkillMarketplaceManager::new()
-            .self_heal_skills(Self::BUILTIN_RELEASED_SKILL_DIRS);
-        crate::platform::startup::mark_with_detail(
-            "rust",
-            "bundle_extract:skills_self_heal:done",
-            &format!(
-                "rehomed={} deduped={} orphan={} stale_records={} converged={}",
-                heal.rehomed.len(),
-                heal.deduped.len(),
-                heal.removed_orphan_dirs.len(),
-                heal.removed_stale_records.len(),
-                heal.converged_builtin_dirs.len()
-            ),
-        );
+                .reconcile_flat_skill_layout(
+                    legacy_registration_ok,
+                    Self::BUILTIN_RELEASED_SKILL_DIRS,
+                );
+        if legacy_registration_ok {
+            crate::platform::startup::mark_with_detail(
+                "rust",
+                "bundle_extract:skills_migration:done",
+                &format!(
+                    "moved={} stale={} connector_caches={}",
+                    migration.moved.len(),
+                    migration.removed_stale.len(),
+                    migration.moved_connector_caches.join(",")
+                ),
+            );
+            // 自愈对账：认领错位归位/去重、孤儿副本、瘫记录、内置释放目录残旧收敛。
+            // 名称无关（按归属证明判定，各发行版构建自动适配），排在布局迁移之后
+            // （旧扁平目录已搬完）、gates 之前（CLI 静态所有目录不受影响）。
+            crate::platform::startup::mark_with_detail(
+                "rust",
+                "bundle_extract:skills_self_heal:done",
+                &format!(
+                    "rehomed={} deduped={} orphan={} stale_records={} converged={}",
+                    heal.rehomed.len(),
+                    heal.deduped.len(),
+                    heal.removed_orphan_dirs.len(),
+                    heal.removed_stale_records.len(),
+                    heal.converged_builtin_dirs.len()
+                ),
+            );
+        } else {
+            crate::platform::startup::mark("bundle_extract:skills_migration:deferred");
+            crate::platform::startup::mark_with_detail(
+                "rust",
+                "bundle_extract:skills_migration:retired_unmarked_cache",
+                &format!("stale={}", migration.removed_stale.len()),
+            );
+        }
+        // round-37 review of PR #653 P2: the pending-refresh latch above is
+        // consumed on registration success alone, but the deferred
+        // companion-cache moves can still fail on the consuming boot (e.g. a
+        // temporarily read-only legacy skills dir on Unix). That boot takes
+        // the gates' hidden branch — the package is not yet materialized, so
+        // no embedded content lands — and the boot that finally moves the
+        // stale flat cache into the package finds it fully materialized
+        // (`cli_connector_skills_materialized`), with the version already
+        // current and no pending latch: the gates are skipped and headless
+        // sessions keep serving the moved pre-upgrade bytes forever. The
+        // migration therefore reports which enabled connectors' caches it
+        // actually moved this boot (unmarked companions move only while
+        // their connector is visible — a disconnected cache is retired, a
+        // marked upload is not a connector cache), and any such boot forces
+        // the gates exactly like the carried latch does. Round-38 review of
+        // PR #653 P2: the forcing is re-latched durably at move time — the
+        // report lives only for this boot, so a gate rewrite failing after
+        // the move (e.g. a write-denied SKILL.md under the moved cache)
+        // would otherwise strand the moved pre-upgrade bytes: the next
+        // healthy start has no new move, no version change and no pending
+        // latch, yet the moved cache counts as fully materialized
+        // (`cli_connector_skills_materialized`) and skips the gates.
+        let moved_connector_cache = !migration.moved_connector_caches.is_empty();
+        if moved_connector_cache
+            && let Err(e) = crate::platform::filesystem::write_private_data_file(
+                &Self::skills_refresh_pending_file(),
+                BUNDLE_VERSION.as_bytes(),
+            )
+        {
+            log::warn!(
+                "[runtime-bundle] 待刷新标记写入失败（迁移启动的连接器缓存刷新无法跨启动延续，下一次移动或升级可重建）: {e}"
+            );
+        }
+        force_connector_refresh = force_connector_refresh || moved_connector_cache;
         // 飞书 / 企微 / 钉钉鉴权 CLI 不得阻塞 Tauri setup。启动阶段只沿用上次落盘的完整
         // 技能目录作为缓存；React 首屏提交后调用 refresh_connector_auth_gates 并行
         // 实时探测，再按真实状态修正目录。bundle 升级时仅刷新当前可见的缓存目录。
@@ -260,7 +370,7 @@ impl Pinvou3Bundle {
             "bundle_extract:feishu_cached_gate",
             &format!("show={feishu_show}"),
         );
-        if bundle_changed || !feishu_show {
+        if force_connector_refresh || !feishu_show {
             self.apply_feishu_skills(feishu_show)?;
         }
         let wecom_show = self.cached_wecom_skills_visible();
@@ -269,7 +379,7 @@ impl Pinvou3Bundle {
             "bundle_extract:wecom_cached_gate",
             &format!("show={wecom_show}"),
         );
-        if bundle_changed || !wecom_show {
+        if force_connector_refresh || !wecom_show {
             self.apply_wecom_skills(wecom_show)?;
         }
         let dingtalk_show = self.cached_dingtalk_skills_visible();
@@ -278,7 +388,7 @@ impl Pinvou3Bundle {
             "bundle_extract:dingtalk_cached_gate",
             &format!("show={dingtalk_show}"),
         );
-        if bundle_changed || !dingtalk_show {
+        if force_connector_refresh || !dingtalk_show {
             self.apply_dingtalk_skills(dingtalk_show)?;
         }
         let tmeet_show = self.cached_tmeet_skills_visible();
@@ -287,10 +397,28 @@ impl Pinvou3Bundle {
             "bundle_extract:tmeet_cached_gate",
             &format!("show={tmeet_show}"),
         );
-        if bundle_changed || !tmeet_show {
+        if force_connector_refresh || !tmeet_show {
             self.apply_tmeet_skills(tmeet_show)?;
         }
         crate::platform::startup::mark("bundle_extract:apply_skill_gates:done");
+        // Pending-refresh latch consumption (round-32 review of PR #653
+        // P2-3): the gates have already been forced this boot (a gate error
+        // aborts the boot before reaching this point); the latch is cleared
+        // only on the boot where registration recovered — if registration
+        // still fails it is kept for the next startup cycle (unfinished
+        // moves keep getting the refresh re-applied next cycle). round-37
+        // review P2: moves that still fail after registration recovers are
+        // backstopped by `moved_connector_cache`, which re-applies the gates
+        // on the boot where the move actually completes. round-38 review P2:
+        // the cleared obligation is "the gates ran and applied the embedded
+        // content on a registration-trusted cycle", so the condition keys on
+        // `force_connector_refresh` (any refresh signal this boot — carried
+        // latch, actual version change, or a completed move), not on the
+        // carried latch alone: a move-latched boot that succeeds discharges
+        // its own obligation in the same cycle.
+        if legacy_registration_ok && force_connector_refresh {
+            let _ = std::fs::remove_file(Self::skills_refresh_pending_file());
+        }
 
         // MCP server scripts are immutable as well, but wait for secret migration to avoid
         // deleting legacy plaintext before it has been copied into the credential store.
@@ -457,7 +585,7 @@ impl Pinvou3Bundle {
             "pinvou-review-final",
         ] {
             let dir = self.skills_dir.join(retired);
-            if dir.join(".installed-from").is_file() {
+            if dir.join(INSTALLED_FROM_MARKER).is_file() {
                 continue; // marketplace 技能占用了该名,保护不删
             }
             let _ = std::fs::remove_dir_all(dir);
@@ -488,13 +616,13 @@ impl Pinvou3Bundle {
             // symlink 读到 upload: 内容并据此保护，硬化读把这一类变成 Err，若
             // fail-open 成空标记会把用户内容连同目录一起删掉。
             let marker = match crate::platform::filesystem::read_private_data_file(
-                &dir.join(".installed-from"),
+                &dir.join(INSTALLED_FROM_MARKER),
             ) {
                 Ok(content) => content,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
                 Err(error) => {
                     log::warn!(
-                        "[pinvou3-app] marketplace skill cleanup preserved '{}' (unreadable .installed-from: {error})",
+                        "[pinvou3-app] marketplace skill cleanup preserved '{}' (unreadable {INSTALLED_FROM_MARKER}: {error})",
                         dir.display()
                     );
                     continue;
@@ -874,10 +1002,26 @@ impl Pinvou3Bundle {
     /// 出处声明用 `NOTICE-wecom.md`(避开飞书的 `NOTICE.md`,两者解包到同一 skills_dir
     /// 不会互相覆盖)。
     pub fn apply_wecom_skills(&self, show: bool) -> std::io::Result<()> {
-        // 0.1.9 时代的旧目录（服务改名前）在旧扁平布局下清理，无论显示与否，
-        // 防残留技能教已死的命令(`msg`/`schedule`)。
+        // The 0.1.9-era old dirs (before the services were renamed) are
+        // cleaned under the old flat layout regardless of visibility, so no
+        // residual skill keeps teaching dead commands (`msg`/`schedule`).
+        // Only cache dirs "confirmed without an `.installed-from` marker" are
+        // cleaned (round-32 review of PR #653 P2-1): a marked dir is
+        // registered content (an independent upload) and an unreadable marker
+        // means classification unavailable — both are left to the layout
+        // migration (the move after registration recovers preserves their
+        // content). On cycles whose registration import failed the migration
+        // is deferred; unconditional by-name cleanup would delete the uploads
+        // deferred at their old location, and recovery could not bring them
+        // back.
         for d in WECOM_LEGACY_SKILL_DIRS {
-            let _ = std::fs::remove_dir_all(self.skills_dir.join(d));
+            let dir = self.skills_dir.join(d);
+            if !crate::features::marketplace::skill_marketplace::flat_cache_retirement_confirmed(
+                &dir,
+            ) {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(dir);
         }
         Self::apply_connector_skills(
             "wecom",
@@ -1545,7 +1689,13 @@ impl Pinvou3Bundle {
     /// 首启导入旧布局安装态 → BundleStore（bundles.json，Phase 2 真相源）。
     /// 失败不阻塞启动（fail loud 到日志）；报告主要内容落启动标记与日志
     /// （迁移决策可观测，§10.5）。幂等由 `legacy_imported` 闸保证。
-    fn import_legacy_bundle_store() {
+    /// 返回本周期登记是否可信：`false` = 导入失败（未登记完整镜像，闸未锁存，
+    /// 下个启动周期重试）。调用方必须据此延后所有依赖登记的搬移/清扫步骤——
+    /// 否则随后的无条件默认 MCP seed 会创建可读的 bundles.json（自愈的
+    /// 「store 缺失」fail-closed 闸因此不再兜底），技能布局迁移把旧布局的独立
+    /// 上传搬进新布局后，自愈孤儿清扫会以「无登记记录」把它当残旧删除
+    /// （round-31 review of PR #653；该时序在基线同样存在）。
+    fn import_legacy_bundle_store() -> bool {
         crate::platform::startup::mark("bundle_extract:bundle_store_import:start");
         match crate::features::marketplace::store::BundleStore::new().import_legacy() {
             Ok(report) => {
@@ -1567,9 +1717,13 @@ impl Pinvou3Bundle {
                         report.degraded
                     );
                 }
+                true
             }
             Err(e) => {
-                log::warn!("[runtime-bundle] bundles.json 首启导入失败（不阻塞启动）: {e}")
+                log::warn!(
+                    "[runtime-bundle] bundles.json 首启导入失败（不阻塞启动；依赖登记的技能布局迁移与自愈对账延后到下个启动周期）: {e}"
+                );
+                false
             }
         }
     }
@@ -1721,6 +1875,10 @@ fn should_ensure_embedded_release(
 
 #[cfg(test)]
 mod tests {
+    // Hoisted marketplace imports for the boot-chain tests below (one
+    // qualified reference for the whole module instead of one per test).
+    use crate::features::marketplace::{MarketplaceManager, store::BundleStore};
+
     /// G1 回归：上传来源记录不得进入内嵌重释放（防用户内容被嵌入资源覆盖）。
     #[test]
     fn embedded_release_skips_non_preset_sources() {
@@ -1750,7 +1908,7 @@ mod tests {
                 let bundle = super::Pinvou3Bundle::paths();
 
                 // Installed Upload record colliding with the embedded spec id "weather".
-                crate::features::marketplace::store::BundleStore::new()
+                BundleStore::new()
                     .upsert(BundleRecord::installed_now(
                         "weather".to_string(),
                         BundleSource::Upload("weather.zip".to_string()),
@@ -2396,7 +2554,7 @@ mod tests {
                 // with an unchanged bundle takes).
                 std::fs::write(super::paths::bundle_version_file(), super::BUNDLE_VERSION).unwrap();
 
-                let manager = crate::features::marketplace::MarketplaceManager::with_store(
+                let manager = MarketplaceManager::with_store(
                     crate::platform::credential_store::MemoryCredentialStore::default(),
                 );
                 bundle
@@ -2432,6 +2590,580 @@ mod tests {
                     installed,
                     serde_json::json!(["data_analysis"]),
                     "the rolled-back uninstall must leave the registry unchanged"
+                );
+            },
+        );
+    }
+
+    /// Round-31 review of PR #653 (pre-existing on the base): a legacy
+    /// registration that aborts on one unreadable `.installed-from` marker
+    /// must defer the record-dependent skill-layout legs — the flat-layout
+    /// migration and the self-heal orphan sweep — to a later boot. The
+    /// destructive sequence without the deferral, all within one boot of this
+    /// exact chain: the import aborts (mirror incomplete, one-shot gate stays
+    /// unset), the unconditional default-MCP seed then creates a READABLE
+    /// bundles.json (so self-heal's missing-store fail-closed guard no longer
+    /// covers the boot), the migration moves a DIFFERENT standalone upload
+    /// (readable `upload:` marker) into the package layout, and the orphan
+    /// sweep deletes it — no record, not a preset/CLI dir. With the deferral
+    /// the upload stays put at its marked legacy location; the restart boot
+    /// (marker readable again) completes the registration, performs the
+    /// migration, and the heal keeps the now-registered upload. Unix-only
+    /// fixture: the marker is denied with 0o000 (root probe skips loudly, the
+    /// same precedent as the store's gate-latch tests).
+    ///
+    /// Round-32 review extension: the same failing-boot flow must also hold
+    /// for the two state/path models the deferral broke, asserted on the same
+    /// harness (one combined failure/retry flow with the content assertion):
+    /// - P2-1 a MARKED upload that sits under a retired wecomcli name
+    ///   (`wecomcli-msg`) must survive the failed-registration boot at its
+    ///   legacy location — the wecom gate's legacy cleanup only retires
+    ///   confirmed-unmarked cache dirs — and the recovery boot must register
+    ///   and move it intact;
+    /// - P2-3 the upgrade boot stamps VERSION despite the deferral, so it
+    ///   must latch a pending connector-cache refresh that makes the RECOVERY
+    ///   boot re-apply the gates: the moved unmarked `dws` companion then
+    ///   serves the embedded bytes instead of the stale pre-upgrade content
+    ///   forever (headless starts have no first-screen probe to correct the
+    ///   gates).
+    #[cfg(unix)]
+    #[test]
+    fn legacy_import_failure_defers_skill_moves_and_heal_until_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::platform::test_support::with_temp_home(
+            "pinvou3-bundle-legacy_import_failure_defers_skill_moves_and_heal_until_recovery",
+            || {
+                let legacy = crate::platform::paths::bundle_skills_dir();
+                let seed_upload = |name: &str, marker: &str| {
+                    let dir = legacy.join(name);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(
+                        dir.join("SKILL.md"),
+                        format!("---\nname: {name}\n---\nuser content"),
+                    )
+                    .unwrap();
+                    std::fs::write(dir.join(super::INSTALLED_FROM_MARKER), marker).unwrap();
+                    dir
+                };
+                // One legacy skill whose marker exists but is unreadable aborts
+                // the whole import; a different standalone upload with a
+                // readable marker is what the migration would move.
+                let broken = seed_upload("broken-marker", "upload:broken.zip");
+                let upload = seed_upload("my-upload", "upload:pkg.zip");
+                // P2-1: a marked upload under a retired 0.1.9 wecomcli name —
+                // registration content, not a cache dir, despite the name.
+                let marked_legacy = seed_upload("wecomcli-msg", "upload:wecom.zip");
+                // P2-3: an unmarked stale companion from the pre-upgrade flat
+                // layout; no new-layout package exists yet.
+                let stale_dws = legacy.join("dws");
+                std::fs::create_dir_all(&stale_dws).unwrap();
+                std::fs::write(
+                    stale_dws.join("SKILL.md"),
+                    "---\nname: dws\n---\nSTALE PRE-UPGRADE",
+                )
+                .unwrap();
+                let broken_marker = broken.join(super::INSTALLED_FROM_MARKER);
+                if !crate::platform::test_support::file_unreadable_or_skip(
+                    &broken_marker,
+                    "legacy_import_failure_defers_skill_moves_and_heal_until_recovery",
+                ) {
+                    return;
+                }
+
+                // Boot 1: registration aborts → the record-dependent legs are
+                // deferred this boot, even though the default-MCP seed has
+                // meanwhile created a readable registry. The boot is an
+                // UPGRADE (VERSION still names the old bundle), so the gates
+                // run and VERSION gets stamped below.
+                let bundle = super::Pinvou3Bundle::paths();
+                std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+                std::fs::create_dir_all(super::paths::bundle_version_file().parent().unwrap())
+                    .unwrap();
+                std::fs::write(super::paths::bundle_version_file(), "0.0.1-stale").unwrap();
+                let manager = MarketplaceManager::with_store(
+                    crate::platform::credential_store::MemoryCredentialStore::default(),
+                );
+                bundle
+                    .ensure_extracted_with_marketplace(&manager, |_manager| Ok(Vec::new()))
+                    .unwrap();
+
+                let store = BundleStore::new();
+                assert!(
+                    store.file_path().is_file(),
+                    "the boot seed must have created the registry — this is what \
+                     defeats the self-heal missing-store fail-closed guard and \
+                     makes the deferral load-bearing"
+                );
+                assert!(
+                    upload.join("SKILL.md").is_file(),
+                    "the standalone upload must stay at its marked legacy location \
+                     when the registration failed"
+                );
+                assert!(
+                    !crate::platform::paths::bundles_root()
+                        .join("my-upload")
+                        .exists(),
+                    "the upload must not be moved into the package layout in the \
+                     failed-registration boot"
+                );
+                assert!(
+                    marked_legacy.join("SKILL.md").is_file(),
+                    "P2-1: the marked upload under the retired wecomcli name must \
+                     stay at its legacy location on the failed-registration boot \
+                     — the gate cleanup may only retire confirmed-unmarked cache \
+                     dirs, otherwise recovery cannot restore the contents"
+                );
+                assert!(
+                    stale_dws.join("SKILL.md").is_file(),
+                    "the unmarked companion must stay flat while the registration \
+                     is broken (the move is record-dependent)"
+                );
+                let records = store.records().unwrap();
+                assert!(
+                    !records.iter().any(|r| r.id == "my-upload"),
+                    "the aborted import must not have registered the upload"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(super::paths::bundle_version_file())
+                        .unwrap()
+                        .trim(),
+                    super::BUNDLE_VERSION,
+                    "P2-3 premise: the upgrade boot stamps VERSION despite the \
+                     deferral, so the recovery boot's bundle_changed is already \
+                     false"
+                );
+
+                // Restart boot (recovery): the marker is readable again — the
+                // registration completes, the migration moves the upload, and
+                // the self-heal keeps it (the record now exists).
+                std::fs::set_permissions(&broken_marker, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                bundle
+                    .ensure_extracted_with_marketplace(&manager, |_manager| Ok(Vec::new()))
+                    .unwrap();
+
+                let moved = crate::platform::paths::bundles_root()
+                    .join("my-upload")
+                    .join("skills")
+                    .join("my-upload")
+                    .join("SKILL.md");
+                assert!(
+                    moved.is_file(),
+                    "the recovery boot must complete the registration and move the \
+                     upload into the package layout"
+                );
+                let records = BundleStore::new().records().unwrap();
+                assert!(
+                    records.iter().any(|r| r.id == "my-upload"),
+                    "the recovery boot must register the upload before the \
+                     migration and heal run"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&moved).unwrap(),
+                    "---\nname: my-upload\n---\nuser content",
+                    "the upload content must survive the failed-registration boot \
+                     and the recovery boot byte-identically"
+                );
+                // P2-1 recovery: the marked legacy-named upload moves intact.
+                let moved_legacy = crate::platform::paths::bundles_root()
+                    .join("wecomcli-msg")
+                    .join("skills")
+                    .join("wecomcli-msg")
+                    .join("SKILL.md");
+                assert!(
+                    moved_legacy.is_file(),
+                    "P2-1: the recovery boot must register and move the marked \
+                     legacy-named upload into the package layout"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&moved_legacy).unwrap(),
+                    "---\nname: wecomcli-msg\n---\nuser content",
+                    "P2-1: the marked legacy-named upload must survive the failed \
+                     boot and the recovery boot byte-identically"
+                );
+                // P2-3 recovery: the moved companion must serve the embedded
+                // bytes — the pending refresh re-applies the dingtalk gate on
+                // this boot even though bundle_changed is already false.
+                let delivered = super::Pinvou3Bundle::connector_package_skills_dir("dingtalk")
+                    .join("dws")
+                    .join("SKILL.md");
+                let embedded = super::DINGTALK_SKILLS_DIR
+                    .get_file("dws/SKILL.md")
+                    .expect("embedded dws SKILL.md")
+                    .contents()
+                    .to_vec();
+                assert_eq!(
+                    std::fs::read(&delivered).unwrap(),
+                    embedded,
+                    "P2-3: the recovery boot must re-apply the dingtalk gate so \
+                     the moved flat companion serves the embedded bytes — \
+                     without the carried refresh a headless start keeps serving \
+                     the stale pre-upgrade content forever"
+                );
+                assert!(
+                    super::Pinvou3Bundle::connector_package_skills_dir("dingtalk")
+                        .join("dws")
+                        .join("references")
+                        .join("products")
+                        .join("oa")
+                        .join("template")
+                        .join("nodes")
+                        .join("condition.md")
+                        .is_file(),
+                    "P2-3: the carried refresh must extract the full embedded dws tree"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(super::paths::bundle_version_file())
+                        .unwrap()
+                        .trim(),
+                    super::BUNDLE_VERSION,
+                    "the recovery boot keeps the stamped bundle version"
+                );
+            },
+        );
+    }
+
+    /// Round-38 review of PR #653 P2 (four-start staggered recovery): the
+    /// round-37 forced refresh lives only in the migration boot's in-memory
+    /// report, so a boot whose directory move succeeds but whose embedded
+    /// rewrite fails still loses the refresh obligation. The flat cache has
+    /// moved into the package (which then qualifies as fully materialized in
+    /// `cli_connector_skills_materialized`), the version is already stamped,
+    /// the latch was consumed two boots earlier, and nothing else forces the
+    /// gates. The failing boot aborts mid-write (write-denied SKILL.md),
+    /// leaving the moved pre-upgrade bytes in place; the next healthy start
+    /// has no new move, no version change and no pending latch, so the gate
+    /// is skipped and headless sessions keep serving the pre-upgrade skill
+    /// through session skill materialization. The fix latches the refresh
+    /// durably at move time and clears it only once a registration-trusted
+    /// boot's gates have applied the embedded content, so the recovery start
+    /// re-applies the gate and delivers the embedded bytes. Boots 1-2 keep
+    /// the round-32/37 premise (the latch is consumed on registration
+    /// recovery while the moves stay blocked); boots 3-4 exercise the failed
+    /// rewrite and the recovery. Unix-only: the blocking fixture is a
+    /// write-denied SKILL.md (0444), the `file_write_denied_or_skip`
+    /// precedent.
+    #[cfg(unix)]
+    #[test]
+    fn staggered_recovery_refreshes_connector_cache_after_a_failed_rewrite() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::platform::test_support::with_temp_home(
+            "pinvou3-bundle-staggered_recovery_refreshes_connector_cache_after_a_failed_rewrite",
+            || {
+                let legacy = crate::platform::paths::bundle_skills_dir();
+                // A different directory's unreadable marker aborts the
+                // registration import for boot 1 — the pending-refresh
+                // premise (the same fixture as the round-31 harness above).
+                let broken = legacy.join("broken-marker");
+                std::fs::create_dir_all(&broken).unwrap();
+                std::fs::write(
+                    broken.join("SKILL.md"),
+                    "---\nname: broken-marker\n---\nuser content",
+                )
+                .unwrap();
+                std::fs::write(
+                    broken.join(super::INSTALLED_FROM_MARKER),
+                    "upload:broken.zip",
+                )
+                .unwrap();
+                // The stale unmarked dingtalk companion from the pre-upgrade
+                // flat layout. Dingtalk is enabled (no disabled marker), so
+                // the retirement legs keep it and only the
+                // registration-trusted migration moves it; no new-layout
+                // package exists yet.
+                let stale_dws = legacy.join("dws");
+                std::fs::create_dir_all(&stale_dws).unwrap();
+                let stale_bytes = "---\nname: dws\n---\nSTALE PRE-UPGRADE";
+                std::fs::write(stale_dws.join("SKILL.md"), stale_bytes).unwrap();
+                let broken_marker = broken.join(super::INSTALLED_FROM_MARKER);
+                if !crate::platform::test_support::file_unreadable_or_skip(
+                    &broken_marker,
+                    "staggered_recovery_refreshes_connector_cache_after_a_failed_rewrite",
+                ) {
+                    return;
+                }
+
+                let bundle = super::Pinvou3Bundle::paths();
+                std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+                std::fs::create_dir_all(super::paths::bundle_version_file().parent().unwrap())
+                    .unwrap();
+                std::fs::write(super::paths::bundle_version_file(), "0.0.1-stale").unwrap();
+                let manager = MarketplaceManager::with_store(
+                    crate::platform::credential_store::MemoryCredentialStore::default(),
+                );
+
+                // Boot 1 (upgrade, registration fails): VERSION is stamped
+                // despite the deferral and the pending refresh latches.
+                bundle
+                    .ensure_extracted_with_marketplace(&manager, |_manager| Ok(Vec::new()))
+                    .unwrap();
+                let latch = super::Pinvou3Bundle::skills_refresh_pending_file();
+                assert!(
+                    latch.is_file(),
+                    "P2 premise: the failed-registration upgrade boot must \
+                     latch the pending connector-cache refresh"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(stale_dws.join("SKILL.md")).unwrap(),
+                    stale_bytes,
+                    "the enabled connector's flat companion must survive the \
+                     failed-registration boot at its legacy location"
+                );
+
+                // Boot 2 (registration recovers, migration blocked): the
+                // marker is readable again, but the legacy skills dir and the
+                // flat companion are read-only — every flat move fails, the
+                // boot completes with the package still absent (the forced
+                // gate takes the hidden branch and writes no embedded
+                // content), and the latch is consumed on registration
+                // success alone.
+                std::fs::set_permissions(&broken_marker, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                if !crate::platform::test_support::dir_read_only_or_skip(
+                    &legacy,
+                    "staggered_recovery_refreshes_connector_cache_after_a_failed_rewrite",
+                ) {
+                    return;
+                }
+                std::fs::set_permissions(&stale_dws, std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+                bundle
+                    .ensure_extracted_with_marketplace(&manager, |_manager| Ok(Vec::new()))
+                    .unwrap();
+                std::fs::set_permissions(&stale_dws, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755)).unwrap();
+                assert!(
+                    !latch.is_file(),
+                    "P2 premise: the consuming boot clears the latch on \
+                     registration success alone, even though the migration \
+                     did not complete"
+                );
+                assert!(
+                    broken.join("SKILL.md").is_file(),
+                    "the read-only legacy dir must keep the marked upload in \
+                     place (its move was attempted and blocked, not skipped)"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(stale_dws.join("SKILL.md")).unwrap(),
+                    stale_bytes,
+                    "the read-only legacy dir must keep the flat companion's \
+                     stale bytes in place"
+                );
+                assert!(
+                    !super::Pinvou3Bundle::connector_package_skills_dir("dingtalk")
+                        .join("dws")
+                        .join("SKILL.md")
+                        .is_file(),
+                    "the blocked boot must not materialize the package — the \
+                     forced gate takes the hidden branch and writes no \
+                     embedded content"
+                );
+
+                // Boot 3 (migration succeeds, rewrite fails): the legacy dir
+                // is writable again so the flat dws companion finally moves
+                // into the package — but the moved SKILL.md itself is
+                // write-denied. The migration report forces the gates on
+                // this boot only (in-memory), the dingtalk gate takes the
+                // visible branch and the embedded rewrite fails, aborting
+                // the boot with the moved pre-upgrade bytes in place and the
+                // flat source gone.
+                let relocated = super::Pinvou3Bundle::connector_package_skills_dir("dingtalk")
+                    .join("dws")
+                    .join("SKILL.md");
+                if !crate::platform::test_support::file_write_denied_or_skip(
+                    &stale_dws.join("SKILL.md"),
+                    "staggered_recovery_refreshes_connector_cache_after_a_failed_rewrite",
+                ) {
+                    return;
+                }
+                let boot3 =
+                    bundle.ensure_extracted_with_marketplace(&manager, |_manager| Ok(Vec::new()));
+                assert!(
+                    boot3.is_err(),
+                    "P2 premise: the embedded rewrite of the write-denied \
+                     SKILL.md must fail the migration boot"
+                );
+                assert!(
+                    !stale_dws.exists(),
+                    "the successful directory move removes the flat source \
+                     even when the later rewrite fails"
+                );
+                assert!(
+                    relocated.is_file(),
+                    "the migration boot moves the flat cache into the \
+                     package before the rewrite fails"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&relocated).unwrap(),
+                    stale_bytes,
+                    "the failed rewrite must leave the moved pre-upgrade \
+                     bytes in place"
+                );
+                assert!(
+                    latch.is_file(),
+                    "P2: the refresh obligation must outlive the failed \
+                     migration boot — the move report dies with the boot, so \
+                     the next healthy start would otherwise skip the gates \
+                     and serve the moved pre-upgrade bytes forever"
+                );
+                let moved_upload = crate::platform::paths::bundles_root()
+                    .join("broken-marker")
+                    .join("skills")
+                    .join("broken-marker")
+                    .join("SKILL.md");
+                assert!(
+                    moved_upload.is_file(),
+                    "the migration boot must also converge the registration \
+                     upload the blocked boot could not move"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&moved_upload).unwrap(),
+                    "---\nname: broken-marker\n---\nuser content",
+                    "the upload content must survive the staggered recovery \
+                     byte-identically"
+                );
+
+                // Boot 4 (healthy): no new move, no version change and no
+                // other signal — the carried latch alone must re-apply the
+                // gates so the package serves the embedded version, not the
+                // moved pre-upgrade content.
+                std::fs::set_permissions(&relocated, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                bundle
+                    .ensure_extracted_with_marketplace(&manager, |_manager| Ok(Vec::new()))
+                    .unwrap();
+                assert!(
+                    !latch.is_file(),
+                    "the recovery boot clears the latch only once the \
+                     embedded content has been applied successfully"
+                );
+                let embedded = super::DINGTALK_SKILLS_DIR
+                    .get_file("dws/SKILL.md")
+                    .expect("embedded dws SKILL.md")
+                    .contents()
+                    .to_vec();
+                assert_eq!(
+                    std::fs::read(&relocated).unwrap(),
+                    embedded,
+                    "P2: a failed rewrite after the migration must not \
+                     strand the moved pre-upgrade bytes — the latched \
+                     recovery start re-applies the gate and delivers the \
+                     embedded version"
+                );
+                assert!(
+                    super::Pinvou3Bundle::connector_package_skills_dir("dingtalk")
+                        .join("dws")
+                        .join("references")
+                        .join("products")
+                        .join("oa")
+                        .join("template")
+                        .join("nodes")
+                        .join("condition.md")
+                        .is_file(),
+                    "P2: the latched recovery start must extract the full \
+                     embedded dws tree"
+                );
+            },
+        );
+    }
+
+    /// Round-32 review of PR #653 P2-2: a disconnected connector's flat cache
+    /// must be retired even on a boot whose registration import aborted on a
+    /// DIFFERENT directory's unreadable marker. The record-dependent moves
+    /// stay deferred (round-31), but the confirmed-unmarked retirement is
+    /// registration-independent: `bundle/skills/lark-shared` left in place
+    /// keeps flowing into session skill composition (`skill_source_dirs`
+    /// ends with the flat dir and a merely-disconnected connector is not
+    /// automatically unavailable for a session scope), so its instructions
+    /// would still reach sessions after Feishu was disconnected. Marked dirs
+    /// and unreadable classifications are preserved for the recovery boot.
+    #[cfg(unix)]
+    #[test]
+    fn legacy_import_failure_still_retires_disconnected_flat_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::platform::test_support::with_temp_home(
+            "pinvou3-bundle-legacy_import_failure_still_retires_disconnected_flat_cache",
+            || {
+                let legacy = crate::platform::paths::bundle_skills_dir();
+                // Feishu disconnected (the persistent gate marker).
+                std::fs::write(
+                    crate::platform::paths::pinvou3_home().join("feishu_disabled"),
+                    b"",
+                )
+                .unwrap();
+                // Stale unmarked flat lark cache from the pre-migration layout.
+                let lark = legacy.join("lark-shared");
+                std::fs::create_dir_all(&lark).unwrap();
+                std::fs::write(lark.join("SKILL.md"), "STALE lark-shared instructions").unwrap();
+                // A DIFFERENT directory's unreadable marker aborts the
+                // registration import for this boot.
+                let broken = legacy.join("broken-marker");
+                std::fs::create_dir_all(&broken).unwrap();
+                std::fs::write(
+                    broken.join("SKILL.md"),
+                    "---\nname: broken-marker\n---\nuser content",
+                )
+                .unwrap();
+                std::fs::write(
+                    broken.join(super::INSTALLED_FROM_MARKER),
+                    "upload:broken.zip",
+                )
+                .unwrap();
+                let broken_marker = broken.join(super::INSTALLED_FROM_MARKER);
+                if !crate::platform::test_support::file_unreadable_or_skip(
+                    &broken_marker,
+                    "legacy_import_failure_still_retires_disconnected_flat_cache",
+                ) {
+                    return;
+                }
+
+                // Boot 1: registration aborts — the marked upload must survive
+                // (classification unavailable), the confirmed-unmarked
+                // disconnected cache must be retired anyway.
+                let bundle = super::Pinvou3Bundle::paths();
+                std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+                std::fs::write(super::paths::bundle_version_file(), super::BUNDLE_VERSION).unwrap();
+                let manager = MarketplaceManager::with_store(
+                    crate::platform::credential_store::MemoryCredentialStore::default(),
+                );
+                bundle
+                    .ensure_extracted_with_marketplace(&manager, |_manager| Ok(Vec::new()))
+                    .unwrap();
+
+                assert!(
+                    !lark.exists(),
+                    "P2-2: the confirmed-unmarked disconnected flat cache must be \
+                     retired even on the failed-registration boot — left in place \
+                     it keeps reaching sessions through the flat-layout fallback"
+                );
+                assert!(
+                    broken.join("SKILL.md").is_file(),
+                    "the marked upload whose marker is unreadable must be \
+                     preserved on the failed-registration boot"
+                );
+
+                // Recovery: the marker is readable again — the registration
+                // completes and the preserved upload moves intact.
+                std::fs::set_permissions(&broken_marker, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                bundle
+                    .ensure_extracted_with_marketplace(&manager, |_manager| Ok(Vec::new()))
+                    .unwrap();
+
+                let moved = crate::platform::paths::bundles_root()
+                    .join("broken-marker")
+                    .join("skills")
+                    .join("broken-marker")
+                    .join("SKILL.md");
+                assert!(
+                    moved.is_file(),
+                    "the recovery boot must register and move the preserved upload"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&moved).unwrap(),
+                    "---\nname: broken-marker\n---\nuser content",
+                    "the preserved upload content must survive byte-identically"
                 );
             },
         );

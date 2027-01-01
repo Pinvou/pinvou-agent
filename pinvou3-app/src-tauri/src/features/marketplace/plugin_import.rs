@@ -362,14 +362,28 @@ pub(crate) fn read_zip_entry_bounded(
     Ok(buf)
 }
 
-/// zip pass-1 单条目安全闸（统一插件包导入与技能 zip 导入共用；穿越/symlink/
-/// 大小防护对齐底座 install.rs 的判断）：
-/// - `enclosed_name` 为 None = 路径穿越（`..` / 绝对路径），拒绝；
-/// - unix_mode 文件类型位 = symlink，拒绝；
-/// - 头部声明大小累计超 `max_bytes` 拒绝（真实解压字节由各自 pass2 的有界读取
-///   兜底计量——头部声明可被伪造）。
-/// 返回净化后的条目路径（分隔符归一为 `/`），并把本条目声明大小累进
-/// `declared_total`。
+/// zip pass-1 per-entry safety gate (shared by the unified plugin-package
+/// import and the skill zip import; same lineage as the foundation
+/// `skills::install` installation safety surface):
+/// - the `enclosed_name` normalization-based traversal/absolute-path verdict
+///   goes through the zip crate's built-in sanitizer: its normalized output
+///   also feeds downstream layout logic such as `skill_md_rank`, so the
+///   normalization itself is load-bearing behavior (`./x`, `a/../b` are
+///   accepted today along the sanitized path); it must not be swapped for
+///   the foundation `is_safe_path` pure-reject predicate — the verdict
+///   difference is registered by the
+///   `forkguard_zip_gate_keeps_zip_sanitizer…` equivalence pin;
+/// - unix_mode file-type bits = symlink, reject (the zip facet of the
+///   foundation's `entry_type_is_link`: the foundation uses the tar facet
+///   itself; the zip facet, per the foundation contract, decides on the
+///   entry's unix bits);
+/// - head-declared size accumulation reuses the foundation
+///   `skills::install::add_entry_size` (checked accumulation, overflow
+///   rejects, only strictly-greater-than rejects; the real extracted bytes
+///   are backstopped by each pass2's bounded reads — the head declaration
+///   can be forged).
+/// Returns the sanitized entry path (separators normalized to `/`) and
+/// accumulates this entry's declared size into `declared_total`.
 pub(crate) fn checked_zip_entry_path(
     entry: &mut zip::read::ZipFile<'_, std::fs::File>,
     declared_total: &mut u64,
@@ -384,10 +398,9 @@ pub(crate) fn checked_zip_entry_path(
             return Err(REJECT_SYMLINK.to_string());
         }
     }
-    *declared_total = declared_total.saturating_add(entry.size());
-    if *declared_total > max_bytes {
-        return Err(reject_declared_cap(label, max_bytes));
-    }
+    *declared_total =
+        deepseek_tui::skills::install::add_entry_size(*declared_total, entry.size(), max_bytes)
+            .map_err(|_| reject_declared_cap(label, max_bytes))?;
     Ok(enclosed.to_string_lossy().replace('\\', "/"))
 }
 
@@ -1957,6 +1970,15 @@ pub fn import_plugin_package_gated(
 
 #[cfg(test)]
 mod tests {
+    // An unwrap panic mid-assertion also leaves no temp zip behind (panics
+    // unwind, so Drop still runs).
+    struct RemoveTempZip<'a>(&'a std::path::Path);
+    impl Drop for RemoveTempZip<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+
     // Round-37 review anti-drift pin: the CLI's error translation keys on
     // substrings of the rejection strings below (不安全路径 / symlink /
     // 伪造头部 / 解压+上限). Rewording any of them silently reverts the
@@ -1970,6 +1992,259 @@ mod tests {
         ("forged header / zip bomb", &["伪造头部", "解压"]),
         ("extraction cap", &["解压", "上限"]),
     ];
+
+    /// Equivalence pin for the reuse of the foundation's installation safety
+    /// primitive: the old inline "saturating accumulation + reject only on
+    /// strictly greater" size gate vs
+    /// `deepseek_tui::skills::install::add_entry_size` (`checked_add`,
+    /// returns an error on overflow), including the `== max` accept boundary
+    /// and the u64 overflow boundary. The delegated implementation's error
+    /// path no longer writes the new accumulated value back into
+    /// `declared_total` (the old implementation wrote back first, then
+    /// returned Err) — the error aborts the import outright and the
+    /// accumulated value is thereby discarded, so there is no observable
+    /// difference.
+    ///
+    /// This pins the engine semantics, not the production wiring: the wiring
+    /// is constrained by the single compile-time production call site
+    /// (`checked_zip_entry_path`); silently changing that call site back to
+    /// inline arithmetic does not turn this pin red — only engine-side
+    /// semantic drift does. The two drift kinds have separate homes; do not
+    /// confuse them.
+    #[test]
+    fn forkguard_declared_size_cap_delegates_to_engine_add_entry_size() {
+        let max_bytes: u64 = 1000;
+        let cases = [
+            (0, 0),
+            (0, 100),
+            (100, 50),
+            (950, 50),
+            (950, 51),
+            (999, 1),
+            (1000, 1),
+            (1000, 0),
+            (u64::MAX, 0),
+            (u64::MAX, 1),
+            (u64::MAX - 1, 1),
+            (u64::MAX - 1, 2),
+        ];
+        for (total, added) in cases {
+            let old = {
+                let t = total.saturating_add(added);
+                if t > max_bytes { Err("over") } else { Ok(t) }
+            };
+            let new = deepseek_tui::skills::install::add_entry_size(total, added, max_bytes)
+                .map_err(|_| "over");
+            assert_eq!(new, old, "add_entry_size({total}, {added}, {max_bytes})");
+        }
+    }
+
+    /// Traversal-facet equivalence pin: `checked_zip_entry_path`'s traversal
+    /// verdict keeps the zip crate's `enclosed_name` sanitizer. Its
+    /// normalized output feeds downstream layout logic such as `skill_md_rank`
+    /// (`./SKILL.md` is normalized to `SKILL.md` before it participates in
+    /// ranking), and the "sanitize and accept" semantics for a root prefix and
+    /// a mid-path `..` are also part of the existing accepted surface. The
+    /// current public foundation's `is_safe_path` is still `pub(crate)` and
+    /// the parent repo does not consume that private facet; this pin verifies
+    /// the sanitizer's and the production gate's real verdicts directly,
+    /// preventing later unintentional replacement of the path verdicts.
+    #[test]
+    fn forkguard_zip_gate_keeps_zip_sanitizer_verdicts() {
+        // Executable pin on a real zip: pin the registered sanitizer
+        // semantics (depth-0 prefix stripping accepted, `./`/mid-path `..`
+        // collapsed, leading-`..` escape rejected, Windows drive-prefix
+        // stripping — zip 8.x resolves entry names via Utf8WindowsPath on
+        // every platform, so `C:/x` is accepted on Unix as well) directly
+        // against `enclosed_name`'s real verdicts. If a zip crate upgrade
+        // changes any of these (for example depth-0 prefix stripping flips
+        // from stripping to rejection), this turns red first and the
+        // registration is updated with it.
+        let zip_path = std::env::temp_dir().join(format!(
+            "pinvu-sanitizer-verdicts-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        let _temp_guard = RemoveTempZip(&zip_path);
+        let entries = [
+            ("../x", None::<&str>),
+            ("/abs/x", Some("abs/x")),
+            ("./b", Some("b")),
+            ("a/../b", Some("b")),
+            ("C:/x", Some("x")),
+            ("ok.txt", Some("ok.txt")),
+        ];
+        // The sanitizer's raw output is a `PathBuf` assembled via
+        // `PathBuf::push`, so its string form uses the platform separator
+        // (`\` on Windows) regardless of the zip entry's own separators — the
+        // verdict comparison is therefore component-based, never a
+        // slash-only string equality. The production-gate comparison below
+        // stays slash-specific: `checked_zip_entry_path` normalizes its
+        // application result to `/` before anything downstream sees it.
+        let verdicts: Vec<Option<Vec<String>>> = {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, _) in entries {
+                zw.start_file(name, opts).unwrap();
+                use std::io::Write;
+                zw.write_all(b"x").unwrap();
+            }
+            zw.add_symlink("link.txt", "/etc/ssh/ssh_config", opts)
+                .unwrap();
+            zw.finish().unwrap();
+            let mut archive =
+                zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+            (0..archive.len())
+                .map(|i| {
+                    archive.by_index(i).unwrap().enclosed_name().map(|p| {
+                        p.components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect()
+                    })
+                })
+                .collect()
+        };
+        for ((name, expected), actual) in entries
+            .iter()
+            .chain(std::iter::once(&("link.txt", Some("link.txt"))))
+            .zip(verdicts.iter())
+        {
+            let expected = expected.map(|e| e.split('/').map(str::to_string).collect::<Vec<_>>());
+            assert_eq!(
+                actual, &expected,
+                "enclosed_name verdict for {name:?} does not match the registered \
+                 sanitizer semantics"
+            );
+        }
+
+        // Production-gate wiring executable pin: the same entries must
+        // produce the same verdicts through the production gate — if
+        // `checked_zip_entry_path` were swapped for the foundation's
+        // reject-only predicate, `/abs/x`, `./b`, `a/../b`, `C:/x` would
+        // flip from accepted to rejected and this loop would go red first
+        // (it doubles as the gate-level Ok assertion of the registered
+        // differences).
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        let mut gate_total = 0u64;
+        for (name, expected) in entries.iter() {
+            let mut entry = archive.by_name(name).unwrap();
+            match checked_zip_entry_path(&mut entry, &mut gate_total, u64::MAX, "verdicts") {
+                Ok(normalized) => {
+                    let want = expected
+                        .expect("accepted entry should have the registered sanitized output");
+                    assert_eq!(
+                        normalized, want,
+                        "production gate's sanitized output for {name:?} does not match \
+                         the registered sanitizer semantics"
+                    );
+                }
+                Err(err) => {
+                    assert!(
+                        expected.is_none(),
+                        "accepted entry {name:?} should not be rejected by the production \
+                         gate: {err}"
+                    );
+                    assert_eq!(
+                        err, REJECT_TRAVERSAL,
+                        "traversal entry must be rejected with the traversal reason"
+                    );
+                }
+            }
+        }
+
+        // symlink facet made executable: an entry whose unix_mode file-type
+        // bits say symlink is rejected by the production gate (the zip facet
+        // of the foundation's `entry_type_is_link`). The link entry's own
+        // name passes `enclosed_name` (previous loop), so the rejection must
+        // come from the symlink check.
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        let mut link = archive.by_name("link.txt").unwrap();
+        assert!(
+            link.enclosed_name().is_some(),
+            "the link name itself does not trigger the traversal rejection"
+        );
+        let mut total = 0u64;
+        let err = checked_zip_entry_path(&mut link, &mut total, u64::MAX, "link")
+            .expect_err("the symlink entry must be rejected by the production gate");
+        assert_eq!(err, REJECT_SYMLINK);
+    }
+
+    /// Executable pin for the production gate enforcing the declared size
+    /// cap: whether `checked_zip_entry_path` internally delegates to
+    /// `add_entry_size` or uses the old inline implementation, the cap
+    /// enforcement itself must not be removed — the equivalence test (above)
+    /// pins the engine semantics, this pin pins the production wiring. When
+    /// three entries' declared sizes accumulate past `max_bytes`, the third
+    /// must be rejected, with the first two still accepted and the total
+    /// accumulated correctly.
+    #[test]
+    fn forkguard_zip_gate_enforces_declared_size_cap() {
+        let zip_path = std::env::temp_dir().join(format!(
+            "pinvu-declared-cap-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        let _temp_guard = RemoveTempZip(&zip_path);
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+                zw.start_file(name, opts).unwrap();
+                use std::io::Write;
+                let payload: &[u8] = if name == "d.txt" {
+                    &[b'x'; 200]
+                } else {
+                    &[b'x'; 400]
+                };
+                zw.write_all(payload).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        let mut total = 0u64;
+        let max_bytes: u64 = 1000;
+        for name in ["a.txt", "b.txt"] {
+            let mut entry = archive.by_name(name).unwrap();
+            let path = checked_zip_entry_path(&mut entry, &mut total, max_bytes, name)
+                .unwrap_or_else(|e| {
+                    panic!("{name} should be accepted within {total}/{max_bytes}: {e}")
+                });
+            assert_eq!(path, name);
+        }
+        assert_eq!(
+            total, 800,
+            "the first two entries' declared sizes should have been accumulated"
+        );
+        // A rejected entry must not write the accumulated value back (the
+        // engine's `?` fires before the write-back).
+        let err = {
+            let mut entry = archive.by_name("c.txt").unwrap();
+            checked_zip_entry_path(&mut entry, &mut total, max_bytes, "c.txt")
+                .expect_err("exceeding the declared cap must be rejected")
+        };
+        assert_eq!(err, reject_declared_cap("c.txt", max_bytes));
+        assert_eq!(total, 800);
+        // Boundary facet: landing exactly at the cap (800 + 200 == 1000)
+        // must be accepted — the cap semantics reject only on strictly
+        // greater than, matching the engine's `add_entry_size` (the
+        // equivalence test pins the same boundary on the engine side; this
+        // pin pins it on the production gate).
+        {
+            let mut entry = archive.by_name("d.txt").unwrap();
+            let path = checked_zip_entry_path(&mut entry, &mut total, max_bytes, "d.txt")
+                .unwrap_or_else(|e| panic!("landing exactly at the cap should be accepted: {e}"));
+            assert_eq!(path, "d.txt");
+        }
+        assert_eq!(total, 1000);
+        let err = {
+            let mut entry = archive.by_name("e.txt").unwrap();
+            checked_zip_entry_path(&mut entry, &mut total, max_bytes, "e.txt")
+                .expect_err("exceeding the declared cap must be rejected")
+        };
+        assert_eq!(err, reject_declared_cap("e.txt", max_bytes));
+    }
 
     /// The literal rejection messages must keep carrying the substrings the
     /// CLI translator searches for. Asserts on the PRODUCTION constants
@@ -3559,10 +3834,17 @@ mod tests {
     }
 
     /// zip-slip regression: an entry whose name escapes the package root via
-    /// `../` (and one with an absolute path) must be rejected wholesale by the
-    /// pass1 `enclosed_name()` safety check — before any detection, extraction,
-    /// or disk writes. The guard existed since the unified pipeline landed;
-    /// this test pins it so refactors cannot silently drop the enforcement.
+    /// `../` must be rejected wholesale by the pass1 `enclosed_name()` safety
+    /// check — before any detection, extraction, or disk writes. (The
+    /// absolute-path entry documents, and this test relies on, the sanitizer's
+    /// registered normalize-and-accept semantics: at depth 0 the root prefix
+    /// is stripped so `/abs/evil.txt` would land inside the package root as
+    /// `abs/evil.txt` — it is NOT itself a rejection. The traversal entry is
+    /// written first, so pass1 aborts on it before the absolute entry is
+    /// even reached; the executable per-entry verdicts live in
+    /// `forkguard_zip_gate_keeps_zip_sanitizer_verdicts`.)
+    /// The guard existed since the unified pipeline landed; this test pins it
+    /// so refactors cannot silently drop the enforcement.
     #[test]
     fn import_rejects_zip_slip_traversal_entries() {
         use std::io::Write;

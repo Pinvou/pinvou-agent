@@ -2803,8 +2803,15 @@ mod tests {
         }
     }
 
-    /// 0.1.9 时代的 legacy 目录(wecomcli-msg/schedule)无论显示与否都要被清掉,
-    /// 防残留技能教已死的命令(`msg`/`schedule` 服务)。
+    /// The 0.1.9-era legacy dirs (wecomcli-msg/schedule) must be cleaned
+    /// regardless of visibility, so no residual skill keeps teaching dead
+    /// commands (`msg`/`schedule` services). round-32 review of PR #653
+    /// P2-1: only cache dirs "confirmed without an `.installed-from` marker"
+    /// are cleaned — a marked dir is registered content (an independent
+    /// upload) and an unreadable marker means classification unavailable;
+    /// both are left to the layout migration, otherwise on cycles whose
+    /// registration import failed the migration-deferred uploads at their
+    /// old location would be deleted by name.
     #[test]
     fn wecom_skill_gate_cleans_legacy_dirs() {
         crate::platform::test_support::with_temp_home(
@@ -2843,6 +2850,53 @@ mod tests {
                         "{d} 应被解包"
                     );
                 }
+
+                // round-32 P2-1: legacy-name dirs that are marked or whose
+                // marker cannot be read must not be cleaned by name
+                // (registered content / classification unavailable, left to
+                // the layout migration), regardless of gate visibility.
+                let marker = deepseek_tui::skills::install::INSTALLED_FROM_MARKER;
+                let marked = bundle.skills_dir.join("wecomcli-msg");
+                std::fs::create_dir_all(&marked).unwrap();
+                std::fs::write(marked.join("SKILL.md"), "user upload").unwrap();
+                std::fs::write(marked.join(marker), "upload:user.zip").unwrap();
+                let unreadable = bundle.skills_dir.join("wecomcli-schedule");
+                std::fs::create_dir_all(&unreadable).unwrap();
+                std::fs::write(unreadable.join("SKILL.md"), "user upload").unwrap();
+                std::fs::write(unreadable.join(marker), "upload:user2.zip").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(
+                        unreadable.join(marker),
+                        std::fs::Permissions::from_mode(0o000),
+                    )
+                    .unwrap();
+                }
+                bundle.apply_wecom_skills(false).unwrap();
+                assert!(
+                    marked.join("SKILL.md").is_file(),
+                    "a marked legacy-name upload must not be cleaned by name \
+                     (an independent upload left to the layout migration)"
+                );
+                #[cfg(unix)]
+                assert!(
+                    unreadable.join("SKILL.md").is_file(),
+                    "a legacy-name dir whose marker cannot be read \
+                     (classification unavailable) must not be cleaned by name"
+                );
+                bundle.apply_wecom_skills(true).unwrap();
+                assert!(
+                    marked.join("SKILL.md").is_file(),
+                    "the shown gate must likewise not clean a marked \
+                     legacy-name upload"
+                );
+                #[cfg(unix)]
+                assert!(
+                    unreadable.join("SKILL.md").is_file(),
+                    "the shown gate must likewise not clean a legacy-name dir \
+                     whose marker cannot be read"
+                );
             },
         );
     }

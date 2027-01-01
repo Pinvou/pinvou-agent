@@ -1,3 +1,4 @@
+// architecture-guard: allow-target-cfg -- the unix regression tests in this file (the round-32 review of PR #653 marker-classification fixtures: a 0o000 `.installed-from` must abort the one-shot import and make the flat migration and the unmarked-cache retirement leg preserve the dir fail-closed) need an unreadable-marker fixture; test-only inline cfg(unix)+PermissionsExt (same exemption precedent as store.rs / scope.rs / package_export.rs, review #455); a real read() probe guards against running as root, Windows is covered by link checks.
 //! 技能市场管理器 — 管理 skill(SKILL.md 目录)的安装/卸载/上传导入。
 //!
 //! 与 MCP 工具市场([`crate::features::marketplace`])刻意分开:MCP 工具是 server 进程(改
@@ -21,7 +22,10 @@
 //! 为何不复用底座 `skills::install`:那条通路对 monorepo / 带 plugin.json / 超
 //! 5MiB 的仓库一律拒装,且选路逻辑私有硬编码。此处只做"已知来源的精确落盘",
 //! zip pass-1 的路径穿越/symlink/大小安全闸与统一插件包导入共用
-//! `plugin_import::checked_zip_entry_path`(对齐底座 install.rs 的判断)。
+//! `plugin_import::checked_zip_entry_path` (the size cap now delegates to
+//! the foundation's `skills::install::add_entry_size`; the traversal/symlink
+//! verdicts keep the zip crate sanitizer and the unix-mode facet; see the
+//! equivalence pins registered in plugin_import).
 
 use std::path::{Path, PathBuf};
 
@@ -35,8 +39,13 @@ use crate::platform::paths;
 static MARKETPLACE_DIR: Dir<'static> =
     include_dir!("$CARGO_MANIFEST_DIR/resources/common/skill-marketplace");
 
-/// 安装来源标记文件名。卸载时校验它存在,避免误删内置/手放的 skill。
-const INSTALLED_FROM_MARKER: &str = ".installed-from";
+// Installed-from marker file name: reuses the foundation `skills::install`
+// public constant (embedder contract: reference it instead of restating the
+// literal, so a foundation rename/format change surfaces at compile time).
+// Legacy-layout migration/sweep logic uses it to recognize historical
+// marketplace skills; uninstall verifies it exists to avoid mistakenly
+// deleting builtin/manually placed skills.
+use deepseek_tui::skills::install::INSTALLED_FROM_MARKER;
 
 /// 底座每次启动会清掉的已下线 skill 名;安装时拒绝撞名,免得装了被清。
 pub(crate) const RETIRED_SKILL_NAMES: &[&str] = &[
@@ -1123,8 +1132,9 @@ impl SkillMarketplaceManager {
     /// Test-only scaffolding: imports a user-uploaded zip skill package
     /// (unpack, locate SKILL.md, safety-check, install under
     /// `bundles/<name>/skills/<name>`; the zip-entry guard is the shared
-    /// `plugin_import::checked_zip_entry_path`, aligned with the foundation
-    /// install.rs; returns the installed skill name from the frontmatter).
+    /// `plugin_import::checked_zip_entry_path`, whose size cap delegates to
+    /// the foundation's `skills::install::add_entry_size`; returns the
+    /// installed skill name from the frontmatter).
     /// The production zip channel is `plugin_import::import_plugin_package`
     /// behind the plugin-package commands; the legacy command surface this
     /// served was removed as dead code.
@@ -1154,7 +1164,8 @@ impl SkillMarketplaceManager {
 
         // pass1:逐 entry 安全校验 + 累计头部声明大小（真实解压字节由 pass2 兜底
         // 计量，声明可被伪造）+ 找最优 SKILL.md(定 skill_root)。安全闸与统一插件
-        // 包导入共用 `plugin_import::checked_zip_entry_path`（对齐底座 install.rs）。
+        // 包导入共用 `plugin_import::checked_zip_entry_path` (the size cap
+        // delegates to the foundation's `skills::install::add_entry_size`).
         let mut best: Option<(usize, String)> = None; // (rank, skill_root)
         let mut total: u64 = 0;
         for i in 0..archive.len() {
@@ -1527,17 +1538,107 @@ impl SkillMarketplaceManager {
         Ok(())
     }
 
+    /// Unified startup entry point for the skill layout reconciliation (the
+    /// single cross-feature call site in extraction's gate block; the
+    /// cyclic-reference ratchet motive: the two branches merged into one call
+    /// with the registration trust flag passed as a parameter).
+    /// `records_trusted` = whether this cycle's legacy registration import is
+    /// trustworthy: trusted → full migration
+    /// ([`Self::migrate_flat_skills_layout`]) + self-heal reconciliation
+    /// ([`Self::self_heal_skills`]); untrusted → registration-dependent moves
+    /// and sweeps stay deferred (round-31 review of PR #653) and only the
+    /// registration-independent "confirmed unmarked" cache retirement leg
+    /// runs (round-32 review of PR #653 P2-2,
+    /// [`Self::retire_unmarked_flat_cache_dirs`]; the self-heal report stays
+    /// empty — its orphan sweep / stale-record removal / builtin convergence
+    /// all read the registration).
+    pub fn reconcile_flat_skill_layout(
+        &self,
+        records_trusted: bool,
+        builtin_released: &[&str],
+    ) -> (SkillsMigrationReport, SkillSelfHealReport) {
+        if records_trusted {
+            let migration = self.migrate_flat_skills_layout();
+            let heal = self.self_heal_skills(builtin_released);
+            (migration, heal)
+        } else {
+            let retired = self.retire_unmarked_flat_cache_dirs();
+            (retired, SkillSelfHealReport::default())
+        }
+    }
+
+    /// Registration-independent retirement leg for cycles whose registration
+    /// import failed (round-32 review of PR #653 P2-2). The full migration's
+    /// ([`Self::migrate_flat_skills_layout`]) moves and fingerprint backfill
+    /// depend on the registration and stay deferred with
+    /// `legacy_registration_ok`; but retiring "confirmed unmarked" cache dirs
+    /// by name does not — when a disconnected connector's stale flat cache
+    /// stays in place, the read-path fallback (`find_skill_dir`) and session
+    /// skill composition (`skill_source_dirs` ends with the legacy flat dir)
+    /// keep feeding it into sessions and its instructions keep reaching
+    /// them. Only confirmed-unmarked dirs are deleted: marked dirs
+    /// (registered content) and dirs whose marker cannot be read
+    /// (classification unavailable) are preserved for the full migration
+    /// after registration recovers. Lock order matches the migration;
+    /// returns the report for startup-mark observation (`moved` and
+    /// `moved_connector_caches` stay empty).
+    pub fn retire_unmarked_flat_cache_dirs(&self) -> SkillsMigrationReport {
+        let _market_write_lock = match super::plugin_import::MarketplaceWriteLock::acquire() {
+            Ok(lock) => lock,
+            Err(e) => {
+                log::warn!(
+                    "[skill-marketplace] 创建市场写入锁失败，本轮无标记缓存退役跳过（下个启动周期重试）: {e}"
+                );
+                return SkillsMigrationReport::default();
+            }
+        };
+        let mut report = SkillsMigrationReport::default();
+        let Ok(rd) = std::fs::read_dir(&self.legacy_skills_dir) else {
+            return report;
+        };
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_safe_skill_name(&name) {
+                continue;
+            }
+            if !flat_cache_retirement_confirmed(&dir) {
+                continue;
+            }
+            let Some(reason) = unmarked_cache_retirement_reason(&name) else {
+                continue;
+            };
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                log::info!("[skill-marketplace] 退役无标记缓存目录（{reason}）: {name}");
+                report.removed_stale.push(name);
+            }
+        }
+        report
+    }
+
     /// 扁平技能布局（`bundle/skills/<name>/`）→ 按包聚合（`bundles/<pkg>/skills/
     /// <name>/`）的一次性迁移（§9.1），由启动路径（runtime_bundle ensure_extracted，
     /// import_legacy 之后）调用。幂等：旧位置不在即 no-op。
     ///
     /// - 市场技能（带 `.installed-from` 标记）→ 移动到所属包目录；预置技能迁移后
     ///   把目录指纹补写进既有 BundleStore 记录（update_available 的比对基准）；
-    /// - 企微 0.1.9 退役目录（msg/schedule，无标记）→ 删除而非搬移：搬进
-    ///   `bundles/wecom/skills/` 后门控的 legacy 清理（只扫旧扁平目录）够不到，
-    ///   退役技能会永久残留并被物化进会话（五轮评审必修 3）；
-    /// - CLI companion（无标记，内置清单目录名）：连接器当前可见才移动；不可见 =
-    ///   断开后的残留，按门控语义删除（immutable 资源，重连重解包，无用户数据）；
+    /// - marker on disk but unreadable → classification unavailable, the
+    ///   whole dir is preserved this cycle with a warn (fail-closed, round-32
+    ///   review of PR #653 P2-1: treating the read failure as "unmarked"
+    ///   would delete registered content by name in the retirement branch,
+    ///   irrecoverably);
+    /// - wecom 0.1.9 retired dirs (msg/schedule, confirmed unmarked) →
+    ///   delete instead of moving: once moved into `bundles/wecom/skills/`
+    ///   the gate's legacy cleanup (which only scans the old flat dir) cannot
+    ///   reach them, so the retired skills would remain forever and be
+    ///   materialized into sessions (five-round review must-fix 3);
+    /// - CLI companion (confirmed unmarked, builtin manifest dir name): moved
+    ///   only while its connector is currently visible; invisible =
+    ///   post-disconnect residue, deleted per the gate semantics (immutable
+    ///   resource, re-extracted on reconnect, no user data);
     /// - other unmarked dirs (builtin-released skills like visual-design) →
     ///   untouched here; stale unmarked residue in `bundle/skills/` is
     ///   converged by self-heal step 4. `bundle/skills/` is not user storage —
@@ -1583,38 +1684,51 @@ impl SkillMarketplaceManager {
                 continue;
             }
             let target = self.migration_skill_dir(&name, &legacy_companions);
-            // Hardened open: boot-path read; a planted
-            // FIFO at the marker would otherwise block the migration.
-            // Refused (non-regular) reads empty → the same
-            // not-marked-for-preservation treatment as an absent marker.
-            let marker = crate::platform::filesystem::read_private_data_file(
-                &dir.join(INSTALLED_FROM_MARKER),
-            )
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+            // Hardened open: boot-path read; a planted FIFO at the marker would
+            // otherwise block the migration. Classification is fail-closed
+            // (round-32 review of PR #653 P2-1): a marker that exists but
+            // cannot be read leaves the dir untouched this cycle — treating
+            // the refusal as "unmarked" would retire registered uploads under
+            // a retired name (or a disconnected companion) irrecoverably.
+            let Some(marker) = read_flat_install_marker(&dir) else {
+                log::warn!(
+                    "[skill-marketplace] {} 的 .installed-from 读不出，分类不可用——本周期保留，下个启动周期重试",
+                    dir.display()
+                );
+                continue;
+            };
             if marker.is_empty() {
-                // 企微 0.1.9 退役目录（msg/schedule）：不搬移、直接删除——它们已
-                // 不在内置清单（cli_bundle_of_skill 反查不命中），且无论连接器
-                // 可见与否都已退役；门控的 legacy 清理只扫旧扁平目录，搬进新布局
-                // 会永久残留（五轮评审必修 3）。
-                if crate::platform::connector_skills::WECOM_LEGACY_SKILL_DIRS
-                    .contains(&name.as_str())
-                {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    report.removed_stale.push(name);
-                    continue;
-                }
-                if let Some(cli) = super::bundle::cli_bundle_of_skill(&name) {
-                    if crate::platform::connector_state::skills_visible_for(cli) {
-                        self.move_skill_dir(&dir, &name, &target, &mut report);
-                    } else {
+                match unmarked_cache_retirement_reason(&name) {
+                    // wecom 0.1.9 retired names (msg/schedule) and
+                    // disconnected connectors' companion caches: no move,
+                    // delete in place (immutable resource, re-extracted on
+                    // reconnect, no user data; retired names moved into the
+                    // new layout are unreachable by the gate's legacy cleanup
+                    // and would stay forever — five-round review must-fix 3).
+                    Some(reason) => {
                         let _ = std::fs::remove_dir_all(&dir);
+                        log::info!(
+                            "[skill-marketplace] 迁移退役无标记缓存目录（{reason}）: {name}"
+                        );
                         report.removed_stale.push(name);
                     }
-                } else {
-                    // 无标记且非 CLI companion（如内置释放技能 visual-design）→
-                    // 原地保留（读路径 find_skill_dir 回退；自愈第 4 步收敛残旧）。
+                    None => {
+                        // Unmarked CLI companion cache: reached here only while
+                        // the connector is visible (invisible = post-disconnect
+                        // residue, deleted above per the gate semantics). A
+                        // successful move is recorded in moved_connector_caches
+                        // so the gate consumer forces a refresh on this boot
+                        // (round-37 review of PR #653 P2).
+                        if let Some(cli) = super::bundle::cli_bundle_of_skill(&name)
+                            && self.move_skill_dir(&dir, &name, &target, &mut report)
+                        {
+                            report.moved_connector_caches.push(cli.to_string());
+                        }
+                        // Unmarked and not a CLI companion (e.g. the
+                        // builtin-released skill visual-design) → kept in place
+                        // (read-path find_skill_dir fallback; self-heal step 4
+                        // converges stale residue).
+                    }
                 }
                 continue;
             }
@@ -1709,6 +1823,47 @@ impl SkillMarketplaceManager {
     }
 }
 
+/// Classifies a flat-layout skill dir's `.installed-from` marker (hardened
+/// boot-path read, round-32 review of PR #653 P2-1/P2-2). Returns
+/// `Some(marker)` = classification trustworthy (empty string = confirmed
+/// unmarked cache dir, non-empty = registered content); `None` =
+/// classification unavailable (marker on disk but unreadable: permissions /
+/// FIFO and other non-NotFound failures) — the caller must preserve the dir
+/// and retry on a later startup cycle; retirement/move decisions run only on
+/// trustworthy classifications.
+pub(crate) fn read_flat_install_marker(dir: &Path) -> Option<String> {
+    match crate::platform::filesystem::read_private_data_file(&dir.join(INSTALLED_FROM_MARKER)) {
+        Ok(content) => Some(content.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    }
+}
+
+/// Only "confirmed unmarked" cache dirs may be retired by name: marked dirs
+/// (registered content) and dirs whose marker cannot be read (classification
+/// unavailable) are always false — by-name cleanup targets only the caches a
+/// connector ships itself; registered content and classification-unreadable
+/// dirs are left to the layout migration (round-32 review of PR #653 P2-1).
+pub(crate) fn flat_cache_retirement_confirmed(dir: &Path) -> bool {
+    matches!(read_flat_install_marker(dir), Some(marker) if marker.is_empty())
+}
+
+/// By-name retirement verdict for confirmed-unmarked flat cache dirs
+/// (registration-independent): wecom 0.1.9 retired names are stale for good
+/// (no longer in the builtin manifest; the gate's legacy cleanup only scans
+/// the old flat dir); a CLI companion is stale per the gate semantics while
+/// its connector is currently invisible (immutable resource, re-extracted on
+/// reconnect, no user data). `Some(reason)` = should be deleted, for the log
+/// and the startup mark.
+fn unmarked_cache_retirement_reason(name: &str) -> Option<&'static str> {
+    if crate::platform::connector_skills::WECOM_LEGACY_SKILL_DIRS.contains(&name) {
+        return Some("retired 0.1.9 wecomcli skill");
+    }
+    super::bundle::cli_bundle_of_skill(name)
+        .filter(|cli| !crate::platform::connector_state::skills_visible_for(cli))
+        .map(|_| "disconnected CLI companion cache")
+}
+
 /// Per-skill installation probe for
 /// `SkillMarketplaceManager::installed_skill_ids_strict`: candidate dirs in the
 /// same order as `find_skill_dir` (claimed dir → straggler copies → legacy flat
@@ -1799,6 +1954,20 @@ pub struct SkillsMigrationReport {
     pub moved: Vec<String>,
     /// 连接器不可见而按门控语义删除的 CLI companion 残留
     pub removed_stale: Vec<String>,
+    /// CLI connector ids whose flat caches this boot actually moved (round-37
+    /// review of PR #653 P2). Only moves of an unmarked companion whose
+    /// connector was visible at the time count — a disconnected connector's
+    /// cache is retired per the gate semantics (`removed_stale`), and
+    /// registered content is moved by owner but is not a connector cache, so
+    /// neither appears here. The consumer (runtime_bundle gates) uses this to
+    /// force a connector-gate refresh on the boot where the move completed:
+    /// the old flat bytes moved into the package dir are pre-upgrade content,
+    /// and if that boot skips the gates (version already stamped, the pending
+    /// refresh latch already consumed on the registration-recovery boot), the
+    /// package dir keeps serving the old bytes forever in fully-materialized
+    /// form — headless starts have no first-screen probe to correct the
+    /// gates.
+    pub moved_connector_caches: Vec<String>,
 }
 
 /// 自愈对账报告（启动标记/日志观测用），见
@@ -2901,6 +3070,18 @@ mod tests {
     use crate::features::marketplace::mcp_catalog;
     use crate::platform::test_support::with_temp_home;
 
+    /// The marker constant now references the foundation `skills::install`
+    /// public constant; this pin anchors the on-disk historical format (the
+    /// legacy-layout `.installed-from` plaintext spec) to the foundation
+    /// constant's current value — a foundation value change turns this red,
+    /// while a foundation rename is exposed at compile time by the `use`
+    /// import (a rename needs no separate assertion; an aliased comparison
+    /// would be a tautology).
+    #[test]
+    fn forkguard_installed_from_marker_delegates_to_engine_constant() {
+        assert_eq!(INSTALLED_FROM_MARKER, ".installed-from");
+    }
+
     /// `extract_embedded_subdir` 的 Python 编译缓存排除与 runtime_bundle 的
     /// `extract_dir` 同规则:仓库内跑技能脚本产生的 `__pycache__/`/`*.pyc`
     /// 会被 include_dir! 内嵌,不得在用户安装预置技能时物化到运行时目录。
@@ -3237,6 +3418,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// round-32 review of PR #653 P2-1: when the marker cannot be read
+    /// (classification unavailable) the migration must preserve the dir —
+    /// treating the read failure fail-open as "unmarked" would delete
+    /// registered content by name in the retirement branch (irrecoverable).
+    /// wecomcli-msg with a 0o000 marker (retired name + an `upload:` marker)
+    /// is kept as-is and enters no migration branch.
+    #[cfg(unix)]
+    #[test]
+    fn flat_migration_preserves_dir_with_unreadable_marker() {
+        use std::os::unix::fs::PermissionsExt;
+        with_temp_home("pinvou3-flat-migration-unreadable-marker", || {
+            let mgr = SkillMarketplaceManager::new();
+            let dir = mgr.legacy_skills_dir.join("wecomcli-msg");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                "---\nname: wecomcli-msg\n---\nuser content",
+            )
+            .unwrap();
+            let marker = dir.join(INSTALLED_FROM_MARKER);
+            std::fs::write(&marker, "upload:user.zip").unwrap();
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if !crate::platform::test_support::file_unreadable_or_skip(
+                &marker,
+                "flat_migration_preserves_dir_with_unreadable_marker",
+            ) {
+                return;
+            }
+            let report = mgr.migrate_flat_skills_layout();
+            assert!(
+                dir.join("SKILL.md").is_file(),
+                "a classification-unavailable dir must be preserved (skipped \
+                 this cycle, retried after registration recovers), never \
+                 deleted under a retired name"
+            );
+            assert!(
+                report.moved.is_empty() && report.removed_stale.is_empty(),
+                "a classification-unavailable dir must enter no migration \
+                 branch: {report:?}"
+            );
+        });
+    }
+
+    /// round-32 review of PR #653 P2-2: the retirement leg available on
+    /// registration-import-failed cycles only touches cache dirs that are
+    /// "confirmed unmarked + confirmed stale" — a disconnected connector's
+    /// unmarked companion is deleted (otherwise the read-path fallback and
+    /// session skill composition keep reaching sessions), a connected
+    /// companion is kept (its move follows registration recovery), and
+    /// marked / non-companion dirs are all preserved.
+    #[test]
+    fn retire_unmarked_flat_cache_only_touches_confirmed_unmarked_stale() {
+        with_temp_home("pinvou3-retire-unmarked-flat-cache", || {
+            // feishu disconnected (the feishu_disabled marker is on disk),
+            // dingtalk connected (no marker).
+            std::fs::write(
+                crate::platform::paths::pinvou3_home().join("feishu_disabled"),
+                b"",
+            )
+            .unwrap();
+            let mgr = SkillMarketplaceManager::new();
+            let legacy = &mgr.legacy_skills_dir;
+            let seed = |name: &str, marker: Option<&str>| {
+                let dir = legacy.join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\n---\nx")).unwrap();
+                if let Some(m) = marker {
+                    std::fs::write(dir.join(INSTALLED_FROM_MARKER), m).unwrap();
+                }
+                dir
+            };
+            let disconnected = seed("lark-shared", None); // unmarked + disconnected → delete
+            let connected = seed("dws", None); // unmarked + connected → keep
+            let non_companion = seed("visual-design", None); // unmarked + non-companion → keep
+            let marked = seed("wecomcli-msg", Some("upload:user.zip")); // marked → keep
+            let retired_name = seed("wecomcli-schedule", None); // unmarked retired name → delete
+            let report = mgr.retire_unmarked_flat_cache_dirs();
+            assert!(
+                !disconnected.exists(),
+                "a disconnected connector's unmarked cache must be retired \
+                 (registration-independent), otherwise it still reaches sessions"
+            );
+            assert!(
+                !retired_name.exists(),
+                "an unmarked retired-name cache must be retired"
+            );
+            assert!(
+                connected.join("SKILL.md").is_file(),
+                "a connected companion must not be retired (its move is \
+                 registration-dependent and follows the recovery cycle)"
+            );
+            assert!(
+                non_companion.join("SKILL.md").is_file(),
+                "an unmarked non-companion dir must not be retired"
+            );
+            assert!(
+                marked.join("SKILL.md").is_file(),
+                "marked registered content must not be retired (left for the \
+                 full migration to move)"
+            );
+            assert!(
+                report.moved.is_empty(),
+                "the retirement leg performs no moves: {report:?}"
+            );
+            let mut stale = report.removed_stale.clone();
+            stale.sort();
+            assert_eq!(
+                stale,
+                vec!["lark-shared".to_string(), "wecomcli-schedule".to_string()],
+                "the retirement report contains only confirmed-unmarked stale dirs"
+            );
+        });
     }
 
     /// 预置 government-writing 从嵌入资源落盘（按包聚合布局）→ list 反映

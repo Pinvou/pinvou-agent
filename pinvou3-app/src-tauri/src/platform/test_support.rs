@@ -325,6 +325,29 @@ pub(crate) fn dir_read_only_or_skip(dir: &std::path::Path, test: &str) -> bool {
     true
 }
 
+/// [`file_unreadable_or_skip`] for a write-denied but readable file: chmod
+/// 0444 and probe by opening for write (no truncate — the caller's content
+/// must survive). Reads keep working, so content assertions still run; a
+/// write through this mode fails with EACCES for unprivileged users. On
+/// `false` the fixture was ineffective (root) — restored to 644 and skipped
+/// loudly.
+#[cfg(all(test, unix))]
+pub(crate) fn file_write_denied_or_skip(file: &std::path::Path, test: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o444));
+    // Root is not constrained by 0444: with the file still writable the
+    // denied-write branch would never run — restore and skip loudly.
+    let probe = std::fs::OpenOptions::new().write(true).open(file);
+    if probe.is_ok() {
+        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644));
+        eprintln!(
+            "ROOT-SKIP[{test}]: running as root - the write-denied-file fixture stays writable; NOT exercised"
+        );
+        return false;
+    }
+    true
+}
+
 /// POSIX mode bits of `path`, or `None` where the platform has none.
 ///
 /// Permission assertions belong to the platform layer: a feature test that
