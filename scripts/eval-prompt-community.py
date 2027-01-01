@@ -575,8 +575,13 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         # 显式落账（N7/N9 复审收敛）。checks 携带显式
                         # completed=False：满足下游读取端「每个 runner 形态都
                         # 记录 completed」的契约（round-2 评审 P2-2），一个撕
-                        # 裂快照只降级本行回执，不再让整份运行的汇总/裁决/校
-                        # 准被拒绝；passed 仍经 all(checks) 恒为 False。
+                        # 裂快照只降级本行回执。三个下游消费端要如实区分：
+                        # 汇总与裁决放行 contained 行，不再因它拒绝整份运行；
+                        # 校准端不同——仅当标注的 progress_calibration_text
+                        # 为空时放行（此时无需重标定），非空文本会走到
+                        # _frozen_check 的逐场景冻结值查找，按设计响亮中止
+                        # （点名缺失检查），不为缺冻结值的行伪造重标定。
+                        # passed 仍经 all(checks) 恒为 False。
                         # report/blocks/events/return_code 保留本回合已算出
                         # 的值（既有 grade 收容行为不变）；尚未赋值时按
                         # host_error 兜底，绝不沿用上一回合的残值。
