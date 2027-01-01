@@ -1489,7 +1489,13 @@ export async function resolveNativeHydrationSnapshot(lane, laneEpochAtReadStart,
  * through the same bounded chain instead of being swallowed. A lane never
  * overlaps ITS OWN recovery reloads; once lane.hydrated becomes true (or the
  * lane is no longer active/owned), its timers and chat:done triggers become
- * no-ops.
+ * no-ops; and a chat:done arriving while THIS lane's reload is still in
+ * flight is never dropped — one completion is retained per activation and
+ * the reload's settlement retries it (fresh budget, immediate reload) while
+ * the lane is still cold (round-42 review P2: the in-flight reload is
+ * frequently the very loadSession whose post-settlement awaits deliver the
+ * completion, so dropping it there used to leave a cold lane with the whole
+ * budget spent and no timer, and sending stayed disabled).
  * @param {(sessionId: string) => Promise<unknown>} reload - Guarded session reload (e.g. guardedReload).
  * @param {object} options - Ownership predicate and optional timer/delay overrides for tests.
  * @param {(sessionId: string, lane: object) => boolean} options.isActive - Whether lane is still the mounted active lane for sessionId.
@@ -1524,7 +1530,14 @@ export function createNativeColdHydrationRecovery(reload, {
   const chainFor = (lane) => {
     let chain = laneChains.get(lane);
     if (!chain) {
-      chain = { step: 0, timer: null, generation: 0, inFlight: false, flightSeq: 0 };
+      chain = {
+        step: 0,
+        timer: null,
+        generation: 0,
+        inFlight: false,
+        flightSeq: 0,
+        pendingDone: false,
+      };
       laneChains.set(lane, chain);
     }
     return chain;
@@ -1575,6 +1588,10 @@ export function createNativeColdHydrationRecovery(reload, {
       // every settled outcome, before the settle arm below runs.
       .finally(() => { if (chain.flightSeq === flight) chain.inFlight = false; })
       .then(() => {
+        if (!(lane && !lane.hydrated && isActive(sessionId, lane)
+          && chain.flightSeq === flight)) {
+          return;
+        }
         // A rejected reload (PR #940 round-6 review P2: the second
         // load_session issued from a chat:done trigger while the initial
         // hydration read is still awaiting its timeline) used to be swallowed
@@ -1583,9 +1600,25 @@ export function createNativeColdHydrationRecovery(reload, {
         // could not send. Settle a failed attempt through the same bounded
         // chain as a settled hydration: retry while the lane is still the
         // active mounted owner, stop once hydrated or exhausted.
-        if (rejected && lane && !lane.hydrated && isActive(sessionId, lane)
-          && chain.flightSeq === flight) {
+        if (rejected) {
           settleAndArm(sessionId, lane);
+        }
+        // PR #940 round-42 review P2: a chat:done delivered DURING the
+        // in-flight reload is retained (onChatDone below), never dropped.
+        // The retained completion fires exactly once here, after settlement,
+        // when the lane is still cold: a completion is a fresh event
+        // trigger, so it restarts the bounded budget (the same step reset a
+        // non-coalesced onChatDone would have applied) and reloads
+        // immediately. The in-flight reload itself is the very loadSession
+        // whose post-settlement awaits (pending inputs, approvals,
+        // controls) deliver the completion, so without this retention the
+        // dropped done left a cold lane with the whole budget spent and no
+        // timer — sending stayed disabled until some unrelated event.
+        if (chain.pendingDone) {
+          chain.pendingDone = false;
+          chain.step = 0;
+          clearLaneTimer(lane);
+          runReload(sessionId, lane);
         }
       });
   };
@@ -1632,6 +1665,10 @@ export function createNativeColdHydrationRecovery(reload, {
       clearLaneTimer(lane);
       chain.flightSeq += 1;
       chain.inFlight = false;
+      // Retention belongs to ONE activation like the rest of the chain: a
+      // completion retained by the previous activation must not reload
+      // behind the fresh initial read (round-42 review P2).
+      chain.pendingDone = false;
     },
     // Call on native chat:done after applyNativeChatEvent has processed it.
     onChatDone(sessionId, lane) {
@@ -1646,10 +1683,23 @@ export function createNativeColdHydrationRecovery(reload, {
         clearLaneTimer(lane);
         return;
       }
+      if (!isActive(sessionId, lane)) return;
       // The in-flight gate is per lane (round-31 review P2): another lane's
       // pending recovery reload must not suppress this lane's chat:done
-      // recovery.
-      if (!isActive(sessionId, lane) || chain.inFlight) return;
+      // recovery. PR #940 round-42 review P2: a completion arriving while
+      // THIS lane's reload is in flight used to be dropped here — the
+      // in-flight reload is frequently the very loadSession whose
+      // post-settlement awaits (pending inputs, approvals, controls) deliver
+      // the completion, so after the third delayed retry the budget was
+      // spent, the drop left no timer and no further trigger, and a cold
+      // lane could not send. Retain ONE completion for the current
+      // activation; the reload's settlement retries it while the lane is
+      // still cold (the load's own settle has already reported and cannot
+      // see it).
+      if (chain.inFlight) {
+        chain.pendingDone = true;
+        return;
+      }
       chain.step = 0;
       clearLaneTimer(lane);
       runReload(sessionId, lane);
@@ -1658,6 +1708,7 @@ export function createNativeColdHydrationRecovery(reload, {
       for (const chain of laneChains.values()) {
         chain.step = 0;
         chain.generation += 1;
+        chain.pendingDone = false;
         if (chain.timer === null) continue;
         cancelTimer(chain.timer);
         chain.timer = null;

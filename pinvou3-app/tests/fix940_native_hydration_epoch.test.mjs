@@ -344,6 +344,14 @@ try {
       savedOnDisk: FRESH_CONSISTENT_SAVED,
       firstReadChurn: false,
       rereadChurn: false,
+      // When set, the reread IPC rejects (CodexAcpView's onRereadFailure path:
+      // hydration is skipped for warm and cold lanes alike).
+      rereadFailure: false,
+      // When set, runLoadSession awaits this promise AFTER onHydrationSettled
+      // (CodexAcpView.jsx reports settlement before awaiting the restored
+      // pending inputs, approvals and controls — a completion delivered during
+      // those awaits still races the in-flight reload).
+      holdAfterSettle: null,
       loadCalls: 0,
       rereadCalls: 0,
     };
@@ -365,6 +373,7 @@ try {
       const hydration = await resolveNativeHydrationSnapshot(lane, laneEpoch, loaded, {
         reread: async () => {
           state.rereadCalls += 1;
+          if (state.rereadFailure) throw new Error(`load_session reread failed #${state.rereadCalls}`);
           if (state.rereadChurn) bumpTurnBoundary(`reread-churn-${state.rereadCalls}`);
           return structuredClone(STALE_PRETURN_REREAD);
         },
@@ -378,6 +387,7 @@ try {
           : lane.timeline);
       }
       recovery.onHydrationSettled(SESSION_ID, lane);
+      if (state.holdAfterSettle) await state.holdAfterSettle;
       return hydration;
     };
 
@@ -492,6 +502,72 @@ try {
     assert.equal(lane2.hydrated, false);
     harness2.recovery.cancel();
     assert.equal(harness2.timers.count, 0);
+  });
+
+  // PR #940 round-42 review P2: the third delayed retry's reload is the very
+  // loadSession whose post-settlement awaits (CodexAcpView.jsx:2270–2303,
+  // pending inputs / approvals / controls) deliver the final chat:done of a
+  // turn. When that retry's reread fails, hydration is skipped, the settle
+  // finds the whole three-step budget spent, and the completion delivered
+  // during the awaits used to be dropped by onChatDone's in-flight gate —
+  // after settlement the flag cleared with no retry armed (only rejected
+  // reloads re-armed), so the cold lane never hydrated and sending stayed
+  // disabled without any further event and without switching sessions. One
+  // completion must be retained for the current activation and retried after
+  // settlement while the lane is still cold. Pinned red: the drop left
+  // lane.hydrated false forever.
+  await test('round-42: a completion delivered during the spent third retry awaits is retained and retried after settlement', async () => {
+    const lane = createNativeLane();
+    const harness = createSelfHealHarness(lane);
+    harness.state.firstReadChurn = true;
+    harness.state.rereadChurn = true;
+
+    // Initial cold load churns on the first read and all three rereads: skip,
+    // and the bounded chain arms its first delayed retry.
+    await harness.guardedReload(SESSION_ID);
+    await flushMicrotasks();
+    assert.equal(lane.hydrated, false);
+    assert.deepEqual(harness.timers.delays(), [300]);
+
+    // Delayed retries one and two also skip under churn: the chain advances
+    // to 800ms and then 1500ms.
+    harness.timers.runNext();
+    for (let i = 0; i < 10 && harness.timers.delays()[0] !== 800; i += 1) await flushMicrotasks();
+    assert.deepEqual(harness.timers.delays(), [800]);
+    harness.timers.runNext();
+    for (let i = 0; i < 10 && harness.timers.delays()[0] !== 1500; i += 1) await flushMicrotasks();
+    assert.deepEqual(harness.timers.delays(), [1500]);
+
+    // Third delayed retry: the reread fails (skip), and the load holds after
+    // its settlement exactly where the view awaits pending inputs, approvals
+    // and controls.
+    harness.state.rereadFailure = true;
+    const gate = deferred();
+    harness.state.holdAfterSettle = gate.promise;
+    harness.timers.runNext();
+    await flushMicrotasks();
+    assert.equal(lane.hydrated, false, 'the failed reread must skip hydration');
+    assert.equal(harness.timers.count, 0, 'the three-step budget is spent');
+
+    // The turn completes DURING those post-settlement awaits — the reload is
+    // still in flight, so the completion used to be dropped here.
+    harness.fireChatDone();
+    await flushMicrotasks();
+
+    // The awaits finish and the load settles. The retained completion must
+    // retry after settlement while the lane is still cold; churn is over, so
+    // the retry hydrates the lane and sending re-enables.
+    harness.state.rereadFailure = false;
+    harness.state.firstReadChurn = false;
+    harness.state.rereadChurn = false;
+    gate.resolve();
+    for (let i = 0; i < 60 && !lane.hydrated; i += 1) await flushMicrotasks();
+    assert.equal(
+      lane.hydrated,
+      true,
+      'the retained completion must retry after settlement and heal the cold lane',
+    );
+    assert.equal(harness.timers.count, 0, 'no dangling recovery timer after the retry healed');
   });
 
   await test('recovery scheduler never overlaps its own reloads and cancel() neutralizes pending timers', async () => {
