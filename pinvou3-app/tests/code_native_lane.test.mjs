@@ -40,6 +40,7 @@ try {
     composeNativePlanMarkdown,
     createNativeLane,
     hydrateNativeLane,
+    loadNativeSessionLaneSnapshot,
     parseNativePlanSnapshot,
     projectNativeLane,
     removeLocalUserMessage,
@@ -1990,6 +1991,75 @@ try {
     applyNativeChatEvent(freshLane, 'chat:transient_error', { model_recovery: { operation_id: 'op5D-fresh', state: 'waiting', attempt: 1, max_attempts: 10, next_retry_at_ms: waitDeadline } }, { language: 'en' });
     assert.equal(freshLane.items.filter(item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly).length, 1,
       'control: a new lineage still creates its waiting card through the wired upsert');
+  }
+
+  // ── Round-12 lane C1, reviewer P2-4: chat:tool_end's blocked-tool arm must
+  // not bump the lane epoch for state the liveness detector cannot see. A
+  // careful_blocked card is invisible to nativeLaneLiveStateActive, so a
+  // stray blocked tool_end (ghost id: no tool item, no question card) set
+  // liveChanged=true on an exactly-quiet cold lane and flipped the
+  // conservative pending-fetch-failure busyOption from null to false: the
+  // open persisted foreground wait was not materialized and the recovery
+  // notice silently vanished (the documented bump policy says bumps fire
+  // only for state the detector can see). The card push itself stays; only
+  // the epoch bump is gated on a detector-visible mutation (matched tool or
+  // question card).
+  {
+    const blockedToolEndLoad = fireBlocked => {
+      const lane = createNativeLane();
+      const timeline = [
+        { event: 'user_start', turn_id: 't1', timestamp: 1000 },
+        { event: 'assistant_done', turn_id: 't1', timestamp: 2000, status: 'Completed' },
+        { event: 'user_start', turn_id: 't2', timestamp: 3000 },
+        { event: 'model_recovery', turn_id: 't2', timestamp: 3100, model_recovery: { state: 'waiting', attempt: 1, max_attempts: 3 } },
+      ];
+      const saved = { messages: [
+        { role: 'user', content: [{ type: 'text', text: 'q1' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'a1' }] },
+        { role: 'user', content: [{ type: 'text', text: 'q2' }] },
+      ] };
+      let pendingCalls = 0;
+      const invoke = cmd => {
+        if (cmd === 'load_session') return Promise.resolve(saved);
+        if (cmd === 'get_session_timeline') return Promise.resolve(timeline);
+        if (cmd === 'get_pending_user_inputs') {
+          pendingCalls += 1;
+          if (pendingCalls === 1 && fireBlocked) {
+            applyNativeChatEvent(lane, 'chat:tool_end', {
+              id: 'r12-ghost-blocked-tool', name: 'shell',
+              metadata: { safety_level: 'dangerous', blocked: true },
+            }, { language: 'en' });
+          }
+          return Promise.reject(new Error('registry down'));
+        }
+        return Promise.resolve([]);
+      };
+      return loadNativeSessionLaneSnapshot({ lane, sessionId: 'r12-cold-blocked', language: 'en', invoke })
+        .then(result => ({
+          busy: result.lane.busy,
+          waits: result.lane.items.filter(item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly).length,
+          blockedCards: result.lane.items.filter(item => item.type === 'careful_blocked').length,
+        }));
+    };
+    assert.deepEqual(await blockedToolEndLoad(false), { busy: true, waits: 1, blockedCards: 0 },
+      'control: the cold reopen materializes the persisted foreground wait conservatively');
+    assert.deepEqual(await blockedToolEndLoad(true), { busy: true, waits: 1, blockedCards: 1 },
+      'a stray blocked tool_end inside the failed-pending window must not drop the persisted open wait');
+    // Unit guard on the bump gate itself: a blocked-only tool_end mutates
+    // nothing the detector counts, so it must not move the epoch, while the
+    // card still materializes; a tool_end that settles a matched running
+    // tool card keeps its bump (detector-visible state change).
+    const quietLane = createNativeLane();
+    const quietBefore = quietLane.eventEpoch;
+    applyNativeChatEvent(quietLane, 'chat:tool_end', { id: 'r12-ghost-blocked-tool', name: 'shell', metadata: { safety_level: 'dangerous', blocked: true } }, { language: 'en' });
+    assert.equal(quietLane.eventEpoch, quietBefore, 'a blocked-only tool_end must not move the liveness epoch');
+    assert.equal(quietLane.items.filter(item => item.type === 'careful_blocked').length, 1,
+      'the careful_blocked card itself still materializes on the blocked-only arm');
+    const toolLane = createNativeLane();
+    applyNativeChatEvent(toolLane, 'chat:tool_start', { id: 'r12-live-tool', name: 'shell', args: {} }, { language: 'en' });
+    const liveBefore = toolLane.eventEpoch;
+    applyNativeChatEvent(toolLane, 'chat:tool_end', { id: 'r12-live-tool', name: 'shell', output: 'ok', success: true, metadata: { safety_level: 'dangerous', blocked: true } }, { language: 'en' });
+    assert.equal(toolLane.eventEpoch, liveBefore + 1, 'a tool_end settling a detector-visible tool card still moves the epoch');
   }
 
   console.log('code_native_lane.test.mjs: all assertions passed');

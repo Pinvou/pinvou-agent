@@ -503,7 +503,9 @@ export function removeLocalUserMessage(lane, id) {
 //   chat:transient_error when a NEW visible waiting recovery card appears;
 // - never bumps (state-free for liveness — they must not indicate that the
 //   waited turn is live, and a bump on a quiet lane would drop the wait):
-//   bare/terminal chat:transient_error arms, chat:tool_gate_decision,
+//   bare/terminal chat:transient_error arms, the chat:tool_end
+//   blocked-tool-only arm (its careful_blocked card is invisible to
+//   nativeLaneLiveStateActive — round-11 P2-4), chat:tool_gate_decision,
 //   chat:guardrail_denied, chat:plan_snapshot (the planSnapshot store is not
 //   liveness evidence), the no-plan_id historical plan_ready card, the
 //   chat:user_message internal-envelope early return and echo-dedup arm,
@@ -682,6 +684,13 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       // Ghost-id tool_end on a quiet lane changes nothing observable — resolve
       // the mutation targets up front and bump only when one exists
       // (round-8 P2-1: the bare bump used to drop the persisted open wait).
+      // The blocked-tool arm is NOT a bump trigger (round-11 P2-4): the
+      // careful_blocked card it pushes is invisible to
+      // nativeLaneLiveStateActive, so a stray blocked tool_end (ghost id,
+      // no matched card) must not count as lane activity — its bump flipped
+      // the conservative pending-fetch-failure busy and dropped the open
+      // persisted foreground wait. Only the detector-counted mutations
+      // (settling an unresolved question card or a running tool card) bump.
       const isRequestGate = (meta?.name || p.name) === 'request_user_input';
       const requestCard = isRequestGate
         ? [...lane.items].reverse().find(item => (
@@ -693,7 +702,7 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       ));
       const md = p.metadata;
       const blocksTool = Boolean(md && md.safety_level === 'dangerous' && md.blocked);
-      if (requestCard || toolItem || blocksTool) bumpLaneEventEpoch(lane);
+      if (requestCard || toolItem) bumpLaneEventEpoch(lane);
       lane.thinking = lane.busy
         ? { active: true, startedAt: lane.thinking?.startedAt || Date.now(), phase: 'thinking', toolName: null }
         : null;
