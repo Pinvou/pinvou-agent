@@ -617,6 +617,20 @@ def audit(directory, unsandboxed_verifier=False):
             # tool-check path.
             expected_completed = (str(report.get("status", "")).lower() == "completed"
                                   and not report.get("timed_out") and not report.get("completed_after_deadline"))
+            # Community downgrade (round-r8 review P2-4, sealed): the writer
+            # persists the response report BEFORE grading and contains a
+            # grade() exception as checks = {"grade_contained": False,
+            # "completed": False} while the on-disk report still says status
+            # "completed". The contained downgrade is authoritative — the
+            # grader failed to complete that turn — so it forces
+            # expected_completed False instead of aborting the whole batch
+            # over a shape the PR's own writer produces. A completed=True
+            # receipt over the marker still contradicts (True != the forced
+            # False): the marker cannot launder a pass. checks values are
+            # validated booleans above, so `is False` reads present-False
+            # and not an absent key.
+            if raw_checks.get("grade_contained") is False:
+                expected_completed = False
             if raw_checks["completed"] != expected_completed:
                 raise ValueError(f"{receipt_file}:{number}: checks.completed contradicts response report "
                                  f"(status={report.get('status')!r})")

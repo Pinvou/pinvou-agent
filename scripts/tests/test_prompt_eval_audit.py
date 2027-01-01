@@ -1354,6 +1354,116 @@ class GradeContainedCatchTupleTests(unittest.TestCase):
                          "TypeError", "AttributeError"} <= caught, caught)
 
 
+class GradeContainedDowngradeAuditTests(unittest.TestCase):
+    """Verdict r8 P2-4 (sealed): the community runner writes the response
+    report BEFORE grading and contains a grade() exception as
+    checks = {"grade_contained": False, "completed": False}
+    (eval-prompt-community.py's grade_contained downgrade) while the
+    on-disk report still says status "completed". The completed-
+    contradiction predicate read that writer shape as a contradiction and
+    aborted the whole batch (exit 1, zero rows emitted; mid-batch rows
+    lost earlier output). The contained downgrade is authoritative — the
+    grader failed to complete that turn — so grade_contained=False forces
+    expected_completed False before the compare; a completed=True receipt
+    over the marker still contradicts (True != forced False), so the
+    downgrade marker cannot launder a pass."""
+
+    @staticmethod
+    def _write_run(root, rows):
+        (root / "results.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                            encoding="utf-8")
+
+    @staticmethod
+    def _downgrade_row(**overrides):
+        # Faithful writer shape: scenario json_output (a community
+        # EXTRA_CASES member whose audit floor is the universal two keys),
+        # the on-disk response written before grading, and the downgrade
+        # pair plus turn_trace_available as the whole checks dict.
+        row = {"model_id": "m1", "repetition": 0, "scenario": "json_output",
+               "turn": 0, "status": "completed", "passed": False,
+               "checks": {"grade_contained": False, "completed": False,
+                          "turn_trace_available": True},
+               "tool_calls": 0, "failed_tools": 0, "tool_names": [],
+               "usage": None, "model_requests": []}
+        row.update(overrides)
+        return row
+
+    @staticmethod
+    def _write_downgrade_trial(root, completed_on_disk=True):
+        trial = root / "m0-r0-json_output"
+        trial.mkdir(parents=True)
+        (trial / "case.json").write_text(json.dumps({"prompts": ["p0"]}),
+                                         encoding="utf-8")
+        # The writer persists the report before grading: status stays
+        # completed on disk even though grade() was contained.
+        report = {"status": "completed", "session_id": "s"} if completed_on_disk else {}
+        (trial / "response-0.json").write_text(json.dumps(report),
+                                               encoding="utf-8")
+        (trial / "home/sessions").mkdir(parents=True)
+        (trial / "home/sessions/s.json").write_text(json.dumps({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "p0"}]}]}),
+            encoding="utf-8")
+        return trial
+
+    def test_contained_downgrade_row_audits_through(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_downgrade_trial(root)
+            self._write_run(root, [self._downgrade_row()])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            row = json.loads(out.getvalue().strip())
+            self.assertTrue(row["checks"]["grade_contained"] is False)
+            self.assertFalse(row["checks"]["completed"])
+            self.assertFalse(row["passed"])
+
+    def test_completed_true_over_contained_downgrade_is_still_rejected(self):
+        # A carried flip of completed to True over the downgrade marker
+        # must not survive: the forced False contradicts True exactly like
+        # the un-forced shape does, so the guard cannot be laundered.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_downgrade_trial(root)
+            self._write_run(root, [self._downgrade_row(
+                checks={"grade_contained": False, "completed": True,
+                        "turn_trace_available": False})])
+            with self.assertRaisesRegex(
+                    ValueError,
+                    r"results\.jsonl:1: checks\.completed contradicts response report "
+                    r"\(status='completed'\)"):
+                audit.audit(root)
+
+    def test_clean_rows_are_unaffected_by_the_downgrade_forcing(self):
+        # Control: without the marker the compare keeps its semantics — a
+        # completed=True receipt over a completed report audits through,
+        # and the honest downgrade twin without the marker over the same
+        # on-disk report still contradicts.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_downgrade_trial(root)
+            row = self._downgrade_row()
+            del row["checks"]["grade_contained"]
+            row["checks"]["completed"] = True
+            row["passed"] = True
+            self._write_run(root, [row])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            self.assertTrue(json.loads(out.getvalue().strip())["passed"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_downgrade_trial(root)
+            row = self._downgrade_row()
+            del row["checks"]["grade_contained"]
+            self._write_run(root, [row])
+            with self.assertRaisesRegex(
+                    ValueError, r"checks\.completed contradicts response report"):
+                audit.audit(root)
+
+
 class SuiteModuleLazyResolutionTests(unittest.TestCase):
     """The audit must not import eval-prompt-suite at module level: the suite
     loads this file back as its event-audit support module (load_support), so
