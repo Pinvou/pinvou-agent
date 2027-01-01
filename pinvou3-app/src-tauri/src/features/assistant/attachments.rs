@@ -409,10 +409,13 @@ fn converted_ext(kind: &str) -> &'static str {
     }
 }
 
-/// 取 markdown 开头若干行做预览,返回 (预览, 总行数)。单行超过整个预览
-/// 字符预算时取该行的有界前缀——整行丢弃曾让「单条超长行」的转换产物得到
-/// 空预览:工具全无的轮次(定时任务创建引导轮,`restrictTools: true`)既
-/// 打不开落盘路径又看不到任何附件文本(round-33 review P2)。
+/// Take the first few lines of the markdown as a preview and return
+/// (preview, total line count). When a single line exceeds the whole preview
+/// character budget, take a bounded prefix of that line — dropping whole
+/// lines used to leave the converted output of a single extremely long line
+/// with an empty preview: on turns with no tools at all (the scheduled-task
+/// creation-guide turn, `restrictTools: true`) the agent can neither open
+/// the on-disk path nor see any attachment text (round-33 review P2).
 fn attachment_preview(md: &str) -> (String, usize) {
     let total_lines = md.lines().count();
     let mut preview = String::new();
@@ -708,9 +711,11 @@ fn push_attachment_header(out: &mut String, a: &crate::features::files::file_ing
 /// 图片拷进 workspace 后引导 LLM 调 image_analyze 读图(Qwen3.6 有视觉能力);
 /// 文本类附件按 token 预算分流:小→全量内联,大→落盘+路径+预览(见常量注释)。
 /// `reference_absolute` 见 `staged_reference`；普通对话与 scheduled 传 false。
-/// `restrict_tools=true` 的轮次（定时任务创建引导轮，bridge.js 发送
-/// `restrictTools: true` → 引擎当轮工具表为空）走 `TurnToolSurface::NoTools`：
-/// 落盘段不得引导 `read`/`bash`，预览不可用时给出可执行的尺寸拒绝。
+/// Turns with `restrict_tools=true` (the scheduled-task creation-guide turn;
+/// bridge.js sends `restrictTools: true`, so the engine's tool table is empty
+/// for the turn) take `TurnToolSurface::NoTools`: the on-disk section must
+/// not suggest `read`/`bash`, and an unavailable preview gets an actionable
+/// size refusal.
 /// `image_tools_allowed=false`(如 GAIA offline 策略禁 `image_analyze`)时,图片段
 /// 改为如实告知无法读图,不得引导模型调用不存在的工具。
 fn build_message_with_attachments_in_dir_with_access(
@@ -793,10 +798,12 @@ fn build_message_with_attachments_in_dir_with_access(
     out
 }
 
-/// 普通对话/scheduled/agentic 附件入口。`restrict_tools=true`（定时任务创建
-/// 引导轮：bridge.js 携带 `restrictTools: true`，bridge 把当轮工具表清空）
-/// 走零工具面：落盘段不再引导 `read`/`bash`，预览为空时给出可执行的尺寸
-/// 拒绝（round-33 review P2）。
+/// Attachment entry for normal chat/scheduled/agentic turns.
+/// `restrict_tools=true` (the scheduled-task creation-guide turn: bridge.js
+/// carries `restrictTools: true` and the bridge clears the turn's tool
+/// table) takes the zero-tool surface: the on-disk section no longer
+/// suggests `read`/`bash`, and an empty preview yields an actionable size
+/// refusal (round-33 review P2).
 pub(crate) fn build_message_with_attachments_in_dir(
     text: String,
     attachments: Vec<crate::features::files::file_ingest::IngestResult>,
@@ -832,8 +839,9 @@ pub(crate) fn build_message_with_attachments(
     build_message_with_attachments_in_dir(text, attachments, workspace, "attachments", false, false)
 }
 
-/// 零工具轮（定时任务创建引导轮）的测试入口:与生产 `restrictTools: true`
-/// 通道同一构造路径。
+/// Test entry for zero-tool turns (the scheduled-task creation-guide turn):
+/// built through the same construction path as the production
+/// `restrictTools: true` channel.
 #[cfg(test)]
 pub(crate) fn build_tool_free_message_with_attachments(
     text: String,
