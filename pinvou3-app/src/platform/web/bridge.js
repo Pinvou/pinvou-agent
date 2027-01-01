@@ -4939,12 +4939,14 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
   function bumpWebSessionTerminalFence(sid) {
     if (!sid) return;
     const key = String(sid);
+    // Unbounded per session, matching the tauri twin's
+    // state.sessionTerminalFenceSeq (chat-events.js): one entry per session
+    // ever done, the same bound the desktop lane already accepts. Capacity
+    // eviction here would read as an arrival — the switch compare treats a
+    // missing entry as an advanced fence and suppresses a legitimate wait
+    // reconstruction that scheduled runs have no later reconciliation to
+    // converge.
     webSessionTerminalFenceSeq.set(key, (webSessionTerminalFenceSeq.get(key) || 0) + 1);
-    if (webSessionTerminalFenceSeq.size > WEB_APPROVAL_REPLAY_SEQ_CAP) {
-      // Unconditional single eviction: the oldest entry (insertion order).
-      const oldest = webSessionTerminalFenceSeq.keys().next();
-      if (!oldest.done) webSessionTerminalFenceSeq.delete(oldest.value);
-    }
   }
   function webSessionTerminalFence(sid) {
     return webSessionTerminalFenceSeq.get(String(sid)) || 0;

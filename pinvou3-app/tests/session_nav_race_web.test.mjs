@@ -664,6 +664,72 @@ test('web cold reopen materializes unclosed persisted foreground waiting row', a
   assert.equal(waits[0].recoveryTurnId, 'turn_web_cold');
 });
 
+test('web session-terminal fence keeps comparing early-captured sessions past 512 entries', async () => {
+  // Session-terminal fence capacity (round-35 P2-5 follow-up): the fence map
+  // must be unbounded per session exactly like the tauri twin's
+  // state.sessionTerminalFenceSeq. A capacity cap here evicts the oldest
+  // entry (insertion order = the earliest-done session), and the switch
+  // compare then reads the missing entry (0 !== the captured seq) as "a
+  // chat:done arrived during the load" — the stale-log reconstruction of a
+  // session that saw NO terminal is silently suppressed, and scheduled runs
+  // have no later reconciliation to converge the lost wait card.
+  // Flood technique mirrors the web fence pins (chat:done is the only fence
+  // bumper, driven through the real listener like the P2-5 race pin).
+  const t0 = Date.now() - 60_000;
+  const timeline = () => [
+    { turn_id: 'turn_web_fence_cap', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_web_fence_cap', event: 'model_recovery', timestamp: t0 + 10,
+      model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 } },
+  ];
+  const target = 'sched-fence-cap-target';
+  const open = async (rt) => {
+    let releaseLoad;
+    rt.setHandler('web_access_load_session_chunk', ({ id }) =>
+      new Promise(resolve => { releaseLoad = () => resolve(emptyTranscript(id)); }));
+    rt.setHandler('get_session_timeline', async () => timeline());
+    const opening = rt.flat.openScheduledRunChat({
+      sessionId: target, status: 'completed', automationId: 'task', runId: 'run',
+    }, { id: 'task' });
+    // Park inside the chunk download: the fence was captured before the fetch;
+    // the compare happens after the release below.
+    await new Promise(resolve => { setTimeout(resolve, 0); });
+    return { opening, release: () => releaseLoad() };
+  };
+
+  // Control: the same parked load WITHOUT the flood reconstructs the wait —
+  // isolates the eviction (not the parking or the pre-terminal) as the cause.
+  const control = bootWebBridge();
+  rt_emitTerminal(control, target); // captured seq is 1, no eviction follows
+  const controlRun = await open(control);
+  controlRun.release();
+  assert.equal(await controlRun.opening, true);
+  assert.equal(control.view().chatItems.filter(item => item.modelRecovery?.state === 'waiting').length, 1,
+    'control: a captured fence with no intervening terminal still reconstructs the wait');
+
+  // Race-by-eviction: bump 513 OTHER sessions past the 512 cap while the
+  // target switch is parked. The target holds the oldest entry, so the cap
+  // evicts exactly the captured session.
+  const rt = bootWebBridge();
+  rt_emitTerminal(rt, target);
+  const fenced = await open(rt);
+  for (let i = 0; i < 513; i++) rt_emitTerminal(rt, `sched-fence-cap-flood-${i}`);
+  fenced.release();
+  assert.equal(await fenced.opening, true);
+  const waits = rt.view().chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(waits.length, 1,
+    'a fence entry evicted by unrelated sessions must not read as a terminal arrival: the persisted wait still reconstructs');
+  assert.equal(waits[0].recoveryTurnId, 'turn_web_fence_cap');
+});
+
+// One real chat:done terminal through the mounted listener (the only fence
+// bumper) — sid prefixed "sched-" passes the unknown-session gate without a
+// registered buffer or history entry. The harness boots without a history
+// list; production state always carries the sessions array the gate reads.
+function rt_emitTerminal(rt, sid) {
+  rt.testState.sessions = rt.testState.sessions || [];
+  rt.emit('chat:done', { session_id: sid, status: 'Completed' });
+}
+
 // ── Round-10 orphan activeTurnTimelineId window (fetch-wins switch-back) ──
 
 test('web fetch-wins switch-back clears an orphan activeTurnTimelineId before the recovery consult', async () => {
