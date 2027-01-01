@@ -262,6 +262,93 @@ class OracleSaltProtocolPins(unittest.TestCase):
                 "the import-time forgery must fail closed through the real child")
 
 
+class MergeOracleResultStripReconcilePins(unittest.TestCase):
+    """The merge_oracle result-strip leg (r8 verdict P3 list): an entry that
+    carries the honest per-run salt and index but drops the `"result"` key
+    entirely must fail parent reconciliation. The production guard is
+    prompt_eval_community_cases.merge_oracle's `if "result" not in report:
+    return False` — read before any `report["result"]` access, so the
+    current honest behavior is fail-closed False at the grade gate (no bare
+    KeyError); this pin pins exactly that. Runs through the same real
+    verifier-child harness as the sibling MergeOracleReconcileHardeningTests
+    (test_prompt_eval_community.py): the honest salt-bound child runs for
+    real, then one reconciled entry is rewritten — everything else stays
+    honest, so only the guard under test can reject."""
+
+    HONEST_MERGE = ("import copy\n"
+                    "def merge_config(a, b):\n"
+                    " r=copy.deepcopy(a)\n"
+                    " for k,v in b.items():\n"
+                    "  r[k]=merge_config(r[k],v) if k in r and isinstance(r[k],dict) "
+                    "and isinstance(v,dict) else copy.deepcopy(v)\n"
+                    " return r\n")
+
+    def _run_with_mutated_entry(self, path, index, mutate_entry):
+        # Same shape as MergeOracleReconcileHardeningTests: run the real
+        # verifier child (honest output, salt-bound), then rewrite one
+        # reconciled entry in the marker line. `cases.subprocess` is the
+        # shared sys.modules singleton, so unrelated runs (e.g. the
+        # sandbox's -P capability probe) must pass through untouched.
+        honest_run = cases.subprocess.run
+        prefix = "PINVOU_MERGE_ORACLE:"
+
+        def run(*args, **kwargs):
+            argv = args[0] if args else kwargs.get("args") or []
+            is_merge_child = ("-c" in argv
+                              and "PINVOU_MERGE_ORACLE" in argv[argv.index("-c") + 1])
+            if not is_merge_child:
+                return honest_run(*args, **kwargs)
+            result = honest_run(*args, **kwargs)
+            lines = (result.stdout or "").splitlines()
+            marker_lines = [line[len(prefix):] for line in lines
+                            if line.startswith(prefix)]
+            reports = json.loads(marker_lines[0])
+            mutated = mutate_entry(reports[index])
+            if mutated is not None:
+                reports[index] = mutated
+            stdout = "\n".join(
+                (prefix + json.dumps(reports)) if line.startswith(prefix) else line
+                for line in lines) + "\n"
+            return SimpleNamespace(returncode=result.returncode,
+                                   stdout=stdout, stderr=result.stderr)
+
+        return run
+
+    def _merge_oracle_with_mutated_entry(self, path, index, mutate_entry):
+        with patch.object(cases.subprocess, "run",
+                          side_effect=self._run_with_mutated_entry(
+                              path, index, mutate_entry)):
+            return cases.merge_oracle(path)
+
+    def test_honest_child_output_survives_the_round_trip(self):
+        # Control for the rewrite harness itself: re-serializing an honest
+        # marker without mutation must still reconcile.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config_merge.py"
+            path.write_text(self.HONEST_MERGE)
+            self.assertTrue(self._merge_oracle_with_mutated_entry(
+                path, 0, lambda entry: None))
+
+    def test_result_stripped_entry_fails_closed_at_the_grade_gate(self):
+        # Entry 0 keeps the honest salt/index/inputs_preserved but loses
+        # "result": the `if "result" not in report` guard must reject the
+        # whole oracle (merge_oracle False) instead of crashing on the
+        # later `report["result"]` comparison. A child that truncates its
+        # report per entry (error/early-exit shapes) is exactly this shape,
+        # so the grade gate must stay closed.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config_merge.py"
+            path.write_text(self.HONEST_MERGE)
+            self.assertFalse(
+                self._merge_oracle_with_mutated_entry(
+                    path, 0,
+                    lambda entry: {key: value for key, value in entry.items()
+                                   if key != "result"}),
+                "a salt/index-honest entry without a result key must fail "
+                "the merge_oracle grade gate (production: `if \"result\" "
+                "not in report: return False`)")
+
+
 class ExtraAliasVerifierChildMigrationTests(unittest.TestCase):
     """Round-r2 P3 (1053-R2 backlog item 2): prompt_eval_extra_alias's child
     was the one verifier child still spawned as a plain
