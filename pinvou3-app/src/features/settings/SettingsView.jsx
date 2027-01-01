@@ -2523,6 +2523,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                         onSelect={setReasoningEffort}
                         pending={probePending}
                         noControlThinking={localNoControlThinking}
+                        localRoute={isLocalCompatible || preset === 'local_vllm'}
                       />
                     </div>
                   </div>
