@@ -212,8 +212,9 @@ order:
     - `features::codex_acp::platform::windows::shutdown_tests::`
     - `features::codex_acp::shutdown::tests::`
     - `features::system_tray::`
-    - `install_child_guard_drop_reclaims_tree_and_settled_guards_never_rekill`
+    - `aborted_install_future_reclaims_orphans_but_success_disarm_preserves_them`
     - `platform::os::windows::`
+    - `platform::os::windows::windows_open::tests::` (supplements the module-level filter: if all windows_open tests are deleted, sibling module tests still match the module-level filter, while this dedicated filter ensures this group is named and run explicitly)
     - `windows_attachment_runtime_stays_security_gated`
 
 16. (`regression`) `pinvou-cli Windows-gated unit tests`: the `pinvou-cli`

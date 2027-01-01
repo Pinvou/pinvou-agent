@@ -22,6 +22,160 @@ fn find_webkit_webdriver() -> Option<PathBuf> {
         .find(|candidate| crate::platform::filesystem::is_executable_file(candidate))
 }
 
+fn bind_work_session_artifact_output(
+    config: &mut serde_json::Value,
+    session_id: &str,
+    package: &str,
+    tool: &str,
+) -> Result<bool, ()> {
+    use crate::features::sessions::validators::validate_session_id;
+
+    if validate_session_id(session_id).is_err() {
+        return Ok(false);
+    }
+    let Some(server) = config
+        .get_mut("servers")
+        .and_then(|servers| servers.get_mut(package))
+        .and_then(|entry| entry.as_object_mut())
+    else {
+        return Ok(false);
+    };
+    let Ok(entry) = serde_json::from_value::<deepseek_tui::mcp::McpServerConfig>(
+        serde_json::Value::Object(server.clone()),
+    ) else {
+        return Ok(false);
+    };
+    let Some(command) = entry.command.as_deref() else {
+        return Ok(false);
+    };
+    if entry.url.is_some()
+        || !entry.is_enabled()
+        || !entry.is_tool_enabled(tool)
+        || (command != paths::python_command()
+            && paths::managed_python_command().ok().as_deref() != Some(command))
+    {
+        return Ok(false);
+    }
+    // Invalid session ids cannot derive a trusted artifact path; leave the
+    // entry unscoped here and fail closed via the caller's profile policy.
+    let managed = match paths::bundle_mcp_package_dir(package) {
+        Some(dir) => dir.join("server.py"),
+        None => return Ok(false),
+    };
+    let legacy = paths::bundle_mcp_servers_dir()
+        .join(package)
+        .join("server.py");
+    let is_bundled_script = |candidate: &str| {
+        let path = std::path::Path::new(candidate);
+        path == managed.as_path() || path == legacy.as_path()
+    };
+    let python_runner = paths::bundle_mcp_python_runner();
+    let python_envs = paths::marketplace_python_envs_dir();
+    // Strip stale `--session-artifacts-dir` flags from interrupted upgrades or
+    // manual edits on a local copy before matching the managed argv shape
+    // (exact flag or `--session-artifacts-dir=` prefix only, never
+    // `--session-artifacts-dir-mode`). Never write back to `server["args"]`
+    // until ownership and version checks all pass.
+    let cleaned_args: Vec<String> = entry
+        .args
+        .iter()
+        .filter(|arg| {
+            arg.as_str() != "--session-artifacts-dir"
+                && !arg.starts_with("--session-artifacts-dir=")
+        })
+        .cloned()
+        .collect();
+    let script = match cleaned_args.as_slice() {
+        [script] => script.as_str(),
+        [isolated, no_site, no_cache, runner, site_packages, script]
+            if isolated == "-I"
+                && no_site == "-S"
+                && no_cache == "-B"
+                && std::path::Path::new(runner) == python_runner.as_path()
+                && std::path::Path::new(site_packages)
+                    .strip_prefix(&python_envs)
+                    .ok()
+                    .and_then(|path| path.to_str())
+                    .is_some_and(|path| {
+                        let mut parts = path.split(['/', '\\']);
+                        parts.next().is_some_and(|key| {
+                            key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        }) && parts.next() == Some("site-packages")
+                            && parts.next().is_none()
+                    }) =>
+        {
+            script.as_str()
+        }
+        other => {
+            // argv 形状不匹配受管启动形状时先核验脚本归属：任一参数指向受管
+            // 或旧版内置 server.py，说明内置服务器的 argv 被改得无法核验，
+            // 按 Err 收敛到 base + 披露（fail-closed，与下方版本核验失败同一
+            // 出口）；脚本不属内置目标则是用户自建同名服务器，原样放行
+            // Ok(false)——既不剥参数也不触发会话 profile 回退中止 spawn。
+            if other.iter().any(|arg| is_bundled_script(arg)) {
+                return Err(());
+            }
+            return Ok(false);
+        }
+    };
+    // The server name can also belong to a user-defined connector. Only
+    // entries targeting the installed or legacy bundled script are scoped.
+    if !is_bundled_script(script) {
+        return Ok(false);
+    }
+    // An interrupted upgrade can leave the legacy registration or an
+    // outdated managed script in place. Bundled scripts resolve the output
+    // directory from PINVOU3_SESSION_ARTIFACTS, so scoping an unverified
+    // on-disk script is not trusted — only scope the verified installed
+    // revision, for both packages.
+    let pinned_managed_script = if matches!(package, "gongwen" | "pptx") {
+        let spec = mcp_catalog::spec_for_builtin_probe(package).ok_or(())?;
+        let installed_dir = managed.parent().ok_or(())?;
+        for (name, source) in spec.files {
+            let installed =
+                crate::platform::filesystem::read_private_data_file(&installed_dir.join(name))
+                    .map_err(|_| ())?;
+            if installed.as_str() != *source {
+                return Err(());
+            }
+        }
+        Some(managed.to_str().ok_or(())?)
+    } else {
+        None
+    };
+    let destination = paths::session_artifacts_dir(session_id);
+    let Some(destination) = destination.to_str() else {
+        return Ok(false);
+    };
+    // CodeWhale expands `${...}` placeholders in MCP `env` values at stdio spawn.
+    // Refuse a path containing a literal `${` so expansion cannot fail server
+    // startup or substitute a variable and redirect writes out of session root.
+    if destination.contains("${") {
+        return Err(());
+    }
+    let mut env_map = match server.get("env") {
+        None | Some(serde_json::Value::Null) => serde_json::Map::new(),
+        Some(value) => match value.as_object() {
+            Some(map) => map.clone(),
+            None => return Ok(false),
+        },
+    };
+    env_map.insert(
+        "PINVOU3_SESSION_ARTIFACTS".to_string(),
+        serde_json::json!(destination),
+    );
+    let mut final_args: Vec<serde_json::Value> = cleaned_args
+        .into_iter()
+        .map(serde_json::Value::String)
+        .collect();
+    if let Some(script) = pinned_managed_script {
+        *final_args.last_mut().ok_or(())? = serde_json::json!(script);
+    }
+    server.insert("args".to_string(), serde_json::Value::Array(final_args));
+    server.insert("env".to_string(), serde_json::Value::Object(env_map));
+    Ok(true)
+}
+
 #[derive(Debug, Clone)]
 pub struct Pinvou3Bundle {
     root: PathBuf,
@@ -1269,18 +1423,40 @@ impl Pinvou3Bundle {
     /// global configuration is unchanged. Concurrent Work-mode sessions rebuild the same
     /// deterministic file using an idempotent temporary-file-and-rename sequence.
     pub fn work_mode_mcp_config_path(&self) -> PathBuf {
-        self.write_work_mode_mcp_config(None)
+        self.write_work_mode_mcp_config(None).0
     }
 
     /// Returns a conversation-scoped Work-mode MCP configuration. It matches the global
-    /// Work-mode configuration, but the browser wrapper carries this conversation's
-    /// identity. Each Engine therefore has an isolated tool-routing context that another
-    /// conversation cannot change by switching pages.
+    /// Work-mode configuration, with this conversation's identity in the browser wrapper
+    /// and its private output directory in the bundled document servers' environment.
     pub fn work_mode_mcp_config_path_for_session(&self, session_id: &str) -> PathBuf {
-        self.write_work_mode_mcp_config(Some(session_id))
+        self.write_work_mode_mcp_config(Some(session_id)).0
     }
 
-    fn write_work_mode_mcp_config(&self, session_id: Option<&str>) -> PathBuf {
+    /// Retry a global fallback at spawn time. Derive the path and failure
+    /// together, from one fresh snapshot shared by path and failure: the
+    /// global configuration is re-read here, not the earlier snapshot that
+    /// prepared the profile.
+    pub(crate) fn resolve_work_mode_mcp_fallback(
+        &self,
+        session_id: &str,
+        config_path: &std::path::Path,
+    ) -> Result<Option<PathBuf>, &'static str> {
+        if config_path != self.mcp_json.as_path() {
+            return Ok(None);
+        }
+        let (path, global_fallback_missing_scope) =
+            self.write_work_mode_mcp_config(Some(session_id));
+        if let Some(error) = global_fallback_missing_scope {
+            return Err(error);
+        }
+        Ok((path != self.mcp_json).then_some(path))
+    }
+
+    fn write_work_mode_mcp_config(
+        &self,
+        session_id: Option<&str>,
+    ) -> (PathBuf, Option<&'static str>) {
         let base = self.mcp_json.clone();
         let browser_entry = self.browser_mcp_entry_for_session(session_id);
         // Fall back to the global configuration when parsing fails (for example, a manual
@@ -1291,20 +1467,48 @@ impl Pinvou3Bundle {
         // preserves the global behavior. The read is the hardened private-data read
         // (see `open_private_data_file_within`): every spawned session reaches this path,
         // so it must not hang the spawn.
-        let mcp: serde_json::Value =
+        let mut mcp: serde_json::Value =
             match crate::platform::filesystem::read_private_data_file(&base)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             {
                 Some(v) if v.is_object() => v,
-                _ => return base,
+                _ => return (base, None),
             };
         let has_reserved_browser = mcp
             .get("servers")
             .and_then(serde_json::Value::as_object)
             .is_some_and(|servers| servers.contains_key("browser"));
-        if browser_entry.is_none() && !has_reserved_browser {
-            return base;
+        // Remote Chat inventories the actual controlled session's artifact directory.
+        // Scope document writers even when Browser MCP is unavailable.
+        // Set once a bind SUCCEEDED in the in-memory copy: the profile write
+        // below is what carries that scope, so if the write fails and the
+        // caller falls back to the global mcp.json, that fallback would miss
+        // the session scope — hence the marker name.
+        let mut global_fallback_missing_scope = None;
+        if let Some(id) = session_id {
+            for (package, tool, unavailable) in [
+                ("pptx", "make_pptx", "pptx_session_profile_unavailable"),
+                (
+                    "gongwen",
+                    "make_gongwen",
+                    "gongwen_session_profile_unavailable",
+                ),
+            ] {
+                match bind_work_session_artifact_output(&mut mcp, id, package, tool) {
+                    Ok(true) => {
+                        global_fallback_missing_scope.get_or_insert(unavailable);
+                    }
+                    Ok(false) => {}
+                    Err(()) => return (base, Some(unavailable)),
+                }
+            }
+        }
+        if browser_entry.is_none()
+            && !has_reserved_browser
+            && global_fallback_missing_scope.is_none()
+        {
+            return (base, None);
         }
         let work_path = session_id.map_or_else(paths::browser_work_mcp_json, |session_id| {
             paths::browser_session_mcp_json(session_id)
@@ -1354,7 +1558,7 @@ impl Pinvou3Bundle {
                     .map(|existing| existing == json)
                     .unwrap_or(false)
                 {
-                    return work_path;
+                    return (work_path, None);
                 }
                 // The content includes a full global mcp.json copy and may contain secrets
                 // in user-defined server environments. Create it as 0600 immediately and
@@ -1362,16 +1566,16 @@ impl Pinvou3Bundle {
                 if crate::platform::filesystem::atomic_write_private(&work_path, json.as_bytes())
                     .is_ok()
                 {
-                    return work_path;
+                    return (work_path, None);
                 }
                 // On write failure, return the global configuration. Returning the
                 // session-specific path could make the Engine load stale or missing data;
                 // the global fallback degrades by omitting browser tools instead of failing.
-                base
+                (base, global_fallback_missing_scope)
             }
             // Serialization of a Value should not fail, but use the same global fallback
             // as a write failure if it does.
-            Err(_) => base,
+            Err(_) => (base, global_fallback_missing_scope),
         }
     }
 
@@ -1860,6 +2064,13 @@ mod tests {
         assert!(
             script.ends_with("session-reader/mcp/server.py"),
             "the first arg is the released package script, got {script:?}"
+        );
+        assert_eq!(
+            args.iter()
+                .filter(|arg| arg.starts_with("--sessions-dir="))
+                .count(),
+            1,
+            "exactly one relocated-home --sessions-dir= arg (round-9 minor 15)"
         );
         assert_eq!(
             args.last().map(String::as_str),
@@ -2902,5 +3113,382 @@ mod tests {
                 assert!(fua.exists(), "FIFO 标记同样必须保留目录");
             },
         );
+    }
+
+    #[test]
+    fn bind_work_session_artifact_output_sets_env_without_argv_flag() {
+        use super::*;
+
+        crate::platform::test_support::with_temp_home("pinvou3-bind-artifact-env", || {
+            for (package, tool) in [("pptx", "make_pptx"), ("gongwen", "make_gongwen")] {
+                mcp_catalog::ensure_package_released(package).unwrap();
+                let script = paths::bundle_mcp_package_dir(package)
+                    .expect("literal id")
+                    .join("server.py");
+                let site_packages = paths::marketplace_python_envs_dir()
+                    .join("e".repeat(64))
+                    .join("site-packages");
+                let mut config = serde_json::json!({"servers": {package: {
+                    "command": paths::python_command(),
+                    "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script],
+                    "env": {
+                        "PINVOU3_SESSION_ARTIFACTS": "/stale/preexisting/default",
+                        "PYTHONPATH": "/preserved/pythonpath",
+                        "KEEP": "1"
+                    }
+                }}});
+
+                let expected_a = paths::session_artifacts_dir("session-alpha");
+                assert_eq!(
+                    bind_work_session_artifact_output(&mut config, "session-alpha", package, tool),
+                    Ok(true),
+                    "a pre-existing PINVOU3_SESSION_ARTIFACTS key must be overwritten, not refused"
+                );
+                let server = &config["servers"][package];
+                let args = server["args"].as_array().unwrap();
+                assert_eq!(args.len(), 6, "argv must not carry --session-artifacts-dir");
+                assert!(
+                    args.iter().all(|arg| {
+                        arg.as_str()
+                            .is_some_and(|s| !s.starts_with("--session-artifacts-dir"))
+                    }),
+                    "no session-artifacts argv flag allowed: {args:?}"
+                );
+                let env = server["env"].as_object().unwrap();
+                assert_eq!(
+                    env["PINVOU3_SESSION_ARTIFACTS"],
+                    serde_json::json!(expected_a.to_str().unwrap())
+                );
+                assert_eq!(env["PYTHONPATH"], "/preserved/pythonpath");
+                assert_eq!(env["KEEP"], "1");
+                assert_ne!(
+                    env["PINVOU3_SESSION_ARTIFACTS"],
+                    serde_json::json!(paths::default_session_artifacts_dir().to_str().unwrap())
+                );
+
+                let mut second = config.clone();
+                assert_eq!(
+                    bind_work_session_artifact_output(&mut second, "session-beta", package, tool),
+                    Ok(true)
+                );
+                let dest_a = &config["servers"][package]["env"]["PINVOU3_SESSION_ARTIFACTS"];
+                let dest_b = &second["servers"][package]["env"]["PINVOU3_SESSION_ARTIFACTS"];
+                assert_ne!(dest_a, dest_b);
+                assert_eq!(
+                    dest_b,
+                    &serde_json::json!(
+                        paths::session_artifacts_dir("session-beta")
+                            .to_str()
+                            .unwrap()
+                    )
+                );
+
+                let mut no_env = serde_json::json!({"servers": {package: {
+                    "command": paths::python_command(),
+                    "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script]
+                }}});
+                assert_eq!(
+                    bind_work_session_artifact_output(&mut no_env, "session-gamma", package, tool),
+                    Ok(true)
+                );
+                assert_eq!(
+                    no_env["servers"][package]["env"]["PINVOU3_SESSION_ARTIFACTS"],
+                    serde_json::json!(
+                        paths::session_artifacts_dir("session-gamma")
+                            .to_str()
+                            .unwrap()
+                    )
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn session_profile_env_survives_load_config_and_resolves_in_bundled_scripts() {
+        use super::*;
+
+        crate::platform::test_support::with_temp_home("pinvou3-profile-env-python-resolve", || {
+            let bundle = Pinvou3Bundle::paths();
+            std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+            let mut base = serde_json::json!({"servers": {}});
+            for (package, _) in [("pptx", "make_pptx"), ("gongwen", "make_gongwen")] {
+                mcp_catalog::ensure_package_released(package).unwrap();
+                let script = paths::bundle_mcp_package_dir(package)
+                    .expect("literal id")
+                    .join("server.py");
+                let site_packages = paths::marketplace_python_envs_dir()
+                    .join("f".repeat(64))
+                    .join("site-packages");
+                base["servers"][package] = serde_json::json!({
+                    "command": paths::python_command(),
+                    "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script],
+                    "env": {"KEEP_EXTRA": "preserved"},
+                });
+            }
+            std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+
+            let py_probe = r#"
+import ast, json, os, stat, sys
+
+payload = json.loads(sys.argv[1])
+path = payload["script"]
+with open(path, encoding="utf-8") as fh:
+    source = fh.read()
+tree = ast.parse(source, filename=path)
+
+# Execute the script's own module-level helpers instead of pattern-matching
+# the AST, then resolve the artifacts directory through the exact call the
+# script's publish path makes. Any helper the call chain needs must exist at
+# module level, or the exec below fails loudly.
+HELPERS = {
+    "_prepare_session_artifacts_dir",
+    "_session_artifacts_root",
+    "_default_artifacts_dir",
+    "_artifacts_dir",
+    "_SessionArtifactsInvalidError",
+    "_SessionArtifactsRedirectError",
+}
+stmts = []
+for node in tree.body:
+    if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in HELPERS:
+        stmts.append(node)
+    elif (
+        isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "_session_artifacts_dir"
+    ):
+        stmts.append(node)
+ns = {"os": os, "stat": stat}
+exec(compile(ast.Module(body=stmts, type_ignores=[]), path, "exec"), ns)
+
+if payload["package"] == "pptx":
+    # make_pptx publishes through a single session-aware call; run that
+    # exact assign inside the helper namespace and read the result.
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "make_pptx")
+    arts = [
+        n for n in ast.walk(fn)
+        if isinstance(n, ast.Assign)
+        and isinstance(n.targets[0], ast.Name)
+        and n.targets[0].id == "art"
+    ]
+    assert len(arts) == 1, arts
+    exec(compile(ast.Module(body=arts, type_ignores=[]), path, "exec"), ns)
+    resolved = ns["art"]
+else:
+    resolved = ns["_artifacts_dir"]()
+print(json.dumps({"resolved": resolved}))
+"#;
+
+            let home = crate::platform::paths::pinvou3_home();
+            for session_id in ["profile-env-a", "profile-env-b"] {
+                let profile = bundle.work_mode_mcp_config_path_for_session(session_id);
+                assert_ne!(profile, bundle.mcp_json);
+                let loaded = deepseek_tui::mcp::load_config(&profile)
+                    .expect("CodeWhale load_config must parse generated profile");
+                for (package, _) in [("pptx", "make_pptx"), ("gongwen", "make_gongwen")] {
+                    let server = loaded.servers.get(package).unwrap_or_else(|| {
+                        panic!("{package} missing from CodeWhale McpConfig servers")
+                    });
+                    let script = paths::bundle_mcp_package_dir(package)
+                        .unwrap()
+                        .join("server.py");
+                    let expected = paths::session_artifacts_dir(session_id);
+
+                    let run_resolution = |with_injected_key: bool| -> String {
+                        let mut child = std::process::Command::new(paths::python_command());
+                        // Mirror CodeWhale's stdio MCP child env: start from a minimal
+                        // base env (parent PINVOU3_SESSION_ARTIFACTS is dropped by the
+                        // allowlist), then apply config.env overrides last.
+                        child.env_clear();
+                        for key in ["PATH", "TMPDIR", "SystemRoot", "COMSPEC", "PATHEXT"] {
+                            if let Some(value) = std::env::var_os(key) {
+                                child.env(key, value);
+                            }
+                        }
+                        child.env("HOME", &home);
+                        child.env("USERPROFILE", &home);
+                        for (key, value) in &server.env {
+                            if with_injected_key || key != "PINVOU3_SESSION_ARTIFACTS" {
+                                child.env(key, value);
+                            }
+                        }
+                        let payload = serde_json::json!({
+                            "package": package,
+                            "script": script.to_str().unwrap(),
+                        });
+                        let output = child
+                            .arg("-I")
+                            .arg("-B")
+                            .arg("-c")
+                            .arg(py_probe)
+                            .arg(payload.to_string())
+                            .output()
+                            .expect("run python3");
+                        assert!(
+                            output.status.success(),
+                            "python probe failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+                        serde_json::from_str::<serde_json::Value>(stdout.trim())
+                                .unwrap()["resolved"]
+                                .as_str()
+                                .unwrap()
+                                .to_string()
+                    };
+
+                    assert_eq!(
+                        run_resolution(true),
+                        expected.to_str().unwrap(),
+                        "{package} must resolve session artifact dir from profile env"
+                    );
+                    let script_home_fallback = home
+                        .join(".pinvou3")
+                        .join("sessions")
+                        .join("default")
+                        .join("artifacts");
+                    assert_eq!(
+                        run_resolution(false),
+                        script_home_fallback.to_str().unwrap(),
+                        "control without env key proves scripts otherwise fall back to default"
+                    );
+                    assert_eq!(server.env["KEEP_EXTRA"], "preserved");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn bind_work_session_artifact_output_refuses_placeholder_paths() {
+        use super::*;
+
+        let (_lock, _env) =
+            crate::platform::test_support::locked_env(&["PINVOU3_HOME", "CODEWHALE_HOME"]);
+        struct RootGuard(PathBuf);
+        impl Drop for RootGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "pinvou3-artifact-env-placeholder-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = RootGuard(root.clone());
+        // SAFETY: holding platform::paths::tests::ENV_LOCK via locked_env.
+        unsafe { std::env::set_var("CODEWHALE_HOME", &root) };
+
+        // A normal path without `${` binds byte-for-byte as before.
+        let normal_home = root.join("normal-home");
+        std::fs::create_dir_all(&normal_home).unwrap();
+        // SAFETY: holding ENV_LOCK via locked_env; env writes serialized in-process.
+        unsafe { std::env::set_var("PINVOU3_HOME", &normal_home) };
+        mcp_catalog::ensure_package_released("pptx").unwrap();
+        let normal_script = paths::bundle_mcp_package_dir("pptx")
+            .unwrap()
+            .join("server.py");
+        let normal_site = paths::marketplace_python_envs_dir()
+            .join("d".repeat(64))
+            .join("site-packages");
+        let mut normal_config = serde_json::json!({"servers": {"pptx": {
+            "command": paths::python_command(),
+            "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), normal_site, normal_script],
+        }}});
+        assert_eq!(
+            bind_work_session_artifact_output(
+                &mut normal_config,
+                "placeholder-session",
+                "pptx",
+                "make_pptx",
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            normal_config["servers"]["pptx"]["env"]["PINVOU3_SESSION_ARTIFACTS"].as_str(),
+            paths::session_artifacts_dir("placeholder-session").to_str()
+        );
+
+        for placeholder in ["prefix-${HOST_HOME}-literal", "prefix-${unterminated"] {
+            let home = root.join(placeholder);
+            std::fs::create_dir_all(&home).unwrap();
+            // SAFETY: holding ENV_LOCK via locked_env; env writes serialized in-process.
+            unsafe { std::env::set_var("PINVOU3_HOME", &home) };
+
+            for only_package in [None, Some("pptx"), Some("gongwen")] {
+                let bundle = Pinvou3Bundle::paths();
+                std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+                let mut base = serde_json::json!({"servers": {}});
+                for (package, _) in [("pptx", "make_pptx"), ("gongwen", "make_gongwen")] {
+                    if let Some(only) = only_package {
+                        if package != only {
+                            continue;
+                        }
+                    }
+                    mcp_catalog::ensure_package_released(package).unwrap();
+                    let script = paths::bundle_mcp_package_dir(package)
+                        .expect("literal id")
+                        .join("server.py");
+                    let site_packages = paths::marketplace_python_envs_dir()
+                        .join("d".repeat(64))
+                        .join("site-packages");
+                    base["servers"][package] = serde_json::json!({
+                        "command": paths::python_command(),
+                        "args": ["-I", "-S", "-B", paths::bundle_mcp_python_runner(), site_packages, script],
+                        "env": {"KEEP_EXTRA": "1"},
+                    });
+                }
+                std::fs::write(&bundle.mcp_json, base.to_string()).unwrap();
+
+                for (package, tool) in [("pptx", "make_pptx"), ("gongwen", "make_gongwen")] {
+                    if base["servers"].get(package).is_none() {
+                        continue;
+                    }
+                    let mut config = base.clone();
+                    let snapshot = config.clone();
+                    assert_eq!(
+                        bind_work_session_artifact_output(
+                            &mut config,
+                            "placeholder-session",
+                            package,
+                            tool
+                        ),
+                        Err(()),
+                        "destination with placeholder token must be refused for {package}"
+                    );
+                    assert_eq!(
+                        config, snapshot,
+                        "refusal must not leave a placeholder PINVOU3_SESSION_ARTIFACTS env entry"
+                    );
+                }
+
+                let session_id = "placeholder-session";
+                let expected_error = if only_package == Some("gongwen") {
+                    "gongwen_session_profile_unavailable"
+                } else {
+                    "pptx_session_profile_unavailable"
+                };
+                let profile = bundle.work_mode_mcp_config_path_for_session(session_id);
+                assert_eq!(
+                    profile, bundle.mcp_json,
+                    "placeholder path must not produce a session profile file"
+                );
+                assert!(
+                    !paths::browser_session_mcp_json(session_id).exists(),
+                    "no session profile file with placeholder or unscoped fallback may be written"
+                );
+                assert_eq!(
+                    bundle.resolve_work_mode_mcp_fallback(session_id, &bundle.mcp_json),
+                    Err(expected_error),
+                    "spawn-time fallback must fail closed, never return global mcp.json"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&bundle.mcp_json).unwrap(),
+                    base.to_string(),
+                    "global mcp.json stays untouched and carries no placeholder env"
+                );
+            }
+        }
     }
 }

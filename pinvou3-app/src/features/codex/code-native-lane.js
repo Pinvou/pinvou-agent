@@ -36,6 +36,12 @@ export function createNativeLane() {
     hydrated: false,
     items: [],
     busy: false,
+    // busy 是从后端状态恢复的(get_pending_user_inputs 的 busy),不是本通道
+    // 自己的发送:编辑重发的「待替换」记录在置位期间不得经 busy 通道配对
+    // (投影侧 restoredBusy,2026-11-26 review 冷读窗口 b)。lane 自己的发送
+    // /turn 事件(hadLiveTurn、appendLocalUserMessage、chat:user_message、
+    // chat:turn_started)都会把它清回 false。
+    busyRestored: false,
     thinking: null,
     tokens: { input: 0, max: 0 },
     timeline: [],
@@ -97,17 +103,12 @@ function parseNativeUserAnswers(content, questions) {
   // 用无原型对象：question id 仅被后端校验非空，constructor/toString/__proto__ 是合法输入，
   // 普通 {} 会让这些键命中 Object.prototype 继承属性，.push 抛 TypeError（复核 P1）。
   const byId = Object.create(null);
-  ans.forEach(a => {
-    if (a && a.id != null) {
-      byId[a.id] = byId[a.id] || [];
-      byId[a.id].push(a);
-    }
-  });
+  ans.forEach(a => { if (a && a.id != null) { if (!byId[a.id]) { byId[a.id] = []; } byId[a.id].push(a); } });
   const out = [];
   for (const q of questions) {
     const matches = byId[q.id];
     if (!matches || !matches.length) { out.push(null); continue; }
-    matches.forEach(a => { out.push({ id: q.id, label: a.label, value: a.value }); });
+    for (const a of matches) { out.push({ id: q.id, label: a.label, value: a.value }); }
   }
   return out;
 }
@@ -176,6 +177,7 @@ function upsertNativeModelServiceNotice(lane, payload, terminal, options, termin
   const language = options && options.language;
   const userError = helper.build(error, {
     language,
+    modelServiceState: options && options.modelServiceState,
     terminal,
     providerLabel: typeof helper.providerLabelFromState === 'function'
       ? helper.providerLabelFromState(options && options.modelServiceState, language)
@@ -243,15 +245,20 @@ function openTimelineStart(lane, withinMs = 0) {
   return open;
 }
 
-function recordTurnStarted(lane, turnId) {
+function recordTurnStarted(lane, turnId, submittedAt = null) {
   // Two turns within the same millisecond (automation / rapid-fire)
   // collide on Date.now() ids: the second user_start would be mistaken by
   // openTimelineStart for an already-completed turn, breaking the terminal
   // record and the error card entirely. A per-lane turn sequence keeps ids
   // unique (same idea as the bridge side's turnIndex).
   lane.turnSeq = (lane.turnSeq || 0) + 1;
+  const localTurnId = turnId || `ui_native_${Date.now()}_${lane.turnSeq}`;
+  lane.timelineTurnAnchor = {
+    knownStartIds: lane.timeline.filter(event => event?.event === 'user_start').map(event => event.turn_id),
+    submittedAt, localTurnId,
+  };
   lane.timeline.push({
-    turn_id: turnId || `ui_native_${Date.now()}_${lane.turnSeq}`,
+    turn_id: localTurnId,
     event: 'user_start',
     timestamp: Date.now(),
     ui_turn_index: visibleUserTurnIndex(lane),
@@ -259,6 +266,19 @@ function recordTurnStarted(lane, turnId) {
 }
 
 function recordTurnCompleted(lane, payload) {
+  // 同轮终态优先于旧读取(2026-11-27 review 指控 3):普通重开期间,重开时
+  // 发起的会话/时间线读取仍在途,此刻到达的完成/停止终态必须让那些读取作废
+  // ——hydrateNativeLane 靠 timelineReadEpoch 比较决定保留直播时间线还是
+  // 换成读取快照,终态此前不 bump epoch,迟到的读取会用不含终态的快照覆盖
+  // lane.timeline,撤销刚写入的同轮完成时间/错误。
+  // 无本地开行也要撤销旧读取(2026-11-28 review P2:冷打开旧首读压终态):
+  // 页面未收到本轮开始事件(冷打开,首读在途)时终态先到,此刻 timeline 里
+  // 没有可归属的开行,此前直接放弃——在途首读不被作废,随后把读取时刻仍
+  // 「活动」的时间线提交,已结束的一轮持续显示处理中(忙碌查询已返回空闲也
+  // 如此,直到下次有效刷新)。终态是时间线写入:无论能否落到具体开行,先
+  // 作废在途读取,让旧快照服从更新的终态;终态记录本身随 chat:done 触发的
+  // 权威时间线刷新补齐(开行存在时保持既有路径:写入终态记录)。
+  lane.timelineReadEpoch = (lane.timelineReadEpoch || 0) + 1;
   const open = openTimelineStart(lane);
   if (!open) return null;
   const record = {
@@ -267,6 +287,7 @@ function recordTurnCompleted(lane, payload) {
     timestamp: Date.now(),
     status: payload && payload.status || (payload && payload.error ? 'Failed' : 'Completed'),
     error: payload && payload.error || null,
+    user_error: payload && (payload.user_error || payload.userError) || null,
     ui_turn_index: open.ui_turn_index,
   };
   lane.timeline.push(record);
@@ -300,35 +321,44 @@ function finalizeReasoning(lane) {
 /// 发送前乐观插入用户气泡并记录 turn 起点；chat 命令同步失败时用
 /// removeLocalUserMessage 回滚。返回临时 item id。
 export function appendLocalUserMessage(lane, text) {
+  lane.timelineReadEpoch = (lane.timelineReadEpoch || 0) + 1;
   const id = nextId(lane);
   lane.items.push({ id, type: 'user', text: String(text || ''), localEchoTs: Date.now() });
-  recordTurnStarted(lane);
+  recordTurnStarted(lane, undefined, Date.now());
+  lane.timelineTurnAnchor.userItemId = id;
   lane.busy = true;
+  lane.busyRestored = false;
   lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
   return id;
 }
 
-export function removeLocalUserMessage(lane, id) {
+export function removeLocalUserMessage(lane, id, { preserveFailedTurn = false } = {}) {
   lane.items = lane.items.filter(item => item.id !== id);
-  // 该 turn 未被 engine 接纳（不会有 assistant_done），把乐观记录的 user_start 一并回滚。
+  // The default helper contract still rolls back an unaccepted optimistic turn.
+  // The IPC catch opts in to retaining UI-only failure timing, since prepare
+  // can already have written a real send_error despite no chat:turn_started.
+  const anchor = lane.timelineTurnAnchor;
+  if (preserveFailedTurn && (!anchor || anchor.userItemId !== id)) return;
   const open = openTimelineStart(lane);
-  if (open) lane.timeline = lane.timeline.filter(event => event !== open);
+  if (preserveFailedTurn && open && open.turn_id !== anchor.localTurnId) return;
+  if (open && preserveFailedTurn && open.turn_id === anchor.localTurnId) {
+    recordTurnCompleted(lane, { status: 'send_error' });
+  } else if (open) lane.timeline = lane.timeline.filter(event => event !== open);
   lane.busy = false;
   lane.thinking = null;
 }
 
 /// chat:* 事件 → lane 状态。payload 一律带 session_id（后端 forwarder 打 tag）。
 /// 返回是否有可视变化；无变化时 React 侧不必 bump 渲染。
-// eslint-disable-next-line sonarjs/cognitive-complexity -- chat:* event dispatch: each event maps to one lane state transition; the switch branches are the event contract
+// eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
 export function applyNativeChatEvent(lane, name, payload, options = {}) {
   const p = payload || {};
   switch (name) {
     case 'chat:user_message': {
       const content = String(p.content || '');
       if (!content) return false;
-      // Internal runtime messages (subagent handoff / background shell
-      // completion / context update): match the bridge live path and never
-      // render; the transcript reload hydrate filter keeps both paths aligned.
+      // 内部运行时消息（subagent handoff / background shell 完成 / context update 等）：与 bridge 实时
+      // 路径一致不上屏；后续 transcript 重载同样会被 hydrate 过滤，两条路径行为对齐。
       if (isInternalUserMessage([{ type: 'text', text: content }])) return false;
       // accept_plan 的用户回声（本地/远端批准都会广播）：先把命中的 active 方案卡
       // 置为已批准（对齐 bridge chat-events.js 的 action === "accept_plan" 处理），
@@ -355,11 +385,14 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       lane.items.push({ id: nextId(lane), type: 'user', text: content });
       recordTurnStarted(lane);
       lane.busy = true;
+      lane.busyRestored = false;
       lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
       return true;
     }
     case 'chat:turn_started': {
+      lane.timelineReadEpoch = (lane.timelineReadEpoch || 0) + 1;
       lane.busy = true;
+      lane.busyRestored = false;
       if (!lane.thinking || !lane.thinking.active) {
         lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
       }
@@ -750,6 +783,17 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       // exclusions do not apply because the native lane has no such
       // synthetic card kinds. Happy-path turns are a no-op (every tool
       // already settled via tool_end).
+      // 忙碌恢复的元数据限定属于未结束的轮次(2026-11-28 review P2 批8:停止
+      // 工具后切回复活已中断轮次的忙碌):执行工具时停止,轮次终态先到、对应
+      // 的 tool_end 永不再来,toolMeta 里残留的在飞条目会让 hydrate 的
+      // hadLiveTurn 把已中断(Interrupted)的一轮重新显示为处理中,且
+      // busyRestored 走发送通道(false),挡住下一次正常发送。终态到达即清空
+      // 全部工具元数据——转发器按会话顺序投递,done 之后本轮不再有 tool_end
+      // (下一轮工具用新 id),此刻残留的条目必属已结束的本轮;已收尾的工具
+      // 元数据早在 tool_end 就已删除,故无需按配对挑选。与桌面桥
+      // sweepUnpairedToolMeta 同语义(迟到的 tool_end 兜底走 payload 自带
+      // name 的分支,元数据缺失无害)。
+      Object.keys(lane.toolMeta).forEach(id => { delete lane.toolMeta[id]; });
       for (const item of lane.items) {
         // Aligned with the main lane's chat:done sweep predicate
         // (chat-events.js): only cards still pending/running are in-flight;
@@ -857,11 +901,10 @@ function userMessageText(blocks) {
   )));
 }
 
-// Same classifier family as src/shared/internal-message.mjs (the classic
-// bridge equivalent lives in src/shared/bridge-messages.js): CodeWhale's
-// internal runtime messages (sub-agent handoff / background shell completion /
-// context update) are persisted as role=user for the parent model's context
-// and must never render as user bubbles.
+// 与 src/shared/internal-message.mjs 的内部运行时消息判定同源（classic bridge
+// 的等价实现见 src/shared/bridge-messages.js）：CodeWhale 内部运行时信封
+// （subagent handoff / background shell 完成等）以 role=user 持久化供父模型
+// 上下文使用，展示层不得渲染为用户气泡。
 
 /// SavedSession messages → lane.items（hydration 是 rerenderFromMessages 的精简版：
 /// 覆盖 user / assistant text / thinking / tool_use+tool_result / request_user_input /
@@ -869,17 +912,29 @@ function userMessageText(blocks) {
 /// 方案卡降级语义与 work 冷启动对齐：只还原**只读历史卡**（planId 为空、不可批准）——
 /// 后端没有按会话查询待批方案快照的接口（mode_state 只有 pending_plan_id，work 侧也不读），
 /// 待批方案跨 remount 不再可点批准，用户让 AI 重出方案即可。
-// eslint-disable-next-line sonarjs/cognitive-complexity -- session message hydration: restore each persisted shape by category; splitting would lose paired-state semantics
+// eslint-disable-next-line sonarjs/cognitive-complexity -- legacy view/state aggregator; splitting needs a dedicated design (complexity measured on the merged port, not a regression introduced by this branch)
 export function hydrateNativeLane(lane, saved, timelineEvents = []) {
+  // 只有真正换入新时间线才作废在途读取(2026-11-28 review P2:冷打开旧首读
+  // 压终态):读取过期时调用方传入 lane.timeline 本身(discard 通道),lane 的
+  // 权威时间线并未改变——无条件 bump 会把 chat:done 触发、读取在途的权威
+  // 终态刷新一并作废(终态刷新在 hydrate 期间返回即被丢弃),已结束的一轮
+  // 便停留在旧首读的「处理中」。同一引用 = 未换时间线 = 不动他人读取资格;
+  // 换入读取快照(或空时间线)仍是时间线写入,照旧作废。
+  if (timelineEvents !== lane.timeline) {
+    lane.timelineReadEpoch = (lane.timelineReadEpoch || 0) + 1;
+  }
   // 同窗口切回正在跑的会话时，lane 已被 chat:* 事件推进过：磁盘快照（只落已提交
   // 内容）会滞后于实时状态，hydration 后保留 busy，由后续事件继续推进；冷启动
-  // 首次 hydration 时 lane 无任何 live 痕迹，未配对的 user_start 只能按中断展示。
+  // 首次 hydration 读权威时间线时，在飞轮次带 Rust 的 live 标记按处理中展示，
+  // 无标记的未配对 user_start（真孤儿）才按中断展示。
   const hadLiveTurn = Boolean(
     lane.busy
       || lane.streamId
       || (lane.thinking && lane.thinking.active)
       || Object.keys(lane.toolMeta).length > 0,
   );
+  // 暖重开的在飞流式正文须在下面的重建清空之前摘出(2026-11-28 review P2)。
+  const liveStreamText = lane.streamText || '';
   const messages = saved && Array.isArray(saved.messages) ? saved.messages : [];
   // Tool-gate decisions and guardrail hard-denials are host-visible audit
   // records rather than model messages. Keep them across an authoritative
@@ -913,7 +968,7 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
   lane.toolMeta = {};
   // planSnapshot 是 live 进度（磁盘无对应物），随全量重载清空；历史方案由下方卡片还原。
   lane.planSnapshot = { plan: null, todos: null };
-  for (const message of messages) {
+  for (const [messageIndex, message] of messages.entries()) {
     const role = message && message.role;
     const raw = message && message.content;
     const blocks = Array.isArray(raw)
@@ -929,7 +984,10 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
       }
       if (isInternalUserMessage(blocks)) continue; // 内部运行时信封/交接：保留在模型上下文，不上屏
       const text = userMessageText(blocks);
-      if (text) lane.items.push({ id: nextId(lane), type: 'user', text });
+      // messageIndex = 这条消息在 SavedSession.messages 里的下标：时间线 live 记录
+      // 随 Rust 的锚点(message_index)按它对上自己的 Turn，与 work/web 的
+      // rerenderFromMessages 同一个键。
+      if (text) lane.items.push({ id: nextId(lane), type: 'user', text, messageIndex });
       for (const block of blocks) {
         if (!block || block.type !== 'tool_result') continue;
         const item = [...lane.items].reverse().find(candidate => (
@@ -1021,7 +1079,7 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
     }
     flushText();
     // 本条 assistant 消息用过 plan 工具 → 还原一张只读历史方案卡。
-    if (!sawPlanTool || (!planSnap && !todosSnap)) continue;
+    if (!(sawPlanTool && (planSnap || todosSnap))) continue;
     const snaps = { plan: planSnap, todos: todosSnap };
     lane.items.push({
       id: nextId(lane),
@@ -1065,6 +1123,69 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
   for (const notice of liveChildRecoveryNotices) {
     lane.items.push({ ...notice, id: nextId(lane) });
   }
+  // 暖重开保留在飞回答的已收前缀(2026-11-28 review P2:切回正在生成的会话
+  // 丢失回答前缀):切走再切回仍在流式返回普通文本的会话时,磁盘快照只落已
+  // 提交内容,流式中的正文还不在其中;上面的重建把它连同流式缓冲一起清空,
+  // 后续 chat:delta 会从空缓冲重新起条目,回答只剩切回之后的后半截。
+  // hadLiveTurn 且重开前确有在飞流式正文时,把该轮较新的正文接回。
+  // 归属检查(2026-11-28 review P2:先确认轮次再合并/去重):直播缓冲属于
+  // 最后一条 user 消息开启的轮次——底座在轮次开始时即提交用户消息(先于
+  // 任何 delta),同会话第二问的快照已含其 user 气泡。只有位于该 user 气泡
+  // 之后的快照 assistant 才可能是同一消息的已提交残段;其前的 assistant
+  // (上一轮回答恰与本轮缓冲同文或互为前缀)不得被改写,缓冲也不得因与之
+  // 同文被当作已提交丢弃。快照还没有本轮 user 气泡时(读取早于轮次提交的
+  // 极端时序)无从证明跨轮,维持"末条 assistant 同轮"的既有比较,与批5 行为
+  // 一致。
+  // 归属粒度细化到最后一个 content 段(2026-11-28 review P2:同轮跨工具):
+  // 同一问的两段回复隔着一次工具调用,tool_use 前后由 flushText 拆成两条
+  // assistant 条目。「assistant 位于最后一条 user 之后」会把工具前的第一段
+  // 也算进来——后段(工具后、尚未落盘)与前段同文/前缀时,前段气泡被改写
+  // 或缓冲被当作已提交丢弃。工具卡(含 request_user_input 还原的选择卡)是
+  // 同轮内回复片段的边界:候选残段必须位于最后一个工具之后,否则置空——
+  // 工具后的新段一律在尾部重建,不并入工具前的段。
+  // 方案卡与普通工具卡同待遇(2026-11-28 review P2 批8:暖切回在方案卡前后
+  // 合并不同回复段):hydrate 把 update_plan 等方案工具还原成 plan_card 而
+  // 不是工具卡,只数 tool/user_input 时,方案卡前的第一段仍被当成直播缓冲
+  // 的已提交残段——后段与前段同文时缓冲被当作已提交丢弃(后段只剩之后收到
+  // 的续文),共享前缀时后段重写前段。片段边界因此必须包含 plan_card。
+  //   - 同轮快照 assistant 已含同文(最后一次 delta 与读取之间恰好提交完成)
+  //     → 保留快照条目、丢弃直播缓冲,不重复上屏;
+  //   - 快照文本是该正文的陈旧前缀(提交滞后于流式) → 并入快照条目继续增量;
+  //   - 其余(同轮尚无已提交回答或残段不是前缀) → 在尾部重建流式条目,
+  //     streamId/streamText 一并恢复,后续增量续在同一缓冲上。
+  // 比较按压缩空白:重建把相邻文本块以空行连接并 trim,直播缓冲是原始增量
+  // 串联,分隔差异不构成分叉证据。无法证明同一条消息的分叉文本保持既有
+  // 行为(丢弃直播缓冲)。
+  if (hadLiveTurn && liveStreamText) {
+    let lastUserIndex = -1;
+    let lastToolIndex = -1;
+    let turnAssistant = null;
+    let turnAssistantIndex = -1;
+    lane.items.forEach((item, index) => {
+      if (!item) return;
+      if (item.type === 'user') lastUserIndex = index;
+      else if (['tool', 'user_input', 'plan_card'].includes(item.type)) lastToolIndex = index;
+      else if (item.type === 'assistant') { turnAssistant = item; turnAssistantIndex = index; }
+    });
+    // turnAssistant 仅在它位于最后一条 user 与最后一个工具/方案卡之后时才是
+    // 本轮的已提交残段;否则(上一轮的回答、工具或方案卡前段,或无 assistant)
+    // 置空,走尾部重建。
+    if (turnAssistantIndex <= lastUserIndex || turnAssistantIndex <= lastToolIndex) turnAssistant = null;
+    const savedNorm = String((turnAssistant && turnAssistant.text) || '').replaceAll(/\s+/g, ' ').trim();
+    const liveNorm = liveStreamText.replaceAll(/\s+/g, ' ').trim();
+    if (savedNorm !== liveNorm) {
+      if (turnAssistant && savedNorm && liveNorm.startsWith(savedNorm)) {
+        turnAssistant.text = liveStreamText;
+        turnAssistant.streaming = true;
+        lane.streamId = turnAssistant.id;
+      } else {
+        const item = { id: nextId(lane), type: 'assistant', text: liveStreamText, streaming: true };
+        lane.items.push(item);
+        lane.streamId = item.id;
+      }
+      lane.streamText = liveStreamText;
+    }
+  }
   lane.timeline = Array.isArray(timelineEvents) ? [...timelineEvents] : [];
   // Restore the newest usage-bearing turn or compaction snapshot after the mutable lane is
   // recreated. Without this, remounting hides the chip or restores pre-compaction usage.
@@ -1081,6 +1202,15 @@ export function hydrateNativeLane(lane, saved, timelineEvents = []) {
     lane.tokens = { input: Number(lastUsage.usage.input_tokens), max: max > 0 ? max : lane.tokens.max };
   }
   lane.busy = hadLiveTurn;
+  // 保留忙碌的恢复来源(2026-11-27 review P2:重复加载清掉来源标志):
+  // hadLiveTurn 是 lane 自己的直播状态(发送/流式/工具在飞),切走再切回同一
+  // 会话时它保留的这份忙碌,可能本就是上一轮 loadSession 从后端恢复的
+  // (busyRestored=true)。无条件清掉后,loadSession 的 pending 分支见 lane
+  // 已忙便跳过重置,投影退回发送方通道——旧问答被当成当前轮,完成时间与
+  // 错误被清掉,待替换记录也绕过恢复通道的跳过保护。恢复来源随忙碌保留;
+  // lane 自己的发送/turn 事件(appendLocalUserMessage / chat:user_message /
+  // chat:turn_started)会把标志翻回 false,之后重复加载仍保持发送方通道。
+  lane.busyRestored = hadLiveTurn && lane.busyRestored === true;
   if (!lane.busy) lane.thinking = null;
   lane.hydrated = true;
   return lane;
@@ -1097,6 +1227,7 @@ export function projectNativeLane(lane, sessionId, options = {}) {
   return projectDeepSeekConversation({
     chatItems: conversationItemsForMode(annotateAgentSpawnGroups(lane ? lane.items : [])),
     busy: Boolean(lane && lane.busy),
+    restoredBusy: Boolean(lane && lane.busyRestored),
     thinking: lane ? lane.thinking : null,
     tokens: lane ? lane.tokens : null,
     sessionId,
@@ -1144,4 +1275,444 @@ export async function replayNativePendingApprovals({ lane, sessionId, fetchPendi
     }) || changed;
   });
   return changed;
+}
+
+/// loadSession 的 pending 查询忙碌恢复验收(2026-11-27 review P2:迟到的会话
+/// 状态可以在本轮结束后恢复忙碌;2026-11-28 review P2:会话级忙碌决定停止/
+/// 发送,轮次徽章单独归属;同日 review P2:同版本明确空闲清除查询恢复的
+/// 忙碌)。`get_pending_user_inputs` 返回的 busy 是查询采样
+/// 时刻的快照,完成事件与查询返回的先后不受约束——采样在本轮仍在飞、完成
+/// 事件先于查询返回时,迟到结果不得把同一会话再次设为忙碌(重新显
+/// 示「处理中」并阻挡下一次发送)。时间线读取有终态保护(timelineReadEpoch),
+/// 这份状态走独立写入路径,按状态版本验收:
+///   - 发起查询时的 `queryEpoch` 与当前 timelineReadEpoch 不一致:查询在途
+///     期间处理过 turn 生命周期事件(本/新轮终态、turn_started、本页发送),
+///     采样已过期;
+///   - 版本未前进的采样是后端对「会话仍在运行」的权威陈述,直接恢复会话级
+///     忙碌(停止入口/发送禁用),不要求 lane 时间线存在未配对开行——两次
+///     版本核对不一致时 loadSession 的正文重读管线省略时间线(空),此前按
+///     开行验收会让运行中的会话误显空闲并开放发送入口;
+///   - 轮次徽章的归属由投影侧时间线记录单独核对(restoredBusy 通道只在记录
+///     配到具体轮次时给该轮 running,projectDeepSeekConversation 的发送方
+///     覆盖对它关闭):时间线省略/读取失败时不给任何轮次套运行状态,旧问答
+///     的完成时间与错误原样保留;
+///   - 明确的空闲响应同样按版本验收(2026-11-28 review P2:查询恢复的忙碌
+///     在重开后无人清除):上一轮 loadSession 从查询恢复了忙碌、结束事件
+///     此后未到(事件丢失/投递缺口)时,重开的 pending 查询返回 busy=false
+///     却在函数入口被直接丢弃——查询恢复的忙碌没有结束事件可等,永远占着
+///     停止入口并拒绝发送。同一会话、同一状态版本(非迟到)的明确空闲是
+///     后端对「会话已结束」的权威陈述,清掉此前由查询恢复的忙碌
+///     (busyRestored=true 通道);状态版本已前进的空闲采样仍是过期快照,
+///     继续拦截。本地主动发起的忙碌(busyRestored=false 发送方通道)不受
+///     空闲响应清除——刚发送的轮次可能尚未登记进后端忙碌账目,采样无害
+///     假空闲不得掐断在飞发送;它的清除只归轮次终态事件。
+/// 返回是否恢复了忙碌(测试钉;空闲清除路径返回 false,状态以 lane 字段为准)。
+/// 挂起确认卡的还原与忙碌无关,调用方先行处理。
+export function restoreBusyFromPendingQuery(lane, pendingState, queryEpoch) {
+  if (!pendingState || !pendingState.busy) {
+    // 明确空闲:版本一致才清除查询恢复的忙碌(发送方通道与迟到采样除外)。
+    if (!pendingState || (lane.timelineReadEpoch || 0) !== queryEpoch) return false;
+    if (!lane.busy || lane.busyRestored !== true) return false;
+    lane.busy = false;
+    lane.busyRestored = false;
+    lane.thinking = null;
+    return false;
+  }
+  // 发送方通道的忙碌(本页发送/事件推进)不被迟到的查询改写来源标志。
+  if (lane.busy) return false;
+  if ((lane.timelineReadEpoch || 0) !== queryEpoch) return false;
+  lane.busy = true;
+  // 从后端恢复的忙碌不是发送方自己的通道:lane 的内容快照仍来自磁盘,
+  // 编辑重发的「待替换」记录在置位期间不得经 busy 通道配对(投影侧以
+  // restoredBusy 区分,2026-11-26 review 冷读窗口 b)。lane 自己的
+  // 发送/turn 事件会把本标记清回 false。
+  lane.busyRestored = true;
+  if (!lane.thinking || !lane.thinking.active) {
+    lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
+  }
+  return true;
+}
+
+// Completion/submit-failure refresh changes timeline only: live bubbles, composer
+// drafts, pending requests and control state remain owned by their original paths.
+function authoritativeTimelineCoversCurrentTurn(local, authoritative, turnAnchor) {
+  const localStarts = local.filter(event => event?.event === 'user_start');
+  const current = localStarts.at(-1);
+  if (!current && !turnAnchor) return true;
+  const incoming = authoritative.filter(event => event?.event === 'user_start').at(-1);
+  if (!incoming?.turn_id) return false;
+  const priorIds = new Set([...(turnAnchor?.knownStartIds || []), ...localStarts.slice(0, -1).map(event => event.turn_id)]);
+  if (priorIds.has(incoming.turn_id)) return false;
+  // submittedAt is captured before IPC. Event receipt time is deliberately not
+  // used: backend timing can precede a received native chat:turn_started event.
+  if (Number.isFinite(turnAnchor?.submittedAt)
+      && (!Number.isFinite(Number(incoming.timestamp)) || Number(incoming.timestamp) < turnAnchor.submittedAt)) return false;
+  if (current && !priorIds.has(current.turn_id)
+      && local.some(event => event?.event === 'assistant_done' && event.turn_id === current.turn_id)
+      && authoritative.every(event => !(event?.event === 'assistant_done' && event.turn_id === incoming.turn_id))) return false;
+  return true;
+}
+
+export async function refreshNativeTurnTimeline(lane, readTimeline, ownsLane) {
+  lane.timelineReadToken = (lane.timelineReadToken || 0) + 1;
+  const token = lane.timelineReadToken;
+  const epoch = lane.timelineReadEpoch || 0;
+  const latestStart = events => [...(events || [])].reverse().find(event => event?.event === 'user_start')?.turn_id || null;
+  const anchor = latestStart(lane.timeline);
+  let authoritative;
+  try { authoritative = await readTimeline(); } catch { return false; }
+  if (!ownsLane() || lane.timelineReadToken !== token || (lane.timelineReadEpoch || 0) !== epoch
+      || latestStart(lane.timeline) !== anchor || !Array.isArray(authoritative) || !authoritative.length) return false;
+  if (!authoritativeTimelineCoversCurrentTurn(lane.timeline, authoritative, lane.timelineTurnAnchor)) return false;
+  const terminals = new Map(authoritative.filter(event => event?.event === 'assistant_done').map(event => [event.turn_id, event]));
+  const starts = new Set(authoritative.filter(event => event?.event === 'user_start').map(event => event.turn_id));
+  if (lane.timeline.some(event => event?.event === 'assistant_done' && starts.has(event.turn_id) && !terminals.has(event.turn_id))) return false;
+  const latestCompletion = events => Math.max(0, ...events.filter(event => event?.event === 'assistant_done').map(event => Number(event.timestamp) || 0));
+  if (latestCompletion(lane.timeline) > latestCompletion(authoritative) + 5000) return false;
+  const local = new Map(lane.timeline.filter(event => event?.event === 'assistant_done').map(event => [event.turn_id, event]));
+  const nextTimeline = authoritative.map(event => {
+    const previous = event?.event === 'assistant_done' && local.get(event.turn_id);
+    return previous ? { ...event, user_error: event.user_error || previous.user_error || null } : { ...event };
+  });
+  if (sameTimelineRows(lane.timeline, nextTimeline)) return false;
+  lane.timeline = nextTimeline;
+  lane.timelineReadEpoch = (lane.timelineReadEpoch || 0) + 1;
+  return true;
+}
+
+function sameTimelineRows(current, next) {
+  if (current.length !== next.length) return false;
+  for (let index = 0; index < current.length; index += 1) {
+    const left = current[index] || {};
+    const right = next[index] || {};
+    const leftKeys = Object.keys(left);
+    const rightKeys = Object.keys(right);
+    if (leftKeys.length !== rightKeys.length) return false;
+    for (const key of leftKeys) {
+      if (!Object.prototype.hasOwnProperty.call(right, key)) return false;
+      if (Object.is(left[key], right[key])) continue;
+      if (left[key] && right[key] && typeof left[key] === 'object' && typeof right[key] === 'object') {
+        if (JSON.stringify(left[key]) !== JSON.stringify(right[key])) return false;
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+const MAX_HYDRATION_REREAD_ATTEMPTS = 3;
+const HYDRATION_REREAD_BACKOFF_MS = 80;
+const COLD_HYDRATION_RECOVERY_DELAYS_MS = [300, 800, 1500];
+
+function defaultHydrationSleep(ms) {
+  return new Promise(resolve => { setTimeout(resolve, ms); });
+}
+
+/// Body adoption guard for loadSession. Live turn lifecycle events
+/// (chat:user_message / turn_started / local send / terminal chat:done via
+/// recordTurnCompleted) advance timelineReadEpoch, so a body snapshot taken
+/// before those events must never rebuild lane.items over newer live items:
+///   - Epoch unchanged since loadSession started its first read: adopt the
+///     verified first-read snapshot (consistentSaved) directly, no reread IPC.
+///   - Epoch advanced before adoption: reread the body. Each reread captures
+///     a fresh timelineReadEpoch immediately before THAT io.reread() call and
+///     accepts the reread snapshot only when io.isCurrent() still holds and
+///     timelineReadEpoch is unchanged when that reread settles. Accepted
+///     snapshots are applied by the caller via hydrateNativeLane, which sets
+///     lane.hydrated = true for the epoch-consistent adoption.
+///   - Epoch advanced again during a reread: the snapshot may predate the new
+///     live progress, so wait HYDRATION_REREAD_BACKOFF_MS between attempts
+///     (never after the last attempt) and retry with a freshly captured epoch,
+///     up to MAX_HYDRATION_REREAD_ATTEMPTS reread attempts in total. Backoff
+///     lets attempts span quiet windows instead of one microtask burst.
+///     io.sleep(ms) optionally injects the wait for tests. io.isCurrent() is
+///     checked before and after the wait; losing currentness aborts the load.
+///   - Retries exhausted (persistent epoch churn): return skip=true so the
+///     caller never calls hydrateNativeLane. Live lane.items and lane.timeline
+///     stay intact and lane.hydrated is NOT set here. For a cold lane this is
+///     a transient skip, not the final state: the caller pairs it with
+///     createNativeColdHydrationRecovery (delayed retries plus chat:done
+///     retries) so a later epoch-consistent hydration still completes.
+///   - Reread IPC failure: report through io.onRereadFailure (no retry on
+///     transport errors) and skip for BOTH warm and cold lanes (round-16
+///     review P2): reaching the reread loop means the epoch moved, so the
+///     first-read snapshot predates live progress received during the
+///     timeline wait — adopting it would rebuild lane.items over a newer
+///     live answer. Skipping keeps the live items and hands the retry to the
+///     cold-hydration recovery chain within its bounded budget; for warm
+///     lanes a skip is also safe (nothing is rebuilt, lane.hydrated stays).
+/// Returns { saved, skip, aborted }: aborted=true discards the whole load;
+/// skip=true skips hydrateNativeLane (live lane.items / lane.hydrated untouched).
+export async function resolveNativeHydrationSnapshot(lane, laneEpochAtReadStart, consistentSaved, io) {
+  if ((lane.timelineReadEpoch || 0) === laneEpochAtReadStart) {
+    return { saved: consistentSaved, skip: false, aborted: false };
+  }
+  const sleep = typeof io.sleep === 'function' ? io.sleep : defaultHydrationSleep;
+  for (let attempt = 0; attempt < MAX_HYDRATION_REREAD_ATTEMPTS; attempt += 1) {
+    if (!io.isCurrent()) return { saved: null, skip: true, aborted: true };
+    const epochBeforeReread = lane.timelineReadEpoch || 0;
+    let rereadSaved = null;
+    let rereadError = null;
+    try {
+      rereadSaved = await io.reread();
+    } catch (err) {
+      rereadError = err;
+    }
+    if (!io.isCurrent()) return { saved: null, skip: true, aborted: true };
+    if (rereadError) {
+      if (typeof io.onRereadFailure === 'function') io.onRereadFailure(rereadError);
+      // Round-16 review P2: never adopt the known-stale first read. The epoch
+      // moved to enter this loop, so live events (a newer answer/completion)
+      // landed during the wait; skipping keeps them and the cold-hydration
+      // recovery chain retries within its bounded budget.
+      return { saved: null, skip: true, aborted: false };
+    }
+    if ((lane.timelineReadEpoch || 0) === epochBeforeReread) {
+      return { saved: rereadSaved || consistentSaved, skip: false, aborted: false };
+    }
+    if (attempt + 1 >= MAX_HYDRATION_REREAD_ATTEMPTS) continue;
+    if (!io.isCurrent()) return { saved: null, skip: true, aborted: true };
+    await sleep(HYDRATION_REREAD_BACKOFF_MS);
+    if (!io.isCurrent()) return { saved: null, skip: true, aborted: true };
+  }
+  return { saved: null, skip: true, aborted: false };
+}
+
+/**
+ * Self-heals a cold lane that skipped hydration after reread epoch churn so
+ * lane.hydrated is never latched false for the session lifetime. Combines a
+ * bounded delayed-reload chain after an exhausted skip with event-driven
+ * retries on chat:done (a turn terminal is followed by a quiet window, so its
+ * reload can accept an epoch-consistent snapshot). A REJECTED reload (e.g.
+ * the superseding load_session from a chat:done trigger failing) settles
+ * through the same bounded chain instead of being swallowed. A lane never
+ * overlaps ITS OWN recovery reloads; once lane.hydrated becomes true (or the
+ * lane is no longer active/owned), its timers and chat:done triggers become
+ * no-ops; and a chat:done arriving while THIS lane's reload is still in
+ * flight is never dropped — one completion is retained per activation and
+ * the reload's settlement retries it (fresh budget, immediate reload) while
+ * the lane is still cold (round-42 review P2: the in-flight reload is
+ * frequently the very loadSession whose post-settlement awaits deliver the
+ * completion, so dropping it there used to leave a cold lane with the whole
+ * budget spent and no timer, and sending stayed disabled).
+ * @param {(sessionId: string) => Promise<unknown>} reload - Guarded session reload (e.g. guardedReload).
+ * @param {object} options - Ownership predicate and optional timer/delay overrides for tests.
+ * @param {(sessionId: string, lane: object) => boolean} options.isActive - Whether lane is still the mounted active lane for sessionId.
+ * @param {number[]} [options.delaysMs] - Delays for the bounded post-exhaustion retry chain; defaults to [300, 800, 1500].
+ * @param {typeof globalThis.setTimeout | null} [options.setTimeout] - Timer factory override for tests.
+ * @param {typeof globalThis.clearTimeout | null} [options.clearTimeout] - Timer cancel override for tests.
+ */
+export function createNativeColdHydrationRecovery(reload, {
+  isActive,
+  delaysMs = COLD_HYDRATION_RECOVERY_DELAYS_MS,
+  setTimeout: setTimeoutOption = null,
+  clearTimeout: clearTimeoutOption = null,
+} = {}) {
+  const scheduleTimer = setTimeoutOption || ((callback, ms) => setTimeout(callback, ms));
+  const cancelTimer = clearTimeoutOption || (handle => clearTimeout(handle));
+  const delays = Array.isArray(delaysMs) && delaysMs.length ? delaysMs : COLD_HYDRATION_RECOVERY_DELAYS_MS;
+  // PR #940 round-31 review P2 (finding 5): the bounded-chain budget and the
+  // in-flight flag are PER LANE. The controller instance is shared across
+  // native lanes (CodexAcpView keeps one ref); the previous singleton
+  // {timer, armedOwner, generation, nextDelayedStep, inFlight} let session
+  // A's exhausted or pending recovery starve a freshly opened session B —
+  // B's chat:done trigger returned on the shared in-flight flag, B's settle
+  // found the shared step exhausted by A's chain, and with no further events
+  // lane.hydrated stayed false and sending stayed disabled. Each lane now
+  // owns its chain (its own step budget, timer, generation and in-flight
+  // flag), so one lane's recovery may run while another lane's reload is
+  // still pending; a lane never overlaps its own reloads. The map is
+  // view-scoped (cancel() runs at view unmount), so strong lane refs stay
+  // bounded by the component lifetime like the lanes map itself.
+  const laneChains = new Map();
+
+  const chainFor = (lane) => {
+    let chain = laneChains.get(lane);
+    if (!chain) {
+      chain = {
+        step: 0,
+        timer: null,
+        generation: 0,
+        inFlight: false,
+        flightSeq: 0,
+        pendingDone: false,
+      };
+      laneChains.set(lane, chain);
+    }
+    return chain;
+  };
+
+  const clearLaneTimer = (lane) => {
+    const chain = chainFor(lane);
+    if (chain.timer !== null) {
+      cancelTimer(chain.timer);
+      chain.timer = null;
+    }
+  };
+
+  // Shared settle arm (bounded chain): called by onHydrationSettled and by a
+  // rejected recovery reload — both are "settled but not hydrated" outcomes.
+  // Only the caller's OWN chain is touched: a settle from one lane must never
+  // wipe another lane's pending retry (round-16 review P2, now structural —
+  // per-lane state makes cross-lane interference impossible).
+  const settleAndArm = (sessionId, lane) => {
+    const chain = chainFor(lane);
+    if (lane.hydrated || !isActive(sessionId, lane)) {
+      chain.step = 0;
+      clearLaneTimer(lane);
+      return;
+    }
+    if (chain.step >= delays.length) {
+      clearLaneTimer(lane);
+      return;
+    }
+    armDelayed(sessionId, lane, chain.step);
+  };
+
+  const runReload = (sessionId, lane) => {
+    const chain = chainFor(lane);
+    chain.inFlight = true;
+    // PR #940 round-36 review P2: a stale activation's reload may still be
+    // pending when the session is re-activated (beginLaneActivation below
+    // resets the chain and starts fresh flights). The obsolete flight must
+    // neither clear the current flight's in-flight marker in its settlement
+    // nor arm a settle from its dead context — both are guarded by the
+    // flight identity.
+    const flight = ++chain.flightSeq;
+    let rejected = false;
+    Promise.resolve()
+      .then(() => reload(sessionId))
+      .catch(() => { rejected = true; return null; })
+      // .finally (not .then) keeps the base guarantee: inFlight resets on
+      // every settled outcome, before the settle arm below runs.
+      .finally(() => { if (chain.flightSeq === flight) chain.inFlight = false; })
+      .then(() => {
+        if (!(lane && !lane.hydrated && isActive(sessionId, lane)
+          && chain.flightSeq === flight)) {
+          return;
+        }
+        // A rejected reload (PR #940 round-6 review P2: the second
+        // load_session issued from a chat:done trigger while the initial
+        // hydration read is still awaiting its timeline) used to be swallowed
+        // here with no timer re-armed — lane.hydrated stayed false with no
+        // further trigger, sessionReady never flipped, and the native session
+        // could not send. Settle a failed attempt through the same bounded
+        // chain as a settled hydration: retry while the lane is still the
+        // active mounted owner, stop once hydrated or exhausted.
+        if (rejected) {
+          settleAndArm(sessionId, lane);
+        }
+        // PR #940 round-42 review P2: a chat:done delivered DURING the
+        // in-flight reload is retained (onChatDone below), never dropped.
+        // The retained completion fires exactly once here, after settlement,
+        // when the lane is still cold: a completion is a fresh event
+        // trigger, so it restarts the bounded budget (the same step reset a
+        // non-coalesced onChatDone would have applied) and reloads
+        // immediately. The in-flight reload itself is the very loadSession
+        // whose post-settlement awaits (pending inputs, approvals,
+        // controls) deliver the completion, so without this retention the
+        // dropped done left a cold lane with the whole budget spent and no
+        // timer — sending stayed disabled until some unrelated event.
+        if (chain.pendingDone) {
+          chain.pendingDone = false;
+          chain.step = 0;
+          clearLaneTimer(lane);
+          runReload(sessionId, lane);
+        }
+      });
+  };
+
+  const armDelayed = (sessionId, lane, step) => {
+    clearLaneTimer(lane);
+    const chain = chainFor(lane);
+    const token = ++chain.generation;
+    chain.timer = scheduleTimer(() => {
+      if (token !== chain.generation) return;
+      chain.timer = null;
+      if (lane.hydrated || !isActive(sessionId, lane)) return;
+      if (chain.inFlight) {
+        armDelayed(sessionId, lane, step);
+        return;
+      }
+      chain.step = step + 1;
+      runReload(sessionId, lane);
+    }, delays[step]);
+  };
+
+  return {
+    // Call after loadSession has applied (or skipped) the hydration snapshot
+    // for a non-aborted hydration result.
+    onHydrationSettled(sessionId, lane) {
+      settleAndArm(sessionId, lane);
+    },
+    // Call when the view activates a session (its session-switch edge, before
+    // the fresh initial read starts). PR #940 round-36 review P2: recovery
+    // state belongs to ONE activation. Leaving a session while a delayed
+    // reload of its spent chain was in flight and returning later used to
+    // inherit that state: the stale in-flight marker swallowed the completion
+    // arriving during the fresh initial read (onChatDone's gate), the
+    // obsolete response resolved with no retry, and the fresh read's settle
+    // found all three steps spent — no timer, lane still cold, sending
+    // disabled with no further event. Reset the budget, kill the previous
+    // activation's pending delayed fires, and retire its in-flight reload:
+    // its settlement keeps the lane's state untouched (the flight identity
+    // guard in runReload).
+    beginLaneActivation(lane) {
+      const chain = chainFor(lane);
+      chain.step = 0;
+      chain.generation += 1;
+      clearLaneTimer(lane);
+      chain.flightSeq += 1;
+      chain.inFlight = false;
+      // Retention belongs to ONE activation like the rest of the chain: a
+      // completion retained by the previous activation must not reload
+      // behind the fresh initial read (round-42 review P2).
+      chain.pendingDone = false;
+    },
+    // Call on native chat:done after applyNativeChatEvent has processed it.
+    onChatDone(sessionId, lane) {
+      const chain = chainFor(lane);
+      if (lane.hydrated) {
+        // Owner-first (round-16 review P2): a hydrated completion resets only
+        // its OWN chain — a hydrated BACKGROUND session's done event
+        // previously cleared the armed timer of the cold ACTIVE session
+        // unconditionally, leaving it unable to send until some other trigger
+        // fired.
+        chain.step = 0;
+        clearLaneTimer(lane);
+        return;
+      }
+      if (!isActive(sessionId, lane)) return;
+      // The in-flight gate is per lane (round-31 review P2): another lane's
+      // pending recovery reload must not suppress this lane's chat:done
+      // recovery. PR #940 round-42 review P2: a completion arriving while
+      // THIS lane's reload is in flight used to be dropped here — the
+      // in-flight reload is frequently the very loadSession whose
+      // post-settlement awaits (pending inputs, approvals, controls) deliver
+      // the completion, so after the third delayed retry the budget was
+      // spent, the drop left no timer and no further trigger, and a cold
+      // lane could not send. Retain ONE completion for the current
+      // activation; the reload's settlement retries it while the lane is
+      // still cold (the load's own settle has already reported and cannot
+      // see it).
+      if (chain.inFlight) {
+        chain.pendingDone = true;
+        return;
+      }
+      chain.step = 0;
+      clearLaneTimer(lane);
+      runReload(sessionId, lane);
+    },
+    cancel() {
+      for (const chain of laneChains.values()) {
+        chain.step = 0;
+        chain.generation += 1;
+        chain.pendingDone = false;
+        if (chain.timer === null) continue;
+        cancelTimer(chain.timer);
+        chain.timer = null;
+      }
+    },
+  };
 }

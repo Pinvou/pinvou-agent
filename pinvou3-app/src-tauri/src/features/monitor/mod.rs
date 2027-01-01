@@ -91,6 +91,7 @@ pub struct RamSnapshot {
     pub swap_used_kib: u64,
 }
 
+/// 应用级快照（app 版本与会话运行时长）；主机内存快照见上方 `RamSnapshot`。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct AppSnapshot {
     pub pinvou3_version: &'static str,

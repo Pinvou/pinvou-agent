@@ -107,6 +107,33 @@
     },
   ];
 
+  // Runtime-marker copy is owned by shared/runtime-error-messages.mjs (the
+  // single zh/en/ja table). That ESM module publishes the same table to
+  // window.PinvouRuntimeErrorMessages when the app bundle executes; this
+  // classic script cannot import it, so the table is read lazily at call
+  // time (the classic script loads first by design). The camelCase keys are
+  // this bridge's stable bt() keys, mapped to the backend marker tokens.
+  const runtimeErrorMarkerTokens = {
+    pptxSessionProfileUnavailable: "pptx_session_profile_unavailable",
+    gongwenSessionProfileUnavailable: "gongwen_session_profile_unavailable",
+    checkpointBusy: "CHECKPOINT_BUSY",
+  };
+  const emptyRuntimeErrorMessages = { zh: {}, en: {}, ja: {} };
+
+  function sharedRuntimeErrorMessages() {
+    const shared = typeof window !== "undefined" && window.PinvouRuntimeErrorMessages;
+    return shared && shared.messages ? shared.messages : emptyRuntimeErrorMessages;
+  }
+
+  function runtimeErrorMessage(key, language) {
+    const table = sharedRuntimeErrorMessages();
+    const tag = String(language || "zh-Hans").toLowerCase();
+    const copy = tag.indexOf("en") === 0 ? table.en
+      : tag.indexOf("ja") === 0 ? table.ja
+        : table.zh;
+    return copy[runtimeErrorMarkerTokens[key]];
+  }
+
   function computerUseKnownErrorText(message, language) {
     const known = computerUseKnownErrors[String(message || "")];
     if (known) {
@@ -171,7 +198,21 @@
     if (!foundEnvelope) return false;
     if (!remainder || /^<turn_meta_unchanged\s*\/>$/i.test(remainder)) return true;
     const lowerRemainder = remainder.toLowerCase();
-    return lowerRemainder.startsWith("<turn_meta>") && lowerRemainder.endsWith("</turn_meta>");
+    return lowerRemainder.indexOf("<turn_meta>") === 0 && lowerRemainder.endsWith("</turn_meta>");
+  }
+
+  // CodeWhale may persist a prompt-cache delta as a user-role message so the
+  // model keeps the effective session context. It is runtime metadata, not a
+  // user turn. Match the complete canonical shape only: a user's mention or
+  // quotation of the tag must remain visible.
+  function isContextUpdateRuntimeMessage(value) {
+    const text = String(value || "").trim().replaceAll('\r\n', "\n");
+    const prefix = [
+      "<context_update>",
+      "Session context changed since it was pinned; the pinned system prompt is unchanged. Delta (+ added, - removed):",
+      "",
+    ].join("\n");
+    return text.indexOf(prefix) === 0 && text.endsWith("\n</context_update>");
   }
 
   function userMessageInputProvenance(blocks) {
@@ -183,20 +224,6 @@
       if (provenance) return provenance;
     }
     return "";
-  }
-
-  // CodeWhale may persist a prompt-cache delta as a user-role message so the
-  // model keeps the effective session context. It is runtime metadata, not a
-  // user turn. Match the complete canonical shape only: a user's mention or
-  // quotation of the tag must remain visible.
-  function isContextUpdateRuntimeMessage(value) {
-    const text = String(value || "").trim().replaceAll("\r\n", "\n");
-    const prefix = [
-      "<context_update>",
-      "Session context changed since it was pinned; the pinned system prompt is unchanged. Delta (+ added, - removed):",
-      "",
-    ].join("\n");
-    return text.startsWith(prefix) && text.endsWith("\n</context_update>");
   }
 
   // Sum of the context_update boundary counts already handed out to a
@@ -316,7 +343,7 @@
     if (isInternalRuntimeUserMessage(value)) return true;
     const text = String(value || "").trim().toLowerCase();
     return /^<turn_meta_unchanged\s*\/>$/.test(text) ||
-      (text.startsWith("<turn_meta>") && text.endsWith("</turn_meta>"));
+      (text.indexOf("<turn_meta>") === 0 && text.endsWith("</turn_meta>"));
   }
 
   // A persisted user message is internal only when every non-empty text block
@@ -365,6 +392,25 @@
     COMPACTION_SUMMARY_MARKERS,
     COMPACTION_CHECKPOINT_PROVENANCE,
     computerUseKnownErrorText,
+    runtimeErrorMessage,
+    // Locale-first camelCase projection of the shared runtime-marker table
+    // (owner: shared/runtime-error-messages.mjs via
+    // window.PinvouRuntimeErrorMessages); empty per locale until the app
+    // bundle publishes the shared table, and value parity with the owner
+    // holds by construction.
+    get runtimeErrorMessages() {
+      const table = sharedRuntimeErrorMessages();
+      const projected = { zh: {}, en: {}, ja: {} };
+      const keys = Object.keys(runtimeErrorMarkerTokens);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const token = runtimeErrorMarkerTokens[key];
+        projected.zh[key] = table.zh[token];
+        projected.en[key] = table.en[token];
+        projected.ja[key] = table.ja[token];
+      }
+      return projected;
+    },
     // Error texts the gate missed (gateway/proxy custom bodies, raw
     // provider messages) do not become model-service notices but still get
     // displayed as bare strings / red text. Redact unconditionally in

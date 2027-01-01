@@ -63,7 +63,7 @@ use pinvou3_lib::platform::credential_store::{
 use pinvou3_lib::platform::prefs::{
     ColorScheme, CredentialStateOps, Language, MODEL_API_KEY_ENV_OVERRIDE,
     MODEL_PROVIDER_KIND_CODING_PLAN, MODEL_PROVIDER_KIND_CUSTOM, MODEL_PROVIDER_KIND_OFFICIAL_API,
-    ModelPreset, SavedModel, SearchProvider, Theme, UserPrefs,
+    ModelPreset, ModelSelectionRef, SavedModel, SearchProvider, Theme, UserPrefs,
 };
 
 use crate::support::{
@@ -1445,6 +1445,13 @@ fn add<S: CredentialStore>(
         has_secret: false,
         credential_action: None,
         first_run_synthesized: false,
+        // Editor-intent flags are incoming GUI-request markers, never row
+        // semantics: a machine-created `models add` row is a fresh record, not
+        // an editor round-trip on an existing one (the same posture every
+        // programmatic constructor in src-tauri uses).
+        preserve_context_window_tokens: false,
+        context_window_edit_requested: false,
+        reasoning_effort_only: false,
     };
     // Captured before the move into the transaction closure (review P2):
     // the rollback must address the credential that was actually written,
@@ -1560,7 +1567,13 @@ fn add<S: CredentialStore>(
                     let persisted = hit;
                     retained_id.borrow_mut().clone_from(&persisted);
                     if set_active {
-                        prefs.advanced.active_model_id = Some(persisted);
+                        // Round-16 review P2: activation must go through the
+                        // same setter as `models use` — the typed
+                        // default_model_ref drives unbound interactive session
+                        // spawn (engine_pool), and writing only the legacy
+                        // active_model_id mirror left the pool selecting the
+                        // previous model while the list showed this one.
+                        prefs.set_default_model_ref(ModelSelectionRef::local(persisted))?;
                     }
                     return Ok(());
                 } else {
@@ -1574,11 +1587,15 @@ fn add<S: CredentialStore>(
             credential_written.store(true, std::sync::atomic::Ordering::Release);
             let persisted = prefs.upsert_model(stored)?;
             if retired_stock_was_active.get() {
-                prefs.advanced.active_model_id = Some(persisted.clone());
+                // The retired record was the typed default: follow the
+                // conversion the same way `models use` activates (round-16
+                // review P2), or unbound interactive sessions keep spawning
+                // the retired id while the list shows the converted one.
+                prefs.set_default_model_ref(ModelSelectionRef::local(persisted.clone()))?;
             }
             retained_id.borrow_mut().clone_from(&persisted);
             if set_active {
-                prefs.advanced.active_model_id = Some(persisted);
+                prefs.set_default_model_ref(ModelSelectionRef::local(persisted))?;
             }
             Ok(())
         },
@@ -1965,7 +1982,13 @@ fn edit<S: CredentialStore>(
                 }
             })?;
             if set_active {
-                prefs.advanced.active_model_id = Some(id.to_owned());
+                // Round-16 review P2: `models edit --set-active` must activate
+                // through the same setter as `models use` — the legacy
+                // active_model_id mirror alone left the typed
+                // default_model_ref pointing at the previous model, so an
+                // unbound interactive session spawned the old model while the
+                // list showed this edit active.
+                prefs.set_default_model_ref(ModelSelectionRef::local(id.to_owned()))?;
             }
             Ok(())
         },
@@ -2147,8 +2170,7 @@ fn use_model(id: &str, output: OutputMode) -> Result<CliOutcome, CliError> {
         if prefs.model_by_id(id).is_none() {
             return Err(format!("model not found: {id}"));
         }
-        prefs.advanced.active_model_id = Some(id.to_owned());
-        Ok(())
+        prefs.set_default_model_ref(ModelSelectionRef::local(id.to_owned()))
     })
     .map_err(prefs_error)?;
     let text = render(
@@ -11973,7 +11995,7 @@ mod tests {
     #[test]
     fn stock_conversion_conflicting_identity_refuses_before_the_credential_write() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let home = TempHome::new("add-stock-conflict-precheck");
+        let _home = TempHome::new("add-stock-conflict-precheck");
         let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-conflict");
         let store = RecordingStore::new();
 
@@ -12009,6 +12031,9 @@ mod tests {
                 has_secret: false,
                 credential_action: None,
                 first_run_synthesized: true,
+                preserve_context_window_tokens: false,
+                context_window_edit_requested: false,
+                reasoning_effort_only: false,
             });
             prefs.advanced.active_model_id = Some("default".to_owned());
             Ok(())
@@ -13242,5 +13267,151 @@ mod tests {
             Some("none".to_string()),
             "clearing the key keeps the endpoint's keyless statement"
         );
+    }
+
+    #[test]
+    fn use_model_updates_typed_default_ref_alongside_active_model_id() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("use-model-default-ref");
+        let base = UserPrefs::load().advanced.saved_models[0].clone();
+        let mut model_a = base.clone();
+        model_a.id = "model-a".to_owned();
+        model_a.model = "wire-a".to_owned();
+        model_a.credential_ref = None;
+        model_a.first_run_synthesized = false;
+        let mut model_b = base;
+        model_b.id = "model-b".to_owned();
+        model_b.model = "wire-b".to_owned();
+        model_b.credential_ref = None;
+        model_b.first_run_synthesized = false;
+        UserPrefs::update_transaction(|prefs| {
+            prefs.advanced.saved_models = vec![model_a.clone(), model_b.clone()];
+            prefs.set_default_model_ref(ModelSelectionRef::local("model-a"))?;
+            Ok(())
+        })
+        .expect("seed models");
+
+        use_model("model-b", OutputMode::Human).expect("use succeeds");
+        let loaded = UserPrefs::load();
+        assert_eq!(loaded.advanced.active_model_id.as_deref(), Some("model-b"));
+        assert_eq!(
+            loaded.advanced.default_model_ref,
+            Some(ModelSelectionRef::local("model-b")),
+            "CLI use_model must keep default_model_ref in sync with active_model_id"
+        );
+        assert_eq!(loaded.model_selection_schema_version, 1);
+
+        assert!(use_model("missing-id", OutputMode::Human).is_err());
+        let after_err = UserPrefs::load();
+        assert_eq!(
+            after_err.advanced.default_model_ref,
+            Some(ModelSelectionRef::local("model-b"))
+        );
+        assert_eq!(
+            after_err.advanced.active_model_id.as_deref(),
+            Some("model-b")
+        );
+    }
+
+    // Seeds the two fixture models. The caller must already hold ENV_LOCK and
+    // an active TempHome (this helper intentionally does not re-acquire
+    // either — std Mutex is not reentrant and the two tests below own them).
+    fn seed_two_models() {
+        let base = UserPrefs::load().advanced.saved_models[0].clone();
+        let mut model_a = base.clone();
+        model_a.id = "model-a".to_owned();
+        model_a.model = "wire-a".to_owned();
+        model_a.credential_ref = None;
+        model_a.first_run_synthesized = false;
+        let mut model_b = base;
+        model_b.id = "model-b".to_owned();
+        model_b.model = "wire-b".to_owned();
+        model_b.credential_ref = None;
+        model_b.first_run_synthesized = false;
+        UserPrefs::update_transaction(|prefs| {
+            prefs.advanced.saved_models = vec![model_a, model_b];
+            prefs.set_default_model_ref(ModelSelectionRef::local("model-a"))?;
+            Ok(())
+        })
+        .expect("seed models");
+    }
+
+    fn assert_typed_default_is(expected: &str) {
+        let loaded = UserPrefs::load();
+        assert_eq!(
+            loaded.advanced.default_model_ref,
+            Some(ModelSelectionRef::local(expected.to_owned())),
+            "activation must keep the typed default_model_ref (engine_pool binds unbound \
+             interactive sessions to it) in sync with the shown active model"
+        );
+        assert_eq!(loaded.advanced.active_model_id.as_deref(), Some(expected));
+        assert_eq!(loaded.model_selection_schema_version, 1);
+    }
+
+    // Round-16 review P2 (F10): `models add --set-active` must activate
+    // through the same setter as `models use` — writing only the legacy
+    // active_model_id mirror left the typed default_model_ref pointing at the
+    // previous model, so an unbound interactive session spawned the OLD model
+    // (engine_pool) while the list showed the new one.
+    #[test]
+    fn add_set_active_updates_typed_default_ref_alongside_active_model_id() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("add-set-active-default-ref");
+        let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-add-set-active");
+        seed_two_models();
+        let store = RecordingStore::new();
+        let outcome = add(
+            &store,
+            AddModel {
+                preset: ModelPreset::Deepseek,
+                name: "Third".to_owned(),
+                model: "wire-c".to_owned(),
+                base_url: "http://127.0.0.1:12/v1".to_owned(),
+                api_key_env: Some("MODELS_UNIT_TEST_KEY".to_owned()),
+                api_key_stdin: false,
+                context_window: None,
+                max_output: None,
+                reasoning_effort: None,
+                metadata: ModelMetadata::default(),
+                set_active: true,
+            },
+            OutputMode::Human,
+        )
+        .expect("add succeeds");
+        let added_id = outcome
+            .stdout
+            .strip_prefix("id: ")
+            .expect("prints the new id")
+            .trim()
+            .to_owned();
+        assert_typed_default_is(&added_id);
+    }
+
+    // Round-16 review P2 (F10): `models edit --set-active` must activate
+    // through the same setter as `models use` — the legacy mirror alone let
+    // the pool select model-a after `models use model-a` + `models edit
+    // model-b --set-active`, while the list showed model-b.
+    #[test]
+    fn edit_set_active_updates_typed_default_ref_alongside_active_model_id() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _home = TempHome::new("edit-set-active-default-ref");
+        seed_two_models();
+        let store = RecordingStore::new();
+        let outcome = edit(
+            &store,
+            EditModel {
+                id: "model-b".to_owned(),
+                changes: Box::new(ModelEdit::default()),
+                api_key_env: None,
+                api_key_stdin: false,
+                clear_api_key: false,
+                yes: false,
+                set_active: true,
+            },
+            OutputMode::Human,
+        )
+        .expect("edit succeeds");
+        let _ = outcome;
+        assert_typed_default_is("model-b");
     }
 }

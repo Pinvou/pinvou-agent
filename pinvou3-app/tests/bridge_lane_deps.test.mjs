@@ -254,12 +254,47 @@ const EXPECTED_SURFACE = {
   // shared sendMessageToSession queued arms) read only `notify` and
   // `flushQueued` — both already destructured deps the consuming clusters
   // (web, tauriChat) pass for the arms' previous bare calls; no cluster
-  // literal gains a dep — count only (+2 → 340 after the main rebase).
-  sharedFnCount: 344,
+  // literal gains a dep — count only.
   // PR #1040 review fixes (+4): settleModeSwitchFailure, isModeSwitchAttemptStale,
   // rememberConfirmedAskOnGuardrail, lastConfirmedAskOnGuardrail are pure base-local
   // helpers over the module-scope mode fence/confirmed-ask maps — no cluster literal
-  // gains a dep; tauriMain + tauriInteraction export the new names.
+  // gains a dep; tauriInteraction exports all four and tauriMain exports
+  // rememberConfirmedAskOnGuardrail (its only lane-level consumer call).
+  // PR #940 rebase net (+2 vs 340): sceneProvenanceMarkStripper, provenanceAwarePayloadEnvelope,
+  // and compactNow join the base while persistMessagesFor returns to the lanes;
+  // #940 also adds loadMemoryOverview to FORWARDER_DEP_NAMES and drops persistMessagesFor
+  // from the web / tauriMain cluster surfaces.
+  // PR #940 round-6 review (+1 vs 346): rebuiltQueuedFromEnvelopeWithAutoPromptSwitch
+  // (the queued automatic→typed rebuild) is base-local: it reads only
+  // window.__PINVOU_SCENE_PAYLOAD__ (classic global, like scenePayloadSplitter)
+  // and calls rebuiltQueuedFromEnvelope; rebuiltQueuedPayload /
+  // rebuiltQueuedMetaPayload keep their exported keys on web + tauriChat, so
+  // no cluster literal gains a dep — count only.
+  // PR #940 round-16 review (+5 vs 347): userTurnAnchorProjection backs the
+  // exported interruptedDisplayRange (sessionMentionSplitter — already a
+  // bound dep); isRefsOnlyMentionText / isRefsOnlyMarkedAutoPromptQueue back
+  // the exported queuedPayloadEnvelope (sessionMentionSplitter +
+  // sceneProvenanceMarkStripper — both already bound);
+  // splitQueuedMentionParts / rebuiltTypedAutoPromptPayload back
+  // rebuiltQueuedFromEnvelopeWithAutoPromptSwitch (the same classic global as
+  // before). All five are base-local helpers behind existing exported keys,
+  // so no cluster literal gains a dep — count only.
+  // PR #940 round-31 review (+3 vs 352): sameResolvedWorkspaceFile /
+  // rekeyMarkdownDraftOnPathSwap back the exported reconcileArtifacts and
+  // the artifact-tracker rel→abs rekey (both walk only base-local helpers
+  // and the classic `window` globals — isAbsPath, normalizedPath,
+  // artifactBelongsToSession, trimTrailingSlashes, the rekey hook);
+  // queuedBodyIsEmpty backs the exported queuedPayloadEnvelope consumers in
+  // both lanes' edit paths (sessionMentionSplitter via
+  // splitQueuedMentionParts — already bound). All three are base-local
+  // helpers behind existing exported keys, so no cluster literal gains a
+  // dep — count only.
+  // PR #940 round-36 review (+1 vs 355): stripCurrentDirSegments backs the
+  // exported sameResolvedWorkspaceFile (2027-01-01 finding 2, dot-prefixed
+  // relative forms of the same workspace file) and walks only its argument —
+  // sameResolvedWorkspaceFile's dep set is unchanged, so no cluster literal
+  // gains a dep — count only.
+  sharedFnCount: 356,
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement
@@ -402,6 +437,7 @@ const EXPECTED_CLUSTER_KEYS = {
     'pendingAssistantText',
     'personaPlaceholderTitles',
     'recordAuthoritySyncDiagnostic',
+    'reportSidecarReadFailure',
     'rerenderFromMessages',
     'resetPendingAssistant',
     'restoreSteeredWorkingSet',
@@ -695,19 +731,28 @@ const EXPECTED_FORWARDER_DEP_NAMES = [
   'createNewSession',
   'extractArtifactPaths',
   'flushAssistantMessageToHistory',
+  'freshBuffer',
   'getBuffer',
+  'hydratedMessageKey',
   'invalidateScheduledRecentRunsForSession',
   'isBusyFor',
   'isDefaultChatTitle',
   'isDeliverable',
   'isScheduledRunSession',
   'isScheduledRunTerminal',
+  'loadMemoryOverview',
   'loadScheduledTaskRecentRuns',
+  'loadWorkingSetFrom',
+  'messageHasToolBlock',
+  'parseToolResultPayload',
+  'pollMonitor',
   'prefillComposer',
   'rememberScheduledRunOwner',
   'runOnSession',
+  'saveWorkingSetTo',
   'setScheduledTaskError',
   'startThinking',
+  'summonPinvou',
   'timeStr',
   'touchSessionBuffer',
   'userMessageDisplayText',

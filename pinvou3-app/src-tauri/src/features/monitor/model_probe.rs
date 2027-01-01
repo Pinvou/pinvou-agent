@@ -3643,6 +3643,11 @@ vllm:time_to_first_token_seconds_sum{engine=\"0\",model_name=\"qwen36_35b_256k\"
             has_secret: false,
             credential_action: None,
             first_run_synthesized: false,
+            preserve_context_window_tokens: false,
+
+            context_window_edit_requested: false,
+
+            reasoning_effort_only: false,
         };
         model.auth_mode = Some("none".to_string());
         // SAFETY: ENV_LOCK 由 locked_env() 持有,env 写入已串行。

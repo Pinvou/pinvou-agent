@@ -119,9 +119,8 @@ impl<'de> Deserialize<'de> for BundleSource {
     }
 }
 
-/// External asset reference (`docs/marketplace-unification.md` §3.1: name +
-/// version + sha256). `kind` is a string rather than an enum so a kind this
-/// binary does not know still parses.
+/// 外部资产引用（§3.1：name + version + sha256；kind 区分 CLI 二进制 / 后续 pip 等）。
+/// kind 用 String 而非枚举：新资产种类在老版本二进制上应能无损 roundtrip。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetRef {
     pub kind: String,
@@ -187,8 +186,8 @@ impl BundleRecord {
             id: id.into(),
             source,
             installed: true,
-            assets: Vec::new(),
             content_fingerprint: None,
+            assets: Vec::new(),
             installed_at: now_iso8601(),
             degraded: None,
             extra: serde_json::Map::new(),
@@ -398,6 +397,11 @@ impl BundleStore {
             save_locked(&self.file, &file)?;
             Ok(true)
         })
+    }
+
+    /// Persist the marketplace-owned canonical disconnected state.
+    pub fn mark_cli_disconnected(&self, id: &str) -> Result<bool, String> {
+        self.mark_degraded(id, super::bundle::CLI_DISCONNECTED_DEGRADED_REASON)
     }
 
     /// 设置上传包的用户自定义 UI 展示名/说明（写在记录 `extra` map 的
@@ -803,8 +807,8 @@ fn collect_legacy_records() -> Result<Vec<BundleRecord>, String> {
     out.extend(legacy_skill_records()?);
     out.extend(legacy_cli_records());
     // id 去重（保序留先）：MCP 包与其同名 companion 技能（pptx↔pptx）会各扫到一次，
-    // 终态模型里它们是同一个包（§5.2「一个包 = 一张卡」），MCP 侧记录含凭据声明，
-    // 信息更全，故排在前面的 MCP 记录优先。
+    // 终态模型里它们是同一个包（§5.2「一个包 = 一张卡」），排在前面的 MCP 记录优先
+    // （保序去重的确定性取舍；凭据声明由 `bundle::tool_credentials` 现算，不落盘）。
     let mut seen = std::collections::HashSet::new();
     out.retain(|r| seen.insert(r.id.clone()));
     Ok(out)
@@ -1006,8 +1010,8 @@ mod tests {
             id: id.to_string(),
             source,
             installed: true,
-            assets: Vec::new(),
             content_fingerprint: None,
+            assets: Vec::new(),
             installed_at: "2026-08-14T00:00:00+00:00".to_string(),
             degraded: None,
             extra: serde_json::Map::new(),
@@ -1475,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn mark_degraded_roundtrip() {
+    fn mark_and_clear_degraded_roundtrip() {
         with_temp_home("pinvou3-store-test", || {
             let store = BundleStore::new();
             store

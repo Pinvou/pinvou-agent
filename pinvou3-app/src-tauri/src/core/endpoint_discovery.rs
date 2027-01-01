@@ -2208,16 +2208,21 @@ mod tests {
         assert!(!error_chain_looks_like_tls(&layered_clean));
     }
 
-    /// M1 钉(round-4):tls 臂必须先于 connect 臂。hyper-util 把整个连接器
-    /// 阶段(TLS 握手在内)归入 Connect kind,reqwest 的 `is_connect()` 沿
-    /// source 链找到它——真 TLS 失败按旧顺序(connect 在前)永远落不到
-    /// tls 臂。reqwest::Error 没有公开构造器(monitor 同款结论),用真实
-    /// 拨号驱动:https 指向一个「读完 ClientHello 即关闭」的明文 TCP
-    /// socket,tokio-rustls 在握手中途读到 EOF,错误链内层是其固定文本
-    /// "tls handshake eof"(tokio-rustls 0.26 固定行为)——该错误同时满足
-    /// is_connect()(hyper-util Connect kind)与 TLS 关键词,正是 M1 描述
-    /// 的「connect kind 里藏着 TLS 事实」形态;旧顺序下分类 connect,
-    /// 本测试变红。
+    /// M1 pin (round-4): the tls arm must precede the connect arm. hyper-util
+    /// classifies the whole connector phase (TLS handshake included) under the
+    /// Connect kind, and reqwest's `is_connect()` finds it via the source
+    /// chain — under the old order (connect first) a real TLS failure would
+    /// never land in the tls arm. reqwest::Error has no public constructor
+    /// (same conclusion as monitor), so drive it with a real dial: https
+    /// points at a plain TCP socket that reads a full ClientHello and then
+    /// replies with a TLS fatal bad_certificate alert. FIN/EOF cannot be
+    /// relied upon to be phrased as TLS by rustls: concurrent CI has already
+    /// seen it phrased only as a plain connect error. The explicit certificate
+    /// alert guarantees the error chain contains real TLS protocol facts — the
+    /// error satisfies both is_connect() (hyper-util Connect kind) and the TLS
+    /// keywords, exactly the M1-described shape of "TLS facts hidden inside
+    /// the connect kind"; under the old order it classifies as connect and
+    /// this test goes red.
     #[tokio::test]
     async fn tls_handshake_failure_classifies_tls_even_under_connect_kind() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind plain listener");
@@ -2226,14 +2231,23 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("accept probe connection");
             // 精确排干一条完整 TLS 记录(5 字节记录头 type/version/length +
             // 其声明的负载 = 整个 ClientHello,rustls 把首飞并成单记录):
-            // 保证关闭时 socket 无未读数据——带未读数据的 close 走 RST,
-            // 客户端会拿到 connection reset(无 TLS 关键词,分类落 connect),
-            // 钉不住 tls 臂;排干后关闭走优雅 FIN,客户端握手中途读 EOF。
+            // 先读完 ClientHello，再发送真实 TLS alert；分类钉住协议事实，
+            // 不依赖内核关闭时序、EOF 文案或共享代理的状态。
             let mut header = [0u8; 5];
             std::io::Read::read_exact(&mut stream, &mut header).expect("read tls record header");
             let payload_len = u16::from_be_bytes([header[3], header[4]]) as usize;
             let mut payload = vec![0u8; payload_len];
             std::io::Read::read_exact(&mut stream, &mut payload).expect("read client hello");
+            // TLS alert record(version 1.2): fatal(2), bad_certificate(42).
+            std::io::Write::write_all(&mut stream, &[21, 3, 3, 0, 2, 2, 42])
+                .expect("send fatal TLS certificate alert");
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("finish TLS alert write");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .expect("bound fixture retirement");
+            let _ = std::io::copy(&mut stream, &mut std::io::sink());
             drop(stream);
             drop(listener);
         });
@@ -2246,7 +2260,7 @@ mod tests {
             .send()
             .await
             .err()
-            .expect("plain-text socket must fail the TLS handshake");
+            .expect("fatal certificate alert must fail the TLS handshake");
         // 前提钉:M1 的依据成立——TLS 握手失败确实挂在 hyper-util 的
         // Connect kind 下。reqwest / hyper 若改变归类,这里是第一处报点。
         assert!(

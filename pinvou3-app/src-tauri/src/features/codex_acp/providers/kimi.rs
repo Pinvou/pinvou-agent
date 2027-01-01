@@ -267,6 +267,12 @@ mod tests {
     use super::*;
     use crate::features::codex_acp::providers::{ProviderWireApi, fixture_target, writer_test_dir};
 
+    fn tmp_dir() -> PathBuf {
+        // 与共享 writer_test_dir 同形（providers/mod.rs）；直接委托避免双份
+        // 目录约定漂移（round-9 审）。
+        writer_test_dir("kimi-writer-test")
+    }
+
     fn target(provider_id: &str) -> ProviderTarget {
         fixture_target(
             provider_id,
@@ -303,7 +309,7 @@ mod tests {
 
     #[test]
     fn apply_without_key_writes_entry_without_api_key() {
-        let dir = writer_test_dir("kimi-writer-test");
+        let dir = tmp_dir();
         let writer = KimiConfigWriter::new(&dir);
         writer.apply(&target("pv-aaaaaaaaaaaa")).unwrap();
         // Deleting the key (api_key=None) rewrites the entry from scratch, so

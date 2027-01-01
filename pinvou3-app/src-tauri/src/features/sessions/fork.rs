@@ -72,11 +72,14 @@ impl SessionStore {
         keep_turns: u32,
     ) -> Result<SessionMetadata> {
         if self.is_scheduled_session(session_id)? {
-            anyhow::bail!("scheduled-run sessions do not support forking");
+            // round-12 审：所有用户可达的分叉拒绝都带稳定 ASCII marker 前缀
+            // （与 rebind 的 REBIND_* 同一契约——前端按 marker 映射三语文案，
+            // 绝不匹配人类措辞；原文只进日志）。
+            anyhow::bail!("FORK_REJECT_SCHEDULED: 定时任务运行会话不支持分叉");
         }
         // aux 是主会话的受限只读旁路（ADR-0024），分叉语义未定义，如实拒绝。
         if super::validators::is_aux_session_id(session_id) {
-            anyhow::bail!("aux side-chats do not support forking");
+            anyhow::bail!("FORK_REJECT_AUX: 辅助对话不支持分叉");
         }
         // 原生代码会话的项目绑定/工作树状态按 id 键存于代码会话侧车（不在
         // 本 store），无法随分支复刻；分叉出的分支会以无绑定姿态落到空的
@@ -84,7 +87,7 @@ impl SessionStore {
         // 语义只定义在 chat 会话上。
         if self.is_code_session(session_id) {
             anyhow::bail!(
-                "native code sessions do not support forking: project bindings and worktree state do not carry over"
+                "FORK_REJECT_CODE: 原生代码会话不支持分叉（项目绑定与工作树状态不随分支走）"
             );
         }
         // 绑定源三态探测（先于 load/落盘 fail fast，见 workspace_bindings 的
@@ -93,26 +96,25 @@ impl SessionStore {
         // mode_state 安全姿态随之降级，恰是绑定复刻要消灭的形态。绑定与
         // roots 在锁外一次读取：fork 命令持有 projects rebind fence（见
         // sessions.rs fork_session），rebind 无法在读取与落盘之间改写绑定。
-        let (parent_workspace, parent_roots, parent_ancestor_roots) =
-            match self.session_workspace_binding_probe(session_id) {
-                // 绑定/roots/provenance 来自同一份 sidecar 快照（单次读取）：warm
-                // 缓存下 sidecar 损坏/不可读走 Unknown fail-closed，不再经
-                // `session_workspace_roots` 的 `unwrap_or_default` 折叠成静默空
-                // roots（review r2）。
-                super::workspace_bindings::WorkspaceBindingProbe::Bound(
-                    path,
-                    roots,
-                    ancestor_roots,
-                ) => (Some(path), roots, ancestor_roots),
-                super::workspace_bindings::WorkspaceBindingProbe::Unknown => anyhow::bail!(
-                    "cannot read the source session's workspace binding (corrupt file or \
-                 written by a newer version); fork refused to avoid silently downgrading \
-                 the branch to an unbound session"
-                ),
-                super::workspace_bindings::WorkspaceBindingProbe::Unbound => {
-                    (None, Vec::new(), Vec::new())
-                }
-            };
+        let (parent_workspace, parent_roots, parent_ancestor_roots) = match self
+            .session_workspace_binding_probe(session_id)
+        {
+            // 绑定/roots/provenance 来自同一份 sidecar 快照（单次读取）：warm
+            // 缓存下 sidecar 损坏/不可读走 Unknown fail-closed，不再经
+            // `session_workspace_roots` 的 `unwrap_or_default` 折叠成静默空
+            // roots（review r2）。
+            super::workspace_bindings::WorkspaceBindingProbe::Bound(
+                path,
+                roots,
+                ancestor_roots,
+            ) => (Some(path), roots, ancestor_roots),
+            super::workspace_bindings::WorkspaceBindingProbe::Unknown => anyhow::bail!(
+                "FORK_REJECT_BINDING_UNKNOWN: 无法读取源会话的工作区绑定（文件损坏或由更新版本写入）；为避免分支静默降级为无绑定会话，已拒绝分叉"
+            ),
+            super::workspace_bindings::WorkspaceBindingProbe::Unbound => {
+                (None, Vec::new(), Vec::new())
+            }
+        };
         // load→persist 对与 delete/驱逐串行（与 truncate_to_user_turn 同一
         // 口径，delete 的文档写明该锁正是为此存在）：没有它，源会话在 load
         // 与落盘之间被删除/驱逐会留下指向已不存在记录的血缘。锁不可重入
@@ -123,12 +125,12 @@ impl SessionStore {
         let total_turns = turn_prompt_indices.len();
         let keep = keep_turns as usize;
         if total_turns == 0 {
-            anyhow::bail!("the session has no user turns to fork yet (0 turns total)");
+            anyhow::bail!("FORK_REJECT_NO_TURNS: 会话还没有可分叉的用户轮次（共 0 轮）");
         }
         if keep > total_turns {
-            anyhow::bail!(
-                "the session currently has only {total_turns} turns; cannot fork past turn {keep_turns}"
-            );
+            // total/keep 是数据不是文案：前端解析 payload 填三语模板（与
+            // REBIND_SESSIONS_BUSY 的 id 列表同口径）。
+            anyhow::bail!("FORK_REJECT_KEEP_TOO_LARGE: total={total_turns} keep={keep_turns}");
         }
         // keep == total_turns：全量分支（切点即末尾）。
         let cut = if keep == total_turns {
@@ -327,9 +329,13 @@ mod tests {
         let error = store
             .fork_session_record(&source.metadata.id, 3)
             .expect_err("2-turn session cannot fork past its end");
+        // round-12：拒绝携带稳定 marker + total/keep 数据（前端解析填三语
+        // 模板），原始措辞不再是用户面。
         assert!(
-            error.to_string().contains("only 2 turns"),
-            "must name the actual turn count: {error:#}"
+            error
+                .to_string()
+                .contains("FORK_REJECT_KEEP_TOO_LARGE: total=2 keep=3"),
+            "must carry the marker and the turn-count payload: {error:#}"
         );
     }
 
@@ -348,10 +354,7 @@ mod tests {
             let error = store
                 .fork_session_record(&source.metadata.id, keep)
                 .expect_err("0-turn session must refuse fork");
-            assert!(
-                error.to_string().contains("0 turns total"),
-                "keep={keep}: {error:#}"
-            );
+            assert!(error.to_string().contains("0 轮"), "keep={keep}: {error:#}");
         }
         // 源会话不被半成品污染。
         let original = store.load(&source.metadata.id).expect("reload");
@@ -373,13 +376,13 @@ mod tests {
         let error = store
             .fork_session_record("sched-forktest1", 1)
             .expect_err("scheduled-run sessions must refuse fork");
-        assert!(error.to_string().contains("scheduled-run"), "{error:#}");
+        assert!(error.to_string().contains("定时任务"), "{error:#}");
 
         // aux：只看 id 前缀，无需落盘记录。
         let error = store
             .fork_session_record("aux-forktest1", 1)
             .expect_err("aux sessions must refuse fork");
-        assert!(error.to_string().contains("aux side-chat"), "{error:#}");
+        assert!(error.to_string().contains("辅助对话"), "{error:#}");
     }
 
     #[test]
@@ -574,10 +577,7 @@ mod tests {
         let error = store
             .fork_session_record(&source.metadata.id, 1)
             .expect_err("native code sessions must refuse fork");
-        assert!(
-            error.to_string().contains("native code sessions"),
-            "{error:#}"
-        );
+        assert!(error.to_string().contains("原生代码会话"), "{error:#}");
         // 源会话不被半成品污染。
         let original = store.load(&source.metadata.id).expect("reload");
         assert_eq!(original.messages.len(), 2);
@@ -634,7 +634,10 @@ mod tests {
         let error = store
             .fork_session_record(&source.metadata.id, 1)
             .expect_err("corrupt sidecar must refuse fork even with warm cache");
-        assert!(error.to_string().contains("workspace binding"), "{error:#}");
+        assert!(
+            error.to_string().contains("FORK_REJECT_BINDING_UNKNOWN"),
+            "{error:#}"
+        );
         let entries: Vec<_> = std::fs::read_dir(store.sessions_dir())
             .expect("list sessions")
             .filter_map(Result::ok)
@@ -678,8 +681,8 @@ mod tests {
             .fork_session_record(&source.metadata.id, 1)
             .expect_err("corrupt sidecar must refuse fork");
         assert!(
-            error.to_string().contains("workspace binding"),
-            "must name the binding probe: {error:#}"
+            error.to_string().contains("FORK_REJECT_BINDING_UNKNOWN"),
+            "must carry the stable marker: {error:#}"
         );
 
         // 腿 2：版本超前（当前支持 v2）——同样先清缓存走 sidecar 读侧。
@@ -693,8 +696,8 @@ mod tests {
             .fork_session_record(&source.metadata.id, 1)
             .expect_err("future-version sidecar must refuse fork");
         assert!(
-            error.to_string().contains("workspace binding"),
-            "must name the binding probe: {error:#}"
+            error.to_string().contains("FORK_REJECT_BINDING_UNKNOWN"),
+            "must carry the stable marker: {error:#}"
         );
         // 分支不得已落盘（拒绝发生在 load/落盘之前）。
         let entries: Vec<_> = std::fs::read_dir(store.sessions_dir())

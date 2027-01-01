@@ -24,6 +24,7 @@ function noteArtifactChange(path, event, sessionId) { return pinvouSharedtauriAr
 function isSharedMcpArtifactPath(path) { return pinvouSharedtauriArtifactTracker().isSharedMcpArtifactPath(path); }
 function artifactBelongsToSession(path, sid) { return pinvouSharedtauriArtifactTracker().artifactBelongsToSession(path, sid); }
 function filterSessionArtifacts(artifacts, sid) { return pinvouSharedtauriArtifactTracker().filterSessionArtifacts(artifacts, sid); }
+function sameResolvedWorkspaceFile(fromPath, toPath, sid) { return pinvouSharedtauriArtifactTracker().sameResolvedWorkspaceFile(fromPath, toPath, sid); }
   // 「成品型」扩展名:write_file 写出这类文件即自动当成品进面板(模型常忘 present_artifact)。
   // 办公文档 + markdown 报告 + 数据表 + 图片 + 打包件都算成品(覆盖 AI 常见产出格式)。
   // 中间/草稿(.txt/.json/.xml 等)刻意不在此列 → 不进面板,避免一堆过程文件污染产物列表;
@@ -42,6 +43,23 @@ function isDeliverable(path) { return pinvouSharedtauriArtifactTracker().isDeliv
         // 已有同名:write_file 跟踪的是相对路径、disk watcher 推的是绝对路径——同一文件
         // 两种 path 会重复。新 path 绝对而旧的相对则用绝对替换(open 可靠),否则忽略重复。
         if (isAbsPath(path) && !isAbsPath(state.artifacts[i].path)) {
+          // round-13 F-12:路径形迁移点。旧形键下的未保存 Markdown 草稿
+          // 必须随换形搬到新形键(features 层的 markdown-draft-cache 经此
+          // 钩子自注册;钩子缺位说明面板从未装载过、无草稿可迁),否则
+          // 重挂后逐字查找漏掉旧形键——恰在草稿救援的目标场景丢草稿。
+          // Ownership decision (PR #940 round-31 review P1): "same basename"
+          // does not mean "same file" — the draft key migrates only when both
+          // forms resolve to the same workspace file. A root-level notes.md
+          // and the tracked sub/notes.md share the basename but are different
+          // files; migrating would hang one file's draft on the other, and the
+          // next autosave would then write wrong bytes over that file. When
+          // the decision fails, fail-closed keeps the old key (a possibly
+          // missed rescue, but no corrupted file). The tracking entry itself
+          // keeps the existing same-basename dedupe behavior unchanged.
+          if (sameResolvedWorkspaceFile(state.artifacts[i].path, path, state.activeSessionId)
+            && typeof window !== "undefined" && typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__ === "function") {
+            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(state.artifacts[i].path, path); } catch { /* 草稿迁移失败不阻塞跟踪 */ }
+          }
           state.artifacts[i] = { path, basename: bn };
           notify();
         }

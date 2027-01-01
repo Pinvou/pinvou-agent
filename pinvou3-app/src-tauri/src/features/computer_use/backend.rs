@@ -3959,7 +3959,7 @@ mod tests {
             "the reservation release must not wait on a concurrent startup; took {:?}",
             started.elapsed()
         );
-        starter.join().expect("starter thread");
+        let _ = starter.join().expect("starter thread");
         // The session still works after the racing wake.
         assert!(
             handle.open_app("after", &[]).is_ok(),

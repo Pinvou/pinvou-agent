@@ -159,10 +159,12 @@ pub async fn open_conversation_attachment(
         &basename,
         &display_text,
     )?;
-    crate::platform::os::open_target(
-        crate::platform::os::external_application_path(&path),
-        "对话附件",
-    )
+    let target = crate::platform::os::external_application_path(&path);
+    // Windows 上 open_target 同步跑 ShellExecuteW（COM 必须在执行线程上初始化
+    // 与释放），不能占用 tokio worker。
+    tokio::task::spawn_blocking(move || crate::platform::os::open_target(target, "对话附件"))
+        .await
+        .map_err(|error| format!("打开对话附件任务失败: {error}"))?
 }
 
 #[tauri::command]
