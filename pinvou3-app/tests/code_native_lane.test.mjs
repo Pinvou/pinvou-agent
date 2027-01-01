@@ -2194,6 +2194,118 @@ try {
       'control: a foreground wait after the terminal keeps the conservative activity contract');
   }
 
+  // ── r13 P2-2 (sealed): the mixed-form fold in mergeReducedForegroundGroups
+  // had no per-arm deadline gate. A deadline-refused op-less arm (a stale
+  // crashed attempt-5 ceiling, past deadline) folded into the turn's op card
+  // anyway: the folded receipt won by attempt alone, the heal grafted the
+  // lineage operation_id onto it, and every later live heartbeat of the real
+  // wait lost the upsert match on the attempt regression — the fresh wait was
+  // frozen at the stale ceiling for its whole lifetime. The fold now gates
+  // each op-less arm on the analyzer's same-wait evidence (deadline
+  // continuity, or an equal-attempt twin within the adoption tolerance) and
+  // renders refused arms beside the op card.
+  {
+    const pinUserMsg = text => ({ role: 'user', content: [{ type: 'text', text }] });
+    const visibleWaits = items => items.filter(item => (
+      item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly
+    ));
+    const staleDeadline = Date.now() - 60_000;
+    const freshDeadline = Date.now() + 240_000;
+    const lane = createNativeLane();
+    lane.items = [
+      { id: 1, type: 'user', text: 'q' },
+      { id: 2, type: 'system', turnErrorNotice: true, recoveryTurnId: 'ui_1',
+        modelRecovery: { state: 'waiting', attempt: 1, max_attempts: 5,
+          next_retry_at_ms: freshDeadline, turn_id: 'ui_inner' },
+        text: 'waiting (1/5) fresh' },
+    ];
+    lane.timeline = [
+      { turn_id: 'ui_1', event: 'user_start', timestamp: 1000 },
+    ];
+    hydrateNativeLane(lane, { messages: [pinUserMsg('q')] }, [
+      { turn_id: 'turn_1', event: 'user_start', timestamp: 1000 },
+      { turn_id: 'turn_1', event: 'model_recovery', timestamp: 2000,
+        model_recovery: { state: 'waiting', attempt: 5, max_attempts: 5,
+          next_retry_at_ms: staleDeadline, turn_id: 'turn_inner_stale' } },
+      { turn_id: 'turn_1', event: 'model_recovery', timestamp: 3000,
+        model_recovery: { state: 'waiting', attempt: 1, max_attempts: 5,
+          operation_id: 'op9', next_retry_at_ms: freshDeadline, turn_id: 'turn_inner_op' } },
+    ], { busy: true, language: 'en' });
+    let cards = visibleWaits(lane.items);
+    assert.equal(cards.length, 2,
+      `the fresh wait and the deadline-refused stale ceiling render both, got ${cards.length}`);
+    const freshCard = cards.find(card => card.modelRecovery.next_retry_at_ms === freshDeadline);
+    const staleCard = cards.find(card => card.modelRecovery.next_retry_at_ms === staleDeadline);
+    assert.ok(freshCard, 'the fresh attempt-1 future card survives');
+    assert.ok(staleCard, 'the stale attempt-5 past card stays beside it');
+    assert.equal(freshCard.modelRecovery.attempt, 1, 'the fresh card keeps its live attempt');
+    assert.equal(freshCard.modelRecovery.operation_id, 'op9', 'the fresh card carries the op9 lineage identity');
+    assert.equal(staleCard.modelRecovery.attempt, 5, 'the stale card keeps its crashed ceiling attempt');
+    assert.equal(staleCard.modelRecovery.operation_id ?? null, null,
+      'the refused op-less arm must not inherit the lineage op id');
+    assert.ok(freshCard.text.includes('1/5'), `the fresh copy shows its live attempt: ${freshCard.text}`);
+    assert.ok(!freshCard.text.includes('unknown'), `the fresh copy carries the future deadline: ${freshCard.text}`);
+    assert.ok(staleCard.text.includes('5/5'), `the stale copy shows the crashed ceiling: ${staleCard.text}`);
+
+    // The live op9 attempt-2 heartbeat must ADVANCE the lineage card instead
+    // of being refused against the stale ceiling (the freeze this fix removes).
+    const heartbeat = { state: 'waiting', attempt: 2, max_attempts: 5,
+      operation_id: 'op9', next_retry_at_ms: freshDeadline + 60_000 };
+    applyNativeChatEvent(lane, 'chat:transient_error', { session_id: 'V1', model_recovery: heartbeat }, { language: 'en' });
+    cards = visibleWaits(lane.items);
+    const advanced = cards.find(card => card.modelRecovery.next_retry_at_ms === heartbeat.next_retry_at_ms);
+    assert.ok(advanced, 'the op9 card accepted the live attempt-2 heartbeat');
+    assert.equal(advanced.modelRecovery.attempt, 2, 'the lineage card advanced to the live attempt');
+    assert.ok(cards.some(card => card.modelRecovery.next_retry_at_ms === staleDeadline
+      && card.modelRecovery.attempt === 5), 'the stale ceiling card stays beside after the heartbeat');
+  }
+
+  // ── r13 P2-2 keep-side: the fold gate must not over-refuse the ordinary
+  // mixed-form shape. Equal attempts whose deadlines sit within
+  // adoptReceiptEntry's 5s adoption tolerance (the persisted op row and the
+  // live op-less heartbeat of ONE retry loop can stamp the deadline on
+  // slightly different clocks) still fold to ONE upsert-addressable card.
+  {
+    const visibleWaits = items => items.filter(item => (
+      item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly
+    ));
+    const baseDeadline = Date.now() + 120_000;
+    const mixLane = createNativeLane();
+    mixLane.busy = true;
+    applyNativeChatEvent(mixLane, 'chat:user_message', { session_id: 's', content: 'turn 2 prompt' }, { language: 'en' });
+    applyNativeChatEvent(mixLane, 'chat:transient_error', { model_recovery: {
+      state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: baseDeadline,
+    } }, { language: 'en' });
+    const mixLocalTs = mixLane.timeline.find(event => event.event === 'user_start').timestamp;
+    hydrateNativeLane(mixLane, { messages: [
+      { role: 'user', content: [{ type: 'text', text: 'turn 1 prompt' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'turn 1 answer' }] },
+      { role: 'user', content: [{ type: 'text', text: 'turn 2 prompt' }] },
+    ] }, [
+      { turn_id: 'turn_be_1', event: 'user_start', timestamp: mixLocalTs - 30_000 },
+      { turn_id: 'turn_be_1', event: 'assistant_done', timestamp: mixLocalTs - 29_000, status: 'Completed' },
+      { turn_id: 'turn_be_2', event: 'user_start', timestamp: mixLocalTs + 5 },
+      { turn_id: 'turn_be_2', event: 'model_recovery', timestamp: mixLocalTs + 10, model_recovery: {
+        state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: baseDeadline + 500,
+        operation_id: 'fg-persisted-op',
+      } },
+    ], { language: 'en', busy: true });
+    let cards = visibleWaits(mixLane.items);
+    assert.equal(cards.length, 1,
+      `the equal-attempt twin within the adoption tolerance still folds to ONE card, got ${cards.length}`);
+    assert.equal(cards[0].modelRecovery.operation_id, 'fg-persisted-op',
+      'the merged card keeps the op lineage identity');
+    assert.equal(cards[0].modelRecovery.attempt, 2, 'the merged card carries the shared attempt');
+    // The next live heartbeat of the same lineage updates the ONE card in place.
+    applyNativeChatEvent(mixLane, 'chat:transient_error', { session_id: 's', model_recovery: {
+      state: 'waiting', attempt: 3, max_attempts: 20, operation_id: 'fg-persisted-op',
+      next_retry_at_ms: baseDeadline + 60_000,
+    } }, { language: 'en' });
+    cards = visibleWaits(mixLane.items);
+    assert.equal(cards.length, 1, 'the live heartbeat updates the one card in place');
+    assert.equal(cards[0].modelRecovery.attempt, 3, 'the heartbeat receipt wins in place');
+  }
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });

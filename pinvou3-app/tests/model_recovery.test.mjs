@@ -415,9 +415,12 @@ for (const lane of ['web', 'tauriMain']) {
   {
     const sandbox = {
       recoveryAgentId,
+      numericRetryAt: modelRecovery.numericRetryAt,
       stringOrNull: value => (value == null || value === '' ? null : String(value)),
     };
     vm.runInNewContext([
+      extractFunction('hasOpLessDeadlineContinuity'),
+      extractFunction('hasEqualAttemptDeadlineTwin'),
       extractFunction('preferNewerRecoveryReceipt'),
       extractFunction('preferCandidateReceipt'),
       extractFunction('candidateSlotScore'),
@@ -434,6 +437,26 @@ for (const lane of ['web', 'tauriMain']) {
     assert.equal(merged[0].receipt.operation_id, 'merge-op-1',
       'the merged card must keep the op-bearing receipt identity even when an op-less twin is strictly newer');
     assert.equal(merged[0].recoveryScopeTurnId, 'turn-merge-1');
+
+    // r13 P2-2: an op-less arm the same-wait gate refuses (attempt ceiling
+    // far above the op receipt, deadline in the past — a stale crashed wait)
+    // must render BESIDE the op card instead of folding into it: the fold
+    // used to let the stale ceiling win by attempt alone and graft the
+    // lineage op id onto it, freezing the fresh wait against every live
+    // heartbeat. The op card is pushed first, refused arms follow.
+    const staleCeiling = { state: 'waiting', attempt: 5, max_attempts: 5, next_retry_at_ms: 1000 };
+    const freshOp = { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: 9000, operation_id: 'merge-op-2' };
+    const split = sandbox.mergeReducedForegroundGroups([
+      slot(staleCeiling, 'turn-merge-2'),
+      slot(freshOp, 'turn-merge-2'),
+    ]);
+    assert.equal(split.length, 2, 'a deadline-refused op-less arm renders beside the op card');
+    assert.equal(split[0].receipt.operation_id, 'merge-op-2', 'the op card leads and keeps the lineage identity');
+    assert.equal(split[0].receipt.attempt, 1, 'the op card keeps its live attempt');
+    assert.equal(split[1].receipt.attempt, 5, 'the refused arm keeps the stale ceiling');
+    assert.equal(split[1].receipt.operation_id ?? null, null,
+      'the refused arm must not inherit the lineage op id');
+    assert.equal(split[1].recoveryScopeTurnId, 'turn-merge-2');
   }
 
   // Finding 2 (localOnly stamp survives rebind): a surviving local

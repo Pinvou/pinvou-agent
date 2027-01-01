@@ -1973,6 +1973,22 @@ function hasOpLessDeadlineContinuity(cached, persisted) {
   return persistedRetryAt <= cachedRetryAt;
 }
 
+// Equal-attempt twin within the analyzer's adoption tolerance: adoptReceiptEntry
+// (model-recovery.js) lets an op-less waiting heartbeat mirror an open op-keyed
+// entry when the retry deadlines sit within 5s, because the two wire forms of
+// one foreground retry loop can stamp the deadline on slightly different
+// clocks (client echo vs server row). The mixed fold needs the same tolerance:
+// strict equal-deadline continuity alone refuses exactly that shape and
+// double-cards the lineage. Missing deadlines on either side carry no
+// counter-evidence, mirroring the adoption gate's null handling.
+function hasEqualAttemptDeadlineTwin(left, right) {
+  if ((Number(left.attempt) || 0) !== (Number(right.attempt) || 0)) return false;
+  const leftRetryAt = numericRetryAt(left);
+  const rightRetryAt = numericRetryAt(right);
+  if (leftRetryAt == null || rightRetryAt == null) return true;
+  return Math.abs(leftRetryAt - rightRetryAt) <= 5000;
+}
+
 function preferCandidateReceipt(left, right) {
   const leftAttempt = Number(left.attempt) || 0;
   const rightAttempt = Number(right.attempt) || 0;
@@ -2037,7 +2053,19 @@ function mergeReducedForegroundGroups(reduced) {
   for (const list of fgByTurn.values()) {
     const opCandidates = list.filter(candidate => stringOrNull(candidate.receipt.operation_id) !== null);
     if (opCandidates.length === 1 && list.length > 1) {
-      const merged = reduceCandidateGroup(list);
+      // Gate each op-less arm on the same-wait evidence the analyzer accepts
+      // before folding it into the op card: direction-aware deadline
+      // continuity, or an equal-attempt twin within adoptReceiptEntry's 5s
+      // adoption tolerance. Without the gate a deadline-refused arm (a stale
+      // crashed ceiling) folded into the op card anyway, won by attempt
+      // alone, and carried the lineage op id — every later live heartbeat
+      // then missed the upsert match and the fresh wait was frozen at the
+      // stale ceiling. Refused arms render beside the op card; closure still
+      // heals the stale rows.
+      const foldsIntoOpCard = candidate => stringOrNull(candidate.receipt.operation_id) !== null
+        || hasOpLessDeadlineContinuity(opCandidates[0].receipt, candidate.receipt)
+        || hasEqualAttemptDeadlineTwin(opCandidates[0].receipt, candidate.receipt);
+      const merged = reduceCandidateGroup(list.filter(foldsIntoOpCard));
       // The op-bearing receipt is the lineage identity (live upsert matches
       // XOR-equal operation_id, and the analyzer keys the same way), so the
       // merged card keeps it even when preferCandidateReceipt let a strictly
@@ -2050,7 +2078,7 @@ function mergeReducedForegroundGroups(reduced) {
       // cannot desync the rendered bubble copy.
       const newestReceipt = merged.receipt;
       merged.receipt = { ...newestReceipt, operation_id: opCandidates[0].receipt.operation_id };
-      result.push(merged);
+      result.push(merged, ...list.filter(candidate => !foldsIntoOpCard(candidate)));
     } else {
       result.push(...list);
     }
