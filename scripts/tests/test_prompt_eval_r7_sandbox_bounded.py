@@ -533,6 +533,16 @@ class HostileEnvProbePins(unittest.TestCase):
     alias channel, but -P is dropped for the process lifetime)."""
 
     def test_probe_reports_true_capability_under_hostile_pythonhome(self):
+        # Disclosure (r8 verdict P3): `expected` deliberately tracks THIS
+        # process's interpreter (sys.version_info >= (3, 11)), so the pin
+        # is born-green on every host — but that makes it
+        # vacuous-under-mutation in one direction per host: on a >=3.11
+        # host a hardcoded-True mutant satisfies the equality (True ==
+        # True), and on a <3.11 host a hardcoded-False mutant does. The
+        # mechanism guard below (`test_probe_mechanism_...`) closes the
+        # gap host-independently: it asserts the probe actually spawns the
+        # real `-B -P` child and reports that child's observed verdict,
+        # which no hardcoded return survives on any host.
         expected = sys.version_info >= (3, 11)
         probe = sandbox.child_supports_safe_path_flag
         try:
@@ -554,6 +564,58 @@ class HostileEnvProbePins(unittest.TestCase):
             probe(sys.executable), expected,
             "the probe must agree with the ambient-env capability "
             "(control leg)")
+
+    def test_probe_mechanism_spawns_the_real_child_and_reports_its_verdict(self):
+        # Mechanism guard (any-host discriminator for the version-
+        # conditional pin above): the probe must actually spawn
+        # [child, -B, -P, -c, pass] under _clean_child_env() and return
+        # exactly what that child did (exit 0 -> True). A mutant that
+        # hardcodes its return and drops the spawn fails the spy counter
+        # on every host; a mutant that spawns but ignores the child's
+        # verdict fails the observed-outcome agreement on every host where
+        # -P is rejected (the residual: on a >=3.11 host an
+        # outcome-ignoring `return True` coincides with the truth and is
+        # indistinguishable by construction — documented, not hidden).
+        probe = sandbox.child_supports_safe_path_flag
+        spawned = []
+        real_run = sandbox.subprocess.run
+
+        def spying_run(argv, **kwargs):
+            spawned.append((list(argv), dict(kwargs)))
+            return real_run(argv, **kwargs)
+
+        try:
+            probe.cache_clear()
+            with patch.object(sandbox.subprocess, "run", spying_run):
+                verdict = probe(sys.executable)
+        finally:
+            probe.cache_clear()
+            probe(sys.executable)  # re-warm under the ambient env
+        self.assertEqual(
+            len(spawned), 1,
+            "the probe must actually spawn the capability child (mutant "
+            "with a hardcoded return and no spawn RED on any host: "
+            "counter is 0)")
+        argv, kwargs = spawned[0]
+        self.assertEqual(
+            argv[:3], [sys.executable, "-B", "-P"],
+            "the probe child must carry the -B -P prefix it vouches for")
+        self.assertIn("-c", argv, "the probe child must run -c code")
+        self.assertEqual(
+            kwargs.get("env"), sandbox._clean_child_env(),
+            "the probe must run under _clean_child_env() (the hostile-env "
+            "pin above depends on exactly that routing)")
+        self.assertTrue(
+            kwargs.get("capture_output"),
+            "the probe must capture the child's streams")
+        observed = real_run([sys.executable, "-B", "-P", "-c", "pass"],
+                            capture_output=True, timeout=15,
+                            env=sandbox._clean_child_env())
+        self.assertEqual(
+            verdict, observed.returncode == 0,
+            "the probe verdict must equal the real child's observed "
+            "behavior (outcome-ignoring mutant RED wherever -P is "
+            "rejected)")
 
 
 if __name__ == "__main__":
