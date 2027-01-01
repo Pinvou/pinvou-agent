@@ -639,14 +639,35 @@ test('Finding 6: CodexAcpView native branch delegates to loadNativeSessionLaneSn
   const source = readSrc('src/features/codex/CodexAcpView.jsx');
   const callStart = source.indexOf('loadNativeSessionLaneSnapshot({');
   assert.ok(callStart >= 0, 'native branch calls loadNativeSessionLaneSnapshot');
-  const callEnd = source.indexOf('});', callStart);
-  assert.ok(callEnd > callStart, 'native loadNativeSessionLaneSnapshot call closes cleanly');
-  const nativeCallBlock = source.slice(callStart, callEnd + 3);
+  // Paren-count the call so the slice covers the whole argument list: a naive
+  // indexOf('});') terminator truncates silently if a future argument (an
+  // inline callback or object) ever contains '});' itself.
+  const callOpen = source.indexOf('(', callStart);
+  assert.equal(callOpen, callStart + 'loadNativeSessionLaneSnapshot'.length,
+    'the call stays directly paren-opened for the depth scan');
+  let callDepth = 0;
+  let callEnd = -1;
+  for (let i = callOpen; i < source.length; i += 1) {
+    if (source[i] === '(') callDepth += 1;
+    else if (source[i] === ')') {
+      callDepth -= 1;
+      if (callDepth === 0) { callEnd = i; break; }
+    }
+  }
+  assert.ok(callEnd > callStart, 'native loadNativeSessionLaneSnapshot call closes cleanly (paren-balanced)');
+  const nativeCallBlock = source.slice(callStart, callEnd + 1);
   assert.match(nativeCallBlock, /isStale:\s*\(\)\s*=>\s*sessionLoadRequestRef\.current\s*!==\s*requestId/,
     'native loadNativeSessionLaneSnapshot call must pass the sessionLoadRequestRef guard');
+  // Truncation/overshoot tripwires: the slice must reach the final argument
+  // and must not run past the argument list, so the negative asserts below
+  // keep covering the whole branch even after refactors move the anchors.
+  assert.match(nativeCallBlock, /authoritative:\s*options\.authoritative === true,/,
+    'the slice reaches the final call argument (no silent truncation)');
+  assert.ok(!nativeCallBlock.includes('replayNativePendingApprovals'),
+    'the slice stops inside the call (no overshoot past the argument list)');
   const nativeBranchStart = source.lastIndexOf('if (nativeSessionIdsRef.current.has(id))', callStart);
   assert.ok(nativeBranchStart >= 0 && nativeBranchStart < callStart, 'native branch guard located before call');
-  const nativeBranchBlock = source.slice(nativeBranchStart, callEnd + 3);
+  const nativeBranchBlock = source.slice(nativeBranchStart, callEnd + 1);
   assert.doesNotMatch(nativeBranchBlock, /invoke\('get_pending_user_inputs'/,
     'native branch must not race a raw get_pending_user_inputs fetch outside the snapshot loader');
 });
