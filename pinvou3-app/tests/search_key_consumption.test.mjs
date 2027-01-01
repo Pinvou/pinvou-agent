@@ -1,23 +1,34 @@
-// 行为级测试（review round-32/38/43 982 P2）：搜索凭据动作不得被错误地重放或
-// 错误地吞掉。
+// Behavioral tests (review round-32/38/43, #982 P2): search credential
+// actions must be neither wrongly replayed nor wrongly swallowed.
 //
-// round-32：第二次搜索保存不得重放第一次已提交的凭据动作（OS keyring 不可用
-// 时，重放的 Replace 会被后端按「未验证替换」整单拒绝）。
-// round-38：重叠提交必须串行化穿过成功提交；payload 构建要对照提交后状态。
-// round-43（本次）：按 provider 记账用户编辑。提交成功的保存只消费「本次
-// payload 真正携带的那笔编辑」：
-//   - 未被再次编辑的旧草稿永远不再入 payload——一次无关保存（例如只改默认
-//     provider）不得把 CLI 已清掉的旧 Replace 写回去，也不得让陈旧 Delete
-//     删掉外部新配置的值；
-//   - 显式重新输入是「新的一笔编辑」，必须照发——committed-intent 映射无法
-//     区分「磁盘仍是本会话写的值」和「磁盘被 CLI 改写成别的值」（快照证据
-//     只有 has_secret/credential_ref，对值不敏感；file fallback 只存指针）；
-//   - 排队的提交（Later 后点 Restart Now）在执行时必须重读当前状态
-//     （latest-ref），不能用闭包捕获的旧渲染快照重建 payload——首次新增场景
-//     下旧空快照会把已提交的 Replace 重放成第二次写入，file fallback 下该
-//     重放被后端拒绝，重启永远不会执行。
-// 纯判定走 search-key-actions.js；接线形态用源码扫描钉住，行为用逐字提取的
-// main.jsx 代码块驱动（与 settings_race.test.mjs 同款 harness）。
+// round-32: a second search save must not replay the first save's committed
+// credential action (when the OS keyring is unavailable, the replayed
+// Replace is rejected wholesale by the backend as an unverified
+// replacement).
+// round-38: overlapping submissions must serialize through the successful
+// commit; payload building must be checked against the post-commit state.
+// round-43 (this round): user edits are ledgered per provider. A save that
+// commits successfully consumes only "the one edit this payload actually
+// carried":
+//   - an old draft that was not edited again never enters the payload
+//     again — an unrelated save (for example changing only the default
+//     provider) must not write the CLI-cleared old Replace back, and must
+//     not let a stale Delete remove a value newly configured externally;
+//   - an explicit re-entry is "a new edit" and must be sent as-is — the
+//     committed-intent mapping cannot distinguish "the disk still holds the
+//     value this session wrote" from "the disk was rewritten by the CLI to
+//     something else" (the snapshot evidence only has has_secret /
+//     credential_ref, which is value-insensitive; the file fallback stores
+//     only a pointer);
+//   - a queued submission (Later, then Restart Now) must re-read the
+//     current state at execution time (latest-ref) and must not rebuild the
+//     payload from the stale render snapshot captured in its closure — in
+//     the first-addition scenario the old empty snapshot would replay the
+//     committed Replace as a second write; under the file fallback that
+//     replay is rejected by the backend, and the restart would never run.
+// Pure decisions live in search-key-actions.js; wiring shape is pinned by
+// source scans, and behavior is driven by verbatim-extracted main.jsx code
+// blocks (the same harness as settings_race.test.mjs).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
