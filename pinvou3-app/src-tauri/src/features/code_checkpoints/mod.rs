@@ -2275,6 +2275,16 @@ pub fn reconcile_stale_turn_checkpoints_deferred(
 /// `default_id` fallback applies only to fresh rewinds, non-retry records,
 /// workspace-diverged retries, or prior conversation-only records
 /// (`pre_restore_checkpoint_id: None`, where `P2` really is `W0`).
+///
+/// PR #1025 review 6585027595 P2 (repeated failures): every further failed
+/// retry appends ANOTHER pending record whose fresh PreRestore re-snapshots
+/// the already-restored tree. Newest-first matching alone would bind that
+/// record and Undo would restore the rewound tree with the original
+/// transcript, so a matching record whose bound checkpoint's tree equals the
+/// rewind's `target_commit` (via `checkpoint_trees_match` over `ledger_root`)
+/// is skipped and the older original binding is carried. A user edit between
+/// failures is unaffected: the edited binding's tree no longer matches the
+/// target, so it still wins.
 pub fn resolve_retry_pre_restore_id(
     prev_records: &[crate::features::sessions::RewoundTurnsRecord],
     keep_turns: u32,
@@ -2282,6 +2292,8 @@ pub fn resolve_retry_pre_restore_id(
     entries: &[CheckpointMeta],
     default_id: Option<String>,
     workspace_matches_target: bool,
+    ledger_root: &Path,
+    target_commit: Option<&str>,
 ) -> Result<Option<String>> {
     if !workspace_matches_target {
         return Ok(default_id);
@@ -2297,6 +2309,14 @@ pub fn resolve_retry_pre_restore_id(
             continue;
         }
         if let Some(bound_id) = prev.pre_restore_checkpoint_id.as_ref() {
+            // PR #1025 review 6585027595 P2: a repeated post-restore failure
+            // appends another pending record whose fresh PreRestore snapshots
+            // the ALREADY-RESTORED tree. Such a record does not carry a user
+            // edit — it re-binds the restored state — so it is skipped and
+            // the OLDER original binding is carried.
+            if record_binds_target_tree(ledger_root, entries, bound_id, target_commit) {
+                continue;
+            }
             if entries
                 .iter()
                 .any(|entry| entry.kind == CheckpointKind::PreRestore && &entry.id == bound_id)
@@ -2317,12 +2337,17 @@ pub fn resolve_retry_pre_restore_id(
 /// running `resolve_retry_pre_restore_id`. Matching mirrors the resolver:
 /// same `keep_turns` and non-empty `original_revision` equal to the current
 /// revision; the first such record carrying a binding decides the answer (a
-/// missing live P1 returns `None` rather than falling back to an older record).
+/// missing live P1 returns `None` rather than falling back to an older
+/// record). Records binding the already-restored target tree are skipped
+/// (PR #1025 review 6585027595 P2: carry the original binding across repeated
+/// post-restore failures).
 pub fn matching_retry_pre_restore_id(
     prev_records: &[crate::features::sessions::RewoundTurnsRecord],
     keep_turns: u32,
     current_revision: Option<&str>,
     entries: &[CheckpointMeta],
+    ledger_root: &Path,
+    target_commit: Option<&str>,
 ) -> Option<String> {
     let current_revision = current_revision?;
     for prev in prev_records.iter().rev() {
@@ -2335,6 +2360,9 @@ pub fn matching_retry_pre_restore_id(
         let Some(bound_id) = prev.pre_restore_checkpoint_id.as_ref() else {
             continue;
         };
+        if record_binds_target_tree(ledger_root, entries, bound_id, target_commit) {
+            continue;
+        }
         if entries
             .iter()
             .any(|entry| entry.kind == CheckpointKind::PreRestore && &entry.id == bound_id)
@@ -2344,6 +2372,40 @@ pub fn matching_retry_pre_restore_id(
         return None;
     }
     None
+}
+
+/// Newest matching prior retry record's bound PreRestore id (if any): same
+/// kept turn count and non-empty `original_revision` equal to the current
+/// transcript revision. Shared by BOTH rewind orchestrators (GUI + CLI) for
+/// the pre-restore liveness precheck — the file-local copies this replaces
+/// could not skip records binding the already-restored tree, so a repeated
+/// failure's record answered the precheck and refused the carried original
+/// (PR #1025 review 6585027595 P2). Used to fail BEFORE restore when a prior
+/// uncommitted retry's rollback point is no longer live; a still-live binding
+/// is pinned through the restore's PreRestore eviction via
+/// [`matching_retry_pre_restore_id`].
+pub fn matching_prior_retry_bound_id<'a>(
+    prev_records: &'a [crate::features::sessions::RewoundTurnsRecord],
+    keep_turns: u32,
+    current_revision: Option<&str>,
+    entries: &[CheckpointMeta],
+    ledger_root: &Path,
+    target_commit: Option<&str>,
+) -> Option<&'a str> {
+    let current_revision = current_revision?;
+    prev_records.iter().rev().find_map(|prev| {
+        if prev.kept_turns != keep_turns
+            || prev.original_revision.is_empty()
+            || prev.original_revision != current_revision
+        {
+            return None;
+        }
+        let bound_id = prev.pre_restore_checkpoint_id.as_deref()?;
+        if record_binds_target_tree(ledger_root, entries, bound_id, target_commit) {
+            return None;
+        }
+        Some(bound_id)
+    })
 }
 
 /// Whether two checkpoint commits (or any commit-ish) resolve to the same tree
@@ -2370,6 +2432,32 @@ pub fn checkpoint_trees_match(ledger_root: &Path, commit_a: &str, commit_b: &str
         (Some(tree_a), Some(tree_b)) => tree_a == tree_b,
         _ => false,
     }
+}
+
+/// PR #1025 review 6585027595 P2: whether `bound_id` names a live PreRestore
+/// entry whose tree equals the rewind's target tree. Such a record binds the
+/// ALREADY-RESTORED state — the shape a repeated post-restore failure
+/// appends — not a user edit, so the binding resolvers skip it and carry the
+/// older original binding. Inert when no target commit is known
+/// (conversation-only flows) and fail-closed to `false` when the bound entry
+/// is not a live PreRestore or its tree cannot be compared: the callers'
+/// liveness arms still govern those shapes unchanged.
+fn record_binds_target_tree(
+    ledger_root: &Path,
+    entries: &[CheckpointMeta],
+    bound_id: &str,
+    target_commit: Option<&str>,
+) -> bool {
+    let Some(target_commit) = target_commit else {
+        return false;
+    };
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.kind == CheckpointKind::PreRestore && entry.id == bound_id)
+    else {
+        return false;
+    };
+    checkpoint_trees_match(ledger_root, &entry.commit, target_commit)
 }
 
 /// Stale snapshot reconciliation (review finding: invalidation failure or
@@ -5267,12 +5355,16 @@ mod tests {
             },
         ];
         // Preserve leg: P2 survives the retry restore's PreRestore eviction.
+        // The carry filter is inert here (no target commit passed): see the
+        // sibling resolver tests for the target-tree carry behavior.
         assert_eq!(
             matching_retry_pre_restore_id(
                 std::slice::from_ref(&pending),
                 2,
                 Some(current_revision),
                 &entries,
+                std::path::Path::new("/unused-by-inert-target-filter"),
+                None,
             ),
             Some("P2".to_string()),
             "the pending record must pin the original rollback point on the retry"
@@ -5286,6 +5378,8 @@ mod tests {
                 &entries,
                 Some("P3".to_string()),
                 true,
+                std::path::Path::new("/unused-by-inert-target-filter"),
+                None,
             )
             .expect("resolve"),
             Some("P2".to_string()),
@@ -5300,6 +5394,8 @@ mod tests {
                 &entries,
                 Some("P3".to_string()),
                 false,
+                std::path::Path::new("/unused-by-inert-target-filter"),
+                None,
             )
             .expect("resolve"),
             Some("P3".to_string()),
@@ -5320,6 +5416,10 @@ mod tests {
 
     #[test]
     fn resolve_retry_pre_restore_id_binds_p1_only_on_uncommitted_retry() {
+        // The target-tree carry filter is inert here: no target commit is
+        // passed (None), so the ledger root is never consulted and the
+        // synthetic commit shas below never reach a git subprocess.
+        let unused_ledger = std::path::Path::new("/unused-by-inert-target-filter");
         let p1_meta = CheckpointMeta {
             id: "P1".to_string(),
             turn: None,
@@ -5347,6 +5447,8 @@ mod tests {
                 &entries,
                 Some("P2".to_string()),
                 true,
+                unused_ledger,
+                None,
             )
             .unwrap(),
             Some("P1".to_string()),
@@ -5360,6 +5462,8 @@ mod tests {
                 &entries,
                 Some("P2".to_string()),
                 false,
+                unused_ledger,
+                None,
             )
             .unwrap(),
             Some("P2".to_string()),
@@ -5373,6 +5477,8 @@ mod tests {
                 &entries,
                 Some("P2".to_string()),
                 true,
+                unused_ledger,
+                None,
             )
             .unwrap(),
             Some("P2".to_string()),
@@ -5386,6 +5492,8 @@ mod tests {
                 &entries[1..],
                 Some("P2".to_string()),
                 true,
+                unused_ledger,
+                None,
             )
             .is_err(),
             "P1 missing from index on uncommitted retry must error, never fall back to P2 (post-rewind tree)"
@@ -5398,6 +5506,8 @@ mod tests {
                 &entries,
                 Some("P2".to_string()),
                 true,
+                unused_ledger,
+                None,
             )
             .unwrap(),
             Some("P2".to_string()),
@@ -5411,6 +5521,8 @@ mod tests {
                 &entries,
                 None,
                 true,
+                unused_ledger,
+                None,
             )
             .unwrap(),
             None,
@@ -5426,6 +5538,8 @@ mod tests {
                 &entries,
                 Some("P2".to_string()),
                 true,
+                unused_ledger,
+                None,
             )
             .unwrap(),
             Some("P2".to_string()),
@@ -5435,6 +5549,8 @@ mod tests {
 
     #[test]
     fn matching_retry_pre_restore_id_requires_live_p1_and_matching_evidence() {
+        // Inert carry filter (no target commit): see the sibling resolver test.
+        let unused_ledger = std::path::Path::new("/unused-by-inert-target-filter");
         let p1_meta = CheckpointMeta {
             id: "P1".to_string(),
             turn: None,
@@ -5452,11 +5568,20 @@ mod tests {
                 5,
                 Some("orig-rev"),
                 &entries,
+                unused_ledger,
+                None,
             ),
             Some("P1".to_string())
         );
         assert_eq!(
-            matching_retry_pre_restore_id(std::slice::from_ref(&prev), 5, Some("orig-rev"), &[]),
+            matching_retry_pre_restore_id(
+                std::slice::from_ref(&prev),
+                5,
+                Some("orig-rev"),
+                &[],
+                unused_ledger,
+                None,
+            ),
             None,
             "P1 must be a live PreRestore entry"
         );
@@ -5466,12 +5591,21 @@ mod tests {
                 4,
                 Some("orig-rev"),
                 &entries,
+                unused_ledger,
+                None,
             ),
             None,
             "different keep_turns is not the same retry"
         );
         assert_eq!(
-            matching_retry_pre_restore_id(std::slice::from_ref(&prev), 5, None, &entries),
+            matching_retry_pre_restore_id(
+                std::slice::from_ref(&prev),
+                5,
+                None,
+                &entries,
+                unused_ledger,
+                None,
+            ),
             None,
             "revision unavailable is not positive evidence"
         );
@@ -5484,10 +5618,101 @@ mod tests {
                 &[older_live, newer_stale],
                 5,
                 Some("orig-rev"),
-                &entries
+                &entries,
+                unused_ledger,
+                None,
             ),
             None,
             "the latest matching record decides; a missing live P1 must not fall back to an older record"
+        );
+    }
+
+    /// PR #1025 review 6585027595 P2 (repeat post-restore failures): two
+    /// failed attempts append TWO pending records — the first binds the
+    /// ORIGINAL tree (P1), the second binds the ALREADY-RESTORED tree (its
+    /// fresh PreRestore P2 snapshots the same tree the rewind target holds).
+    /// The binding resolvers must carry the original valid binding: scanning
+    /// newest-first, a record whose bound checkpoint snapshots the rewind
+    /// TARGET tree is the restored state a repeated failure appended — not a
+    /// user edit — so it is skipped in favor of the older original. The
+    /// pre-fix newest-match rule returned P2, so the successful retry bound
+    /// the already-restored tree and Undo restored the rewound tree with the
+    /// original transcript. A user EDIT between failures is unaffected: the
+    /// edited binding's tree no longer matches the target, so it still wins.
+    #[test]
+    fn retry_binding_resolvers_carry_the_original_across_repeat_failures() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("repeat-failure-ledger");
+        let exec = TestDir::new("repeat-failure-exec");
+        // The rewind target tree T: what the first attempt's restore left
+        // behind (and what the second attempt's fresh PreRestore therefore
+        // re-snapshots).
+        exec.write("a.txt", "restored\n");
+        let target = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(2),
+            CheckpointKind::Turn,
+            "target",
+        )
+        .expect("create the rewind target snapshot");
+        let p2 = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            None,
+            CheckpointKind::PreRestore,
+            "p2",
+        )
+        .expect("create the second failure's PreRestore");
+        assert!(
+            checkpoint_trees_match(ledger.path(), &p2.commit, &target.commit),
+            "fixture: the second failure's PreRestore snapshots the already-restored tree"
+        );
+        // P1 (the original W0 binding) stays synthetic: the resolvers must
+        // reach it through the record chain without any tree comparison.
+        let p1_meta = CheckpointMeta {
+            id: "P1".to_string(),
+            turn: None,
+            kind: CheckpointKind::PreRestore,
+            label: String::new(),
+            commit: "c1".to_string(),
+            created_at: 1,
+        };
+        let entries = vec![p1_meta, p2.clone()];
+        let r1 = stale_record("orig-rev", 5, Some("P1"));
+        let r2 = stale_record("orig-rev", 5, Some(p2.id.as_str()));
+        let records = vec![r1, r2];
+
+        assert_eq!(
+            resolve_retry_pre_restore_id(
+                &records,
+                5,
+                Some("orig-rev"),
+                &entries,
+                Some("P3".to_string()),
+                true,
+                ledger.path(),
+                Some(target.commit.as_str()),
+            )
+            .expect("a live original binding resolves"),
+            Some("P1".to_string()),
+            "the newest record binds the already-restored tree: the original \
+             P1 binding must be carried across the repeated failure"
+        );
+        assert_eq!(
+            matching_retry_pre_restore_id(
+                &records,
+                5,
+                Some("orig-rev"),
+                &entries,
+                ledger.path(),
+                Some(target.commit.as_str()),
+            ),
+            Some("P1".to_string()),
+            "the preserve decision must carry the original binding too, or the \
+             restore's PreRestore eviction would drop it before the resolver runs"
         );
     }
 

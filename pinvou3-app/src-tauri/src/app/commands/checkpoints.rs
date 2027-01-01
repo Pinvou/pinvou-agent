@@ -369,26 +369,13 @@ fn resolve_rewind_plan(
     }
 }
 
-/// Newest matching prior rewind record's bound PreRestore id (if any): same
-/// kept turn count and non-empty `original_revision` equal to the current
-/// transcript revision. Used to fail BEFORE restore when a prior uncommitted
-/// retry's rollback point is no longer live (code untouched, fail closed)
-/// instead of discovering it after the workspace was already restored.
-fn matching_prior_retry_bound_id<'a>(
-    prev_records: &'a [crate::features::sessions::RewoundTurnsRecord],
-    keep_turns: u32,
-    current_revision: Option<&str>,
-) -> Option<&'a str> {
-    let current_revision = current_revision?;
-    prev_records.iter().rev().find_map(|prev| {
-        (prev.kept_turns == keep_turns
-            && !prev.original_revision.is_empty()
-            && prev.original_revision == current_revision)
-            .then_some(prev.pre_restore_checkpoint_id.as_deref())
-            .flatten()
-    })
-}
-
+/// Newest matching prior rewind record's bound PreRestore id (if any) now
+/// lives in the shared feature layer as
+/// [`checkpoints::matching_prior_retry_bound_id`] (PR #1025 review 6585027595
+/// P2): the file-local copy could not skip records binding the
+/// already-restored tree, so a repeated post-restore failure's record
+/// answered the precheck and refused the carried original binding.
+///
 /// Round-34 P2-5: persist the retry binding evidence after a post-restore
 /// failure. A rewind that restored the workspace and then failed before the
 /// truncation's own record write (the post-restore index reread, or the
@@ -752,6 +739,12 @@ pub async fn rewind_to_turn(
                 // snapshot with an unchanged generation — the generation
                 // credential cannot see that, this comparison can.
                 confirmed_preview_matches_plan(preview_checkpoint_id.as_deref(), &plan)?;
+                // The restore target's commit: the evidence key for the retry
+                // binding's carry filter below (records binding this tree are
+                // the already-restored state a repeated failure appended).
+                let target_commit =
+                    plan.checkpoint.as_ref().map(|checkpoint| checkpoint.commit.clone());
+
                 // Preview freshness gate (PR #1025 review P2; base capture
                 // fixed in round-34 P1-1): a code restore may only apply over
                 // the workspace the user actually saw. The comparison uses
@@ -811,18 +804,27 @@ pub async fn rewind_to_turn(
                 // live in the pre-restore index, fail BEFORE restoring the
                 // workspace (code untouched; no restored-then-refused state).
                 // A still-live P1 is pinned through the restore's automatic
-                // PreRestore eviction via `preserve_p1`.
+                // PreRestore eviction via `preserve_p1`. Both lookups receive
+                // the ledger and the rewind target commit so records binding
+                // the already-restored tree (repeated post-restore failures)
+                // are skipped and the original binding is carried
+                // (PR #1025 review 6585027595 P2).
                 let preserve_p1 = checkpoints::matching_retry_pre_restore_id(
                     &prev_records,
                     keep_turns,
                     current_revision.as_deref(),
                     &entries,
+                    &ledger_work,
+                    target_commit.as_deref(),
                 );
                 if let Some(checkpoint) = plan.checkpoint.as_ref() {
-                    if let Some(bound_id) = matching_prior_retry_bound_id(
+                    if let Some(bound_id) = checkpoints::matching_prior_retry_bound_id(
                         &prev_records,
                         keep_turns,
                         current_revision.as_deref(),
+                        &entries,
+                        &ledger_work,
+                        target_commit.as_deref(),
                     ) {
                         if preserve_p1.as_deref() != Some(bound_id) {
                             return Err(format!(
@@ -838,8 +840,6 @@ pub async fn rewind_to_turn(
                 //    ref/sweep/gc cleanup is returned deferred and finished
                 //    after the admission guard drops.
                 let mut restored_checkpoint = None;
-                let target_commit =
-                    plan.checkpoint.as_ref().map(|checkpoint| checkpoint.commit.clone());
                 if let Some(checkpoint) = plan.checkpoint {
                     let ledger_restore = ledger_work.clone();
                     let execution_restore = execution_work.clone();
@@ -893,6 +893,10 @@ pub async fn rewind_to_turn(
                 let undo_disclosure_id = restored_checkpoint
                     .as_ref()
                     .map(|checkpoint| checkpoint.id.clone());
+                // A clone rides into the closure: the original `target_commit`
+                // stays alive for the binding resolvers' carry filter below
+                // (PR #1025 review 6585027595 P2).
+                let reread_target_commit = target_commit.clone();
                 let reread_join = tauri::async_runtime::spawn_blocking(move || {
                     let live_entries = checkpoints::list_checkpoints(&ledger_retry_entries)
                         .map_err(|error| match undo_disclosure_id.as_ref() {
@@ -901,7 +905,7 @@ pub async fn rewind_to_turn(
                             ),
                             None => format!("读取回滚检查点列表失败: {error:#}"),
                         })?;
-                    let matches = match (undo_commit.as_deref(), target_commit.as_deref()) {
+                    let matches = match (undo_commit.as_deref(), reread_target_commit.as_deref()) {
                         (Some(undo_commit), Some(target_commit)) => {
                             checkpoints::checkpoint_trees_match(
                                 &ledger_retry_entries,
@@ -948,6 +952,8 @@ pub async fn rewind_to_turn(
                     &live_entries,
                     default_pre_restore_id,
                     workspace_matches_target,
+                    &ledger_work,
+                    target_commit.as_deref(),
                 ) {
                     Ok(id) => id,
                     Err(error) => {
@@ -2496,6 +2502,55 @@ mod tests {
         );
     }
 
+    /// PR #1025 review 6585027595 P2 (repeat post-restore failures): each
+    /// failed retry appends another pending binding record whose fresh
+    /// PreRestore snapshots the ALREADY-RESTORED tree. The rewind
+    /// orchestrator must feed the ledger and the rewind TARGET commit into
+    /// every binding resolver so records binding that tree are skipped and
+    /// the ORIGINAL binding is carried; the file-local newest-match copy of
+    /// the early-refusal lookup must be gone (it would answer P2 and refuse
+    /// the carried chain).
+    #[test]
+    fn rewind_binding_resolvers_receive_the_target_tree_evidence() {
+        let source = include_str!("checkpoints.rs").replace("\r\n", "\n");
+        let start = source
+            .find("pub async fn rewind_to_turn")
+            .expect("rewind_to_turn must exist");
+        let end = source[start..]
+            .find("pub struct RewindUndoInfo")
+            .expect("the region end marker must exist");
+        let region = &source[start..start + end];
+        let window_after = |needle: &str| -> String {
+            let at = region
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} must stay wired"));
+            region[at..at + 420].to_string()
+        };
+        for needle in [
+            "checkpoints::matching_retry_pre_restore_id(",
+            "checkpoints::matching_prior_retry_bound_id(",
+            "checkpoints::resolve_retry_pre_restore_id(",
+        ] {
+            let arguments = window_after(needle);
+            assert!(
+                arguments.contains("&ledger_work") && arguments.contains("target_commit"),
+                "{needle} must receive the ledger root and the rewind target \
+                 commit: without them a repeated failure's record binding the \
+                 already-restored tree shadows the original binding (P2)"
+            );
+        }
+        // The needle is split so this assertion's own source text does not
+        // contain the literal it searches for (include_str! reads the whole
+        // file, tests included).
+        let local_fn_needle = concat!("fn matching_prior_retry_bound_id", "(");
+        assert!(
+            !source.contains(local_fn_needle),
+            "the file-local newest-match lookup must be gone: it cannot skip \
+             records binding the already-restored tree, so the early-refusal \
+             check would answer the repeated failure's id and refuse the \
+             carried original (P2)"
+        );
+    }
 
     /// Pure cores of the two preview gates (PR #1025 review 6585027595): the
     /// stable-interval check and the preview-identity check, both fail-closed.
@@ -2623,6 +2678,9 @@ mod tests {
 
     /// Newest matching prior retry record's bound id is selected, skipping
     /// records for other keep counts/revisions and unbound (degraded) records.
+    /// The lookup lives in the shared feature layer now (it carries the
+    /// target-tree skip there); the carry filter is inert here (no target
+    /// commit passed), so this pins the desktop wiring's matching semantics.
     #[test]
     fn prior_retry_bound_id_matches_keep_turns_and_original_revision() {
         let record = |kept_turns: u32, original_revision: &str, bound: Option<&str>| {
@@ -2642,19 +2700,44 @@ mod tests {
             record(1, "rev-1", None),
             record(1, "rev-1", Some("p1-new")),
         ];
+        let unused_ledger = std::path::Path::new("/unused-by-inert-target-filter");
         assert_eq!(
-            matching_prior_retry_bound_id(&records, 1, Some("rev-1")),
+            checkpoints::matching_prior_retry_bound_id(
+                &records,
+                1,
+                Some("rev-1"),
+                &[],
+                unused_ledger,
+                None,
+            ),
             Some("p1-new")
         );
         assert_eq!(
-            matching_prior_retry_bound_id(&records, 1, Some("rev-x")),
+            checkpoints::matching_prior_retry_bound_id(
+                &records,
+                1,
+                Some("rev-x"),
+                &[],
+                unused_ledger,
+                None,
+            ),
             None
         );
         assert_eq!(
-            matching_prior_retry_bound_id(&records, 2, Some("rev-2")),
+            checkpoints::matching_prior_retry_bound_id(
+                &records,
+                2,
+                Some("rev-2"),
+                &[],
+                unused_ledger,
+                None,
+            ),
             Some("p2-other")
         );
-        assert_eq!(matching_prior_retry_bound_id(&records, 1, None), None);
+        assert_eq!(
+            checkpoints::matching_prior_retry_bound_id(&records, 1, None, &[], unused_ledger, None,),
+            None
+        );
     }
 
     /// Undo's precheck runs while admission is held, so it must use the
