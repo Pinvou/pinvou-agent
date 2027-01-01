@@ -97,24 +97,37 @@ class TranscriptAdjudicationTests(unittest.TestCase):
     def test_reapplication_of_adjudicated_rows_is_rejected(self):
         row, annotation = self.fixture()
         adjudicated = adjudication.apply([row], [annotation])
-        for markers in ({"adjudication": True}, {"automatic_passed": False}, {"automatic_checks": {}},
-                        {"semantic_review": True}, {"adjudication_version": "x"},
-                        {"semantic_checks_applied": True},
-                        # 兄弟工具标记：校准输出（lexical_equivalence_calibration）
-                        # 不在守卫集合内时，携带它的行会绕过重应用拒绝并把
-                        # automatic_passed 重新基线到非原始值（评审 P2）。
-                        {"lexical_equivalence_calibration": True},
-                        # 审计兄弟标记（audit-prompt-eval 写入）：audit 会从
-                        # 会话记录重算 passed/checks，漏掉任一标记时该行即可
-                        # 绕过守卫，把 automatic_passed 重基线到 audit 重算值
-                        # （round-h 评审 P2，live 复现）。
-                        {"automated_passed": True}, {"audit_version": "turn-boundary-v1"},
-                        {"tool_accounting_changed": True}):
+        # 枚举与生产守卫集合的活绑定（镜像 audit 侧
+        # test_marker_set_covers_every_audit_written_verdict_field 的漂移
+        # 守卫）：下方字面枚举必须恰好覆盖 OUTPUT_MARKERS 全集——生产集合
+        # 增删任一标记都会先在这条等值断言上变红，枚举循环无法静默收窄。
+        # 拒绝按键存在判定，因此每个标记的样本值仅作示意。
+        # 兄弟工具标记：校准输出（lexical_equivalence_calibration）
+        # 不在守卫集合内时，携带它的行会绕过重应用拒绝并把
+        # automatic_passed 重新基线到非原始值（评审 P2）。
+        # 审计兄弟标记（audit-prompt-eval 写入）：audit 会从
+        # 会话记录重算 passed/checks，漏掉任一标记时该行即可
+        # 绕过守卫，把 automatic_passed 重基线到 audit 重算值
+        # （round-h 评审 P2，live 复现；round-r13 评审 P3：此处曾漏
+        # audit_unsandboxed_verifier，从生产集合删除它的变异保持全绿）。
+        enumerated = {
+            "adjudication": True, "automatic_passed": False,
+            "automatic_checks": {}, "semantic_review": True,
+            "adjudication_version": "x", "semantic_checks_applied": True,
+            "lexical_equivalence_calibration": True,
+            "automated_passed": True, "audit_version": "turn-boundary-v1",
+            "tool_accounting_changed": True, "audit_unsandboxed_verifier": False}
+        self.assertEqual(
+            set(enumerated), set(adjudication.OUTPUT_MARKERS),
+            "the reapplication enumeration must cover the whole production "
+            "guard set exactly — a guard-set marker the loop stopped "
+            "enumerating (or a new one it does not cover yet) fails here")
+        for marker, value in sorted(enumerated.items()):
             # 每个标记必须单独污染原始回执来点亮自己的守卫单元：污染已裁决
             # 输出无判别力——它本就携带全部主标记，无论该标记是否在集合内
             # 守卫都会命中，从集合删除标记的变异照样全绿（评审 P1 死断言）。
             tainted = dict(row)
-            tainted.update(markers)
+            tainted[marker] = value
             with self.assertRaisesRegex(ValueError, "already carry adjudication markers"):
                 adjudication.apply([tainted], [annotation])
         # 已裁决输出整体同样不可再应用。
