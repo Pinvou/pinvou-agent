@@ -1116,8 +1116,8 @@ assert.ok(
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /if\s*\(\s*result\?\.keyringWarning\s*\)\s*\{[\s\S]{0,500}deliverPendingDeleteWarning\(\)/,
-  'provider removal keyringWarning must be stashed in the retained owner and delivered'
+  /if\s*\(\s*result\?\.keyringWarning\s*\)\s*\{[\s\S]{0,700}PENDING_DELETE_WARNING_CONSUMER\(\)/,
+  'provider removal keyringWarning must join the per-agent queue and notify the mounted consumer'
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
@@ -1166,32 +1166,177 @@ assert.strictEqual(
   2,
   'uninstall and remove failures must not write the initiating agent error into another tab'
 );
-// Round-16 review P2-4: the deletion keyring warning is a one-time result
-// that used to live only in component state — leaving the section while the
-// delete was pending unmounted its only owner and the result was
-// unrecoverable. It must be stashed in a module-level owner associated with
-// the initiating agent, delivered immediately only while that agent's tab is
-// selected and the section is mounted, and re-delivered on mount/tab switch.
+// Round-16 review P2-4 + round-32 review P2-2: the deletion keyring warning
+// is a one-time result that used to live only in component state — leaving
+// the section while the delete was pending unmounted its only owner and the
+// result was unrecoverable. It must be stashed in a module-level owner
+// associated with the initiating agent, delivered immediately only while that
+// agent's tab is selected and the section is mounted, and re-delivered on
+// mount/tab switch. Round-32 additionally requires a QUEUE per agent (one
+// pending slot let B's result overwrite A's undelivered one) and a mounted-
+// consumer notification (a remount between initiation and completion left the
+// fresh instance without any notification, since its mount effect had already
+// run and would not re-fire).
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /const PENDING_DELETE_WARNING = \{ agent: null, warning: '' \};/,
-  'the deletion warning must be retained in an owner that survives navigation'
+  /const PENDING_DELETE_WARNINGS = new Map\(\);/,
+  'deletion warnings must queue per initiating agent — a single slot lets a second delete overwrite an undelivered first result'
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /PENDING_DELETE_WARNING\.agent = agent;\s*PENDING_DELETE_WARNING\.warning = warning;\s*deliverPendingDeleteWarning\(\);/,
-  'the deletion warning must be stashed with the initiating agent, then delivered'
+  /let PENDING_DELETE_WARNING_CONSUMER = null;/,
+  'a mounted consumer must be registered so a post-remount result still arrives'
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /const deliverPendingDeleteWarning = \(\) => \{[\s\S]{0,400}sectionMountedRef\.current\) return;[\s\S]{0,300}notify\(warning,\s*'warn'\);/,
-  'immediate delivery must require the initiating tab still selected and the section still mounted, and render warn-styled'
+  /if \(warning\) \{\s*const queued = PENDING_DELETE_WARNINGS\.get\(agent\) \|\| \[\];\s*queued\.push\(warning\);\s*PENDING_DELETE_WARNINGS\.set\(agent, queued\);\s*if \(PENDING_DELETE_WARNING_CONSUMER\) PENDING_DELETE_WARNING_CONSUMER\(\);/,
+  'the delete result must join its initiating agent queue, then notify the currently mounted consumer'
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /PENDING_DELETE_WARNING\.warning &&\s*PENDING_DELETE_WARNING\.agent === activeAgent/,
-  'a stashed deletion warning must be re-delivered when its agent tab is reopened'
+  /const deliverPendingDeleteWarnings = \(\) => \{[\s\S]{0,300}sectionMountedRef\.current\) return;[\s\S]{0,300}PENDING_DELETE_WARNINGS\.delete\(agent\);[\s\S]{0,200}notify\(parked\.join\('\\n'\), 'warn'\);/,
+  'delivery must require the section still mounted, drain the current agent queue, and render warn-styled with every parked entry joined'
 );
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /PENDING_DELETE_WARNING_CONSUMER = \(\) => deliverPendingDeleteWarnings\(\);/,
+  'the mounted instance must register itself as the queue consumer'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /useEffect\(\(\) => \{\s*deliverPendingDeleteWarnings\(\);\s*\}, \[activeAgent\]\);/,
+  'parked warnings must be re-delivered when the section remounts or the initiating tab is reopened'
+);
+// Round-32 review P2-3: install/update completion is scoped to the initiating
+// agent, the same way uninstall scopes its response. A late success after the
+// user switched tabs must not clear the selected tab's error (an import
+// rejection lives only in component state and no status refresh can rebuild
+// it), and a late failure must not write A's error into B. The initiating
+// tab converges the outcome through the cross-mount heal.
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const installOrUpdate = async action => \{[\s\S]{0,900}const agent = activeAgent;/,
+  'install/update must pin the initiating agent before awaiting the command'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /await pending;\s*if \(agent === activeAgentRef\.current\) \{\s*setError\(''\);/,
+  'install success must clear the error only while the initiating tab is still selected'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /catch \(e\) \{[\s\S]{0,400}if \(agent === activeAgentRef\.current\) \{\s*if \(String\(e\)\.includes\('install_cancelled'\)\) \{\s*setInstallPhase\('cancelled'\);/,
+  'install failure/cancel handling must likewise be scoped to the initiating agent'
+);
+// Round-32 review P2-2 behavioral model: the queue + mounted-consumer flow
+// isolated from React (mirrors deliverPendingDeleteWarnings and the remove()
+// result path). Covers the reviewer's two report ORDERS and the remount
+// case; reverting the source to a single pending slot breaks the structural
+// assertions above, while breaking the drain/notify wiring breaks these.
+{
+  const makeModel = () => {
+    const queue = new Map(); // agent -> string[] (FIFO)
+    const delivered = [];
+    let consumer = null;
+    const drain = (mounted, currentAgent) => {
+      if (!mounted) return false;
+      const parked = queue.get(currentAgent);
+      if (!parked || parked.length === 0) return false;
+      queue.delete(currentAgent);
+      delivered.push({ agent: currentAgent, message: parked.join('\n') });
+      return true;
+    };
+    const mount = (section) => {
+      section.mounted = true;
+      consumer = () => drain(section.mounted, section.agent);
+      drain(section.mounted, section.agent); // the [activeAgent] mount effect
+    };
+    const unmount = (section) => {
+      section.mounted = false;
+      consumer = null;
+    };
+    const reportResult = (section, agent, warning) => {
+      // remove(): queue by initiating agent, then notify the mounted consumer.
+      const queued = queue.get(agent) || [];
+      queued.push(warning);
+      queue.set(agent, queued);
+      if (consumer) consumer();
+    };
+    return { queue, delivered, mount, unmount, reportResult };
+  };
+
+  // Order 1 (review): delete on A, switch to B before A finishes, then
+  // delete on B. Both report cleanup warnings: B's delivers on B, A's stays
+  // parked (never shown on B) and delivers once back on A.
+  {
+    const model = makeModel();
+    const section = { agent: 'codex', mounted: false };
+    model.mount(section);
+    section.agent = 'claude'; // user switched tabs before A finished
+    model.reportResult(section, 'codex', 'A residue');
+    model.reportResult(section, 'claude', 'B residue');
+    assert.deepStrictEqual(
+      model.delivered,
+      [{ agent: 'claude', message: 'B residue' }],
+      'order 1: B delivers on B; A must stay parked, not overwrite or be overwritten'
+    );
+    section.agent = 'codex'; // user switched back — the catch-up effect runs
+    runCatchUpEffect(section, model);
+    assert.deepStrictEqual(
+      model.delivered[1],
+      { agent: 'codex', message: 'A residue' },
+      'order 1: A residue delivers exactly once, on its own tab'
+    );
+  }
+
+  // Order 2 (review): the section remounts before A's callback returns. The
+  // fresh instance registered as the consumer, so the result notifies it
+  // directly (its mount effect had already run and found an empty queue).
+  {
+    const model = makeModel();
+    const first = { agent: 'codex', mounted: false };
+    model.mount(first);
+    // leave the section while the delete is still pending
+    model.unmount(first);
+    const second = { agent: 'codex', mounted: false };
+    model.mount(second);
+    model.reportResult(second, 'codex', 'A residue'); // the old callback lands
+    assert.deepStrictEqual(
+      model.delivered,
+      [{ agent: 'codex', message: 'A residue' }],
+      'order 2: the remounted instance receives the result through its consumer registration'
+    );
+  }
+
+  // Order 2 variant: the remounted instance is NOT on the initiating tab —
+  // the result parks and delivers when that tab is selected again.
+  {
+    const model = makeModel();
+    const first = { agent: 'codex', mounted: false };
+    model.mount(first);
+    model.unmount(first);
+    const second = { agent: 'claude', mounted: false };
+    model.mount(second);
+    model.reportResult(second, 'codex', 'A residue');
+    assert.deepStrictEqual(model.delivered, [], 'a result must never render on another agent tab');
+    second.agent = 'codex';
+    runCatchUpEffect(second, model);
+    assert.deepStrictEqual(
+      model.delivered,
+      [{ agent: 'codex', message: 'A residue' }],
+      'the parked result delivers when the initiating tab is reopened'
+    );
+  }
+
+  function runCatchUpEffect(section, model) {
+    // The [activeAgent] catch-up effect body (same drain as the consumer).
+    const parked = model.queue.get(section.agent);
+    if (section.mounted && parked && parked.length > 0) {
+      model.queue.delete(section.agent);
+      model.delivered.push({ agent: section.agent, message: parked.join('\n') });
+    }
+  }
+}
 const codexAcpModSource = fs.readFileSync(
   path.join(TAU, 'features', 'codex_acp', 'mod.rs'),
   'utf8'

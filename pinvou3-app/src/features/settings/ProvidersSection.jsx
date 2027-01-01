@@ -112,16 +112,22 @@ const PROVIDER_SECTION_CACHE = new Map();
 // 缓存（结束态保留供重开查看，安装结束不再自动收起）。
 const INSTALL_LOG_CACHE = { log: null, phase: null };
 
-// Delete-result parking cache (round-16 review P2-4): the delete command may
-// return only after the user has already left this settings section, and a
-// one-shot notice lives solely in component state — once unmounted there is
-// nowhere to put it and it cannot be restored when the section reopens.
-// The warning is first parked in this navigation-surviving owner bound to the
-// initiating agent; it is delivered immediately while the initiating tab is
-// still selected and the component still mounted, otherwise the remount/tab
-// switch effect below delivers it once. Agent A's result is never shown on
-// other agents' tabs (same direction as loadAgent's selection guard).
-const PENDING_DELETE_WARNING = { agent: null, warning: '' };
+// Delete-result parking queue (round-16 review P2-4, extended by round-32
+// review P2-2): the delete command may return only after the user has already
+// left this settings section, and a one-shot notice lives solely in component
+// state — once unmounted there is nowhere to put it and it cannot be restored
+// when the section reopens. Results queue per initiating agent (a single
+// pending slot let agent B's result overwrite agent A's undelivered one when
+// both deletes reported a warning) and the currently mounted consumer is
+// notified directly, so a remount between initiation and completion still
+// receives the parked result. Agent A's result is never shown on other
+// agents' tabs (same direction as loadAgent's selection guard).
+const PENDING_DELETE_WARNINGS = new Map(); // initiating agent -> string[] (FIFO)
+// The mounted instance registers a notifier here and clears it on unmount: a
+// result arriving after a remount — when the initiating instance is already
+// gone and no mount/tab-switch effect will re-run while the user stays put —
+// still reaches the live consumer through it.
+let PENDING_DELETE_WARNING_CONSUMER = null;
 
 function keyringCleanupWarningText(warning, copy) {
   if (!warning || !warning.count) return '';
@@ -344,18 +350,19 @@ export function ProvidersSection({ t }) {
     }
   };
 
-  // One-shot delivery of the P2-4 parked warning: show it immediately while
-  // the initiating agent is still selected and the component still mounted;
-  // in every other case (tab switched / left the settings section) leave the
-  // cache untouched and let the effect below deliver it later.
-  const deliverPendingDeleteWarning = () => {
-    if (!PENDING_DELETE_WARNING.warning) return;
-    if (PENDING_DELETE_WARNING.agent !== activeAgentRef.current) return;
+  // One-shot delivery of the P2-4 parked results for the CURRENT tab: deliver
+  // immediately while the component is still mounted and drain every entry
+  // queued for this agent; multiple parked warnings join into one warn-styled
+  // notice so a second result can never overwrite an undelivered first one.
+  // Results parked for other agents stay queued and are delivered by the
+  // mount/tab-switch effect below.
+  const deliverPendingDeleteWarnings = () => {
     if (!sectionMountedRef.current) return;
-    const warning = PENDING_DELETE_WARNING.warning;
-    PENDING_DELETE_WARNING.agent = null;
-    PENDING_DELETE_WARNING.warning = '';
-    notify(warning, 'warn');
+    const agent = activeAgentRef.current;
+    const parked = PENDING_DELETE_WARNINGS.get(agent);
+    if (!parked || parked.length === 0) return;
+    PENDING_DELETE_WARNINGS.delete(agent);
+    notify(parked.join('\n'), 'warn');
   };
 
   useEffect(() => {
@@ -386,23 +393,29 @@ export function ProvidersSection({ t }) {
     };
   }, [activeAgent]);
 
+  // Mounted-consumer registration (round-32 review P2-2): a delete result
+  // arriving after this section remounts cannot rely on the mount or
+  // tab-switch effect below — those already ran while the queue was still
+  // empty and will not re-fire while the user stays on the initiating agent's
+  // tab. The notifier reads the queue and the selection through refs, so the
+  // registered closure stays valid for this instance's whole lifetime.
+  useEffect(() => {
+    PENDING_DELETE_WARNING_CONSUMER = () => deliverPendingDeleteWarnings();
+    return () => {
+      PENDING_DELETE_WARNING_CONSUMER = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the notifier only touches refs and stable setState closures, so the first-render closure is intentionally kept
+  }, []);
+
   // P2-4 catch-up delivery: when the delete completes the component may
-  // already be unmounted or parked on another tab, so the warning survives
-  // navigation in the module-level cache; when re-entering the settings
+  // already be unmounted or parked on another tab, so the results survive
+  // navigation in the module-level queue; when re-entering the settings
   // section or switching back to the initiating agent's tab, deliver the
-  // still-parked warning here (one-shot, cleared on display). Deliver only
+  // still-parked results here (one-shot, cleared on display). Deliver only
   // while the initiating agent is selected — A's delete result never renders
   // onto B's page.
   useEffect(() => {
-    if (
-      PENDING_DELETE_WARNING.warning &&
-      PENDING_DELETE_WARNING.agent === activeAgent
-    ) {
-      const warning = PENDING_DELETE_WARNING.warning;
-      PENDING_DELETE_WARNING.agent = null;
-      PENDING_DELETE_WARNING.warning = '';
-      notify(warning, 'warn');
-    }
+    deliverPendingDeleteWarnings();
   }, [activeAgent]);
 
   // Poll every 2s while installing. The installing flag comes from the
@@ -613,19 +626,23 @@ export function ProvidersSection({ t }) {
       // three-locale i18n template instead of pasting backend copy into a toast.
       // The warning is one-time and previously lived only in component state:
       // leaving the section while the delete was pending unmounted its only
-      // owner and the result was unrecoverable. Stash it in the module-level
-      // owner associated with the initiating agent FIRST, then deliver
-      // immediately when that agent's tab is still selected and mounted; the
-      // mount/tab-switch effect delivers any stashed warning otherwise.
+      // owner and the result was unrecoverable. Results queue by initiating
+      // agent (round-32 review P2-2: a single pending slot let B's result
+      // overwrite A's undelivered one), then the mounted consumer is notified:
+      // while that agent's tab is still selected and mounted the delivery
+      // happens immediately; a remount between initiation and completion
+      // notifies the fresh instance through its registration; anything else
+      // stays queued for the mount/tab-switch catch-up below.
       if (result?.keyringWarning) {
         const warning = String(copy.providerKeyringWarning || '').replace(
           '{provider}',
           () => providerId || '',
         );
         if (warning) {
-          PENDING_DELETE_WARNING.agent = agent;
-          PENDING_DELETE_WARNING.warning = warning;
-          deliverPendingDeleteWarning();
+          const queued = PENDING_DELETE_WARNINGS.get(agent) || [];
+          queued.push(warning);
+          PENDING_DELETE_WARNINGS.set(agent, queued);
+          if (PENDING_DELETE_WARNING_CONSUMER) PENDING_DELETE_WARNING_CONSUMER();
         }
       }
       await refresh(true);
@@ -656,7 +673,17 @@ export function ProvidersSection({ t }) {
   };
 
   const installOrUpdate = async action => {
-    runBusy('install:' + activeAgent);
+    // The agent that initiated the install is fixed for the duration of the
+    // wait (round-32 review P2-3): completion is scoped to that agent, the
+    // same way uninstall scopes its response. A late success after the user
+    // switched tabs must not clear the selected tab's error — an import
+    // rejection lives only in component state and no status refresh can
+    // rebuild it — and a late failure must not write A's error into B's red
+    // area. The initiating tab converges the outcome through the cross-mount
+    // heal (the backend records install_finished), so the guarded paths lose
+    // nothing.
+    const agent = activeAgent;
+    runBusy('install:' + agent);
     resetInstallLog();
     // 自检中：后端开始前跑预检（脚本源可达性/坏残留），通过后第一条
     // acp:install-progress command 事件切换为「下载安装中」。
@@ -664,20 +691,25 @@ export function ProvidersSection({ t }) {
     try {
       // 安装命令要等装完才返回；先刷新一次让 status.installing 变 true
       // （取消按钮立即可见、安装中轮询启动），再收口安装结果。
-      const pending = invokeTauri('install_acp_agent', { agent: activeAgent, action: action || null });
+      const pending = invokeTauri('install_acp_agent', { agent, action: action || null });
       await refresh(true);
       await pending;
-      setError('');
-      // 结束态保留展示（不自动收起）：关设置窗口重开仍能看到结果。
-      setInstallPhase('done');
+      if (agent === activeAgentRef.current) {
+        setError('');
+        // 结束态保留展示（不自动收起）：关设置窗口重开仍能看到结果。
+        setInstallPhase('done');
+      }
     } catch (e) {
       // 后端把取消写成失败退出；这里按结构化标记收口为「已取消」，不重复报
-      // 红错（不依赖中文文案子串，复审低危 5）。
-      if (String(e).includes('install_cancelled')) {
-        setInstallPhase('cancelled');
-      } else {
-        setInstallPhase('failed');
-        setError(String(e));
+      // 红错（不依赖中文文案子串，复审低危 5）。收口同样只发生在发起
+      // Agent 的标签页：切页后由跨挂载 heal 按记录的 outcome 收敛。
+      if (agent === activeAgentRef.current) {
+        if (String(e).includes('install_cancelled')) {
+          setInstallPhase('cancelled');
+        } else {
+          setInstallPhase('failed');
+          setError(String(e));
+        }
       }
     } finally {
       clearBusy();
