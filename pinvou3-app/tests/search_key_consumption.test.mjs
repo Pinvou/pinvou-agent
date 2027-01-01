@@ -233,7 +233,7 @@ test('a committed intent is consumed only while the snapshot evidence still agre
     'the CLI cleared the credential: the explicit re-entry must be sent',
   );
   assert.equal(
-    effectiveSearchKeyAction(committed, 'replace', 'sk-A', undefined),
+    effectiveSearchKeyAction(committed, 'replace', 'sk-A'),
     'replace',
     'no snapshot evidence at all: never collapse',
   );
