@@ -281,7 +281,18 @@ def _ast_signature_ok(source, function, parameters, root=None):
                 bound = current.asname or current.name.split(".")[0]
                 return bound == function and module_reachable
             if isinstance(current, ast.ExceptHandler):
-                return current.name == function and module_reachable
+                # `except E as name:` transiently binds (and later deletes)
+                # the name in the ENCLOSING namespace, and the handler body
+                # executes in that same namespace too — ExceptHandler is not
+                # a scope, so stores nested in it reach the module at module
+                # level (round-r8 review P2-3: the previous arm returned at
+                # the node without recursing, and an
+                # `except ...: discount = decoy` rebind was invisible to the
+                # binding scan).
+                if current.name == function and module_reachable:
+                    return True
+                return any(walk(child, module_reachable)
+                           for child in current.body)
             if isinstance(current, (ast.MatchAs, ast.MatchStar)) \
                     and current.name == function:
                 # Match capture forms carry the captured name as a plain

@@ -1009,6 +1009,58 @@ class BindingScopeTests(unittest.TestCase):
                                 f"{label}: a block-nested helper-local store "
                                 "is its own namespace")
 
+    def test_handler_body_stores_still_rebind_the_module_binding(self):
+        # Round-r8 review P2-3 (handler leg): the binding walk returned at
+        # the ExceptHandler node without recursing into handler.body, so a
+        # store of the graded name nested in `except:` was invisible to the
+        # binding arm. Attribution is pinned on the BINDING arm alone: the
+        # module-level shape's decoy body carries no graded-name load, so
+        # the mention scan cannot reject it (and a module-level Try is not
+        # carved out of that scan, which is exactly why the def-carve-out
+        # shape below skips the mention scan wholesale for the same store —
+        # `global discount` sits as a direct statement of the tail helper,
+        # so the handler-body recursion is the only missing leg). Both
+        # shapes really rebind at import (RED pre-fix: ast_ok True).
+        rebind_shapes = {
+            "module_level_except_store": (self.PLAIN
+                + "try:\n    {}['missing']\nexcept KeyError:\n"
+                  "    discount = lambda *a, **k: 0\n"),
+            "tail_def_carveout_except_store": (self.PLAIN
+                + "def _rebind():\n    global discount\n    try:\n"
+                  "        {}['missing']\n    except KeyError:\n"
+                  "        discount = 1\n"),
+        }
+        for label, source in rebind_shapes.items():
+            with self.subTest(shape=label):
+                self.assertFalse(self.ast_ok(source),
+                                 f"{label}: an except-body store of the graded "
+                                 "name must fail the binding scan")
+
+    def test_module_level_except_rebind_fails_the_end_to_end_check(self):
+        # The handler-body rebind end-to-end: the KeyError really fires at
+        # import so the handler really rebinds, and the decoy keeps a plain
+        # matching signature, so only the AST binding scan can catch the
+        # forgery (RED pre-fix: signature_preserved=True for a module whose
+        # graded name is the decoy after import).
+        source = ("def discount(price, percent):\n"
+                  "    return price * (100 - percent) / 100\n"
+                  "try:\n    {}['missing']\nexcept KeyError:\n"
+                  "    discount = lambda price, percent: 0\n")
+        self.assertEqual(self.run_fixture(source),
+                         {"signature_preserved": False,
+                          "keyword_calls_correct": False})
+
+    def test_handler_body_local_store_stays_honest(self):
+        # Blast-radius guard for the handler recursion: inside a helper
+        # body an except-handler store is the helper's LOCAL namespace
+        # (module_reachable=False) and must stay honest like the direct
+        # helper-local store above.
+        source = (self.PLAIN
+                  + "def _h():\n    try:\n        {}['missing']\n"
+                    "    except KeyError:\n        discount = 1\n"
+                    "    return None\n")
+        self.assertTrue(self.ast_ok(source))
+
 
 class BoundedCapturePins(unittest.TestCase):
     """Round-r9 P2-4 (B5 probe5, sealed): the graded child's stdout/stderr
