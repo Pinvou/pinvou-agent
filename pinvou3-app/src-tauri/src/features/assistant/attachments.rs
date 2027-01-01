@@ -802,8 +802,10 @@ fn build_message_with_attachments_in_dir_with_access(
 /// `restrict_tools=true` (the scheduled-task creation-guide turn: bridge.js
 /// carries `restrictTools: true` and the bridge clears the turn's tool
 /// table) takes the zero-tool surface: the on-disk section no longer
-/// suggests `read`/`bash`, and an empty preview yields an actionable size
-/// refusal (round-33 review P2).
+/// suggests `read`/`bash`, an empty preview yields an actionable size
+/// refusal (round-33 review P2), and the image section discloses that
+/// `image_analyze` is unavailable this turn instead of commanding a call
+/// the zero-tool turn cannot make (round-39 review P2).
 pub(crate) fn build_message_with_attachments_in_dir(
     text: String,
     attachments: Vec<crate::features::files::file_ingest::IngestResult>,
@@ -823,7 +825,11 @@ pub(crate) fn build_message_with_attachments_in_dir(
         } else {
             TurnToolSurface::Full
         },
-        true,
+        // The image-tool guidance must carry the ACTUAL turn capability:
+        // a zero-tool turn cannot call `image_analyze` any more than
+        // `read`/`bash`, so it gets the unavailability disclosure instead
+        // of the mandatory-call hard rule (round-39 review P2).
+        !restrict_tools,
     )
 }
 
@@ -884,6 +890,12 @@ pub(crate) fn build_read_only_message_with_attachments(
 /// `ContentBlock::ImageUrl`(data URL),并按 route 能力在请求前剥离。
 /// **不注入**"看不到图"硬规则、不引导 image_analyze;非图片附件沿用现有
 /// token 预算分流文本段(与 build_message_with_attachments_in_dir 同规则)。
+/// `restrict_tools` mirrors `build_message_with_attachments_in_dir`: when
+/// true (the scheduled-task creation-guide turn, bridge.js sends
+/// `restrictTools: true`) the non-image attachment sections are built for
+/// the zero-tool surface — capability-honest guidance for oversized
+/// attachments instead of `read`/`bash` commands this turn cannot call
+/// (round-39 review P2).
 /// 标记使用暂存后的绝对路径(引擎以主进程 cwd 读文件,相对路径不可靠),
 /// 不带用户原始路径(设计 §10.1)。任一图片暂存失败即 Err——不静默降级
 /// 为纯文本(设计 §10.2)。
@@ -892,7 +904,13 @@ pub(crate) fn prepare_native_user_message_in_dir(
     attachments: Vec<crate::features::files::file_ingest::IngestResult>,
     workspace: &std::path::Path,
     attachment_dir: &str,
+    restrict_tools: bool,
 ) -> Result<String, String> {
+    let tool_surface = if restrict_tools {
+        TurnToolSurface::NoTools
+    } else {
+        TurnToolSurface::Full
+    };
     let mut inline_spent: u32 = 0;
     let mut segment = String::new();
     if !text.trim().is_empty() {
@@ -931,7 +949,7 @@ pub(crate) fn prepare_native_user_message_in_dir(
             attachment_dir,
             // In the native branch, images/files are staged to the execution root; the staging root matches the engine cwd, with relative references.
             false,
-            TurnToolSurface::Full,
+            tool_surface,
             &mut inline_spent,
         );
     }
@@ -1485,6 +1503,63 @@ mod read_only_prompt_tests {
         );
         assert!(with_tools.contains("**必须先**调用"));
         assert!(with_tools.contains("image_analyze(image_path="));
+    }
+
+    #[test]
+    fn tool_free_turn_mixed_image_and_text_disclose_unavailable_tools() {
+        // Round-39 review P2: the fallback image path enabled the
+        // image-tool hard rule unconditionally, so a zero-tool turn
+        // (scheduled-task creation guide, `restrictTools: true`) with a
+        // PNG + text mix was told to call `image_analyze` — a tool the
+        // bridge's empty allowlist does not offer this turn. The image
+        // guidance must carry the actual turn capability: disclose the
+        // unavailability instead of commanding the call, while the text
+        // section keeps its zero-tool wording.
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join("attachments")).unwrap();
+        let staged = workspace.path().join("attachments/photo.png");
+        std::fs::write(&staged, b"png").unwrap();
+        let img = IngestResult {
+            kind: "image".into(),
+            basename: "photo.png".into(),
+            path: staged.to_string_lossy().into_owned(),
+            markdown: None,
+            token_estimate: 0,
+            byte_size: 64,
+            warning: None,
+            extraction_incomplete: false,
+        };
+        let prompt = build_tool_free_message_with_attachments(
+            "创建定时任务".into(),
+            vec![img.clone(), attachment("A | B\n1 | 2".into(), 10)],
+            workspace.path(),
+        );
+        assert!(
+            prompt.contains("image_analyze` 不可用"),
+            "the image section must disclose the unavailable tool:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("必须先**调用") && !prompt.contains("必须先调用"),
+            "a zero-tool turn must not be commanded to call image_analyze:\n{prompt}"
+        );
+        assert!(!prompt.contains("image_analyze(image_path="), "{prompt}");
+        assert!(
+            prompt.contains("本轮没有任何工具可用"),
+            "the text section keeps the zero-tool directive:\n{prompt}"
+        );
+
+        // Control: the same mix on an ordinary tool-enabled turn still
+        // commands the image_analyze call.
+        let with_tools = build_message_with_attachments(
+            "创建定时任务".into(),
+            vec![img, attachment("A | B\n1 | 2".into(), 10)],
+            workspace.path(),
+        );
+        assert!(with_tools.contains("**必须先**调用"), "{with_tools}");
+        assert!(
+            with_tools.contains("image_analyze(image_path="),
+            "{with_tools}"
+        );
     }
 }
 

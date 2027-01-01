@@ -202,7 +202,20 @@ pub(crate) async fn chat_with_reservation(
     // 各自 consume message/attachments。图片暂存到引擎执行根;文本附件引用
     // 走账本根,两根不同时引用取绝对路径。
     let mut full = if has_images && image_mode == ImageInputMode::Native {
-        prepare_native_user_message_in_dir(message, attachments, &roots.execution, &attachment_dir)?
+        // The native branch must carry the same turn capability as the
+        // engine send below (`restrict_tools` at the send): the image
+        // markers need no tools, but the mixed-in TEXT attachments are
+        // built by the same token-budget section, and a zero-tool turn
+        // (scheduled-task creation guide, `restrictTools: true`) must get
+        // capability-honest guidance instead of `read`/`bash` commands it
+        // cannot call (round-39 review P2).
+        prepare_native_user_message_in_dir(
+            message,
+            attachments,
+            &roots.execution,
+            &attachment_dir,
+            restrict_tools.unwrap_or(false),
+        )?
     } else {
         // The scheduled-task creation-guide turn arrives here with
         // `restrictTools: true` (bridge.js) — the same flag this function
