@@ -137,7 +137,7 @@ wait-timeout = { version = "0.2", optional = true }
 # rust-version 1.92, below the 1.94 floor, so MSRV is not part of the hold
 # rationale. Held at 4 until ort prebuilts comply.
 [target.'cfg(windows)'.dependencies]
-fastembed = { version = "4", optional = true, default-features = false, features = ["ort-load-dynamic"] }
+fastembed = { version = "8", optional = true, default-features = false, features = ["ort-load-dynamic"] }
 
 [target.'cfg(not(any(windows, all(target_os = "linux", target_arch = "loongarch64"))))'.dependencies]
 # Same version hold rationale as the windows table above. Default features pull
