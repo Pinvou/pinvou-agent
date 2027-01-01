@@ -362,13 +362,16 @@ def expected_check_names(scenario, turn):
 
 
 # 本工具写进行内的全部判定标记（audit 循环内 automated_passed /
-# tool_accounting_changed / audit_version 三处赋值）：重入守卫按此集合拒绝，
-# 与 apply-prompt-adjudication 的 OUTPUT_MARKERS 同一收口——那边注释点名本
-# 工具的这三个标记与同一危险（round-h 评审 P2，live 复现），裁决侧守卫已
-# 拒绝携带本工具标记的行，这里是兄弟方向的镜像。不借用裁决工具的集合：那
-# 边一半标记本工具并不写。
+# tool_accounting_changed / audit_version / audit_unsandboxed_verifier 四处
+# 赋值）：重入守卫按此集合拒绝，与 apply-prompt-adjudication 的
+# OUTPUT_MARKERS 同一收口——那边注释点名本工具的这些标记与同一危险
+# （round-h 评审 P2，live 复现），裁决侧守卫已拒绝携带本工具标记的行，这
+# 里是兄弟方向的镜像。不借用裁决工具的集合：那边一半标记本工具并不写。
+# 覆盖完整性由 test_marker_set_covers_every_audit_written_verdict_field 活
+# 绑定钉住（round-r8 评审 P3：audit_unsandboxed_verifier 曾在集合外）。
 AUDIT_OUTPUT_MARKERS = frozenset(
-    {"automated_passed", "audit_version", "tool_accounting_changed"})
+    {"automated_passed", "audit_version", "tool_accounting_changed",
+     "audit_unsandboxed_verifier"})
 
 
 def case_planned_turns(root):

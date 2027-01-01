@@ -1549,26 +1549,59 @@ class AuditReentryMarkerGuardTests(unittest.TestCase):
             with self.assertRaisesRegex(
                     ValueError,
                     r"results\.jsonl:1: input rows already carry audit markers "
-                    r"\['audit_version', 'automated_passed', 'tool_accounting_changed'\]; "
+                    r"\['audit_unsandboxed_verifier', 'audit_version', "
+                    r"'automated_passed', 'tool_accounting_changed'\]; "
                     r"audit applies to raw automatic receipts only "
                     r"\(re-auditing would silently re-baseline the automatic record\)"):
                 audit.audit(root)
 
     def test_each_audit_marker_alone_rejects_the_row(self):
-        for marker, value in (("automated_passed", False),
-                              ("audit_version", "turn-boundary-v1"),
-                              ("tool_accounting_changed", True)):
+        # Live-bound to AUDIT_OUTPUT_MARKERS: a marker added to (or removed
+        # from) the set changes this loop with it; the coverage pin below
+        # additionally pins what belongs in the set. Rejection is
+        # key-presence based, so one value covers every marker.
+        for marker in sorted(audit.AUDIT_OUTPUT_MARKERS):
             with self.subTest(marker=marker), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 self._write_raw_run(root)
                 lines = (root / "results.jsonl").read_text(encoding="utf-8")
                 row = json.loads(lines)
-                row[marker] = value
+                row[marker] = False
                 (root / "results.jsonl").write_text(json.dumps(row) + "\n",
                                                     encoding="utf-8")
                 with self.assertRaisesRegex(
                         ValueError, r"input rows already carry audit markers"):
                     audit.audit(root)
+
+    def test_marker_set_covers_every_audit_written_verdict_field(self):
+        # Live binding for the "all verdict markers this tool writes" claim
+        # in the AUDIT_OUTPUT_MARKERS comment: run audit() end-to-end,
+        # subtract the raw receipt's own keys, and require the guarded set
+        # to equal exactly the remaining verdict-class keys. Measurement/
+        # evidence columns are named on the allowlist below, so a NEW
+        # verdict-ish column audit starts writing fails here until it is
+        # either added to the guard or consciously classified as evidence
+        # — the stale-on-arrival class the round-r8 review flagged when
+        # audit_unsandboxed_verifier was emitted but unguarded.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_raw_run(root)
+            raw_keys = set(json.loads(
+                (root / "results.jsonl").read_text(encoding="utf-8")))
+            first = io.StringIO()
+            with contextlib.redirect_stdout(first):
+                audit.audit(root)
+            emitted = json.loads(first.getvalue().strip())
+        measurement_columns = {
+            "product_reported_tools", "unsettled_tools", "tool_failure_kinds",
+            "usage_partial", "model_request_scope", "usage_scope",
+            "observed_usage"}
+        audit_written = set(emitted) - raw_keys
+        verdict_class = audit_written - measurement_columns
+        self.assertEqual(
+            verdict_class, set(audit.AUDIT_OUTPUT_MARKERS),
+            "every verdict marker audit writes must be in AUDIT_OUTPUT_MARKERS, "
+            "and the set must not name keys audit never writes")
 
 
 class CliNamedExitTests(unittest.TestCase):
