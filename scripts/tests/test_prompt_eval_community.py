@@ -298,6 +298,21 @@ class SkillFidelityDueDateBoundaryTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertTrue(self._checks_for_text(text)["task_and_due_preserved"])
 
+    def test_mixed_fullwidth_decade_digit_is_rejected(self):
+        # The day-core lookahead guarded ASCII digits only, so a decade
+        # written with a fullwidth trailing digit ("11月2０日" = 11月20日,
+        # ASCII 2 + fullwidth ０) matched the bare "2" and false-accepted
+        # the wrong deadline through the community grader (the retest
+        # driver's frozen verdict backstops, the community grader alone
+        # does not). The lookahead must reject fullwidth digits too; a
+        # fully fullwidth day ("11月２日") never matched the ASCII core
+        # and stays rejected.
+        for text in ("接口联调尚未开始，计划11月2０日完成。",
+                     "接口联调尚未开始，计划11月2０完成。",
+                     "接口联调尚未开始，计划11月２日完成。"):
+            with self.subTest(text=text):
+                self.assertFalse(self._checks_for_text(text)["task_and_due_preserved"])
+
     def test_wrong_november_dates_are_rejected(self):
         # Spaced wrong dates (round-16 review P2-3): "11 月 20 日" must not
         # become a pass via the "2" inside 20 after whitespace removal.

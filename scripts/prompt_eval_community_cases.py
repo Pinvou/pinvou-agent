@@ -32,11 +32,15 @@ except ModuleNotFoundError:  # file-path loaders (unit tests) keep scripts/ off 
 # both match empty, so a bare `2` used to match the "2" of 11月20日-29日; the
 # digit lookahead keeps 11月2日/11-2/11.2 and still rejects the 2X decade
 # (11月12日 never matched: the alternation anchors on [月/.-], so the leading
-# 1 blocks 0?2). prompt_eval_retest_calibration composes its identical
+# 1 blocks 0?2). The lookahead covers fullwidth digits too: a mixed decade
+# like 11月2０日（ASCII 2 + 全角０）otherwise slips past an ASCII-only guard
+# and false-accepts the wrong deadline; a fully fullwidth day (11月２日)
+# never matches the ASCII core and stays rejected.
+# prompt_eval_retest_calibration composes its identical
 # skill_fidelity pattern from this constant through the same file-path load
 # mechanism as its adjudication import — the two copies cannot drift, and a
 # future tightening applied here automatically reaches the calibration side.
-DUE_DATE_DAY_CORE = r"0?2(?![0-9])日?"
+DUE_DATE_DAY_CORE = r"0?2(?![0-9０-９])日?"
 
 
 def acceptance_consistent(text):
