@@ -83,7 +83,7 @@ base64 = "0.22"
 # 而是作为 Data::Error(CellErrorType) 出现（未识别的本地化错误文本经
 # CellErrorType::Other 原样保留）；parser.rs 的 cell_text 显式补 Data::Error
 # 臂，按错误渲染错误标记，不再当普通字符串。
-calamine = { version = "0.40", optional = true }
+calamine = { version = "0.41", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"], optional = true }
 encoding_rs = { version = "0.8", optional = true }
 # Hold 0.12: parking_lot 0.13 需要 rustc 1.95，高于本 workspace 的 1.94 地板
