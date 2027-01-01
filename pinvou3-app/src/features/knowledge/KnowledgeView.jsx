@@ -99,6 +99,18 @@ const mergedUnreadReceipt = () => {
 // cleared when that job's receipt has been displayed (hand-back) or when the
 // named read proves the job is gone, and superseded by every pinImportJob.
 let kbLastStartedJobId = null;
+// Round-36 review P2: jobs this view started whose terminal receipt has not
+// been collected yet. The poll only records a receipt its pinned read
+// observes, so an import that lands its terminal state between two polls —
+// after the user has already confirmed the next import — lost its refusal
+// receipt: pinImportJob replaced the pinned id, the following ticks read only
+// the new job, and the global selector favors a running job and then a newer
+// completion, so the user kept searching the previous content with no
+// indication that the replacement was skipped. Tracked ids survive the
+// unmount (module scope, like kbLastStartedJobId); every tick sweeps them by
+// ID until a read returns the terminal state (receipt into the unread store),
+// the job proves gone (foreign response), or the read errors.
+const kbTrackedImportJobs = new Set();
 
 const MODEL_PROGRESS_RADIUS = 31;
 const MODEL_PROGRESS_CIRCUMFERENCE = 2 * Math.PI * MODEL_PROGRESS_RADIUS;
@@ -1229,17 +1241,69 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         // unread-notice effect displays (then clears) it independently.
         if (!jobId) return;
         kbLastStartedJobId = jobId;
+        // Round-36 review P2: the job stays tracked until a tick collects its
+        // terminal receipt — starting the next import must not orphan this
+        // one's refusal if it lands between polls.
+        kbTrackedImportJobs.add(jobId);
         pinnedReturningRef.current = false;
         setReceiptPending(false);
         setPinnedJobId(jobId);
       }, [setReceiptPending]);
       const indexing = !!(idx && idx.running) || pinnedJobId != null;
+      // Round-36 review P2: sweep every started job that still owes its
+      // terminal receipt. The pinned job is excluded when its named read is
+      // about to run (that read collects it); in the returning/global phases
+      // nothing is excluded — collected ids leave the set, so they are never
+      // re-read or replayed. A swept receipt enters the unread store only:
+      // the pinned progress display stays on the newer import, and the
+      // skipped-files notice surfaces the older refusal independently.
+      const collectPendingReceipts = async (excludeId) => {
+        if (kbTrackedImportJobs.size === 0) return;
+        for (const jobId of [...kbTrackedImportJobs]) {
+          if (jobId === excludeId) continue;
+          let s;
+          try {
+            s = await invokeTauri('kb_index_status', { jobId });
+          } catch {
+            // The job is unreadable (e.g. cleaned up): stop tracking it —
+            // same semantics as the pinned read's drop paths.
+            kbTrackedImportJobs.delete(jobId);
+            continue;
+          }
+          if (!s || s.running) continue;
+          if (s.jobId && s.jobId !== jobId) continue;
+          // Terminal receipt collected: same store path as the pinned
+          // terminal tick, and the id leaves the tracked set.
+          kbTrackedImportJobs.delete(jobId);
+          kbUnreadReceipts.set(jobId, s);
+          const merged = mergedUnreadReceipt();
+          unreadNoticeRef.current = merged ? merged.jobId : null;
+          setUnreadNotice(merged);
+        }
+      };
       // 索引进度 1s 轮询(#817 B3 起走共享的 useIntervalWhen;回调 latest-ref
       // 取最新 replaceIndexState/loadColls/loadDocs/activeColl)。
       useIntervalWhen(async () => {
         // 发起时先钉住本次轮询的集:await 会跨越用户切集,闭包捕获的
         try {
           const pinnedId = pinnedJobId;
+          // The pin is no longer honest (unreadable job / foreign response):
+          // drop it and let later ticks fall back to the global poll. Both
+          // drop paths below share this block.
+          const dropPin = () => {
+            pinnedReturningRef.current = false;
+            setReceiptPending(false);
+            setPinnedJobId(null);
+            if (kbLastStartedJobId === pinnedId) kbLastStartedJobId = null;
+            kbTrackedImportJobs.delete(pinnedId);
+          };
+          // Round-36 review P2: sweep started jobs that still owe a terminal
+          // receipt before the pinned read. While the pinned read runs below,
+          // the pinned job itself is excluded — that read collects it; in the
+          // returning/global phases nothing is excluded, so nothing owed can
+          // be skipped. This is what keeps a refusal observed between two
+          // polls reachable when the user already confirmed the next import.
+          await collectPendingReceipts(pinnedReturningRef.current ? null : pinnedId);
           if (pinnedId && !pinnedReturningRef.current) {
             let s;
             try {
@@ -1247,10 +1311,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
             } catch {
               // The pinned job is no longer readable (e.g. cleaned up): drop
               // the pin and fall back to the global state on the next tick.
-              pinnedReturningRef.current = false;
-              setReceiptPending(false);
-              setPinnedJobId(null);
-              if (kbLastStartedJobId === pinnedId) kbLastStartedJobId = null;
+              dropPin();
               return;
             }
             if (s.jobId && s.jobId !== pinnedId) {
@@ -1260,10 +1321,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               // generation moves — replaceIndexState resets the loading state
               // of an in-flight failed page), and later ticks naturally fall
               // back to the global poll.
-              pinnedReturningRef.current = false;
-              setReceiptPending(false);
-              setPinnedJobId(null);
-              if (kbLastStartedJobId === pinnedId) kbLastStartedJobId = null;
+              dropPin();
               return;
             }
             replaceIndexState(s);
@@ -1280,6 +1338,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
               // it; the store entry is dropped only on actual display (the
               // hand-back tick below or the unread-notice effect).
               kbUnreadReceipts.set(pinnedId, s);
+              kbTrackedImportJobs.delete(pinnedId);
               const merged = mergedUnreadReceipt();
               unreadNoticeRef.current = merged ? merged.jobId : null;
               setUnreadNotice(merged);
@@ -1331,7 +1390,11 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
             if (currentId) loadDocs(currentId);
           }
         } catch { /* silently degrade */ }
-      }, 1000, indexing);
+      // Round-36 review P3: the Outputs-only mount restores an ongoing pin and
+      // has no knowledge surface to display receipts on — pause the poll here;
+      // the unified view's mount (the return) re-enables it and its restored
+      // pin recovers any receipt that landed meanwhile.
+      }, 1000, indexing && !outputsOnly);
 
       // Round-17 review P2: drop an unread receipt only after the skipped-files
       // notice has actually rendered it for one visible tick. This covers the
@@ -2187,7 +2250,10 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
                             <button type="button" onClick={(e) => { e.stopPropagation(); openAddMenu('coll', e.currentTarget); }} disabled={indexing || !canPickHostFiles} className={`flex items-center gap-2 px-4 py-2 rounded-full text-[13px] font-medium ${(indexing || !canPickHostFiles) ? 'opacity-60 cursor-default' : ''} ${soft}`}>
                           {indexing ? <RefreshCw size={14} className="animate-spin" /> : <Plus size={14} />}
                           {!indexing && <ChevronDown size={13} className="opacity-70" />}
-                          {indexing ? `${t.kbIndexing} ${idx.done}/${idx.total}` : t.kbAdd}
+                          {/* Round-36 review P2: the pin alone makes indexing true, and
+                              after a remount with an unread receipt idx is still null —
+                              show a pending label until progress actually exists. */}
+                          {indexing ? (idx && typeof idx.done === 'number' && typeof idx.total === 'number' ? `${t.kbIndexing} ${idx.done}/${idx.total}` : t.kbIndexing) : t.kbAdd}
                         </button>
                         <button type="button" title={t.kbEditColl} onClick={() => setNewColl({ id: activeColl.id, name: activeColl.name, category: activeColl.category || '', description: activeColl.description ?? null })} className={`p-2 rounded-full ${iconHover}`}><Edit2 size={15} /></button>
                         <button type="button" title={t.kbDeleteColl} onClick={() => setDelColl(activeColl)} className={`p-2 rounded-full ${iconHover}`}><Trash2 size={15} /></button>
