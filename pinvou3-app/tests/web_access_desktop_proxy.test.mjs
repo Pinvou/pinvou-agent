@@ -241,6 +241,11 @@ sessionFactory({
   pendingAssistantBlocks: [{}],
   itemIdSeq: 1,
   toolMeta: {},
+  // Production supplies this dependency (the tauriMain cluster literal):
+  // sessions.js overrides the deleted session's fresh-buffer modeState with
+  // the lane's resolved global default, so the fixture must carry it too —
+  // the deletion sync test exercises exactly that branch.
+  currentDraftModeState: () => ({ mode: 'yolo', multiAgent: false }),
 });
 
 assert.equal(typeof sessionListeners.get('session:deleted'), 'function');

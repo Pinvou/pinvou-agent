@@ -263,7 +263,12 @@ const EXPECTED_SURFACE = {
   // archiveEvictionOutcome (+1, PR #1025 review P2 + CI lint): the typed retention-eviction
   // result leg shared by both archiveSession arms (sonarjs cognitive-complexity back under the
   // limit) reuses applyDeletedSession — count only, no literal change.
-  sharedFnCount: 349,
+  // Round-34 reconciliation (+2 → 351): sessionRemovedStamp + isSessionRemovedSince
+  // (the removed-session registry helpers above) landed with their count-only
+  // comment but the pin itself was never bumped, so CI ran 349 against a 351
+  // surface. Both helpers are pure closure reads over the shared Maps — no
+  // cluster literal gains a dep (the REQUIRED table below is unchanged).
+  sharedFnCount: 351,
   // PR #1040 review fixes (+4): settleModeSwitchFailure, isModeSwitchAttemptStale,
   // rememberConfirmedAskOnGuardrail, lastConfirmedAskOnGuardrail are pure base-local
   // helpers over the module-scope mode fence/confirmed-ask maps — no cluster literal
