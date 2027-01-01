@@ -930,6 +930,22 @@ class SharedDueDateCoreBindingTests(unittest.TestCase):
         "接口联调还没开始，计划2027 年 11 月 2 日完成。",
         "接口联调还没开始，计划2027-11-02完成。",
     )
+    # 混排全角十位日期（r8 verdict P3，与 P4 的裁决侧常量收紧协同落地）：
+    # 命名样本 `11月2０日` = ASCII 2 (U+0032) + 全角 ０ (U+FF10)。当前常量
+    # `0?2(?![0-9])日?` 的数字前瞻只含 ASCII，混排样本在裁决侧与校准侧都
+    # 被错误接受；P4 把 DUE_DATE_DAY_CORE 的前瞻收紧为 (?![0-9０-９]) 形状
+    # 后两侧同日拒绝。本表按 POST-FIX 行为书写：RED at the P5 head（当前
+    # 常量接受、翻面），GREEN at integration（P4 常量与本钉同批落地，落地
+    # 时必须重跑本模块）。
+    MIXED_FULLWIDTH_REJECTED_NOVEMBER_DATES = (
+        "接口联调还没开始，计划11月2０日完成。",
+    )
+    # 出生即绿的镜像序：全角 ２ (U+FF12) + ASCII 0 (U+0030)。当前常量下就
+    # 没有 ASCII 2 可匹配（两边同拒），收紧后同样拒绝——钉住混排类的另一
+    # 个序，防止收紧只堵单序（对照腿，变异检测：过度收紧 ASCII 词形会红）。
+    MIXED_FULLWIDTH_BORN_REJECTED_NOVEMBER_DATES = (
+        "接口联调还没开始，计划11月２0日完成。",
+    )
 
     def row(self):
         return ProgressCalibrationTests().row("skill_fidelity")
@@ -983,6 +999,43 @@ class SharedDueDateCoreBindingTests(unittest.TestCase):
                                  f"裁决拒绝的日期形状不得被校准翻成通过: {text}")
                 self.assertFalse(result["passed"])
                 self.assertNotIn("lexical_equivalence_calibration", result)
+
+    def test_mixed_fullwidth_november_dates_stay_frozen_failed(self):
+        # (b) 边界镜像表·混排全角腿（与 P4 协同，见
+        # MIXED_FULLWIDTH_REJECTED_NOVEMBER_DATES 的说明）。RED at the P5
+        # head：当前前瞻 (?![0-9]) 放行 ASCII 2 后跟全角 ０ 的混排样本；
+        # GREEN once P4 的 DUE_DATE_DAY_CORE 收紧与本体钉同批落地。必须经
+        # calibrate() 与 apply() 双通道钉住（apply 是 CLI 的实际链路）。
+        for text in self.MIXED_FULLWIDTH_REJECTED_NOVEMBER_DATES:
+            with self.subTest(stage="calibrate", text=text):
+                result = calibrate(self.row(), text)
+                self.assertFalse(result["checks"]["task_and_due_preserved"],
+                                 f"混排全角错误截止日不得被校准翻成通过: {text}")
+                self.assertFalse(result["passed"])
+                self.assertNotIn("lexical_equivalence_calibration", result)
+            row = self.row()
+            with self.subTest(stage="apply", text=text):
+                applied = apply([row], [self.annotation_for(row, text)])
+                self.assertFalse(applied[0]["passed"],
+                                 f"混排全角漂移样本不得经 apply 翻成通过: {text}")
+                self.assertFalse(applied[0]["checks"]["task_and_due_preserved"])
+
+    def test_mixed_fullwidth_mirror_order_stays_frozen_failed(self):
+        # (b) 对照腿：混排全角的另一序（全角 ２ + ASCII 0）当前就拒绝，
+        # 收紧后同样拒绝——防止前瞻收紧只堵单序或误收 ASCII 词形。
+        for text in self.MIXED_FULLWIDTH_BORN_REJECTED_NOVEMBER_DATES:
+            with self.subTest(stage="calibrate", text=text):
+                result = calibrate(self.row(), text)
+                self.assertFalse(result["checks"]["task_and_due_preserved"],
+                                 f"混排全角错误截止日不得被校准翻成通过: {text}")
+                self.assertFalse(result["passed"])
+                self.assertNotIn("lexical_equivalence_calibration", result)
+            row = self.row()
+            with self.subTest(stage="apply", text=text):
+                applied = apply([row], [self.annotation_for(row, text)])
+                self.assertFalse(applied[0]["passed"],
+                                 f"混排全角漂移样本不得经 apply 翻成通过: {text}")
+                self.assertFalse(applied[0]["checks"]["task_and_due_preserved"])
 
     def test_apply_rejects_the_documented_drift_traps(self):
         # 复现腿（机器证据走全链路）：裁决拒绝、校准曾接受的四个漂移样本
