@@ -1955,6 +1955,58 @@ function isCodingPlanModel(model) {
   return providerKind === PROVIDER_KIND_CODING_PLAN || !!(model && findCloudProviderForModel(model)?.providerKind === PROVIDER_KIND_CODING_PLAN);
 }
 
+// Managed coding-plan endpoints, URL-only identification (round-44 review
+// P2-1): the comparison-side mirror of prefs::identify_coding_plan_endpoint.
+// Persistence identifies these entries on the suffix-stripped,
+// ASCII-lowercased URL alone and backfills vendor + provider_kind=coding_plan
+// regardless of the draft's own stamp (SavedModel::normalize_provider_metadata
+// runs before the ladder-attaching canonicalization in normalize_route_limits,
+// so the STAMPED vendor decides the wire semantics). The catalog's coding_plan
+// groups are the registered identity set (baseUrl + endpointAliases; the
+// grouping suite cross-checks their canonical hosts against the Rust arms),
+// so this scans them instead of duplicating the Rust table. Comparison-only
+// like findCloudProviderForModel: the returned metadata describes what
+// persistence will stamp, never a rewritten URL; bare authorities, other
+// paths, explicit ports, userinfo, query/fragment, and lookalike hosts fail
+// closed exactly like the Rust arms.
+function identifyCodingPlanEndpoint(baseUrl) {
+  const folded = foldAsciiLower(normalizeOpenAiBaseUrl(baseUrl));
+  if (!folded) return null;
+  const group = CLOUD_MODEL_PROVIDERS.find(provider =>
+    provider.providerKind === PROVIDER_KIND_CODING_PLAN
+    && [providerBaseUrl(provider), ...(provider.endpointAliases || [])]
+      .some(url => foldAsciiLower(normalizeOpenAiBaseUrl(url)) === folded));
+  return group ? { vendor: group.vendor || '', providerKind: PROVIDER_KIND_CODING_PLAN } : null;
+}
+
+// The model identity saving persists, assembled the way the settings form must
+// resolve it for BOTH the reasoning-effort picker and the save payload
+// (round-44 review P2-1). Three folds, each mirroring one persistence stage:
+// - the JS payload trims the model id (doSave `model.trim()`; JS trim also
+//   drops U+FEFF, which the Rust `str::trim` keeps — so the K3.1 roster and
+//   the ladder must classify the TRIMMED bytes, not the per-keystroke draft:
+//   `k3.1-pro\uFEFF` used to render the generic Off/High table while the
+//   payload trimmed the id onto the canonical K3.1 record whose persistence
+//   maps stored Off→Low);
+// - managed coding-plan endpoints stamp vendor/provider_kind on the URL alone
+//   (identifyCodingPlanEndpoint — a custom DeepSeek draft pointed at the
+//   managed Kimi route persists as vendor=kimi/coding_plan, so the picker must
+//   resolve the stamped identity, not the draft's);
+// - the stored base_url is the suffix-stripped endpoint (normalizeOpenAiBaseUrl,
+//   the `strip_chat_completions_suffix` mirror — already applied by the caller
+//   on the form's per-keystroke input; re-applied here so the helper is total).
+function persistenceEffectiveModel(model) {
+  const base = normalizeOpenAiBaseUrl(model && model.base_url);
+  const managed = identifyCodingPlanEndpoint(base);
+  return {
+    preset: (model && model.preset) || '',
+    model: String((model && model.model) || '').trim(),
+    vendor: managed ? managed.vendor : ((model && model.vendor) || ''),
+    base_url: base,
+    provider_kind: managed ? managed.providerKind : ((model && model.provider_kind) || ''),
+  };
+}
+
 // ── 模型选择器:预设/自定义分组与可区分标注(纯函数,显示期计算) ─────
 // 分类判据:模型是否命中其实际 provider 的非 custom 目录项。自定义兼容接口即使
 // 使用目录中已有的模型 ID,也必须保持为自定义,避免多个聚合服务模型再次同名。
@@ -2989,6 +3041,7 @@ export {
   reasoningEffortForModelSwitch,
   normalizeStoredReasoningEffort,
   normalizeOpenAiBaseUrl,
+  persistenceEffectiveModel,
   alwaysThinkingSpecForModel,
   localReasoningTiers,
   reasoningEffortDisplayForTiers,

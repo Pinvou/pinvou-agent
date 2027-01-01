@@ -19,6 +19,7 @@ import {
   presetProviderLabel,
   normalizedProviderBaseUrl, findCloudProviderForModel, providerLabelForModel, isCodingPlanModel, catalogItemMatchesModel,
   normalizeOpenAiBaseUrl,
+  persistenceEffectiveModel,
   catalogImageCapableForModel,
   groupModelsForSelector,
   selectorMainLabel,
@@ -794,15 +795,26 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // Form entry: baseUrl/apiKey are per-keystroke input state, so the probe is debounced 400ms (fires only
       // after typing stops); for the pre-probe trim and raw-input dependency semantics see useLocalServerKindProbe.
       // Review round-34 P2: the tier hook must resolve the ladder from the
-      // SAME persistence-effective endpoint the edit handlers renormalize
-      // against (normalizeOpenAiBaseUrl, the mirror of Rust
+      // SAME persistence-effective endpoint the save reconciles against
+      // (normalizeOpenAiBaseUrl, the mirror of Rust
       // `strip_chat_completions_suffix`). Feeding the raw per-keystroke URL
       // made a `/chat/completions`-suffixed spelling of a saved K3.1
       // endpoint render the generic Off/High table with High highlighted
       // while the stored Low/Max was still intact — the visible selection
       // contradicted the state that saving would persist (choosing the
       // displayed Off then stored Low via the Rust off→low canonicalization).
+      // Review round-44 P2-1 (6585470842): the URL fold alone was still not
+      // the record saving persists. The payload trims the model id with JS
+      // `trim()` (also dropping U+FEFF, which the Rust trim keeps) and Rust
+      // normalize_provider_metadata stamps vendor/provider_kind for managed
+      // coding-plan endpoints on the URL alone — so the ladder resolved the
+      // per-keystroke draft id (`k3.1-pro\uFEFF` → generic Off/High offered)
+      // while persistence stored the trimmed id on the canonical K3.1 record
+      // (Off→Low). persistenceEffectiveModel folds all three stages (trim +
+      // managed stamp + suffix strip) into ONE descriptor shared by the
+      // picker, the reconcile points and the save payload below.
       const persistenceBaseUrl = normalizeOpenAiBaseUrl(baseUrl);
+      const persistenceModelDescriptor = persistenceEffectiveModel({ preset, model, vendor, base_url: persistenceBaseUrl, provider_kind: providerKind });
       const {
         isLocalCompatible,
         probePending,
@@ -810,7 +822,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         noControlThinking: localNoControlThinking,
         reasoningEffortDisplay,
       } = useModelReasoningTierState({
-        model: { preset, model, vendor, base_url: persistenceBaseUrl, provider_kind: providerKind },
+        model: persistenceModelDescriptor,
         storedEffort: reasoningEffort,
         baseUrl: persistenceBaseUrl,
         apiKey,
@@ -883,27 +895,23 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         setProviderModelPickerOpen(false);
         setPickerOpen(false);
       }
-      // 手输编辑会改变 reasoning-effort route 的字段（model ID / base_url）后，把思考
-      // 深度归一到新 route：仍在档位表内的值保留（不覆盖用户有效选择，如 vLLM 的 high、
-      // 非 K3 moonshot 的 off），不在档位表内的按底座真实等价值回落（如 K3 的 off→low、
-      // medium→high，或 openai_compatible 改到官方 deepseek 端点后档位从无到有 → 默认
-      // high）。与目录选择（chooseModel / applyCatalogItem）的「重置到默认」区分：目录
-      // 选择是显式换模型，手输是改字段，保留有效值更符合直觉且不会误清用户的旧选择。
-      // Review round-16 P2: the base_url normalization matches persistence.
-      // Persistence strips the `/chat/completions` suffix (Rust
-      // `strip_chat_completions_suffix`), so the ladder determination must
-      // also run on the suffix-stripped effective endpoint. Otherwise pasting
-      // an equivalent suffix spelling onto a saved K3.1 endpoint recomputes
-      // the form's ladder table from a URL that would never be persisted
-      // (K3.1 stops matching → Low/Max fall back to the generic Off/High
-      // table and jump to High), and saving keeps the endpoint identical
-      // while silently rewriting the preference.
-      function renormalizeReasoningEffort(modelDescriptor) {
-        setReasoningEffort(normalizeStoredReasoningEffort(modelDescriptor, reasoningEffort));
+      // 手输编辑模型 ID / base_url 时,思考深度的「显式选择」逐字保留,只在
+      // 终态路由上收敛(round-44 审 P2-2)。旧实现(round-16 P2)对每个按键都把
+      // 归一化结果写回表单:等价端点的逐键输入必然经过临时非路由拼法——在
+      // K3.1 端点上逐字补 /chat/completions 时,/v1/c 等前缀解析为通用
+      // Off/High 档表,Low/Max 在该次按键被改写成 High;后缀补全后 High 仍
+      // 是合法档位并随之落库(一次性粘贴则没有中间态、选择不受影响)。收敛
+      // 点只剩两个:编辑结束(输入框 blur)与保存 payload(权威口径,与
+      // picker 同一 persistenceEffectiveModel 描述符)。
+      // Review round-16 P2 仍成立的部分:收敛必须跑在与持久化相同的生效路由
+      // 上(suffix strip + trim + 托管改戳,见 persistenceModelDescriptor);
+      // 真实跨路由编辑的回落语义(off→low、medium→high、无档位→null 等)
+      // 与旧实现一致,只是时机从逐键移到终态。
+      function reconcileReasoningEffortWithRoute() {
+        setReasoningEffort(effort => normalizeStoredReasoningEffort(persistenceModelDescriptor, effort));
       }
       function handleModelIdChange(value) {
         setModel(value);
-        renormalizeReasoningEffort({ preset, model: value, vendor, base_url: normalizeOpenAiBaseUrl(baseUrl) });
         // 手输模型 ID 是显式换模型(round-3 审 minor:此前只有目录项切换/
         // chooseModel 清除):上一次端点探测的自动填入提示已失效,一并清除,
         // 不让旧模型的「已从端点填入」小字挂在新模型下面误导。
@@ -916,7 +924,6 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         // URL 已被直接编辑：旧端口校验错误针对的是改写前的地址，随编辑清除，
         // 避免红色提示挂在已修正的 URL 上（端口框下次输入会重新校验）。
         setBaseUrlPortError(null);
-        renormalizeReasoningEffort({ preset, model, vendor, base_url: normalizeOpenAiBaseUrl(value) });
         // base URL 变更即失效既有探测结果(复审 M5):URL A 上探到的列表绝不许
         // 在 URL B 的表单里打开或落库(picker 头部与保存 payload 都按当前输入
         // 的 URL 走),挂起的批量确认一并丢弃;旧 URL 下的添加提示与探测失败
@@ -1517,11 +1524,22 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             context_window_tokens: Number.isFinite(contextTokens) && contextTokens > 0 ? contextTokens : null,
             max_output_tokens: Number.isFinite(outputTokens) && outputTokens > 0 ? outputTokens : null,
             // 仅当前表单模型支持档位时保存；手输 model 变为无档位模型时置 null(#209)。
-            reasoning_effort: reasoningEffortTiers.length > 0 ? (reasoningEffort || null) : null,
+            // Round-44 P2-2: the payload is the authoritative reconciliation
+            // point — the kept explicit selection is normalized ONCE here
+            // against the final effective route (the same descriptor the
+            // picker resolved), so transient per-keystroke ladder states can
+            // never reach persistence.
+            reasoning_effort: reasoningEffortTiers.length > 0 ? (normalizeStoredReasoningEffort(persistenceModelDescriptor, reasoningEffort) || null) : null,
             model: model.trim(), base_url: baseUrl.trim(),
             api_key: nextApiKey, credential_action: nextKeyAction,
-            provider_kind: providerKind || null,
-            vendor: vendor || null,
+            // Round-44 P2-1: the payload carries the SAME effective provider
+            // metadata the picker resolved — Rust's normalize_provider_metadata
+            // stamps vendor/provider_kind for managed coding-plan endpoints on
+            // the URL alone, so a custom DeepSeek draft pointed at the managed
+            // Kimi route persists as vendor=kimi and the ladder/payload must
+            // agree on that identity instead of the raw draft stamp.
+            provider_kind: persistenceModelDescriptor.provider_kind || null,
+            vendor: persistenceModelDescriptor.vendor || null,
             endpoint_mode: endpointMode || null,
             // 端点鉴权声明：勾选「此端点无需鉴权」存 "none"（后端归一、直通
             // 底座 auth_mode）；默认档存 null（按 provider/端点规则决定）。
@@ -1840,7 +1858,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
           </>
         );
       };
-      const renderInlineField = ({ label, value, onChange, placeholder, type = 'text', trailing, readOnly = false, testId, inputMode, spellCheck }) => (
+      const renderInlineField = ({ label, value, onChange, onBlur, placeholder, type = 'text', trailing, readOnly = false, testId, inputMode, spellCheck }) => (
         <div className={`min-h-[54px] flex items-center gap-3 px-4 py-2.5 border-b last:border-b-0 ${formDivider}`}>
           {/* biome-ignore lint/a11y/noLabelWithoutControl: field label and input are siblings; the label has no htmlFor association, switching to span would deviate from the existing structure */}
           <label className={`shrink-0 text-[14px] leading-5 text-[#1C1C1E] dark:text-[#F2F2F7]`}>{label}</label>
@@ -1848,6 +1866,7 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
             type={type}
             value={value}
             onChange={onChange}
+            onBlur={onBlur}
             readOnly={readOnly}
             placeholder={placeholder}
             data-testid={testId}
@@ -2441,13 +2460,14 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
                       placeholder: settingsCopy.localModel,
                     })}
                     {showProviderModelField && renderProviderModelField()}
-                    {showModelIdField && !showProviderModelField && renderInlineField({ label: isLocalPreset ? settingsCopy.localModelId : settingsCopy.modelId, value: model, onChange: e => handleModelIdChange(e.target.value), placeholder: isLocalPreset ? '' : settingsCopy.modelIdPlaceholder })}
+                    {showModelIdField && !showProviderModelField && renderInlineField({ label: isLocalPreset ? settingsCopy.localModelId : settingsCopy.modelId, value: model, onChange: e => handleModelIdChange(e.target.value), onBlur: reconcileReasoningEffortWithRoute, placeholder: isLocalPreset ? '' : settingsCopy.modelIdPlaceholder })}
                     {showCustomCloudKeyField && renderApiKeyField({ withBorder: true })}
                     {showNoAuthToggle && customModel && renderNoAuthToggleRow(true)}
                     {showBaseUrlField && renderInlineField({
                       label: t.customBaseUrl,
                       value: baseUrl,
                       onChange: e => handleBaseUrlChange(e.target.value),
+                      onBlur: reconcileReasoningEffortWithRoute,
                     })}
                     {/* 端口独立成行（不并入 URL 行）：URL 行的受控 input 与同行
                         相邻 input 在个别内核下选择/点击行为互相干扰（三连击全选

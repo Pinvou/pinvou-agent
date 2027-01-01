@@ -47,12 +47,17 @@ vm.runInContext(
   `this.normalizeOpenAiBaseUrl = normalizeOpenAiBaseUrl;\n` +
   `this.isOfficialDeepseekBaseUrl = isOfficialDeepseekBaseUrl;\n` +
   `this.reasoningProviderForModel = reasoningProviderForModel;\n` +
-  `this.isExactMinimaxChatBaseUrl = isExactMinimaxChatBaseUrl;\n`,
+  `this.isExactMinimaxChatBaseUrl = isExactMinimaxChatBaseUrl;\n` +
+  // Round-44 symbols: typeof-guarded so a missing declaration (the helper not
+  // yet implemented) fails the round-44 tests individually instead of
+  // crashing the whole harness at load.
+  `this.identifyCodingPlanEndpoint = typeof identifyCodingPlanEndpoint !== 'undefined' ? identifyCodingPlanEndpoint : undefined;\n` +
+  `this.persistenceEffectiveModel = typeof persistenceEffectiveModel !== 'undefined' ? persistenceEffectiveModel : undefined;\n`,
   ctx,
   { filename: srcPath },
 );
 
-const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers, isExactKimiCodeBaseUrl, moonshotK31ContractAttaches, isMoonshotK31ModelName, isExactMoonshotK3Route, normalizeOpenAiBaseUrl } = ctx;
+const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers, isExactKimiCodeBaseUrl, moonshotK31ContractAttaches, isMoonshotK31ModelName, isExactMoonshotK3Route, normalizeOpenAiBaseUrl, identifyCodingPlanEndpoint, persistenceEffectiveModel } = ctx;
 
 // i18n 测试替身:复刻实际字典里会用到的字段
 const t = {
@@ -531,31 +536,14 @@ test('2026-11-03 catalog refresh lands in their provider groups (preset recognit
   assert.deepStrictEqual([...reasoningEffortTiersForModel(reopened)], k31Ladder, 'the reopened canonical record keeps the K3.1 ladder');
   assert.strictEqual(normalizeStoredReasoningEffort(reopened, 'low'), 'low', 'the stored Low reopens visibly Low');
   assert.strictEqual(reasoningEffortDisplayForTiers('low', [...reasoningEffortTiersForModel(reopened)]), 'low');
-  // The SettingsView edit handlers must renormalize from the
-  // persistence-effective endpoint, not the raw input: both call sites
-  // (model-ID change over the edited base URL, and the base-URL edit
-  // itself) strip the suffix before the ladder lookup.
+  // Round-44 review (6585470842): the per-keystroke renormalization the
+  // round-16/39 pins demanded IS the P2-2 corruption (a hand-typed
+  // /chat/completions suffix passes through generic-ladder prefixes like
+  // /v1/c and the transient table rewrote the selection in place), and the
+  // picker fed on the raw draft id is the P2-1 mismatch. Both wiring
+  // contracts moved to the dedicated round-44 tests at the bottom of this
+  // file; the import-block guard stays here.
   const settingsViewSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'SettingsView.jsx'), 'utf8');
-  const renormalizeRegion = settingsViewSource.slice(
-    settingsViewSource.indexOf('function renormalizeReasoningEffort('),
-    settingsViewSource.indexOf('function handleBaseUrlChange('),
-  );
-  assert.ok(renormalizeRegion.includes('function handleModelIdChange('), 'renormalize region spans the model-ID handler');
-  assert.match(
-    renormalizeRegion,
-    /renormalizeReasoningEffort\(\{ preset, model: value, vendor, base_url: normalizeOpenAiBaseUrl\(baseUrl\) \}\);/,
-    'the model-ID edit must renormalize from the persistence-effective endpoint',
-  );
-  assert.doesNotMatch(renormalizeRegion, /renormalizeReasoningEffort\(\{[^}]*baseUrl \}\);/, 'no handler may renormalize from the raw base URL');
-  const baseUrlHandler = settingsViewSource.slice(
-    settingsViewSource.indexOf('function handleBaseUrlChange('),
-    settingsViewSource.indexOf('function handleBaseUrlChange(') + 1200,
-  );
-  assert.match(
-    baseUrlHandler,
-    /renormalizeReasoningEffort\(\{ preset, model, vendor, base_url: normalizeOpenAiBaseUrl\(value\) \}\);/,
-    'the base-URL edit must renormalize from the persistence-effective endpoint',
-  );
   const catalogImport = settingsViewSource.slice(
     settingsViewSource.indexOf('MODEL_PRESET_DEFS, PROVIDER_KIND_CODING_PLAN'),
     settingsViewSource.indexOf("} from './model-catalog.js';"),
@@ -2241,9 +2229,13 @@ const ESM_LINK_CHILD_SOURCE = [
   '    reasoningEffortDisplayForTiers: displayFor,',
   '    normalizeStoredReasoningEffort: normalizeFor,',
   '    normalizeOpenAiBaseUrl: normalizeBase,',
+  '    persistenceEffectiveModel: effectiveModelFor,',
   '  } = catalog;',
   '  const effectiveBase = normalizeBase(spec.rawBase);',
-  '  const model = { ...spec.model, base_url: effectiveBase };',
+  '  // Round-44 review: the ladder resolves the record saving persists — the',
+  '  // payload-trimmed id plus the vendor/provider_kind persistence stamps for',
+  '  // managed coding-plan endpoints — not the raw per-keystroke draft.',
+  '  const model = effectiveModelFor({ ...spec.model, base_url: effectiveBase });',
   '  const tiers = [...(tiersFor(model) || [])];',
   '  const normalized = {};',
   '  const display = {};',
@@ -2253,8 +2245,9 @@ const ESM_LINK_CHILD_SOURCE = [
   '  }',
   '  report.roundTrip = {',
   '    effectiveBase,',
+  '    effectiveModel: { model: model.model, vendor: model.vendor, provider_kind: model.provider_kind, base_url: model.base_url },',
   '    tiers,',
-  '    offOffered: tiers.includes(\'off\'),',
+  "    offOffered: tiers.includes('off'),",
   '    normalized,',
   '    display,',
   '  };',
@@ -2272,6 +2265,7 @@ const SETTINGS_VIEW_CATALOG_IMPORTS = [
   'providerLabelForModel', 'isCodingPlanModel', 'catalogItemMatchesModel',
   'normalizeOpenAiBaseUrl', 'catalogImageCapableForModel', 'groupModelsForSelector',
   'selectorMainLabel', 'reasoningEffortForModelSwitch', 'normalizeStoredReasoningEffort',
+  'persistenceEffectiveModel',
 ];
 
 // 生成 harness、以子进程跑真实 linker、回读 JSON 报告(全同步)。
@@ -2312,14 +2306,15 @@ test('real ESM linker (子进程): SettingsView 的 model-catalog 具名导入�
   }
 });
 
-// ── 有效端点=渲染与保存同一口径(round-34 审 P2)──
-// Round-16 只钉了两个编辑回调;档位 hook 的调用点仍把「原始逐键输入」
-// 喂给 useModelReasoningTierState,保存的 K3.1 端点补上 /chat/completions
-// 后:档表退化为通用 Off/High、高亮跳 High,而保存态仍是 Low/Max——可见
-// 选择与将要持久化的值劈叉。两根源码钉把 hook 调用点锁到与持久化相同的
-// effective route(同时锁 probe 目标,本地探测也该打有效路由)。
+// ── 有效身份=渲染与保存同一口径(round-34 审 P2;round-44 审 P2-1 收紧)──
+// Round-34 只把 hook 调用点锁到 suffix-stripped URL;round-44 review
+// 6585470842 指出剩余劈叉:hook 描述符仍携带「原始逐键 model ID + 草稿
+// vendor/provider_kind」,而保存 payload 是 JS trim 后的 ID、Rust 持久化还会
+// 给托管端点改戳 vendor/coding_plan。picker 与 payload 必须从同一个
+// persistenceEffectiveModel 描述符取身份;逐键 renormalize 一并移除(P2-2,
+// 见下方专用 wiring 测试)。
 const settingsViewSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'SettingsView.jsx'), 'utf8');
-test('tier hook 调用点必须用持久化有效路由(渲染与保存同一口径)', () => {
+test('tier hook 调用点必须用持久化有效身份(渲染与保存同一口径)', () => {
   assert.match(
     settingsViewSource,
     /const persistenceBaseUrl = normalizeOpenAiBaseUrl\(baseUrl\);/,
@@ -2327,22 +2322,41 @@ test('tier hook 调用点必须用持久化有效路由(渲染与保存同一口
   );
   assert.match(
     settingsViewSource,
-    /useModelReasoningTierState\(\{\s*\n\s*model: \{ preset, model, vendor, base_url: persistenceBaseUrl, provider_kind: providerKind \},/,
-    'the tier ladder must be resolved from the persistence-effective endpoint, not the raw per-keystroke URL',
+    /const persistenceModelDescriptor = persistenceEffectiveModel\(\{ preset, model, vendor, base_url: persistenceBaseUrl, provider_kind: providerKind \}\);/,
+    'the form must assemble ONE persistence-effective descriptor (payload-trimmed id + managed-endpoint metadata fold)',
+  );
+  assert.match(
+    settingsViewSource,
+    /useModelReasoningTierState\(\{\s*\n\s*model: persistenceModelDescriptor,/,
+    'the tier ladder must resolve the record saving persists, not the raw per-keystroke draft',
   );
   assert.match(
     settingsViewSource,
     /storedEffort: reasoningEffort,\s*\n\s*baseUrl: persistenceBaseUrl,/,
     'the local probe must target the same effective route (persistence strips the suffix there too)',
   );
-  // 两个编辑回调保持 round-16 的既有口径(护栏:不允许退化回裸 baseUrl)。
+  // P2-1: payload 与 picker 同一身份——vendor/provider_kind 下发持久化将
+  // 改戳的生效值,effort 经同一描述符收敛。
   assert.match(
     settingsViewSource,
-    /renormalizeReasoningEffort\(\{ preset, model: value, vendor, base_url: normalizeOpenAiBaseUrl\(baseUrl\) \}\);/,
+    /reasoning_effort: reasoningEffortTiers\.length > 0 \? \(normalizeStoredReasoningEffort\(persistenceModelDescriptor, reasoningEffort\) \|\| null\) : null,/,
+    'the save must reconcile the kept selection against the final effective route',
   );
   assert.match(
     settingsViewSource,
-    /renormalizeReasoningEffort\(\{ preset, model, vendor, base_url: normalizeOpenAiBaseUrl\(value\) \}\);/,
+    /vendor: persistenceModelDescriptor\.vendor \|\| null,/,
+    'the payload vendor must be the persistence-effective stamp',
+  );
+  assert.match(
+    settingsViewSource,
+    /provider_kind: persistenceModelDescriptor\.provider_kind \|\| null,/,
+    'the payload provider_kind must be the persistence-effective stamp',
+  );
+  // 逐键 renormalize 是 P2-2 的根源:任何残留在源码层面直接禁止。
+  assert.doesNotMatch(
+    settingsViewSource,
+    /renormalizeReasoningEffort/,
+    'the per-keystroke renormalization must be gone (round-44 P2-2: transient partial URLs must never rewrite the selection)',
   );
 });
 
@@ -2391,6 +2405,202 @@ test('真实模块往返(子进程):混合大小写成员端点的可见档位�
   assert.deepStrictEqual(reopened.roundTrip.tiers, ['low', 'high', 'max'], 'the reopened canonical record keeps the K3.1 ladder');
   assert.strictEqual(reopened.roundTrip.normalized.low, 'low', 'the stored Low reopens visibly Low');
   assert.strictEqual(reopened.roundTrip.display.low, 'low');
+});
+
+// ── round-44 review 6585470842 (CHANGES_REQUESTED on d0ce16af) ─────────────
+// P2-1「The form can still offer Off and save Low」:doSave 持久化的是 JS
+// trim 后的 model ID(1514–1525 行 model.trim() 连 U+FEFF 一起剥掉,而 Rust
+// str::trim 保留 U+FEFF),Rust upsert_model 的 normalize_provider_metadata
+// 再按 URL 给托管端点改戳 vendor/coding_plan,随后规范 K3.1 记录把存量
+// Off 归一为 Low(prefs/mod.rs 2189–2192/867–870/834–840)。旧 wiring 给
+// picker 喂原始逐键 ID:`k3.1-pro\uFEFF`(本文件既有的 helper fixture,
+// 1262–1267 行)不命中 K3.1 名册,表单 Offer 通用 Off/High;payload 却把
+// ID trim 到规范 K3.1 记录上、持久化落 Low——可见选择与落库值劈叉。
+test('round-44 P2-1(子进程): BOM 尾自定义 ID 的 picker 档表与保存/重开同口径', () => {
+  const edited = spawnEsmLinkChild({
+    model: { preset: 'kimi', vendor: 'kimi', model: 'k3.1-pro\uFEFF' },
+    rawBase: 'https://api.kimi.ai/coding/v1',
+    stored: ['off', 'low', 'high', 'max'],
+  });
+  const trip = edited.roundTrip;
+  // The picker resolves the payload-trimmed id: JS trim drops the U+FEFF
+  // the Rust trim keeps, so the K3.1 roster match and the persisted record
+  // agree on the same bytes.
+  assert.strictEqual(trip.effectiveModel.model, 'k3.1-pro', 'the picker must resolve the payload-trimmed model id');
+  assert.strictEqual(trip.effectiveModel.vendor, 'kimi');
+  assert.strictEqual(trip.effectiveModel.base_url, 'https://api.kimi.ai/coding/v1');
+  // With the K3.1 ladder attaching before save, the generic Off leaves the
+  // table — the form can no longer offer the value persistence would rewrite.
+  assert.deepStrictEqual(trip.tiers, ['low', 'high', 'max'], 'the K3.1 ladder must attach on the effective identity before save');
+  assert.strictEqual(trip.offOffered, false, 'the generic Off must not be offered on the effective K3.1 identity');
+  // Persistence mirror: prefs/mod.rs maps stored off→low on the canonical
+  // K3.1 record; low/high/max survive verbatim (normalizeStoredReasoningEffort
+  // mirrors the same rule).
+  assert.strictEqual(trip.normalized.off, 'low', 'the Off persistence would canonicalize maps to Low');
+  assert.strictEqual(trip.normalized.low, 'low');
+  assert.strictEqual(trip.normalized.high, 'high');
+  assert.strictEqual(trip.normalized.max, 'max');
+  assert.strictEqual(trip.display.low, 'low');
+  assert.strictEqual(trip.display.max, 'max');
+  // Serialized→reopened: the stored record (trimmed id, managed stamp,
+  // canonical route) reopens on the same ladder with the value verbatim.
+  const reopened = spawnEsmLinkChild({
+    model: { preset: 'kimi', vendor: 'kimi', model: 'k3.1-pro', provider_kind: 'coding_plan' },
+    rawBase: 'https://api.kimi.ai/coding/v1',
+    stored: ['low'],
+  });
+  assert.strictEqual(reopened.roundTrip.effectiveModel.model, 'k3.1-pro');
+  assert.deepStrictEqual(reopened.roundTrip.tiers, ['low', 'high', 'max']);
+  assert.strictEqual(reopened.roundTrip.normalized.low, 'low', 'the serialized Low reopens visibly Low');
+  assert.strictEqual(reopened.roundTrip.display.low, 'low');
+});
+
+// P2-1 的 DeepSeek 草稿变体(review 要求查序列化与重开值):自定义 DeepSeek
+// 草稿指向托管 Kimi 路由时,Rust identify_coding_plan_endpoint 仅凭 URL 就把
+// vendor 改戳为 kimi(provider_kind=coding_plan)——草稿的 deepseek 戳不
+// 出现在落库记录上,picker 元数据必须用改戳后的身份,否则表单按 deepseek
+// 身份供档、落库却按 kimi 身份归一。
+test('round-44 P2-1(子进程): 自定义 DeepSeek 草稿指向托管 Kimi 路由,持久化改戳 vendor', () => {
+  const draft = spawnEsmLinkChild({
+    model: { preset: 'deepseek', vendor: 'deepseek', model: 'k3.1-pro\uFEFF' },
+    rawBase: 'https://api.kimi.ai/coding/v1',
+    stored: ['off', 'low', 'high', 'max'],
+  });
+  const trip = draft.roundTrip;
+  assert.strictEqual(trip.effectiveModel.model, 'k3.1-pro', 'the payload-trimmed id feeds the picker');
+  assert.strictEqual(trip.effectiveModel.vendor, 'kimi', 'the managed-endpoint stamp (kimi) must feed the picker metadata');
+  assert.strictEqual(trip.effectiveModel.provider_kind, 'coding_plan', 'the managed stamp carries the coding_plan kind');
+  assert.deepStrictEqual(trip.tiers, ['low', 'high', 'max'], 'the stamped identity resolves the K3.1 ladder, not the deepseek draft ladder');
+  assert.strictEqual(trip.offOffered, false);
+  assert.strictEqual(trip.normalized.off, 'low', 'off maps to the Low persistence stores on the canonical K3.1 record');
+  assert.strictEqual(trip.normalized.low, 'low');
+  assert.strictEqual(trip.normalized.max, 'max');
+  // Serialized→reopened: the persisted record carries the stamped vendor and
+  // reopens on the K3.1 ladder with the value verbatim.
+  const reopened = spawnEsmLinkChild({
+    model: { preset: 'deepseek', vendor: 'kimi', model: 'k3.1-pro', provider_kind: 'coding_plan' },
+    rawBase: 'https://api.kimi.ai/coding/v1',
+    stored: ['low'],
+  });
+  assert.strictEqual(reopened.roundTrip.effectiveModel.vendor, 'kimi');
+  assert.deepStrictEqual(reopened.roundTrip.tiers, ['low', 'high', 'max']);
+  assert.strictEqual(reopened.roundTrip.normalized.low, 'low', 'the serialized Low reopens visibly Low');
+});
+
+// identifyCodingPlanEndpoint 是 prefs::identify_coding_plan_endpoint 的前端
+// 镜像(经 coding_plan 目录组的 baseUrl+endpointAliases,分组测试已有
+// 「canonical host ⊆ Rust arms」的结构互检):只认 URL 折叠后的托管端点,
+// 裸 authority/近似域/其它路径 fail closed,与 Rust arms 同败。
+test('round-44 P2-1: identifyCodingPlanEndpoint 只认托管端点,近似拼法 fail closed', () => {
+  // [vendor, providerKind] tuples: the helper's return object lives in the vm
+  // realm (a different Object.prototype), so structural asserts compare fields.
+  const stamp = (url) => {
+    const hit = identifyCodingPlanEndpoint(url);
+    return hit ? [hit.vendor, hit.providerKind] : null;
+  };
+  const kimiStamp = ['kimi', 'coding_plan'];
+  assert.deepStrictEqual(stamp('https://api.kimi.com/coding/v1'), kimiStamp);
+  assert.deepStrictEqual(stamp('https://api.kimi.ai/coding/v1'), kimiStamp, 'the overseas alias is its own Rust arm');
+  assert.deepStrictEqual(stamp('https://api.kimi.com/coding/v1/chat/completions'), kimiStamp, 'the suffix spelling identifies the same managed entry');
+  assert.deepStrictEqual(stamp('https://API.Kimi.Com/CODING/V1'), kimiStamp, 'the Rust arms lowercase the whole URL, so the fold must too');
+  assert.deepStrictEqual(stamp('https://open.bigmodel.cn/api/coding/paas/v4'), ['glm', 'coding_plan']);
+  assert.deepStrictEqual(stamp('https://api.z.ai/api/coding/paas/v4'), ['glm', 'coding_plan']);
+  assert.deepStrictEqual(stamp('https://tokenhub.tencentmaas.com/plan/v3'), ['tencent', 'coding_plan']);
+  assert.deepStrictEqual(stamp('https://api.lkeap.cloud.tencent.com/plan/v3'), ['tencent', 'coding_plan']);
+  assert.deepStrictEqual(stamp('https://coding.dashscope.aliyuncs.com/v1'), ['qwen', 'coding_plan']);
+  assert.deepStrictEqual(stamp('https://coding-intl.dashscope.aliyuncs.com/v1'), ['qwen', 'coding_plan']);
+  assert.deepStrictEqual(stamp('https://ark.cn-beijing.volces.com/api/coding/v3'), ['doubao', 'coding_plan']);
+  assert.strictEqual(stamp('https://api.kimi.com'), null, 'bare authority fails closed like the Rust arms');
+  assert.strictEqual(stamp('https://api.kimi.com/coding/v2'), null, 'a neighboring path is not the managed entry');
+  assert.strictEqual(stamp('https://api.kimi.ai.evil.example/coding/v1'), null, 'lookalike host fails closed');
+  assert.strictEqual(stamp('https://evil.example/api.kimi.ai/coding/v1'), null, 'embedded spelling fails closed');
+  assert.strictEqual(stamp(''), null);
+});
+
+// P2-2「Typing an equivalent endpoint changes the selected effort」:两种输入
+// 序列经保存的档位契约。修复后编辑期间显式选择逐字保留(逐键不再改写状态,
+// 由下方 wiring 源码钉保证),保存对最终生效路由做唯一一次收敛;
+// normalizeOpenAiBaseUrl 在后缀补全时剥回等价端点,两次序列同归。
+test('round-44 P2-2: 两种输入序列经保存的档位契约(逐键 vs 粘贴)', () => {
+  const base = { preset: 'kimi', vendor: 'kimi', model: 'kimi-k3.1-pro' };
+  const host = 'https://api.moonshot.cn/v1';
+  const suffix = '/chat/completions';
+  const full = host + suffix;
+  const partials = Array.from({ length: suffix.length }, (_, i) => host + suffix.slice(0, i + 1));
+  // Transient shape (the trigger): every proper suffix prefix misses the K3.1
+  // route and resolves the generic Off/High table — exactly the table the OLD
+  // per-keystroke wiring wrote into the form at '/v1/c'.
+  assert.deepStrictEqual(
+    [...(reasoningEffortTiersForModel({ ...base, base_url: normalizeOpenAiBaseUrl(host + '/c') }) || [])],
+    ['off', 'high'],
+    'the partial spelling transiently resolves the generic table (why per-keystroke writes were the bug)',
+  );
+  // Char-by-char: the explicit selection is kept verbatim through the whole
+  // typing sequence (no per-keystroke write — wiring pinned below); the save
+  // reconciles once against the final effective route.
+  for (const picked of ['low', 'max']) {
+    assert.strictEqual(
+      normalizeStoredReasoningEffort(persistenceEffectiveModel({ ...base, base_url: full }), picked),
+      picked,
+      `char-by-char typing through save keeps the explicit ${picked}`,
+    );
+  }
+  // Paste-in-one-go: the identical single reconcile keeps the choice too.
+  for (const picked of ['low', 'max']) {
+    assert.strictEqual(
+      normalizeStoredReasoningEffort(persistenceEffectiveModel({ ...base, base_url: full }), picked),
+      picked,
+      `pasting the suffix at once keeps the explicit ${picked}`,
+    );
+  }
+  // Contrast (root cause, pinned dead): the OLD per-keystroke wiring
+  // demonstrably rewrote Low/Max to High at the transient keystroke and High
+  // survived the completed suffix into the save. This walk documents the
+  // corruption; the wiring pins below forbid the wiring that produced it.
+  let corrupted = 'low';
+  for (const url of partials) {
+    corrupted = normalizeStoredReasoningEffort({ ...base, base_url: normalizeOpenAiBaseUrl(url) }, corrupted);
+  }
+  assert.strictEqual(corrupted, 'high', 'per-keystroke renormalization corrupts Low to High (documented root cause; the wiring must stay dead)');
+});
+
+// P2-2 wiring:手输模型 ID / base URL 期间表单状态逐字保留显式选择;
+// 收敛只发生在「终态路由」——输入框 blur 与保存 payload。旧的两处逐键
+// renormalize 调用已删,防止回潮。
+test('round-44 P2-2 wiring: 编辑保持显式档位选择,终态才收敛(blur + save)', () => {
+  // Single reconciliation point, normalizing against the shared descriptor.
+  assert.match(
+    settingsViewSource,
+    /function reconcileReasoningEffortWithRoute\(\) \{\s*\n\s*setReasoningEffort\(effort => normalizeStoredReasoningEffort\(persistenceModelDescriptor, effort\)\);\s*\n\s*\}/,
+    'the single reconciliation point must normalize the kept selection against the persistence-effective route',
+  );
+  // Both hand-edited route fields reconcile on blur.
+  const modelIdFieldStart = settingsViewSource.indexOf('showModelIdField && !showProviderModelField && renderInlineField');
+  assert.ok(modelIdFieldStart > 0, 'the model-ID field render site must exist');
+  const modelIdField = settingsViewSource.slice(modelIdFieldStart, modelIdFieldStart + 460);
+  assert.match(modelIdField, /onBlur: reconcileReasoningEffortWithRoute\b/, 'the model-ID field must reconcile on blur');
+  const urlFieldStart = settingsViewSource.indexOf('showBaseUrlField && renderInlineField({');
+  assert.ok(urlFieldStart > 0, 'the base-URL field render site must exist');
+  const urlField = settingsViewSource.slice(urlFieldStart, urlFieldStart + 300);
+  assert.match(urlField, /onBlur: reconcileReasoningEffortWithRoute\b/, 'the base-URL field must reconcile on blur');
+  // The edit handlers keep the selection verbatim: no effort write inside.
+  const handlersRegion = settingsViewSource.slice(
+    settingsViewSource.indexOf('function handleModelIdChange('),
+    settingsViewSource.indexOf('function parseHttpUrl('),
+  );
+  assert.ok(handlersRegion.includes('function handleBaseUrlChange('), 'the handler region spans both edit handlers');
+  assert.doesNotMatch(
+    handlersRegion,
+    /setReasoningEffort|reconcileReasoningEffortWithRoute/,
+    'hand-editing the id/URL must not rewrite the effort selection per keystroke',
+  );
+  // renderInlineField forwards the blur handler onto the real input.
+  const inlineField = settingsViewSource.slice(
+    settingsViewSource.indexOf('const renderInlineField = ('),
+    settingsViewSource.indexOf('const renderApiKeyField = ('),
+  );
+  assert.match(inlineField, /onBlur[,}]/, 'renderInlineField must accept an onBlur prop');
+  assert.match(inlineField, /onBlur=\{onBlur\}/, 'the inline input must forward onBlur');
 });
 
 console.log(`\nmodel_catalog_grouping: ${pass} passed, ${fail} failed`);
