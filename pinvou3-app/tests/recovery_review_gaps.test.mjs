@@ -1126,3 +1126,157 @@ test('round-35 P2-7: rewind/undo retain the reload-only retry when the reload is
       name + ' has exactly one incomplete arm');
   }
 });
+
+// ── C3 thin-branch pins: currently unpinned production arms ──────────────────
+
+test('thin branch: failed pending fetch retries once and stays conservatively busy', async () => {
+  // readPendingUserInputs (code-native-lane.js): a failing get_pending_user_
+  // inputs read retries exactly once, and a double failure yields
+  // pendingState == null → reconcileNativeSnapshotBusy returns the hadLiveTurn
+  // fallback (null, never idle-false) while hydrateNativeLane resolves
+  // pendingUnavailable conservatively (hadLiveTurn || persistedOpenWait).
+  const lane = createNativeLane();
+  lane.busy = true; // hadLiveTurn trace (cold remount with a live turn)
+  let pendingCalls = 0;
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('hi')] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([]);
+    if (cmd === 'get_pending_user_inputs') {
+      pendingCalls += 1;
+      return Promise.reject(new Error('pending registry down'));
+    }
+    return Promise.resolve([]);
+  };
+  const result = await loadNativeSessionLaneSnapshot({ lane, sessionId: 's1', language: 'en', invoke });
+  assert.equal(pendingCalls, 2, 'the failing pending fetch retries exactly once');
+  assert.equal(result.pendingUnavailable, true, 'the double failure surfaces pendingUnavailable');
+  assert.equal(result.lane.busy, true, 'pendingState == null keeps the conservative busy, never idle-false');
+
+  // No live trace at all: the persisted open waiting row must keep the lane
+  // conservatively busy and materialize its card (hadLiveTurn is false, so
+  // the persistedOpenWait arm is the only busy evidence left).
+  const persistedLane = createNativeLane();
+  const now = Date.now();
+  const result2 = await loadNativeSessionLaneSnapshot({
+    lane: persistedLane, sessionId: 's2', language: 'en',
+    invoke: cmd => {
+      if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('hi')] });
+      if (cmd === 'get_session_timeline') return Promise.resolve([
+        { turn_id: 'T-open', event: 'user_start', timestamp: now - 1000 },
+        { turn_id: 'T-open', event: 'model_recovery', timestamp: now - 900,
+          model_recovery: { operation_id: 'op-open', state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: now + 120_000 } },
+      ]);
+      if (cmd === 'get_pending_user_inputs') return Promise.reject(new Error('pending registry down'));
+      return Promise.resolve([]);
+    },
+  });
+  assert.equal(result2.pendingUnavailable, true);
+  assert.equal(result2.lane.busy, true,
+    'a persisted open wait keeps the conservative busy when the registry is unreadable');
+  assert.equal(visibleWaits(result2.lane.items).filter(item => item.modelRecovery.operation_id === 'op-open').length, 1,
+    'the persisted open wait materializes its card under pendingUnavailable');
+});
+
+test('thin branch: fence + live open turn re-fetches the pending registry', async () => {
+  // The re-fetch arm (loadNativeSessionLaneSnapshot): fenceChanged &&
+  // liveOpenBeforeHydrate must re-read the pending registry after the fence,
+  // so the FRESH post-fence snapshot is what gets replayed and the stale
+  // pre-fence snapshot (captured before the terminal) is dropped. Removing
+  // the arm fails both asserts: the second read never happens and the stale
+  // request would be replayed on the still-live lane.
+  const lane = createNativeLane();
+  const firstPendingReached = deferred();
+  const firstPendingReply = deferred();
+  const pendingReads = [];
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('hi')] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([]);
+    if (cmd === 'get_pending_user_inputs') {
+      if (pendingReads.length === 0) {
+        pendingReads.push('stale');
+        firstPendingReached.resolve();
+        return firstPendingReply.promise.then(() => (
+          { busy: true, pending: [{ id: 'req-stale', questions: [{ question: 'Stale?' }] }] }
+        ));
+      }
+      pendingReads.push('fresh');
+      return Promise.resolve({ busy: true, pending: [{ id: 'req-fresh', questions: [{ question: 'Fresh?' }] }] });
+    }
+    return Promise.resolve([]);
+  };
+  const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 's1', language: 'en', invoke });
+  await firstPendingReached.promise;
+  // Turn 1 finishes (fence bump) and turn 2 starts (live open) mid-load.
+  applyNativeChatEvent(lane, 'chat:done', { session_id: 's1', status: 'Completed' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:user_message', { session_id: 's1', content: 'turn two' }, { language: 'en' });
+  firstPendingReply.resolve();
+  const result = await run;
+  assert.deepEqual(pendingReads, ['stale', 'fresh'],
+    'fenceChanged + liveOpenBeforeHydrate must re-fetch the pending registry');
+  const cards = result.lane.items.filter(item => item.type === 'user_input');
+  assert.equal(cards.length, 1, 'exactly one pending question is replayed');
+  assert.equal(cards[0].toolCallId, 'req-fresh', 'the FRESH post-fence snapshot is what replays');
+  assert.ok(!result.lane.items.some(item => item.toolCallId === 'req-stale'),
+    'the stale pre-fence pending request is not replayed on the live lane');
+});
+
+test('thin branch: equal-attempt waiting replays with an older deadline are refused', () => {
+  // Both refusal sites for the same-attempt regressive-deadline shape
+  // (model-recovery.js): the analyzer apply path (applyReceiptState refuses a
+  // same-attempt waiting replay whose deadline regresses) and the live upsert
+  // path (shouldSkipExistingUpsert keeps the existing card in place).
+  const L = Date.now();
+  const opReceipt = retryAt => ({
+    operation_id: 'op-eq-deadline', state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: retryAt,
+  });
+
+  // Analyzer: the refused replay spawns no second lineage and the entry keeps
+  // the NEWER deadline.
+  const analysis = analyzeRecoveryTimeline([
+    { turn_id: 'T-eq', event: 'user_start', timestamp: 1 },
+    { turn_id: 'T-eq', event: 'model_recovery', timestamp: 2, model_recovery: opReceipt(L + 2000) },
+    { turn_id: 'T-eq', event: 'model_recovery', timestamp: 3, model_recovery: opReceipt(L + 1000) },
+  ]);
+  assert.equal(analysis.entries.length, 1, 'the refused replay does not spawn a second lineage');
+  assert.equal(analysis.entries[0].receipt.next_retry_at_ms, L + 2000,
+    'the analyzer entry keeps the newer deadline (same-attempt regression refused)');
+
+  // Live upsert: the regressive replay neither creates a second card nor
+  // rewinds the card's deadline.
+  const items = [];
+  const add = (text, extra) => items.push({ text, ...extra });
+  upsertRecoveryNotice(opReceipt(L + 2000), items, add, 'en', 'T-eq');
+  upsertRecoveryNotice(opReceipt(L + 1000), items, add, 'en', 'T-eq');
+  assert.equal(items.length, 1, 'the regressive replay does not create a second card');
+  assert.equal(items[0].modelRecovery.next_retry_at_ms, L + 2000, 'the card keeps the newer deadline');
+
+  // Direction control: a same-attempt NEWER deadline still updates in place
+  // (the refusal is directional, not a blanket same-attempt skip).
+  upsertRecoveryNotice(opReceipt(L + 3000), items, add, 'en', 'T-eq');
+  assert.equal(items.length, 1);
+  assert.equal(items[0].modelRecovery.next_retry_at_ms, L + 3000, 'deadline progression is not refused');
+});
+
+test('thin branch: ambiguous tied queries fail closed only when every candidate is closed', () => {
+  // isReceiptClosed's all-closed tie rule (resolveMatch → selectBestMatch
+  // ties): two equally-scoring lineages on distinct outer turns give no
+  // single entry, so the query may report closed ONLY when every tied
+  // candidate is closed; any open candidate stays fail-open.
+  const tieRows = settled => [
+    { turn_id: 'T-tie-1', event: 'user_start', timestamp: 1 },
+    { turn_id: 'T-tie-1', event: 'model_recovery', timestamp: 2, model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline } },
+    ...(settled ? [
+      { turn_id: 'T-tie-1', event: 'model_recovery', timestamp: 3, model_recovery: { state: 'recovered', attempt: 2, max_attempts: 5, next_retry_at_ms: null } },
+    ] : []),
+    { turn_id: 'T-tie-2', event: 'user_start', timestamp: 4 },
+    { turn_id: 'T-tie-2', event: 'model_recovery', timestamp: 5, model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline } },
+    ...(settled ? [
+      { turn_id: 'T-tie-2', event: 'model_recovery', timestamp: 6, model_recovery: { state: 'recovered', attempt: 2, max_attempts: 5, next_retry_at_ms: null } },
+    ] : []),
+  ];
+  const tieQuery = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: deadline };
+  assert.equal(analyzeRecoveryTimeline(tieRows(false)).isReceiptClosed(tieQuery, 'T-query'), false,
+    'a tie with open candidates stays fail-open (never reports closed)');
+  assert.equal(analyzeRecoveryTimeline(tieRows(true)).isReceiptClosed(tieQuery, 'T-query'), true,
+    'an all-closed tie fails CLOSED (ambiguous query reports closed)');
+});
