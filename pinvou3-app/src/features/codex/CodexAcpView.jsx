@@ -2325,6 +2325,17 @@ export function CodexAcpView({
         && Number.isFinite(confirmedPreview.diff.rootGeneration)
         ? confirmedPreview.diff.rootGeneration
         : null;
+      // PR #1025 review P1 (preview identity): the credential also names the
+      // checkpoint the user previewed. The backend's stale-snapshot
+      // reconciliation runs before the plan resolution and can invalidate
+      // exactly this snapshot — the plan then resolves a DIFFERENT same-turn
+      // snapshot with an unchanged generation, and restoring it would apply
+      // content the user never saw. The backend refuses on any mismatch (or
+      // on a missing id for a code-restoring rewind) so the user re-confirms
+      // a fresh preview.
+      const previewCheckpointArgs = target.checkpoint
+        ? { previewCheckpointId: target.checkpoint.id }
+        : {};
       const previewGenerationArgs = confirmedGeneration === null
         ? {}
         : { previewRootGeneration: confirmedGeneration };
@@ -2334,6 +2345,7 @@ export function CodexAcpView({
           sessionId,
           keepTurns: target.keepTurns,
           conversationOnly: target.conversationOnly,
+          ...previewCheckpointArgs,
           ...previewGenerationArgs,
         });
       const { error: reloadError } = await reloadSessionAfterRewind({

@@ -274,6 +274,37 @@ fn rewind_preview_is_fresh(
     preview_root_generation.is_none_or(|preview| preview == pre_reservation_root_generation)
 }
 
+/// PR #1025 review 6585027595 P1 pure core of the preview-identity gate: a
+/// code-restoring rewind may only apply the checkpoint the user actually
+/// previewed. The frontend previews the FIRST same-turn snapshot
+/// (checkpoints.js first-wins over the ascending list) while the rewind's
+/// stale reconciliation runs BEFORE the plan resolution and can invalidate
+/// exactly that snapshot — the plan then resolves a DIFFERENT same-turn
+/// snapshot with an UNCHANGED generation, so the generation credential alone
+/// cannot catch it and restoring would apply content the user never saw.
+/// `plan.checkpoint` is None for conversation-only and degraded rewinds —
+/// nothing is restored, so there is nothing to compare. An absent previewed
+/// id fails closed (mirroring the generation credential's stance: a missing
+/// credential must not skip the check), and any id other than the resolved
+/// restore target refuses so the caller re-opens the confirm dialog with a
+/// fresh preview.
+fn confirmed_preview_matches_plan(
+    preview_checkpoint_id: Option<&str>,
+    plan: &RewindPlan,
+) -> Result<(), String> {
+    let Some(checkpoint) = plan.checkpoint.as_ref() else {
+        return Ok(());
+    };
+    if preview_checkpoint_id != Some(checkpoint.id.as_str()) {
+        return Err(format!(
+            "确认的预览与本次回退将恢复的检查点不一致（预览: {}，将恢复: {}）：预览之后该轮的快照被重新对账，为避免恢复未预览到的内容已中止回退；请重新打开确认弹窗刷新预览后再次确认",
+            preview_checkpoint_id.unwrap_or("未提供"),
+            checkpoint.id
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_rewind_plan(
     entries: Vec<CheckpointMeta>,
     keep_turns: u32,
@@ -512,12 +543,21 @@ fn invalidate_abandoned_turn_checkpoints(
 /// so the caller re-opens the confirm dialog with a fresh preview instead of
 /// restoring over changes the user never saw. `None` (older callers,
 /// conversation-only) skips the check.
+///
+/// `preview_checkpoint_id` names the checkpoint the confirmed preview was
+/// taken of (PR #1025 review 6585027595 P1): the stale reconciliation below
+/// runs BEFORE the plan resolution and can invalidate exactly the previewed
+/// snapshot, leaving a DIFFERENT same-turn snapshot with an unchanged
+/// generation. The identity gate refuses any mismatch (or a missing id for a
+/// code-restoring rewind) so the caller re-confirms a fresh preview instead
+/// of restoring content the user never saw.
 #[tauri::command]
 pub async fn rewind_to_turn(
     session_id: String,
     keep_turns: u32,
     conversation_only: bool,
     preview_root_generation: Option<u64>,
+    preview_checkpoint_id: Option<String>,
     pool: State<'_, EnginePool>,
     store: State<'_, SessionStore>,
 ) -> Result<RewindToTurnResult, String> {
@@ -676,6 +716,13 @@ pub async fn rewind_to_turn(
                 }
                 let plan = resolve_rewind_plan(entries.clone(), keep_turns, conversation_only)?;
 
+                // Preview identity gate (PR #1025 review 6585027595 P1): the
+                // resolved restore target must be the checkpoint the user
+                // confirmed a preview of. The stale reconciliation above may
+                // have invalidated that snapshot, leaving another same-turn
+                // snapshot with an unchanged generation — the generation
+                // credential cannot see that, this comparison can.
+                confirmed_preview_matches_plan(preview_checkpoint_id.as_deref(), &plan)?;
                 // Preview freshness gate (PR #1025 review P2; base capture
                 // fixed in round-34 P1-1): a code restore may only apply over
                 // the workspace the user actually saw. The comparison uses
@@ -2314,6 +2361,56 @@ mod tests {
             "the evidence must go through the store's pending-binding writer"
         );
     }
+
+    /// PR #1025 review 6585027595 P1 (preview identity): the confirmed
+    /// checkpoint can differ from the previewed one. The frontend previews
+    /// the FIRST same-turn snapshot (checkpoints.js first-wins over the
+    /// ascending list) while the rewind's stale reconciliation runs BEFORE
+    /// the plan resolution and can invalidate exactly that snapshot — leaving
+    /// the later one to `resolve_rewind_plan` with an UNCHANGED root
+    /// generation, so the generation credential alone passes while the
+    /// restore applies a snapshot the user never saw (notes.md differing
+    /// between the two snapshots is silently reverted). The confirm
+    /// credential must carry the previewed CHECKPOINT ID as well, and the
+    /// orchestrator must refuse when the resolved restore target differs.
+    #[test]
+    fn rewind_confirm_requires_the_previewed_checkpoint_identity() {
+        let source = include_str!("checkpoints.rs").replace("\r\n", "\n");
+        let start = source
+            .find("pub async fn rewind_to_turn")
+            .expect("rewind_to_turn must exist");
+        let end = source[start..]
+            .find("pub struct RewindUndoInfo")
+            .expect("the region end marker must exist");
+        let region = &source[start..start + end];
+        let resolve = region
+            .find("let plan = resolve_rewind_plan(")
+            .expect("the plan resolution must stay wired");
+        let identity = region.find("confirmed_preview_matches_plan(").expect(
+            "the preview-identity gate must be wired into rewind_to_turn: the confirm \
+                 credential must name the checkpoint the user actually previewed",
+        );
+        let restore = region
+            .find("checkpoints::restore_checkpoint_preserving_deferred(")
+            .expect("the restore step must stay present");
+        assert!(
+            resolve < identity && identity < restore,
+            "the preview-identity gate must run after the plan resolves and \
+             BEFORE any code is restored"
+        );
+        // The pure core must fail closed when no id was previewed (an older
+        // caller or a missing credential must not skip the identity check
+        // the way a missing generation once skipped the freshness gate).
+        let helper = source
+            .find("fn confirmed_preview_matches_plan(")
+            .expect("the pure preview-identity core must exist");
+        let helper_region = &source[helper..helper + 1600];
+        assert!(
+            helper_region.contains("preview_checkpoint_id") && helper_region.contains("None"),
+            "the identity core must fail closed on an absent previewed id"
+        );
+    }
+
     /// limits-audit review P2 (undo direction): the undo orchestrator used to
     /// restore the working tree FIRST and only then enter
     /// `restore_rewound_turns`, which acquires scheduled_mutation → backup
