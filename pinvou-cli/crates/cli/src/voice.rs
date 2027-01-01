@@ -2265,12 +2265,16 @@ fn postprocess_http_exchange(
     // The send→status→json chain both wire lanes share, with the one failure
     // message both carry verbatim (`summarize_request_error` keeps only
     // the error class, never the URL). `fallback_request` is the configured
-    // unversioned route leg (route preservation, same 404-only convention as
-    // the GUI's voice postprocess lane and the aux chat lanes): it is sent
-    // exactly once and only after a primary 404 — the one signal that the
-    // path itself is absent; a 405 says the path exists (wrong method), auth
-    // failures are not helped by switching paths, and transport errors mean
-    // the host is unreachable.
+    // unversioned route leg (route preservation, same 404/405 convention as
+    // the GUI's voice postprocess lane and the model-list probes): it is sent
+    // exactly once and only after a primary 404 or 405 (round-34 review P2).
+    // A 404 says the path itself is absent; a 405 on the INFERRED route is
+    // the explicit method refusal of a `/v1` join our own guess invented —
+    // an unversioned custom service accepting POST `{base}/chat/completions`
+    // must keep its working route instead of failing the CLI (the GUI
+    // fallback lane used to fall back to unprocessed text on the same
+    // fixture). Auth failures, transport errors and 5xx stay on their own
+    // classifications: none of them is helped by switching paths.
     //
     // ONE deadline (round-16 review P2): every send — primary, fallback and
     // the response-body read inside the same request — takes only the share
@@ -2303,7 +2307,7 @@ fn postprocess_http_exchange(
             ))
         };
         let response = send_before_deadline(request, "versioned")?;
-        let response = if response.status().as_u16() == 404 {
+        let response = if response.status().as_u16() == 404 || response.status().as_u16() == 405 {
             match fallback_request {
                 Some(request) => send_before_deadline(request, "fallback")?,
                 None => response,
@@ -2403,12 +2407,13 @@ fn postprocess_http_exchange(
     );
     // Route preservation (P2 review): the primary POST mirrors the engine's
     // versioned join, and the pre-mirror unversioned `{base}/chat/completions`
-    // route stays reachable via one 404 retry in `send_json` above — an
+    // route stays reachable via one 404/405 retry in `send_json` above — an
     // existing custom endpoint that only ever served the configured route
-    // keeps working, exactly like the GUI's `app/commands/voice.rs`
-    // postprocess lane and the `models probe` lane. Both legs share the
-    // gateway header and the keyless declaration posture through
-    // `with_postprocess_auth` so the retry is wire-identical.
+    // keeps working (a 405 on the inferred `/v1` join is the explicit method
+    // refusal of a route our own guess invented), exactly like the GUI's
+    // `app/commands/voice.rs` postprocess lane and the `models probe` lane.
+    // Both legs share the gateway header and the keyless declaration posture
+    // through `with_postprocess_auth` so the retry is wire-identical.
     let fallback_url = pinvou3_lib::model_probe::chat_completions_fallback_url(&base_url);
     let with_postprocess_auth = |request: reqwest::blocking::RequestBuilder| {
         // Same conditional gateway header as the Anthropic lane above.
@@ -3480,8 +3485,12 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
              from the shared fallback helper"
         );
         assert!(
-            region.contains("response.status().as_u16() == 404"),
-            "the configured-route retry must stay gated on a primary 404"
+            region.contains(
+                "response.status().as_u16() == 404 || response.status().as_u16() == 405",
+            ),
+            "the configured-route retry must stay gated on the primary 404/405 pair \
+             (round-34 review P2: the 405 is the explicit method refusal of the \
+             inferred `/v1` join on an unversioned custom service)"
         );
     }
 
@@ -3543,9 +3552,67 @@ connection: close\r\ncontent-length: {}\r\n\r\n{}",
         );
     }
 
-    /// The 404-only policy: a non-404 primary failure is surfaced as-is. A
-    /// 500 says the path exists, so switching routes could only launder the
-    /// status (same convention as the model probes' fallback rule).
+    /// Round-34 review P2: an unversioned custom service that accepts POST
+    /// `{base}/chat/completions` but refuses the inferred `/v1` join with an
+    /// explicit 405 keeps its working configured route — the `/v1` is our own
+    /// guess, so the method refusal points at the configured route, and
+    /// stopping there failed the CLI outright (the GUI lane fell back to
+    /// unprocessed text on the same fixture). The retry stays inside the
+    /// shared deadline (`send_before_deadline` legs). Hermetic: the server is
+    /// a `std::net::TcpListener` on loopback, no external network.
+    #[test]
+    fn postprocess_exchange_falls_back_to_the_configured_route_on_405() {
+        let exchange = |base_url: String| {
+            postprocess_http_exchange(
+                base_url,
+                String::new(),
+                false,
+                "openai_compatible".to_owned(),
+                pinvou3_lib::platform::prefs::ModelPreset::Minimax,
+                voice_postprocess_prompt("task"),
+                "user".to_owned(),
+                "model".to_owned(),
+                voice_postprocess_max_tokens("task", false),
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+            )
+        };
+        let mock = serve_routes(&[
+            ("/v1/chat/completions", 405, "{}"),
+            (
+                "/chat/completions",
+                200,
+                "{\"choices\":[{\"message\":{\"content\":\"legacy 405 ok\"},\
+\"finish_reason\":\"stop\"}]}",
+            ),
+        ]);
+        let (text, truncated) = exchange(mock.base_url.clone())
+            .expect("a 405 on the inferred route must not lose the configured route");
+        assert_eq!(text, "legacy 405 ok");
+        assert!(!truncated);
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
+
+        // A 405 that BOTH routes answer surfaces the fallback's 405 (the
+        // retry never fabricates a success).
+        let both = serve_routes(&[
+            ("/v1/chat/completions", 405, "{}"),
+            ("/chat/completions", 405, "{}"),
+        ]);
+        let error = exchange(both.base_url.clone())
+            .expect_err("both routes refusing POST must surface the method refusal");
+        assert!(
+            error.to_string().contains("http 405"),
+            "the fallback status must surface: {error}"
+        );
+        assert_eq!(both.hits_for("/chat/completions"), 1, "fallback leg once");
+    }
+
+    /// The 404/405-only policy: every other primary failure is surfaced
+    /// as-is. A 500 says the path exists and the service answered, so
+    /// switching routes could only launder the status (same convention as
+    /// the model probes' fallback rule); transport failures mean the host is
+    /// unreachable and are never helped by a second path either — both stay
+    /// distinct from the explicit 405 method refusal.
     /// Hermetic: the server is a `std::net::TcpListener` on loopback, no
     /// external network.
     #[test]

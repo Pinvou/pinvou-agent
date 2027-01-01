@@ -813,9 +813,15 @@ async fn call_voice_postprocess_model(
     );
     // Route preservation (P2 review): the primary route mirrors the engine's
     // versioned join, and the pre-mirror unversioned `{base}/chat/completions`
-    // route stays reachable via one 404 retry — existing custom endpoints
+    // route stays reachable via one 404/405 retry — existing custom endpoints
     // that only ever served the unversioned route keep working (same
     // convention as the model-list probes' `models_probe_fallback_url`).
+    // Round-34 review P2: the retry also fires on a primary 405 — for an
+    // unversioned custom service the `/v1` join is our own guess, so the
+    // explicit method refusal points at the configured route, and stopping
+    // there made desktop voice postprocess fall back to unprocessed text on
+    // a service that works. Transport failures and 5xx stay distinct: neither
+    // is helped by switching paths.
     let primary_url = crate::core::model_endpoint::chat_completions_url(&base_url);
     let fallback_url = crate::core::model_endpoint::chat_completions_fallback_url(&base_url);
     let build_request = |url: &str| {
@@ -838,7 +844,7 @@ async fn call_voice_postprocess_model(
         .send()
         .await
         .context("post voice postprocess chat/completions")?;
-    if resp.status().as_u16() == 404 {
+    if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
         if let Some(fallback) = fallback_url.as_deref() {
             resp = build_request(fallback)
                 .timeout(remaining_before_deadline("fallback")?)
@@ -2092,6 +2098,124 @@ mod voice_postprocess_tests {
         assert!(!truncated);
         assert_eq!(ok.hits_for("/v1/chat/completions"), 1, "primary leg once");
         assert_eq!(ok.hits_for("/chat/completions"), 1, "fallback leg once");
+    }
+
+    /// Round-34 review P2: an unversioned custom service that accepts POST
+    /// `{base}/chat/completions` but refuses the inferred `/v1` join with an
+    /// explicit 405 keeps its working configured route — the `/v1` is our own
+    /// guess, so the method refusal points at the configured route; stopping
+    /// there made postprocess fall back to unprocessed text on a service
+    /// that works. The retry stays inside the shared deadline
+    /// (`remaining_before_deadline` legs). Transport failures and 5xx stay
+    /// distinct from the explicit method refusal: a 500 on the primary route
+    /// is surfaced as-is without touching the configured route.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn call_voice_postprocess_model_falls_back_to_unversioned_route_on_405() {
+        use crate::core::model_endpoint::models_mock;
+
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ]);
+        for name in [
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ] {
+            // SAFETY: ENV_LOCK held by locked_env above; env writes are
+            // serialized against the other env-writing tests.
+            unsafe { std::env::remove_var(name) };
+        }
+
+        let ok = models_mock::spawn(&[
+            ("/v1/chat/completions", 405, "{}".into()),
+            (
+                "/chat/completions",
+                200,
+                r#"{"choices":[{"message":{"content":"legacy 405 ok"}}]}"#.into(),
+            ),
+        ]);
+        let bridge = voice_test_bridge(&ok.base_url);
+        let (text, truncated) = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect("a 405 on the inferred route must not lose the configured route");
+        assert_eq!(text, "legacy 405 ok");
+        assert!(!truncated);
+        assert_eq!(ok.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(ok.hits_for("/chat/completions"), 1, "fallback leg once");
+
+        // A 405 that BOTH routes answer surfaces the fallback's status (the
+        // retry never fabricates a success).
+        let both = models_mock::spawn(&[
+            ("/v1/chat/completions", 405, "{}".into()),
+            ("/chat/completions", 405, "{}".into()),
+        ]);
+        let bridge = voice_test_bridge(&both.base_url);
+        let err = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect_err("both routes refusing POST must surface the method refusal");
+        assert!(
+            err.to_string().contains("405"),
+            "the fallback status must surface: {err:#}"
+        );
+
+        // A 500 on the primary route is a different signal: the path exists
+        // and the service answered — surfaced as-is, no configured-route leg.
+        let server_error = models_mock::spawn(&[
+            ("/v1/chat/completions", 500, "{}".into()),
+            (
+                "/chat/completions",
+                200,
+                r#"{"choices":[{"message":{"content":"must not be reached"}}]}"#.into(),
+            ),
+        ]);
+        let bridge = voice_test_bridge(&server_error.base_url);
+        let err = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect_err("a 500 on the primary route must surface");
+        assert!(
+            err.to_string().contains("500"),
+            "the primary status must surface: {err:#}"
+        );
+        assert_eq!(
+            server_error.hits_for("/chat/completions"),
+            0,
+            "a 5xx failure must leave the configured route untouched"
+        );
     }
 
     /// Serves two sequential POSTs on one loopback port, each answered after
