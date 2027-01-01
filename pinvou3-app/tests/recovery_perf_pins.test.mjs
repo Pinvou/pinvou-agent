@@ -1,12 +1,16 @@
 #!/usr/bin/env node
-// Round-7 perf pins (fix lane FX-D): the absorb-gate echo ceiling, the
-// mapNearby early break, and the classic-restore shared analysis. Behavior is
-// unchanged by construction — the /tmp differential replayed the old and new
-// gate decisions over seeded and fuzzed fixtures with identical verdicts — so
-// these pins hold the documented visibility outcomes plus a complexity-ratio
-// pin on the re-hydrate (round-4 lesson: absolute timing ceilings flake; the
-// A11-1 audit proved the old 5000ms ceiling vacuous — the pre-fix quadratic
-// gate passed it with 8x margin — so the pin asserts scaling, not speed).
+// Round-7 perf pins (fix lane FX-D): the absorb-gate echo ceiling outcomes,
+// the echo re-hydrate complexity ratio, and the classic-restore shared
+// analysis. The mapNearby early break is NOT among them: the complexity
+// fixture below calls hydrateNativeLane with an EMPTY fetched timeline, so
+// mapNearbyLocalStartsInTime never scans in the timed run — that early-exit
+// is enforced by its in-code comment only. Behavior is unchanged by
+// construction — the /tmp differential replayed the old and new gate decisions
+// over seeded and fuzzed fixtures with identical verdicts — so these pins hold
+// the documented visibility outcomes plus a complexity-ratio pin on the
+// re-hydrate (round-4 lesson: absolute timing ceilings flake; the A11-1 audit
+// proved the old 5000ms ceiling vacuous — the pre-fix quadratic gate passed it
+// with 8x margin — so the pin asserts scaling, not speed).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
