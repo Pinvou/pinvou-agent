@@ -793,6 +793,16 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
       // 在 useModelReasoningTierState（与输入框模型选择器同一份）。
       // Form entry: baseUrl/apiKey are per-keystroke input state, so the probe is debounced 400ms (fires only
       // after typing stops); for the pre-probe trim and raw-input dependency semantics see useLocalServerKindProbe.
+      // Review round-34 P2: the tier hook must resolve the ladder from the
+      // SAME persistence-effective endpoint the edit handlers renormalize
+      // against (normalizeOpenAiBaseUrl, the mirror of Rust
+      // `strip_chat_completions_suffix`). Feeding the raw per-keystroke URL
+      // made a `/chat/completions`-suffixed spelling of a saved K3.1
+      // endpoint render the generic Off/High table with High highlighted
+      // while the stored Low/Max was still intact — the visible selection
+      // contradicted the state that saving would persist (choosing the
+      // displayed Off then stored Low via the Rust off→low canonicalization).
+      const persistenceBaseUrl = normalizeOpenAiBaseUrl(baseUrl);
       const {
         isLocalCompatible,
         probePending,
@@ -800,9 +810,9 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         noControlThinking: localNoControlThinking,
         reasoningEffortDisplay,
       } = useModelReasoningTierState({
-        model: { preset, model, vendor, base_url: baseUrl, provider_kind: providerKind },
+        model: { preset, model, vendor, base_url: persistenceBaseUrl, provider_kind: providerKind },
         storedEffort: reasoningEffort,
-        baseUrl,
+        baseUrl: persistenceBaseUrl,
         apiKey,
         modelId: initial.__new ? null : initial.id,
         debounceMs: 400,

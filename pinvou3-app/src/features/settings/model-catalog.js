@@ -2972,6 +2972,7 @@ export {
   reasoningEffortTiersForModel,
   reasoningEffortForModelSwitch,
   normalizeStoredReasoningEffort,
+  normalizeOpenAiBaseUrl,
   alwaysThinkingSpecForModel,
   localReasoningTiers,
   reasoningEffortDisplayForTiers,

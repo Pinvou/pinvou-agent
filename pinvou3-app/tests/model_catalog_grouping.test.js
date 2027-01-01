@@ -2174,5 +2174,120 @@ test('vendor fold and DeepSeek URL fold reject BOM/Kelvin lookalikes', () => {
   );
 });
 
-console.log(`\nmodel_catalog_grouping: ${pass} passed, ${fail} failed`);
-if (fail > 0) process.exit(1);
+// ── 真实 ESM 链接边界(round-34 审 P1)──
+// 上面的 vm 剥离法读取的是「剥离 export 后的顶层声明」,linker 层的具名导出
+// 缺失它看不见:SettingsView.jsx 以 `import { normalizeOpenAiBaseUrl } from
+// './model-catalog.js'` 具名导入,而导出块漏掉该符号时 Vite/Node 在链接期直接
+// SyntaxError(设置页整个不可用;CI PR Check 53014670379 报 21:3)。这里用
+// Node 真实 ESM linker 加载真实模块(brand-icons 的 SVG/PNG 以 inert 桩替换,
+// 模块其余部分原样),断言消费方导入的每个具名符号确实在导出面上。
+const esmLinkHooks = {
+  resolve(specifier, context, next) {
+    if (specifier.endsWith('.svg') || specifier.endsWith('.png')) {
+      return { shortCircuit: true, url: 'data:text/javascript,export default ""' };
+    }
+    return next(specifier, context);
+  },
+};
+
+// SettingsView 的 model-catalog 具名导入清单(与 SettingsView.jsx 的 import 块
+// 对齐;新增消费符号时同步此处,让 linker 替人肉记忆把关导出面)。
+const SETTINGS_VIEW_CATALOG_IMPORTS = [
+  'MODEL_PRESET_DEFS', 'PROVIDER_KIND_CODING_PLAN', 'PROVIDER_KIND_OFFICIAL_API',
+  'PROVIDER_KIND_CUSTOM', 'MODEL_CATALOG', 'CLOUD_MODEL_PROVIDERS',
+  'BRAND_ICON_BY_PRESET', 'BRAND_ICON_BY_VENDOR',
+  'presetProviderLabel', 'normalizedProviderBaseUrl', 'findCloudProviderForModel',
+  'providerLabelForModel', 'isCodingPlanModel', 'catalogItemMatchesModel',
+  'normalizeOpenAiBaseUrl', 'catalogImageCapableForModel', 'groupModelsForSelector',
+  'selectorMainLabel', 'reasoningEffortForModelSwitch', 'normalizeStoredReasoningEffort',
+];
+
+// 与上方同步 helper 同款输出,但等待异步断言(动态 import 无同步形态)。
+async function testAsync(name, fn) {
+  try {
+    await fn();
+    pass++;
+    console.log('  ok - ' + name);
+  } catch (e) {
+    fail++;
+    console.log('  FAIL - ' + name + '\n    ' + e.message);
+  }
+}
+
+(async () => {
+  await testAsync('real ESM linker: SettingsView 的 model-catalog 具名导入必须全部在导出面上', async () => {
+    const { registerHooks } = require('node:module');
+    registerHooks(esmLinkHooks);
+    const catalog = await import('../src/features/settings/model-catalog.js');
+    for (const name of SETTINGS_VIEW_CATALOG_IMPORTS) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(catalog, name),
+        `SettingsView imports { ${name} } but model-catalog.js does not export it (named imports throw a link-time SyntaxError and the settings view cannot load)`,
+      );
+    }
+  });
+
+  // ── 有效端点=渲染与保存同一口径(round-34 审 P2)──
+  // Round-16 只钉了两个编辑回调;档位 hook 的调用点仍把「原始逐键输入」
+  // 喂给 useModelReasoningTierState,保存的 K3.1 端点补上 /chat/completions
+  // 后:档表退化为通用 Off/High、高亮跳 High,而保存态仍是 Low/Max——可见
+  // 选择与将要持久化的值劈叉。两根源码钉把 hook 调用点锁到与持久化相同的
+  // effective route(同时锁 probe 目标,本地探测也该打有效路由)。
+  const settingsViewSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'SettingsView.jsx'), 'utf8');
+  test('tier hook 调用点必须用持久化有效路由(渲染与保存同一口径)', () => {
+    assert.match(
+      settingsViewSource,
+      /const persistenceBaseUrl = normalizeOpenAiBaseUrl\(baseUrl\);/,
+      'the form must derive the persistence-effective endpoint once per render',
+    );
+    assert.match(
+      settingsViewSource,
+      /useModelReasoningTierState\(\{\s*\n\s*model: \{ preset, model, vendor, base_url: persistenceBaseUrl, provider_kind: providerKind \},/,
+      'the tier ladder must be resolved from the persistence-effective endpoint, not the raw per-keystroke URL',
+    );
+    assert.match(
+      settingsViewSource,
+      /storedEffort: reasoningEffort,\s*\n\s*baseUrl: persistenceBaseUrl,/,
+      'the local probe must target the same effective route (persistence strips the suffix there too)',
+    );
+    // 两个编辑回调保持 round-16 的既有口径(护栏:不允许退化回裸 baseUrl)。
+    assert.match(
+      settingsViewSource,
+      /renormalizeReasoningEffort\(\{ preset, model: value, vendor, base_url: normalizeOpenAiBaseUrl\(baseUrl\) \}\);/,
+    );
+    assert.match(
+      settingsViewSource,
+      /renormalizeReasoningEffort\(\{ preset, model, vendor, base_url: normalizeOpenAiBaseUrl\(value\) \}\);/,
+    );
+  });
+
+  // 真实模块上的可见选择往返:补写 /chat/completions 后,档表必须仍是 K3.1
+  // 阶梯且存量 Low/Max 的高亮不变(修复前 raw URL 给 Off/High+High)。
+  await testAsync('真实模块往返:后缀端点的可见档位选择保持存量 Low/Max', async () => {
+    const { registerHooks } = require('node:module');
+    registerHooks(esmLinkHooks);
+    const catalog = await import('../src/features/settings/model-catalog.js');
+    const { reasoningEffortTiersForModel: tiersFor, reasoningEffortDisplayForTiers: displayFor, normalizeStoredReasoningEffort: normalizeFor, normalizeOpenAiBaseUrl: normalizeBase } = catalog;
+    const rawBase = 'https://api.moonshot.cn/v1/chat/completions';
+    const effectiveBase = normalizeBase(rawBase);
+    assert.strictEqual(effectiveBase, 'https://api.moonshot.cn/v1');
+    const k31 = { preset: 'kimi', vendor: 'kimi', model: 'kimi-k3.1-pro', base_url: effectiveBase };
+    const tiers = [...(tiersFor(k31) || [])];
+    assert.deepStrictEqual(tiers, ['low', 'high', 'max'], 'the suffixed spelling must resolve the K3.1 ladder');
+    assert.strictEqual(displayFor('low', tiers), 'low', 'stored Low stays visibly Low after the suffix edit');
+    assert.strictEqual(displayFor('max', tiers), 'max', 'stored Max stays visibly Max after the suffix edit');
+    // 选 Off 的路径不复存在:Off 不在 K3.1 阶梯里,picker 不渲染 Off;
+    // 存量值经持久化同款归一化后不发生改写。
+    assert.strictEqual(tiers.includes('off'), false, 'Off must not be offered on the K3.1 ladder');
+    assert.strictEqual(normalizeFor(k31, 'low'), 'low');
+    assert.strictEqual(normalizeFor(k31, 'max'), 'max');
+    assert.strictEqual(normalizeFor(k31, 'high'), 'high');
+  });
+
+  console.log(`\nmodel_catalog_grouping: ${pass} passed, ${fail} failed`);
+  if (fail > 0) process.exit(1);
+})().catch((error) => {
+  console.error('model_catalog_grouping: async ESM-link section crashed');
+  console.error(error);
+  process.exit(1);
+});
