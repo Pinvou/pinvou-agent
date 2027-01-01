@@ -25,10 +25,18 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const bridgeDir = path.join(here, '..', 'src', 'platform', 'tauri', 'bridge');
 
 /** vm 装载 sessions.js factory，注入最小依赖面。 */
-function loadSessionsFeature(overrides) {
+function loadSessionsFeature(overrides, options) {
   const root = { PinvouModelRecovery: modelRecovery };
   const src = fs.readFileSync(path.join(bridgeDir, 'sessions.js'), 'utf8');
-  vm.runInNewContext(fs.readFileSync(path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js'), 'utf8') + '\n' + src, { window: root, globalThis: root, setTimeout, clearTimeout });
+  const sources = [fs.readFileSync(path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js'), 'utf8') + '\n' + src];
+  // 可选同上下文挂载真实 chat-events 监听器：chat:done 是 session-terminal
+  // fence 的唯一 bump 方（round-35 P2-5），栅栏竞态 pin 需要在会话切换在途时
+  // 驱动真实事件，而不是手工改写 state.sessionTerminalFenceSeq。
+  if (options && options.chatEvents) {
+    sources.push(fs.readFileSync(path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-messages.js'), 'utf8'));
+    sources.push(fs.readFileSync(path.join(bridgeDir, 'chat-events.js'), 'utf8'));
+  }
+  vm.runInNewContext(sources.join('\n'), { window: root, globalThis: root, setTimeout, clearTimeout });
   const factory = root.__PINVOU_TAURI_BRIDGE_FEATURES__.sessions;
   const state = {
     activeSessionId: null,
@@ -58,21 +66,29 @@ function loadSessionsFeature(overrides) {
   const deferreds = {};
   const handlers = {};
   const calls = { invoke: [] };
+  const invokeDep = (name, args) => {
+    calls.invoke.push(name);
+    if (handlers[name]) return Promise.resolve(handlers[name](args));
+    if (deferreds[name] && deferreds[name].promise) return deferreds[name].promise;
+    return Promise.resolve({});
+  };
+  const addSystemItem = (text, meta) => {
+    state.chatItems.push(Object.assign({ type: 'system', text, id: 'sys-' + (state.chatItems.length + 1) }, meta));
+  };
+  const addChatItem = (item) => {
+    item.id = item.id || ('item-' + (state.chatItems.length + 1));
+    state.chatItems.push(item);
+  };
   const api = factory(Object.assign({
     state,
     sessionStates,
     notify() { calls.notify = (calls.notify || 0) + 1; },
     listen: null,
     bt(key) { return key; },
-    addSystemItem(text) { state.chatItems.push({ type: 'system', text, id: 'sys-' + (state.chatItems.length + 1) }); },
-    addChatItem(item) { item.id = item.id || ('item-' + (state.chatItems.length + 1)); state.chatItems.push(item); },
+    addSystemItem,
+    addChatItem,
     timeStr() { return ''; },
-    invoke(name, args) {
-      calls.invoke.push(name);
-      if (handlers[name]) return Promise.resolve(handlers[name](args));
-      if (deferreds[name] && deferreds[name].promise) return deferreds[name].promise;
-      return Promise.resolve({});
-    },
+    invoke: invokeDep,
     runSyncOnSession(sid, fn) { fn(); },
     persistMessagesFor() {},
     resetPendingAssistant() {},
@@ -103,8 +119,31 @@ function loadSessionsFeature(overrides) {
     scheduledRunSessionOwners: {},
     personaPlaceholderTitles: {},
   }, overrides || {}));
+  // 同一 state/sessionStates/invoke 上启动 chat-events（Proxy 兜底未知依赖，
+  // 与 classic_recovery_parity 的 bootTauriChatEventsListener 同型）；真实
+  // 监听器注册表返回给需要驱动事件的 pin。
+  const chatListeners = {};
+  if (options && options.chatEvents) {
+    const chatDefaults = {
+      state, sessionStates, invoke: invokeDep,
+      listen(event, fn) { chatListeners[event] = fn; },
+      notify() {},
+      runSyncOnSession(_sid, fn) { fn(); },
+      getBuffer: api.getBuffer,
+      bt(key) { return key; },
+      addSystemItem,
+      addChatItem,
+      timeStr() { return ''; },
+      isScheduledRunSession(id) { return String(id || '').indexOf('sched-') === 0; },
+      turnUsageDirty: {},
+    };
+    const chatContext = new Proxy(chatDefaults, {
+      get(target, prop) { if (prop in target) return target[prop]; return function () {}; },
+    });
+    root.__PINVOU_TAURI_BRIDGE_FEATURES__['chat-events'](chatContext);
+  }
   return {
-    api, state, sessionStates, calls,
+    api, state, sessionStates, calls, chatListeners,
     // Static PinvouBridgeShared surface (vm root window), for pins that drive
     // the shared record/consult primitives the event clusters delegate to.
     shared: root.PinvouBridgeShared,
@@ -250,6 +289,94 @@ test('desktop cold reopen materializes unclosed persisted foreground waiting row
   const waits = rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting');
   assert.equal(waits.length, 1, 'Tauri cold reopen reconstructs persisted foreground waiting');
   assert.equal(waits[0].recoveryTurnId, 'turn_tauri_cold');
+});
+
+test('desktop scheduled activation with an empty buffer rebuilds the persisted foreground wait', async () => {
+  // Tauri twin of the round-35 P2-4 web pin (recovery_review_followup): a
+  // queued/running scheduled-run open activation marks a fresh EMPTY buffer
+  // busy (markScheduledInitialTurnActive creates the buffer and sets busy)
+  // before the durable history loads, so the open takes the
+  // live-presentation branch with ZERO cached cards — that branch used to
+  // merge only the empty live list and never materialized the persisted
+  // foreground wait the timing log still shows (the reviewer's cold-entry
+  // repro). The live branch must merge the unclosed persisted notices by
+  // identity, exactly like the idle cold-reopen branch above.
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} });
+  const t0 = Date.now() - 60_000;
+  rt.state.activeSessionId = 'other';
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn_tauri_activation', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_tauri_activation', event: 'model_recovery', timestamp: t0 + 10,
+      model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 } },
+  ]);
+  rt.setHandler('load_session', () => ({ metadata: { id: 'sched-activation-cold' }, messages: [], artifacts: [] }));
+  assert.equal(await rt.api.openScheduledRunChat({
+    sessionId: 'sched-activation-cold', status: 'running', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  assert.equal(rt.state.busy, true, 'the running activation keeps the busy face');
+  const waits = rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(waits.length, 1, 'the persisted foreground wait is rebuilt on the activation live hydrate');
+  assert.equal(waits[0].recoveryTurnId, 'turn_tauri_activation', 'the rebuilt card carries the backend turn id');
+});
+
+test('desktop chat:done racing the timeline fetch stops the stale wait from being published', async () => {
+  // Tauri twin of the round-35 P2-5 web pin: a scheduled session's terminal
+  // (chat:done — the only session-terminal fence bumper, and scheduled runs
+  // skip the ordinary post-done reconciliation) lands while the switch's
+  // load_session/timing-log fetches are still in flight. The fetched log is
+  // then stale by definition: its open foreground wait was already settled by
+  // the newer terminal, so publishing the reconstruction would stick a
+  // settled wait that nothing converges away. The switch must capture the
+  // fence before the fetches and suppress the persisted reconstruction when
+  // it advanced during the load.
+  const build = () => {
+    const instance = loadSessionsFeature({ rerenderFromMessages() {} });
+    const t0 = Date.now() - 60_000;
+    instance.state.activeSessionId = 'other';
+    instance.setHandler('get_session_timeline', () => [
+      { turn_id: 'turn_tauri_sched_fence', event: 'user_start', timestamp: t0 },
+      { turn_id: 'turn_tauri_sched_fence', event: 'model_recovery', timestamp: t0 + 10,
+        model_recovery: { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: t0 + 120_000 } },
+    ]);
+    return instance;
+  };
+  const saved = { metadata: { id: 'sched-fence-race' }, messages: [], artifacts: [] };
+
+  // Control: without the racing terminal, the persisted wait is reconstructed.
+  const control = build();
+  control.setHandler('load_session', () => saved);
+  assert.equal(await control.api.openScheduledRunChat({
+    sessionId: 'sched-fence-race', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const controlWaits = control.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(controlWaits.length, 1,
+    'control: an unclosed persisted wait is reconstructed on a scheduled session open');
+  assert.equal(controlWaits[0].recoveryTurnId, 'turn_tauri_sched_fence');
+
+  // Race: chat:done (real listener, the fence bumper) lands while the
+  // transcript load is still in flight.
+  const rt = loadSessionsFeature({ rerenderFromMessages() {} }, { chatEvents: true });
+  const t0 = Date.now() - 60_000;
+  rt.state.activeSessionId = 'other';
+  rt.setHandler('get_session_timeline', () => [
+    { turn_id: 'turn_tauri_sched_fence', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_tauri_sched_fence', event: 'model_recovery', timestamp: t0 + 10,
+      model_recovery: { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: t0 + 120_000 } },
+  ]);
+  let releaseLoad;
+  const parkedLoad = new Promise(resolve => { releaseLoad = () => resolve(saved); });
+  rt.setHandler('load_session', () => parkedLoad);
+  const switching = rt.api.openScheduledRunChat({
+    sessionId: 'sched-fence-race', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' });
+  await new Promise(resolve => { setTimeout(resolve, 0); }); // park inside the load_session await
+  assert.ok(rt.chatListeners['chat:done'], 'precondition: the real chat:done listener is mounted');
+  rt.chatListeners['chat:done']({ event: 'chat:done', payload: { session_id: 'sched-fence-race', status: 'Completed' } });
+  releaseLoad();
+  assert.equal(await switching, true);
+  assert.equal(rt.state.busy, false, 'the racing terminal released the busy face');
+  assert.equal(rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting').length, 0,
+    'the stale wait reconstruction is not published after the newer terminal');
 });
 
 // Behavior-neutrality control (round-10 fix wave): the shared
