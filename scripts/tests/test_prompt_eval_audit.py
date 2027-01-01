@@ -1602,6 +1602,135 @@ class ArtifactFileCorrectCommunityEquivalenceTests(unittest.TestCase):
         self.assertFalse(audit.file_correct_recompute("不含标记", 0))
 
 
+class CommunityLayoutManifestAdapterTests(unittest.TestCase):
+    """Verdict r8 P2-4 blast radius: audit refused genuine community
+    directories at the manifest stage (singular model_id vs the expected
+    model_ids list — summarize-prompt-community already adapts the same
+    shape). The adapter accepts a non-empty string model_id as a one-element
+    model_ids with named validation for wrong types, and the declared
+    community layout (suite=pinvou-community-method-v2-isolated) re-routes
+    trial roots to the driver's trials/trial-<id> contract so a faithful
+    community directory audits end to end — including the grade_contained
+    downgrade row, which must behave per GradeContainedDowngradeAuditTests
+    (emitted failed, never a whole-batch abort)."""
+
+    COMMUNITY_SUITE = "pinvou-community-method-v2-isolated"
+
+    @staticmethod
+    def _community_row(**overrides):
+        # The community writer's row shape (variant first, the binding keys,
+        # its counters and usage columns).
+        row = {"variant": "candidate", "model_id": "m1", "model": "proxy-model",
+               "grader_revision": "REV-C1", "run_id": "RUN-C1",
+               "repetition": 0, "scenario": "json_output", "turn": 0,
+               "status": "completed", "passed": False,
+               "checks": {"grade_contained": False, "completed": False,
+                          "turn_trace_available": True},
+               "elapsed_secs": 1.0, "return_code": 0,
+               "tool_calls": 0, "failed_tools": 0, "unsettled_tools": 0,
+               "tool_names": [], "tool_failure_kinds": {},
+               "usage": None, "usage_partial": True, "observed_usage": None,
+               "usage_scope": "completed_main_requests_only_partial",
+               "model_requests": [], "model_request_scope": "main_session",
+               "tool_scope": "main_session", "partition": "holdout"}
+        row.update(overrides)
+        return row
+
+    @staticmethod
+    def _write_community_run(root, rows, manifest=None):
+        for row in rows:
+            trial = audit.community_trial_dir(
+                root, row["variant"], row["repetition"], row["scenario"])
+            trial.mkdir(parents=True, exist_ok=True)
+            (trial / "case.json").write_text(json.dumps(
+                {"request": {"prompt": "p0", "timeout_secs": 180},
+                 "prompts": ["p0"], "before": {}, "snapshot": {}}),
+                encoding="utf-8")
+            (trial / "response-0.json").write_text(json.dumps(
+                {"status": "completed", "session_id": "s"}), encoding="utf-8")
+            (trial / "home/sessions").mkdir(parents=True, exist_ok=True)
+            (trial / "home/sessions/s.json").write_text(json.dumps({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "p0"}]}]}),
+                encoding="utf-8")
+        (root / "results.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        (root / "manifest.json").write_text(json.dumps(manifest or {
+            "suite": CommunityLayoutManifestAdapterTests.COMMUNITY_SUITE,
+            "model_id": "m1", "repetitions": 1, "scenarios": ["json_output"],
+            "run_id": "RUN-C1", "grader_revision": "REV-C1"}), encoding="utf-8")
+
+    def test_community_layout_dir_audits_end_to_end(self):
+        # Faithful community directory (driver manifest shape, trials/trial-*
+        # roots, writer-shaped rows): the downgrade row must be emitted
+        # failed (the TASK 1 behavior) and the honest row must pass.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clean = self._community_row(
+                variant="baseline",
+                checks={"completed": True, "json_correct": True,
+                        "read_only": True, "turn_trace_available": True},
+                passed=True)
+            self._write_community_run(root, [self._community_row(), clean])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            emitted = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual(len(emitted), 2, "both community rows must be emitted")
+            self.assertFalse(emitted[0]["passed"])
+            self.assertIs(emitted[0]["checks"]["grade_contained"], False)
+            self.assertIs(emitted[0]["checks"]["completed"], False)
+            self.assertTrue(emitted[1]["passed"])
+            self.assertEqual([row["variant"] for row in emitted],
+                             ["candidate", "baseline"])
+
+    def test_community_trial_dir_matches_the_driver_contract(self):
+        # Live binding: the mirrored trials/trial-<id> formula must equal the
+        # driver's trial_id for every probe — the driver owns the contract
+        # (its comment names the write/read sides call one function), so a
+        # change there fails here instead of mis-routing audit's reads.
+        scripts_dir = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "prompt_eval_audit_community_driver", scripts_dir / "eval-prompt-community.py")
+        driver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(driver)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for variant, repetition, scenario in (("candidate", 0, "json_output"),
+                                                  ("baseline", 3, "semantic_revision"),
+                                                  ("custom", 12, "artifact")):
+                expected = f"trial-{driver.trial_id(variant, repetition, scenario)}"
+                derived = audit.community_trial_dir(root, variant, repetition, scenario)
+                self.assertEqual(derived.parent.name, "trials")
+                self.assertEqual(derived.name, expected,
+                                 "audit must derive the driver's exact trial directory")
+
+    def test_singular_model_id_malformed_shapes_are_named(self):
+        for bad in (42, "", [], {}, True):
+            with self.subTest(model_id=bad), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self._write_community_run(
+                    root, [self._community_row()],
+                    manifest={"suite": self.COMMUNITY_SUITE, "model_id": bad,
+                              "run_id": "RUN-C1", "grader_revision": "REV-C1"})
+                with self.assertRaisesRegex(
+                        ValueError, r"manifest\.json: run manifest model_id must be a "
+                                    r"non-empty string when present"):
+                    audit.audit(root)
+
+    def test_explicit_model_ids_list_wins_over_singular_model_id(self):
+        # A manifest carrying both keeps the list semantics: the singular key
+        # is only consulted when model_ids is absent.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_community_run(
+                root, [self._community_row()],
+                manifest={"model_ids": ["m1"], "model_id": "other-profile"})
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            self.assertEqual(len(out.getvalue().splitlines()), 1)
+
+
 class SuiteModuleLazyResolutionTests(unittest.TestCase):
     """The audit must not import eval-prompt-suite at module level: the suite
     loads this file back as its event-audit support module (load_support), so

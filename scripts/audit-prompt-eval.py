@@ -9,6 +9,7 @@ Only safe measurements are emitted; raw messages and arguments stay private.
 
 import argparse
 from collections import Counter
+import hashlib
 import importlib.util
 import json
 import math
@@ -63,6 +64,20 @@ def _suite_module():
             spec.loader.exec_module(module)
         _eval_suite = module
     return _eval_suite
+
+
+def community_trial_dir(directory, variant, repetition, scenario):
+    """Trial root for the community driver layout: trials/trial-<id> where
+    <id> is the driver's trial_id contract — sha256("<variant>:<repetition>:
+    <case>") truncated to 16 hex characters (eval-prompt-community.py, whose
+    comment names the write/read sides must call one function; the formula
+    is mirrored here because the driver cannot be imported at audit runtime
+    — it loads this file back as its event-audit support module). Kept in
+    lockstep with the live driver by
+    test_community_trial_dir_matches_the_driver_contract."""
+    digest = hashlib.sha256(
+        f"{variant}:{repetition}:{scenario}".encode()).hexdigest()[:16]
+    return directory / "trials" / f"trial-{digest}"
 
 
 def turn_blocks(root, report, turn):
@@ -468,13 +483,31 @@ def audit(directory, unsandboxed_verifier=False):
                          f"({error})") from error
     if not isinstance(manifest, dict):
         raise ValueError(f"{manifest_path}: run manifest is not a JSON object")
-    try:
+    # Community-driver manifest adapter (round-r8 review: genuine community
+    # directories refused at the manifest stage): eval-prompt-community.py
+    # declares the single profile as singular model_id (summarize-prompt-
+    # community adapts the same shape), so audit accepts it as a one-element
+    # model_ids. Wrong types stay named at the manifest; an explicit
+    # model_ids list keeps the list semantics and wins when both are present.
+    if "model_ids" in manifest:
         models = manifest["model_ids"]
-    except KeyError as error:
-        raise ValueError(f"{manifest_path}: run manifest missing "
-                         f"model_ids ({error})") from error
-    if not isinstance(models, list) or not models or not all(isinstance(m, str) for m in models):
-        raise ValueError(f"{manifest_path}: run manifest model_ids must be a non-empty list of strings")
+        if not isinstance(models, list) or not models or not all(isinstance(m, str) for m in models):
+            raise ValueError(f"{manifest_path}: run manifest model_ids must be a non-empty list of strings")
+    elif manifest.get("model_id") is not None:
+        single = manifest["model_id"]
+        if not isinstance(single, str) or not single:
+            raise ValueError(f"{manifest_path}: run manifest model_id must be a non-empty "
+                             f"string when present")
+        models = [single]
+    else:
+        raise ValueError(f"{manifest_path}: run manifest missing model_ids")
+    # Trial-directory layout, declared by the writer: the community driver
+    # stamps suite=pinvou-community-method-v2-isolated and nests its trials
+    # under trials/trial-<id> (see community_trial_dir); suite-style archives
+    # keep the m<index>-r<repetition>-<scenario> roots. Archives without the
+    # declared marker keep the legacy layout — the adapter only widens what
+    # audit accepts, it never re-routes existing shapes.
+    community_layout = manifest.get("suite") == "pinvou-community-method-v2-isolated"
     # Run binding (round-2 review P2-2), mirroring the calibration precedent
     # in prompt_eval_retest_calibration.verify_manifest_binding: rows of run A
     # must not audit cleanly against run B's manifest. A manifest without
@@ -550,7 +583,19 @@ def audit(directory, unsandboxed_verifier=False):
         except ValueError as error:
             raise ValueError(f"{receipt_file}:{number}: receipt row model_id "
                              f"{model_id!r} is not in the run manifest") from error
-        root = directory / f"m{model_index}-r{repetition}-{scenario}"
+        if community_layout:
+            # Community rows always carry the variant key (the writer puts it
+            # first in every row); without it the trial directory cannot be
+            # derived, so name the row instead of auditing a ghost trial.
+            variant = row.get("variant")
+            if not isinstance(variant, str) or not variant:
+                raise ValueError(
+                    f"{receipt_file}:{number}: community-layout receipt row carries "
+                    f"variant {variant!r}; a non-empty variant string is required to "
+                    f"derive the trials/trial-<id> directory")
+            root = community_trial_dir(directory, variant, repetition, scenario)
+        else:
+            root = directory / f"m{model_index}-r{repetition}-{scenario}"
         report_path = root / f"response-{turn}.json"
         try:
             report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
