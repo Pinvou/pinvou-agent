@@ -3130,6 +3130,51 @@ test('P2-5 benign broadcasts (chat:usage + resolution broadcasts) during a faile
   }
 });
 
+test('round-36 P2-1: a detached child wait during a doubly-failed pending fetch keeps the conservative busy', async () => {
+  // Event-order model (zhuowp review 2027-01-01, P2-1 scenario B): a cold lane
+  // with a persisted open foreground wait in the timing log; both
+  // get_pending_user_inputs reads fail; the detached child agent's waiting
+  // receipt lands in the first window and materializes its card. The child
+  // card is excluded from nativeLaneLiveStateActive (round-35 P2-1), but its
+  // epoch bump still tripped liveChanged, so the failed-pending conservative
+  // arm returned an explicit false on the quiet empty lane — overriding the
+  // persisted open foreground wait (isTurnLive false, no materialization) and
+  // the retry notice disappeared. The child card is not foreground activity:
+  // its updates must stay outside the foreground signal, and the conservative
+  // failed-registry materialization must survive it.
+  const loadWithChildReceipt = async receipt => {
+    const lane = createNativeLane();
+    let pendingCalls = 0;
+    const invoke = cmd => {
+      if (cmd === 'load_session') return Promise.resolve({ messages: openWaitHydrationSaved });
+      if (cmd === 'get_session_timeline') return Promise.resolve(openWaitHydrationTimeline);
+      if (cmd === 'get_pending_user_inputs') {
+        pendingCalls += 1;
+        if (receipt && pendingCalls === 1) {
+          applyNativeChatEvent(lane, 'chat:transient_error', { session_id: 's1', model_recovery: receipt }, { language: 'en' });
+        }
+        return Promise.reject(new Error('registry down'));
+      }
+      return Promise.resolve([]);
+    };
+    const result = await loadNativeSessionLaneSnapshot({ lane, sessionId: 's1', language: 'en', invoke });
+    const visible = visibleWaits(result.lane.items);
+    return {
+      busy: result.lane.busy,
+      thinking: Boolean(result.lane.thinking && result.lane.thinking.active),
+      foregroundWaits: visible.filter(item => item.modelRecovery.agent_id == null || item.modelRecovery.agent_id === '').length,
+      childWaits: visible.filter(item => item.modelRecovery.agent_id != null && item.modelRecovery.agent_id !== '').length,
+    };
+  };
+  assert.deepEqual(await loadWithChildReceipt(null), { busy: true, thinking: true, foregroundWaits: 1, childWaits: 0 },
+    'control: the doubly-failed registry keeps the conservative materialization');
+  assert.deepEqual(await loadWithChildReceipt({
+    agent_id: 'child-r36b', operation_id: 'op-child-r36b', state: 'waiting',
+    attempt: 1, max_attempts: 10, next_retry_at_ms: deadline,
+  }), { busy: true, thinking: true, foregroundWaits: 1, childWaits: 1 },
+    'a child wait in the failed-pending window keeps its card AND the persisted open foreground wait (P2-1 scenario B)');
+});
+
 // The A1 round-8 sweep shape: one persisted open wait (user_start t2 + a
 // model_recovery waiting attempt 1), both get_pending_user_inputs attempts
 // reject, one broadcast injected at the first attempt. Control (no event) =
@@ -3178,7 +3223,6 @@ test('P2-1 fix wave: state-free chat:* broadcasts can no longer drop the persist
     ['chat:tool_gate_decision', 'chat:tool_gate_decision', { tool_id: 'g1', tool_name: 'shell', decision: 'allow', reason: '', risk: 'low' }],
     ['chat:guardrail_denied', 'chat:guardrail_denied', { tool_name: 'shell', reason: 'secrets' }],
     ['bare chat:transient_error', 'chat:transient_error', { error: 'gateway 500' }],
-    ['terminal chat:transient_error receipt', 'chat:transient_error', { model_recovery: { state: 'failed', attempt: 3, max_attempts: 3 } }],
     ['chat:compaction done', 'chat:compaction', { phase: 'done', post_tokens: 1200 }],
     ['chat:user_message internal envelope', 'chat:user_message', { content: INTERNAL_ENVELOPE_TEXT }],
   ];
@@ -3187,6 +3231,18 @@ test('P2-1 fix wave: state-free chat:* broadcasts can no longer drop the persist
       { busy: true, waits: 1, thinking: true },
       `one ${label} broadcast during the failed-pending window must not drop the persisted open wait`);
   }
+  // The "terminal chat:transient_error receipt" probe used to sit in the list
+  // above as a state-free broadcast: pre-round-36 the settlement receipt was
+  // dropped wholesale in the no-open-turn window, so it mutated nothing.
+  // Round-36 P2-2 records the settlement row instead — a non-waiting receipt
+  // is lineage evidence, not a state-free broadcast — so the persisted
+  // op-less wait of the same turn lineage converges to the settlement, the
+  // same outcome the open-turn window always had (the row was recorded
+  // there). The epoch stays untouched (no new waiting card); the convergence
+  // is closure evidence, not a liveness flip.
+  assert.deepEqual(await loadOpenWaitWithBroadcast('chat:transient_error', { model_recovery: { state: 'failed', attempt: 3, max_attempts: 3 } }),
+    { busy: false, waits: 0, thinking: false },
+    'a terminal settlement receipt in the failed-pending window is lineage evidence: the same-lineage persisted wait converges to it');
   // Unit guard: the same state-free dispatches must not move the liveness
   // epoch at all — that epoch move was the drop trigger itself.
   const quietLane = createNativeLane();
@@ -3811,4 +3867,123 @@ test('round-35 P2-5: a chat:done racing the timeline fetch stops the stale wait 
   assert.equal(rt.view().busy, false, 'the racing terminal released the busy face');
   assert.equal(visibleWaits(rt.view().chatItems).length, 0,
     'the stale wait reconstruction is not published after the newer terminal');
+});
+
+test('round-36 P2-2: a live recovery settlement after the timeline read stops the cold wait rebuild (native)', async () => {
+  // Event-order model (zhuowp review 2027-01-01, P2-2, native cold-load
+  // equivalent): the timing log still shows an open foreground wait (op X,
+  // attempt 1); the timeline read returns it; while get_pending_user_inputs
+  // is pending (the turn still busy), a recovered receipt for the same
+  // operation and attempt arrives live. The lane is empty: no open turn
+  // records the settlement row and no existing card is updated, so the
+  // settlement vanished, the registry's busy kept isTurnLive true, and
+  // hydration rebuilt the saved wait from the stale log with nothing left to
+  // converge it away. The newer operation-level settlement must survive the
+  // load merge; a cold load with NO matching live settlement keeps rebuilding
+  // the persisted wait (control).
+  const loadWithMidPendingSettlement = async deliverSettlement => {
+    const lane = createNativeLane();
+    const t0 = Date.now() - 60_000;
+    const waitReceipt = { state: 'waiting', attempt: 1, max_attempts: 10, operation_id: 'op-r36-native', next_retry_at_ms: t0 + 120_000, turn_id: 'T-r36n' };
+    const timeline = [
+      { turn_id: 'T-r36n', event: 'user_start', timestamp: t0 },
+      { turn_id: 'T-r36n', event: 'model_recovery', timestamp: t0 + 10, model_recovery: waitReceipt },
+    ];
+    let pendingCalls = 0;
+    const invoke = cmd => {
+      if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('durable turn')] });
+      if (cmd === 'get_session_timeline') return Promise.resolve(timeline);
+      if (cmd === 'get_pending_user_inputs') {
+        pendingCalls += 1;
+        if (deliverSettlement && pendingCalls === 1) {
+          applyNativeChatEvent(lane, 'chat:transient_error', {
+            session_id: 's-r36n',
+            model_recovery: { ...waitReceipt, state: 'recovered', next_retry_at_ms: null },
+          }, { language: 'en' });
+        }
+        return Promise.resolve({ busy: true, pending: [] });
+      }
+      return Promise.resolve([]);
+    };
+    const result = await loadNativeSessionLaneSnapshot({ lane, sessionId: 's-r36n', language: 'en', invoke });
+    const visible = visibleWaits(result.lane.items);
+    return {
+      busy: result.lane.busy,
+      foregroundWaits: visible.filter(item => item.modelRecovery.agent_id == null || item.modelRecovery.agent_id === '').length,
+      childWaits: visible.filter(item => item.modelRecovery.agent_id != null && item.modelRecovery.agent_id !== '').length,
+    };
+  };
+  assert.deepEqual(await loadWithMidPendingSettlement(false), { busy: true, foregroundWaits: 1, childWaits: 0 },
+    'control: without a matching live settlement the cold load keeps rebuilding the persisted wait');
+  assert.deepEqual(await loadWithMidPendingSettlement(true), { busy: true, foregroundWaits: 0, childWaits: 0 },
+    'a settlement recovered live during the pending window must stop the stale wait rebuild (P2-2 native)');
+});
+
+test('round-36 P2-2: a live recovery settlement during the load stops the stale wait from being restored (web)', async () => {
+  // Event-order model (zhuowp review 2027-01-01, P2-2, web): a running
+  // scheduled session is opened; the timeline read returns its still-open
+  // waiting row first; while the transcript load is in flight, a recovered
+  // receipt for the same operation and attempt arrives live and the turn
+  // keeps running (no chat:done, so the round-35 P2-5 terminal fence never
+  // advances). Committing the fetched log as-is dropped the live settlement
+  // and the stale open row was reconstructed — even replacing a live card the
+  // settlement had just hidden in place (equal-attempt persisted-wins dedupe).
+  // The control leg keeps the cold reconstruction without a live settlement.
+  const waitReceipt = {
+    state: 'waiting', attempt: 1, max_attempts: 10,
+    operation_id: 'op-r36-web', next_retry_at_ms: Date.now() + 120_000, turn_id: 'T-r36web',
+  };
+  const recoveredReceipt = { ...waitReceipt, state: 'recovered', next_retry_at_ms: null };
+  const buildBridge = () => {
+    const instance = bootWebBridge();
+    const t0 = Date.now() - 60_000;
+    instance.setHandler('get_session_timeline', async () => [
+      { turn_id: 'T-r36web', event: 'user_start', timestamp: t0 },
+      { turn_id: 'T-r36web', event: 'model_recovery', timestamp: t0 + 10, model_recovery: waitReceipt },
+    ]);
+    return instance;
+  };
+
+  const control = buildBridge();
+  control.setHandler('web_access_load_session_chunk', async () => savedChunk('sched-r36'));
+  assert.equal(await control.sessions.switchToSession('sched-r36'), true);
+  assert.equal(visibleWaits(control.view().chatItems).length, 1,
+    'control: the persisted wait is reconstructed on a plain scheduled session open');
+
+  // Race: the recovered receipt lands while the transcript load is in flight.
+  const rt = buildBridge();
+  let releaseLoad;
+  rt.setHandler('web_access_load_session_chunk', () => new Promise(resolve => { releaseLoad = () => resolve(savedChunk('sched-r36', 'rev-r36-1')); }));
+  rt.emit('chat:user_message', { session_id: 'sched-r36', content: 'run turn' });
+  const switchPromise = rt.sessions.switchToSession('sched-r36');
+  await new Promise(resolve => { setTimeout(resolve, 0); });
+  rt.emit('chat:transient_error', { session_id: 'sched-r36', model_recovery: recoveredReceipt });
+  releaseLoad();
+  assert.equal(await switchPromise, true);
+  assert.equal(rt.view().busy, true, 'the turn keeps running (no terminal arrived)');
+  assert.equal(visibleWaits(rt.view().chatItems).length, 0,
+    'the settled wait is not restored from the stale log while the turn keeps running');
+
+  // Hidden-live-card leg: a live waiting card created during the same load
+  // window and then hidden in place by the settlement must not come back as
+  // the stale reconstruction — pre-fix the equal-attempt persisted-wins dedupe
+  // replaced the hidden recovered card with the stale waiting copy. (The
+  // emits run while the session is still a background buffer, so the visible
+  // surface is asserted only after the switch commits the working set.)
+  const rt2 = buildBridge();
+  let releaseLoad2;
+  rt2.setHandler('web_access_load_session_chunk', () => new Promise(resolve => { releaseLoad2 = () => resolve(savedChunk('sched-r36', 'rev-r36-2')); }));
+  rt2.emit('chat:user_message', { session_id: 'sched-r36', content: 'run turn' });
+  const switchPromise2 = rt2.sessions.switchToSession('sched-r36');
+  await new Promise(resolve => { setTimeout(resolve, 0); });
+  rt2.emit('chat:transient_error', {
+    session_id: 'sched-r36',
+    error: 'Rate limit exceeded: model recovery state changed',
+    model_recovery: waitReceipt,
+  });
+  rt2.emit('chat:transient_error', { session_id: 'sched-r36', model_recovery: recoveredReceipt });
+  releaseLoad2();
+  assert.equal(await switchPromise2, true);
+  assert.equal(visibleWaits(rt2.view().chatItems).length, 0,
+    'the hidden settled card is not replaced by the stale persisted reconstruction');
 });

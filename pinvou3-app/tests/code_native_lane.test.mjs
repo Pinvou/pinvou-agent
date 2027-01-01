@@ -2118,6 +2118,82 @@ try {
       'an observed terminal with no later live activity must force the lane idle (failed pending fetch)');
   }
 
+  // ── Round-36 (zhuowp review 2027-01-01, P2-1 scenario A): a detached
+  // child's wait must not change foreground liveness across an observed
+  // terminal. Event-order model: two rapid-fire sends (the earlier user_start
+  // stays unpaired — chat:done pairs only the newest), the observed terminal
+  // fires, and THEN the child agent's waiting receipt materializes its card
+  // before the timeline read returns. The child card bump moved eventEpoch
+  // past lastTerminalEpoch, so liveAfterTerminal went true, the observed-
+  // terminal idle arm (reconcileNativeSnapshotBusy) was bypassed, and line
+  // 3319 trusted the stale unmatched start as live activity — busy was
+  // restored against the registry's busy=false with no further parent
+  // completion expected, disabling sending permanently. The child card is a
+  // lane mutation but not foreground activity: its epoch must stay separate
+  // from the foreground signal. The foreground control legs pin both sides of
+  // the split: a FOREGROUND wait after the terminal is genuine retry activity
+  // and keeps the conservative busy contract; no receipt at all stays idle.
+  {
+    const deferred2 = () => {
+      let resolve;
+      const promise = new Promise(done => { resolve = done; });
+      return { promise, resolve: value => resolve(value) };
+    };
+    const waitScopeCounts = items => ({
+      childWaits: items.filter(item => item?.modelRecovery?.state === 'waiting'
+        && !item.legacyConversationOnly
+        && item.modelRecovery.agent_id != null && item.modelRecovery.agent_id !== '').length,
+      foregroundWaits: items.filter(item => item?.modelRecovery?.state === 'waiting'
+        && !item.legacyConversationOnly
+        && (item.modelRecovery.agent_id == null || item.modelRecovery.agent_id === '')).length,
+    });
+    const terminalThenReceiptLoad = (receipt, sends) => {
+      const lane = createNativeLane();
+      const timelineReached = deferred2();
+      const timelineReply = deferred2();
+      const invoke = cmd => {
+        if (cmd === 'load_session') return Promise.resolve({ messages: [] });
+        if (cmd === 'get_session_timeline') {
+          timelineReached.resolve();
+          return timelineReply.promise.then(() => []);
+        }
+        if (cmd === 'get_pending_user_inputs') return Promise.resolve({ busy: false, pending: [] });
+        return Promise.resolve([]);
+      };
+      const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 'r36-child-terminal', language: 'en', invoke });
+      return timelineReached.promise.then(() => {
+        for (let index = 0; index < sends; index += 1) {
+          applyNativeChatEvent(lane, 'chat:user_message', { session_id: 'r36-child-terminal', content: `turn ${index + 1}` }, { language: 'en' });
+        }
+        applyNativeChatEvent(lane, 'chat:done', { session_id: 'r36-child-terminal', status: 'Completed' }, { language: 'en' });
+        if (receipt) {
+          applyNativeChatEvent(lane, 'chat:transient_error', { session_id: 'r36-child-terminal', model_recovery: receipt }, { language: 'en' });
+        }
+        timelineReply.resolve();
+        return run.then(result => ({
+          busy: result.lane.busy,
+          thinking: Boolean(result.lane.thinking && result.lane.thinking.active),
+          ...waitScopeCounts(result.lane.items),
+        }));
+      });
+    };
+    assert.deepEqual(await terminalThenReceiptLoad(null, 2), { busy: false, thinking: false, childWaits: 0, foregroundWaits: 0 },
+      'control: the observed terminal still forces the lane idle with no receipt');
+    assert.deepEqual(await terminalThenReceiptLoad({
+      agent_id: 'child-r36a', operation_id: 'op-child-r36a', state: 'waiting',
+      attempt: 1, max_attempts: 10, next_retry_at_ms: Date.now() + 120_000,
+    }, 2), { busy: false, thinking: false, childWaits: 1, foregroundWaits: 0 },
+      'a detached child wait after the observed terminal keeps the lane idle while its card stays visible (P2-1 scenario A)');
+    // Foreground discriminator on a cleanly finished turn (a single send pairs
+    // fully): a foreground wait arriving after the terminal is genuine retry
+    // activity and keeps the conservative busy contract — the fix must only
+    // silence the CHILD card's epoch move, never foreground activity.
+    assert.deepEqual(await terminalThenReceiptLoad({
+      operation_id: 'op-fg-r36a', state: 'waiting', attempt: 1, max_attempts: 10, next_retry_at_ms: Date.now() + 120_000,
+    }, 1), { busy: true, thinking: true, childWaits: 0, foregroundWaits: 1 },
+      'control: a foreground wait after the terminal keeps the conservative activity contract');
+  }
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });

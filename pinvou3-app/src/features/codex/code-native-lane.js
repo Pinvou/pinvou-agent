@@ -787,6 +787,26 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
             ts: new Date(timestamp).toISOString(),
             model_recovery: p.model_recovery,
           });
+        } else if (!childReceipt && !openTurn && p.model_recovery.state !== 'waiting') {
+          // Round-36 P2-2: a foreground SETTLEMENT (recovered/interrupted/…)
+          // with no open turn to own it used to vanish without a trace — no
+          // timeline row here and no card update (the upsert's no-text branch
+          // finds nothing). A load in flight then committed the stale fetched
+          // log whose waiting row for the same operation still read open, and
+          // hydration rebuilt the settled wait with nothing left to converge
+          // it away. Record the settlement under the receipt's own turn id so
+          // the load merge (mergeRecoveryTimeline) carries the newer
+          // operation-level settlement into hydration's closure analysis;
+          // turn-less rows are inert for turn pairing (pairDeepSeekTimeline
+          // skips them) and op-bearing receipts key by operation id.
+          const timestamp = Date.now();
+          lane.timeline.push({
+            turn_id: p.model_recovery.turn_id,
+            event: 'model_recovery',
+            timestamp,
+            ts: new Date(timestamp).toISOString(),
+            model_recovery: p.model_recovery,
+          });
         }
         // A stale regressive waiting receipt must not create a phantom bubble
         // when no existing card of that lineage is on screen; an existing card
@@ -814,16 +834,27 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         // their exact prior behavior.
         const upserted = upsertRecoveryNotice(p.model_recovery, lane.items,
           (text, extra) => { lane.items.push({ id: nextId(lane), type: 'system', text, ...extra }); }, options.language, owningTurnId, lane.timeline);
-        // A waiting receipt that materializes a NEW visible waiting card is
-        // a real lane mutation and moves the epoch so a racing hydration
-        // knows the lane changed. The card is not necessarily DETECTOR
-        // activity (a detached child's card is excluded from
-        // nativeLaneLiveStateActive — round-35 P2-1); the reconcile reads
-        // activity separately, so the bump stays honest either way.
-        // Terminal/failed receipts, in-place updates (the card already
-        // present), and the regressive phantom-suppression arm above change
-        // no liveness state and must not move the epoch (round-8 P2-1).
-        if (liveWaitCount() > waitsBefore) bumpLaneEventEpoch(lane);
+        // A waiting receipt that materializes a NEW visible FOREGROUND
+        // waiting card is detector-visible parent activity and moves the
+        // epoch so a racing hydration knows the lane changed. A DETACHED
+        // CHILD's new waiting card (agent-scoped) is a lane mutation but NOT
+        // foreground activity: the card is excluded from
+        // nativeLaneLiveStateActive (round-35 P2-1), yet the epoch move still
+        // crossed the lastTerminalEpoch fence inside a load-await window —
+        // liveAfterTerminal went true and bypassed the observed-terminal idle
+        // arm, restoring busy on a finished parent turn with nothing left to
+        // clear it; on a quiet lane with both registry reads failed it
+        // flipped the conservative pending-fetch-failure arm to an explicit
+        // false and dropped the persisted open foreground wait (round-36
+        // P2-1). Child cards survive hydration through the recovery
+        // placements channel (collectLiveRecoveryCandidates keeps
+        // agent-scoped items without isTurnLive), so the child bump is
+        // withheld entirely — child card updates stay separate from the
+        // foreground activity signal. Terminal/failed receipts, in-place
+        // updates (the card already present), and the regressive
+        // phantom-suppression arm above change no liveness state and must not
+        // move the epoch (round-8 P2-1).
+        if (liveWaitCount() > waitsBefore && !childReceipt) bumpLaneEventEpoch(lane);
         return upserted;
       }
       if (!p.error) return false;

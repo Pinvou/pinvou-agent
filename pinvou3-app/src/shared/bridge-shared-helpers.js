@@ -6924,7 +6924,30 @@
     // child receipt onto the foreground turn timeline.
     if (!receipt || (receipt.agent_id != null && receipt.agent_id !== '')) return null;
     const turnId = foregroundRecoveryTurnId(state, openStart);
-    if (!turnId) return null;
+    if (!turnId) {
+      // Round-36 P2-2: a foreground SETTLEMENT (recovered/interrupted/…) with
+      // no open turn to own it used to be dropped entirely — no timeline row,
+      // no card update. A load in flight then committed the stale fetched log
+      // whose waiting row for the same operation still read open, and the
+      // settled wait was reconstructed back with nothing left to converge it
+      // away. Record the settlement under the receipt's own turn id so the
+      // load merge can carry the newer operation-level settlement into the
+      // closure consults; waiting receipts keep their no-open-turn drop (no
+      // owning turn, no trace to poison), and turn-less rows are inert for
+      // turn pairing (pairDeepSeekTimeline skips them; op-bearing receipts
+      // key by operation id).
+      if (!receipt.state || receipt.state === 'waiting') return null;
+      const timestamp = Date.now();
+      const settledRecord = {
+        turn_id: receipt.turn_id,
+        event: "model_recovery",
+        timestamp,
+        ts: new Date(timestamp).toISOString(),
+        model_recovery: receipt,
+      };
+      state.turnTimeline = [...(state.turnTimeline || []), settledRecord];
+      return settledRecord;
+    }
     // Round-6 P2-7 classic parity with the native lane
     // (code-native-lane.js chat:transient_error arm): a regressive foreground
     // waiting receipt (a replay of a settled lineage, or a lower/equal-attempt
