@@ -275,19 +275,43 @@ pub fn write_credential_fixture(
     path
 }
 
+/// Ambient provider/model overrides stripped from every child run before
+/// `extra_env` is applied. The app-side bridge resolves the wire identity
+/// with `DEEPSEEK_*` env precedence over the saved record
+/// (`platform/bridge.rs`: `provider()` reads `DEEPSEEK_PROVIDER`,
+/// `model()` reads `DEEPSEEK_MODEL`, `base_url()` reads `DEEPSEEK_BASE_URL`,
+/// and `api_key()` reads `DEEPSEEK_API_KEY`), so a developer shell exporting
+/// real provider settings leaks into `Command::inherit`-ed children and
+/// silently redirects their model traffic away from the local mock the
+/// fixture pinned — the opt-in host tests would contact the configured
+/// external service (with the fixture's migrated credential as the bearer)
+/// instead of the loopback listener, and stay red for the wrong reason.
+/// Callers that deliberately pin an override pass it through `extra_env`,
+/// which is applied AFTER this strip and therefore still wins.
+const CHILD_INHERITED_MODEL_OVERRIDES: &[&str] = &[
+    "DEEPSEEK_PROVIDER",
+    "DEEPSEEK_MODEL",
+    "DEEPSEEK_BASE_URL",
+    "DEEPSEEK_API_KEY",
+];
+
 /// Spawns the real CLI binary as a child process against `root` as
 /// `PINVOU3_HOME` (plus `PINVOU_NO_COLOR=1`, then any `extra_env` applied
-/// last so callers can override). Takes the argv AFTER the binary name —
-/// unlike the in-process `run*` helpers there is no leading `"pinvou"`
-/// token. Returns the raw [`std::process::Output`] on purpose: several
-/// callers assert on stderr or non-zero exits, so success is the caller's
-/// judgement.
+/// last so callers can override; the ambient `DEEPSEEK_*` model overrides
+/// are removed first — see [`CHILD_INHERITED_MODEL_OVERRIDES`]). Takes the
+/// argv AFTER the binary name — unlike the in-process `run*` helpers there
+/// is no leading `"pinvou"` token. Returns the raw [`std::process::Output`]
+/// on purpose: several callers assert on stderr or non-zero exits, so
+/// success is the caller's judgement.
 pub fn run_child(root: &Path, args: &[&str], extra_env: &[(&str, &OsStr)]) -> std::process::Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_pinvou"));
     command
         .args(args)
         .env("PINVOU3_HOME", root)
         .env("PINVOU_NO_COLOR", "1");
+    for name in CHILD_INHERITED_MODEL_OVERRIDES {
+        command.env_remove(name);
+    }
     for (name, value) in extra_env {
         command.env(name, value);
     }

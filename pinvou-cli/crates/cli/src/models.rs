@@ -13046,6 +13046,14 @@ mod tests {
     #[test]
     fn resolve_search_key_reports_a_valid_legacy_config_as_unmigrated_not_absent() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // Ambient provider configuration must not leak into the resolver's
+        // verdict: `resolve_search_key` short-circuits on the provider's
+        // `env_key_names` (METASO_API_KEY / BAIDU_SEARCH_API_KEY), so a
+        // developer shell exporting a real search key would turn the
+        // Metaso arm below into a false `Key(ambient)` instead of the
+        // honest `Absent` this contract pins.
+        let _isolated_metaso = TempEnv::unset("METASO_API_KEY");
+        let _isolated_baidu = TempEnv::unset("BAIDU_SEARCH_API_KEY");
         let home = TempHome::new("search-key-legacy-unmigrated");
         let settings = home.join("settings.json");
         std::fs::write(
