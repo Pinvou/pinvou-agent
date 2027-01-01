@@ -6986,11 +6986,17 @@
 
   // Strict duplicate identities for the cached/persisted dedupe below, in
   // precedence order: helper.sameRecoveryReceiptIdentity (shared receipt),
-  // a shared recoveryTurnId (same-namespace row), or a shared non-empty
-  // explicit operation_id (recoveryReceiptKey pairs rows by operation id —
-  // distinct ids are distinct receipts). The loose op-less fallback in the
-  // caller only runs when none of these match; kept as a pure predicate so
-  // the dedupe loop stays inside its complexity budget.
+  // a shared recoveryTurnId (same-namespace row) WITH agreeing operation
+  // identity, or a shared non-empty explicit operation_id (recoveryReceiptKey
+  // pairs rows by operation id — distinct ids are distinct receipts). The
+  // turn-id branch alone is not proof: the item layer supports two distinct-
+  // operation foreground waits on one owning turn (isUpsertTargetMatch in
+  // model-recovery.js requires operation-id equality; findClosureFallbackIndex
+  // refuses a scope with two open op ids), so a shared outer turn id may only
+  // collapse when both receipts are op-less or carry the same non-null op id.
+  // The loose op-less fallback in the caller only runs when none of these
+  // match; kept as a pure predicate so the dedupe loop stays inside its
+  // complexity budget.
   function isStrictDuplicateRecoveryPair(existing, item, helper) {
     const left = existing && existing.modelRecovery;
     const right = item && item.modelRecovery;
@@ -6998,7 +7004,10 @@
     if (helper && typeof helper.sameRecoveryReceiptIdentity === "function"
         && helper.sameRecoveryReceiptIdentity(left, right)) return true;
     if (existing.recoveryTurnId && item.recoveryTurnId
-        && existing.recoveryTurnId === item.recoveryTurnId) return true;
+        && existing.recoveryTurnId === item.recoveryTurnId) {
+      return (!left.operation_id && !right.operation_id)
+        || (Boolean(left.operation_id) && left.operation_id === right.operation_id);
+    }
     return Boolean(left.operation_id) && left.operation_id === right.operation_id;
   }
 

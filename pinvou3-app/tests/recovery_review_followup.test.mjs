@@ -2264,6 +2264,45 @@ test('P2-3 strict cached/persisted dedupe match also keeps the newer receipt', (
   assert.equal(tiedStrict[0].text, 'persisted tie', 'attempt tie keeps the persisted text, not the cached copy');
 });
 
+test('P2-1 strict turn-id dedupe never cross-collapses distinct-op cards on one turn', () => {
+  const context = vm.createContext({
+    PinvouModelRecovery: modelRecovery, window: {}, console, setTimeout, clearTimeout, structuredClone,
+  });
+  vm.runInContext(readSrc('src/shared/bridge-shared-helpers.js'), context);
+  const dedupe = context.window.PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices;
+  const notice = (receipt, turnId, text) => ({
+    type: 'system', turnErrorNotice: true, modelRecovery: receipt, recoveryTurnId: turnId, text,
+  });
+  const wait = (attempt, retryAt) => ({
+    state: 'waiting', attempt, max_attempts: 5, next_retry_at_ms: retryAt,
+  });
+
+  // Two DISTINCT foreground waits share one owning turn (the item layer
+  // supports two distinct-op cards on one turn — model-recovery.js
+  // isUpsertTargetMatch requires operation-id equality and
+  // findClosureFallbackIndex refuses a scope with two open op ids). The op2
+  // card is listed first so the scan meets it before the op1 card: the
+  // turn-id branch of the strict-pair predicate must not let the persisted
+  // op1 reconstruction collapse into the op2 card (op2 swallowed, op1
+  // rendered twice). Operation identity is the only discriminator left when
+  // every row carries the same outer turn id.
+  const combined = dedupe(
+    [
+      notice({ ...wait(1, deadline), operation_id: 'op-two' }, 'turn_owner', 'cached op-two'),
+      notice({ ...wait(1, deadline), operation_id: 'op-one' }, 'turn_owner', 'cached op-one'),
+    ],
+    [notice({ ...wait(2, deadline + 60_000), operation_id: 'op-one' }, 'turn_owner', 'persisted op-one')],
+    modelRecovery,
+  );
+  assert.equal(combined.length, 2, 'both distinct-op cards survive beside the persisted reconstruction');
+  assert.equal(combined.filter(item => item.modelRecovery.operation_id === 'op-two').length, 1,
+    'the op-two card is not swallowed by the persisted op-one row');
+  assert.equal(combined.filter(item => item.modelRecovery.operation_id === 'op-one').length, 1,
+    'op-one is not rendered twice');
+  assert.equal(combined[1].modelRecovery.attempt, 2,
+    'the persisted op-one reconstruction still replaces the stale cached op-one card');
+});
+
 test('P2-2 persisted two-newline attachment separator matches the optimistic bubble', () => {
   // Locally terminated echo: this pin targets separator normalization, so it
   // stays on the pure dedupe absorb path (round-5 P2-3: an in-flight
