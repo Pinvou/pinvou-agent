@@ -2062,6 +2062,62 @@ try {
     assert.equal(toolLane.eventEpoch, liveBefore + 1, 'a tool_end settling a detector-visible tool card still moves the epoch');
   }
 
+  // ── Round-12 lane C1, task 3: pin reconcileNativeSnapshotBusy's explicit
+  // observed-terminal arm (`liveTerminalObserved && !liveAfterTerminal →
+  // false`, both the pending-available branch and the failed-pending
+  // ternary). Removing the arm kept every suite green because the
+  // fall-through returns false whenever the detector is quiet — the arm only
+  // bites when PRE-TERMINAL residue keeps nativeLaneLiveStateActive true
+  // with no epoch movement after the terminal. The residue here is a stale
+  // unpaired user_start row from a rapid-fire double send: chat:done pairs
+  // only the newest open start, so the earlier one stays open past the
+  // terminal. Without the arm the stale residue reconciles busy=true on a
+  // turn that already finished, with nothing left to clear it; the control
+  // leg (no terminal) proves the residue is genuinely detector-counted live
+  // activity, so the forced idle comes from the arm itself.
+  {
+    const deferred2 = () => {
+      let resolve;
+      const promise = new Promise(done => { resolve = done; });
+      return { promise, resolve: value => resolve(value) };
+    };
+    const observedTerminalLoad = ({ fireTerminal, failPending }) => {
+      const lane = createNativeLane();
+      const timelineReached = deferred2();
+      const timelineReply = deferred2();
+      const invoke = cmd => {
+        if (cmd === 'load_session') return Promise.resolve({ messages: [] });
+        if (cmd === 'get_session_timeline') {
+          timelineReached.resolve();
+          return timelineReply.promise.then(() => []);
+        }
+        if (cmd === 'get_pending_user_inputs') {
+          return failPending ? Promise.reject(new Error('registry down')) : Promise.resolve({ busy: false, pending: [] });
+        }
+        return Promise.resolve([]);
+      };
+      const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 'r12-terminal-arm', language: 'en', invoke });
+      return timelineReached.promise.then(() => {
+        applyNativeChatEvent(lane, 'chat:user_message', { session_id: 'r12-terminal-arm', content: 'turn one' }, { language: 'en' });
+        applyNativeChatEvent(lane, 'chat:user_message', { session_id: 'r12-terminal-arm', content: 'turn two' }, { language: 'en' });
+        if (fireTerminal) {
+          applyNativeChatEvent(lane, 'chat:done', { session_id: 'r12-terminal-arm', status: 'Completed' }, { language: 'en' });
+        }
+        timelineReply.resolve();
+        return run.then(result => ({
+          busy: result.lane.busy,
+          thinking: Boolean(result.lane.thinking && result.lane.thinking.active),
+        }));
+      });
+    };
+    assert.deepEqual(await observedTerminalLoad({ fireTerminal: false, failPending: false }), { busy: true, thinking: true },
+      'control: the stale open start is detector-counted live activity without an observed terminal');
+    assert.deepEqual(await observedTerminalLoad({ fireTerminal: true, failPending: false }), { busy: false, thinking: false },
+      'an observed terminal with no later live activity must force the lane idle (healthy pending registry)');
+    assert.deepEqual(await observedTerminalLoad({ fireTerminal: true, failPending: true }), { busy: false, thinking: false },
+      'an observed terminal with no later live activity must force the lane idle (failed pending fetch)');
+  }
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });
