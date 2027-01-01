@@ -1213,6 +1213,32 @@ impl AgentRuntimeErrors {
     }
 }
 
+/// Structured companion of the localized provider-removal-failure clause
+/// (round-44 review item 3): the failed provider records per backend. The
+/// clause text carries count + ids but cannot be parsed back reliably, so
+/// the status-side reconcile reads the recorded failures from here, drops
+/// the entries whose records the user has since deleted through the Provider
+/// list, rewrites the clause to name only the survivors, and retires it once
+/// no failed record remains.
+#[derive(Default, Clone)]
+struct ProviderRemovalFailureLedger {
+    inner: Arc<parking_lot::RwLock<HashMap<AgentBackend, Vec<ProviderRemovalFailure>>>>,
+}
+
+impl ProviderRemovalFailureLedger {
+    fn get(&self, backend: AgentBackend) -> Option<Vec<ProviderRemovalFailure>> {
+        self.inner.read().get(&backend).cloned()
+    }
+
+    fn set(&self, backend: AgentBackend, failures: Vec<ProviderRemovalFailure>) {
+        self.inner.write().insert(backend, failures);
+    }
+
+    fn clear(&self, backend: AgentBackend) {
+        self.inner.write().remove(&backend);
+    }
+}
+
 /// Internal (never serialized) map of unique pointer key → (provider id for
 /// display, validated credential pointer) whose keyring deletion failed during
 /// an uninstall cleanup. Keyed by POINTER (not provider id) so a later re-import
@@ -1364,8 +1390,11 @@ fn run_provider_keyring_cleanup(
 /// Pool-level uninstall keyring cleanup entry point containing the real
 /// `cleanup` gate and retained-map read/write. Extracted so tests execute the
 /// exact guard and pool-map lifecycle instead of manual local maps. Returns
-/// the failed STORE-RECORD removals (round-32 review) so the uninstall flow
-/// can report them separately from the retained keyring-residue warning.
+/// `Ok(None)` when cleanup was SKIPPED (`cleanup=false`, round-44 review
+/// item 3 — skipped must stay distinguishable from resolved) and
+/// `Ok(Some(failed_store_removals))` when the pass ran (round-32 review), so
+/// the uninstall flow can report them separately from the retained
+/// keyring-residue warning.
 async fn run_pool_keyring_cleanup_pass(
     providers: &Arc<ProviderManager>,
     backend: AgentBackend,
@@ -1375,9 +1404,9 @@ async fn run_pool_keyring_cleanup_pass(
         HashMap<AgentBackend, UnresolvedKeyringCleanup>,
     >,
     keyring_cleanup_warnings: &parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>,
-) -> Result<Vec<ProviderRemovalFailure>> {
+) -> Result<Option<Vec<ProviderRemovalFailure>>> {
     if !cleanup {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let prior_unresolved = keyring_cleanup_unresolved
         .read()
@@ -1398,7 +1427,7 @@ async fn run_pool_keyring_cleanup_pass(
         keyring_cleanup_unresolved,
         keyring_cleanup_warnings,
     );
-    Ok(removal_failures)
+    Ok(Some(removal_failures))
 }
 
 fn apply_provider_keyring_cleanup_result(
@@ -1607,16 +1636,19 @@ fn strip_provider_removal_failure_warning(existing: &str) -> Option<String> {
 /// `status_for_async`) fold `runtime_errors` into every subsequent
 /// `status.error`, so the failure stays visible across the trailing refresh —
 /// a one-shot response clause alone would be wiped by it. Non-empty failures
-/// merge the clause without dropping existing errors; an empty list retires
-/// previously recorded clauses (a later pass that removes every record must
-/// not keep demanding a retry).
+/// merge the clause without dropping existing errors and are mirrored into
+/// the structured ledger; an empty list retires previously recorded clauses
+/// and clears the ledger (a later pass that removes every record must not
+/// keep demanding a retry).
 fn record_or_retire_provider_removal_failures(
     runtime_errors: &AgentRuntimeErrors,
+    ledger: &ProviderRemovalFailureLedger,
     backend: AgentBackend,
     failures: &[ProviderRemovalFailure],
     status_error: &mut Option<String>,
 ) {
     if failures.is_empty() {
+        ledger.clear(backend);
         if let Some(stored) = runtime_errors.get(backend)
             && let Some(remainder) = strip_provider_removal_failure_warning(&stored)
         {
@@ -1636,45 +1668,115 @@ fn record_or_retire_provider_removal_failures(
         }
         return;
     }
+    ledger.set(backend, failures.to_vec());
     let clause = provider_removal_failure_warning(failures);
     let merged_stored = merge_uninstall_warning(runtime_errors.get(backend), &clause);
     runtime_errors.set(backend, merged_stored);
     *status_error = Some(merge_uninstall_warning(status_error.take(), &clause));
 }
 
-/// Round-38 review item 5: reconciles the recorded provider-removal-failure
-/// clause against the provider records that ACTUALLY remain. The clause fires
-/// when an uninstall's store-record removals failed; once the records are
-/// gone — the user deleted the leftovers through the Provider list, a path
-/// that does not run the uninstall flow's own retirement — the clause would
-/// keep demanding a cleanup with no target (and after the last installation
-/// is gone, the uninstall command itself rejects the retry it suggests).
-/// Called from the status composition, so every status view tells the truth
-/// about what remains; records still present keep the clause visible.
+/// Round-38 review item 5, extended by round-44 review item 3: reconciles the
+/// recorded provider-removal-failure clause against the provider records that
+/// ACTUALLY survive, BY ID. The clause fires when an uninstall's store-record
+/// removals failed; records whose deletion the user has since completed
+/// through the Provider list (a path that does not run the uninstall flow's
+/// own retirement) must stop being named, and the clause retires once no
+/// failed record remains — even if unrelated providers keep the list
+/// non-empty (the old count-based reconcile kept the original IDs until the
+/// WHOLE list was empty). Called from the status composition, so every
+/// status view tells the truth about what remains.
 fn reconcile_provider_removal_failures(
     runtime_errors: &AgentRuntimeErrors,
+    ledger: &ProviderRemovalFailureLedger,
     backend: AgentBackend,
-    records_remaining: usize,
+    surviving_provider_ids: &[String],
     status_error: &mut Option<String>,
 ) {
     let clause_pending = runtime_errors
         .get(backend)
         .is_some_and(|stored| stored.contains(PROVIDER_REMOVAL_FAILURE_MARKER));
-    if clause_pending && records_remaining == 0 {
-        // The empty-failures arm retires the clause from BOTH the persistent
-        // store and the status view, leaving unrelated errors untouched.
-        record_or_retire_provider_removal_failures(runtime_errors, backend, &[], status_error);
+    if !clause_pending {
+        return;
     }
+    let Some(recorded) = ledger.get(backend) else {
+        // A clause without ledger entries cannot be matched per ID (defense
+        // against future code paths): keep the conservative whole-list
+        // behavior — retire only when nothing survives.
+        if surviving_provider_ids.is_empty() {
+            record_or_retire_provider_removal_failures(
+                runtime_errors,
+                ledger,
+                backend,
+                &[],
+                status_error,
+            );
+        }
+        return;
+    };
+    let surviving_failures: Vec<ProviderRemovalFailure> = recorded
+        .iter()
+        .filter(|failure| {
+            surviving_provider_ids
+                .iter()
+                .any(|id| id == &failure.provider_id)
+        })
+        .cloned()
+        .collect();
+    if surviving_failures.len() == recorded.len() {
+        return; // nothing resolved: keep the clause as recorded
+    }
+    // Retire the stale clause from BOTH the store and the status view first
+    // (recording a subset with merge semantics would otherwise append a
+    // second, narrower clause beside the stale wide one), then re-record the
+    // survivors when any remain.
+    record_or_retire_provider_removal_failures(runtime_errors, ledger, backend, &[], status_error);
+    if !surviving_failures.is_empty() {
+        record_or_retire_provider_removal_failures(
+            runtime_errors,
+            ledger,
+            backend,
+            &surviving_failures,
+            status_error,
+        );
+    }
+}
+
+/// Round-44 review item 3: applies the uninstall flow's cleanup-pass outcome
+/// to the recorded clause. ONLY a pass that actually ran can resolve
+/// entries — `Some(failures)` records or retires them (empty = every failed
+/// record is now gone); `None` means cleanup was SKIPPED (the user unchecked
+/// the cleanup box, or the backend has no provider store). The old flow
+/// collapsed skipped into resolved: uninstalling a second channel with
+/// cleanup unchecked retired the recorded clause while the failed records
+/// still existed.
+fn record_uninstall_removal_outcome(
+    runtime_errors: &AgentRuntimeErrors,
+    ledger: &ProviderRemovalFailureLedger,
+    backend: AgentBackend,
+    pass: Option<&[ProviderRemovalFailure]>,
+    status_error: &mut Option<String>,
+) {
+    let Some(failures) = pass else {
+        return; // cleanup skipped: nothing resolved, keep the recorded clause
+    };
+    record_or_retire_provider_removal_failures(
+        runtime_errors,
+        ledger,
+        backend,
+        failures,
+        status_error,
+    );
 }
 
 #[cfg(test)]
 mod uninstall_cleanup_aggregation_tests {
     use super::{
         AgentBackend, AgentLoginState, AgentRuntimeErrors, CHANNEL_FLIP_WARNING_MARKER,
-        KeyringCleanupWarning, ProviderRemovalFailure, RuntimeProbeCache, StatusApp, StatusContext,
-        UnresolvedKeyringCleanup, cleanup_warning_for_unresolved, merge_status_errors,
-        merge_uninstall_warning, provider_removal_failure_warning,
-        reconcile_provider_removal_failures, record_or_retire_provider_removal_failures,
+        KeyringCleanupWarning, ProviderRemovalFailure, ProviderRemovalFailureLedger,
+        RuntimeProbeCache, StatusApp, StatusContext, UnresolvedKeyringCleanup,
+        cleanup_warning_for_unresolved, merge_status_errors, merge_uninstall_warning,
+        provider_removal_failure_warning, reconcile_provider_removal_failures,
+        record_or_retire_provider_removal_failures, record_uninstall_removal_outcome,
         retire_channel_flip_warning, strip_channel_flip_warning,
         strip_provider_removal_failure_warning,
     };
@@ -1846,11 +1948,19 @@ mod uninstall_cleanup_aggregation_tests {
         );
 
         // Recording: store + response error both carry the clause; an
-        // existing keyring-residue-style error survives beside it.
+        // existing keyring-residue-style error survives beside it. The
+        // structured ledger mirrors the failed records.
         let errors = AgentRuntimeErrors::default();
+        let ledger = ProviderRemovalFailureLedger::default();
         errors.set(backend, "login failed".to_owned());
         let mut status_error = Some("login failed".to_owned());
-        record_or_retire_provider_removal_failures(&errors, backend, &failures, &mut status_error);
+        record_or_retire_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &failures,
+            &mut status_error,
+        );
         let stored = errors.get(backend).expect("the clause must persist");
         assert!(
             stored.contains("login failed"),
@@ -1861,9 +1971,20 @@ mod uninstall_cleanup_aggregation_tests {
             "the clause is merged in: {stored}"
         );
         assert_eq!(status_error.as_deref(), Some(stored.as_str()));
+        assert_eq!(
+            ledger.get(backend).as_deref(),
+            Some(failures.as_slice()),
+            "the ledger mirrors the failed records for the status-side reconcile"
+        );
 
         // Re-recording identical failures must not duplicate the clause.
-        record_or_retire_provider_removal_failures(&errors, backend, &failures, &mut status_error);
+        record_or_retire_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &failures,
+            &mut status_error,
+        );
         assert_eq!(
             errors.get(backend).as_deref(),
             Some(stored.as_str()),
@@ -1871,20 +1992,39 @@ mod uninstall_cleanup_aggregation_tests {
         );
 
         // Retirement: a later pass with no failures clears the clause from
-        // both the store and the status; unrelated errors survive.
-        record_or_retire_provider_removal_failures(&errors, backend, &[], &mut status_error);
+        // both the store and the status, and clears the ledger; unrelated
+        // errors survive.
+        record_or_retire_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &[],
+            &mut status_error,
+        );
         assert_eq!(
             errors.get(backend).as_deref(),
             Some("login failed"),
             "the unrelated error must survive the retirement"
         );
         assert_eq!(status_error.as_deref(), Some("login failed"));
+        assert_eq!(
+            ledger.get(backend),
+            None,
+            "the retirement must clear the ledger too"
+        );
 
         // Clause-only errors are cleared outright by the retirement.
         let errors = AgentRuntimeErrors::default();
+        let ledger = ProviderRemovalFailureLedger::default();
         errors.set(backend, clause.clone());
         let mut status_error = Some(clause);
-        record_or_retire_provider_removal_failures(&errors, backend, &[], &mut status_error);
+        record_or_retire_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &[],
+            &mut status_error,
+        );
         assert_eq!(errors.get(backend), None, "clause-only errors clear");
         assert_eq!(status_error, None, "clause-only response errors clear");
 
@@ -1892,11 +2032,13 @@ mod uninstall_cleanup_aggregation_tests {
         assert_eq!(strip_provider_removal_failure_warning("login failed"), None);
     }
 
-    /// Round-38 review item 5: the recorded clause must reconcile against the
-    /// records that ACTUALLY remain. With records still present it stays
-    /// visible in both the store and the status; with none left (the user
-    /// deleted the leftovers through the Provider list) every status retires
-    /// it from both, without touching an unrelated error.
+    /// Round-38 review item 5, extended by round-44 review item 3: the
+    /// recorded clause must reconcile against the records that ACTUALLY
+    /// survive, BY ID. Unresolved records keep the clause visible in both the
+    /// store and the status; once no failed record survives (the user deleted
+    /// the leftovers through the Provider list) every status retires it from
+    /// both — even if unrelated providers keep the list non-empty — without
+    /// touching an unrelated error.
     #[test]
     fn removal_failure_clause_reconciles_against_remaining_records() {
         let backend = AgentBackend::CodexAcp;
@@ -1905,51 +2047,240 @@ mod uninstall_cleanup_aggregation_tests {
             reason: "injected persist failure".to_owned(),
         }];
 
-        // Records remain: the clause stays visible everywhere.
+        // The failed record survives: the clause stays visible everywhere.
         let errors = AgentRuntimeErrors::default();
+        let ledger = ProviderRemovalFailureLedger::default();
         let mut status_error = None;
-        record_or_retire_provider_removal_failures(&errors, backend, &failures, &mut status_error);
+        record_or_retire_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &failures,
+            &mut status_error,
+        );
         let clause = provider_removal_failure_warning(&failures);
-        reconcile_provider_removal_failures(&errors, backend, 1, &mut status_error);
+        reconcile_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &["pv-left".to_owned(), "pv-unrelated".to_owned()],
+            &mut status_error,
+        );
         assert!(
             errors
                 .get(backend)
                 .is_some_and(|stored| stored.contains(&clause)),
-            "records still remain, so the clause must stay recorded: {:?}",
+            "the failed record still survives, so the clause must stay recorded: {:?}",
             errors.get(backend)
         );
         assert!(
             status_error
                 .as_deref()
                 .is_some_and(|rendered| rendered.contains(&clause)),
-            "records still remain, so the status must keep the clause: {status_error:?}"
+            "the failed record still survives, so the status must keep the clause: {status_error:?}"
         );
 
-        // Every record gone: the clause retires from both places.
-        reconcile_provider_removal_failures(&errors, backend, 0, &mut status_error);
+        // Every failed record gone (an unrelated provider keeping the list
+        // non-empty changes nothing): the clause retires from both places.
+        reconcile_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &["pv-unrelated".to_owned()],
+            &mut status_error,
+        );
         assert_eq!(
             errors.get(backend),
             None,
-            "no records remain, so the clause must not persist in the store"
+            "no failed record survives, so the clause must not persist in the store"
         );
         assert_eq!(
             status_error, None,
-            "no records remain, so the status must not keep the clause"
+            "no failed record survives, so the status must not keep the clause"
         );
 
         // An unrelated error beside the (already retired) clause survives:
         // the reconcile only ever strips the removal-failure clauses.
         let errors = AgentRuntimeErrors::default();
+        let ledger = ProviderRemovalFailureLedger::default();
         errors.set(backend, "login failed".to_owned());
         let mut status_error = Some("login failed".to_owned());
-        record_or_retire_provider_removal_failures(&errors, backend, &failures, &mut status_error);
-        reconcile_provider_removal_failures(&errors, backend, 0, &mut status_error);
+        record_or_retire_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &failures,
+            &mut status_error,
+        );
+        reconcile_provider_removal_failures(&errors, &ledger, backend, &[], &mut status_error);
         assert_eq!(
             errors.get(backend).as_deref(),
             Some("login failed"),
             "the unrelated error must survive the reconcile"
         );
         assert_eq!(status_error.as_deref(), Some("login failed"));
+    }
+
+    /// Round-44 review item 3 (zhuowp): the failed IDs reconcile BY ID against
+    /// the records that survive. Removing one of two failed leftovers rewrites
+    /// the clause to name only the survivor — the count-based reconcile kept
+    /// the ORIGINAL failed IDs until the WHOLE provider list was empty.
+    #[test]
+    fn removal_failure_clause_rewrites_to_the_surviving_ids() {
+        let backend = AgentBackend::CodexAcp;
+        let failures = vec![
+            ProviderRemovalFailure {
+                provider_id: "pv-a".to_owned(),
+                reason: "injected persist failure".to_owned(),
+            },
+            ProviderRemovalFailure {
+                provider_id: "pv-b".to_owned(),
+                reason: "injected persist failure".to_owned(),
+            },
+        ];
+
+        // pv-a was deleted through the Provider list; pv-b still exists. The
+        // clause must stop naming pv-a.
+        let errors = AgentRuntimeErrors::default();
+        let ledger = ProviderRemovalFailureLedger::default();
+        let mut status_error = None;
+        record_or_retire_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &failures,
+            &mut status_error,
+        );
+        reconcile_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &["pv-b".to_owned(), "pv-new".to_owned()],
+            &mut status_error,
+        );
+        let stored = errors.get(backend).expect("pv-b still survives");
+        assert!(
+            !stored.contains("pv-a") && stored.contains("pv-b"),
+            "partial resolution must drop the resolved ID from the clause: {stored}"
+        );
+        assert!(
+            status_error
+                .as_deref()
+                .is_some_and(|rendered| !rendered.contains("pv-a") && rendered.contains("pv-b")),
+            "the status view must stop naming the resolved ID: {status_error:?}"
+        );
+        assert!(
+            ledger
+                .get(backend)
+                .is_some_and(|remaining| remaining.len() == 1
+                    && remaining[0].provider_id == "pv-b"),
+            "the ledger must keep only the surviving failure: {:?}",
+            ledger.get(backend)
+        );
+
+        // All failed records gone, an unrelated provider keeps the list
+        // non-empty: the clause retires outright.
+        reconcile_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &["pv-new".to_owned()],
+            &mut status_error,
+        );
+        assert_eq!(
+            errors.get(backend),
+            None,
+            "no failed record survives, so the clause must retire even with records remaining"
+        );
+        assert_eq!(status_error, None);
+
+        // Nothing resolved: the clause stays byte-identical (no rewrite).
+        let errors = AgentRuntimeErrors::default();
+        let ledger = ProviderRemovalFailureLedger::default();
+        let mut status_error = None;
+        record_or_retire_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &failures,
+            &mut status_error,
+        );
+        let stored = errors.get(backend).expect("clause recorded");
+        reconcile_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &["pv-a".to_owned(), "pv-b".to_owned()],
+            &mut status_error,
+        );
+        assert_eq!(
+            errors.get(backend).as_deref(),
+            Some(stored.as_str()),
+            "a reconcile that resolves nothing must not rewrite the clause"
+        );
+    }
+
+    /// Round-44 review item 3 (zhuowp): a cleanup pass that was SKIPPED (the
+    /// user unchecked the cleanup box) is not a resolution — the recorded
+    /// clause and its ledger stay, so uninstalling a second channel with
+    /// cleanup unchecked can no longer clear the warning while the failed
+    /// records still exist. Only a pass that RAN resolves entries.
+    #[test]
+    fn skipped_cleanup_pass_does_not_resolve_recorded_failures() {
+        let backend = AgentBackend::CodexAcp;
+        let failures = vec![ProviderRemovalFailure {
+            provider_id: "pv-left".to_owned(),
+            reason: "injected persist failure".to_owned(),
+        }];
+
+        let errors = AgentRuntimeErrors::default();
+        let ledger = ProviderRemovalFailureLedger::default();
+        let mut status_error = None;
+        record_or_retire_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &failures,
+            &mut status_error,
+        );
+        let clause = provider_removal_failure_warning(&failures);
+
+        // Skipped pass: the clause and the ledger must survive untouched.
+        record_uninstall_removal_outcome(&errors, &ledger, backend, None, &mut status_error);
+        assert!(
+            errors
+                .get(backend)
+                .is_some_and(|stored| stored.contains(&clause)),
+            "a skipped cleanup pass must not retire the recorded clause: {:?}",
+            errors.get(backend)
+        );
+        assert_eq!(
+            ledger.get(backend).as_deref(),
+            Some(failures.as_slice()),
+            "a skipped cleanup pass must not clear the ledger"
+        );
+
+        // A run pass with no failures resolves: retire.
+        record_uninstall_removal_outcome(&errors, &ledger, backend, Some(&[]), &mut status_error);
+        assert_eq!(errors.get(backend), None);
+        assert_eq!(ledger.get(backend), None);
+        assert_eq!(status_error, None);
+
+        // A run pass that still fails a record re-records it.
+        record_uninstall_removal_outcome(
+            &errors,
+            &ledger,
+            backend,
+            Some(&failures),
+            &mut status_error,
+        );
+        assert!(
+            errors
+                .get(backend)
+                .is_some_and(|stored| stored.contains(&clause)),
+            "a failing pass re-records the clause: {:?}",
+            errors.get(backend)
+        );
     }
 
     /// Round-38 review item 5: a status composed while a previous login error
@@ -1968,10 +2299,12 @@ mod uninstall_cleanup_aggregation_tests {
 
         // The uninstall response's own error carries the clause, and the
         // clause is recorded into the persistent store.
+        let ledger = ProviderRemovalFailureLedger::default();
         let runtime_errors = AgentRuntimeErrors::default();
         let mut response_error = None;
         record_or_retire_provider_removal_failures(
             &runtime_errors,
+            &ledger,
             backend,
             &failures,
             &mut response_error,
@@ -3279,6 +3612,10 @@ pub struct AcpPool {
     login_inputs: Arc<Mutex<HashMap<AgentBackend, ChildStdin>>>,
     codex_upgrade_required: Arc<AtomicBool>,
     runtime_errors: AgentRuntimeErrors,
+    /// Structured per-backend ledger of failed provider-record removals
+    /// backing the localized clause in `runtime_errors` (round-44 review
+    /// item 3); drives the status-side per-ID reconcile.
+    provider_removal_failures: ProviderRemovalFailureLedger,
     keyring_cleanup_warnings:
         Arc<parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>>,
     /// Internal unresolved keyring-residue pointers backing
@@ -4029,6 +4366,7 @@ impl AcpPool {
             login_inputs: Arc::new(Mutex::new(HashMap::new())),
             codex_upgrade_required: Arc::new(AtomicBool::new(false)),
             runtime_errors: AgentRuntimeErrors::default(),
+            provider_removal_failures: ProviderRemovalFailureLedger::default(),
             keyring_cleanup_warnings: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             keyring_cleanup_unresolved: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             runtime_probe: Arc::new(parking_lot::RwLock::new(RuntimeProbeCache::default())),
@@ -4322,20 +4660,26 @@ impl AcpPool {
             resolve_node: &resolve_node,
         }
         .status_for(backend);
-        // Round-38 review item 5: reconcile the recorded provider-removal-
-        // failure clause against the records that actually remain, so a
-        // clause whose records the user already deleted (a manual
-        // `delete_acp_provider` does not run the uninstall retirement) stops
-        // demanding a cleanup with no target.
+        // Round-38 review item 5 + round-44 review item 3: reconcile the
+        // recorded provider-removal-failure clause against the records that
+        // actually survive, BY ID, so a clause whose records the user already
+        // deleted (a manual `delete_acp_provider` does not run the uninstall
+        // retirement) stops naming them — and retires once none survive, even
+        // if unrelated providers keep the list non-empty.
         if let Some(agent_id) = backend.agent_id() {
+            let surviving_provider_ids = self
+                .providers
+                .store()
+                .state_after_reload(agent_id)
+                .providers
+                .iter()
+                .map(|record| record.id.clone())
+                .collect::<Vec<_>>();
             reconcile_provider_removal_failures(
                 &self.runtime_errors,
+                &self.provider_removal_failures,
                 backend,
-                self.providers
-                    .store()
-                    .state_after_reload(agent_id)
-                    .providers
-                    .len(),
+                &surviving_provider_ids,
                 &mut status.error,
             );
         }
@@ -5798,7 +6142,13 @@ impl AcpPool {
         // Round-32 review: failed STORE-RECORD removals ride their own channel
         // (see record_or_retire_provider_removal_failures) — a clean result
         // here must not hide a provider record that could not be deleted.
-        let removal_failures = if let Some(agent_id) = if cleanup {
+        // Round-44 review item 3: the pass outcome stays Option — cleanup
+        // SKIPPED (None) is not a resolution and must not retire the recorded
+        // clause (uninstalling a second channel with cleanup unchecked used to
+        // clear the warning while the failed records still existed). A
+        // non-ACP backend has no provider store, so its missing pass counts
+        // as a resolved-empty pass.
+        let removal_outcome = if let Some(agent_id) = if cleanup {
             Some(backend.agent_id().context("非 ACP 后端")?)
         } else {
             backend.agent_id()
@@ -5813,7 +6163,7 @@ impl AcpPool {
             )
             .await?
         } else {
-            Vec::new()
+            Some(Vec::new())
         };
         // 渠道翻转防护：卸载后仍探测到「已安装」说明存在另一渠道的安装（如
         // 脚本目录删除后探测回落到 npm/PATH 的另一份）。如实告知，避免
@@ -5823,10 +6173,11 @@ impl AcpPool {
         // never overwritten by it; `status.error` still carries the channel
         // flip (merged with any pre-existing status/login error, not replaced).
         let mut status = self.status_for_async(backend).await;
-        record_or_retire_provider_removal_failures(
+        record_uninstall_removal_outcome(
             &self.runtime_errors,
+            &self.provider_removal_failures,
             backend,
-            &removal_failures,
+            removal_outcome.as_deref(),
             &mut status.error,
         );
         if status.installed {

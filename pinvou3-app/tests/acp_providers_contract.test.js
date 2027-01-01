@@ -1737,4 +1737,47 @@ assert.match(
   'the channel-flip warning retirement must strip clauses without touching unrelated errors'
 );
 
+// Round-44 review item 3 (zhuowp): the removal-failure clause must reconcile
+// its failed IDs against the SURVIVING records — the count-based reconcile
+// kept the original failed IDs until the WHOLE provider list was empty
+// (removing one of two leftovers still named both; an unrelated new provider
+// preserved the clause after all failed IDs were gone). The structured
+// ledger drives the per-ID match; the frontend must show record ids so the
+// named leftovers can be matched to list cards.
+assert.match(
+  codexAcpModSource,
+  /struct ProviderRemovalFailureLedger \{/,
+  'the failed removals need a structured per-backend ledger the status reconcile can match IDs against'
+);
+assert.match(
+  codexAcpModSource,
+  /fn reconcile_provider_removal_failures\(\s*runtime_errors: &AgentRuntimeErrors,\s*ledger: &ProviderRemovalFailureLedger,\s*backend: AgentBackend,\s*surviving_provider_ids: &\[String\],/,
+  'the status reconcile must take the SURVIVING provider ids and reconcile the failed records by ID'
+);
+assert.match(
+  codexAcpModSource,
+  /\.filter\(\|failure\| \{\s*surviving_provider_ids\s*\n\s*\.iter\(\)\s*\n\s*\.any\(\|id\| id == &failure\.provider_id\)\s*\n\s*\}\)/,
+  'the reconcile must drop the ledger entries whose records no longer survive'
+);
+assert.match(
+  codexAcpModSource,
+  /async fn run_pool_keyring_cleanup_pass\([\s\S]*?\) -> Result<Option<Vec<ProviderRemovalFailure>>> \{\s*if !cleanup \{\s*return Ok\(None\);/,
+  'a skipped cleanup pass must return None so it stays distinguishable from a resolved one'
+);
+assert.match(
+  codexAcpModSource,
+  /fn record_uninstall_removal_outcome\([\s\S]*?let Some\(failures\) = pass else \{\s*return;[\s\S]*?record_or_retire_provider_removal_failures\(\s*runtime_errors,\s*ledger,\s*backend,\s*failures,\s*status_error,\s*\);/,
+  'the uninstall tail must retire the clause ONLY for a pass that ran — a skipped cleanup resolves nothing'
+);
+assert.match(
+  codexAcpModSource,
+  /record_uninstall_removal_outcome\(\s*&self\.runtime_errors,\s*&self\.provider_removal_failures,/,
+  'the uninstall flow must route its cleanup-pass outcome through the skipped-vs-resolved helper'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /data-testid=\{`acp-provider-id-\$\{provider\.id\}`\}/,
+  'provider cards must render the record id — the removal-failure clause names leftovers by id and users must be able to match them to cards'
+);
+
 console.log('acp_providers_contract: OK (all invariants hold)');

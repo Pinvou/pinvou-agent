@@ -1142,6 +1142,10 @@ export function ProvidersSection({ t }) {
                     {isCurrent(provider.id) ? currentBadge : inactiveBadge}
                   </div>
                   <div className="mt-1 font-mono text-[11px] opacity-60 truncate">{provider.baseUrl}</div>
+                  {/* 记录 id 必须可见（round-44 review item 3）：卸载清理失败的
+                      状态告警按 provider id 点名残留记录，用户需要能把 id 对回
+                      列表里的卡片。 */}
+                  <div data-testid={`acp-provider-id-${provider.id}`} className="mt-0.5 font-mono text-[10px] opacity-50 truncate">{provider.id}</div>
                   <div className="mt-2 flex items-center gap-2 flex-wrap">
                     {provider.model && (
                       <span className="rounded-md px-1.5 py-0.5 text-[10px] font-medium bg-black/[0.05] dark:bg-white/[0.08]">{provider.model}</span>
