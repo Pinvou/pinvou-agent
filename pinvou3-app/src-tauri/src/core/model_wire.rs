@@ -388,7 +388,19 @@ pub(crate) fn canonical_wire_model(api: ApiProvider, base_url: &str, model: &str
             // routes therefore keep the aux pass-through: the configured id
             // reaches the wire exactly as chat sends it; the folds stay a
             // direct-route policy.
-            if is_exact_kimi_code_route(base_url) {
+            // Round-34 review P2: membership is a property of the EFFECTIVE
+            // request path, not the configured spelling. The wire layers the
+            // version-less base (`api.kimi.com|ai/coding` → `/coding/v1/…`,
+            // the same `versioned_base_url` rule the send URL uses), so the
+            // classification below resolves the versioned URL BEFORE the
+            // alias table — the loose spelling must behave exactly like the
+            // exact one, and a fold must fire only where the request really
+            // lands on a direct platform route.
+            if is_exact_kimi_code_route(base_url)
+                || is_exact_kimi_code_route(&crate::core::model_endpoint::versioned_base_url(
+                    base_url,
+                ))
+            {
                 None
             } else {
                 match normalized.as_str() {
@@ -749,14 +761,24 @@ mod tests {
     /// selected Coding Plan model with a request pairing the foundation
     /// itself rejects. Both membership domains (and their exact-route
     /// spellings) must keep the configured id verbatim; the direct platform
-    /// routes keep the folds; the loose version-less membership superset
-    /// (`https://api.kimi.com/coding`, no exact route) keeps the historical
-    /// folds.
+    /// routes keep the folds.
+    /// Review round-34 P2: membership is decided on the EFFECTIVE request
+    /// path. `versioned_base_url` resolves the loose version-less spelling
+    /// (`api.kimi.com|ai/coding`) onto the same `/coding/v1` route the wire
+    /// actually dials, so the classification must treat it as the exact
+    /// membership route — the round-16 note's "loose superset keeps the
+    /// historical folds" premise was wrong: the fold sent `kimi-k3` where
+    /// ordinary chat on the resolved path sends `kimi` verbatim, so the
+    /// image probe tested a different model than chat.
     #[test]
     fn membership_coding_plan_routes_keep_the_configured_model_id_verbatim() {
+        // Both spellings on both domains: the exact route and the loose
+        // version-less superset that versions onto the same request path.
         for base in [
             "https://api.kimi.com/coding/v1",
             "https://api.kimi.ai/coding/v1",
+            "https://api.kimi.com/coding",
+            "https://api.kimi.ai/coding",
         ] {
             assert_eq!(
                 canonical_wire_model(ApiProvider::Moonshot, base, "kimi-code"),
@@ -773,11 +795,21 @@ mod tests {
                 "kimi-k2-6",
                 "{base}: every aux lane rides the same verbatim selector"
             );
+            assert_eq!(
+                canonical_wire_model_for_base_url(base, "kimi"),
+                "kimi",
+                "{base}: the bare alias must not fold on the resolved membership path"
+            );
         }
         // Trailing-slash membership spelling stays exact.
         assert_eq!(
             canonical_wire_model_for_base_url("https://api.kimi.com/coding/v1/", "kimi-code"),
             "kimi-code"
+        );
+        assert_eq!(
+            canonical_wire_model_for_base_url("https://api.kimi.com/coding/", "kimi-code"),
+            "kimi-code",
+            "the loose spelling with a trailing slash versions onto the membership route too"
         );
         // Direct platform routes keep the retired-alias folds.
         assert_eq!(
@@ -788,10 +820,11 @@ mod tests {
             canonical_wire_model_for_base_url("https://api.moonshot.ai", "kimi"),
             "kimi-k3"
         );
-        // The loose version-less membership shape is not an exact route: it
-        // keeps the historical folds (unchanged behavior).
+        // A lookalike neighboring path on the membership host is NOT the
+        // membership route even after versioning: the folds stay (fail-closed,
+        // same caliber as `is_exact_https_route`'s neighboring-path guard).
         assert_eq!(
-            canonical_wire_model_for_base_url("https://api.kimi.com/coding", "kimi"),
+            canonical_wire_model_for_base_url("https://api.kimi.com/coding/preview", "kimi"),
             "kimi-k3"
         );
     }
@@ -918,13 +951,17 @@ mod tests {
             canonical_wire_model_for_base_url("https://api.together.xyz/v1", "deepseek-chat"),
             "deepseek-ai/DeepSeek-V4-Flash"
         );
+        // Round-34 review P2: the loose spelling versions onto the exact
+        // membership request path, so the effective-route classification
+        // keeps the configured ids verbatim there (the retired-alias folds
+        // are a DIRECT-route policy; see the membership test above).
         assert_eq!(
             canonical_wire_model_for_base_url("https://api.kimi.com/coding", "kimi-k2-6"),
-            "kimi-k2.6"
+            "kimi-k2-6"
         );
         assert_eq!(
             canonical_wire_model_for_base_url("https://api.kimi.com/coding", "kimi"),
-            "kimi-k3"
+            "kimi"
         );
     }
 

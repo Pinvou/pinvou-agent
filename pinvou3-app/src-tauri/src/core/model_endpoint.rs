@@ -1009,18 +1009,36 @@ pub fn models_probe_fallback_url(base_url: &str) -> Option<String> {
     unversioned_route_fallback(base_url, "models")
 }
 
-/// Chat fallback route for [`chat_completions_url`], same convention as
-/// [`models_probe_fallback_url`]: restores the unversioned
+/// Chat fallback route for [`chat_completions_url`]: restores the unversioned
 /// `{base}/chat/completions` route the aux one-shot lanes (voice postprocess,
 /// model review, memory review, image capability probe) dialed before the
-/// route-mirror rewrite. The aux lanes retry on 404 only — a POST listing
-/// route's 405 answer is informative on its own, unlike the GET model-list
-/// rewrite whose 405 comes from a path our own `/v1` guess invented. A 404
-/// on an existing route (e.g. OpenAI-style `model_not_found`) costs one
-/// extra request whose failure is surfaced instead — the configured route
-/// semantics win over request-count optimism.
+/// route-mirror rewrite. Retry convention (round-34 review P2): once, on 404
+/// or 405 — for an unversioned custom service the `/v1` join is our own
+/// guess, so a 405 on the inferred path is the explicit method refusal that
+/// points at the configured route (voice postprocess used to stop there and
+/// lose a working route: the CLI failed outright and the desktop fell back
+/// to unprocessed text). Transport failures and 5xx stay distinct — neither
+/// is helped by switching paths. A 404 on an existing route (e.g. OpenAI-style
+/// `model_not_found`) costs one extra request whose failure is surfaced
+/// instead — the configured route semantics win over request-count optimism.
 pub fn chat_completions_fallback_url(base_url: &str) -> Option<String> {
     unversioned_route_fallback(base_url, "chat/completions")
+}
+
+/// The effective versioned base URL for ROUTE CLASSIFICATION: applies the
+/// engine's `versioned_base_url` path rule (version-less bases gain `/v1`,
+/// versioned paths keep their segment) to the base alone, so predicates that
+/// key on an exact route see the URL the wire layer would actually dial.
+/// Round-34 review P2: the loose Kimi Code spelling `https://api.kimi.com/coding`
+/// requests the same `/coding/v1/…` path as the exact membership route, so
+/// aux-lane classification must resolve the membership shape BEFORE applying
+/// direct-service alias folds — otherwise the image probe folds the
+/// configured id (`kimi` → `kimi-k3`) on a route where ordinary chat sends
+/// it verbatim, testing a different model than the one the user talks to.
+pub fn versioned_base_url(base_url: &str) -> String {
+    versioned_api_url(base_url, "")
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// Builds `{versioned base}/{endpoint}` mirroring the engine's
@@ -1795,7 +1813,7 @@ pub(crate) fn apply_anthropic_auth_headers(
 /// in a version segment keep it; the Google `/v1beta/openai` base keeps its
 /// documented unversioned chat path. Route preservation: this is the PRIMARY
 /// route only — when the rewrite moves it, [`chat_completions_fallback_url`]
-/// exposes the original configured route for a one-shot 404 retry.
+/// exposes the original configured route for a one-shot 404/405 retry.
 /// Exact-route semantic predicates remain fail-closed elsewhere; this helper
 /// only normalizes URL assembly.
 pub fn chat_completions_url(base_url: &str) -> String {
@@ -3244,6 +3262,43 @@ pub(crate) mod tests {
         assert_eq!(
             chat_completions_fallback_url("https://gw.example/api/#frag"),
             Some("https://gw.example/api/chat/completions#frag".to_string())
+        );
+        // Round-34 review P2: the classification-side versioned base mirrors
+        // the request-path rule, so the loose Kimi Code spellings resolve onto
+        // the exact membership route the wire dials — on both membership
+        // domains, with trailing slashes insignificant and versioned inputs
+        // unchanged.
+        assert_eq!(
+            versioned_base_url("https://api.kimi.com/coding"),
+            "https://api.kimi.com/coding/v1"
+        );
+        assert_eq!(
+            versioned_base_url("https://api.kimi.ai/coding/"),
+            "https://api.kimi.ai/coding/v1"
+        );
+        assert_eq!(
+            versioned_base_url("https://api.kimi.com/coding/v1"),
+            "https://api.kimi.com/coding/v1",
+            "an already-versioned base is its own effective URL"
+        );
+        // Neighboring paths must not version onto the membership route.
+        assert_eq!(
+            versioned_base_url("https://api.kimi.com/coding/preview"),
+            "https://api.kimi.com/coding/preview/v1"
+        );
+        // Bare authorities and version-less custom bases gain `/v1`; a
+        // versioned custom path keeps its segment.
+        assert_eq!(
+            versioned_base_url("https://api.moonshot.ai"),
+            "https://api.moonshot.ai/v1"
+        );
+        assert_eq!(
+            versioned_base_url("http://127.0.0.1:8000"),
+            "http://127.0.0.1:8000/v1"
+        );
+        assert_eq!(
+            versioned_base_url("https://open.bigmodel.cn/api/paas/v4"),
+            "https://open.bigmodel.cn/api/paas/v4"
         );
         // An already-versioned suffixed base is NOT a moved route: the
         // candidates must compare equal after the suffix is kept separate,

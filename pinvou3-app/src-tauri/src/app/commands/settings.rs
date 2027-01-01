@@ -2923,11 +2923,19 @@ mod tests {
     /// the configured id verbatim in the probe payload; folding `kimi-code`
     /// to the direct-platform id `kimi-k3` there tested a different model
     /// with a route+model pairing the foundation's own facts reject.
+    /// Review round-34 P2: membership is decided on the EFFECTIVE request
+    /// path — the loose version-less spellings (`api.kimi.com|ai/coding`)
+    /// request the same `/coding/v1` path (`chat_completions_url` versions
+    /// them; pinned in `model_endpoint`), so both spellings on both domains
+    /// keep the configured id verbatim, and the probe URL assertion below
+    /// pins that the payload model and the dial address stay paired.
     #[test]
     fn image_capability_payload_keeps_the_configured_id_on_membership_routes() {
         for base_url in [
             "https://api.kimi.com/coding/v1",
             "https://api.kimi.ai/coding/v1",
+            "https://api.kimi.com/coding",
+            "https://api.kimi.ai/coding",
         ] {
             let payload = image_capability_test_payload("kimi-code", base_url);
             assert_eq!(
@@ -2940,6 +2948,20 @@ mod tests {
                 payload.get("model").and_then(|m| m.as_str()),
                 Some("k3.1-pro"),
                 "{base_url}: membership plan ids pass through untouched"
+            );
+            let payload = image_capability_test_payload("kimi", base_url);
+            assert_eq!(
+                payload.get("model").and_then(|m| m.as_str()),
+                Some("kimi"),
+                "{base_url}: the bare alias must not fold to the direct-platform kimi-k3 on the resolved membership path"
+            );
+            // The dial address stays the /coding/v1 membership path for the
+            // loose spellings — payload and URL are one paired request.
+            let url = image_probe_request_url(base_url, false);
+            assert!(
+                url.starts_with("https://api.kimi.com/coding/v1/chat/completions")
+                    || url.starts_with("https://api.kimi.ai/coding/v1/chat/completions"),
+                "{base_url}: the probe must dial the resolved membership path, got {url}"
             );
         }
         // The direct platform route keeps the legacy-alias fold (the probe
