@@ -1569,7 +1569,8 @@ impl SkillMarketplaceManager {
     /// （`find_skill_dir`）与会话技能组合（`skill_source_dirs` 以旧扁平目录
     /// 收尾）会继续把它送进会话、指令照旧触达。只删确认无标记的目录：带标记
     /// （登记内容）与标记读不出（分类不可用）的目录保留给登记恢复后的完整
-    /// 迁移。锁序与迁移一致；返回报告供启动标记观测（moved 恒空）。
+    /// 迁移。锁序与迁移一致；返回报告供启动标记观测（moved 与
+    /// moved_connector_caches 恒空）。
     pub fn retire_unmarked_flat_cache_dirs(&self) -> SkillsMigrationReport {
         let _market_write_lock = match super::plugin_import::MarketplaceWriteLock::acquire() {
             Ok(lock) => lock,
@@ -1693,8 +1694,14 @@ impl SkillMarketplaceManager {
                         report.removed_stale.push(name);
                     }
                     None => {
-                        if super::bundle::cli_bundle_of_skill(&name).is_some() {
-                            self.move_skill_dir(&dir, &name, &target, &mut report);
+                        // 无标记的 CLI companion 缓存：连接器可见才走到这里
+                        // （不可见 = 断开后的残留，上面按门控语义删除）。
+                        // 搬移成功计入 moved_connector_caches，供门控消费方
+                        // 在该启动强制重刷（round-37 review of PR #653 P2）。
+                        if let Some(cli) = super::bundle::cli_bundle_of_skill(&name)
+                            && self.move_skill_dir(&dir, &name, &target, &mut report)
+                        {
+                            report.moved_connector_caches.push(cli.to_string());
                         }
                         // 无标记且非 CLI companion（如内置释放技能 visual-design）→
                         // 原地保留（读路径 find_skill_dir 回退；自愈第 4 步收敛残旧）。
@@ -1916,6 +1923,15 @@ pub struct SkillsMigrationReport {
     pub moved: Vec<String>,
     /// 连接器不可见而按门控语义删除的 CLI companion 残留
     pub removed_stale: Vec<String>,
+    /// 本启动真正搬移了扁平缓存的 CLI 连接器 id（round-37 review of PR #653
+    /// P2）。仅无标记 companion 且连接器当时可见的搬移会计入——断开连接器
+    /// 的缓存按门控语义退役（`removed_stale`），登记内容按属主搬移但不是
+    /// 连接器缓存，均不在此列。消费方（runtime_bundle 门控）以此在搬移
+    /// 完成的启动强制重刷连接器门控：被搬入包目录的旧扁平字节是升级前
+    /// 内容，若该启动跳过门控（版本已盖、待刷新闩已在登记恢复启动被
+    /// 消费），包目录会以「完整物化」形态永远供给旧字节——headless 启动
+    /// 没有首屏探测来纠正门控。
+    pub moved_connector_caches: Vec<String>,
 }
 
 /// 自愈对账报告（启动标记/日志观测用），见
