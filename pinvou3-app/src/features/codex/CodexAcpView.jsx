@@ -2357,10 +2357,13 @@ export function CodexAcpView({
       // 取消重试」路径不补发是有意的：彼时屏上仍是截断前的陈旧时间线，补发
       // 「已回退」反而误导。
       if (activeIdRef.current !== sessionId) return;
-      // 重载不完整（权威重载的时间线读取失败：lane 保留旧内容、重试武装保留
-      // —— round-35 P2-7）：与 reloadError 同语义收口，弹窗留存「仅重载」
-      // 重试并如实上屏不完整原因；成功路径的关窗与 notice 补发不得执行，
-      // 否则恢复 UI 关闭而屏上仍是回退前内容。
+      // Incomplete reload (the authoritative reload's timeline read failed:
+      // the lane keeps the prior content and the retry arming — round-35
+      // P2-7): handled with the same semantics as reloadError — the dialog
+      // keeps the reload-only retry and surfaces the incomplete reason
+      // honestly; the success-path dialog close and notice replay must not
+      // run, otherwise the recovery UI closes while the screen still shows
+      // pre-rewind content.
       if (reloadIncomplete) {
         setRewindTarget({
           ...target,
@@ -2453,9 +2456,11 @@ export function CodexAcpView({
       });
       // 跨会话竞态：await 期间会话被程序化切换时不再写原会话的 UI 状态。
       if (activeIdRef.current !== sessionId) return;
-      // 重载不完整（权威重载的时间线读取失败——round-35 P2-7）：与
-      // reloadError 同语义收口，entry 标记 reloadFailed 留在屏上（重试仅补
-      // 重载），并如实上屏不完整原因；不得关闭弹窗或补发「已撤销」提示。
+      // Incomplete reload (the authoritative reload's timeline read failed —
+      // round-35 P2-7): handled with the same semantics as reloadError —
+      // the entry is flagged reloadFailed and stays on screen (the retry
+      // only reloads) and the incomplete reason is surfaced honestly; the
+      // dialog must not be closed nor the undo-done notice replayed.
       if (reloadIncomplete) {
         setRewindUndoEntry({ ...entry, reloadFailed: true });
         setRewindUndoError(codexCopy.rewindReloadIncomplete);
