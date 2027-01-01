@@ -1358,6 +1358,7 @@ fn scheduled_attachment_staging_and_artifact_resolution_use_task_workspace() {
             &locked,
             &staged_dir,
             false,
+            false,
         );
 
         let staged_relative = format!("{staged_dir}/source.png");
@@ -1367,6 +1368,7 @@ fn scheduled_attachment_staging_and_artifact_resolution_use_task_workspace() {
             vec![mk_attachment("text", "big.log", 9_000, 50_000)],
             &locked,
             &staged_dir,
+            false,
             false,
         );
         let report = locked.join("report.md");
@@ -1983,6 +1985,7 @@ fn project_bound_code_session_references_staged_attachments_by_absolute_path() {
         &ledger,
         "attachments",
         true,
+        false,
     );
     let staged = ledger.join("attachments/big.csv");
     assert!(
@@ -2001,6 +2004,7 @@ fn project_bound_code_session_references_staged_attachments_by_absolute_path() {
         vec![mk_attachment("xlsx", "big.xlsx", 9_000, 50_000)],
         &relative_ledger,
         "attachments",
+        false,
         false,
     );
     assert!(relative_prompt.contains("`attachments/big.csv`"));

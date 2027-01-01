@@ -1982,12 +1982,15 @@ async fn prompt_with_attachments(
     let (ingested, consumed_sources, staged_copies) =
         staged.context("attachment staging task")??;
     Ok((
+        // The harness turn submits with `restrict_tools: false` (full product
+        // catalog) — same flag the TurnInput below carries.
         build_message_with_attachments_in_dir(
             prompt,
             ingested,
             &ledger_root,
             "attachments",
             reference_absolute,
+            false,
         ),
         consumed_sources,
         staged_copies,

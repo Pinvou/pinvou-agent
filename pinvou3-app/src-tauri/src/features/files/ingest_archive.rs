@@ -7,6 +7,7 @@
 //! [`ingest`]: super::ingest
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use super::ATTACHMENT_ARCHIVE_EXPANDED_TOO_LARGE;
@@ -150,12 +151,28 @@ pub(super) fn ingest_archive(
     // that actually produced it — a generated copy of directory A's metadata
     // stays droppable even when directory B independently stores a numbered
     // name, and a stored numbered member survives its own collision rename.
+    // The companion-name classification is evidence, not verdict: a stored
+    // `._X` member drops only when the extracted bytes really are AppleDouble
+    // (`._X` beside `notes/Draft.md` can be the user's own ordinary text —
+    // a literally named file on Linux, or a note archived alongside its twin),
+    // and such a kept member is added back to the expected count so the
+    // cross-check stays honest (round-33 review P2). A kept junk member only
+    // trips the count warning; a wrongly dropped one would silently lose
+    // content.
     let extracted_metadata = predict_extracted_metadata(&listing.file_members);
+    let mut recovered_non_metadata = 0usize;
     let files: Vec<PathBuf> = files
         .into_iter()
         .filter(|file| {
             let rel = file.strip_prefix(&canonical_tmpdir).unwrap_or(file);
-            !is_extracted_metadata_copy(rel, &extracted_metadata)
+            if !is_extracted_metadata_copy(rel, &extracted_metadata) {
+                return true;
+            }
+            if extracted_member_is_appledouble_companion(rel, file) {
+                return false;
+            }
+            recovered_non_metadata += 1;
+            true
         })
         .collect();
 
@@ -194,7 +211,11 @@ pub(super) fn ingest_archive(
     let expected_files = listing
         .stats
         .file_entries
-        .saturating_sub(listing.stats.metadata_file_entries);
+        .saturating_sub(listing.stats.metadata_file_entries)
+        // A `._X` member the byte gate proved to be ordinary content was
+        // misclassified by the listing pass and is delivered below: it
+        // counts back into the expected total (round-33 review P2).
+        .saturating_add(recovered_non_metadata);
     if sections.is_empty() && expected_files == 0 {
         return Ok(mk_err("压缩包为空或无可识别文件".into()));
     }
@@ -426,6 +447,35 @@ fn is_extracted_metadata_copy(file: &Path, association: &BTreeMap<String, bool>)
         .unwrap_or(false)
 }
 
+/// The AppleDouble family magic (AppleSS 1.0): every real `._X` companion
+/// file starts with `00 05 16 07`.
+const APPLEDUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
+
+/// Whether an extracted, name-classified metadata member really is
+/// AppleDouble. Only the `._`-leaf family is byte-gated: the fixed junk
+/// leaves (`.DS_Store`/`Thumbs.db`/`desktop.ini`) stay unconditional — they
+/// are never user documents and their real formats carry other magic.
+fn extracted_member_is_appledouble_companion(rel: &Path, file: &Path) -> bool {
+    let normalized = rel.to_string_lossy().replace('\\', "/");
+    let leaf = normalized.rsplit('/').next().unwrap_or(&normalized);
+    if !leaf.starts_with("._") {
+        // A fixed junk leaf (or its `-aou`-renamed copy): classification came
+        // from the unconditional leaf rule, not companion evidence.
+        return true;
+    }
+    let mut magic = [0u8; 4];
+    match std::fs::File::open(file) {
+        Ok(mut handle) => match handle.read_exact(&mut magic) {
+            Ok(()) => magic == APPLEDUBLE_MAGIC,
+            // A stub shorter than the magic header is not a valid AppleDouble
+            // companion either — keep it (the content-preservation direction;
+            // the count cross-check accounts for the recovery).
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+}
+
 /// Replay the listed stored members in archive order through the `-aou`
 /// collision rules and map each predicted extracted path to whether its
 /// stored member is desktop metadata. `-aou` renames a member only when its
@@ -540,9 +590,15 @@ fn split_member_dir_leaf(path: &str) -> (&str, &str) {
 /// literal file name on Linux) used to be silently dropped as metadata and
 /// the count cross-check could not catch it because the expected count
 /// excluded metadata too (round-16 review P2). A bare `._` leaf has no
-/// possible companion and is never metadata. The fixed junk leaves
-/// (`.DS_Store`/`Thumbs.db`/`desktop.ini`) stay unconditional — they are
-/// never user documents.
+/// possible companion and is never metadata.
+///
+/// Companion-name evidence is necessary but not sufficient: the extraction
+/// filter re-checks the bytes with
+/// [`extracted_member_is_appledouble_companion`] because a `._` name beside
+/// its twin can also be two ordinary text files with different content
+/// (`notes/Draft.md` + `notes/._draft.md`, round-33 review P2). The fixed
+/// junk leaves (`.DS_Store`/`Thumbs.db`/`desktop.ini`) stay unconditional —
+/// they are never user documents.
 fn archive_member_is_metadata(
     path: &str,
     companion_leaves: &std::collections::HashSet<(&str, String)>,
@@ -2215,8 +2271,12 @@ mod tests {
             "    z.writestr('fake.txt', 'shadowed fake text body')\n",
             "    z.writestr('sub/info.txt', 'subdirectory info body')\n",
             "    z.writestr('.DS_Store', '\\x00\\x01desktop')\n",
-            "    z.writestr('__MACOSX/._report.txt', 'appledouble junk')\n",
-            "    z.writestr('__MACOSX/._fake.txt', 'not real junk text')\n",
+            // Round-33 review P2: the companioned AppleDouble entries carry
+            // real AppleDouble magic bytes — ordinary text in a `._X` member
+            // is user content the byte gate must keep (see
+            // companion_named_ordinary_text_member_is_user_content).
+            "    z.writestr('__MACOSX/._report.txt', b'\\x00\\x05\\x16\\x07\\x00\\x02\\x00\\x00' + b'\\x00'*16 + b'\\x00\\x02')\n",
+            "    z.writestr('__MACOSX/._fake.txt', b'\\x00\\x05\\x16\\x07\\x00\\x02\\x00\\x00' + b'\\x00'*16 + b'\\x00\\x02')\n",
             "    z.writestr('Thumbs.db', '\\x00thumb')\n",
             "    z.writestr('desktop.ini', 'junk ini')\n"
         );
@@ -2243,7 +2303,7 @@ mod tests {
         assert!(!markdown.contains("__MACOSX"), "{markdown}");
         assert!(!markdown.contains(".DS_Store"), "{markdown}");
         assert!(
-            !markdown.contains("not real junk text"),
+            !markdown.contains("_fake.txt"),
             "the companioned AppleDouble entry stays metadata: {markdown}"
         );
     }
@@ -2341,7 +2401,7 @@ mod tests {
             "    z.writestr('Thumbs.db', '\\x00t2')\n",
             "    z.writestr('desktop.ini', 'i1')\n",
             "    z.writestr('desktop.ini', 'i2')\n",
-            "    z.writestr('__MACOSX/._report.txt', 'appledouble junk')\n"
+            "    z.writestr('__MACOSX/._report.txt', b'\\x00\\x05\\x16\\x07\\x00\\x02\\x00\\x00' + b'\\x00'*16 + b'\\x00\\x02')\n"
         );
         let out = std::process::Command::new(&python)
             .arg("-c")
@@ -2361,7 +2421,7 @@ mod tests {
         let markdown = result.markdown.unwrap();
         assert!(markdown.contains("clean report body"), "{markdown}");
         assert!(markdown.contains("含 1 个文件"), "{markdown}");
-        for junk in ["appledouble junk", ".DS_Store", "Thumbs", "desktop"] {
+        for junk in ["__MACOSX", ".DS_Store", "Thumbs", "desktop"] {
             assert!(
                 !markdown.contains(junk),
                 "metadata leaked: {junk}\n{markdown}"
@@ -2572,6 +2632,54 @@ mod tests {
         assert!(markdown.contains("含 2 个文件"), "{markdown}");
     }
 
+    /// Realistic AppleDouble stub bytes for fixtures: every real `._X`
+    /// companion starts with the AppleSingle/AppleDouble family magic
+    /// `00 05 16 07` (AppleSS 1.0), version `00 02 00 00`, 16 reserved bytes
+    /// and the entry count — the byte evidence the companion-name
+    /// classification now has to agree with (round-33 review P2).
+    fn appledouble_stub_bytes() -> Vec<u8> {
+        let mut bytes = vec![0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00];
+        bytes.extend_from_slice(&[0u8; 16]);
+        bytes.extend_from_slice(&[0x00, 0x02]);
+        bytes
+    }
+
+    /// Round-33 review P2: the companion-name rule classifies a stored
+    /// `._`-prefixed member as desktop metadata from the sibling name alone,
+    /// but the classification only decides what the BYTES must confirm. When
+    /// both `notes/Draft.md` and `notes/._draft.md` carry different ordinary
+    /// text, the `._draft.md` member is user content (a literally named file
+    /// on Linux, or a note whose twin was archived separately): the old
+    /// name-only rule dropped it from ingestion AND the expected count, so
+    /// the archive reported complete with the draft's twin alone.
+    #[test]
+    fn companion_named_ordinary_text_member_is_user_content_end_to_end() {
+        if skip_unless_sevenzip() {
+            return;
+        }
+        let sandbox = TestDirectory::create("archive-companion-text-test");
+        let src = sandbox.0.join("src");
+        std::fs::create_dir_all(src.join("notes")).unwrap();
+        std::fs::write(src.join("notes/Draft.md"), "named draft body").unwrap();
+        std::fs::write(src.join("notes/._draft.md"), "companion draft body").unwrap();
+        let zip = sandbox.0.join("companion-text.zip");
+        create_zip_from_files(&zip, &src, &["notes/Draft.md", "notes/._draft.md"]);
+
+        let result = ingest_test_archive(&zip);
+        assert!(
+            !result.extraction_incomplete,
+            "both ordinary-text members must be ingested: {result:?}"
+        );
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.expect("both members ingested");
+        assert!(markdown.contains("named draft body"), "{markdown}");
+        assert!(
+            markdown.contains("companion draft body"),
+            "the ._ member whose bytes are ordinary text must be ingested: {markdown}"
+        );
+        assert!(markdown.contains("含 2 个文件"), "{markdown}");
+    }
+
     /// The unconditional cases keep their behavior: a `._` member WITH its
     /// companion is AppleDouble metadata and stays dropped, while the
     /// companion member is delivered.
@@ -2584,7 +2692,7 @@ mod tests {
         let src = sandbox.0.join("src");
         std::fs::create_dir_all(src.join("notes")).unwrap();
         std::fs::write(src.join("notes/draft.md"), "companion draft body").unwrap();
-        std::fs::write(src.join("notes/._draft.md"), "appledouble stub").unwrap();
+        std::fs::write(src.join("notes/._draft.md"), appledouble_stub_bytes()).unwrap();
         let zip = sandbox.0.join("draft-pair.zip");
         create_zip_from_files(&zip, &src, &["notes/draft.md", "notes/._draft.md"]);
 
@@ -2594,10 +2702,6 @@ mod tests {
         let markdown = result.markdown.expect("companion member ingested");
         assert!(markdown.contains("companion draft body"), "{markdown}");
         assert!(markdown.contains("含 1 个文件"), "{markdown}");
-        assert!(
-            !markdown.contains("appledouble stub"),
-            "the AppleDouble companion file stays metadata: {markdown}"
-        );
     }
 
     /// Round-16 review P2 with the reviewer's listing order: `desktop_2.ini`,
@@ -2680,7 +2784,7 @@ mod tests {
             "with zipfile.ZipFile(sys.argv[1], 'w') as z:\n",
             "    z.writestr('report.txt', 'clean report body')\n",
             "    z.writestr('__MACOSX/real.txt', 'real macosx body')\n",
-            "    z.writestr('__MACOSX/._report.txt', 'appledouble junk')\n"
+            "    z.writestr('__MACOSX/._report.txt', b'\\x00\\x05\\x16\\x07\\x00\\x02\\x00\\x00' + b'\\x00'*16 + b'\\x00\\x02')\n"
         );
         let out = std::process::Command::new(&python)
             .arg("-c")
@@ -2701,6 +2805,9 @@ mod tests {
         assert!(markdown.contains("clean report body"), "{markdown}");
         assert!(markdown.contains("real macosx body"), "{markdown}");
         assert!(markdown.contains("含 2 个文件"), "{markdown}");
-        assert!(!markdown.contains("appledouble junk"), "{markdown}");
+        assert!(
+            !markdown.contains("__MACOSX/._"),
+            "the companioned AppleDouble mirror entry stays metadata: {markdown}"
+        );
     }
 }

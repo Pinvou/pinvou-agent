@@ -257,9 +257,11 @@ fn workbook_base_folder<R: Read + Seek>(
 /// `<is></is>`) — these still count toward the span, so the cap for genuine
 /// cached values is unchanged. This prescan therefore disables trim and
 /// decides "has text" from raw text events, matching the raw text of calamine
-/// `trim_text(false)` (`<v> </v>` is a kept value for numeric/shared-string,
-/// while for boolean it is empty after `read_bool` trims — classified
-/// conservatively as kept). Counting by `max+1` (measured from the A1 origin)
+/// `trim_text(false)` (`<v> </v>` is a kept value for numeric/shared-string;
+/// for boolean `read_bool` trims, so whitespace-only `<v>  </v>` is
+/// `DataRef::Empty` too and must not count — counting it inflated the span
+/// the same way an empty cache did and skipped the sheet's real value,
+/// round-33 review P2). Counting by `max+1` (measured from the A1 origin)
 /// would wrongly pull leading empty rows/columns into the span: a sheet whose
 /// only value besides A1 is one cell (say AZ85000) actually materializes just
 /// 1×1, while origin-based counting reports millions of cells and blocks the
@@ -324,8 +326,20 @@ fn cell_spans(xml: &str) -> ((u64, u64), (u64, u64)) {
             // calamine keeps the cell for numeric/shared-string types too
             // (non-empty text); `t="str"/"d"/"e"` were already counted in the
             // Start arm. Text inside `<f>`/`<is>` or anywhere else does not
-            // affect the value decision.
-            Ok(Event::Text(_)) if current_v_open => current_v_has_text = true,
+            // affect the value decision. The `t="b"` exception mirrors
+            // calamine 0.40.0 `read_bool`, which trims the raw cache text and
+            // maps whitespace-only to `DataRef::Empty` (dropped before
+            // `from_sparse`): counting it as a value inflated the prescan to
+            // A1..AZ85000 (4.42M cells), crossed the 4 MiB value cap and
+            // skipped the sheet's real A1 value (round-33 review P2). The
+            // raw (unescaped) text matches calamine's `t="b"` read path,
+            // which parses `t.as_ref()` without unescaping — an entity form
+            // such as `&#9;` stays non-whitespace there and errors the
+            // whole-sheet read, a different failure the span does not shape.
+            Ok(Event::Text(text)) if current_v_open => {
+                current_v_has_text =
+                    !matches!(current_cell_type, CellValueType::Bool) || !text.trim().is_empty();
+            }
             Ok(Event::End(element)) => match element.local_name().as_ref() {
                 "v" => {
                     current_v_open = false;
@@ -1231,6 +1245,35 @@ pub(super) fn a1_value_with_distant_uncached_formula_fixture() -> Vec<u8> {
     ])
 }
 
+/// Round-33 review P2: same shape as
+/// [`a1_value_with_distant_uncached_formula_fixture`], but the distant
+/// formula's Boolean cache (`t="b"`) holds whitespace only (`<v>  </v>`).
+/// calamine's `read_bool` trims it to `DataRef::Empty`, so the value range
+/// stays A1-only — the prescan must agree or the 4.42M-cell prediction
+/// crosses the value cap and skips the sheet's real A1 value.
+#[cfg(test)]
+pub(super) fn a1_value_with_distant_whitespace_bool_cache_fixture() -> Vec<u8> {
+    xlsx_fixture(&[
+        ("[Content_Types].xml", TEST_CONTENT_TYPES),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row><row r="85000"><c r="AZ85000" t="b"><f>ISNUMBER(A1)</f><v>  </v></c></row></sheetData></worksheet>"#,
+        ),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1634,6 +1677,69 @@ mod tests {
                 "this shape is exactly the case the cap exists for: {kept_cache}"
             );
         }
+    }
+
+    /// Round-33 review P2: a whitespace-only Boolean cache goes through
+    /// calamine's `read_bool` trim and lands on `DataRef::Empty`, dropped
+    /// before `from_sparse` — it must not count as a value cell. Counting it
+    /// stretched the prescan to 85 000×52 ≈ 4.42M cells, crossed the 4 MiB
+    /// value cap and skipped the sheet's real A1 value. The whitespace-only
+    /// NUMERIC cache right below is the contrast case: read_v parses raw
+    /// text untrimmed, keeps it, and still shapes the span.
+    #[test]
+    fn whitespace_only_boolean_cache_does_not_extend_value_span() {
+        let spans_for = |far_cell_xml: &str| {
+            let sheet = format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row><row r="85000">{far_cell_xml}</row></sheetData></worksheet>"#
+            );
+            let bytes = xlsx_fixture(&[
+                ("[Content_Types].xml", TEST_CONTENT_TYPES),
+                (
+                    "_rels/.rels",
+                    r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+                ),
+                (
+                    "xl/workbook.xml",
+                    r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+                ),
+                ("xl/worksheets/sheet1.xml", sheet.as_str()),
+            ]);
+            xlsx_sheet_span_limits(&bytes)
+                .unwrap()
+                .remove("Map")
+                .expect("Map sheet resolved")
+        };
+
+        // calamine 0.40.0 `read_bool` trims the cache: `read_bool("  ")` is
+        // `DataRef::Empty`, so a whitespace-only Boolean cache is not a value
+        // cell and the formula cell alone shapes no value span. (Entity
+        // forms such as `&#9;` stay raw bytes in calamine's `t="b"` path and
+        // error the whole-sheet read instead — a different failure, not a
+        // span case.)
+        let dropped_cache = r#"<c r="AZ85000" t="b"><f>ISNUMBER(A1)</f><v>  </v></c>"#;
+        {
+            let spans = spans_for(dropped_cache);
+            assert_eq!(
+                spans.cells,
+                (1, 1),
+                "a whitespace-only Boolean cache must not extend the value span: {dropped_cache}"
+            );
+            assert_eq!(
+                spans.formula,
+                (1, 1),
+                "the distant formula stays the only formula cell: {dropped_cache}"
+            );
+        }
+
+        // The whitespace-only numeric cache is genuinely kept (raw text, no
+        // trim, parses as a padded value): the cap for real cached values
+        // stays unchanged.
+        let kept = spans_for(r#"<c r="AZ85000"><f>SUM(1)</f><v>  </v></c>"#);
+        assert_eq!(kept.cells, (85_000, 52), "{kept:?}");
     }
 
     /// 重复工作表名：calamine 对 `worksheet_range/worksheet_formula` 按名字

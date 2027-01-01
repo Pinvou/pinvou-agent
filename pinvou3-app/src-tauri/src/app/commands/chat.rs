@@ -204,12 +204,19 @@ pub(crate) async fn chat_with_reservation(
     let mut full = if has_images && image_mode == ImageInputMode::Native {
         prepare_native_user_message_in_dir(message, attachments, &roots.execution, &attachment_dir)?
     } else {
+        // The scheduled-task creation-guide turn arrives here with
+        // `restrictTools: true` (bridge.js) — the same flag this function
+        // forwards to the engine send below, so the attachment section must
+        // be built for the same zero-tool surface: no `read`/`bash`
+        // guidance, and an actionable size refusal when the preview cannot
+        // carry the content (round-33 review P2).
         build_message_with_attachments_in_dir(
             message,
             attachments,
             &ledger_root,
             &attachment_dir,
             reference_absolute,
+            restrict_tools.unwrap_or(false),
         )
     };
     super::personas::unequip_persona_deleted_elsewhere(app, store, &sid);

@@ -1148,6 +1148,52 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_bool_cache_formula_does_not_block_real_values() {
+        // Round-33 review P2: `42` at A1 plus ISNUMBER(A1) at AZ85000 whose
+        // `t="b"` cache holds two spaces. The prescan counted every `<v>`
+        // text event as a value, inflated the value span to 85_000 x 52 =
+        // 4,420,000 cells, tripped the 4 MiB value-span cap and skipped the
+        // sheet's values. Locked calamine 0.40.0 keeps the value range at A1
+        // only (`read_bool("  ")` trims to `DataRef::Empty`, dropped before
+        // `from_sparse`) and the formula range at AZ85000 only — the prescan
+        // must share that semantics and the actual A1 row must survive.
+        let bytes =
+            super::super::spreadsheet_structure::a1_value_with_distant_whitespace_bool_cache_fixture();
+        let (txt, has_values, unavailable, gaps, formula_only) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("workbook should parse");
+        assert!(has_values, "A1 carries a real cached value: {txt}");
+        assert_eq!(
+            unavailable, 0,
+            "the whitespace-only Boolean cache must not trip the value-span cap: {txt}"
+        );
+        assert_eq!(formula_only, 0, "the sheet has real values: {txt}");
+        assert!(txt.contains("42"), "the real A1 value must survive: {txt}");
+        assert!(
+            txt.contains("### 工作表公式"),
+            "the distant formula annotation stays: {txt}"
+        );
+        assert_eq!(gaps, 0, "{txt}");
+
+        // End to end: complete verdict (no warning, no incomplete flag),
+        // both the A1 value row and the formula annotation delivered.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("whitespace-bool-cache.xlsx");
+        std::fs::write(&path, &bytes).unwrap();
+        let result = super::ingest_spreadsheet(
+            &path,
+            "whitespace-bool-cache.xlsx".into(),
+            path.display().to_string(),
+            bytes.len() as u64,
+            "xlsx",
+        );
+        assert!(!result.extraction_incomplete, "{result:?}");
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.expect("the A1 value row must survive");
+        assert!(markdown.contains("42"), "{markdown}");
+        assert!(markdown.contains("### 工作表公式"), "{markdown}");
+    }
+
+    #[test]
     fn missing_formula_span_limit_fails_closed_for_ooxml() {
         let bytes = super::super::spreadsheet_structure::missing_sheet_key_fixture();
         let (txt, has_values, unavailable, gaps, _formula_only) =

@@ -431,7 +431,7 @@ fn collapse_text(value: &str) -> String {
 /// Inline pure-parse script for `.eml` (python stdlib only; see
 /// [`parse_eml_via_python`] for the argv contract).
 const EML_PARSE_SCRIPT: &str = r#"
-import sys, email, base64
+import sys, email, base64, re
 from email import policy
 from email.errors import (
     StartBoundaryNotFoundDefect,
@@ -593,12 +593,33 @@ if plain_part is not None:
         plain_errors = [detail(e)]
 # The html part may replace a broken plain body and clear its diagnostics
 # only as a substantive alternative of the same body: a text/html part that
-# decodes cleanly, is non-blank, and lives under the same multipart/alternative
-# container as the plain part (or is the only body when no plain part exists).
-# A zero-length part, a blank part, a decode-failed part, or an unrelated
-# html part (e.g. a footer that is a sibling of the alternative inside
-# multipart/mixed) does not qualify: the readable plain text stays the body
-# and the extraction is reported incomplete (round-16 review P2).
+# decodes cleanly, carries visible body text after its markup is stripped,
+# and lives under the same multipart/alternative container as the plain
+# part (or is the only body when no plain part exists). A zero-length part,
+# a blank part, a markup-only shell like <html><body></body></html>, a
+# decode-failed part, or an unrelated html part (e.g. a footer that is a
+# sibling of the alternative inside multipart/mixed) does not qualify: the
+# readable plain text stays the body and the extraction is reported
+# incomplete (round-16 review P2; round-33 review P2 adds the shell and
+# the related-root cases).
+def html_visible_text(markup):
+    # Substantive-body check: drop script/style bodies, comments and tags;
+    # what remains after whitespace stripping is the visible text. An empty
+    # shell like <html><body></body></html> has none, so it must not replace
+    # a broken plain body and clear its decode errors (round-33 review P2).
+    try:
+        text = re.sub(r'(?is)<(script|style)\b[^>]*>.*?</\1\s*>', ' ', markup)
+        text = re.sub(r'(?s)<!--.*?-->', ' ', text)
+        text = re.sub(r'(?s)<[^>]*>', ' ', text)
+        text = (text.replace('&nbsp;', ' ')
+                    .replace('&lt;', '<')
+                    .replace('&gt;', '>')
+                    .replace('&quot;', '"')
+                    .replace('&#39;', "'")
+                    .replace('&amp;', '&'))
+        return text.strip()
+    except Exception:
+        return markup.strip()
 parents = {}
 def index_parents(part, parent):
     parents[id(part)] = parent
@@ -609,10 +630,21 @@ try:
     index_parents(msg, None)
 except Exception:
     parents = {}
+def body_level_parent(part):
+    # get_body descends multipart/related to its root part, so a candidate
+    # at the related root has a DIRECT parent of subtype `related`; climb
+    # the related ancestors up to the body-level container (round-33 review
+    # P2: the direct-parent check used to reject the readable html body of
+    # a multipart/related nested in multipart/alternative before decoding).
+    parent = parents.get(id(part))
+    while (parent is not None
+           and parent.get_content_subtype().lower() == 'related'):
+        parent = parents.get(id(parent))
+    return parent
 def is_same_body_alternative(html_candidate):
     if plain_part is None:
         return True
-    html_parent = parents.get(id(html_candidate))
+    html_parent = body_level_parent(html_candidate)
     plain_parent = parents.get(id(plain_part))
     return (html_parent is not None
             and html_parent is plain_parent
@@ -639,7 +671,7 @@ else:
         except Exception as e:
             html_text = None
             html_errors = [detail(e)]
-    if html_text is not None and not html_errors and html_text.strip():
+    if (html_text is not None and not html_errors and html_visible_text(html_text)):
         content = html_text
         body_errors = []
     elif plain_text is not None:
@@ -738,8 +770,12 @@ if errors:
 /// the attachments section output path from argv[3], and the body error detail
 /// output path from argv[4]; body prefers plain text. HTML may replace a
 /// broken plain body and clear its diagnostics only as a substantive
-/// alternative of the same body — decoded cleanly, non-blank, and under the
-/// same multipart/alternative container (round-16 review P2).
+/// alternative of the same body — decoded cleanly, carrying visible text
+/// after markup is stripped (a markup-only `<html><body></body></html>`
+/// shell does not qualify), and under the same multipart/alternative
+/// container, where a multipart/related ancestor is climbed through to
+/// match how `get_body` descends to the related root (round-16 review P2;
+/// round-33 review P2).
 /// The body is written to a separate file (it can grow to 50 MiB of input,
 /// beyond the 4 MiB capture cap); the attachments section also goes through a
 /// file rather than stdout so the Rust side can assemble in the original
@@ -1379,6 +1415,113 @@ mod tests {
         assert!(
             markdown.contains("PLAIN_FRAGMENT_123"),
             "the readable plain text must stay the body: {markdown}"
+        );
+    }
+
+    #[test]
+    fn eml_empty_html_shell_cannot_mask_broken_plain_body() {
+        // Round-33 review P2: an html alternative holding only
+        // `<html><body></body></html>` decodes cleanly and is non-blank
+        // (strip() sees tag markup), so the shell replaced the broken plain
+        // part and cleared its decode errors — the output was headers plus
+        // markup only, certified complete. Substantive body content (visible
+        // text after tags are stripped) is required before the readable
+        // plain fragment and its diagnostics may be discarded.
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Empty HTML Shell\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"IN\"\r\n\r\n",
+            "--IN\r\n",
+            "Content-Type: text/plain; charset=x-nonexistent-charset-123\r\n",
+            "Content-Transfer-Encoding: 8bit\r\n\r\n",
+            "PLAIN_FRAGMENT_123\r\n",
+            "--IN\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<html><body></body></html>\r\n",
+            "--IN--\r\n",
+        );
+        let result = ingest_eml_for_test(raw.as_bytes(), "shell-html-alternative.eml");
+        assert!(
+            result.extraction_incomplete,
+            "a markup-only html shell must not clear the plain decode errors: {result:?}"
+        );
+        let warning = result.warning.expect("the broken plain body must warn");
+        assert!(warning.contains("邮件正文解析失败"), "{warning}");
+        let markdown = result.markdown.expect("headers survive");
+        assert!(markdown.contains("Empty HTML Shell"), "{markdown}");
+        assert!(markdown.contains("正文:"), "{markdown}");
+        assert!(
+            markdown.contains("PLAIN_FRAGMENT_123"),
+            "the readable plain text must stay the body: {markdown}"
+        );
+        assert!(
+            !markdown.contains("<body></body>"),
+            "the empty html shell must not be promoted to the body: {markdown}"
+        );
+    }
+
+    #[test]
+    fn eml_related_root_html_alternative_still_falls_back_to_clean_html_body() {
+        // Round-33 review P2: put the readable html body at the root of a
+        // multipart/related (inline image sibling), as the second
+        // multipart/alternative branch. Python's get_body descends through
+        // the related container and still finds the html part, but the
+        // direct-parent same-alternative check rejected the candidate before
+        // decoding — the mail reported only replacement characters and a
+        // warning, losing the working fallback from 14521d7d. The related
+        // root must be recognized within the same alternative while the
+        // unrelated mixed-footer rejection stays.
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let mut raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Related Root Body\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"OUT\"\r\n\r\n",
+            "--OUT\r\n",
+            "Content-Type: multipart/alternative; boundary=\"IN\"\r\n\r\n",
+            "--IN\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: 8bit\r\n\r\n",
+        )
+        .as_bytes()
+        .to_vec();
+        raw.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
+        raw.extend_from_slice(concat!(
+            "\r\n--IN\r\n",
+            "Content-Type: multipart/related; boundary=\"REL\"\r\n\r\n",
+            "--REL\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>RELATED_ROOT_BODY_999</p>\r\n",
+            "--REL\r\n",
+            "Content-Type: image/png\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "Content-Disposition: inline; filename=\"logo.png\"\r\n\r\n",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAyKCOQQAAAABJRU5ErkJggg==\r\n",
+            "--REL--\r\n",
+            "--IN--\r\n",
+            "--OUT--\r\n",
+        )
+        .as_bytes());
+        let result = ingest_eml_for_test(&raw, "related-root.eml");
+        assert!(
+            !result.extraction_incomplete,
+            "the related-root html body is a same-body alternative: {result:?}"
+        );
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.expect("related-root html body");
+        assert!(
+            markdown.contains("RELATED_ROOT_BODY_999"),
+            "the readable html body at the related root must be decoded: {markdown}"
         );
     }
 
