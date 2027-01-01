@@ -712,6 +712,100 @@ try {
       'the newer live answer was not overwritten by the stale first read');
   });
 
+  // PR #940 round-31 review P2 (finding 5): a cold native session can inherit
+  // an exhausted retry budget. The controller instance is shared across
+  // native lanes, but the bounded-chain budget (nextDelayedStep) and the
+  // in-flight flag were SINGLETON state: with session A's third delayed
+  // recovery still in flight, the freshly opened session B got no chat:done
+  // recovery (the shared in-flight flag returned early), no delayed chain
+  // (the shared step was exhausted by A), and A's late response could not
+  // hydrate B — with no further events, lane.hydrated stayed false and
+  // sending stayed disabled. Budget and in-flight state must be tracked PER
+  // LANE.
+  await test('finding 5: a lane opened while another lane\'s final recovery reload is pending keeps its own budget', async () => {
+    const timers = createFakeTimers();
+    const laneA = createNativeLane();
+    const laneB = createNativeLane();
+    const active = { id: SESSION_ID, lane: laneA };
+    const reloads = [];
+    const gates = [];
+    const recovery = createNativeColdHydrationRecovery(sessionId => {
+      reloads.push(sessionId);
+      const gate = deferred();
+      gates.push(gate);
+      return gate.promise;
+    }, {
+      isActive: (sessionId, laneArg) => active.id === sessionId && active.lane === laneArg,
+      delaysMs: [10, 20, 30],
+      setTimeout: (cb, ms) => timers.setTimeout(cb, ms),
+      clearTimeout: id => timers.clearTimeout(id),
+    });
+
+    // Lane A's chain runs to its third delayed recovery, which stays in
+    // flight (held gate) while the user switches sessions. Every reload
+    // settle pairs with onHydrationSettled exactly like the production
+    // loadSession tail does.
+    recovery.onHydrationSettled(SESSION_ID, laneA);
+    assert.equal(timers.count, 1, 'precondition: A arms its first delayed retry');
+    timers.runNext();
+    await flushMicrotasks();
+    gates[0].resolve(null);
+    await flushMicrotasks();
+    recovery.onHydrationSettled(SESSION_ID, laneA);
+    assert.deepEqual(timers.delays(), [20], 'A advances to its second retry');
+    timers.runNext();
+    await flushMicrotasks();
+    gates[1].resolve(null);
+    await flushMicrotasks();
+    recovery.onHydrationSettled(SESSION_ID, laneA);
+    assert.deepEqual(timers.delays(), [30], 'A advances to its third retry');
+    timers.runNext();
+    await flushMicrotasks();
+    assert.deepEqual(reloads, [SESSION_ID, SESSION_ID, SESSION_ID],
+      'precondition: A is executing its third delayed recovery');
+    assert.equal(timers.count, 0, 'A has no armed timer while the reload is in flight');
+
+    // The switch: B becomes the active lane while A's final reload is still
+    // pending.
+    active.id = 'session-b';
+    active.lane = laneB;
+
+    // B receives a completion during its initial timeline read.
+    recovery.onChatDone('session-b', laneB);
+    await flushMicrotasks();
+    assert.deepEqual(
+      reloads,
+      [SESSION_ID, SESSION_ID, SESSION_ID, 'session-b'],
+      'B must start its own chat:done recovery while A\'s reload is still in flight',
+    );
+
+    // B's reread fails once and the hydration settles with a skip: B must
+    // arm its OWN bounded chain from its own (fresh) budget.
+    gates[3].resolve(null);
+    await flushMicrotasks();
+    recovery.onHydrationSettled('session-b', laneB);
+    assert.deepEqual(timers.delays(), [10], 'B arms its own chain at the first delay');
+
+    // A's late reload settles: it must not disturb B's armed chain.
+    gates[2].resolve(null);
+    await flushMicrotasks();
+    recovery.onHydrationSettled(SESSION_ID, laneA);
+    assert.equal(timers.count, 1, 'B\'s armed chain survives A\'s late settlement');
+    assert.deepEqual(timers.delays(), [10], 'the surviving chain is B\'s');
+
+    // B's retry fires and heals the lane; no further timers remain.
+    timers.runNext();
+    await flushMicrotasks();
+    assert.deepEqual(reloads.filter(id => id === 'session-b').length, 2,
+      'B recovered through its own chat:done reload plus one delayed retry');
+    laneB.hydrated = true;
+    gates[4].resolve(null);
+    await flushMicrotasks();
+    recovery.onHydrationSettled('session-b', laneB);
+    assert.equal(timers.count, 0, 'a hydrated B stops its chain');
+    recovery.cancel();
+  });
+
   await test('CodexAcpView wires recovery into loadSession, guardedReload, chat:done, and unmount cleanup', () => {
     const viewSource = readFileSync(path.join(root, 'src', 'features', 'codex', 'CodexAcpView.jsx'), 'utf8');
     assert.ok(viewSource.includes('createNativeColdHydrationRecovery('), 'CodexAcpView constructs the recovery scheduler');

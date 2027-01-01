@@ -1486,9 +1486,10 @@ export async function resolveNativeHydrationSnapshot(lane, laneEpochAtReadStart,
  * retries on chat:done (a turn terminal is followed by a quiet window, so its
  * reload can accept an epoch-consistent snapshot). A REJECTED reload (e.g.
  * the superseding load_session from a chat:done trigger failing) settles
- * through the same bounded chain instead of being swallowed. Recovery reloads
- * never overlap each other; once lane.hydrated becomes true (or the lane is
- * no longer active/owned), all timers and chat:done triggers become no-ops.
+ * through the same bounded chain instead of being swallowed. A lane never
+ * overlaps ITS OWN recovery reloads; once lane.hydrated becomes true (or the
+ * lane is no longer active/owned), its timers and chat:done triggers become
+ * no-ops.
  * @param {(sessionId: string) => Promise<unknown>} reload - Guarded session reload (e.g. guardedReload).
  * @param {object} options - Ownership predicate and optional timer/delay overrides for tests.
  * @param {(sessionId: string, lane: object) => boolean} options.isActive - Whether lane is still the mounted active lane for sessionId.
@@ -1505,60 +1506,67 @@ export function createNativeColdHydrationRecovery(reload, {
   const scheduleTimer = setTimeoutOption || ((callback, ms) => setTimeout(callback, ms));
   const cancelTimer = clearTimeoutOption || (handle => clearTimeout(handle));
   const delays = Array.isArray(delaysMs) && delaysMs.length ? delaysMs : COLD_HYDRATION_RECOVERY_DELAYS_MS;
-  let timer = null;
-  // The (sessionId, lane) the currently armed delayed retry belongs to
-  // (round-16 review P2). The controller instance is shared across native
-  // lanes (CodexAcpView keeps one ref), so every reset path must confirm the
-  // caller owns the armed chain before clearing it — a hydrated background
-  // session's completion used to clear the active cold session's timer
-  // unconditionally and left the active session unable to send.
-  let armedOwner = null;
-  let generation = 0;
-  let nextDelayedStep = 0;
-  let inFlight = false;
+  // PR #940 round-31 review P2 (finding 5): the bounded-chain budget and the
+  // in-flight flag are PER LANE. The controller instance is shared across
+  // native lanes (CodexAcpView keeps one ref); the previous singleton
+  // {timer, armedOwner, generation, nextDelayedStep, inFlight} let session
+  // A's exhausted or pending recovery starve a freshly opened session B —
+  // B's chat:done trigger returned on the shared in-flight flag, B's settle
+  // found the shared step exhausted by A's chain, and with no further events
+  // lane.hydrated stayed false and sending stayed disabled. Each lane now
+  // owns its chain (its own step budget, timer, generation and in-flight
+  // flag), so one lane's recovery may run while another lane's reload is
+  // still pending; a lane never overlaps its own reloads. The map is
+  // view-scoped (cancel() runs at view unmount), so strong lane refs stay
+  // bounded by the component lifetime like the lanes map itself.
+  const laneChains = new Map();
 
-  const clearTimer = () => {
-    if (timer !== null) {
-      cancelTimer(timer);
-      timer = null;
+  const chainFor = (lane) => {
+    let chain = laneChains.get(lane);
+    if (!chain) {
+      chain = { step: 0, timer: null, generation: 0, inFlight: false };
+      laneChains.set(lane, chain);
     }
-    armedOwner = null;
+    return chain;
   };
 
-  const ownsChain = (sessionId, lane) => !!armedOwner
-    && armedOwner.sessionId === sessionId
-    && armedOwner.lane === lane;
+  const clearLaneTimer = (lane) => {
+    const chain = chainFor(lane);
+    if (chain.timer !== null) {
+      cancelTimer(chain.timer);
+      chain.timer = null;
+    }
+  };
 
   // Shared settle arm (bounded chain): called by onHydrationSettled and by a
   // rejected recovery reload — both are "settled but not hydrated" outcomes.
+  // Only the caller's OWN chain is touched: a settle from one lane must never
+  // wipe another lane's pending retry (round-16 review P2, now structural —
+  // per-lane state makes cross-lane interference impossible).
   const settleAndArm = (sessionId, lane) => {
+    const chain = chainFor(lane);
     if (lane.hydrated || !isActive(sessionId, lane)) {
-      // Ownership gate: only reset the chain this caller armed. A settle from
-      // another lane (e.g. a background session that just hydrated) must not
-      // wipe the armed owner's pending retry.
-      if (!armedOwner || ownsChain(sessionId, lane)) {
-        nextDelayedStep = 0;
-        generation += 1;
-        clearTimer();
-      }
+      chain.step = 0;
+      clearLaneTimer(lane);
       return;
     }
-    if (nextDelayedStep >= delays.length) {
-      clearTimer();
+    if (chain.step >= delays.length) {
+      clearLaneTimer(lane);
       return;
     }
-    armDelayed(sessionId, lane, nextDelayedStep);
+    armDelayed(sessionId, lane, chain.step);
   };
 
   const runReload = (sessionId, lane) => {
-    inFlight = true;
+    const chain = chainFor(lane);
+    chain.inFlight = true;
     let rejected = false;
     Promise.resolve()
       .then(() => reload(sessionId))
       .catch(() => { rejected = true; return null; })
       // .finally (not .then) keeps the base guarantee: inFlight resets on
       // every settled outcome, before the settle arm below runs.
-      .finally(() => { inFlight = false; })
+      .finally(() => { chain.inFlight = false; })
       .then(() => {
         // A rejected reload (PR #940 round-6 review P2: the second
         // load_session issued from a chat:done trigger while the initial
@@ -1575,19 +1583,18 @@ export function createNativeColdHydrationRecovery(reload, {
   };
 
   const armDelayed = (sessionId, lane, step) => {
-    clearTimer();
-    armedOwner = { sessionId, lane };
-    const token = ++generation;
-    timer = scheduleTimer(() => {
-      if (token !== generation) return;
-      timer = null;
-      armedOwner = null;
+    clearLaneTimer(lane);
+    const chain = chainFor(lane);
+    const token = ++chain.generation;
+    chain.timer = scheduleTimer(() => {
+      if (token !== chain.generation) return;
+      chain.timer = null;
       if (lane.hydrated || !isActive(sessionId, lane)) return;
-      if (inFlight) {
+      if (chain.inFlight) {
         armDelayed(sessionId, lane, step);
         return;
       }
-      nextDelayedStep = step + 1;
+      chain.step = step + 1;
       runReload(sessionId, lane);
     }, delays[step]);
   };
@@ -1600,29 +1607,33 @@ export function createNativeColdHydrationRecovery(reload, {
     },
     // Call on native chat:done after applyNativeChatEvent has processed it.
     onChatDone(sessionId, lane) {
+      const chain = chainFor(lane);
       if (lane.hydrated) {
-        // Owner-first (round-16 review P2): only the lane that armed the
-        // bounded chain may reset it. A hydrated BACKGROUND session's done
-        // event previously cleared the armed timer unconditionally, so a cold
-        // ACTIVE session waiting for its delayed retry lost the chain and
-        // could stay unable to send until some other trigger fired.
-        if (ownsChain(sessionId, lane)) {
-          nextDelayedStep = 0;
-          generation += 1;
-          clearTimer();
-        }
+        // Owner-first (round-16 review P2): a hydrated completion resets only
+        // its OWN chain — a hydrated BACKGROUND session's done event
+        // previously cleared the armed timer of the cold ACTIVE session
+        // unconditionally, leaving it unable to send until some other trigger
+        // fired.
+        chain.step = 0;
+        clearLaneTimer(lane);
         return;
       }
-      if (!isActive(sessionId, lane) || inFlight) return;
-      nextDelayedStep = 0;
-      generation += 1;
-      clearTimer();
+      // The in-flight gate is per lane (round-31 review P2): another lane's
+      // pending recovery reload must not suppress this lane's chat:done
+      // recovery.
+      if (!isActive(sessionId, lane) || chain.inFlight) return;
+      chain.step = 0;
+      clearLaneTimer(lane);
       runReload(sessionId, lane);
     },
     cancel() {
-      nextDelayedStep = 0;
-      generation += 1;
-      clearTimer();
+      for (const chain of laneChains.values()) {
+        chain.step = 0;
+        chain.generation += 1;
+        if (chain.timer === null) continue;
+        cancelTimer(chain.timer);
+        chain.timer = null;
+      }
     },
   };
 }
