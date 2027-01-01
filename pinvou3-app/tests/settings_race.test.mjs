@@ -1177,6 +1177,157 @@ this.result = {
   assert.equal(recoverFailedLive.floors, 0, 'live failed evidence grants no absence floor');
 });
 
+test('add-all loop: a settings_recovery_required refusal stops the batch and the unattempted rows stay distinct (round-33 P2)', async () => {
+  // Round-33 review (zhuowp P2): the loop used to continue after a
+  // settings_recovery_required refusal. That classification means the live
+  // settings.json is MISSING (an interrupted replacement whose backup
+  // restoration also failed): a later row whose save lands after the
+  // transient failure clears would recreate settings from defaults and
+  // increment the success count, while the notice still rendered the first
+  // row's restore-backup instruction — following it would discard the row
+  // that just succeeded. The batch must STOP on this classification and the
+  // notice must distinguish the rows that were never attempted; every
+  // ordinary refusal keeps the partial-success path. The dual-failure wire
+  // shape (the failed credential rollback riding a second leading tag,
+  // round-33 P2) must stop the batch on its leading recovery code too, and
+  // the batch reason must surface BOTH localized recovery steps.
+  const rowsStart = settingsViewSource.indexOf('async function saveBatchRows({');
+  assert.ok(rowsStart > 0, 'saveBatchRows must stay extractable');
+  const rowsReturnMarker = 'return { added, rowFailures, unattemptedRows };';
+  const rowsReturnAt = settingsViewSource.indexOf(rowsReturnMarker, rowsStart);
+  assert.ok(rowsReturnAt > rowsStart, 'the unattemptedRows aggregate must stay extractable');
+  const rowsSrc = settingsViewSource.slice(rowsStart, rowsReturnAt + rowsReturnMarker.length + '\n}'.length);
+  const tailStartMarker = 'const { added, rowFailures, unattemptedRows } = await saveBatchRows({';
+  const tailStart = settingsViewSource.indexOf(tailStartMarker, rowsReturnAt);
+  assert.ok(tailStart > rowsReturnAt, 'the batch tail must consume the unattemptedRows aggregate');
+  const endMarker = 'setEndpointPickerOpen(false);\n        } catch (e) {';
+  const end = settingsViewSource.indexOf(endMarker, tailStart);
+  assert.ok(end > tailStart, 'the batch tail must stay extractable');
+  const tailSrc = settingsViewSource.slice(tailStart, end + 'setEndpointPickerOpen(false);'.length);
+  const result = runWithPickerLogic(`
+${REGISTRY_SRC}
+${REFUSAL_LOGIC_SRC}
+const settingsCopy = {
+  addedCount: (n) => 'all-' + n,
+  addedCountPartial: (n, reason) => 'partial-' + n + ':' + reason,
+  addedCountPartialHeld: (n, held, reason) => 'held-' + n + '-' + held + ':' + reason,
+  addedCountReloadFailed: (n, reason) => 'reloadfailed-' + n + ':' + reason,
+  modelsListRefreshDegraded: 'list-degraded',
+  saveModelUnknownError: 'save-unknown',
+  modelSaveRefusals: {
+    settings_recovery_required: 'file-recovery-step',
+    credential_recovery_failed: 'credential-recovery-step',
+  },
+};
+const saveBatchRowsSrc = ${JSON.stringify(rowsSrc)};
+const tailSrc = ${JSON.stringify(tailSrc)};
+const RECOVERY_ERROR = 'save_model: [refusal:settings_recovery_required] the settings file could not be replaced safely';
+const DUAL_ERROR = 'save_model: [refusal:settings_recovery_required] [refusal:credential_recovery_failed] save settings failed: boom; credential recovery failed: keyring down';
+function runBatch(mode) {
+  const calls = { saves: [], addResults: [], pickerCloses: 0, floors: 0 };
+  const registry = makeRegistry();
+  const args = {
+    addable: [
+      { id: 'a', model: 'alpha', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
+      { id: 'b', model: 'beta', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
+      { id: 'c', model: 'gamma', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' },
+    ],
+    confirmBaseUrl: 'http://127.0.0.1:8000/v1',
+    confirmPreset: 'local_vllm',
+    endpointMode: '',
+    vendor: '',
+    inFlightModelCreates: registry,
+    endpointGenuineSavedKeys: new Set(),
+    pendingSavedKeys: new Set(),
+    registerInFlightKeys: (keys) => { for (const k of keys) registry.add(k); },
+    batchBookings: [],
+    onSave: async (payload) => {
+      calls.saves.push(payload.model);
+      if (mode === 'recoveryOnBeta' && payload.model === 'beta') throw new Error(RECOVERY_ERROR);
+      if (mode === 'recoveryOnAlpha' && payload.model === 'alpha') throw new Error(RECOVERY_ERROR);
+      if (mode === 'dualOnBeta' && payload.model === 'beta') throw new Error(DUAL_ERROR);
+      if (mode === 'failBeta' && payload.model === 'beta') throw new Error('occupied identity refusal');
+      return { refresh: 'deferred' };
+    },
+    buildEndpointModelPayload: (row) => ({ id: row.id, model: row.model, base_url: row.base_url, preset: row.preset }),
+    batchReloadAvailable: false,
+    bridge: { models: {} },
+    bookSaveOutcome: () => {},
+    readPublishedEvidence: () => null,
+    readModelsReadGeneration: () => null,
+    closing: { seq: 0, gen: 0 },
+    grantBatchClosingFloor: () => { calls.floors += 1; },
+    settingsCopy,
+    setEndpointAddResult: (r) => calls.addResults.push(r),
+    setEndpointPickerOpen: (open) => { if (open === false) calls.pickerCloses += 1; },
+  };
+  const saveBatchRows = new Function('return ' + saveBatchRowsSrc + ';')();
+  const TAIL_PARAMS = [
+    'saveBatchRows', 'addable', 'confirmBaseUrl', 'confirmPreset', 'endpointMode', 'vendor',
+    'inFlightModelCreates', 'endpointGenuineSavedKeys', 'pendingSavedKeys',
+    'registerInFlightKeys', 'batchBookings', 'onSave', 'buildEndpointModelPayload',
+    'batchReloadAvailable', 'bridge', 'bookSaveOutcome', 'readPublishedEvidence',
+    'readModelsReadGeneration', 'closing', 'grantBatchClosingFloor', 'settingsCopy',
+    'setEndpointAddResult', 'setEndpointPickerOpen', 'saveFailureBody',
+  ];
+  const loopFn = new Function(TAIL_PARAMS.join(','), 'return (async () => {\\n' + tailSrc + '\\n})();');
+  return loopFn(...TAIL_PARAMS.map((name) => (name === 'saveBatchRows' ? saveBatchRows
+    : name === 'saveFailureBody' ? saveFailureBody : args[name]))).then(() => calls);
+}
+this.result = {
+  recoveryOnBeta: runBatch('recoveryOnBeta'),
+  recoveryOnAlpha: runBatch('recoveryOnAlpha'),
+  dualOnBeta: runBatch('dualOnBeta'),
+  ordinaryControl: runBatch('failBeta'),
+};
+`);
+  const stopped = await result.recoveryOnBeta;
+  assert.deepEqual(
+    [...stopped.saves],
+    ['alpha', 'beta'],
+    'the recovery-required refusal stops the batch: gamma is never attempted — a successful gamma could recreate settings.json from defaults while the notice still tells the user to restore the backup over it',
+  );
+  assert.equal(
+    stopped.addResults[0].text,
+    'held-1-1:file-recovery-step',
+    'the notice must come from the held-rows template: the unattempted count is distinct from the refused rows',
+  );
+  assert.equal(stopped.pickerCloses, 0, 'the picker stays open on the held path');
+  const stoppedFirst = await result.recoveryOnAlpha;
+  assert.deepEqual(
+    [...stoppedFirst.saves],
+    ['alpha'],
+    'a first-row recovery refusal lands zero rows and stops before beta',
+  );
+  assert.equal(
+    stoppedFirst.addResults[0].text,
+    'held-0-2:file-recovery-step',
+    'both remaining rows are reported as not attempted when the first row already hit the recovery refusal',
+  );
+  const dual = await result.dualOnBeta;
+  assert.deepEqual(
+    [...dual.saves],
+    ['alpha', 'beta'],
+    'the dual-failure message stops the batch on its leading recovery code too',
+  );
+  assert.equal(
+    dual.addResults[0].text,
+    'held-1-1:file-recovery-step credential-recovery-step',
+    'the batch reason must surface BOTH localized recovery steps (file + credential), not drop the store-desync warning behind the file advice',
+  );
+  const ordinary = await result.ordinaryControl;
+  assert.deepEqual(
+    [...ordinary.saves],
+    ['alpha', 'beta', 'gamma'],
+    'control: an ordinary refusal must NOT stop the batch (the partial-success path is preserved)',
+  );
+  assert.equal(
+    ordinary.addResults[0].text,
+    'partial-2:occupied identity refusal',
+    'control: the ordinary partial template stays on the plain refusal path (no held rows were involved)',
+  );
+});
+
 test('add-all planner: committedExact joins the snapshot, so a committedExact-only hit is not advertised addable (round-5)', () => {
   // The confirm dialog's count is built from the batchSavedKeys snapshot;
   // the committedExact join (the exact-channel companion of `committed`) is
@@ -1963,6 +2114,103 @@ this.result = {
   assert.equal(result.bodyFallbackEmpty, 'refresh-degraded', 'the body twin accepts a context-specific fallback for empty rejections');
   assert.equal(result.bodyFallbackClassified, '已存在副本', 'a classified refusal outranks the body fallback');
   assert.equal(result.bodyFallbackRaw, 'raw detail', 'raw detail still renders (prefix-stripped) ahead of the fallback');
+});
+
+test('save refusal helpers: consecutive leading tokens compose BOTH localized recovery steps (round-33 P2)', () => {
+  // Round-33 review (zhuowp P2): the interrupted-replacement failure can
+  // co-occur with a FAILED credential rollback, and the wire then carries
+  // TWO leading refusal tags (settings_recovery_required primary,
+  // credential_recovery_failed secondary). The old parser classified only
+  // the first token, so the renderer twins dropped the store-desync warning
+  // behind the localized file advice — the independent credential store can
+  // stay at the rejected new value. Both conditions must reach the UI and
+  // BOTH localized recovery steps must render (editor banner and batch
+  // reason twin).
+  const result = runWithPickerLogic(`
+${REFUSAL_LOGIC_SRC}
+const copy = {
+  imageCapabilitySaveFailed: (m) => 'wrapped:' + m,
+  modelSaveRefusals: {
+    duplicate_identity: '已存在副本',
+    settings_recovery_required: 'file-step',
+    credential_recovery_failed: 'store-step',
+  },
+  saveModelUnknownError: 'floored',
+};
+const DUAL = 'save_model: [refusal:settings_recovery_required] [refusal:credential_recovery_failed] save settings failed: boom; credential recovery failed: keyring down';
+this.result = {
+  dualParsed: parseSaveRefusal(DUAL),
+  dualBanner: saveFailureText(copy, DUAL),
+  dualBody: saveFailureBody(copy, DUAL),
+  dualNoCommandPrefix: saveFailureText(copy, '[refusal:settings_recovery_required] [refusal:credential_recovery_failed] save settings failed: boom'),
+  dualUnknownTail: saveFailureText(copy, 'save_model: [refusal:settings_recovery_required] [refusal:future_code] raw detail'),
+  unknownThenKnown: saveFailureText(copy, '[refusal:future_code] [refusal:settings_recovery_required] raw detail'),
+  singleUnchanged: saveFailureText(copy, 'save_model: [refusal:settings_recovery_required] file needs recovery'),
+  singleBodyUnchanged: saveFailureBody(copy, 'save_model: [refusal:settings_recovery_required] file needs recovery'),
+  duplicateTags: saveFailureText(copy, '[refusal:settings_recovery_required] [refusal:settings_recovery_required] detail'),
+  malformedFirst: saveFailureText(copy, '[refusal:[REDACTED]] [refusal:settings_recovery_required] detail'),
+};
+`);
+  assert.deepEqual(
+    [...result.dualParsed.codes],
+    ['settings_recovery_required', 'credential_recovery_failed'],
+    'every consecutive leading valid code must be collected so the UI can carry both conditions',
+  );
+  assert.equal(
+    result.dualParsed.code,
+    'settings_recovery_required',
+    'the FIRST tag still wins the single code slot (first-token-wins unchanged)',
+  );
+  assert.equal(
+    result.dualParsed.message,
+    'save settings failed: boom; credential recovery failed: keyring down',
+    'all leading tokens are stripped from the message with no residue',
+  );
+  assert.equal(
+    result.dualBanner,
+    'file-step store-step',
+    'the editor banner must render BOTH localized recovery steps, not drop the store-desync warning behind the file advice',
+  );
+  assert.equal(
+    result.dualBody,
+    'file-step store-step',
+    'the batch reason twin must render BOTH localized recovery steps',
+  );
+  assert.equal(
+    result.dualNoCommandPrefix,
+    'file-step store-step',
+    'the composed join works with or without the leading save_model: prefix',
+  );
+  assert.equal(
+    result.dualUnknownTail,
+    'file-step',
+    'an unlocalized trailing code stops the composed run — an unknown future code never masks a classified step',
+  );
+  assert.equal(
+    result.unknownThenKnown,
+    'wrapped:raw detail',
+    'an unknown FIRST code keeps first-token-wins: the known second tag must not reclassify',
+  );
+  assert.equal(
+    result.singleUnchanged,
+    'file-step',
+    'single-code banner behavior is unchanged (one step, no separator)',
+  );
+  assert.equal(
+    result.singleBodyUnchanged,
+    'file-step',
+    'single-code body behavior is unchanged',
+  );
+  assert.equal(
+    result.duplicateTags,
+    'file-step',
+    'a doubled identical tag renders the step once',
+  );
+  assert.equal(
+    result.malformedFirst,
+    'wrapped:detail',
+    'a malformed first token poisons classification — the later known tag must not classify (first-token-wins)',
+  );
 });
 
 test('empty/null rejections render one clean localized floor through the shipped setter normalization and banner renderer', () => {

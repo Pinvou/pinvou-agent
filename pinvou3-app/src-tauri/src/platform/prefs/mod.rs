@@ -131,7 +131,11 @@ pub enum SettingsRefusal {
     /// the backup copy instead of retrying (round-1014 review P2). This code
     /// also wins over [`SettingsRefusal::CredentialRecoveryFailed`] on the
     /// save-failure arm: the credential mismatch warning must not mask the
-    /// file-recovery guidance (the credential clause stays in the message).
+    /// file-recovery guidance (round-1014 review P2, round two: the failed
+    /// rollback additionally rides `TransactionError::secondary_refusal` as
+    /// `CredentialRecoveryFailed`, so the command layer emits a second
+    /// leading refusal tag and the UI renders both localized recovery steps;
+    /// the credential clause also stays in the message for logs and the CLI).
     SettingsRecoveryRequired,
     /// The save was refused and restoring or deleting the previously stored
     /// credential (the commit-failure rollback) also failed. Settings and
@@ -210,10 +214,21 @@ impl SettingsRefusal {
 /// `SettingsWriteFailed` and carries the `; credential recovery failed: ...`
 /// clause). Closure-level classifications never appear here; the GUI command
 /// layer classifies its closure arms through its own side-channel.
+///
+/// `secondary_refusal` (round-1014 review P2, round two) carries a SECOND
+/// independent refusal condition on the same failed transaction: the
+/// interrupted-replacement arm can co-occur with a failed credential
+/// rollback, and restoring the old file still leaves the independent store
+/// at the rejected new value. `refusal` keeps the FIRST (file-recovery)
+/// classification — first-token-wins on the wire — while the failed rollback
+/// rides here as `CredentialRecoveryFailed`; the GUI command layer emits both
+/// leading `[refusal:...]` tags so the UI can render both localized recovery
+/// steps. `None` on every other arm.
 #[derive(Debug, Clone)]
 pub struct TransactionError {
     pub message: String,
     pub refusal: Option<SettingsRefusal>,
+    pub secondary_refusal: Option<SettingsRefusal>,
 }
 
 /// 密封的凭据状态机字段访问:`SavedModel` 与 `SearchCredential` 的凭据字段
@@ -2844,6 +2859,7 @@ impl UserPrefs {
         let _file_lock = lock_settings_file().map_err(|error| TransactionError {
             message: format!("acquire settings lock failed: {error}"),
             refusal: Some(SettingsRefusal::SettingsWriteFailed),
+            secondary_refusal: None,
         })?;
         let (mut prefs, migration, read_degraded, quarantined) =
             Self::load_unlocked_with_migration(false, true);
@@ -2855,6 +2871,7 @@ impl UserPrefs {
             return Err(TransactionError {
                 message: CREDENTIAL_STORE_UNAVAILABLE_ERROR.to_string(),
                 refusal: Some(migration_failure_refusal(migration.first_error_kind)),
+                secondary_refusal: None,
             });
         }
         // 读取降级闸门（review P2）：文件存在但读不出/不可解析 ≠ 首次运行的
@@ -2883,6 +2900,7 @@ impl UserPrefs {
                     QuarantineDisposition::Displaced(_) => SettingsRefusal::SettingsReadQuarantined,
                     _ => SettingsRefusal::SettingsReadDegraded,
                 }),
+                secondary_refusal: None,
             });
         }
         if let Err(error) = mutate(&mut prefs) {
@@ -2899,10 +2917,12 @@ impl UserPrefs {
                 Ok(()) => TransactionError {
                     message: error,
                     refusal: None,
+                    secondary_refusal: None,
                 },
                 Err(recovery_error) => TransactionError {
                     message: format!("{error:#}; credential recovery failed: {recovery_error}"),
                     refusal: Some(SettingsRefusal::CredentialRecoveryFailed),
+                    secondary_refusal: None,
                 },
             });
         }
@@ -2940,6 +2960,7 @@ impl UserPrefs {
                          those candidates; restore the backup first"
                     ),
                     refusal: Some(SettingsRefusal::SettingsRecoveryRequired),
+                    secondary_refusal: None,
                 },
                 (true, Err(recovery_error)) => TransactionError {
                     message: format!(
@@ -2949,16 +2970,27 @@ impl UserPrefs {
                          failed: {recovery_error}"
                     ),
                     refusal: Some(SettingsRefusal::SettingsRecoveryRequired),
+                    // Round-1014 review P2 (round two): the failed rollback is a
+                    // SECOND independent condition, not a competing
+                    // classification — restoring the old file still leaves the
+                    // independent store at the rejected new value. It rides the
+                    // secondary code so the command layer emits a second leading
+                    // refusal tag and the UI renders both localized recovery
+                    // steps, instead of the localized file advice silently
+                    // dropping the store-desync warning.
+                    secondary_refusal: Some(SettingsRefusal::CredentialRecoveryFailed),
                 },
                 (false, Ok(())) => TransactionError {
                     message: format!("save settings failed: {error:#}"),
                     refusal: Some(SettingsRefusal::SettingsWriteFailed),
+                    secondary_refusal: None,
                 },
                 (false, Err(recovery_error)) => TransactionError {
                     message: format!(
                         "save settings failed: {error:#}; credential recovery failed: {recovery_error}"
                     ),
                     refusal: Some(SettingsRefusal::CredentialRecoveryFailed),
+                    secondary_refusal: None,
                 },
             });
         }
@@ -5605,6 +5637,11 @@ mod tests {
                 error.message
             );
             assert_eq!(error.refusal, Some(SettingsRefusal::SettingsWriteFailed));
+            assert!(
+                error.secondary_refusal.is_none(),
+                "the lock-failure arm has no second condition: {:?}",
+                error.secondary_refusal
+            );
         });
     }
 
@@ -5630,6 +5667,11 @@ mod tests {
                 Some(SettingsRefusal::CredentialRecoveryFailed),
                 "a mutate-error rollback failure must carry credential_recovery_failed"
             );
+            assert!(
+                mutate_error.secondary_refusal.is_none(),
+                "the mutate-error arm has no second condition: {:?}",
+                mutate_error.secondary_refusal
+            );
             assert!(mutate_error.message.contains("occupied destination"));
             assert!(
                 mutate_error
@@ -5652,6 +5694,11 @@ mod tests {
                 save_error.refusal,
                 Some(SettingsRefusal::CredentialRecoveryFailed),
                 "recovery failure must override settings_write_failed"
+            );
+            assert!(
+                save_error.secondary_refusal.is_none(),
+                "the generic-write arm has no second condition: {:?}",
+                save_error.secondary_refusal
             );
             assert!(save_error.message.contains("save settings failed"));
             assert!(
@@ -5737,11 +5784,21 @@ mod tests {
                  the write failed: {}",
                 error.message
             );
+            assert!(
+                error.secondary_refusal.is_none(),
+                "a successful rollback carries no secondary code: {:?}",
+                error.secondary_refusal
+            );
 
             // The file-recovery code also wins when the credential rollback
             // fails on top of it: the credential mismatch warning must not
             // mask the recovery guidance (the clause stays in the message and
-            // the logs).
+            // the logs). Round-33 review P2 (round two): the failed rollback
+            // must ALSO ride the secondary code (`secondary_refusal`) so the
+            // command layer emits a second leading refusal tag and the UI can
+            // render BOTH localized recovery steps — restoring the old file
+            // can still leave the independent store at the rejected new
+            // value, and the localized file advice alone drops that warning.
             let combined = {
                 let _fault = fail_settings_saves_recovery_required_for_test();
                 UserPrefs::update_transaction_with_recovery_classified(
@@ -5757,6 +5814,14 @@ mod tests {
                 "file-recovery guidance must not be masked by the credential rollback \
                  failure: {:?}",
                 combined.refusal
+            );
+            assert_eq!(
+                combined.secondary_refusal,
+                Some(SettingsRefusal::CredentialRecoveryFailed),
+                "the failed rollback must ride the SECONDARY code so the UI can render \
+                 both localized recovery steps instead of dropping the store-desync \
+                 warning: {:?}",
+                combined.secondary_refusal
             );
             assert!(
                 combined

@@ -3057,14 +3057,24 @@ fn keyless_add_to_an_occupied_identity_is_refused() {
 /// or a duplicated token after the first one (the historical doubling bug sat
 /// after the token), so each arm also asserts the single-wrap shape.
 fn assert_single_refusal_wrap(error: &str) {
+    assert_refusal_token_wraps(error, 1);
+}
+
+/// Round-33 review P2 (round two): the dual recovery failure legitimately
+/// carries TWO leading tokens (the file-recovery classification plus the
+/// failed credential rollback), so the shape assertion is parameterized over
+/// the token count; every pin still rejects a degraded post-token shape
+/// (doubled `save_model: ` prefixes, an uncloseable leading token, or a
+/// residual command prefix behind the tokens).
+fn assert_refusal_token_wraps(error: &str, expected_tokens: usize) {
     assert!(
         !error.contains("save_model: save_model"),
         "exactly one save_model prefix may ride a command error: {error}"
     );
     assert_eq!(
         error.matches("[refusal:").count(),
-        1,
-        "exactly one refusal token may ride a command error: {error}"
+        expected_tokens,
+        "exactly {expected_tokens} refusal token(s) may ride this command error: {error}"
     );
     let after_command = error
         .trim_start()
@@ -4091,6 +4101,58 @@ fn settings_recovery_required_save_failure_carries_its_token() {
         assert!(
             !error.contains("settings_write_failed"),
             "the generic write-failed code must not ride alongside the recovery code: {error}"
+        );
+    });
+}
+
+/// Round-33 review P2 (round two): the interrupted-replacement save failure
+/// (`settings_recovery_required`) plus a FAILED credential rollback must
+/// carry BOTH codes on the wire — the leading `settings_recovery_required`
+/// tag stays primary and the failed rollback rides a second leading
+/// `credential_recovery_failed` tag (`TransactionError::secondary_refusal`)
+/// — so the UI can render both localized recovery steps instead of dropping
+/// the store-desync warning behind the file advice (restoring the old file
+/// can still leave the independent store at the rejected new value). The raw
+/// clause stays in the message for logs and the CLI. Valve-driven (every
+/// platform); the restore failure rides the gated guard-read double (the
+/// peer-check arm of the restore hook).
+#[test]
+fn dual_recovery_failure_carries_both_refusal_tokens() {
+    crate::platform::test_support::with_temp_home("save-dual-recovery-refusal", || {
+        seed_model_deletion_prefs(&[model_deletion_test_model("m-r", true)]);
+        let store = GuardReadFailsAfterSet::gating_after(1);
+        store.seed("pinvou3-model-api-key:model:m-r", "sk-old");
+
+        let mut model = model_deletion_test_model("m-r", true);
+        model.api_key = "sk-new".to_string();
+        let error = {
+            let _fault = crate::platform::prefs::fail_settings_saves_recovery_required_for_test();
+            super::settings::save_model_inner(model, None, &store)
+                .expect_err("the dual recovery failure must refuse the save")
+        };
+
+        assert!(
+            error.starts_with(
+                "save_model: [refusal:settings_recovery_required] \
+                 [refusal:credential_recovery_failed] ",
+            ),
+            "the dual failure must lead with BOTH refusal tags — the file-recovery \
+             primary and the failed-rollback secondary — so the UI can render both \
+             localized recovery steps: {error}"
+        );
+        assert_refusal_token_wraps(&error, 2);
+        assert!(error.contains("save settings failed"), "{error}");
+        assert!(
+            error.contains("credential recovery failed"),
+            "the rollback clause stays in the message for logs and the CLI: {error}"
+        );
+        assert!(
+            error.contains("injected get failure"),
+            "the rollback clause must name the backend failure: {error}"
+        );
+        assert!(
+            !error.contains("settings_write_failed"),
+            "the generic write-failed code must not ride alongside: {error}"
         );
     });
 }

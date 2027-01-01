@@ -741,6 +741,32 @@ fn with_refusal_tag(message: String, refusal: Option<SettingsRefusal>) -> String
         None => message,
     }
 }
+
+/// [`with_refusal_tag`] for the (currently at most two) leading tags a
+/// single command error can carry (round-1014 review P2, round two): the
+/// interrupted-replacement classification (primary) can co-occur with a
+/// failed credential rollback (`TransactionError::secondary_refusal`), and
+/// the UI must receive BOTH codes to render both localized recovery steps.
+/// Tokens are prepended in order so the primary tag leads (the frontend
+/// parser's first-token-wins keeps the primary classification while the
+/// composed join renders every classified step); a duplicated code is
+/// emitted once — consecutive identical tags carry no extra information and
+/// would render the same step twice.
+fn with_refusal_tags(message: String, refusals: [Option<SettingsRefusal>; 2]) -> String {
+    // Prepend in REVERSE so the FIRST entry ends up leading: each prepend
+    // sits before everything already emitted, so iterating front-to-back
+    // would put the secondary tag first (caught red by the dual e2e pin).
+    let mut tagged = message;
+    let mut emitted: Option<SettingsRefusal> = None;
+    for code in refusals.into_iter().flatten().rev() {
+        if emitted == Some(code) {
+            continue;
+        }
+        tagged = format!("[refusal:{}] {tagged}", code.as_str());
+        emitted = Some(code);
+    }
+    tagged
+}
 /// Testable core of [`save_model`]: the engine-pool notification stays with
 /// the command, mirroring [`delete_model_inner`].
 pub(super) fn save_model_inner(
@@ -997,19 +1023,26 @@ pub(super) fn save_model_inner(
     // round-1014 review P2) arrives through `error.refusal` on the same
     // channel and needs no special casing here: no closure-side code can
     // co-occur with it (the closure already succeeded), and the recovery
-    // guidance must not be masked. The code rides the command
-    // error as a `[refusal:<code>]` token the frontend maps to localized copy.
-    // The English sentence after it is unchanged (logs and the CLI-facing
-    // prefs paths never see the token — only this GUI command layer emits it).
-    // The degraded-read gate returns before the closure runs, so the closure
-    // cell and the gate code are normally mutually exclusive; the explicit
-    // recovery-failed priority is the one deliberate override.
+    // guidance must not be masked. Round-1014 review P2 (round two): that arm
+    // can additionally carry a FAILED credential rollback on
+    // `error.secondary_refusal` — restoring the old file still leaves the
+    // independent store at the rejected new value — so BOTH codes ride the
+    // command error as consecutive leading `[refusal:<code>]` tokens and the
+    // frontend renders both localized recovery steps. The English sentence
+    // after them is unchanged (logs and the CLI-facing prefs paths never see
+    // the tokens — only this GUI command layer emits them). The degraded-read
+    // gate returns before the closure runs, so the closure cell and the gate
+    // code are normally mutually exclusive; the explicit recovery-failed
+    // priority is the one deliberate override.
     if let Err(error) = transaction {
-        let code = match error.refusal {
+        let primary = match error.refusal {
             Some(SettingsRefusal::CredentialRecoveryFailed) => error.refusal,
             _ => refusal.get().or(error.refusal),
         };
-        let sanitized = sanitize_command_error("save_model", with_refusal_tag(error.message, code));
+        let sanitized = sanitize_command_error(
+            "save_model",
+            with_refusal_tags(error.message, [primary, error.secondary_refusal]),
+        );
         // Keep the full failure (token + redacted English sentence, including
         // any appended `; credential recovery failed: ...` clause) in the log.
         // The rollback failure is also surfaced through the dedicated
