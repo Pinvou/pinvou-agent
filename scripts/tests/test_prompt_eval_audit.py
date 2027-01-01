@@ -450,6 +450,32 @@ class ReceiptReadNamingTests(unittest.TestCase):
                              {"input_tokens": 10, "output_tokens": 4,
                               "cache_hit_tokens": 3, "cache_miss_tokens": 0})
 
+    def test_invalid_model_request_entries_are_noted_not_silent(self):
+        # round-r8 P3: audit filtered non-dict entries from the emitted
+        # evidence column silently — the output model_requests no longer
+        # equals the receipt's without a trace. One aggregate stderr note
+        # per row names file:line and the count (the suite's loud
+        # {path}:{n}: convention); the column stays the filtered list.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = dict(self._receipt_row(), scenario="consult", turn=0,
+                       checks={"completed": False, "turn_trace_available": False,
+                               "no_tools": True, "answered": False, "no_files": True},
+                       model_requests=[{"input_tokens": 10}, "junk", 42, None],
+                       usage=None)
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}),
+                                                encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                audit.audit(root)
+            emitted = json.loads(out.getvalue().strip())
+            self.assertEqual(emitted["model_requests"], [{"input_tokens": 10}],
+                             "the column must stay the filtered dict entries")
+            self.assertIn(
+                f"audit-prompt-eval: {root / 'results.jsonl'}:1: "
+                f"ignored 3 invalid model_request entry(s)", err.getvalue())
+
     def test_model_id_absent_from_manifest_names_receipt_file(self):
         # round-8 评审 minor：model_id 不在 manifest 时 models.index 裸
         # ValueError（'ghost' is not in list）不带路径，多目录审计无从定位。

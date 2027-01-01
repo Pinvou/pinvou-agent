@@ -597,7 +597,16 @@ def audit(directory, unsandboxed_verifier=False):
         model_requests = receipt_field(row, "model_requests", receipt_file, number)
         if model_requests is not None and not isinstance(model_requests, list):
             raise ValueError(f"{receipt_file}:{number}: receipt row model_requests must be a list")
-        clean_requests = [r for r in (model_requests or []) if isinstance(r, dict)]
+        raw_requests = model_requests or []
+        clean_requests = [r for r in raw_requests if isinstance(r, dict)]
+        dropped_requests = len(raw_requests) - len(clean_requests)
+        if dropped_requests:
+            # Loud rewrite (round-r8 review P3, matching the suite's
+            # {path}:{n}: named convention): the emitted evidence column no
+            # longer equals the receipt's list, so the filtering is announced
+            # per row instead of silently rewriting the receipt.
+            print(f"audit-prompt-eval: {receipt_file}:{number}: ignored "
+                  f"{dropped_requests} invalid model_request entry(s)", file=sys.stderr)
         row["model_requests"] = clean_requests
         if row["usage_partial"] and clean_requests:
             sums = {field: _sum_finite_metric(clean_requests, field)
