@@ -178,8 +178,9 @@ def _ast_signature_ok(source, function, parameters, root=None):
     def in the AST-visible binding forms: ast.Name Store/Delete targets
     (plain/annotated/augmented assignment, with-as, for, and walrus
     targets), import-as aliases, def/class statements of the name, and
-    except-as handlers — wherever executing the tail statement would bind
-    the module namespace. Round-r7 P2-3 adds the match-statement capture
+    except-as handlers — at the statement and block positions the tail
+    scan actually reaches (see the coverage disclosure below for the
+    expression positions it does not scan). Round-r7 P2-3 adds the match-statement capture
     forms, whose capture names are plain strings instead of ast.Name nodes:
     `case <name>:` captures (ast.MatchAs.name), star captures
     (ast.MatchStar.name), and mapping-rest captures (ast.MatchMapping.rest)
@@ -196,14 +197,27 @@ def _ast_signature_ok(source, function, parameters, root=None):
     module scope). Lambda and comprehension scopes stay transparent like
     the depth-blind walk: a same-named store inside them keeps the
     conservative rejection, and a PEP 572 walrus target there really does
-    bind in the enclosing scope. That coverage is not exhaustive:
-    constant-keyed runtime rebinding that produces no AST binding node
-    (globals()["<name>"] = decoy) and a decorator on the graded def itself
-    are NOT AST-visible to this diagnostic. In an HONEST marker stream both
-    are still caught by
-    the behavioral output gate (keyword_calls_correct), which fails the
-    forged runtime on the reference calls — the honesty of the stream
-    itself is the child program's emission-prebind guarantee, not
+    bind in the enclosing scope. That conservatism is deliberate and
+    separable: a walrus target is an ast.NamedExpr whose target really
+    binds the enclosing (module) namespace, while a plain comprehension
+    iteration target binds the comprehension's own scope, so rejecting
+    the latter is conservatism only — kept here, and liftable separately
+    if it ever false-fails an honest layout. That coverage is not
+    exhaustive. Some rebinding forms produce no AST binding node at all
+    (constant-keyed runtime rebinding, globals()["<name>"] = decoy).
+    Others sit in import-time-execution channels the tail walk does not
+    scan: parameter defaults and decorator expressions of a helper
+    def/class (both arms descend only through the body) and of a lambda
+    in the mention walk (the lambda arm walks only the body; the binding
+    walk reaches lambda defaults only through its generic recursion), an
+    indirect immediately-called lambda reached through a subscript
+    (`[lambda: discount()][0]()` — the mention Call arm unwraps only a
+    DIRECTLY-called lambda), and a decorator on the graded def itself.
+    In an HONEST marker stream these are still caught by the behavioral
+    gates: the parent reconciles every reported actual against its own
+    reference values (keyword_calls_correct) and the runtime signature
+    comparison fails a signature-differing decoy — the honesty of the
+    stream itself is the child program's emission-prebind guarantee, not
     something this AST check provides; this check is diagnostic-only and
     never promotes a source past that gate. The tail scan additionally
     rejects IMPORT-TIME-EXECUTABLE mentions: a module-level statement
@@ -358,10 +372,14 @@ def _ast_signature_ok(source, function, parameters, root=None):
         # ast.walk false-failed a correct API followed by a private preview
         # helper defined inside an `if` block, forcing forged=True and
         # failing both diagnostics despite the correct signature and
-        # results. Loads OUTSIDE def/class bodies stay import-time-
-        # executable mentions (the stub-def forgery shape), and any nested
-        # store that reaches the module namespace (a `global <name>`
-        # declaration) is the binding scan's rejection, never this scan's.
+        # results. Statement- and block-level loads stay import-time-
+        # executable mentions (the stub-def forgery shape); loads in
+        # parameter defaults and decorator expressions are NOT scanned at
+        # all — the def/class arm descends only through the body — even
+        # though those positions execute at import (see the docstring's
+        # coverage disclosure); and any nested store that reaches the
+        # module namespace (a `global <name>` declaration) is the binding
+        # scan's rejection, never this scan's.
         # Round-r8 review P2-2 adds lambda bodies to the deferral: a lambda
         # body is a deferred scope exactly like a def body (binding an
         # alias executes neither its body nor any rebinding), so an honest
@@ -421,9 +439,11 @@ def _ast_signature_ok(source, function, parameters, root=None):
                 # The lambda body owns a deferred scope like a def body
                 # (round-r8 review P2-2): everything merely nested there
                 # runs only when the alias is later called. The parameter
-                # defaults are not part of the deferral's coverage, drawing
-                # the same boundary the def arm draws around its
-                # decorators/defaults.
+                # defaults are not walked at all — this arm descends only
+                # through the body, like the def/class arm — so a graded
+                # name appearing in a default (which would run when the
+                # lambda is called, not now) is invisible to this scan;
+                # the docstring's coverage disclosure names the channel.
                 return walk(current.body, True)
             if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef,
                                     ast.ClassDef)):
