@@ -145,6 +145,7 @@ function isProtectedScheduledBuffer(id, buf) { return pinvouSharedtauriSessions(
       delete turnUsageDirty[id];
       delete state.compactingSessions[id];
       delete state.compactionStarts[id];
+      if (state.sessionTerminalFenceSeq) state.sessionTerminalFenceSeq.delete(String(id));
       // personaPlaceholderTitles is lightweight session metadata (the marker
       // for placeholder titles that auto-rename may override); rehydration
       // never restores it, so capacity eviction must keep it and only real
@@ -179,6 +180,7 @@ function touchSessionBuffer(id, buf, scheduled) { return pinvouSharedtauriSessio
       delete turnUsageDirty[id];
       delete state.compactingSessions[id];
       delete state.compactionStarts[id];
+      if (state.sessionTerminalFenceSeq) state.sessionTerminalFenceSeq.delete(String(id));
       // personaPlaceholderTitles survives capacity eviction (see the comment
       // at the scheduled eviction site); only purgeSessionBuffer (real
       // deletion) cleans it.

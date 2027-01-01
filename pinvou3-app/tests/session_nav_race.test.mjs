@@ -381,6 +381,55 @@ test('desktop chat:done racing the timeline fetch stops the stale wait from bein
     'the stale wait reconstruction is not published after the newer terminal');
 });
 
+test('desktop buffer capacity eviction cleans the session-terminal fence entry', () => {
+  // Both capacity-eviction loops (scheduled LRU, all-session LRU) delete the
+  // buffer and its per-session side tables; they used to skip
+  // state.sessionTerminalFenceSeq, so a fence entry outlived its buffer for
+  // the app lifetime while purgeSessionBuffer (real deletion) cleaned it.
+  // The stale entry is unobservable today (session ids are never reused) but
+  // the asymmetry leaks the map; eviction hygiene matches the purge sweep.
+  const seeded = () => {
+    const rt = loadSessionsFeature();
+    rt.state.sessionTerminalFenceSeq = new Map();
+    // The eviction loops clear these side tables; the base harness state
+    // omits them (no other pin reaches an eviction loop).
+    rt.state.compactingSessions = {};
+    rt.state.compactionStarts = {};
+    return rt;
+  };
+
+  // Scheduled LRU: pruneScheduledSessionBuffers is exported; 65 scheduled
+  // buffers overflow the 64 cap by one and evict the oldest.
+  const sched = seeded();
+  for (let i = 0; i < 65; i++) {
+    const id = `sched-evict-${i}`;
+    sched.sessionStates[id] = { scheduledRunSession: true, lastTouched: i + 1, messages: [], artifacts: [], queued: [] };
+    sched.state.sessionTerminalFenceSeq.set(id, i + 1);
+  }
+  sched.api.pruneScheduledSessionBuffers(null);
+  assert.ok(!sched.sessionStates['sched-evict-0'], 'precondition: the scheduled LRU evicted the oldest buffer');
+  assert.equal(sched.state.sessionTerminalFenceSeq.has('sched-evict-0'), false,
+    'scheduled capacity eviction must delete the evicted session fence entry');
+  assert.equal(sched.state.sessionTerminalFenceSeq.has('sched-evict-64'), true,
+    'the kept newest scheduled buffer keeps its fence entry');
+
+  // All-session LRU: pruneSessionBuffers is not exported; touchSessionBuffer
+  // (exported, shared) is its production trigger. 33 ordinary buffers
+  // overflow the 32 cap by one; the touched keep id is skipped.
+  const all = seeded();
+  for (let i = 0; i < 33; i++) {
+    const id = `evict-${i}`;
+    all.sessionStates[id] = { lastTouched: i + 1, messages: [], artifacts: [], queued: [] };
+    all.state.sessionTerminalFenceSeq.set(id, i + 1);
+  }
+  all.api.touchSessionBuffer('keep', { messages: [], artifacts: [], queued: [] }, false);
+  assert.ok(!all.sessionStates['evict-0'], 'precondition: the all-session LRU evicted the oldest buffer');
+  assert.equal(all.state.sessionTerminalFenceSeq.has('evict-0'), false,
+    'all-session capacity eviction must delete the evicted session fence entry');
+  assert.equal(all.state.sessionTerminalFenceSeq.has('evict-32'), true,
+    'the kept newest buffer keeps its fence entry');
+});
+
 // Behavior-neutrality control (round-10 fix wave): the shared
 // dedupeCachedAndPersistedRecoveryNotices gained a totality guard that skips
 // null/non-object persisted entries before the scan and pushes truthy items
