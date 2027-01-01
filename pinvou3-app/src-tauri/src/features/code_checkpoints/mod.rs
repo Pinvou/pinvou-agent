@@ -25,9 +25,11 @@
 //!   可达，LRU 裁剪 = 删索引条目 + 删 ref + 后台 gc。
 //! - 已知限制：被 gitignore（含影子 exclude 列表）排除的文件不进入快照，恢复时
 //!   不会删除 turn 中新建的此类文件；`clean -fd` 不用 `-x`，避免误删 node_modules。
-//!   唯一会破坏该承诺的形态（快照跟踪文件占住目录路径、写回物理删除目录树及
-//!   其中的 ignored 文件）由恢复前的替换冲突探测拦截（拒绝回退，见
-//!   `restore_checkpoint`）。
+//!   The only form that breaks this promise (the snapshot tracks a file at a
+//!   path occupied by a directory on disk, and the write-back physically
+//!   deletes the directory tree along with the ignored files inside) is
+//!   intercepted by the pre-restore replacement-conflict probes (the rewind
+//!   is refused; see `restore_checkpoint`).
 //!
 //! 数据布局（账本根下，与审计/产物同体系；会话删除时随私有目录整体清理）：
 //! ```text
@@ -2008,10 +2010,13 @@ pub fn diff_checkpoint(
 /// 且不删 ignored 文件（不用 -x，node_modules 等不受波及）。敏感排除文件
 /// （.env 等）不在 ignored 覆盖内时（如 .gitignore 用 `!.env` 显式放行）会被
 /// `clean -fd` 波及，恢复流程在 clean 前后对其暂存/放回（见 [`RestoreOutcome`]）。
-/// 写回前的两道替换冲突探测（2026-12-31/2027-01-01 评审 P1）把唯一会绕过上述
-/// 保证的形态挡在 checkout 之前：快照把某路径跟踪成普通文件而本地同路径是
-/// 目录时，checkout 会物理删除目录树——目录内含敏感救援候选或 ignored 文件
-/// （快照与回滚点快照都不含、clean 本会保留）即整体拒绝回退、工作区不动。
+/// The two pre-write-back replacement-conflict probes (2026-12-31/2027-01-01
+/// review P1) stop the only form that bypasses the guarantee above before
+/// checkout: when the snapshot tracks a path as a regular file while the same
+/// local path is a directory, checkout would physically delete the directory
+/// tree — if it holds sensitive rescue candidates or ignored files (absent
+/// from both the snapshot and the undo snapshot, which clean would keep) the
+/// whole rewind is refused and the workspace is untouched.
 pub fn restore_checkpoint(
     ledger_root: &Path,
     execution_root: &Path,
@@ -2111,15 +2116,20 @@ pub fn restore_checkpoint(
             );
         }
     }
-    // 2027-01-01 review P1（替换冲突的第二形态）：上面的探测只认识敏感救援
-    // 候选。被 gitignore（如 `*.local.md` 规则）排除的普通本地文档落在被快照
-    // 跟踪成普通文件的目录里时，它对救援层不可见——快照与回滚点快照都按
-    // ignored 排除它，clean -fd（无 -x）本会保留它——但 checkout-index 把目录
-    // 替换成跟踪文件时会物理删除整个目录树（Git fixture 实测：该文件被判
-    // ignored 且被 ls-files --others 列出，精确的 checkout 操作连嵌套副本一并
-    // 删除）。恢复契约承诺 ignored 文件在回退中存活，因此写回前探测「跟踪
-    // 路径将替换的磁盘目录内含 ignored 后代」并整体拒绝回退——与上面同一
-    // fail-closed 语义，探测失败同样中止。
+    // 2027-01-01 review P1 (second form of the replacement conflict): the
+    // probe above only knows sensitive rescue candidates. When an ordinary
+    // local document excluded by gitignore (a `*.local.md` rule, say) sits
+    // inside a directory the snapshot tracks as a regular file, it is
+    // invisible to the rescue layer — the snapshot and the undo snapshot both
+    // exclude it as ignored, and clean -fd (no -x) would keep it — but
+    // checkout-index replacing the directory with the tracked file physically
+    // deletes the whole directory tree (verified with a Git fixture: the file
+    // is judged ignored and listed by ls-files --others, and the exact
+    // checkout operation removes it, nested copies included). The restore
+    // contract promises ignored files survive a rewind, so before the
+    // write-back this probes "the on-disk directory a tracked path will
+    // replace holds ignored descendants" and refuses the whole rewind — the
+    // same fail-closed semantics as above; a probe failure aborts too.
     match find_ignored_descendant_replacement_conflict(&repo, &execution_root) {
         Ok(true) => {
             let cleanup = fs::remove_dir_all(&keep_dir);
@@ -2927,12 +2937,14 @@ fn find_ignored_descendant_replacement_conflict(
         std::collections::HashSet::new();
     for_each_listing_record(std::io::BufReader::new(file), |record| {
         let relative = platform::path_from_bytes(record);
-        // 与救援候选枚举同一纪律：消失的路径（并发删除竞态）按无站点跳过；
-        // 祖先组件被普通文件占住（NotADirectory）时该跟踪路径在盘上必然不
-        // 是目录（快照跟踪的是目录条目，写回走目录树重建，见
-        // restore_survives_rule_directory_occupied_by_a_plain_file），同样
-        // 不是替换站点；其余 lstat 失败如实失败——clean 尚未执行，中止回退
-        // 不丢任何文件。
+        // Same discipline as the rescue-candidate enumeration: vanished paths
+        // (concurrent deletion races) are skipped as no site; when an
+        // ancestor component is occupied by a regular file (NotADirectory)
+        // the tracked path cannot be a directory on disk (the snapshot tracks
+        // a directory entry and the write-back rebuilds the tree; see
+        // restore_survives_rule_directory_occupied_by_a_plain_file), so it is
+        // likewise not a replacement site; any other lstat failure fails as
+        // is — clean has not run yet, so aborting the rewind loses no file.
         let metadata = match fs::symlink_metadata(execution_root.join(&relative)) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
