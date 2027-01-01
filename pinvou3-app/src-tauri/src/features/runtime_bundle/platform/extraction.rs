@@ -185,7 +185,10 @@ impl Pinvou3Bundle {
         // 清单取自内嵌目录，不再依赖 write_mcp_servers 的落盘。必须在
         // `if !bundle_changed` 提前返回之前——bundle 版本不变的老用户首次跑到新版本时
         // 也要完成导入；`legacy_imported` 闸使后续启动成为读一次的廉价 no-op。
-        Self::import_legacy_bundle_store();
+        // 登记本周期是否可信：false = 首启导入失败（完整镜像未落盘，闸未锁存）。
+        // 依赖登记的技能布局迁移与自愈对账随其延后（见下方 gated 块），否则
+        // 孤儿清扫会把已搬移但未登记的独立上传判成残旧删除。
+        let legacy_registration_ok = Self::import_legacy_bundle_store();
         // Boot seed for default-installed preset MCP tools (session-reader
         // etc.): installs only when no BundleStore record exists; placed
         // before write_mcp_servers' embedded-content check of installed
@@ -217,41 +220,50 @@ impl Pinvou3Bundle {
                 Err(e) => log::warn!("[runtime-bundle] 自定义 MCP 迁移失败: {e}"),
             }
         }
-        // 扁平技能布局 → 按包聚合的一次性物理迁移（§9.1，刀十）。排在 import 之后
-        // （import 按旧布局反推登记，迁移随后把目录搬进 bundles/<pkg>/skills/ 并补写
-        // 预置技能指纹）、gates 之前：已连接 CLI 的存量用户首启时，若 gates 先把技能
-        // 解包到新布局，迁移会撞 move_skill_dir 的 target.exists()，每次启动都留下
-        // warn 与双份物理拷贝；先迁移则 gates 的防御性重写天然幂等。单个目录失败
-        // 保留旧位置（读路径 find_skill_dir 回退）。
-        let migration =
-            crate::features::marketplace::skill_marketplace::SkillMarketplaceManager::new()
-                .migrate_flat_skills_layout();
-        crate::platform::startup::mark_with_detail(
-            "rust",
-            "bundle_extract:skills_migration:done",
-            &format!(
-                "moved={} stale={}",
-                migration.moved.len(),
-                migration.removed_stale.len()
-            ),
-        );
-        // 自愈对账：认领错位归位/去重、孤儿副本、瘫记录、内置释放目录残旧收敛。
-        // 名称无关（按归属证明判定，各发行版构建自动适配），排在布局迁移之后
-        // （旧扁平目录已搬完）、gates 之前（CLI 静态所有目录不受影响）。
-        let heal = crate::features::marketplace::skill_marketplace::SkillMarketplaceManager::new()
-            .self_heal_skills(Self::BUILTIN_RELEASED_SKILL_DIRS);
-        crate::platform::startup::mark_with_detail(
-            "rust",
-            "bundle_extract:skills_self_heal:done",
-            &format!(
-                "rehomed={} deduped={} orphan={} stale_records={} converged={}",
-                heal.rehomed.len(),
-                heal.deduped.len(),
-                heal.removed_orphan_dirs.len(),
-                heal.removed_stale_records.len(),
-                heal.converged_builtin_dirs.len()
-            ),
-        );
+        // 扁平技能布局 → 按包聚合的一次性物理迁移（§9.1，刀十）与自愈对账：两者
+        // 都依赖 legacy 登记完整（迁移按 import 的登记反推归属；自愈的孤儿清扫
+        // 按「无登记记录」删目录），import 失败的本周期必须延后——搬移 + 清扫
+        // 在未登记安装上运行 = 数据丢失（孤儿清扫删掉已搬移的独立上传；
+        // round-31 review of PR #653）。迁移幂等、自愈每周期重跑，下个启动周期
+        // import 重试成功后自然恢复。其余排序约束不变：迁移排在 gates 之前
+        // （已连接 CLI 的存量用户首启时，若 gates 先把技能解包到新布局，迁移会撞
+        // move_skill_dir 的 target.exists()，每次启动都留下 warn 与双份物理拷贝；
+        // 先迁移则 gates 的防御性重写天然幂等）。单个目录失败保留旧位置（读路径
+        // find_skill_dir 回退）。
+        if legacy_registration_ok {
+            let migration =
+                crate::features::marketplace::skill_marketplace::SkillMarketplaceManager::new()
+                    .migrate_flat_skills_layout();
+            crate::platform::startup::mark_with_detail(
+                "rust",
+                "bundle_extract:skills_migration:done",
+                &format!(
+                    "moved={} stale={}",
+                    migration.moved.len(),
+                    migration.removed_stale.len()
+                ),
+            );
+            // 自愈对账：认领错位归位/去重、孤儿副本、瘫记录、内置释放目录残旧收敛。
+            // 名称无关（按归属证明判定，各发行版构建自动适配），排在布局迁移之后
+            // （旧扁平目录已搬完）、gates 之前（CLI 静态所有目录不受影响）。
+            let heal =
+                crate::features::marketplace::skill_marketplace::SkillMarketplaceManager::new()
+                    .self_heal_skills(Self::BUILTIN_RELEASED_SKILL_DIRS);
+            crate::platform::startup::mark_with_detail(
+                "rust",
+                "bundle_extract:skills_self_heal:done",
+                &format!(
+                    "rehomed={} deduped={} orphan={} stale_records={} converged={}",
+                    heal.rehomed.len(),
+                    heal.deduped.len(),
+                    heal.removed_orphan_dirs.len(),
+                    heal.removed_stale_records.len(),
+                    heal.converged_builtin_dirs.len()
+                ),
+            );
+        } else {
+            crate::platform::startup::mark("bundle_extract:skills_migration:deferred");
+        }
         // 飞书 / 企微 / 钉钉鉴权 CLI 不得阻塞 Tauri setup。启动阶段只沿用上次落盘的完整
         // 技能目录作为缓存；React 首屏提交后调用 refresh_connector_auth_gates 并行
         // 实时探测，再按真实状态修正目录。bundle 升级时仅刷新当前可见的缓存目录。
@@ -1547,7 +1559,13 @@ impl Pinvou3Bundle {
     /// 首启导入旧布局安装态 → BundleStore（bundles.json，Phase 2 真相源）。
     /// 失败不阻塞启动（fail loud 到日志）；报告主要内容落启动标记与日志
     /// （迁移决策可观测，§10.5）。幂等由 `legacy_imported` 闸保证。
-    fn import_legacy_bundle_store() {
+    /// 返回本周期登记是否可信：`false` = 导入失败（未登记完整镜像，闸未锁存，
+    /// 下个启动周期重试）。调用方必须据此延后所有依赖登记的搬移/清扫步骤——
+    /// 否则随后的无条件默认 MCP seed 会创建可读的 bundles.json（自愈的
+    /// 「store 缺失」fail-closed 闸因此不再兜底），技能布局迁移把旧布局的独立
+    /// 上传搬进新布局后，自愈孤儿清扫会以「无登记记录」把它当残旧删除
+    /// （round-31 review of PR #653；该时序在基线同样存在）。
+    fn import_legacy_bundle_store() -> bool {
         crate::platform::startup::mark("bundle_extract:bundle_store_import:start");
         match crate::features::marketplace::store::BundleStore::new().import_legacy() {
             Ok(report) => {
@@ -1569,9 +1587,13 @@ impl Pinvou3Bundle {
                         report.degraded
                     );
                 }
+                true
             }
             Err(e) => {
-                log::warn!("[runtime-bundle] bundles.json 首启导入失败（不阻塞启动）: {e}")
+                log::warn!(
+                    "[runtime-bundle] bundles.json 首启导入失败（不阻塞启动；依赖登记的技能布局迁移与自愈对账延后到下个启动周期）: {e}"
+                );
+                false
             }
         }
     }
@@ -1723,6 +1745,10 @@ fn should_ensure_embedded_release(
 
 #[cfg(test)]
 mod tests {
+    // Hoisted marketplace imports for the boot-chain tests below (one
+    // qualified reference for the whole module instead of one per test).
+    use crate::features::marketplace::{MarketplaceManager, store::BundleStore};
+
     /// G1 回归：上传来源记录不得进入内嵌重释放（防用户内容被嵌入资源覆盖）。
     #[test]
     fn embedded_release_skips_non_preset_sources() {
@@ -1752,7 +1778,7 @@ mod tests {
                 let bundle = super::Pinvou3Bundle::paths();
 
                 // Installed Upload record colliding with the embedded spec id "weather".
-                crate::features::marketplace::store::BundleStore::new()
+                BundleStore::new()
                     .upsert(BundleRecord::installed_now(
                         "weather".to_string(),
                         BundleSource::Upload("weather.zip".to_string()),
@@ -2398,7 +2424,7 @@ mod tests {
                 // with an unchanged bundle takes).
                 std::fs::write(super::paths::bundle_version_file(), super::BUNDLE_VERSION).unwrap();
 
-                let manager = crate::features::marketplace::MarketplaceManager::with_store(
+                let manager = MarketplaceManager::with_store(
                     crate::platform::credential_store::MemoryCredentialStore::default(),
                 );
                 bundle
@@ -2434,6 +2460,127 @@ mod tests {
                     installed,
                     serde_json::json!(["data_analysis"]),
                     "the rolled-back uninstall must leave the registry unchanged"
+                );
+            },
+        );
+    }
+
+    /// Round-31 review of PR #653 (pre-existing on the base): a legacy
+    /// registration that aborts on one unreadable `.installed-from` marker
+    /// must defer the record-dependent skill-layout legs — the flat-layout
+    /// migration and the self-heal orphan sweep — to a later boot. The
+    /// destructive sequence without the deferral, all within one boot of this
+    /// exact chain: the import aborts (mirror incomplete, one-shot gate stays
+    /// unset), the unconditional default-MCP seed then creates a READABLE
+    /// bundles.json (so self-heal's missing-store fail-closed guard no longer
+    /// covers the boot), the migration moves a DIFFERENT standalone upload
+    /// (readable `upload:` marker) into the package layout, and the orphan
+    /// sweep deletes it — no record, not a preset/CLI dir. With the deferral
+    /// the upload stays put at its marked legacy location; the restart boot
+    /// (marker readable again) completes the registration, performs the
+    /// migration, and the heal keeps the now-registered upload. Unix-only
+    /// fixture: the marker is denied with 0o000 (root probe skips loudly, the
+    /// same precedent as the store's gate-latch tests).
+    #[cfg(unix)]
+    #[test]
+    fn legacy_import_failure_defers_skill_moves_and_heal_until_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::platform::test_support::with_temp_home(
+            "pinvou3-bundle-legacy_import_failure_defers_skill_moves_and_heal_until_recovery",
+            || {
+                let legacy = crate::platform::paths::bundle_skills_dir();
+                let seed_upload = |name: &str, marker: &str| {
+                    let dir = legacy.join(name);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(
+                        dir.join("SKILL.md"),
+                        format!("---\nname: {name}\n---\nuser content"),
+                    )
+                    .unwrap();
+                    std::fs::write(dir.join(super::INSTALLED_FROM_MARKER), marker).unwrap();
+                    dir
+                };
+                // One legacy skill whose marker exists but is unreadable aborts
+                // the whole import; a different standalone upload with a
+                // readable marker is what the migration would move.
+                let broken = seed_upload("broken-marker", "upload:broken.zip");
+                let upload = seed_upload("my-upload", "upload:pkg.zip");
+                let broken_marker = broken.join(super::INSTALLED_FROM_MARKER);
+                if !crate::platform::test_support::file_unreadable_or_skip(
+                    &broken_marker,
+                    "legacy_import_failure_defers_skill_moves_and_heal_until_recovery",
+                ) {
+                    return;
+                }
+
+                // Boot 1: registration aborts → the record-dependent legs are
+                // deferred this boot, even though the default-MCP seed has
+                // meanwhile created a readable registry.
+                let bundle = super::Pinvou3Bundle::paths();
+                std::fs::create_dir_all(bundle.mcp_json.parent().unwrap()).unwrap();
+                std::fs::write(super::paths::bundle_version_file(), super::BUNDLE_VERSION).unwrap();
+                let manager = MarketplaceManager::with_store(
+                    crate::platform::credential_store::MemoryCredentialStore::default(),
+                );
+                bundle
+                    .ensure_extracted_with_marketplace(&manager, |_manager| Ok(Vec::new()))
+                    .unwrap();
+
+                let store = BundleStore::new();
+                assert!(
+                    store.file_path().is_file(),
+                    "the boot seed must have created the registry — this is what \
+                     defeats the self-heal missing-store fail-closed guard and \
+                     makes the deferral load-bearing"
+                );
+                assert!(
+                    upload.join("SKILL.md").is_file(),
+                    "the standalone upload must stay at its marked legacy location \
+                     when the registration failed"
+                );
+                assert!(
+                    !crate::platform::paths::bundles_root()
+                        .join("my-upload")
+                        .exists(),
+                    "the upload must not be moved into the package layout in the \
+                     failed-registration boot"
+                );
+                let records = store.records().unwrap();
+                assert!(
+                    !records.iter().any(|r| r.id == "my-upload"),
+                    "the aborted import must not have registered the upload"
+                );
+
+                // Restart boot (recovery): the marker is readable again — the
+                // registration completes, the migration moves the upload, and
+                // the self-heal keeps it (the record now exists).
+                std::fs::set_permissions(&broken_marker, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                bundle
+                    .ensure_extracted_with_marketplace(&manager, |_manager| Ok(Vec::new()))
+                    .unwrap();
+
+                let moved = crate::platform::paths::bundles_root()
+                    .join("my-upload")
+                    .join("skills")
+                    .join("my-upload")
+                    .join("SKILL.md");
+                assert!(
+                    moved.is_file(),
+                    "the recovery boot must complete the registration and move the \
+                     upload into the package layout"
+                );
+                let records = BundleStore::new().records().unwrap();
+                assert!(
+                    records.iter().any(|r| r.id == "my-upload"),
+                    "the recovery boot must register the upload before the \
+                     migration and heal run"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&moved).unwrap(),
+                    "---\nname: my-upload\n---\nuser content",
+                    "the upload content must survive the failed-registration boot \
+                     and the recovery boot byte-identically"
                 );
             },
         );

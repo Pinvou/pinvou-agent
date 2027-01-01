@@ -22,7 +22,7 @@
       "knowledge->assistant": 9,
       "marketplace->assistant": 1,
       "remote_control->connectors": 2,
-      "runtime_bundle->marketplace": 79
+      "runtime_bundle->marketplace": 78
     },
     "rust_external_group_kill_spawn": {},
     "rust_feature_depends_on_app": {},
