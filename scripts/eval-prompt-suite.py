@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -161,12 +162,43 @@ def load_receipts(path, expected_revision=None):
     # Validate before repairing evidence or writing a replacement manifest.
     provenance.validate_revisions(rows, expected_revision)
     if interrupted is not None:
-        with path.with_name(path.name + ".incomplete-tail").open("ab") as backup:
+        # 撕裂尾证据名（<name>.incomplete-tail）是下游按约定取证的产物，不能
+        # 改成 mkstemp 随机名——但可预测名字正是植入符号链接的靶子（round-r8
+        # 评审 P3，write() 的 mkstemp 收口同族）：open("ab") 会跟随链接把尾
+        # 字节追加进宿主文件。因此以 O_NOFOLLOW|O_APPEND|O_CREAT 打开，链接
+        # 类条目让 open 以 ELOOP 失败关闭；打开后再 fstat 校验普通文件（防
+        # FIFO/设备），无 O_NOFOLLOW 的平台保留 fstat 兜底。
+        tail_path = path.with_name(path.name + ".incomplete-tail")
+        try:
+            if tail_path.is_symlink():
+                raise OSError("entry is a symlink")
+            tail_fd = os.open(tail_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                              | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            if not stat.S_ISREG(os.fstat(tail_fd).st_mode):
+                raise OSError("torn-tail evidence entry is not a regular file")
+        except OSError as error:
+            raise ValueError(
+                f"{tail_path}: refusing to write torn-tail evidence through a "
+                f"non-regular entry ({error}); remove it and re-run the resume") from error
+        with os.fdopen(tail_fd, "ab") as backup:
             backup.write(lines[interrupted])
         # 原子改写：truncate-then-write 在中途崩溃会把完好的前缀行一起丢掉。
-        repaired = path.with_name(path.name + ".repair-tmp")
-        repaired.write_bytes(b"".join(lines[:interrupted]))
-        os.replace(repaired, path)
+        # 固定 .repair-tmp 暂存名同样被植入链接跟随（write_bytes("wb") 截断
+        # 链接目标）——与前述 mkstemp 收口同一协议：同目录不可预测 mkstemp
+        # 暂存（O_EXCL 普通文件，fd 消费后无第二次路径解析），os.replace 只
+        # 替换从不跟随；植入的同名残留原样留下，不参与任何写入。
+        repair_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".",
+                                               suffix=".repair-tmp")
+        try:
+            with os.fdopen(repair_fd, "wb") as handle:
+                handle.write(b"".join(lines[:interrupted]))
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     elif data and not data.endswith(b"\n"):
         with path.open("ab") as receipt:
             receipt.write(b"\n")
