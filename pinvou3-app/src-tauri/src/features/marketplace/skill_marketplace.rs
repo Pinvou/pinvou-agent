@@ -1,3 +1,4 @@
+// architecture-guard: allow-target-cfg -- the unix regression tests in this file (the round-32 review of PR #653 marker-classification fixtures: a 0o000 `.installed-from` must abort the one-shot import and make the flat migration and the unmarked-cache retirement leg preserve the dir fail-closed) need an unreadable-marker fixture; test-only inline cfg(unix)+PermissionsExt (same exemption precedent as store.rs / scope.rs / package_export.rs, review #455); a real read() probe guards against running as root, Windows is covered by link checks.
 //! 技能市场管理器 — 管理 skill(SKILL.md 目录)的安装/卸载/上传导入。
 //!
 //! 与 MCP 工具市场([`crate::features::marketplace`])刻意分开:MCP 工具是 server 进程(改
@@ -1537,16 +1538,88 @@ impl SkillMarketplaceManager {
         Ok(())
     }
 
+    /// 启动期的技能布局对账统一入口（extraction 门控块的单次跨特性调用点，
+    /// cyclic-reference ratchet：两个分支合并为一个调用，登记可信度作为参数
+    /// 传入）。`records_trusted` = 本周期 legacy 登记导入是否可信：可信 →
+    /// 完整迁移（[`Self::migrate_flat_skills_layout`]）+ 自愈对账
+    /// （[`Self::self_heal_skills`]）；不可信 → 依赖登记的搬移与清扫延后
+    /// （round-31 review of PR #653），仅执行登记无关的「确认无标记」缓存
+    /// 退役腿（round-32 review of PR #653 P2-2，
+    /// [`Self::retire_unmarked_flat_cache_dirs`]；自愈报告恒空——其孤儿
+    /// 清扫/瘫记录/内置收敛都读登记）。
+    pub fn reconcile_flat_skill_layout(
+        &self,
+        records_trusted: bool,
+        builtin_released: &[&str],
+    ) -> (SkillsMigrationReport, SkillSelfHealReport) {
+        if records_trusted {
+            let migration = self.migrate_flat_skills_layout();
+            let heal = self.self_heal_skills(builtin_released);
+            (migration, heal)
+        } else {
+            let retired = self.retire_unmarked_flat_cache_dirs();
+            (retired, SkillSelfHealReport::default())
+        }
+    }
+
+    /// 登记导入失败周期的记录无关退役腿（round-32 review of PR #653 P2-2）。
+    /// 完整迁移（[`Self::migrate_flat_skills_layout`]）的搬移与指纹补写依赖
+    /// 登记，随 `legacy_registration_ok` 延后；但「确认无标记」缓存目录的按名
+    /// 退役与登记无关——断开连接器的旧扁平缓存留在原地时，读路径回退
+    /// （`find_skill_dir`）与会话技能组合（`skill_source_dirs` 以旧扁平目录
+    /// 收尾）会继续把它送进会话、指令照旧触达。只删确认无标记的目录：带标记
+    /// （登记内容）与标记读不出（分类不可用）的目录保留给登记恢复后的完整
+    /// 迁移。锁序与迁移一致；返回报告供启动标记观测（moved 恒空）。
+    pub fn retire_unmarked_flat_cache_dirs(&self) -> SkillsMigrationReport {
+        let _market_write_lock = match super::plugin_import::MarketplaceWriteLock::acquire() {
+            Ok(lock) => lock,
+            Err(e) => {
+                log::warn!(
+                    "[skill-marketplace] 创建市场写入锁失败，本轮无标记缓存退役跳过（下个启动周期重试）: {e}"
+                );
+                return SkillsMigrationReport::default();
+            }
+        };
+        let mut report = SkillsMigrationReport::default();
+        let Ok(rd) = std::fs::read_dir(&self.legacy_skills_dir) else {
+            return report;
+        };
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_safe_skill_name(&name) {
+                continue;
+            }
+            if !flat_cache_retirement_confirmed(&dir) {
+                continue;
+            }
+            let Some(reason) = unmarked_cache_retirement_reason(&name) else {
+                continue;
+            };
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                log::info!("[skill-marketplace] 退役无标记缓存目录（{reason}）: {name}");
+                report.removed_stale.push(name);
+            }
+        }
+        report
+    }
+
     /// 扁平技能布局（`bundle/skills/<name>/`）→ 按包聚合（`bundles/<pkg>/skills/
     /// <name>/`）的一次性迁移（§9.1），由启动路径（runtime_bundle ensure_extracted，
     /// import_legacy 之后）调用。幂等：旧位置不在即 no-op。
     ///
     /// - 市场技能（带 `.installed-from` 标记）→ 移动到所属包目录；预置技能迁移后
     ///   把目录指纹补写进既有 BundleStore 记录（update_available 的比对基准）；
-    /// - 企微 0.1.9 退役目录（msg/schedule，无标记）→ 删除而非搬移：搬进
+    /// - 标记在盘但读不出 → 分类不可用，整目录本周期保留并 warn（fail-closed，
+    ///   round-32 review of PR #653 P2-1：把读失败当「无标记」会在退役分支按名
+    ///   删掉登记内容，恢复无法找回）；
+    /// - 企微 0.1.9 退役目录（msg/schedule，确认无标记）→ 删除而非搬移：搬进
     ///   `bundles/wecom/skills/` 后门控的 legacy 清理（只扫旧扁平目录）够不到，
     ///   退役技能会永久残留并被物化进会话（五轮评审必修 3）；
-    /// - CLI companion（无标记，内置清单目录名）：连接器当前可见才移动；不可见 =
+    /// - CLI companion（确认无标记，内置清单目录名）：连接器当前可见才移动；不可见 =
     ///   断开后的残留，按门控语义删除（immutable 资源，重连重解包，无用户数据）；
     /// - other unmarked dirs (builtin-released skills like visual-design) →
     ///   untouched here; stale unmarked residue in `bundle/skills/` is
@@ -1593,38 +1666,39 @@ impl SkillMarketplaceManager {
                 continue;
             }
             let target = self.migration_skill_dir(&name, &legacy_companions);
-            // Hardened open: boot-path read; a planted
-            // FIFO at the marker would otherwise block the migration.
-            // Refused (non-regular) reads empty → the same
-            // not-marked-for-preservation treatment as an absent marker.
-            let marker = crate::platform::filesystem::read_private_data_file(
-                &dir.join(INSTALLED_FROM_MARKER),
-            )
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+            // Hardened open: boot-path read; a planted FIFO at the marker would
+            // otherwise block the migration. Classification is fail-closed
+            // (round-32 review of PR #653 P2-1): a marker that exists but
+            // cannot be read leaves the dir untouched this cycle — treating
+            // the refusal as "unmarked" would retire registered uploads under
+            // a retired name (or a disconnected companion) irrecoverably.
+            let Some(marker) = read_flat_install_marker(&dir) else {
+                log::warn!(
+                    "[skill-marketplace] {} 的 .installed-from 读不出，分类不可用——本周期保留，下个启动周期重试",
+                    dir.display()
+                );
+                continue;
+            };
             if marker.is_empty() {
-                // 企微 0.1.9 退役目录（msg/schedule）：不搬移、直接删除——它们已
-                // 不在内置清单（cli_bundle_of_skill 反查不命中），且无论连接器
-                // 可见与否都已退役；门控的 legacy 清理只扫旧扁平目录，搬进新布局
-                // 会永久残留（五轮评审必修 3）。
-                if crate::platform::connector_skills::WECOM_LEGACY_SKILL_DIRS
-                    .contains(&name.as_str())
-                {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    report.removed_stale.push(name);
-                    continue;
-                }
-                if let Some(cli) = super::bundle::cli_bundle_of_skill(&name) {
-                    if crate::platform::connector_state::skills_visible_for(cli) {
-                        self.move_skill_dir(&dir, &name, &target, &mut report);
-                    } else {
+                match unmarked_cache_retirement_reason(&name) {
+                    // 企微 0.1.9 退役名（msg/schedule）与断开连接器的 companion
+                    // 缓存：不搬移、直接删除（immutable 资源，重连重解包，无
+                    // 用户数据；退役名搬进新布局后门控的 legacy 清理够不到，
+                    // 会永久残留——五轮评审必修 3）。
+                    Some(reason) => {
                         let _ = std::fs::remove_dir_all(&dir);
+                        log::info!(
+                            "[skill-marketplace] 迁移退役无标记缓存目录（{reason}）: {name}"
+                        );
                         report.removed_stale.push(name);
                     }
-                } else {
-                    // 无标记且非 CLI companion（如内置释放技能 visual-design）→
-                    // 原地保留（读路径 find_skill_dir 回退；自愈第 4 步收敛残旧）。
+                    None => {
+                        if super::bundle::cli_bundle_of_skill(&name).is_some() {
+                            self.move_skill_dir(&dir, &name, &target, &mut report);
+                        }
+                        // 无标记且非 CLI companion（如内置释放技能 visual-design）→
+                        // 原地保留（读路径 find_skill_dir 回退；自愈第 4 步收敛残旧）。
+                    }
                 }
                 continue;
             }
@@ -1717,6 +1791,39 @@ impl SkillMarketplaceManager {
             }
         }
     }
+}
+
+/// 扁平布局技能目录的 `.installed-from` 分类（启动路径加固读，round-32
+/// review of PR #653 P2-1/P2-2）。返回 `Some(marker)` = 分类可信（空串 =
+/// 确认无标记的缓存目录，非空 = 登记内容）；`None` = 分类不可用（标记在盘
+/// 但读不出：权限 / FIFO 等非 NotFound 失败）——调用方必须保留目录并留待
+/// 下个启动周期重试，退役/搬移决策只对可信分类执行。
+pub(crate) fn read_flat_install_marker(dir: &Path) -> Option<String> {
+    match crate::platform::filesystem::read_private_data_file(&dir.join(INSTALLED_FROM_MARKER)) {
+        Ok(content) => Some(content.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    }
+}
+
+/// 「确认无标记」才允许按名退役缓存目录：带标记（登记内容）与标记读不出
+/// （分类不可用）一律 false——按名清理只针对连接器自释放的缓存，登记内容
+/// 与分类不可读的目录留给布局迁移（round-32 review of PR #653 P2-1）。
+pub(crate) fn flat_cache_retirement_confirmed(dir: &Path) -> bool {
+    matches!(read_flat_install_marker(dir), Some(marker) if marker.is_empty())
+}
+
+/// 确认无标记的扁平缓存目录的按名退役判定（与登记无关）：企微 0.1.9 退役名
+/// 恒残旧（已不在内置清单，门控的 legacy 清理只扫旧扁平目录）；CLI companion
+/// 在其连接器当前不可见时按门控语义残旧（immutable 资源，重连重解包，无用户
+/// 数据）。`Some(reason)` = 应删除，供日志与启动标记。
+fn unmarked_cache_retirement_reason(name: &str) -> Option<&'static str> {
+    if crate::platform::connector_skills::WECOM_LEGACY_SKILL_DIRS.contains(&name) {
+        return Some("retired 0.1.9 wecomcli skill");
+    }
+    super::bundle::cli_bundle_of_skill(name)
+        .filter(|cli| !crate::platform::connector_state::skills_visible_for(cli))
+        .map(|_| "disconnected CLI companion cache")
 }
 
 /// Per-skill installation probe for
@@ -3259,6 +3366,102 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// round-32 review of PR #653 P2-1：标记读不出（分类不可用）时迁移必须
+    /// 保留目录——把读失败 fail-open 地当「无标记」会在退役分支把登记内容
+    /// 按退役名删掉（恢复无法找回）。0o000 标记的 wecomcli-msg（退役名 +
+    /// `upload:` 标记）原样保留，不进任何迁移分支。
+    #[cfg(unix)]
+    #[test]
+    fn flat_migration_preserves_dir_with_unreadable_marker() {
+        use std::os::unix::fs::PermissionsExt;
+        with_temp_home("pinvou3-flat-migration-unreadable-marker", || {
+            let mgr = SkillMarketplaceManager::new();
+            let dir = mgr.legacy_skills_dir.join("wecomcli-msg");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                "---\nname: wecomcli-msg\n---\nuser content",
+            )
+            .unwrap();
+            let marker = dir.join(INSTALLED_FROM_MARKER);
+            std::fs::write(&marker, "upload:user.zip").unwrap();
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if !crate::platform::test_support::file_unreadable_or_skip(
+                &marker,
+                "flat_migration_preserves_dir_with_unreadable_marker",
+            ) {
+                return;
+            }
+            let report = mgr.migrate_flat_skills_layout();
+            assert!(
+                dir.join("SKILL.md").is_file(),
+                "分类不可用的目录必须保留（本轮跳过，登记恢复后重试），不得按退役名删除"
+            );
+            assert!(
+                report.moved.is_empty() && report.removed_stale.is_empty(),
+                "分类不可用的目录不得进任何迁移分支: {report:?}"
+            );
+        });
+    }
+
+    /// round-32 review of PR #653 P2-2：登记导入失败周期可用的退役腿只动
+    /// 「确认无标记 + 确认残旧」的缓存目录——断开连接器的无标记 companion
+    /// 删（否则经读路径回退与会话技能组合继续触达会话）、连接中的 companion
+    /// 留（搬移随登记恢复）、带标记 / 非 companion 的目录全部保留。
+    #[test]
+    fn retire_unmarked_flat_cache_only_touches_confirmed_unmarked_stale() {
+        with_temp_home("pinvou3-retire-unmarked-flat-cache", || {
+            // 飞书断开（feishu_disabled 标记在盘），钉钉连接中（无标记）。
+            std::fs::write(
+                crate::platform::paths::pinvou3_home().join("feishu_disabled"),
+                b"",
+            )
+            .unwrap();
+            let mgr = SkillMarketplaceManager::new();
+            let legacy = &mgr.legacy_skills_dir;
+            let seed = |name: &str, marker: Option<&str>| {
+                let dir = legacy.join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\n---\nx")).unwrap();
+                if let Some(m) = marker {
+                    std::fs::write(dir.join(INSTALLED_FROM_MARKER), m).unwrap();
+                }
+                dir
+            };
+            let disconnected = seed("lark-shared", None); // 无标记 + 断开 → 删
+            let connected = seed("dws", None); // 无标记 + 连接中 → 留
+            let non_companion = seed("visual-design", None); // 无标记 + 非 companion → 留
+            let marked = seed("wecomcli-msg", Some("upload:user.zip")); // 带标记 → 留
+            let retired_name = seed("wecomcli-schedule", None); // 无标记退役名 → 删
+            let report = mgr.retire_unmarked_flat_cache_dirs();
+            assert!(
+                !disconnected.exists(),
+                "断开连接器的无标记缓存必须退役（登记无关），否则仍触达会话"
+            );
+            assert!(!retired_name.exists(), "无标记的退役名缓存必须退役");
+            assert!(
+                connected.join("SKILL.md").is_file(),
+                "连接中 companion 不得退役（搬移是登记依赖，随恢复周期进行）"
+            );
+            assert!(
+                non_companion.join("SKILL.md").is_file(),
+                "非 companion 的无标记目录不得退役"
+            );
+            assert!(
+                marked.join("SKILL.md").is_file(),
+                "带标记的登记内容不得退役（留给完整迁移搬移）"
+            );
+            assert!(report.moved.is_empty(), "退役腿不做搬移: {report:?}");
+            let mut stale = report.removed_stale.clone();
+            stale.sort();
+            assert_eq!(
+                stale,
+                vec!["lark-shared".to_string(), "wecomcli-schedule".to_string()],
+                "退役报告只含确认无标记的残旧目录"
+            );
+        });
     }
 
     /// 预置 government-writing 从嵌入资源落盘（按包聚合布局）→ list 反映

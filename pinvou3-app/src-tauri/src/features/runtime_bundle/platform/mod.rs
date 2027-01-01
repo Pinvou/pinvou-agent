@@ -2804,7 +2804,10 @@ mod tests {
     }
 
     /// 0.1.9 时代的 legacy 目录(wecomcli-msg/schedule)无论显示与否都要被清掉,
-    /// 防残留技能教已死的命令(`msg`/`schedule` 服务)。
+    /// 防残留技能教已死的命令(`msg`/`schedule` 服务)。round-32 review of
+    /// PR #653 P2-1:只清「确认无 `.installed-from` 标记」的缓存目录——带标记
+    /// 目录是登记内容(独立上传),标记读不出时分类不可用,两者都留给布局迁移;
+    /// 否则登记导入失败的启动周期里,迁移延后在旧位置的上传会被按名删掉。
     #[test]
     fn wecom_skill_gate_cleans_legacy_dirs() {
         crate::platform::test_support::with_temp_home(
@@ -2843,6 +2846,47 @@ mod tests {
                         "{d} 应被解包"
                     );
                 }
+
+                // round-32 P2-1:带标记与标记读不出的 legacy 名目录不得按名清理
+                // (登记内容 / 分类不可用,留给布局迁移),无论门控显示与否。
+                let marker = deepseek_tui::skills::install::INSTALLED_FROM_MARKER;
+                let marked = bundle.skills_dir.join("wecomcli-msg");
+                std::fs::create_dir_all(&marked).unwrap();
+                std::fs::write(marked.join("SKILL.md"), "user upload").unwrap();
+                std::fs::write(marked.join(marker), "upload:user.zip").unwrap();
+                let unreadable = bundle.skills_dir.join("wecomcli-schedule");
+                std::fs::create_dir_all(&unreadable).unwrap();
+                std::fs::write(unreadable.join("SKILL.md"), "user upload").unwrap();
+                std::fs::write(unreadable.join(marker), "upload:user2.zip").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(
+                        unreadable.join(marker),
+                        std::fs::Permissions::from_mode(0o000),
+                    )
+                    .unwrap();
+                }
+                bundle.apply_wecom_skills(false).unwrap();
+                assert!(
+                    marked.join("SKILL.md").is_file(),
+                    "带标记的 legacy 名上传不得按名清理(独立上传留给布局迁移)"
+                );
+                #[cfg(unix)]
+                assert!(
+                    unreadable.join("SKILL.md").is_file(),
+                    "标记读不出(分类不可用)的 legacy 名目录不得按名清理"
+                );
+                bundle.apply_wecom_skills(true).unwrap();
+                assert!(
+                    marked.join("SKILL.md").is_file(),
+                    "显示门控同样不得清理带标记的 legacy 名上传"
+                );
+                #[cfg(unix)]
+                assert!(
+                    unreadable.join("SKILL.md").is_file(),
+                    "显示门控同样不得清理标记读不出的 legacy 名目录"
+                );
             },
         );
     }
