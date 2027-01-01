@@ -215,7 +215,7 @@ mod tests {
         let c = sid(3);
         let d = sid(4);
         assert!(validate_expected_sids(&[]).is_err());
-        assert!(validate_expected_sids(&[a.clone()]).is_ok());
+        assert!(validate_expected_sids(std::slice::from_ref(&a)).is_ok());
         assert!(validate_expected_sids(&[a.clone(), b.clone(), c.clone()]).is_ok());
         assert!(validate_expected_sids(&[a.clone(), a.clone()]).is_err());
         assert!(validate_expected_sids(&[a.clone(), b.clone(), a.clone()]).is_err());

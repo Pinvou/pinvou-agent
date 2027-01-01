@@ -99,12 +99,13 @@ use std::time::{Duration, Instant};
 use crate::support::{family_lock, file_is_sha256, render, success};
 use crate::{CliError, CliOutcome, OutputMode};
 use pinvou3_lib::features::voice::contract::{
-    VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES, VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS,
-    VOICE_NATIVE_ASR_TIMEOUT_SECS, asr_dir, asr_download_max_bytes, current_model_spec,
-    engine_binary_name, kimi_supports_disabled_thinking, sanitize_voice_postprocess_output,
-    truncate_voice_postprocess_input, voice_postprocess_input_clipped,
-    voice_postprocess_max_tokens, voice_postprocess_prompt, voice_postprocess_retry_prompt,
-    voice_postprocess_timeout, voice_postprocess_user_content,
+    AuxProviderIdentity, VOICE_EXTERNAL_CLI_ASR_MAX_OUTPUT_BYTES,
+    VOICE_EXTERNAL_CLI_ASR_TIMEOUT_SECS, VOICE_NATIVE_ASR_TIMEOUT_SECS, asr_dir,
+    asr_download_max_bytes, aux_provider_identity, aux_provider_is_generic, current_model_spec,
+    engine_binary_name, kimi_supports_disabled_thinking_on_route,
+    sanitize_voice_postprocess_output, truncate_voice_postprocess_input,
+    voice_postprocess_input_clipped, voice_postprocess_max_tokens, voice_postprocess_prompt,
+    voice_postprocess_retry_prompt, voice_postprocess_timeout, voice_postprocess_user_content,
 };
 use pinvou3_lib::platform::{DRAIN_GRACE, collect_capped_drains, spawn_capped_drains};
 
@@ -1814,16 +1815,18 @@ fn postprocess_chat_body(
     system: &str,
     user: &str,
     max_tokens: u32,
+    max_tokens_field: &str,
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
         "messages": [
             { "role": "system", "content": system },
             { "role": "user", "content": user }
         ],
-        "max_tokens": max_tokens,
         "stream": false
-    })
+    });
+    body[max_tokens_field] = serde_json::json!(max_tokens);
+    body
 }
 
 /// Only the error class survives a reqwest failure: its Display carries the
@@ -1892,6 +1895,14 @@ const POSTPROCESS_NOTE: &str = "Note: the model output is returned as written; t
 /// itself — `run_windowless_host` owns that — but it stops the command before
 /// the model phase when boot already blew past it.
 const POSTPROCESS_TOTAL_BUDGET: Duration = Duration::from_secs(60);
+
+/// Extra wait the exchange worker allows past the shared deadline before
+/// declaring the exchange thread wedged. The deadline itself bounds every
+/// send (per-request timeouts take the remaining share); this slack only
+/// covers thread cleanup — the historical fixed `timeout + 10 s` let the
+/// worker linger up to a quarter of the budget past the point the caller had
+/// already given up on (round-16 review P2).
+const WEDGE_GUARD_SLACK: Duration = Duration::from_secs(2);
 
 /// One copy of the postprocess source-reading match for the two input pairs
 /// (`--text` / `--text-file`, `--draft` / `--draft-file`): an inline value
@@ -2060,6 +2071,12 @@ fn postprocess(
                     "timeout budget exhausted before first request",
                 ));
             }
+            // ONE deadline for preparation, both attempts and the route
+            // fallback (round-16 review P2): every send inside takes only
+            // the share remaining before it, so the total stays inside the
+            // budget the command reported instead of restarting a full
+            // timeout per leg.
+            let deadline = started + budget;
             let (text, truncated) = call_postprocess_model(
                 &bridge,
                 mode,
@@ -2067,7 +2084,7 @@ fn postprocess(
                 draft_text.as_deref(),
                 false,
                 &model_name,
-                budget.saturating_sub(started.elapsed()),
+                deadline,
             )?;
             // Mirror of `voice_postprocess_changed`: only the edit mode has an
             // "unchanged" notion, and it compares against the DRAFT, not the
@@ -2100,7 +2117,7 @@ fn postprocess(
                 draft_text.as_deref(),
                 true,
                 &model_name,
-                remaining,
+                deadline,
             ))
         };
         async move { work.await.map_err(std::convert::Into::into) }
@@ -2137,8 +2154,9 @@ fn postprocess(
 /// dedicated OS thread with no runtime context. Same endpoints, same body
 /// (system+user messages, **no `temperature`** — a hard-coded 0 400s on
 /// gateways that pin sampling server-side, the live-probed reason the GUI's
-/// `voice_postprocess_request_body` omits it — plus max_tokens and the
-/// per-provider thinking controls for the deterministic vendor set: vllm,
+/// `voice_postprocess_request_body` omits it — plus the route's token-limit
+/// field (`max_tokens` / `max_completion_tokens`) and the per-provider
+/// thinking controls for the deterministic vendor set: vllm,
 /// deepseek, kimi (model-gated), qwen, doubao, glm, mimo, minimax — the same
 /// presets the GUI's `voice_reasoning_dialect` decides without URL
 /// sniffing). OpenCode gateway routes carry the mandatory
@@ -2150,7 +2168,7 @@ fn call_postprocess_model(
     draft_text: Option<&str>,
     retry: bool,
     model_name: &str,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(String, bool), CliError> {
     let base_url = bridge.base_url();
     let api_key = bridge.api_key();
@@ -2184,18 +2202,32 @@ fn call_postprocess_model(
             user,
             model_name,
             voice_postprocess_max_tokens(mode.as_str(), retry),
-            timeout,
+            deadline,
         ));
     });
-    // The client's total timeout bounds the thread, so a recv past the
-    // timeout plus slack means the thread itself is wedged — fail honestly
-    // instead of parking the host's worker forever.
-    match rx.recv_timeout(timeout + Duration::from_secs(10)) {
+    // The deadline bounds the thread (every send inside the exchange takes
+    // only the share remaining before it), so a recv past the deadline plus
+    // a small wedge-guard slack means the thread itself is wedged — fail
+    // honestly instead of parking the host's worker forever (the historical
+    // timeout + 10 s slack let the worker linger a quarter of the budget
+    // past the deadline the caller had already given up on).
+    match rx.recv_timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_add(WEDGE_GUARD_SLACK),
+    ) {
         Ok(result) => result,
         Err(_) => Err(CliError::failed(
             "model endpoint request failed: postprocess exchange timed out",
         )),
     }
+}
+
+fn postprocess_chat_request_builder(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+) -> reqwest::blocking::RequestBuilder {
+    client.post(pinvou3_lib::model_probe::chat_completions_url(base_url))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2209,10 +2241,10 @@ fn postprocess_http_exchange(
     user: String,
     model_name: String,
     max_tokens: u32,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(String, bool), CliError> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(timeout)
+        .timeout(deadline.saturating_duration_since(Instant::now()))
         .build()
         .map_err(|error| CliError::failed(format!("voice postprocess: client: {error}")))?;
     // The OpenCode gateway enforces `x-opencode-session` on every
@@ -2232,20 +2264,62 @@ fn postprocess_http_exchange(
     };
     // The send→status→json chain both wire lanes share, with the one failure
     // message both carry verbatim (`summarize_request_error` keeps only
-    // the error class, never the URL).
-    let send_json =
-        |request: reqwest::blocking::RequestBuilder| -> Result<serde_json::Value, CliError> {
-            request
-                .send()
-                .and_then(|response| response.error_for_status())
-                .and_then(|response| response.json())
-                .map_err(|error| {
-                    CliError::failed(format!(
-                        "model endpoint request failed: {}",
-                        summarize_request_error(&error, "model endpoint")
-                    ))
-                })
+    // the error class, never the URL). `fallback_request` is the configured
+    // unversioned route leg (route preservation, same 404/405 convention as
+    // the GUI's voice postprocess lane and the model-list probes): it is sent
+    // exactly once and only after a primary 404 or 405 (round-34 review P2).
+    // A 404 says the path itself is absent; a 405 on the INFERRED route is
+    // the explicit method refusal of a `/v1` join our own guess invented —
+    // an unversioned custom service accepting POST `{base}/chat/completions`
+    // must keep its working route instead of failing the CLI (the GUI
+    // fallback lane used to fall back to unprocessed text on the same
+    // fixture). Auth failures, transport errors and 5xx stay on their own
+    // classifications: none of them is helped by switching paths.
+    //
+    // ONE deadline (round-16 review P2): every send — primary, fallback and
+    // the response-body read inside the same request — takes only the share
+    // remaining before it instead of a fresh full timeout (the reviewer
+    // measured a 404@6s + 200@6s pair succeeding at 12,004 ms against an
+    // 8 s budget).
+    let send_before_deadline = |request: reqwest::blocking::RequestBuilder,
+                                leg: &'static str|
+     -> Result<reqwest::blocking::Response, CliError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CliError::failed(format!(
+                "model endpoint request failed: timeout budget exhausted before the {leg} request"
+            )));
+        }
+        request.timeout(remaining).send().map_err(|error| {
+            CliError::failed(format!(
+                "model endpoint request failed: {}",
+                summarize_request_error(&error, "model endpoint")
+            ))
+        })
+    };
+    let send_json = |request: reqwest::blocking::RequestBuilder,
+                     fallback_request: Option<reqwest::blocking::RequestBuilder>|
+     -> Result<serde_json::Value, CliError> {
+        let summarize = |error: reqwest::Error| {
+            CliError::failed(format!(
+                "model endpoint request failed: {}",
+                summarize_request_error(&error, "model endpoint")
+            ))
         };
+        let response = send_before_deadline(request, "versioned")?;
+        let response = if response.status().as_u16() == 404 || response.status().as_u16() == 405 {
+            match fallback_request {
+                Some(request) => send_before_deadline(request, "fallback")?,
+                None => response,
+            }
+        } else {
+            response
+        };
+        response
+            .error_for_status()
+            .and_then(|response| response.json())
+            .map_err(summarize)
+    };
 
     if preset == pinvou3_lib::platform::prefs::ModelPreset::Anthropic {
         // Mirror of core::model_endpoint::post_anthropic_messages.
@@ -2271,7 +2345,7 @@ fn postprocess_http_exchange(
         if !declares_no_auth && !api_key.trim().is_empty() {
             request = request.header("x-api-key", api_key.trim());
         }
-        let value = send_json(request)?;
+        let value = send_json(request, None)?;
         // GUI parity (`post_anthropic_messages` errors with "no text block
         // in anthropic messages response"): a 200 with no text block is a
         // malformed endpoint answer, not an empty edit — `unwrap_or_default`
@@ -2307,24 +2381,61 @@ fn postprocess_http_exchange(
         return Ok((sanitize_voice_postprocess_output(&text), truncated));
     }
 
-    let mut body = postprocess_chat_body(&model_name, system, &user, max_tokens);
-    apply_postprocess_reasoning_controls(&mut body, preset, provider.as_str(), &model_name);
-    let mut request = client.post(format!(
-        "{}/chat/completions",
-        base_url.trim_end_matches('/')
-    ));
-    // Same conditional gateway header as the Anthropic lane above.
-    request = with_opencode_session(request);
-    // Keyless parity (round-5 review): a keyless-declared endpoint receives
-    // no Authorization header at all — an empty `Bearer ` would contradict
-    // the toggle's "no credentials are sent" contract. The GUI mirror
-    // (`app/commands/voice.rs`) applies the same rule via the same bridge
-    // predicate; undeclared empty-key records keep the historical
-    // empty-bearer shape.
-    if !declares_no_auth {
-        request = request.bearer_auth(api_key);
-    }
-    let value = send_json(request.json(&body))?;
+    let wire_model = pinvou3_lib::model_wire::canonical_wire_model_for_provider(
+        provider.as_str(),
+        &base_url,
+        &model_name,
+    );
+    let max_tokens_field = pinvou3_lib::model_wire::chat_token_limit_field_for_provider(
+        provider.as_str(),
+        &base_url,
+        &wire_model,
+    );
+    let mut body = postprocess_chat_body(&wire_model, system, &user, max_tokens, max_tokens_field);
+    apply_postprocess_reasoning_controls(
+        &mut body,
+        preset,
+        provider.as_str(),
+        &base_url,
+        &wire_model,
+    );
+    pinvou3_lib::model_wire::apply_exact_kimi_low_effort_for_provider(
+        provider.as_str(),
+        &mut body,
+        &base_url,
+        &wire_model,
+    );
+    // Route preservation (P2 review): the primary POST mirrors the engine's
+    // versioned join, and the pre-mirror unversioned `{base}/chat/completions`
+    // route stays reachable via one 404/405 retry in `send_json` above — an
+    // existing custom endpoint that only ever served the configured route
+    // keeps working (a 405 on the inferred `/v1` join is the explicit method
+    // refusal of a route our own guess invented), exactly like the GUI's
+    // `app/commands/voice.rs` postprocess lane and the `models probe` lane.
+    // Both legs share the gateway header and the keyless declaration posture
+    // through `with_postprocess_auth` so the retry is wire-identical.
+    let fallback_url = pinvou3_lib::model_probe::chat_completions_fallback_url(&base_url);
+    let with_postprocess_auth = |request: reqwest::blocking::RequestBuilder| {
+        // Same conditional gateway header as the Anthropic lane above.
+        let mut request = with_opencode_session(request);
+        // Keyless parity (round-5 review): a keyless-declared endpoint receives
+        // no Authorization header at all — an empty `Bearer ` would contradict
+        // the toggle's "no credentials are sent" contract. The GUI mirror
+        // (`app/commands/voice.rs`) applies the same rule via the same bridge
+        // predicate; undeclared empty-key records keep the historical
+        // empty-bearer shape.
+        if !declares_no_auth {
+            request = request.bearer_auth(api_key.clone());
+        }
+        request
+    };
+    let fallback_request = fallback_url
+        .map(|url| with_postprocess_auth(client.post(url)))
+        .map(|request| request.json(&body));
+    let value = send_json(
+        with_postprocess_auth(postprocess_chat_request_builder(&client, &base_url)).json(&body),
+        fallback_request,
+    )?;
     let message = value
         .get("choices")
         .and_then(|choices| choices.as_array())
@@ -2393,47 +2504,81 @@ fn apply_postprocess_reasoning_controls(
     body: &mut serde_json::Value,
     preset: pinvou3_lib::platform::prefs::ModelPreset,
     provider: &str,
+    base_url: &str,
     model: &str,
 ) {
-    if provider == "vllm" || preset == pinvou3_lib::platform::prefs::ModelPreset::LocalVllm {
+    use pinvou3_lib::platform::prefs::ModelPreset;
+    let identity = aux_provider_identity(provider);
+    let write_kimi_disable = |body: &mut serde_json::Value| {
+        if kimi_supports_disabled_thinking_on_route(base_url, model) {
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+        }
+    };
+    if identity == Some(AuxProviderIdentity::Local)
+        || (identity.is_none() && preset == ModelPreset::LocalVllm)
+    {
         body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
         return;
     }
-    if provider == "deepseek" || preset == pinvou3_lib::platform::prefs::ModelPreset::Deepseek {
+    if identity == Some(AuxProviderIdentity::Deepseek)
+        || (identity.is_none() && preset == ModelPreset::Deepseek)
+    {
         body["thinking"] = serde_json::json!({ "type": "disabled" });
         return;
     }
-    if preset == pinvou3_lib::platform::prefs::ModelPreset::Kimi {
-        // Same model gate as the GUI (`kimi_supports_disabled_thinking`):
-        // only kimi-k2.5/k2.6 accept the disable body; the thinking variants
-        // and k2.7 get no reasoning control at all.
-        if kimi_supports_disabled_thinking(model) {
-            body["thinking"] = serde_json::json!({ "type": "disabled" });
+    match identity {
+        // Provider identity wins over the preset (mirrors the GUI/memory
+        // dispatch and the JS/prefs resolver order): an openrouter record on a
+        // Kimi preset row must not receive Moonshot controls.
+        Some(AuxProviderIdentity::Moonshot) => {
+            write_kimi_disable(body);
+            return;
         }
-        return;
+        Some(AuxProviderIdentity::Qwen) => {
+            body["enable_thinking"] = serde_json::json!(false);
+            return;
+        }
+        Some(AuxProviderIdentity::Volcengine)
+        | Some(AuxProviderIdentity::Zai)
+        | Some(AuxProviderIdentity::XiaomiMimo) => {
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+            return;
+        }
+        Some(AuxProviderIdentity::Minimax) => {
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+            body["reasoning_split"] = serde_json::json!(true);
+            return;
+        }
+        Some(AuxProviderIdentity::Other) => {}
+        Some(AuxProviderIdentity::Local | AuxProviderIdentity::Deepseek) | None => {}
     }
-    if matches!(
-        preset,
-        pinvou3_lib::platform::prefs::ModelPreset::Doubao
-            | pinvou3_lib::platform::prefs::ModelPreset::Glm
-            | pinvou3_lib::platform::prefs::ModelPreset::Mimo
-    ) {
-        body["thinking"] = serde_json::json!({ "type": "disabled" });
-        return;
-    }
-    if preset == pinvou3_lib::platform::prefs::ModelPreset::Minimax {
-        // Same pair of fields as the GUI's `ReasoningDialect::Minimax`: the
-        // disable body plus the split marker that keeps reasoning out of
-        // `content`.
-        body["thinking"] = serde_json::json!({ "type": "disabled" });
-        body["reasoning_split"] = serde_json::json!(true);
-        return;
+    if identity.is_none() {
+        match preset {
+            ModelPreset::Kimi if aux_provider_is_generic(provider) => {
+                write_kimi_disable(body);
+                return;
+            }
+            // Concrete non-Moonshot identity (e.g. openai) wins over the
+            // preset and falls through to the model-name fallback.
+            ModelPreset::Kimi => {}
+            ModelPreset::Qwen => {
+                body["enable_thinking"] = serde_json::json!(false);
+                return;
+            }
+            ModelPreset::Doubao | ModelPreset::Glm | ModelPreset::Mimo => {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+                return;
+            }
+            ModelPreset::Minimax => {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+                body["reasoning_split"] = serde_json::json!(true);
+                return;
+            }
+            _ => {}
+        }
     }
     let lower = model.to_ascii_lowercase();
-    if provider == "qwen"
-        || preset == pinvou3_lib::platform::prefs::ModelPreset::Qwen
-        || lower.contains("qwen")
-    {
+    if provider == "qwen" || lower.contains("qwen") {
         body["enable_thinking"] = serde_json::json!(false);
         return;
     }
@@ -2808,8 +2953,8 @@ mod tests {
         anthropic_stop_reason_says_truncated, apply_postprocess_reasoning_controls,
         asr_download_max_bytes, asr_preflight, asr_timeout_secs, download_to, execute,
         native_engine_timeout_secs, postprocess_anthropic_body, postprocess_chat_body,
-        postprocess_http_exchange, transcribe_with, voice_postprocess_input_clipped,
-        voice_postprocess_max_tokens, voice_postprocess_prompt,
+        postprocess_chat_request_builder, postprocess_http_exchange, transcribe_with,
+        voice_postprocess_input_clipped, voice_postprocess_max_tokens, voice_postprocess_prompt,
     };
 
     /// Serves `body` exactly once on a loopback `std::net::TcpListener` (no
@@ -2866,6 +3011,109 @@ content-length: {}\r\n\r\n{}",
             stream.write_all(response.as_bytes()).unwrap();
         });
         (format!("http://127.0.0.1:{port}"), rx)
+    }
+
+    /// Hit counter for [`serve_routes`], shaped like the desktop voice lane's
+    /// `models_mock` accessor: `hits_for` reports how many requests landed on
+    /// a route so a test can pin which leg fired and how often.
+    struct RouteMock {
+        base_url: String,
+        hits: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    }
+
+    impl RouteMock {
+        fn hits_for(&self, route: &str) -> usize {
+            self.hits
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(route)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    /// Path-routed loopback mock shaped like the desktop voice lane's
+    /// `models_mock::spawn` (`app/commands/voice.rs`): each request is
+    /// matched by exact request-target path (query stripped), answered with
+    /// that route's status/body, and counted per route. Unmatched requests
+    /// get a bare 404. Serves up to 4 sequential requests; every response
+    /// closes the connection so each leg is a distinct wire round-trip.
+    /// Hermetic: a `std::net::TcpListener` on loopback, no external network.
+    fn serve_routes(routes: &[(&str, u16, &str)]) -> RouteMock {
+        use std::io::{Read as _, Write as _};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let routes: Vec<(String, u16, String)> = routes
+            .iter()
+            .map(|(path, status, body)| ((*path).to_owned(), *status, (*body).to_owned()))
+            .collect();
+        let hits: Arc<Mutex<std::collections::HashMap<String, usize>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let hits_thread = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let read = match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => read,
+                    };
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((headers, received)) = text.split_once("\r\n\r\n") {
+                        let content_length = headers.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        });
+                        match content_length {
+                            // The length prefix ends the request: the client
+                            // holds the connection open awaiting the response.
+                            Some(length) if received.len() >= length => break,
+                            // No length prefix: the header block is the whole
+                            // request.
+                            None => break,
+                            Some(_) => {}
+                        }
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let target = request.split_whitespace().nth(1).unwrap_or("");
+                let path = target.split('?').next().unwrap_or(target);
+                let found = routes.iter().find(|(route, _, _)| route == path);
+                let record_key = found
+                    .map(|(route, _, _)| route.clone())
+                    .unwrap_or_else(|| path.to_owned());
+                *hits_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .entry(record_key)
+                    .or_insert(0) += 1;
+                let (status, reason, body) = match found {
+                    Some((_, status, body)) => {
+                        let reason = if *status == 200 { "OK" } else { "Mock Status" };
+                        (*status, reason, body.clone())
+                    }
+                    None => (404, "Not Found", "{}".to_owned()),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n\
+connection: close\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        RouteMock {
+            base_url: format!("http://127.0.0.1:{port}"),
+            hits,
+        }
     }
 
     /// Panic-safe env restore for the fixture tests below: each entry is a
@@ -3129,8 +3377,6 @@ content-length: {}\r\n\r\n{}",
     /// external network.
     #[test]
     fn anthropic_exchange_reports_a_max_tokens_stop_reason_as_truncated() {
-        use std::time::Duration;
-
         let (url, _request) = serve_once(
             "{\"content\":[{\"type\":\"text\",\"text\":\"cut mid sent\"}],\
 \"stop_reason\":\"max_tokens\",\"model\":\"m\"}"
@@ -3146,7 +3392,7 @@ content-length: {}\r\n\r\n{}",
             "user".to_owned(),
             "model".to_owned(),
             voice_postprocess_max_tokens("task", false),
-            Duration::from_secs(10),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
         )
         .expect("the mock exchange must succeed");
         assert_eq!(text, "cut mid sent");
@@ -3156,6 +3402,377 @@ content-length: {}\r\n\r\n{}",
         );
         // Sanity on the request that reached the wire: this is the Anthropic
         // Messages route with the version header, not the chat/completions one.
+    }
+
+    #[test]
+    fn postprocess_chat_request_builder_uses_expected_wire_urls() {
+        let client = reqwest::blocking::Client::new();
+        for (base, expected) in [
+            (
+                "https://api.moonshot.ai",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn//",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn/v1/",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://gateway.example/v1",
+                "https://gateway.example/v1/chat/completions",
+            ),
+        ] {
+            let request = postprocess_chat_request_builder(&client, base)
+                .build()
+                .expect("request builds");
+            assert_eq!(request.url().as_str(), expected, "{base}");
+            assert_eq!(request.method(), reqwest::Method::POST, "{base}");
+        }
+
+        // Versioned URL assembly mirrors the engine: explicit :443 still gets
+        // /v1 on the wire (semantic exact-route predicates remain fail-closed
+        // elsewhere).
+        let request = postprocess_chat_request_builder(&client, "https://api.moonshot.ai:443")
+            .build()
+            .expect("request builds");
+        assert_eq!(
+            request.url().path(),
+            "/v1/chat/completions",
+            "explicit :443 must dial /v1"
+        );
+        assert_eq!(request.method(), reqwest::Method::POST);
+
+        let source = include_str!("voice.rs");
+        let start = source
+            .find("fn postprocess_http_exchange(")
+            .expect("postprocess_http_exchange definition");
+        let body = &source[start..];
+        let end = body
+            .find("\n}\n")
+            .map(|offset| offset + 3)
+            .expect("postprocess_http_exchange end");
+        let region = &body[..end];
+        assert!(
+            region.contains("postprocess_chat_request_builder(&client, &base_url)"),
+            "postprocess_http_exchange must build its chat POST through the shared builder"
+        );
+        assert_eq!(
+            region.matches("chat_completions_url(").count(),
+            0,
+            "postprocess_http_exchange must not bypass the helper with a second chat URL builder"
+        );
+        // Route preservation (P2 review): the configured unversioned route
+        // must stay reachable from the exchange so an existing custom
+        // endpoint keeps serving voice postprocess (GUI parity).
+        assert!(
+            region.contains("pinvou3_lib::model_probe::chat_completions_fallback_url(&base_url)"),
+            "postprocess_http_exchange must derive its configured-route retry leg \
+             from the shared fallback helper"
+        );
+        assert!(
+            region.contains(
+                "response.status().as_u16() == 404 || response.status().as_u16() == 405",
+            ),
+            "the configured-route retry must stay gated on the primary 404/405 pair \
+             (round-34 review P2: the 405 is the explicit method refusal of the \
+             inferred `/v1` join on an unversioned custom service)"
+        );
+    }
+
+    /// Route preservation (P2 review): an existing custom endpoint that
+    /// serves ONLY the pre-mirror unversioned `{base}/chat/completions` keeps
+    /// serving `pinvou voice postprocess` — the engine-mirrored
+    /// `/v1/chat/completions` primary 404s once and the configured route is
+    /// retried exactly once with the identical wire. Same contract the GUI
+    /// lane pins in `app/commands/voice.rs`
+    /// (`call_voice_postprocess_model_falls_back_to_unversioned_route`).
+    /// Hermetic: the server is a `std::net::TcpListener` on loopback, no
+    /// external network.
+    #[test]
+    fn postprocess_exchange_falls_back_to_the_configured_route_on_404() {
+        let exchange = |base_url: String| {
+            postprocess_http_exchange(
+                base_url,
+                String::new(),
+                false,
+                "openai_compatible".to_owned(),
+                pinvou3_lib::platform::prefs::ModelPreset::Minimax,
+                voice_postprocess_prompt("task"),
+                "user".to_owned(),
+                "model".to_owned(),
+                voice_postprocess_max_tokens("task", false),
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+            )
+        };
+        let mock = serve_routes(&[
+            ("/v1/chat/completions", 404, "{}"),
+            (
+                "/chat/completions",
+                200,
+                "{\"choices\":[{\"message\":{\"content\":\"legacy ok\"},\
+\"finish_reason\":\"stop\"}]}",
+            ),
+        ]);
+        let (text, truncated) = exchange(mock.base_url.clone())
+            .expect("unversioned-only endpoints keep serving voice postprocess");
+        assert_eq!(text, "legacy ok");
+        assert!(!truncated);
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
+
+        // A versioned base keeps its route: no distinct fallback candidate,
+        // so the primary answer wins without a second request (the GUI's
+        // no-fallback branch, `chat_completions_fallback_url == None`).
+        let versioned = serve_routes(&[("/v1/chat/completions", 404, "{}")]);
+        let error = exchange(format!("{}/v1", versioned.base_url))
+            .expect_err("a versioned base has no distinct fallback route");
+        assert!(
+            error.to_string().contains("http 404"),
+            "the primary status must surface: {error}"
+        );
+        assert_eq!(
+            versioned.hits_for("/v1/chat/completions"),
+            1,
+            "a versioned base must not pay a second request"
+        );
+    }
+
+    /// Round-34 review P2: an unversioned custom service that accepts POST
+    /// `{base}/chat/completions` but refuses the inferred `/v1` join with an
+    /// explicit 405 keeps its working configured route — the `/v1` is our own
+    /// guess, so the method refusal points at the configured route, and
+    /// stopping there failed the CLI outright (the GUI lane fell back to
+    /// unprocessed text on the same fixture). The retry stays inside the
+    /// shared deadline (`send_before_deadline` legs). Hermetic: the server is
+    /// a `std::net::TcpListener` on loopback, no external network.
+    #[test]
+    fn postprocess_exchange_falls_back_to_the_configured_route_on_405() {
+        let exchange = |base_url: String| {
+            postprocess_http_exchange(
+                base_url,
+                String::new(),
+                false,
+                "openai_compatible".to_owned(),
+                pinvou3_lib::platform::prefs::ModelPreset::Minimax,
+                voice_postprocess_prompt("task"),
+                "user".to_owned(),
+                "model".to_owned(),
+                voice_postprocess_max_tokens("task", false),
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+            )
+        };
+        let mock = serve_routes(&[
+            ("/v1/chat/completions", 405, "{}"),
+            (
+                "/chat/completions",
+                200,
+                "{\"choices\":[{\"message\":{\"content\":\"legacy 405 ok\"},\
+\"finish_reason\":\"stop\"}]}",
+            ),
+        ]);
+        let (text, truncated) = exchange(mock.base_url.clone())
+            .expect("a 405 on the inferred route must not lose the configured route");
+        assert_eq!(text, "legacy 405 ok");
+        assert!(!truncated);
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
+
+        // A 405 that BOTH routes answer surfaces the fallback's 405 (the
+        // retry never fabricates a success).
+        let both = serve_routes(&[
+            ("/v1/chat/completions", 405, "{}"),
+            ("/chat/completions", 405, "{}"),
+        ]);
+        let error = exchange(both.base_url.clone())
+            .expect_err("both routes refusing POST must surface the method refusal");
+        assert!(
+            error.to_string().contains("http 405"),
+            "the fallback status must surface: {error}"
+        );
+        assert_eq!(both.hits_for("/chat/completions"), 1, "fallback leg once");
+    }
+
+    /// The 404/405-only policy: every other primary failure is surfaced
+    /// as-is. A 500 says the path exists and the service answered, so
+    /// switching routes could only launder the status (same convention as
+    /// the model probes' fallback rule); transport failures mean the host is
+    /// unreachable and are never helped by a second path either — both stay
+    /// distinct from the explicit 405 method refusal.
+    /// Hermetic: the server is a `std::net::TcpListener` on loopback, no
+    /// external network.
+    #[test]
+    fn postprocess_exchange_does_not_switch_routes_on_non_404_failures() {
+        let mock = serve_routes(&[
+            ("/v1/chat/completions", 500, "{}"),
+            (
+                "/chat/completions",
+                200,
+                "{\"choices\":[{\"message\":{\"content\":\"must not be reached\"}}]}",
+            ),
+        ]);
+        let error = postprocess_http_exchange(
+            mock.base_url.clone(),
+            String::new(),
+            false,
+            "openai_compatible".to_owned(),
+            pinvou3_lib::platform::prefs::ModelPreset::Minimax,
+            voice_postprocess_prompt("task"),
+            "user".to_owned(),
+            "model".to_owned(),
+            voice_postprocess_max_tokens("task", false),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .expect_err("a 500 on the primary route must surface");
+        assert!(
+            error.to_string().contains("http 500"),
+            "the primary status must surface: {error}"
+        );
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(
+            mock.hits_for("/chat/completions"),
+            0,
+            "a non-404 failure must leave the fallback route untouched"
+        );
+    }
+
+    /// Serves two sequential POSTs on one loopback port, each answered after
+    /// its own delay (review round-16 timing probe): the first answer is a
+    /// 404 (driving the route-preservation fallback), the second a 200 chat
+    /// body. Request bodies are drained by `Content-Length` before the delay
+    /// so the client's send never stalls on the socket. Hermetic: a
+    /// `std::net::TcpListener` on loopback, no external network.
+    fn serve_delayed_404_then_200(
+        first: std::time::Duration,
+        second: std::time::Duration,
+    ) -> String {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ok_body = "{\"choices\":[{\"message\":{\"content\":\"late ok\"}}]}";
+        std::thread::spawn(move || {
+            for (delay, response) in [
+                (
+                    first,
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                        .to_owned(),
+                ),
+                (
+                    second,
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: \
+                         close\r\ncontent-length: {}\r\n\r\n{}",
+                        ok_body.len(),
+                        ok_body
+                    ),
+                ),
+            ] {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buffer = [0u8; 4096];
+                let mut request = Vec::new();
+                loop {
+                    let read = match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => read,
+                    };
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((headers, received)) = text.split_once("\r\n\r\n") {
+                        let content_length = headers.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        });
+                        match content_length {
+                            Some(length) if received.len() >= length => break,
+                            None => break,
+                            Some(_) => {}
+                        }
+                    }
+                }
+                std::thread::sleep(delay);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Review round-16 P2: the route-preservation fallback shares ONE
+    /// deadline with the primary leg instead of restarting it. With a 2 s
+    /// budget, a primary 404 after 1.2 s followed by a fallback 200 after
+    /// another 1.2 s must fail at the budget — the reviewer measured the
+    /// per-leg-timeout shape succeeding at 12 s against an 8 s budget
+    /// (404@6 s + 200@6 s). The 0.2 s + 0.2 s control pins the happy path:
+    /// sharing the clock must not over-tighten a comfortably-in-budget
+    /// exchange. Hermetic: the server is a `std::net::TcpListener` on
+    /// loopback, no external network.
+    #[test]
+    fn postprocess_exchange_shares_one_deadline_across_the_route_fallback() {
+        let slow = serve_delayed_404_then_200(
+            std::time::Duration::from_millis(1200),
+            std::time::Duration::from_millis(1200),
+        );
+        let started = std::time::Instant::now();
+        let outcome = postprocess_http_exchange(
+            slow,
+            String::new(),
+            false,
+            "openai_compatible".to_owned(),
+            pinvou3_lib::platform::prefs::ModelPreset::Minimax,
+            voice_postprocess_prompt("task"),
+            "user".to_owned(),
+            "model".to_owned(),
+            voice_postprocess_max_tokens("task", false),
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            outcome.is_err(),
+            "the fallback leg must not get a fresh full timeout: the 1.2 s + 1.2 s pair \
+             succeeded at {elapsed:?} against a 2 s budget"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(2400),
+            "the exchange must stop at the shared deadline, took {elapsed:?}"
+        );
+
+        let fast = serve_delayed_404_then_200(
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(200),
+        );
+        let (text, truncated) = postprocess_http_exchange(
+            fast,
+            String::new(),
+            false,
+            "openai_compatible".to_owned(),
+            pinvou3_lib::platform::prefs::ModelPreset::Minimax,
+            voice_postprocess_prompt("task"),
+            "user".to_owned(),
+            "model".to_owned(),
+            voice_postprocess_max_tokens("task", false),
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .expect("a comfortably-in-budget exchange must keep succeeding");
+        assert_eq!(text, "late ok");
+        assert!(!truncated);
     }
 
     /// The postprocess lane must suppress thinking for the same deterministic
@@ -3169,10 +3786,17 @@ content-length: {}\r\n\r\n{}",
     fn reasoning_controls_cover_the_deterministic_vendor_presets() {
         use pinvou3_lib::platform::prefs::ModelPreset;
         let disabled = serde_json::json!({ "type": "disabled" });
+        let relay = "https://relay.example/v1";
         // Doubao, GLM, and MiMo all get the plain thinking-disable body.
         for preset in [ModelPreset::Doubao, ModelPreset::Glm, ModelPreset::Mimo] {
             let mut body = serde_json::json!({ "model": "m" });
-            apply_postprocess_reasoning_controls(&mut body, preset, "openai_compatible", "m");
+            apply_postprocess_reasoning_controls(
+                &mut body,
+                preset,
+                "openai_compatible",
+                relay,
+                "m",
+            );
             assert_eq!(
                 body["thinking"], disabled,
                 "{preset:?} must disable thinking"
@@ -3191,28 +3815,78 @@ content-length: {}\r\n\r\n{}",
             &mut body,
             ModelPreset::Minimax,
             "openai_compatible",
+            relay,
             "m",
         );
         assert_eq!(body["thinking"], disabled);
         assert_eq!(body["reasoning_split"], serde_json::json!(true));
-        // Kimi is model-gated like the GUI (`kimi_supports_disabled_thinking`):
-        // k2.5/k2.6 disable, thinking variants and k2.7 get no control.
+        // Kimi direct k2.5/k2.6 disable anywhere; membership aliases disable
+        // only on the exact Kimi Code route.
         for model in ["kimi-k2.6", "kimi-k2.5"] {
             let mut body = serde_json::json!({ "model": model });
             apply_postprocess_reasoning_controls(
                 &mut body,
                 ModelPreset::Kimi,
                 "openai_compatible",
+                relay,
                 model,
             );
             assert_eq!(body["thinking"], disabled, "{model} must disable thinking");
         }
-        for model in ["kimi-k2.6-thinking", "kimi-k2.7", "moonshot-v1-8k"] {
+        for (base_url, model) in [
+            ("https://api.kimi.com/coding/v1", "kimi-for-coding"),
+            ("https://api.kimi.ai/coding/v1", "kimi-for-coding-highspeed"),
+        ] {
+            let mut body = serde_json::json!({ "model": model });
+            apply_postprocess_reasoning_controls(
+                &mut body,
+                ModelPreset::Kimi,
+                "kimi",
+                base_url,
+                model,
+            );
+            assert_eq!(
+                body["thinking"], disabled,
+                "{model} on exact {base_url} must disable thinking"
+            );
+        }
+        for (base_url, model) in [
+            (relay, "kimi-for-coding"),
+            (relay, "kimi-for-coding-highspeed"),
+            (
+                "https://api.kimi.ai.evil.example/coding/v1",
+                "kimi-for-coding",
+            ),
+            ("https://api.moonshot.ai/v1", "kimi-for-coding"),
+            ("https://api.moonshot.ai", "kimi-for-coding-highspeed"),
+        ] {
+            let mut body = serde_json::json!({ "model": model });
+            apply_postprocess_reasoning_controls(
+                &mut body,
+                ModelPreset::Kimi,
+                "kimi",
+                base_url,
+                model,
+            );
+            assert!(
+                body.get("thinking").is_none(),
+                "membership alias {model} on relay {base_url} must not disable thinking"
+            );
+        }
+        for model in [
+            "kimi-k2.6-thinking",
+            "kimi-k2.7",
+            "kimi-for-coding-thinking",
+            "k3",
+            "k3.1-pro",
+            "moonshot-v1-8k",
+        ] {
             let mut body = serde_json::json!({ "model": model });
             apply_postprocess_reasoning_controls(
                 &mut body,
                 ModelPreset::Kimi,
                 "openai_compatible",
+                relay,
                 model,
             );
             assert!(
@@ -3227,6 +3901,7 @@ content-length: {}\r\n\r\n{}",
             &mut body,
             ModelPreset::Doubao,
             "openai_compatible",
+            relay,
             "doubao-qwen-tuned",
         );
         assert_eq!(
@@ -3241,6 +3916,7 @@ content-length: {}\r\n\r\n{}",
             &mut body,
             ModelPreset::OpenaiCompatible,
             "openai_compatible",
+            relay,
             "qwen3-32b",
         );
         assert_eq!(body["enable_thinking"], serde_json::json!(false));
@@ -3252,6 +3928,7 @@ content-length: {}\r\n\r\n{}",
             &mut body,
             ModelPreset::OpenaiCompatible,
             "openai_compatible",
+            relay,
             "deepseek-v5",
         );
         assert_eq!(
@@ -3259,6 +3936,151 @@ content-length: {}\r\n\r\n{}",
             "a deepseek model name must disable thinking: {body}"
         );
         assert!(body.get("enable_thinking").is_none());
+
+        // Provider identity wins over a conflicting preset.
+        let mut openrouter_kimi = serde_json::json!({ "model": "kimi-k2.6" });
+        apply_postprocess_reasoning_controls(
+            &mut openrouter_kimi,
+            ModelPreset::Kimi,
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "kimi-k2.6",
+        );
+        assert!(
+            openrouter_kimi.get("thinking").is_none(),
+            "openrouter provider on a Kimi preset must not get Moonshot controls: {openrouter_kimi}"
+        );
+        let mut openai_kimi = serde_json::json!({ "model": "kimi-k2.6" });
+        apply_postprocess_reasoning_controls(
+            &mut openai_kimi,
+            ModelPreset::Kimi,
+            "openai",
+            relay,
+            "kimi-k2.6",
+        );
+        assert!(
+            openai_kimi.get("thinking").is_none(),
+            "concrete openai provider identity must beat the Kimi preset: {openai_kimi}"
+        );
+        let mut moonshot_wins = serde_json::json!({ "model": "kimi-k2.6" });
+        apply_postprocess_reasoning_controls(
+            &mut moonshot_wins,
+            ModelPreset::OpenaiCompatible,
+            "moonshot",
+            relay,
+            "kimi-k2.6",
+        );
+        assert_eq!(
+            moonshot_wins["thinking"], disabled,
+            "Moonshot provider identity must win over a generic preset: {moonshot_wins}"
+        );
+    }
+
+    #[test]
+    fn postprocess_wire_body_matches_engine_on_official_routes() {
+        // Direct K3.1: canonical model + max_completion_tokens + low effort.
+        let wire_model = pinvou3_lib::model_wire::canonical_wire_model_for_provider(
+            "moonshot",
+            "https://api.moonshot.ai",
+            "kimi-k3.1-pro",
+        );
+        let field = pinvou3_lib::model_wire::chat_token_limit_field_for_provider(
+            "moonshot",
+            "https://api.moonshot.ai",
+            &wire_model,
+        );
+        assert_eq!(field, "max_completion_tokens");
+        let mut body = postprocess_chat_body(&wire_model, "sys", "user", 512, field);
+        apply_postprocess_reasoning_controls(
+            &mut body,
+            pinvou3_lib::platform::prefs::ModelPreset::Kimi,
+            "moonshot",
+            "https://api.moonshot.ai",
+            &wire_model,
+        );
+        pinvou3_lib::model_wire::apply_exact_kimi_low_effort_for_provider(
+            "moonshot",
+            &mut body,
+            "https://api.moonshot.ai",
+            &wire_model,
+        );
+        assert_eq!(body["model"], "kimi-k3.1-pro");
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["max_completion_tokens"], 512);
+        assert!(body.get("max_tokens").is_none());
+
+        // Membership K3.1: nested thinking.effort low, membership max_tokens.
+        let wire_model = pinvou3_lib::model_wire::canonical_wire_model_for_provider(
+            "moonshot",
+            "https://api.kimi.com/coding/v1",
+            "k3.1-pro",
+        );
+        let field = pinvou3_lib::model_wire::chat_token_limit_field_for_provider(
+            "moonshot",
+            "https://api.kimi.com/coding/v1",
+            &wire_model,
+        );
+        assert_eq!(field, "max_tokens");
+        let mut body = postprocess_chat_body(&wire_model, "sys", "user", 512, field);
+        pinvou3_lib::model_wire::apply_exact_kimi_low_effort_for_provider(
+            "moonshot",
+            &mut body,
+            "https://api.kimi.com/coding/v1",
+            &wire_model,
+        );
+        assert_eq!(
+            body["thinking"],
+            serde_json::json!({ "type": "enabled", "effort": "low" })
+        );
+        assert_eq!(body["max_tokens"], 512);
+
+        // MiniMax official route canonicalizes aliases and swaps the field.
+        let wire_model = pinvou3_lib::model_wire::canonical_wire_model_for_provider(
+            "minimax",
+            "https://api.minimax.io/v1",
+            "minimax-m-3",
+        );
+        let field = pinvou3_lib::model_wire::chat_token_limit_field_for_provider(
+            "minimax",
+            "https://api.minimax.io/v1",
+            &wire_model,
+        );
+        assert_eq!(wire_model, "MiniMax-M3");
+        assert_eq!(field, "max_completion_tokens");
+    }
+
+    /// Pin the call-site wiring, not just the helpers: the wire-body test
+    /// above composes the `pinvou3_lib::model_wire` facade manually, so
+    /// deleting the wiring inside `postprocess_http_exchange` would leave it
+    /// green (the memory/GUI lanes carry the same source pin —
+    /// `features/memory/tests.rs` and `app/commands/voice.rs`). The request
+    /// region must canonicalize the wire model and pick the token-limit field
+    /// through the shared facade and must run the exact-route K3/K3.1
+    /// low-tier shaping, so the CLI one-shot body keeps matching the GUI and
+    /// engine on the same route.
+    #[test]
+    fn postprocess_http_exchange_call_site_builds_wire_through_shared_helpers() {
+        let source = include_str!("voice.rs");
+        let start = source
+            .find("fn postprocess_http_exchange(")
+            .expect("postprocess_http_exchange definition present");
+        let region = &source[start
+            ..source[start..]
+                .find("fn anthropic_stop_reason_says_truncated(")
+                .expect("anthropic_stop_reason_says_truncated definition present")
+                + start];
+        assert!(
+            region.contains("canonical_wire_model_for_provider(")
+                && region.contains("chat_token_limit_field_for_provider("),
+            "postprocess_http_exchange must canonicalize the wire model and \
+             pick the token-limit field through the shared \
+             pinvou3_lib::model_wire facade"
+        );
+        assert!(
+            region.contains("apply_exact_kimi_low_effort_for_provider("),
+            "postprocess_http_exchange must apply the exact-route K3/K3.1 \
+             low-tier shaping like the GUI and memory lanes"
+        );
     }
 
     /// The postprocess request bodies must omit `temperature`, like the
@@ -3270,7 +4092,7 @@ content-length: {}\r\n\r\n{}",
     #[test]
     fn postprocess_bodies_omit_temperature_like_the_gui_wire() {
         for body in [
-            postprocess_chat_body("m", "sys", "user", 768),
+            postprocess_chat_body("m", "sys", "user", 768, "max_tokens"),
             postprocess_anthropic_body("m", "sys", "user", 2048),
         ] {
             assert!(
@@ -3278,7 +4100,7 @@ content-length: {}\r\n\r\n{}",
                 "no temperature on the postprocess wire: {body}"
             );
         }
-        let chat = postprocess_chat_body("m", "sys", "user", 768);
+        let chat = postprocess_chat_body("m", "sys", "user", 768, "max_tokens");
         assert_eq!(chat["model"], "m");
         assert_eq!(chat["max_tokens"], 768);
         assert_eq!(chat["stream"], serde_json::json!(false));
@@ -3294,8 +4116,6 @@ content-length: {}\r\n\r\n{}",
     /// `std::net::TcpListener` on loopback, no external network.
     #[test]
     fn minimax_exchange_sends_the_gui_thinking_disable_fields() {
-        use std::time::Duration;
-
         let (url, request_rx) = serve_once(
             "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}"
                 .to_owned(),
@@ -3310,7 +4130,7 @@ content-length: {}\r\n\r\n{}",
             "user".to_owned(),
             "model".to_owned(),
             voice_postprocess_max_tokens("task", false),
-            Duration::from_secs(10),
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
         )
         .expect("the mock exchange must succeed");
         assert_eq!(text, "ok");
@@ -3342,8 +4162,6 @@ content-length: {}\r\n\r\n{}",
     /// external network.
     #[test]
     fn voice_exchange_bearer_follows_the_keyless_declaration() {
-        use std::time::Duration;
-
         let body = "{\"choices\":[{\"message\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}";
         let header_of = |request: &str| -> Option<String> {
             request
@@ -3369,7 +4187,7 @@ content-length: {}\r\n\r\n{}",
                 "user".to_owned(),
                 "model".to_owned(),
                 voice_postprocess_max_tokens("task", false),
-                Duration::from_secs(10),
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
             )
             .expect("the mock exchange must succeed")
         };
@@ -3405,8 +4223,6 @@ content-length: {}\r\n\r\n{}",
     /// (undeclared + empty key sends no header) is pinned alongside.
     #[test]
     fn voice_anthropic_lane_honors_the_keyless_declaration() {
-        use std::time::Duration;
-
         let body =
             "{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\"}";
         let header_of = |request: &str| -> Option<String> {
@@ -3433,7 +4249,7 @@ content-length: {}\r\n\r\n{}",
                 "user".to_owned(),
                 "model".to_owned(),
                 voice_postprocess_max_tokens("task", false),
-                Duration::from_secs(10),
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
             )
             .expect("the mock exchange must succeed")
         };

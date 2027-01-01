@@ -434,7 +434,7 @@ fn parse_search_provider(raw: &str) -> Result<SearchProvider, CliError> {
 /// command variant must not be more private than the variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiscoveryProtocol {
-    /// OpenAI-compatible `GET {base}/models` (the default; also the ladder
+    /// OpenAI-compatible `GET models_probe_url(base)` (the default; also the ladder
     /// every loopback/private endpoint walks).
     OpenAiCompatible,
     /// Anthropic `/v1/models` with `x-api-key` + `anthropic-version`.
@@ -447,7 +447,9 @@ pub enum DiscoveryProtocol {
 /// native-protocol presets divert; every OpenAI-family preset — including
 /// `local_vllm` and the vendor endpoints (`glm` `/paas/v4`, Ark `/api/v3`,
 /// gemini's OpenAI-compatible surface) — walks the OpenAI-compatible ladder
-/// through `models_probe_url`, which never invents a `/v1` segment.
+/// through `models_probe_url`, which mirrors the engine's versioned URL rule
+/// (version-less bases gain `/v1`; glm `/paas/v4`, Ark `/api/v3`, and the
+/// Gemini `/v1beta/openai` surface keep their paths).
 fn protocol_for_preset(preset: ModelPreset) -> DiscoveryProtocol {
     match preset {
         ModelPreset::Anthropic => DiscoveryProtocol::Anthropic,
@@ -2351,6 +2353,7 @@ fn credential_state_str(state: CredentialState) -> &'static str {
 
 /// `GET {base}/models` result classification, mirroring
 /// `ModelConnectionTestResult` with the GUI's stable snake_case codes.
+#[derive(Debug)]
 struct ConnectionProbe {
     ok: bool,
     code: &'static str,
@@ -2386,14 +2389,15 @@ fn connection_error_result(error: &reqwest::Error) -> ConnectionProbe {
     }
 }
 
-/// `models test <id>`: GET `{base_url}/models` with the saved credential
+/// `models test <id>`: GET `models_probe_url(base_url)` with the saved credential
 /// (8s timeout; Anthropic official endpoints authenticate with x-api-key +
-/// anthropic-version). Request shape and auth split match the GUI "test
-/// connection" button exactly; the GUI-only part NOT reproduced is the
-/// success-path FACT ENRICHMENT (the GUI attaches the matched entry's
-/// context/output facts + fact_model to the result so its form can
-/// prefill — round-5 review m1: previously disclosed nowhere while the
-/// wording claimed "exactly").
+/// anthropic-version; the rewritten route's 404 retries the original
+/// configured route once, mirroring the GUI probe). Request shape and auth
+/// split match the GUI "test connection" button exactly; the GUI-only part
+/// NOT reproduced is the success-path FACT ENRICHMENT (the GUI attaches the
+/// matched entry's context/output facts + fact_model to the result so its
+/// form can prefill — round-5 review m1: previously disclosed nowhere while
+/// the wording claimed "exactly").
 fn test_connection<S: CredentialStore>(
     store: &S,
     id: &str,
@@ -2473,6 +2477,18 @@ fn run_connection_probe(base_url: &str, key: &str) -> ConnectionProbe {
                 };
             }
         };
+    // Route preservation (P2 review), mirroring the GUI `probe_model_connection`:
+    // the versioned rewrite must not orphan endpoints that only serve the
+    // unversioned `{base}/models` (their pre-mirror route); retry it once on
+    // 404 or 405 (round-34 review P2). Both are the signals that the
+    // rewritten path is not a GET listing route — the 405 comes from the
+    // `/v1` our own guess invented, and a configured route that answers
+    // `GET /models` may still serve one (the discovery listing lane and the
+    // GUI probe recovered this way while this lane kept failing, making a
+    // working service report "endpoint not found"). Auth failures (401/403),
+    // transport errors and 5xx stay on their own classifications.
+    let fallback_url = pinvou3_lib::model_probe::models_probe_fallback_url(base_url)
+        .and_then(|raw| reqwest::Url::parse(&raw).ok());
     let Some(client) = connection_client() else {
         return ConnectionProbe {
             ok: false,
@@ -2482,7 +2498,21 @@ fn run_connection_probe(base_url: &str, key: &str) -> ConnectionProbe {
         };
     };
     match connection_probe_request(client, &parsed_url, base_url, key).send() {
-        Ok(response) => connection_http_result(response.status()),
+        Ok(response) => {
+            let status = response.status();
+            if status.as_u16() == 404 || status.as_u16() == 405 {
+                return match fallback_url {
+                    Some(fallback) => {
+                        match connection_probe_request(client, &fallback, base_url, key).send() {
+                            Ok(response) => connection_http_result(response.status()),
+                            Err(error) => connection_error_result(&error),
+                        }
+                    }
+                    None => connection_http_result(status),
+                };
+            }
+            connection_http_result(status)
+        }
         Err(error) => connection_error_result(&error),
     }
 }
@@ -3972,22 +4002,41 @@ fn with_discovery_affinity(
     request
 }
 
-/// The OpenAI-compatible ladder: a single `GET {base}/models`
-/// (`models_probe_url` — no `/v1` is invented; glm `/paas/v4`, Ark `/api/v3`
-/// and gemini's OpenAI-compatible surface keep working because their real
-/// version segment is preserved), `{data}` or bare array accepted, entry cap
-/// 2000.
+/// The OpenAI-compatible ladder: `GET` at `models_probe_url(base)`
+/// (version-less bases gain `/v1`; glm `/paas/v4`, Ark `/api/v3`, and the
+/// Gemini `/v1beta/openai` surface keep their paths), `{data}` or bare array
+/// accepted, entry cap 2000. Route preservation (P2 review): when the rewrite
+/// moved the route, the original configured route is retried once on 404 or
+/// 405 — both are the signals that the rewritten path is not a GET listing
+/// route, and the configured route may still serve one (a bare local server
+/// answering `GET /models` with a 405 on `/v1/models` used to list and lost
+/// its list when the ladder started at the versioned path; the same 404/405
+/// pair is what the kind detector's `fetch_v1_models` fallback already
+/// retries). Existing custom endpoints that only serve an unversioned
+/// `/models` keep listing (the pre-mirror behavior, previously the FIRST
+/// request here); versioned endpoints and bare official authorities never
+/// take the extra leg, and when both routes answer 405 the primary status is
+/// kept. Authentication failures (401/403) and transport errors are never
+/// helped by switching paths and keep their own classification.
 fn discovery_openai_listing(base_url: &str, key: Option<&str>) -> EndpointModelsListing {
-    discovery_openai_listing_at(
+    let primary = discovery_openai_listing_at(
         &pinvou3_lib::model_probe::models_probe_url(base_url.trim()),
         base_url,
         key,
-    )
+    );
+    match (&primary.status, primary.http_status) {
+        (ListingStatus::Unsupported, Some(404 | 405)) => {
+            match pinvou3_lib::model_probe::models_probe_fallback_url(base_url.trim()) {
+                Some(fallback) => discovery_openai_listing_at(&fallback, base_url, key),
+                None => primary,
+            }
+        }
+        _ => primary,
+    }
 }
 
-/// URL-qualified variant (the GUI ladder's `ladder_openai_url` shape): the
-/// local `/v1` retry re-enters with the assembled `{base}/v1/models` while
-/// the gateway-affinity decision still keys on the ORIGINAL base_url.
+/// URL-qualified variant: the gateway-affinity decision still keys on the
+/// ORIGINAL base_url while the request targets the assembled URL.
 fn discovery_openai_listing_at(
     url: &str,
     base_url: &str,
@@ -4015,27 +4064,14 @@ fn discovery_openai_listing_at(
     }
 }
 
-/// The local short-circuit's OpenAI-compatible ladder + the bare-host `/v1`
-/// retry (round-3 review M4b, the GUI `ladder_openai_local` mirror): healthy
-/// local vLLM / Ollama-compat servers are commonly configured as a bare
-/// address where `{base}/models` 404s while the service answers at
-/// `{base}/v1/models`. Only the LOCAL lanes retry (this fn is called from
-/// the short-circuit branch only), only on Unsupported(404/405), and only
-/// when the base does not already end `/v1`; remote roots vary (glm
-/// `/paas/v4` etc.) and a blind `/v1` append would launder a real
-/// "path not found" into another 404.
+/// The local short-circuit's OpenAI-compatible ladder: `models_probe_url`
+/// already applies the engine's `versioned_base_url` rule, so bare local
+/// addresses dial `/v1/models` directly, and the unversioned-route
+/// preservation leg lives in [`discovery_openai_listing`] (shared with the
+/// remote lanes), so this wrapper carries no extra retry of its own (mirrors
+/// the GUI `ladder_openai_local`).
 fn discovery_openai_listing_local(base_url: &str, key: Option<&str>) -> EndpointModelsListing {
-    let trimmed = base_url.trim_end_matches('/');
-    if trimmed.ends_with("/v1") {
-        return discovery_openai_listing(base_url, key);
-    }
-    let first = discovery_openai_listing(base_url, key);
-    match (&first.status, first.http_status) {
-        (ListingStatus::Unsupported, Some(404 | 405)) => {
-            discovery_openai_listing_at(&format!("{trimmed}/v1/models"), base_url, key)
-        }
-        _ => first,
-    }
+    discovery_openai_listing(base_url, key)
 }
 
 /// One anthropic `/models` page → its entries, the `has_more` flag and the
@@ -5197,12 +5233,12 @@ fn settings_set(
             },
             || (),
             || {
-                if let Some(journal) = lane_default_journal.borrow().as_ref() {
-                    if let Err(restore_error) = journal.restore() {
-                        eprintln!(
-                            "[pinvou-cli] restore lane-default sidecar after a failed save also failed: {restore_error}"
-                        );
-                    }
+                if let Some(journal) = lane_default_journal.borrow().as_ref()
+                    && let Err(restore_error) = journal.restore()
+                {
+                    eprintln!(
+                        "[pinvou-cli] restore lane-default sidecar after a failed save also failed: {restore_error}"
+                    );
                 }
                 Ok(())
             },
@@ -7434,6 +7470,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn run_connection_probe_uses_shared_models_probe_url_helper() {
+        let source = include_str!("models.rs");
+        let start = source
+            .find("fn run_connection_probe(base_url: &str")
+            .expect("run_connection_probe present");
+        let tail = &source[start..];
+        let next_fn = tail
+            .find("\n/// The `models test` request")
+            .map(|i| i + 1)
+            .expect("connection_probe_request doc after run_connection_probe");
+        assert!(
+            tail[..next_fn].contains("models_probe_url(base_url)"),
+            "run_connection_probe must derive its GET URL via models_probe_url"
+        );
+    }
+
+    /// The shared helper mirrors the engine's `versioned_base_url` rule:
+    /// version-less bases (including bare official Moonshot) probe `/v1/models`,
+    /// versioned paths keep their version, and `/v1beta/openai` stays unversioned.
+    #[test]
+    fn models_probe_url_shared_helper_mirrors_engine_versioned_rule() {
+        for (base, expected) in [
+            (
+                "https://api.moonshot.ai",
+                "https://api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.moonshot.cn/",
+                "https://api.moonshot.cn/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai/custom",
+                "https://api.moonshot.ai/custom/v1/models",
+            ),
+            (
+                "https://gateway.example/custom",
+                "https://gateway.example/custom/v1/models",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "https://generativelanguage.googleapis.com/v1beta/openai/models",
+            ),
+        ] {
+            assert_eq!(
+                pinvou3_lib::model_probe::models_probe_url(base),
+                expected,
+                "{base}"
+            );
+        }
+    }
+
     /// `models test` does NOT follow redirects (round-4 review, the GUI
     /// `probe_model_connection` mirror — it switched to `Policy::none()`
     /// this PR): the lane carries `x-api-key` for anthropic official hosts,
@@ -7487,7 +7579,7 @@ mod tests {
                     let mut hits = log_thread.hits.lock().unwrap_or_else(|p| p.into_inner());
                     *hits.entry(path.clone()).or_insert(0) += 1;
                 }
-                let response = if path == "/models" {
+                let response = if path == "/v1/models" {
                     format!(
                         "HTTP/1.1 302 Found\r\nlocation: http://{}/elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
                         addr
@@ -7551,7 +7643,7 @@ mod tests {
                     let mut hits = log_thread.hits.lock().unwrap_or_else(|p| p.into_inner());
                     *hits.entry(path.clone()).or_insert(0) += 1;
                 }
-                let response = if path == "/models" {
+                let response = if path == "/v1/models" {
                     format!(
                         "HTTP/1.1 302 Found\r\nlocation: http://{}/elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
                         addr
@@ -7573,12 +7665,32 @@ mod tests {
         assert!(!probe.ok, "a redirect is not a successful probe");
         assert_eq!(probe.code, "redirect");
         assert_eq!(probe.http_status, Some(302));
-        assert_eq!(log.hits_for("/models"), 1, "no second hop was followed");
+        assert_eq!(log.hits_for("/v1/models"), 1, "no second hop was followed");
         assert_eq!(
             log.hits_for("/elsewhere"),
             0,
             "the location target must never be requested"
         );
+    }
+
+    /// P2 review regression: `models test` must still reach an existing
+    /// custom endpoint that serves ONLY the unversioned `{base}/models` — the
+    /// rewritten `/v1/models` 404s and the original configured route (the
+    /// pre-mirror first request) is retried once, mirroring the GUI probe.
+    #[test]
+    fn run_connection_probe_falls_back_to_unversioned_route() {
+        let mock = spawn_probe_mock(&[
+            ("/v1/models", 404, "{}"),
+            ("/models", 200, r#"{"data":[{"id":"legacy-model"}]}"#),
+        ]);
+        let probe = run_connection_probe(&mock.base_url, "");
+        assert!(
+            probe.ok,
+            "unversioned-only endpoints keep passing the connection test"
+        );
+        assert_eq!(probe.http_status, Some(200));
+        assert_eq!(mock.hits_for("/v1/models"), 1, "rewritten route once");
+        assert_eq!(mock.hits_for("/models"), 1, "original route retried once");
     }
 
     #[test]
@@ -9504,7 +9616,7 @@ mod tests {
             {"id":"no-facts"}
         ]}"#;
         let (base, log) = spawn_discover_mock(&discover_routes(&[(
-            "/models",
+            "/v1/models",
             vec![(200u16, body), (200, body)],
         )]));
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -9546,7 +9658,7 @@ mod tests {
         // The path was requested twice (candidate fallback + ladder); every
         // request must carry the same-origin trimmed bearer — the padding on
         // the environment value is trimmed by the ladder, not read verbatim.
-        let bearers = log.header_values("/models", "authorization");
+        let bearers = log.header_values("/v1/models", "authorization");
         assert!(
             bearers.len() == 2 && bearers.iter().all(|value| value == "Bearer route-key"),
             "the trimmed key goes out as the bearer on every request: {bearers:?}"
@@ -9559,7 +9671,7 @@ mod tests {
     fn discover_openai_accepts_the_bare_array_shape() {
         let body = r#"[{"id":"together-model","context_length":32768,"max_output_tokens":4096}]"#;
         let (base, _log) = spawn_discover_mock(&discover_routes(&[(
-            "/models",
+            "/v1/models",
             vec![(200u16, body), (200, body)],
         )]));
         let listing = run_endpoint_discovery(&base, None, DiscoveryProtocol::OpenAiCompatible);
@@ -9568,31 +9680,219 @@ mod tests {
         assert_eq!(listing.models[0].context_window_tokens, Some(32768));
     }
 
+    /// P2 review regression: an existing custom endpoint that serves ONLY the
+    /// unversioned `{base}/models` keeps listing — the rewritten `/v1/models`
+    /// 404s and the original configured route (the ladder's pre-mirror first
+    /// request) is retried once. The loopback mock walks the local
+    /// short-circuit, so the kind probe's `fetch_v1_models` also walks both
+    /// candidates; both routes must have been requested, and the listing
+    /// itself comes from the fallback body.
+    #[test]
+    fn discover_openai_falls_back_to_unversioned_route() {
+        let body = r#"{"data":[{"id":"legacy-model"}]}"#;
+        let (base, log) = spawn_discover_mock(&discover_routes(&[(
+            "/models",
+            vec![(200u16, body), (200, body)],
+        )]));
+        let listing = run_endpoint_discovery(&base, None, DiscoveryProtocol::OpenAiCompatible);
+        assert_eq!(listing.status, ListingStatus::Listed);
+        assert_eq!(listing.models.len(), 1);
+        assert_eq!(listing.models[0].id, "legacy-model");
+        assert!(
+            log.hits_for("/v1/models") >= 1,
+            "the rewritten route is tried first"
+        );
+        assert!(
+            log.hits_for("/models") >= 1,
+            "the original configured route stays reachable"
+        );
+    }
+
+    /// Review round-16 P2: a bare local endpoint that serves `GET /models`
+    /// but answers `GET /v1/models` with 405 used to list (the pre-mirror
+    /// ladder dialed the configured route first) and lost its list when the
+    /// rewrite made the ladder start at the versioned path — the kind
+    /// detector still read the original list (its `fetch_v1_models` fallback
+    /// already retries the 404/405 pair), so detection and the final listing
+    /// disagreed. A 405 on the rewritten route now retries the configured
+    /// route once, same as a 404: the rewrite is our guess, the configured
+    /// route is authoritative.
+    #[test]
+    fn discover_openai_falls_back_to_unversioned_route_on_405() {
+        let body = r#"{"data":[{"id":"legacy-405"}]}"#;
+        let (base, log) = spawn_discover_mock(&discover_routes(&[
+            ("/v1/models", vec![(405u16, "{}"), (405, "{}")]),
+            ("/models", vec![(200u16, body), (200, body)]),
+        ]));
+        let listing = run_endpoint_discovery(&base, None, DiscoveryProtocol::OpenAiCompatible);
+        assert_eq!(
+            listing.status,
+            ListingStatus::Listed,
+            "a 405 on the rewritten route must not drop a working unversioned list"
+        );
+        assert_eq!(listing.models.len(), 1);
+        assert_eq!(listing.models[0].id, "legacy-405");
+        assert!(
+            log.hits_for("/v1/models") >= 1,
+            "the rewritten route is tried first"
+        );
+        assert!(
+            log.hits_for("/models") >= 1,
+            "the original configured route stays reachable"
+        );
+    }
+
+    /// Round-34 review P2: the `models test` connection probe takes the same
+    /// 405 recovery as the discovery ladder. While this lane stayed 404-only,
+    /// discovery listed the same endpoint (fixture above) while the probe
+    /// answered `method_not_allowed` — a working service failing its
+    /// connectivity check. Both statuses point at the rewritten route our own
+    /// `/v1` guess invented; the configured route is retried once, a retry
+    /// that answers 405 keeps the honest classification, and auth failures
+    /// are never helped by switching paths.
+    #[test]
+    fn connection_probe_falls_back_to_unversioned_route_on_405() {
+        let body = r#"{"data":[{"id":"legacy-405"}]}"#;
+        let (base, log) = spawn_discover_mock(&discover_routes(&[
+            ("/v1/models", vec![(405u16, "{}"), (405, "{}")]),
+            ("/models", vec![(200u16, body), (200, body)]),
+        ]));
+        let probe = run_connection_probe(&base, "");
+        assert!(
+            probe.ok,
+            "a 405 on the inferred route must not fail a working unversioned service: {probe:?}"
+        );
+        assert_eq!(probe.http_status, Some(200));
+        assert_eq!(log.hits_for("/v1/models"), 1, "the rewritten route leads");
+        assert_eq!(
+            log.hits_for("/models"),
+            1,
+            "the configured route is retried once"
+        );
+
+        // Both routes 405: the configured route is retried once and its
+        // classification is the final answer.
+        let (base, log) = spawn_discover_mock(&discover_routes(&[
+            ("/v1/models", vec![(405u16, "{}"), (405, "{}")]),
+            ("/models", vec![(405u16, "{}"), (405, "{}")]),
+        ]));
+        let probe = run_connection_probe(&base, "");
+        assert!(!probe.ok);
+        assert_eq!(probe.code, "method_not_allowed");
+        assert_eq!(probe.http_status, Some(405));
+        assert_eq!(
+            log.hits_for("/models"),
+            1,
+            "the configured route is retried once"
+        );
+
+        // Authentication failure: no path switching.
+        let (base, log) = spawn_discover_mock(&discover_routes(&[
+            ("/v1/models", vec![(401u16, "{}"), (401, "{}")]),
+            ("/models", vec![(200u16, body), (200, body)]),
+        ]));
+        let probe = run_connection_probe(&base, "wrong-key");
+        assert!(!probe.ok);
+        assert_eq!(probe.code, "auth_invalid");
+        assert_eq!(
+            log.hits_for("/models"),
+            0,
+            "an auth failure must leave the configured route untouched"
+        );
+    }
+
+    /// The status pair stays distinct from everything else the rewritten
+    /// route can answer: a 405 that BOTH routes answer keeps its own status
+    /// (the retry surfaces the fallback's status, never a fabricated row),
+    /// and authentication/transport failures are never helped by switching
+    /// paths — 401 keeps its auth classification and never touches the
+    /// configured route, and a mid-stream body break (transport `network`)
+    /// ends the probe without a second leg.
+    #[test]
+    fn discover_route_fallback_stays_distinct_from_auth_and_transport() {
+        // Both routes 405: the configured route is retried once and its
+        // status is the final answer.
+        let (base, log) = spawn_discover_mock(&discover_routes(&[
+            ("/v1/models", vec![(405u16, "{}"), (405, "{}")]),
+            ("/models", vec![(405u16, "{}"), (405, "{}")]),
+        ]));
+        let listing = run_endpoint_discovery(&base, None, DiscoveryProtocol::OpenAiCompatible);
+        assert_eq!(listing.status, ListingStatus::Unsupported);
+        assert_eq!(listing.http_status, Some(405), "the 405 status is kept");
+        assert!(
+            log.hits_for("/models") >= 1,
+            "the configured route is retried once by the ladder"
+        );
+
+        // Authentication failure: no path switching.
+        let (base, log) = spawn_discover_mock(&discover_routes(&[
+            ("/v1/models", vec![(401u16, "{}"), (401, "{}")]),
+            (
+                "/models",
+                vec![
+                    (200u16, r#"{"data":[{"id":"must-not-list"}]}"#),
+                    (200, "{}"),
+                ],
+            ),
+        ]));
+        let listing = run_endpoint_discovery(&base, None, DiscoveryProtocol::OpenAiCompatible);
+        assert_eq!(listing.status, ListingStatus::AuthRequired);
+        assert_eq!(listing.http_status, Some(401));
+        assert_eq!(
+            log.hits_for("/models"),
+            0,
+            "an auth failure must leave the configured route untouched"
+        );
+
+        // Transport failure (mid-stream body break): classified as a
+        // transport error, no configured-route retry.
+        let (base, log) = spawn_discover_truncated_mock("/v1/models");
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _key = TempEnv::set("PINVOU_TEST_DISCOVER_MIDSTREAM_KEY", "midstream-key");
+        let outcome = discover(
+            &base,
+            Some("PINVOU_TEST_DISCOVER_MIDSTREAM_KEY"),
+            None,
+            Some(DiscoveryProtocol::OpenAiCompatible),
+            true,
+            OutputMode::Human,
+        )
+        .expect("a completed discovery is a result, not a command failure");
+        assert_eq!(outcome.exit_code, ExitCode::Failed);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&outcome.stdout).expect("single-line json");
+        assert_eq!(parsed["status"], "error");
+        assert_eq!(parsed["transport"], "network");
+        assert_eq!(
+            log.hits_for("/models"),
+            0,
+            "a transport failure must leave the configured route untouched"
+        );
+    }
+
     /// The error ladder, end to end through the mock: 401 → auth_required
     /// (and no retry on other paths), 404 → unsupported, 500 → error, and a
-    /// 200 HTML interstitial → unsupported with the status kept.
+    /// 200 HTML interstitial → unsupported with the status kept. The 405 row
+    /// moved to the dedicated round-16 tests below: like a 404, it now means
+    /// "the rewritten path is not a GET listing route" and retries the
+    /// configured route once.
     #[test]
     fn discover_openai_error_ladder_is_pinned() {
         for (status, expected, name) in [
             (401u16, ListingStatus::AuthRequired, "auth"),
             (403, ListingStatus::AuthRequired, "auth-403"),
             (404, ListingStatus::Unsupported, "unsupported-404"),
-            (405, ListingStatus::Unsupported, "unsupported-405"),
             (500, ListingStatus::Error, "error-500"),
         ] {
             let body = "{}";
-            // Round-3 review M4b: a bare LOCAL base now retries
-            // `{base}/v1/models` on 404/405 (the GUI `ladder_openai_local`
-            // mirror), so the raw status rows drive a `/v1`-suffixed base
-            // where the ladder answers `/v1/models` directly and no retry
-            // applies. The retry itself is pinned by
-            // `discover_bare_local_base_retries_v1_models`.
-            let v1_base = matches!(status, 404 | 405);
+            // Bare LOCAL bases now dial `/v1/models` directly through the
+            // shared versioned URL rule, so every status row answers on the
+            // ladder's first request.
             let (base, _log) = spawn_discover_mock(&discover_routes(&[(
-                if v1_base { "/v1/models" } else { "/models" },
+                "/v1/models",
                 vec![(status, body), (status, body)],
             )]));
-            let driven = if v1_base { format!("{base}/v1") } else { base };
+            let driven = base;
             let listing =
                 run_endpoint_discovery(&driven, None, DiscoveryProtocol::OpenAiCompatible);
             assert_eq!(listing.status, expected, "{name}");
@@ -9603,7 +9903,7 @@ mod tests {
             );
         }
         let (base, _log) = spawn_discover_mock(&discover_routes(&[(
-            "/models",
+            "/v1/models",
             vec![
                 (200u16, "<html>please log in to the wifi</html>"),
                 (200, "<html>"),
@@ -9642,9 +9942,9 @@ mod tests {
         assert_eq!(listing.transport, None, "a decided status is not transport");
         assert!(listing.models.is_empty(), "failures carry no half data");
         assert_eq!(
-            log.hits_for("/models"),
+            log.hits_for("/v1/models"),
             2,
-            "candidate fallback + ladder, each answered once — no third hop"
+            "candidate primary + ladder, each answered once — no third hop"
         );
         assert_eq!(
             log.hits_for("/elsewhere"),
@@ -9662,7 +9962,7 @@ mod tests {
     /// misclassification this lane used to make.
     #[test]
     fn discover_midstream_body_break_classifies_as_transport_error() {
-        let (base, log) = spawn_discover_truncated_mock("/models");
+        let (base, log) = spawn_discover_truncated_mock("/v1/models");
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _key = TempEnv::set("PINVOU_TEST_DISCOVER_MIDSTREAM_KEY", "midstream-key");
         let outcome = discover(
@@ -9699,9 +9999,9 @@ mod tests {
             "failures carry no half data"
         );
         assert_eq!(
-            log.hits_for("/models"),
+            log.hits_for("/v1/models"),
             2,
-            "candidate fallback + ladder, each cut short once"
+            "candidate primary + ladder, each cut short once"
         );
     }
 
@@ -9774,8 +10074,7 @@ mod tests {
                 "/get_server_info",
                 vec![(200u16, r#"{"version":"88251e38","model_path":"qwen3.8"}"#)],
             ),
-            ("/v1/models", vec![(200u16, models)]),
-            ("/models", vec![(200u16, models)]),
+            ("/v1/models", vec![(200u16, models), (200, models)]),
         ]));
         let listing = run_endpoint_discovery(&base, None, DiscoveryProtocol::OpenAiCompatible);
         assert_eq!(listing.status, ListingStatus::Listed);
@@ -9794,10 +10093,10 @@ mod tests {
         );
         assert_eq!(
             log.hits_for("/v1/models"),
-            1,
-            "the candidate round's owned_by fetch"
+            2,
+            "the candidate round's owned_by fetch plus the compat ladder"
         );
-        assert_eq!(log.hits_for("/models"), 1, "the ladder's compat fetch");
+        assert_eq!(log.hits_for("/models"), 0);
     }
 
     /// The anthropic ladder's pagination and its round-4 (M6) host-split
@@ -10279,47 +10578,29 @@ mod tests {
         );
     }
 
-    /// Round-3 review M4b: a bare local base (no `/v1` segment) whose
-    /// `{base}/models` 404s retries `{base}/v1/models` once — the GUI's
-    /// `ladder_openai_local` mirror. The GUI listed here; the CLI previously
-    /// pinned the same healthy vLLM as `unsupported(404)`, contradicting the
-    /// mirror claim. The kind probe (vLLM owned_by via `/v1/models`) and the
-    /// listing retry are the two `/v1/models` hits.
+    /// Version-less local bases now dial `/v1/models` directly through the
+    /// shared versioned URL rule: the kind probe and the ladder each hit
+    /// `/v1/models`; the legacy `/models` 404-retry leg is gone.
     #[test]
-    fn discover_bare_local_base_retries_v1_models() {
-        // Queue shape (the candidate round runs first): the kind probe's
-        // primary `/v1/models` 404s and its `/models` fallback 404s; the
-        // ladder's primary `/models` 404s again; the bare-base listing
-        // retry finally hits `/v1/models` and lists.
-        let (base, log) = spawn_discover_mock(&discover_routes(&[
-            ("/models", vec![(404u16, "{}"), (404, "{}")]),
-            (
-                "/v1/models",
-                vec![
-                    (404u16, "{}"),
-                    (
-                        200u16,
-                        r#"{"data":[{"id":"bare-vllm","max_model_len":4096}]}"#,
-                    ),
-                ],
-            ),
-        ]));
+    fn discover_bare_local_base_dials_v1_models_directly() {
+        let (base, log) = spawn_discover_mock(&discover_routes(&[(
+            "/v1/models",
+            vec![
+                (
+                    200u16,
+                    r#"{"data":[{"id":"bare-vllm","max_model_len":4096}]}"#,
+                ),
+                (200, r#"{"data":[{"id":"bare-vllm","max_model_len":4096}]}"#),
+            ],
+        )]));
         let listing = run_endpoint_discovery(&base, None, DiscoveryProtocol::OpenAiCompatible);
         assert_eq!(listing.status, ListingStatus::Listed);
         assert_eq!(listing.server_kind, Some("generic"));
         assert_eq!(listing.models.len(), 1);
         assert_eq!(listing.models[0].id, "bare-vllm");
         assert_eq!(listing.models[0].context_window_tokens, Some(4096));
-        assert_eq!(
-            log.hits_for("/models"),
-            2,
-            "the kind probe fallback plus the ladder primary"
-        );
-        assert_eq!(
-            log.hits_for("/v1/models"),
-            2,
-            "the kind probe primary plus the bare-base listing retry"
-        );
+        assert_eq!(log.hits_for("/v1/models"), 2);
+        assert_eq!(log.hits_for("/models"), 0);
     }
 
     /// Round-3 review M4a: a detected Ollama whose `/api/tags` fails
@@ -10363,8 +10644,10 @@ mod tests {
                 vec![(200u16, tags), (503, "{}"), (200u16, r#"{"models":[]}"#)],
             ),
             ("/api/ps", vec![(503u16, "{}")]),
-            ("/models", vec![(404u16, "{}")]),
-            ("/v1/models", vec![(404u16, "{}"), (404u16, "{}")]),
+            (
+                "/v1/models",
+                vec![(404u16, "{}"), (404u16, "{}"), (404u16, "{}")],
+            ),
         ]));
         let listing = run_endpoint_discovery(&base, None, DiscoveryProtocol::OpenAiCompatible);
         assert_eq!(listing.status, ListingStatus::Unsupported);
@@ -10513,24 +10796,18 @@ mod tests {
         assert_eq!(listing.status, ListingStatus::Listed);
         assert_eq!(listing.server_kind, Some("lm_studio"));
         assert_eq!(listing.models[0].id, "authed-x");
-        // Both `/v1/models` rounds (the kind probe and the compat retry)
-        // ride the caller's key, and so does the `{base}/models` first leg
-        // the compat ladder tries before its 404-driven retry.
+        // Both `/v1/models` rounds (the kind probe and the compat ladder)
+        // ride the caller's key; the legacy `/models` leg is no longer used.
         assert_eq!(
             log.header_values("/v1/models", "authorization"),
             vec![
                 "Bearer sk-live-123".to_string(),
                 "Bearer sk-live-123".to_string()
             ],
-            "the compat fallback must send the caller's key"
-        );
-        assert_eq!(
-            log.header_values("/models", "authorization"),
-            vec!["Bearer sk-live-123".to_string()],
-            "the compat ladder's first leg is keyed too"
+            "the compat ladder must send the caller's key"
         );
         assert_eq!(log.hits_for("/api/v0/models"), 2);
-        assert_eq!(log.hits_for("/models"), 1, "the compat ladder's first leg");
+        assert_eq!(log.hits_for("/models"), 0);
         assert_eq!(log.hits_for("/v1/models"), 2);
     }
 
@@ -10580,11 +10857,11 @@ mod tests {
         assert_eq!(listing.models[0].id, "authed-x");
         assert_eq!(listing.models[0].context_window_tokens, Some(4096));
         assert_eq!(log.hits_for("/api/v0/models"), 2, "candidate plus ladder");
-        assert_eq!(log.hits_for("/models"), 1, "the compat ladder's first leg");
+        assert_eq!(log.hits_for("/models"), 0);
         assert_eq!(
             log.hits_for("/v1/models"),
             2,
-            "the kind probe plus the compat retry"
+            "the kind probe plus the compat ladder"
         );
         assert_eq!(
             log.header_values("/v1/models", "authorization"),
@@ -10625,15 +10902,11 @@ mod tests {
         );
         assert!(listing.models.is_empty(), "failures carry no half data");
         assert_eq!(log.hits_for("/api/v0/models"), 2, "candidate plus ladder");
-        assert_eq!(
-            log.hits_for("/models"),
-            1,
-            "the compat ladder's first leg fails at transport and does not retry"
-        );
+        assert_eq!(log.hits_for("/models"), 0);
         assert_eq!(
             log.hits_for("/v1/models"),
-            1,
-            "only the candidate kind probe; a transport failure never retries"
+            2,
+            "the candidate kind probe plus the compat ladder's single request"
         );
     }
 
@@ -10713,7 +10986,7 @@ mod tests {
     #[test]
     fn discover_never_fills_lengths_from_a_catalog() {
         let (base, _log) = spawn_discover_mock(&discover_routes(&[(
-            "/models",
+            "/v1/models",
             vec![
                 (
                     200u16,
@@ -10918,7 +11191,7 @@ mod tests {
         // End to end: the value that reaches the wire carries no newline.
         let body = r#"{"data":[{"id":"m"}]}"#;
         let (base, log) = spawn_discover_mock(&discover_routes(&[(
-            "/models",
+            "/v1/models",
             vec![(200u16, body), (200, body)],
         )]));
         let outcome = discover(
@@ -10931,7 +11204,7 @@ mod tests {
         )
         .expect("a completed discovery is a result, not a command failure");
         assert_eq!(outcome.exit_code, ExitCode::Success);
-        let bearers = log.header_values("/models", "authorization");
+        let bearers = log.header_values("/v1/models", "authorization");
         assert!(
             bearers.len() == 2 && bearers.iter().all(|value| value == "Bearer sk-x"),
             "every request presents the trimmed credential: {bearers:?}"
@@ -11973,7 +12246,7 @@ mod tests {
     #[test]
     fn stock_conversion_conflicting_identity_refuses_before_the_credential_write() {
         let _env_lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let home = TempHome::new("add-stock-conflict-precheck");
+        let _home = TempHome::new("add-stock-conflict-precheck");
         let _key = TempEnv::set("MODELS_UNIT_TEST_KEY", "sk-conflict");
         let store = RecordingStore::new();
 

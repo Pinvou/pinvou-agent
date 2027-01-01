@@ -1152,7 +1152,7 @@ fn model_connection_error_result(err: &reqwest::Error) -> ModelConnectionTestRes
     model_connection_result(false, code, message, detail, None)
 }
 
-/// 测试连接:GET {base_url}/models(OpenAI 兼容标准端点),验 base_url + key 可达。
+/// Connection test: GET `models_probe_url(base_url)` (versioned URL rule), validating base_url + key reachability.
 #[tauri::command]
 pub async fn test_model_connection(
     base_url: String,
@@ -1221,8 +1221,9 @@ pub(crate) async fn probe_endpoint_models(
     .await)
 }
 
-/// 连接探测核心:GET models probe URL 验证服务可达与凭据可用。
-/// 复用方:设置页「测试连接」按钮。
+/// 连接探测核心:GET models probe URL 验证服务可达与凭据可用(版本化改写
+/// 落空 404 时按 `models_probe_fallback_url` 补一发原始路由,恢复仅服务
+/// 未版本化路由的存量端点)。复用方:设置页「测试连接」按钮。
 pub async fn probe_model_connection(
     base_url: &str,
     api_key: &str,
@@ -1242,6 +1243,17 @@ pub async fn probe_model_connection(
             );
         }
     };
+    // Route preservation (P2 review): the versioned rewrite must not orphan
+    // existing custom endpoints that only serve the unversioned `{base}/models`
+    // (their pre-mirror route); retry it once on 404 or 405 (round-34 review
+    // P2). Both are the signals that the rewritten path is not a GET listing
+    // route — the 405 comes from the `/v1` our own guess invented, and the
+    // configured route may still serve one. The discovery lanes already
+    // recover this way; leaving this lane 404-only kept a working service
+    // failing its connection test. Auth failures (401/403), transport errors
+    // and 5xx keep their own classifications.
+    let fallback_url = crate::core::model_endpoint::models_probe_fallback_url(base_url)
+        .and_then(|raw| reqwest::Url::parse(&raw).ok());
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
         // 禁用重定向(round-3 审 minor:与发现阶梯同一泄漏面):reqwest 跨源
@@ -1262,12 +1274,6 @@ pub async fn probe_model_connection(
             );
         }
     };
-    // Anthropic 官方端点用 x-api-key + anthropic-version,不接受 Bearer。
-    let is_anthropic = crate::core::model_endpoint::is_anthropic_api_url(&parsed_url);
-    // 成功 body 的列表形态用同一份已解析 URL 判定(anthropic 官方主机 /
-    // gemini 原生路径),不再二次解析。
-    let listing_shape = models_listing_shape(&parsed_url);
-    let mut req = client.get(parsed_url);
     let key = match resolve_probe_key(api_key, model_id, no_auth) {
         Ok(Some(key)) => key,
         Ok(None) => String::new(),
@@ -1281,49 +1287,66 @@ pub async fn probe_model_connection(
             );
         }
     };
-    if !key.trim().is_empty() {
-        if is_anthropic {
-            req = crate::core::model_endpoint::apply_anthropic_auth_headers(req, &key);
-        } else {
-            req = req.bearer_auth(key.trim());
-        }
-    }
-    let req =
-        crate::core::model_endpoint::with_opencode_session_header(req, base_url, "connection-test");
-    match req.send().await {
-        Ok(mut resp) => {
-            // 既有行为(状态阶梯、错误分类)原样保留;成功时额外做一次限长
-            // body 读取,把命中条目的自报长度接进结果(§2.4)。
-            let result = model_connection_http_result(resp.status());
-            if !result.ok {
-                return result;
-            }
-            // model_id 未解析出配置名(None / 未知 id / 空白):没有匹配
-            // 目标,连限长 body 读取都不必发生——富化读取只服务命中条目,
-            // 借用激活模型名字的回退被 configured_model_name 刻意拒绝。
-            // 与发现列表共用 core 的限长读取器(minor-11:同一 chunk 循环、
-            // 各自上限;全部 Err 一律折叠为「无事实」,探测结果不受影响)。
-            // fact_model 是解析出的配置名本身(round-3 审 M2):即使条目
-            // 未命中也回带,前端据此对齐表单模型与事实模型。
-            let configured = configured_model_name(model_id);
-            let facts = match configured.as_deref() {
-                Some(name) => {
-                    match crate::core::endpoint_discovery::read_json_body_bounded(
-                        &mut resp,
-                        CONNECTION_MODELS_BODY_CAP_BYTES,
-                    )
-                    .await
-                    {
-                        Ok(value) => connection_model_facts(&value, listing_shape, Some(name)),
-                        Err(_) => None,
-                    }
-                }
-                None => None,
+    // Anthropic 官方端点用 x-api-key + anthropic-version,不接受 Bearer。
+    // 鉴权与亲和头只随 base_url / key 走,主候选与回退路由共用同一装配。
+    let build_request = |request_url: reqwest::Url| {
+        let is_anthropic = crate::core::model_endpoint::is_anthropic_api_url(&request_url);
+        let mut req = client.get(request_url);
+        if !key.trim().is_empty() {
+            req = if is_anthropic {
+                crate::core::model_endpoint::apply_anthropic_auth_headers(req, &key)
+            } else {
+                req.bearer_auth(key.trim())
             };
-            attach_connection_model_facts(result, facts, configured)
         }
-        Err(e) => model_connection_error_result(&e),
+        crate::core::model_endpoint::with_opencode_session_header(req, base_url, "connection-test")
+    };
+    let mut request_url = parsed_url;
+    let mut resp = match build_request(request_url.clone()).send().await {
+        Ok(resp) => resp,
+        Err(e) => return model_connection_error_result(&e),
+    };
+    if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
+        if let Some(fallback) = fallback_url {
+            request_url = fallback;
+            resp = match build_request(request_url.clone()).send().await {
+                Ok(resp) => resp,
+                Err(e) => return model_connection_error_result(&e),
+            };
+        }
     }
+    // 成功 body 的列表形态用实际请求的 URL 判定(anthropic 官方主机 /
+    // gemini 原生路径),回退命中时即回退路由本身,不再二次解析。
+    let listing_shape = models_listing_shape(&request_url);
+    // 既有行为(状态阶梯、错误分类)原样保留;成功时额外做一次限长
+    // body 读取,把命中条目的自报长度接进结果(§2.4)。
+    let result = model_connection_http_result(resp.status());
+    if !result.ok {
+        return result;
+    }
+    // model_id 未解析出配置名(None / 未知 id / 空白):没有匹配
+    // 目标,连限长 body 读取都不必发生——富化读取只服务命中条目,
+    // 借用激活模型名字的回退被 configured_model_name 刻意拒绝。
+    // 与发现列表共用 core 的限长读取器(minor-11:同一 chunk 循环、
+    // 各自上限;全部 Err 一律折叠为「无事实」,探测结果不受影响)。
+    // fact_model 是解析出的配置名本身(round-3 审 M2):即使条目
+    // 未命中也回带,前端据此对齐表单模型与事实模型。
+    let configured = configured_model_name(model_id);
+    let facts = match configured.as_deref() {
+        Some(name) => {
+            match crate::core::endpoint_discovery::read_json_body_bounded(
+                &mut resp,
+                CONNECTION_MODELS_BODY_CAP_BYTES,
+            )
+            .await
+            {
+                Ok(value) => connection_model_facts(&value, listing_shape, Some(name)),
+                Err(_) => None,
+            }
+        }
+        None => None,
+    };
+    attach_connection_model_facts(result, facts, configured)
 }
 
 /// 配置模型的 wire 名(事实匹配目标):只按显式 `model_id` 解析已保存模型
@@ -1505,20 +1528,24 @@ fn summarize_image_probe_text(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn image_capability_test_payload(model: &str) -> serde_json::Value {
+fn image_capability_test_payload(model: &str, base_url: &str) -> serde_json::Value {
     // Note: never carry temperature — models like kimi-for-coding only accept
     // the default, and an explicit value gets a 400.
+    let wire_model = crate::core::model_wire::canonical_wire_model_for_base_url(base_url, model);
+    let max_tokens_field =
+        crate::core::model_wire::chat_token_limit_field_for_base_url(base_url, &wire_model);
     let needs_reasoning_budget =
-        crate::features::assistant::image_capability::moonshot_model_needs_reasoning_budget(model)
-            || crate::features::assistant::image_capability::xai_model_needs_reasoning_budget(
-                model,
-            );
+        crate::features::assistant::image_capability::moonshot_model_needs_reasoning_budget(
+            &wire_model,
+        ) || crate::features::assistant::image_capability::xai_model_needs_reasoning_budget(
+            &wire_model,
+        );
     let thinking_model =
         crate::features::assistant::image_capability::moonshot_model_requires_explicit_thinking(
-            model,
+            &wire_model,
         );
     let mut payload = serde_json::json!({
-        "model": model,
+        "model": wire_model.clone(),
         "messages": [{
             "role": "user",
             "content": [
@@ -1540,22 +1567,28 @@ fn image_capability_test_payload(model: &str) -> serde_json::Value {
         // below: K3.1 needs the reasoning budget while its legacy thinking
         // parameter stays omitted (round-5 review — sharing one boolean
         // silently dropped the K3.1 probe budget to 64).
-        "max_tokens": if needs_reasoning_budget {
-            IMAGE_CAPABILITY_TEST_MAX_TOKENS_THINKING
-        } else {
-            IMAGE_CAPABILITY_TEST_MAX_TOKENS
-        },
         "stream": false,
+    });
+    payload[max_tokens_field] = serde_json::json!(if needs_reasoning_budget {
+        IMAGE_CAPABILITY_TEST_MAX_TOKENS_THINKING
+    } else {
+        IMAGE_CAPABILITY_TEST_MAX_TOKENS
     });
     // Models whose contract requires the legacy top-level `thinking` field
     // (kimi-for-coding etc.): same shape as the bridge real send path (see
     // `moonshot_model_requires_explicit_thinking`). Omitting it gets the
     // request rejected by the gateway and the probe misreported as
     // "unsupported" (live-tested 2026-08). K3.1 is deliberately NOT injected
-    // here: its contract is the top-level reasoning_effort ladder.
+    // here on custom routes: its contract is the top-level reasoning_effort
+    // ladder; exact paired official routes get the shared low-tier shape below.
     if thinking_model {
         payload["thinking"] = serde_json::json!({ "type": "enabled" });
     }
+    crate::core::model_wire::apply_exact_kimi_low_effort_for_base_url(
+        &mut payload,
+        base_url,
+        &wire_model,
+    );
     payload
 }
 
@@ -1824,10 +1857,12 @@ fn image_capability_transport_error(err: &reqwest::Error) -> ImageCapabilityTest
     image_capability_result("error", false, summary, None)
 }
 
-/// 识图探测核心(设计 §7.3):POST {base_url}/chat/completions 携带内置纯色 PNG,
-/// 返回 `ImageCapabilityTestResult`(不发 Result 错误——连接失败等也收敛为结果)。
-/// 入参与凭据解析和 test_model_connection 一致:表单新填 key 优先,否则读已保存凭据。
-/// 复用方:设置页「测试图片能力」按钮。
+/// Image-capability probe core (design section 7.3): POSTs the built-in solid-color
+/// PNG to the URL assembled by image_probe_request_url, returning
+/// `ImageCapabilityTestResult` (never a Result error — connection failures also
+/// fold into a result). Input and credential resolution match
+/// test_model_connection: a newly entered form key wins, otherwise the saved
+/// credential is read. Used by the Settings page "Test image capability" button.
 pub async fn run_image_capability_probe(
     model: &str,
     base_url: &str,
@@ -1849,8 +1884,7 @@ pub async fn run_image_capability_probe(
     // 协议判定与 Anthropic Messages URL 拼接(原始 base_url 若保留
     // /chat/completions 后缀,anthropic_messages_url 会拼出 404 路径)。
     let base_url_stripped = crate::platform::prefs::model::strip_chat_completions_suffix(base_url);
-    let url = format!("{base_url_stripped}/chat/completions");
-    let parsed_url = match reqwest::Url::parse(&url) {
+    let parsed_url = match reqwest::Url::parse(base_url_stripped.trim()) {
         Ok(url) => url,
         Err(e) => {
             return image_capability_result(
@@ -1892,6 +1926,66 @@ pub async fn run_image_capability_probe(
         .await
 }
 
+/// Image-capability probe request URL: Anthropic goes through
+/// `anthropic_messages_url`, OpenAI-compatible through `chat_completions_url`
+/// (version-less bases get `/v1` appended, same source as the actual send
+/// address).
+fn image_probe_request_url(base_url_stripped: &str, is_anthropic: bool) -> String {
+    if is_anthropic {
+        crate::core::model_endpoint::anthropic_messages_url(base_url_stripped)
+    } else {
+        crate::core::model_endpoint::chat_completions_url(base_url_stripped)
+    }
+}
+
+/// Builds the exact HTTP request sent by the image-capability probe so unit
+/// tests can assert the wire URL/body for official and custom routes without
+/// needing DNS control over an external host.
+fn image_probe_request_builder(
+    client: &reqwest::Client,
+    model: &str,
+    base_url_stripped: &str,
+    key: &str,
+    is_anthropic: bool,
+) -> reqwest::RequestBuilder {
+    image_probe_request_builder_at(
+        client,
+        &image_probe_request_url(base_url_stripped, is_anthropic),
+        model,
+        base_url_stripped,
+        key,
+        is_anthropic,
+    )
+}
+
+/// URL-parameterized variant of [`image_probe_request_builder`]: the
+/// route-preservation retry re-enters with the original configured route
+/// while the payload/auth/affinity assembly stays identical.
+fn image_probe_request_builder_at(
+    client: &reqwest::Client,
+    url: &str,
+    model: &str,
+    base_url_stripped: &str,
+    key: &str,
+    is_anthropic: bool,
+) -> reqwest::RequestBuilder {
+    if is_anthropic {
+        return crate::core::model_endpoint::apply_anthropic_auth_headers(
+            client
+                .post(url)
+                .json(&image_capability_test_payload_anthropic(model)),
+            key,
+        );
+    }
+    let mut req = client
+        .post(url)
+        .json(&image_capability_test_payload(model, base_url_stripped));
+    if !key.trim().is_empty() {
+        req = req.bearer_auth(key.trim());
+    }
+    crate::core::model_endpoint::with_opencode_session_header(req, base_url_stripped, "image-probe")
+}
+
 /// Response half of the image-capability probe, split out with an injected
 /// client and protocol flag so tests can drive both the OpenAI-compatible
 /// and Anthropic arms against a local mock with a short timeout.
@@ -1902,15 +1996,8 @@ async fn run_image_capability_probe_with_client(
     key: &str,
     is_anthropic: bool,
 ) -> ImageCapabilityTestResult {
-    let url = format!("{base_url_stripped}/chat/completions");
+    let req = image_probe_request_builder(client, model, base_url_stripped, key, is_anthropic);
     if is_anthropic {
-        let messages_url = crate::core::model_endpoint::anthropic_messages_url(base_url_stripped);
-        let req = crate::core::model_endpoint::apply_anthropic_auth_headers(
-            client
-                .post(messages_url)
-                .json(&image_capability_test_payload_anthropic(model)),
-            key,
-        );
         return match req.send().await {
             Ok(mut resp) => {
                 let status = resp.status();
@@ -1948,31 +2035,52 @@ async fn run_image_capability_probe_with_client(
             Err(e) => image_capability_transport_error(&e),
         };
     }
-    let mut req = client.post(url).json(&image_capability_test_payload(model));
-    if !key.trim().is_empty() {
-        req = req.bearer_auth(key.trim());
-    }
-    let req = crate::core::model_endpoint::with_opencode_session_header(
-        req,
-        base_url_stripped,
-        "image-probe",
-    );
-    match req.send().await {
-        Ok(mut resp) => {
-            let status = resp.status();
-            let body = match crate::core::endpoint_discovery::read_text_body_bounded(
-                &mut resp,
-                IMAGE_CAPABILITY_BODY_CAP_BYTES,
+    // Route preservation (P2 review): the versioned rewrite must not orphan
+    // existing custom endpoints that only serve the unversioned
+    // `{base}/chat/completions` (their pre-mirror route); retry it once on
+    // 404 or 405 (round-39 review P2, same convention as the model-list
+    // probes and voice postprocess: for an unversioned custom service the
+    // `/v1` join is our own guess, so the explicit method refusal points at
+    // the configured route, and stopping there made a working image model
+    // show an error). Transport failures and 5xx stay distinct — neither is
+    // helped by switching paths. Anthropic keeps its always-`/v1/messages`
+    // contract (unchanged pre/post mirror), so no fallback leg exists there.
+    let fallback_url = (!is_anthropic)
+        .then(|| crate::core::model_endpoint::chat_completions_fallback_url(base_url_stripped))
+        .flatten();
+    let mut resp = match req.send().await {
+        Ok(resp) => resp,
+        Err(e) => return image_capability_transport_error(&e),
+    };
+    if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
+        if let Some(fallback) = fallback_url.as_deref() {
+            resp = match image_probe_request_builder_at(
+                client,
+                fallback,
+                model,
+                base_url_stripped,
+                key,
+                is_anthropic,
             )
+            .send()
             .await
             {
-                Ok(body) => body,
-                Err(fail) => return image_capability_body_read_error(status, fail),
+                Ok(resp) => resp,
+                Err(e) => return image_capability_transport_error(&e),
             };
-            classify_image_capability_http(status, &body)
         }
-        Err(e) => image_capability_transport_error(&e),
     }
+    let status = resp.status();
+    let body = match crate::core::endpoint_discovery::read_text_body_bounded(
+        &mut resp,
+        IMAGE_CAPABILITY_BODY_CAP_BYTES,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(fail) => return image_capability_body_read_error(status, fail),
+    };
+    classify_image_capability_http(status, &body)
 }
 
 /// Bound for the one-shot image-capability probe response body shared by the
@@ -2345,6 +2453,185 @@ mod tests {
     }
 
     #[test]
+    fn image_probe_request_url_selects_protocol_and_moonshot_v1() {
+        for base in [
+            "https://api.moonshot.ai",
+            "https://api.moonshot.ai/",
+            "https://api.moonshot.cn",
+            "https://api.moonshot.cn//",
+        ] {
+            let trimmed = base.trim_end_matches('/');
+            assert_eq!(
+                image_probe_request_url(base, false),
+                format!("{trimmed}/v1/chat/completions"),
+                "{base} must probe the /v1 chat endpoint"
+            );
+        }
+        for (base, expected) in [
+            (
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://gateway.example/v1",
+                "https://gateway.example/v1/chat/completions",
+            ),
+            (
+                "https://gateway.example/custom",
+                "https://gateway.example/custom/v1/chat/completions",
+            ),
+        ] {
+            assert_eq!(image_probe_request_url(base, false), expected, "{base}");
+        }
+        for (base, expected) in [
+            (
+                "https://api.anthropic.com",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "https://gateway.example/custom",
+                "https://gateway.example/custom/v1/messages",
+            ),
+        ] {
+            assert_eq!(image_probe_request_url(base, true), expected, "{base}");
+        }
+    }
+
+    #[test]
+    fn image_probe_request_builder_uses_expected_wire_urls() {
+        let client = reqwest::Client::new();
+        for (base, is_anthropic, expected) in [
+            (
+                "https://api.moonshot.ai",
+                false,
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn/",
+                false,
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/v1",
+                false,
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.anthropic.com",
+                true,
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                "https://api.anthropic.com/v1/",
+                true,
+                "https://api.anthropic.com/v1/messages",
+            ),
+        ] {
+            let request =
+                image_probe_request_builder(&client, "test-model", base, "key", is_anthropic)
+                    .build()
+                    .expect("probe request builds");
+            assert_eq!(request.url().as_str(), expected, "{base}");
+            assert_eq!(request.method(), reqwest::Method::POST, "{base}");
+        }
+    }
+
+    #[test]
+    fn image_probe_wire_body_matches_engine_on_official_routes() {
+        let client = reqwest::Client::new();
+        for (base, model, expected_model, expected_field, expected_value) in [
+            (
+                "https://api.moonshot.ai",
+                "kimi-k2-6",
+                "kimi-k2.6",
+                "max_completion_tokens",
+                4096u64,
+            ),
+            (
+                "https://api.minimax.io/v1",
+                "minimax-m-3",
+                "MiniMax-M3",
+                "max_completion_tokens",
+                64,
+            ),
+            (
+                "https://gateway.example/v1",
+                "minimax-m-3",
+                "minimax-m-3",
+                "max_tokens",
+                64,
+            ),
+        ] {
+            let request = image_probe_request_builder(&client, model, base, "key", false)
+                .build()
+                .expect("probe request builds");
+            let body = request
+                .body()
+                .and_then(|body| body.as_bytes())
+                .expect("probe request carries a JSON body");
+            let value: serde_json::Value =
+                serde_json::from_slice(body).expect("probe body is JSON");
+            assert_eq!(value["model"], expected_model, "{model} @ {base}");
+            assert_eq!(value[expected_field], expected_value, "{model} @ {base}");
+            if expected_field == "max_completion_tokens" {
+                assert!(value.get("max_tokens").is_none(), "{model} @ {base}");
+            } else {
+                assert!(
+                    value.get("max_completion_tokens").is_none(),
+                    "{model} @ {base}"
+                );
+            }
+        }
+
+        // Exact paired K3.1 direct route gets top-level reasoning_effort=low
+        // instead of the legacy thinking field.
+        let request = image_probe_request_builder(
+            &client,
+            "kimi-k3.1-pro",
+            "https://api.moonshot.ai",
+            "key",
+            false,
+        )
+        .build()
+        .expect("probe request builds");
+        let body = request
+            .body()
+            .and_then(|body| body.as_bytes())
+            .expect("probe request carries a JSON body");
+        let value: serde_json::Value = serde_json::from_slice(body).expect("probe body is JSON");
+        assert_eq!(value["reasoning_effort"], "low");
+        assert_eq!(value["max_completion_tokens"], 4096);
+        assert!(value.get("thinking").is_none());
+
+        // Exact paired membership K3.1 route gets nested thinking.effort=low
+        // and keeps max_tokens on the membership wire.
+        let request = image_probe_request_builder(
+            &client,
+            "k3.1-pro",
+            "https://api.kimi.com/coding/v1",
+            "key",
+            false,
+        )
+        .build()
+        .expect("probe request builds");
+        let body = request
+            .body()
+            .and_then(|body| body.as_bytes())
+            .expect("probe request carries a JSON body");
+        let value: serde_json::Value = serde_json::from_slice(body).expect("probe body is JSON");
+        assert_eq!(
+            value["thinking"],
+            serde_json::json!({ "type": "enabled", "effort": "low" })
+        );
+        assert_eq!(value["max_tokens"], 4096);
+        assert!(value.get("reasoning_effort").is_none());
+    }
+
+    #[test]
     fn image_capability_body_cap_is_pinned() {
         assert_eq!(IMAGE_CAPABILITY_BODY_CAP_BYTES, 8 * 1024 * 1024);
     }
@@ -2444,7 +2731,7 @@ mod tests {
         use crate::core::model_endpoint::models_mock;
 
         let openai = models_mock::spawn(&[(
-            "/chat/completions",
+            "/v1/chat/completions",
             200,
             r#"{"choices":[{"message":{"content":"red"}}]}"#.into(),
         )]);
@@ -2465,6 +2752,84 @@ mod tests {
         assert!(result.verified);
     }
 
+    /// P2 review regression: the image-capability probe must still reach an
+    /// existing custom endpoint that serves ONLY the unversioned
+    /// `{base}/chat/completions` — the rewritten `/v1/chat/completions` 404s
+    /// and the pre-mirror route is retried once (Anthropic keeps its
+    /// always-`/v1/messages` contract, so only the OpenAI arm has this leg).
+    #[tokio::test]
+    async fn image_probe_openai_arm_falls_back_to_unversioned_route() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn(&[
+            ("/v1/chat/completions", 404, "{}".into()),
+            (
+                "/chat/completions",
+                200,
+                r#"{"choices":[{"message":{"content":"red"}}]}"#.into(),
+            ),
+        ]);
+        let result =
+            run_image_probe_arm(&mock.base_url, false, std::time::Duration::from_secs(2)).await;
+        assert_eq!(result.status, "supported");
+        assert!(result.verified);
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
+    }
+
+    /// Round-39 review P2: the same 404/405 retry pair as the model-list
+    /// probes and voice postprocess. An unversioned custom service that
+    /// refuses the inferred `/v1` join with an explicit 405 keeps its working
+    /// configured route — the `/v1` is our own guess, so the method refusal
+    /// points at the configured route, and stopping there made a working
+    /// image model show an error.
+    #[tokio::test]
+    async fn image_probe_openai_arm_falls_back_to_unversioned_route_on_405() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn(&[
+            ("/v1/chat/completions", 405, "{}".into()),
+            (
+                "/chat/completions",
+                200,
+                r#"{"choices":[{"message":{"content":"red"}}]}"#.into(),
+            ),
+        ]);
+        let result =
+            run_image_probe_arm(&mock.base_url, false, std::time::Duration::from_secs(2)).await;
+        assert_eq!(result.status, "supported");
+        assert!(result.verified);
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(mock.hits_for("/chat/completions"), 1, "fallback leg once");
+    }
+
+    /// Transport failures and 5xx stay distinct from the explicit 404/405
+    /// method refusal: a 500 on the primary route is a real server failure,
+    /// surfaced as-is without touching the configured route.
+    #[tokio::test]
+    async fn image_probe_openai_arm_surfaces_5xx_without_fallback() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn(&[
+            ("/v1/chat/completions", 500, "{}".into()),
+            (
+                "/chat/completions",
+                200,
+                r#"{"choices":[{"message":{"content":"red"}}]}"#.into(),
+            ),
+        ]);
+        let result =
+            run_image_probe_arm(&mock.base_url, false, std::time::Duration::from_secs(2)).await;
+        assert_eq!(result.status, "error");
+        assert_eq!(result.http_status, Some(500));
+        assert_eq!(mock.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(
+            mock.hits_for("/chat/completions"),
+            0,
+            "a 5xx must not retry the configured route"
+        );
+    }
+
     #[tokio::test]
     async fn image_probe_arms_accept_exact_cap_body() {
         use crate::core::model_endpoint::models_mock;
@@ -2475,7 +2840,7 @@ mod tests {
             " ".repeat(IMAGE_CAPABILITY_BODY_CAP_BYTES - openai_body.len())
         );
         assert_eq!(openai_body.len(), IMAGE_CAPABILITY_BODY_CAP_BYTES);
-        let openai = models_mock::spawn(&[("/chat/completions", 200, openai_body)]);
+        let openai = models_mock::spawn(&[("/v1/chat/completions", 200, openai_body)]);
         let result =
             run_image_probe_arm(&openai.base_url, false, std::time::Duration::from_secs(5)).await;
         assert_eq!(result.status, "supported");
@@ -2500,7 +2865,7 @@ mod tests {
         use crate::core::model_endpoint::models_mock;
 
         let oversized = IMAGE_CAPABILITY_BODY_CAP_BYTES + 1;
-        let openai = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
+        let openai = models_mock::spawn_truncated("/v1/chat/completions", 200, "", oversized);
         let result =
             run_image_probe_arm(&openai.base_url, false, std::time::Duration::from_secs(2)).await;
         assert_eq!(result.status, "error");
@@ -2524,7 +2889,7 @@ mod tests {
             let route = if is_anthropic {
                 "/v1/messages"
             } else {
-                "/chat/completions"
+                "/v1/chat/completions"
             };
             let truncated = models_mock::spawn_truncated(route, 200, "{\"choices\":", 512);
             let base = format!("{}{}", truncated.base_url, base_path);
@@ -2561,7 +2926,7 @@ mod tests {
     async fn image_probe_non_2xx_body_read_failure_keeps_status_classification() {
         use crate::core::model_endpoint::models_mock;
 
-        let mock = models_mock::spawn_truncated("/chat/completions", 402, "{\"error\":", 512);
+        let mock = models_mock::spawn_truncated("/v1/chat/completions", 402, "{\"error\":", 512);
         let result =
             run_image_probe_arm(&mock.base_url, false, std::time::Duration::from_secs(2)).await;
         assert_eq!(result.status, "error");
@@ -2574,7 +2939,7 @@ mod tests {
 
     #[test]
     fn image_capability_payload_omits_temperature_and_embeds_data_url() {
-        let payload = image_capability_test_payload("kimi-for-coding");
+        let payload = image_capability_test_payload("kimi-for-coding", "");
         assert_eq!(
             payload.get("model").and_then(|m| m.as_str()),
             Some("kimi-for-coding")
@@ -2610,10 +2975,66 @@ mod tests {
         assert!(url.len() > "data:image/png;base64,".len() + 100);
     }
 
+    /// Review round-16 P2: the image probe must test the SAME model the
+    /// selected Coding Plan model's ordinary chat sends. The membership
+    /// routes (`api.kimi.com|ai/coding/v1` — both Coding Plan domains) keep
+    /// the configured id verbatim in the probe payload; folding `kimi-code`
+    /// to the direct-platform id `kimi-k3` there tested a different model
+    /// with a route+model pairing the foundation's own facts reject.
+    /// Review round-34 P2: membership is decided on the EFFECTIVE request
+    /// path — the loose version-less spellings (`api.kimi.com|ai/coding`)
+    /// request the same `/coding/v1` path (`chat_completions_url` versions
+    /// them; pinned in `model_endpoint`), so both spellings on both domains
+    /// keep the configured id verbatim, and the probe URL assertion below
+    /// pins that the payload model and the dial address stay paired.
+    #[test]
+    fn image_capability_payload_keeps_the_configured_id_on_membership_routes() {
+        for base_url in [
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.ai/coding/v1",
+            "https://api.kimi.com/coding",
+            "https://api.kimi.ai/coding",
+        ] {
+            let payload = image_capability_test_payload("kimi-code", base_url);
+            assert_eq!(
+                payload.get("model").and_then(|m| m.as_str()),
+                Some("kimi-code"),
+                "{base_url}: the probe must dial the configured Coding Plan selector"
+            );
+            let payload = image_capability_test_payload("k3.1-pro", base_url);
+            assert_eq!(
+                payload.get("model").and_then(|m| m.as_str()),
+                Some("k3.1-pro"),
+                "{base_url}: membership plan ids pass through untouched"
+            );
+            let payload = image_capability_test_payload("kimi", base_url);
+            assert_eq!(
+                payload.get("model").and_then(|m| m.as_str()),
+                Some("kimi"),
+                "{base_url}: the bare alias must not fold to the direct-platform kimi-k3 on the resolved membership path"
+            );
+            // The dial address stays the /coding/v1 membership path for the
+            // loose spellings — payload and URL are one paired request.
+            let url = image_probe_request_url(base_url, false);
+            assert!(
+                url.starts_with("https://api.kimi.com/coding/v1/chat/completions")
+                    || url.starts_with("https://api.kimi.ai/coding/v1/chat/completions"),
+                "{base_url}: the probe must dial the resolved membership path, got {url}"
+            );
+        }
+        // The direct platform route keeps the legacy-alias fold (the probe
+        // and chat agree on `kimi-k3` there).
+        let payload = image_capability_test_payload("kimi-code", "https://api.moonshot.cn/v1");
+        assert_eq!(
+            payload.get("model").and_then(|m| m.as_str()),
+            Some("kimi-k3")
+        );
+    }
+
     #[test]
     fn image_capability_payload_thinking_only_for_always_thinking_models() {
         // 非 Moonshot always-thinking 模型:不注入 thinking,max_tokens 保持 64。
-        let payload = image_capability_test_payload("gpt-4o");
+        let payload = image_capability_test_payload("gpt-4o", "");
         assert!(
             payload.get("thinking").is_none(),
             "gpt-4o 探测请求不应携带 thinking"
@@ -2625,7 +3046,7 @@ mod tests {
         );
         // always-thinking 模型:注入 thinking 且 max_tokens 提到
         // IMAGE_CAPABILITY_TEST_MAX_TOKENS_THINKING(64 会被 reasoning 吃掉或触发网关下限 400)。
-        let payload = image_capability_test_payload("kimi-k3");
+        let payload = image_capability_test_payload("kimi-k3", "");
         assert_eq!(
             payload["thinking"]["type"].as_str(),
             Some("enabled"),
@@ -2636,7 +3057,7 @@ mod tests {
             Some(IMAGE_CAPABILITY_TEST_MAX_TOKENS_THINKING as u64),
             "thinking 模型 max_tokens 需足够 reasoning 输出"
         );
-        let payload = image_capability_test_payload("kimi-k2.7-code");
+        let payload = image_capability_test_payload("kimi-k2.7-code", "");
         assert_eq!(
             payload["thinking"]["type"].as_str(),
             Some("enabled"),
@@ -2669,7 +3090,7 @@ mod tests {
             "k3.1-pro-highspeed[1m]",
             "kimi-k3.1-pro-highspeed[1m]",
         ] {
-            let payload = image_capability_test_payload(name);
+            let payload = image_capability_test_payload(name, "");
             assert!(
                 payload.get("thinking").is_none(),
                 "{name} walks the K3-series omission contract; thinking must stay omitted"
@@ -2693,7 +3114,7 @@ mod tests {
             "grok-4.20-0309-reasoning",
             "grok-4.20-multi-agent-0309",
         ] {
-            let payload = image_capability_test_payload(name);
+            let payload = image_capability_test_payload(name, "");
             assert!(
                 payload.get("thinking").is_none(),
                 "{name} must not carry a legacy thinking field"
@@ -3809,7 +4230,7 @@ mod tests {
         use crate::core::model_endpoint::models_mock;
 
         let mock = models_mock::spawn(&[(
-            "/models",
+            "/v1/models",
             200,
             r#"{"data":[
                 {"id":"qwen3-32b","max_model_len":40960,"max_output_tokens":8192},
@@ -3936,12 +4357,87 @@ mod tests {
     async fn connection_test_redirect_is_not_followed_and_classifies_as_redirect() {
         use crate::core::model_endpoint::models_mock;
 
-        let mock = models_mock::spawn_redirect("/models", "/v1/models");
+        let mock = models_mock::spawn_redirect("/v1/models", "/redirected/models");
         let result = probe_model_connection(&mock.base_url, "", None, false).await;
         assert!(!result.ok);
         assert_eq!(result.code, "redirect");
-        assert_eq!(mock.hits_for("/models"), 1, "首跳只发生一次");
-        assert_eq!(mock.hits_for("/v1/models"), 0, "Location 第二跳绝不发生");
+        assert_eq!(mock.hits_for("/v1/models"), 1, "首跳只发生一次");
+        assert_eq!(
+            mock.hits_for("/redirected/models"),
+            0,
+            "Location 第二跳绝不发生"
+        );
+    }
+
+    /// P2 review regression: the connection test must still reach an existing
+    /// custom endpoint that serves ONLY the unversioned `{base}/models` — the
+    /// rewritten `/v1/models` 404s and the original configured route (the
+    /// pre-mirror request shape) is retried once, keeping the 200 success.
+    #[tokio::test]
+    async fn connection_test_falls_back_to_unversioned_route() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 404, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"legacy-model"}]}"#.into()),
+        ]);
+        let result = probe_model_connection(&mock.base_url, "", None, false).await;
+        assert!(
+            result.ok,
+            "unversioned-only endpoints keep passing the connection test: {result:?}"
+        );
+        assert_eq!(mock.hits_for("/v1/models"), 1, "改写路由先试一次");
+        assert_eq!(mock.hits_for("/models"), 1, "原始路由只补一发");
+    }
+
+    /// Round-34 review P2: a 405 on the rewritten route is the same "not a
+    /// GET listing path" signal as a 404 — the `/v1` is our own guess, and a
+    /// configured route answering `GET /models` may still serve one. While
+    /// this lane stayed 404-only, discovery and the CLI listing recovered on
+    /// the same fixture while the settings connection test reported a working
+    /// service broken.
+    #[tokio::test]
+    async fn connection_test_falls_back_to_unversioned_route_on_405() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 405, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"legacy-405"}]}"#.into()),
+        ]);
+        let result = probe_model_connection(&mock.base_url, "", None, false).await;
+        assert!(
+            result.ok,
+            "a 405 on the inferred route must not fail a working unversioned service: {result:?}"
+        );
+        assert_eq!(mock.hits_for("/v1/models"), 1, "改写路由先试一次");
+        assert_eq!(mock.hits_for("/models"), 1, "原始路由只补一发");
+
+        // A 405 that BOTH routes answer keeps the 405 classification — the
+        // retry surfaces the fallback's status, never a fabricated success.
+        let both = models_mock::spawn(&[
+            ("/v1/models", 405, "{}".into()),
+            ("/models", 405, "{}".into()),
+        ]);
+        let result = probe_model_connection(&both.base_url, "", None, false).await;
+        assert!(!result.ok);
+        assert_eq!(result.code, "method_not_allowed");
+        assert_eq!(both.hits_for("/models"), 1, "回退路由只补一发");
+    }
+
+    /// 版本化 base 的镜像钉:改写路由即唯一候选,404 时绝不再长出第二请求。
+    #[tokio::test]
+    async fn connection_test_versioned_base_has_no_fallback_leg() {
+        use crate::core::model_endpoint::models_mock;
+
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 404, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"shadow"}]}"#.into()),
+        ]);
+        let base = format!("{}/v1", mock.base_url);
+        let result = probe_model_connection(&base, "", None, false).await;
+        assert!(!result.ok);
+        assert_eq!(mock.hits_for("/v1/models"), 1);
+        assert_eq!(mock.hits_for("/models"), 0, "版本化 base 不补第二发请求");
     }
 
     // ---- §2.3: probe_endpoint_models 命令薄壳 ----
@@ -4039,7 +4535,7 @@ mod tests {
         // 都缺省 → OpenAI 兼容 /models;空白 key 归一为 keyless(不带
         // Authorization 头),带正式 key 时走 Bearer。
         let mock = models_mock::spawn(&[(
-            "/models",
+            "/v1/models",
             200,
             r#"{"data":[{"id":"qwen3-32b","max_model_len":40960}]}"#.into(),
         )]);
@@ -4049,19 +4545,21 @@ mod tests {
         assert_eq!(listing.status, ListingStatus::Listed);
         assert_eq!(listing.models.len(), 1);
         assert_eq!(listing.models[0].id, "qwen3-32b");
-        assert_eq!(mock.header_for("/models", "authorization"), None);
+        assert_eq!(mock.header_for("/v1/models", "authorization"), None);
 
-        let mock = models_mock::spawn(&[("/models", 200, r#"{"data":[{"id":"kimi-k3"}]}"#.into())]);
+        let mock =
+            models_mock::spawn(&[("/v1/models", 200, r#"{"data":[{"id":"kimi-k3"}]}"#.into())]);
         let listing =
             probe_endpoint_models(mock.base_url.clone(), Some("  ".to_string()), None, None)
                 .await
                 .expect("blank key must normalize to keyless");
         assert_eq!(listing.status, ListingStatus::Listed);
-        assert_eq!(mock.header_for("/models", "authorization"), None);
+        assert_eq!(mock.header_for("/v1/models", "authorization"), None);
 
         // preset 显式 openai 系("openai_compatible")与 wire="openai" 都落
         // 同一兼容阶梯(serde snake_case 解析口径)。
-        let mock = models_mock::spawn(&[("/models", 200, r#"{"data":[{"id":"glm-5.3"}]}"#.into())]);
+        let mock =
+            models_mock::spawn(&[("/v1/models", 200, r#"{"data":[{"id":"glm-5.3"}]}"#.into())]);
         for preset in ["openai_compatible", "local_vllm"] {
             let listing =
                 probe_endpoint_models(mock.base_url.clone(), None, Some(preset.to_string()), None)

@@ -639,9 +639,10 @@ fn voice_postprocess_changed(mode: &str, text: &str, draft_text: Option<&str>) -
 }
 
 /// voice 域的推理控制薄壳：dialect 判定与请求体写入统一委托
-/// `core::reasoning_dialect`（与 memory 同一实现；review 自 2026-11-06 起改走
-/// 永不关闭的 features/review::apply_review_thinking_controls，不再经本模块。
-/// 本域的 preset 分发保留 memory 同款的 model-name 回退，见下方函数注释）。
+/// `core::reasoning_dialect` (the provider/preset dispatch shares
+/// `aux_reasoning_dialect` with memory; since 2026-11-06 review goes through
+/// the never-off features/review::apply_review_thinking_controls and no
+/// longer passes through this module).
 fn apply_voice_reasoning_controls(
     body: &mut Value,
     preset: crate::platform::prefs::ModelPreset,
@@ -651,74 +652,8 @@ fn apply_voice_reasoning_controls(
 ) {
     crate::core::reasoning_dialect::apply_reasoning_dialect_controls(
         body,
-        voice_reasoning_dialect(preset, provider, base_url, model),
+        crate::core::reasoning_dialect::aux_reasoning_dialect(preset, provider, base_url, model),
     );
-}
-
-fn voice_reasoning_dialect(
-    preset: crate::platform::prefs::ModelPreset,
-    provider: &str,
-    base_url: &str,
-    model: &str,
-) -> crate::core::reasoning_dialect::ReasoningDialect {
-    use crate::core::reasoning_dialect::ReasoningDialect;
-    if provider == "vllm"
-        || provider == "tachyon"
-        || preset == crate::platform::prefs::ModelPreset::LocalVllm
-    {
-        return ReasoningDialect::VllmChatTemplate;
-    }
-    if provider == "deepseek" || preset == crate::platform::prefs::ModelPreset::Deepseek {
-        return ReasoningDialect::ThinkingDisabled;
-    }
-
-    match preset {
-        crate::platform::prefs::ModelPreset::Kimi => {
-            if crate::core::reasoning_dialect::kimi_supports_disabled_thinking(model) {
-                ReasoningDialect::ThinkingDisabled
-            } else {
-                ReasoningDialect::None
-            }
-        }
-        crate::platform::prefs::ModelPreset::Qwen => ReasoningDialect::QwenEnableThinking,
-        crate::platform::prefs::ModelPreset::Doubao
-        | crate::platform::prefs::ModelPreset::Glm
-        | crate::platform::prefs::ModelPreset::Mimo => ReasoningDialect::ThinkingDisabled,
-        crate::platform::prefs::ModelPreset::Minimax => ReasoningDialect::Minimax,
-        crate::platform::prefs::ModelPreset::OpenaiCompatible
-        | crate::platform::prefs::ModelPreset::LocalVllm
-        | crate::platform::prefs::ModelPreset::Deepseek
-        | crate::platform::prefs::ModelPreset::Openai
-        // Custom Responses endpoints only switch the main-session engine
-        // route; the aux calls this wrapper serves (voice output etc.) stay
-        // single-shot Chat Completions (no tool calls; the gpt-6 family
-        // works plain-text on the Chat protocol), so resolution falls back
-        // to URL/model-name sniffing.
-        | crate::platform::prefs::ModelPreset::OpenaiResponses
-        | crate::platform::prefs::ModelPreset::Anthropic
-        | crate::platform::prefs::ModelPreset::Gemini
-        | crate::platform::prefs::ModelPreset::Xai => {
-            // Mirror the memory-review lane: when URL sniffing cannot identify
-            // the vendor, fall back to model-name matching so custom
-            // OpenAI-compatible endpoints fronting qwen/deepseek models still
-            // disable thinking output — the voice output sanitizer only strips
-            // a single leading `<think>` block, so reasoning leaked after the
-            // first block or mid-text would still land verbatim in the
-            // user's input box.
-            let d =
-                crate::core::reasoning_dialect::reasoning_dialect_from_base_url(base_url, model);
-            if matches!(d, ReasoningDialect::None) {
-                let lower = model.to_ascii_lowercase();
-                if lower.contains("qwen") {
-                    return ReasoningDialect::QwenEnableThinking;
-                }
-                if lower.contains("deepseek") {
-                    return ReasoningDialect::ThinkingDisabled;
-                }
-            }
-            d
-        }
-    }
 }
 
 fn voice_chat_message_text(value: &Value) -> String {
@@ -778,6 +713,16 @@ async fn voice_postprocess_bridge(
 /// detection: OpenAI-compatible endpoints report
 /// choices[0].finish_reason == "length"; Anthropic endpoints report
 /// stop_reason == "max_tokens", surfaced by post_anthropic_messages.
+///
+/// One deadline for the whole call (round-16 review P2): preparation before
+/// the send, the route-preservation fallback, the body read and the caller's
+/// content retry all share the command's budget clock — each send takes only
+/// the share remaining before the deadline instead of restarting a full
+/// timeout (the reviewer measured a 404@6s + 200@6s pair succeeding at
+/// 12,004 ms against an 8 s budget; the command would also keep the single
+/// postprocess slot busy long after the UI stopped waiting). The client-level
+/// timeout bounds the single-request Anthropic lane; the OpenAI lane
+/// overrides per send with the remaining share.
 async fn call_voice_postprocess_model(
     bridge: &crate::features::assistant::platform::bridge::Pinvou3Bridge,
     mode: &str,
@@ -787,12 +732,25 @@ async fn call_voice_postprocess_model(
     retry: bool,
     attempt: u8,
     model_name: &str,
-    timeout: Duration,
+    deadline: Instant,
 ) -> AnyResult<(String, bool)> {
     let client = Client::builder()
-        .timeout(timeout)
+        .timeout(deadline.saturating_duration_since(Instant::now()))
         .build()
         .context("build voice postprocess client")?;
+    // The share of the budget left before the deadline, checked at each send
+    // (an expired budget is an explicit timeout error, never a fresh full
+    // window).
+    let remaining_before_deadline = |leg: &str| -> AnyResult<Duration> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(anyhow!(
+                "voice postprocess timeout budget exhausted before the {leg} request"
+            ))
+        } else {
+            Ok(remaining)
+        }
+    };
     let base_url = bridge.base_url();
     log::info!(
         target: "pinvou.voice",
@@ -801,7 +759,7 @@ async fn call_voice_postprocess_model(
         mode,
         bridge.provider(),
         model_name,
-        timeout.as_millis(),
+        deadline.saturating_duration_since(Instant::now()).as_millis(),
         draft_text.map(|text| !text.trim().is_empty()).unwrap_or(false)
     );
     let system = if retry {
@@ -835,28 +793,66 @@ async fn call_voice_postprocess_model(
     }
 
     let max_tokens = voice_postprocess_max_tokens(mode, retry);
-    let mut body = voice_postprocess_request_body(model_name, &system, &user, max_tokens);
-    apply_voice_reasoning_controls(&mut body, preset, &bridge.provider(), &base_url, model_name);
-    let mut request = crate::core::model_endpoint::with_opencode_session_header(
-        client.post(format!(
-            "{}/chat/completions",
-            base_url.trim_end_matches('/')
-        )),
-        &base_url,
-        bridge.opencode_conversation_key("voice-postprocess"),
+    let provider = bridge.provider();
+    let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+        &provider, &base_url, model_name,
     );
-    // A keyless-declared endpoint receives no Authorization header at all —
-    // an empty `Bearer ` would contradict the toggle's "no credentials are
-    // sent" contract (keyed records keep the bearer; undeclared empty-key
-    // records keep the historical empty-bearer shape).
-    if !bridge.effective_model_declares_no_auth() {
-        request = request.bearer_auth(bridge.api_key());
-    }
-    let resp = request
-        .json(&body)
+    let max_tokens_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+        &provider,
+        &base_url,
+        &wire_model,
+    );
+    let mut body =
+        voice_postprocess_request_body(&wire_model, &system, &user, max_tokens, max_tokens_field);
+    apply_voice_reasoning_controls(&mut body, preset, &provider, &base_url, &wire_model);
+    crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+        &provider,
+        &mut body,
+        &base_url,
+        &wire_model,
+    );
+    // Route preservation (P2 review): the primary route mirrors the engine's
+    // versioned join, and the pre-mirror unversioned `{base}/chat/completions`
+    // route stays reachable via one 404/405 retry — existing custom endpoints
+    // that only ever served the unversioned route keep working (same
+    // convention as the model-list probes' `models_probe_fallback_url`).
+    // Round-34 review P2: the retry also fires on a primary 405 — for an
+    // unversioned custom service the `/v1` join is our own guess, so the
+    // explicit method refusal points at the configured route, and stopping
+    // there made desktop voice postprocess fall back to unprocessed text on
+    // a service that works. Transport failures and 5xx stay distinct: neither
+    // is helped by switching paths.
+    let primary_url = crate::core::model_endpoint::chat_completions_url(&base_url);
+    let fallback_url = crate::core::model_endpoint::chat_completions_fallback_url(&base_url);
+    let build_request = |url: &str| {
+        let mut request = crate::core::model_endpoint::with_opencode_session_header(
+            client.post(url),
+            &base_url,
+            bridge.opencode_conversation_key("voice-postprocess"),
+        );
+        // A keyless-declared endpoint receives no Authorization header at all —
+        // an empty `Bearer ` would contradict the toggle's "no credentials are
+        // sent" contract (keyed records keep the bearer; undeclared empty-key
+        // records keep the historical empty-bearer shape).
+        if !bridge.effective_model_declares_no_auth() {
+            request = request.bearer_auth(bridge.api_key());
+        }
+        request.json(&body)
+    };
+    let mut resp = build_request(&primary_url)
+        .timeout(remaining_before_deadline("versioned")?)
         .send()
         .await
         .context("post voice postprocess chat/completions")?;
+    if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
+        if let Some(fallback) = fallback_url.as_deref() {
+            resp = build_request(fallback)
+                .timeout(remaining_before_deadline("fallback")?)
+                .send()
+                .await
+                .context("post voice postprocess chat/completions")?;
+        }
+    }
     let mut resp = crate::core::model_endpoint::error_for_status_with_body(
         resp,
         "voice postprocess chat/completions status",
@@ -885,22 +881,29 @@ async fn call_voice_postprocess_model(
 }
 
 /// One-shot Chat Completions body for voice postprocess. Field set mirrors the
-/// main-session engine wire (`model`/`messages`/`max_tokens`/`stream`, and —
-/// pinned by foundation tests — **no `temperature`**): a hard-coded 0 400s on
+/// main-session engine wire (`model`/`messages`/token-limit field/`stream`,
+/// and — pinned by foundation tests — **no `temperature`**): a hard-coded 0 400s on
 /// gateways that pin sampling server-side (Kimi Coding Plan, live-probed
 /// 2026-09-30: "invalid temperature: only 1 is allowed for this model"). No
 /// `response_format`: postprocess returns prose, not JSON. Single source so
 /// the wire-drift budget stays testable.
-fn voice_postprocess_request_body(model: &str, system: &str, user: &str, max_tokens: u32) -> Value {
-    json!({
+fn voice_postprocess_request_body(
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    max_tokens_field: &str,
+) -> Value {
+    let mut body = json!({
         "model": model,
         "messages": [
             { "role": "system", "content": system },
             { "role": "user", "content": user }
         ],
-        "max_tokens": max_tokens,
         "stream": false
-    })
+    });
+    body[max_tokens_field] = json!(max_tokens);
+    body
 }
 
 /// At most one in-flight postprocess request at a time: this command calls a
@@ -1022,10 +1025,14 @@ pub async fn postprocess_voice_text(
     // unrelated model A on multi-model servers (LM Studio / Ollama).
     let model_name = bridge.model();
     // The frontend times the whole invoke against the same
-    // voice_postprocess_timeout budget; both Rust attempts share that budget,
-    // each taking only the remaining headroom, so the total latency does not
-    // double from each attempt spending the full budget.
+    // voice_postprocess_timeout budget; both Rust attempts share ONE
+    // deadline on that budget (round-16 review P2), and inside each attempt
+    // the route fallback and body read take only the share remaining before
+    // it, so the total latency cannot double and the command can no longer
+    // hold the single postprocess slot long after the frontend stopped
+    // waiting.
     let budget = voice_postprocess_timeout(mode, &raw_text);
+    let deadline = started_at + budget;
     if started_at.elapsed() >= budget {
         // Symmetric with the retry guard below: bridge preparation and
         // model resolution can consume the whole budget, and handing a zero
@@ -1050,7 +1057,7 @@ pub async fn postprocess_voice_text(
         false,
         1,
         &model_name,
-        budget.saturating_sub(started_at.elapsed()),
+        deadline,
     )
     .await
     {
@@ -1112,7 +1119,7 @@ pub async fn postprocess_voice_text(
             true,
             2,
             &model_name,
-            remaining,
+            deadline,
         )
         .await
         {
@@ -1528,11 +1535,19 @@ mod voice_postprocess_tests {
             "the postprocess request region must not re-inline a temperature \
              field"
         );
+        assert!(
+            region.contains("canonical_wire_model_for_provider_string(")
+                && region.contains("chat_token_limit_field_for_provider_string(")
+                && region.contains("apply_exact_kimi_low_effort_for_provider("),
+            "call_voice_postprocess_model must canonicalize the wire model, pick \
+             the token-limit field, and apply exact-route K3/K3.1 shaping"
+        );
     }
 
     #[test]
     fn voice_postprocess_body_mirrors_engine_wire_no_temperature() {
-        let body = voice_postprocess_request_body("k3", "sys prompt", "user content", 512);
+        let body =
+            voice_postprocess_request_body("k3", "sys prompt", "user content", 512, "max_tokens");
         assert!(
             body.get("temperature").is_none(),
             "aux voice body must mirror the engine wire (no temperature): a \
@@ -1550,6 +1565,95 @@ mod voice_postprocess_tests {
         assert_eq!(body["messages"][0]["content"], "sys prompt");
         assert_eq!(body["messages"][1]["role"], "user");
         assert_eq!(body["messages"][1]["content"], "user content");
+    }
+
+    #[test]
+    fn voice_postprocess_wire_body_matches_engine_on_official_routes() {
+        // Direct K3.1 on the exact paired route: canonical model,
+        // max_completion_tokens, top-level reasoning_effort=low.
+        let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+            "moonshot",
+            "https://api.moonshot.ai",
+            "kimi-k3.1-pro",
+        );
+        let field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+            "moonshot",
+            "https://api.moonshot.ai",
+            &wire_model,
+        );
+        assert_eq!(field, "max_completion_tokens");
+        let mut body = voice_postprocess_request_body(&wire_model, "sys", "user", 512, field);
+        apply_voice_reasoning_controls(
+            &mut body,
+            crate::platform::prefs::ModelPreset::Kimi,
+            "moonshot",
+            "https://api.moonshot.ai",
+            &wire_model,
+        );
+        crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+            "moonshot",
+            &mut body,
+            "https://api.moonshot.ai",
+            &wire_model,
+        );
+        assert_eq!(body["model"], "kimi-k3.1-pro");
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["max_completion_tokens"], 512);
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("thinking").is_none());
+
+        // Membership K3.1 exact pair uses nested thinking.effort low and keeps
+        // the membership max_tokens field.
+        let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+            "moonshot",
+            "https://api.kimi.com/coding/v1",
+            "k3.1-pro",
+        );
+        let field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+            "moonshot",
+            "https://api.kimi.com/coding/v1",
+            &wire_model,
+        );
+        assert_eq!(field, "max_tokens");
+        let mut body = voice_postprocess_request_body(&wire_model, "sys", "user", 512, field);
+        apply_voice_reasoning_controls(
+            &mut body,
+            crate::platform::prefs::ModelPreset::Kimi,
+            "moonshot",
+            "https://api.kimi.com/coding/v1",
+            &wire_model,
+        );
+        crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+            "moonshot",
+            &mut body,
+            "https://api.kimi.com/coding/v1",
+            &wire_model,
+        );
+        assert_eq!(body["model"], "k3.1-pro");
+        assert_eq!(
+            body["thinking"],
+            json!({ "type": "enabled", "effort": "low" })
+        );
+        assert_eq!(body["max_tokens"], 512);
+        assert!(body.get("reasoning_effort").is_none());
+
+        // MiniMax official route canonicalizes aliases and swaps the field.
+        let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+            "minimax",
+            "https://api.minimax.io/v1",
+            "minimax-m-3",
+        );
+        let field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+            "minimax",
+            "https://api.minimax.io/v1",
+            &wire_model,
+        );
+        assert_eq!(wire_model, "MiniMax-M3");
+        assert_eq!(field, "max_completion_tokens");
+        let body = voice_postprocess_request_body(&wire_model, "sys", "user", 512, field);
+        assert_eq!(body["model"], "MiniMax-M3");
+        assert_eq!(body["max_completion_tokens"], 512);
+        assert!(body.get("max_tokens").is_none());
     }
 
     #[test]
@@ -1628,9 +1732,10 @@ mod voice_postprocess_tests {
 
     #[test]
     fn voice_reasoning_dialect_falls_back_to_model_name() {
+        use crate::core::reasoning_dialect::aux_reasoning_dialect;
         use crate::platform::prefs::ModelPreset;
         assert_eq!(
-            voice_reasoning_dialect(
+            aux_reasoning_dialect(
                 ModelPreset::OpenaiCompatible,
                 "openai",
                 "https://example.com/v1",
@@ -1639,7 +1744,7 @@ mod voice_postprocess_tests {
             crate::core::reasoning_dialect::ReasoningDialect::QwenEnableThinking
         );
         assert_eq!(
-            voice_reasoning_dialect(
+            aux_reasoning_dialect(
                 ModelPreset::OpenaiCompatible,
                 "openai",
                 "https://example.com/v1",
@@ -1649,7 +1754,7 @@ mod voice_postprocess_tests {
         );
         // Unknown URL and unknown model name: no dialect, as before.
         assert_eq!(
-            voice_reasoning_dialect(
+            aux_reasoning_dialect(
                 ModelPreset::OpenaiCompatible,
                 "openai",
                 "https://example.com/v1",
@@ -1662,13 +1767,137 @@ mod voice_postprocess_tests {
         // dialect follows the endpoint/model, not the preset (the compiler
         // only pins arm exhaustiveness — this pins the semantics).
         assert_eq!(
-            voice_reasoning_dialect(
+            aux_reasoning_dialect(
                 ModelPreset::OpenaiResponses,
                 "openai",
                 "https://example.com/v1",
                 "qwen2.5-72b-instruct"
             ),
             crate::core::reasoning_dialect::ReasoningDialect::QwenEnableThinking
+        );
+    }
+
+    #[test]
+    fn voice_reasoning_dialect_kimi_membership_aliases_and_structural_hosts() {
+        use crate::core::reasoning_dialect::ReasoningDialect;
+        use crate::core::reasoning_dialect::aux_reasoning_dialect;
+        use crate::platform::prefs::ModelPreset;
+        // Direct k2.6 keeps its model-only disable contract; membership aliases
+        // only disable on the exact Kimi Code / Moonshot platform routes.
+        assert_eq!(
+            aux_reasoning_dialect(
+                ModelPreset::Kimi,
+                "kimi",
+                "https://relay.example/v1",
+                "kimi-k2.6"
+            ),
+            ReasoningDialect::ThinkingDisabled,
+            "Kimi preset direct k2.6 must disable thinking"
+        );
+        for (base_url, model) in [
+            ("https://api.kimi.com/coding/v1", "kimi-for-coding"),
+            ("https://api.kimi.ai/coding/v1", "kimi-for-coding-highspeed"),
+        ] {
+            assert_eq!(
+                aux_reasoning_dialect(ModelPreset::Kimi, "kimi", base_url, model),
+                ReasoningDialect::ThinkingDisabled,
+                "Kimi preset {model} on the exact Kimi Code route {base_url} must disable thinking"
+            );
+        }
+        for (base_url, model) in [
+            ("https://relay.example/v1", "kimi-for-coding"),
+            ("https://relay.example/v1", "kimi-for-coding-highspeed"),
+            (
+                "https://api.kimi.ai.evil.example/coding/v1",
+                "kimi-for-coding",
+            ),
+            ("https://api.moonshot.ai/v1", "kimi-for-coding"),
+            ("https://api.moonshot.ai", "kimi-for-coding-highspeed"),
+        ] {
+            assert_eq!(
+                aux_reasoning_dialect(ModelPreset::Kimi, "kimi", base_url, model),
+                ReasoningDialect::None,
+                "Kimi preset {model} on non-official relay {base_url} must not disable thinking"
+            );
+        }
+        for model in ["k3", "k3.1-pro", "kimi-k2.7"] {
+            assert_eq!(
+                aux_reasoning_dialect(ModelPreset::Kimi, "kimi", "https://relay.example/v1", model),
+                ReasoningDialect::None,
+                "Kimi preset {model} must stay always-thinking"
+            );
+        }
+        // URL sniff fallback for an OpenaiCompatible preset: the membership
+        // alias disables on the exact Kimi Code route (route-gated like the
+        // preset-driven lanes — a direct Moonshot authority is not the
+        // membership route and must not disable), while lookalike hosts do
+        // not sniff at all.
+        for base in [
+            "https://api.kimi.com/coding/v1",
+            "https://api.kimi.ai/coding/v1",
+        ] {
+            assert_eq!(
+                aux_reasoning_dialect(
+                    ModelPreset::OpenaiCompatible,
+                    "openai",
+                    base,
+                    "kimi-for-coding"
+                ),
+                ReasoningDialect::ThinkingDisabled,
+                "{base} must shape membership aliases as Kimi"
+            );
+        }
+        for base in [
+            "https://api.moonshot.ai",
+            "https://api.moonshot.cn/v1",
+            "https://api.kimi.ai.evil.example/coding/v1",
+            "https://api.kimi.ai@evil.example/coding/v1",
+            "https://evil.example/api.kimi.ai/coding/v1",
+            "https://api.moonshot.ai.evil.example/v1",
+        ] {
+            assert_eq!(
+                aux_reasoning_dialect(
+                    ModelPreset::OpenaiCompatible,
+                    "openai",
+                    base,
+                    "kimi-for-coding"
+                ),
+                ReasoningDialect::None,
+                "{base}: lookalike hosts must not sniff as Kimi, and direct \
+                 Moonshot authorities are not the exact membership route, so \
+                 the membership alias must not disable thinking"
+            );
+        }
+        // Provider identity wins over a conflicting preset.
+        assert_eq!(
+            aux_reasoning_dialect(
+                ModelPreset::Kimi,
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                "kimi-k2.6"
+            ),
+            ReasoningDialect::None,
+            "openrouter provider on a Kimi preset must not get Moonshot controls"
+        );
+        assert_eq!(
+            aux_reasoning_dialect(
+                ModelPreset::Kimi,
+                "openai",
+                "https://relay.example/v1",
+                "kimi-k2.6"
+            ),
+            ReasoningDialect::None,
+            "concrete openai provider identity must beat the Kimi preset"
+        );
+        assert_eq!(
+            aux_reasoning_dialect(
+                ModelPreset::OpenaiCompatible,
+                "moonshot",
+                "https://relay.example/v1",
+                "kimi-k2.6"
+            ),
+            ReasoningDialect::ThinkingDisabled,
+            "Moonshot provider identity must win over a generic preset"
         );
     }
 
@@ -1752,7 +1981,7 @@ mod voice_postprocess_tests {
         }
 
         let ok = models_mock::spawn(&[(
-            "/chat/completions",
+            "/v1/chat/completions",
             200,
             r#"{"choices":[{"message":{"content":"done"}}]}"#.into(),
         )]);
@@ -1766,7 +1995,7 @@ mod voice_postprocess_tests {
             false,
             1,
             "test-model",
-            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(2),
         )
         .await
         .expect("bounded voice response parses");
@@ -1774,7 +2003,7 @@ mod voice_postprocess_tests {
         assert!(!truncated);
 
         let oversized = BOUNDED_JSON_BODY_CAP_BYTES + 1;
-        let over = models_mock::spawn_truncated("/chat/completions", 200, "", oversized);
+        let over = models_mock::spawn_truncated("/v1/chat/completions", 200, "", oversized);
         let bridge = voice_test_bridge(&over.base_url);
         let err = call_voice_postprocess_model(
             &bridge,
@@ -1785,7 +2014,7 @@ mod voice_postprocess_tests {
             false,
             1,
             "test-model",
-            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(2),
         )
         .await
         .expect_err("over-cap Content-Length must be rejected");
@@ -1796,7 +2025,7 @@ mod voice_postprocess_tests {
         );
 
         let truncated_resp =
-            models_mock::spawn_truncated("/chat/completions", 200, "{\"choices\":", 512);
+            models_mock::spawn_truncated("/v1/chat/completions", 200, "{\"choices\":", 512);
         let bridge = voice_test_bridge(&truncated_resp.base_url);
         let err = call_voice_postprocess_model(
             &bridge,
@@ -1807,7 +2036,7 @@ mod voice_postprocess_tests {
             false,
             1,
             "test-model",
-            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(2),
         )
         .await
         .expect_err("mid-stream disconnect must error");
@@ -1815,5 +2044,389 @@ mod voice_postprocess_tests {
             err.to_string().contains("response stream interrupted"),
             "unexpected error: {err:#}"
         );
+    }
+
+    /// P2 review regression: an existing custom endpoint that serves ONLY the
+    /// unversioned `{base}/chat/completions` keeps serving voice postprocess —
+    /// the rewritten `/v1/chat/completions` 404s and the pre-mirror route is
+    /// retried once with the identical body/headers.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn call_voice_postprocess_model_falls_back_to_unversioned_route() {
+        use crate::core::model_endpoint::models_mock;
+
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ]);
+        for name in [
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ] {
+            // SAFETY: ENV_LOCK held by locked_env above; env writes are
+            // serialized against the other env-writing tests.
+            unsafe { std::env::remove_var(name) };
+        }
+
+        let ok = models_mock::spawn(&[
+            ("/v1/chat/completions", 404, "{}".into()),
+            (
+                "/chat/completions",
+                200,
+                r#"{"choices":[{"message":{"content":"legacy ok"}}]}"#.into(),
+            ),
+        ]);
+        let bridge = voice_test_bridge(&ok.base_url);
+        let (text, truncated) = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect("unversioned-only endpoints keep serving voice postprocess");
+        assert_eq!(text, "legacy ok");
+        assert!(!truncated);
+        assert_eq!(ok.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(ok.hits_for("/chat/completions"), 1, "fallback leg once");
+    }
+
+    /// Round-34 review P2: an unversioned custom service that accepts POST
+    /// `{base}/chat/completions` but refuses the inferred `/v1` join with an
+    /// explicit 405 keeps its working configured route — the `/v1` is our own
+    /// guess, so the method refusal points at the configured route; stopping
+    /// there made postprocess fall back to unprocessed text on a service
+    /// that works. The retry stays inside the shared deadline
+    /// (`remaining_before_deadline` legs). Transport failures and 5xx stay
+    /// distinct from the explicit method refusal: a 500 on the primary route
+    /// is surfaced as-is without touching the configured route.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn call_voice_postprocess_model_falls_back_to_unversioned_route_on_405() {
+        use crate::core::model_endpoint::models_mock;
+
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ]);
+        for name in [
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ] {
+            // SAFETY: ENV_LOCK held by locked_env above; env writes are
+            // serialized against the other env-writing tests.
+            unsafe { std::env::remove_var(name) };
+        }
+
+        let ok = models_mock::spawn(&[
+            ("/v1/chat/completions", 405, "{}".into()),
+            (
+                "/chat/completions",
+                200,
+                r#"{"choices":[{"message":{"content":"legacy 405 ok"}}]}"#.into(),
+            ),
+        ]);
+        let bridge = voice_test_bridge(&ok.base_url);
+        let (text, truncated) = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect("a 405 on the inferred route must not lose the configured route");
+        assert_eq!(text, "legacy 405 ok");
+        assert!(!truncated);
+        assert_eq!(ok.hits_for("/v1/chat/completions"), 1, "primary leg once");
+        assert_eq!(ok.hits_for("/chat/completions"), 1, "fallback leg once");
+
+        // A 405 that BOTH routes answer surfaces the fallback's status (the
+        // retry never fabricates a success).
+        let both = models_mock::spawn(&[
+            ("/v1/chat/completions", 405, "{}".into()),
+            ("/chat/completions", 405, "{}".into()),
+        ]);
+        let bridge = voice_test_bridge(&both.base_url);
+        let err = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect_err("both routes refusing POST must surface the method refusal");
+        assert!(
+            err.to_string().contains("405"),
+            "the fallback status must surface: {err:#}"
+        );
+
+        // A 500 on the primary route is a different signal: the path exists
+        // and the service answered — surfaced as-is, no configured-route leg.
+        let server_error = models_mock::spawn(&[
+            ("/v1/chat/completions", 500, "{}".into()),
+            (
+                "/chat/completions",
+                200,
+                r#"{"choices":[{"message":{"content":"must not be reached"}}]}"#.into(),
+            ),
+        ]);
+        let bridge = voice_test_bridge(&server_error.base_url);
+        let err = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect_err("a 500 on the primary route must surface");
+        assert!(
+            err.to_string().contains("500"),
+            "the primary status must surface: {err:#}"
+        );
+        assert_eq!(
+            server_error.hits_for("/chat/completions"),
+            0,
+            "a 5xx failure must leave the configured route untouched"
+        );
+    }
+
+    /// Serves two sequential POSTs on one loopback port, each answered after
+    /// its own delay (review round-16 timing probe): the first answer is a
+    /// 404 (driving the route-preservation fallback), the second a 200 chat
+    /// body. Request bodies are drained by `Content-Length` before the delay
+    /// so the client's send never stalls on the socket. A `std::net`
+    /// listener, like `models_mock`; no external network.
+    fn serve_delayed_404_then_200(first: Duration, second: Duration) -> String {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ok_body = r#"{"choices":[{"message":{"content":"late ok"}}]}"#;
+        std::thread::spawn(move || {
+            for (delay, response) in [
+                (
+                    first,
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                        .to_owned(),
+                ),
+                (
+                    second,
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: \
+                         close\r\ncontent-length: {}\r\n\r\n{}",
+                        ok_body.len(),
+                        ok_body
+                    ),
+                ),
+            ] {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buffer = [0u8; 4096];
+                let mut request = Vec::new();
+                loop {
+                    let read = match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => read,
+                    };
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((headers, received)) = text.split_once("\r\n\r\n") {
+                        let content_length = headers.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        });
+                        match content_length {
+                            Some(length) if received.len() >= length => break,
+                            None => break,
+                            Some(_) => {}
+                        }
+                    }
+                }
+                std::thread::sleep(delay);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Review round-16 P2: the route-preservation fallback shares ONE
+    /// deadline with the primary leg instead of restarting it. With a 2 s
+    /// budget, a primary 404 after 1.2 s followed by a fallback 200 after
+    /// another 1.2 s must fail at the budget — the reviewer measured the
+    /// per-leg-timeout shape succeeding at 12,004 ms against an 8 s budget
+    /// (404@6 s + 200@6 s), long after the frontend stopped waiting. The
+    /// 0.2 s + 0.2 s control pins the happy path: sharing the clock must not
+    /// over-tighten a comfortably-in-budget exchange.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn call_voice_postprocess_model_shares_one_deadline_across_the_route_fallback() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ]);
+        for name in [
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ] {
+            // SAFETY: ENV_LOCK held by locked_env above; env writes are
+            // serialized against the other env-writing tests.
+            unsafe { std::env::remove_var(name) };
+        }
+
+        let slow =
+            serve_delayed_404_then_200(Duration::from_millis(1200), Duration::from_millis(1200));
+        let bridge = voice_test_bridge(&slow);
+        let started = Instant::now();
+        let outcome = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            started + Duration::from_secs(2),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            outcome.is_err(),
+            "the fallback leg must not get a fresh full timeout: the 1.2 s + 1.2 s pair \
+             succeeded at {elapsed:?} against a 2 s budget"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2400),
+            "the attempt must stop at the shared deadline, took {elapsed:?}"
+        );
+
+        let fast =
+            serve_delayed_404_then_200(Duration::from_millis(200), Duration::from_millis(200));
+        let bridge = voice_test_bridge(&fast);
+        let (text, truncated) = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .expect("a comfortably-in-budget exchange must keep succeeding");
+        assert_eq!(text, "late ok");
+        assert!(!truncated);
+    }
+
+    /// Review round-16 P2, slot release: the single postprocess slot must be
+    /// free again the moment a deadline-bounded attempt returns. Before the
+    /// shared deadline the command could keep the slot busy (a fresh full
+    /// timeout per leg) long after the frontend stopped waiting at the same
+    /// budget, so the next postprocess attempt fell into the busy fallback.
+    /// The test walks the command's own acquire/drop discipline around a
+    /// bounded attempt.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn voice_postprocess_slot_releases_after_a_deadline_bounded_attempt() {
+        let (_lock, _env) = crate::platform::test_support::locked_env(&[
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ]);
+        for name in [
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_PROVIDER",
+        ] {
+            // SAFETY: ENV_LOCK held by locked_env above; env writes are
+            // serialized against the other env-writing tests.
+            unsafe { std::env::remove_var(name) };
+        }
+
+        assert!(
+            !VOICE_POSTPROCESS_INFLIGHT.load(Ordering::Relaxed),
+            "tests must observe the slot free at entry"
+        );
+        // The command's gate shape: compare_exchange claims the slot, the
+        // guard releases it on every exit path.
+        VOICE_POSTPROCESS_INFLIGHT.store(true, Ordering::Relaxed);
+        let slot = VoicePostprocessSlot;
+        let slow =
+            serve_delayed_404_then_200(Duration::from_millis(1200), Duration::from_millis(1200));
+        let bridge = voice_test_bridge(&slow);
+        let started = Instant::now();
+        let outcome = call_voice_postprocess_model(
+            &bridge,
+            "dictation",
+            "raw input",
+            None,
+            None,
+            false,
+            1,
+            "test-model",
+            started + Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "the bounded attempt must fail at the deadline"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(2400),
+            "the bounded attempt must return near the deadline, took {:?}",
+            started.elapsed()
+        );
+        drop(slot);
+        assert!(
+            !VOICE_POSTPROCESS_INFLIGHT.load(Ordering::Relaxed),
+            "the slot must be free once the bounded attempt returns"
+        );
+        // And the next attempt can claim it (the command's gate opens again).
+        assert!(
+            VOICE_POSTPROCESS_INFLIGHT
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok(),
+            "a fresh postprocess attempt must be possible after the release"
+        );
+        VOICE_POSTPROCESS_INFLIGHT.store(false, Ordering::Relaxed);
     }
 }

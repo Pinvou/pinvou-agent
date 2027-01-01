@@ -10,7 +10,8 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::core::model_endpoint::{
-    BOUNDED_JSON_BODY_CAP_BYTES, is_anthropic_endpoint, models_probe_url, strip_v1_suffix,
+    BOUNDED_JSON_BODY_CAP_BYTES, is_anthropic_endpoint, models_probe_fallback_url,
+    models_probe_url, strip_v1_suffix,
 };
 use crate::platform::credential_store::{CredentialStore, SystemCredentialStore};
 use crate::platform::prefs::{ModelPreset, SavedModel, UserPrefs};
@@ -323,23 +324,42 @@ async fn snapshot_for_model_config(
 
     // 1) /models 健康
     let models_url = models_probe_url(upstream);
-    let mut request = client.get(models_url).timeout(Duration::from_secs(3));
-    if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
-        if is_anthropic_endpoint(upstream) {
-            request = crate::core::model_endpoint::apply_anthropic_auth_headers(request, key);
-        } else {
-            request = request.bearer_auth(key);
+    // Route preservation (P2 review): the versioned rewrite must not mark a
+    // healthy unversioned-only endpoint offline; the original configured
+    // route is retried once on 404 or 405 (round-34 review P2; see
+    // `models_probe_fallback_url`). Both are the signals that the rewritten
+    // path is not a GET listing route — the 405 comes from the `/v1` our own
+    // guess invented, and a configured route answering `GET /models` may
+    // still serve one. Leaving this lane 404-only kept a working service
+    // showing offline while discovery and the connection tests passed. Auth
+    // failures, transport errors and 5xx keep their own verdicts.
+    let models_fallback_url = models_probe_fallback_url(upstream);
+    let build_models_request = |models_url: String| {
+        let mut request = client.get(models_url).timeout(Duration::from_secs(3));
+        if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+            if is_anthropic_endpoint(upstream) {
+                request = crate::core::model_endpoint::apply_anthropic_auth_headers(request, key);
+            } else {
+                request = request.bearer_auth(key);
+            }
         }
-    }
-    let request =
-        crate::core::model_endpoint::with_opencode_session_header(request, upstream, "model-probe");
+        crate::core::model_endpoint::with_opencode_session_header(request, upstream, "model-probe")
+    };
     // 免鉴权声明允许无凭据探测:声明即端点契约("无需鉴权"),远程端点同样
     // 可以裸探 /models 拿到真实健康态,而不是跳过后误报缺 key。
     let should_probe_models = target_kind == "local"
         || api_key.map(str::trim).is_some_and(|key| !key.is_empty())
         || declares_no_auth;
     let models_resp = if should_probe_models {
-        Some(request.send().await)
+        Some(match build_models_request(models_url).send().await {
+            Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 405 => {
+                match models_fallback_url {
+                    Some(fallback) => build_models_request(fallback).send().await,
+                    None => Ok(r),
+                }
+            }
+            other => other,
+        })
     } else {
         None
     };
@@ -1693,7 +1713,7 @@ mod tests {
         // which appends `/models` directly on a bare-host base (no `/v1`).
         let mock = models_mock::spawn(&[
             (
-                "/models",
+                "/v1/models",
                 200,
                 r#"{"object":"list","data":[{"id":"qwen3.8","max_model_len":131072}]}"#.into(),
             ),
@@ -1710,7 +1730,7 @@ mod tests {
         .await
         .expect("snapshot with key");
         assert_eq!(
-            mock.auth_for("/models").as_deref(),
+            mock.auth_for("/v1/models").as_deref(),
             Some("Bearer secret"),
             "the health probe keeps the existing bearer semantics"
         );
@@ -1727,7 +1747,7 @@ mod tests {
 
         let mock = models_mock::spawn(&[
             (
-                "/models",
+                "/v1/models",
                 200,
                 r#"{"object":"list","data":[{"id":"qwen3.8","max_model_len":131072}]}"#.into(),
             ),
@@ -1764,7 +1784,7 @@ mod tests {
         use crate::core::model_endpoint::models_mock;
         let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mock = models_mock::spawn_truncated(
-            "/models",
+            "/v1/models",
             200,
             r#"{"data":[{"id":"served-model","max_model_len":131072}]}"#,
             MAX_MODELS_BODY_BYTES as usize + 1,
@@ -1780,13 +1800,84 @@ mod tests {
         .await
         .expect("snapshot completes despite the over-cap listing");
         assert_eq!(
-            mock.hits_for("/models"),
+            mock.hits_for("/v1/models"),
             1,
             "the probe must reach the models endpoint exactly once"
         );
         assert_eq!(
             snap.model, None,
             "a hostile declared-length listing must degrade to no served model, not panic"
+        );
+    }
+
+    /// Round-34 review P2: a 405 on the rewritten `/v1/models` is the same
+    /// "not a GET listing path" signal as a 404 — the `/v1` is our own guess,
+    /// and a configured route answering `GET /models` may still serve one.
+    /// While this lane stayed 404-only, a working local service (discovery
+    /// and the connection tests already recovered on the same fixture) showed
+    /// offline in the monitor. The fallback hit keeps the service healthy;
+    /// a 405 that BOTH routes answer stays the honest offline verdict with
+    /// its `models_http_error` diagnostic.
+    #[tokio::test]
+    async fn models_health_probe_falls_back_to_unversioned_route_on_405() {
+        use crate::core::model_endpoint::models_mock;
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 405, "{}".into()),
+            (
+                "/models",
+                200,
+                r#"{"data":[{"id":"legacy-405","max_model_len":8192}]}"#.into(),
+            ),
+        ]);
+        let snap = snapshot_for_model_config(
+            &mock.base_url,
+            Some("legacy-405".to_string()),
+            ModelPreset::LocalVllm,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("snapshot");
+        assert_eq!(
+            snap.health_status,
+            HealthStatus::Verified,
+            "a working unversioned-only endpoint must not show offline: {:?}",
+            snap.health_status
+        );
+        assert_eq!(mock.hits_for("/v1/models"), 1, "the rewritten route leads");
+        assert_eq!(
+            mock.hits_for("/models"),
+            1,
+            "the configured route is retried once"
+        );
+
+        // Both routes 405: the configured route is retried once and its 405
+        // keeps the offline verdict (no status laundering).
+        let both = models_mock::spawn(&[
+            ("/v1/models", 405, "{}".into()),
+            ("/models", 405, "{}".into()),
+        ]);
+        let snap = snapshot_for_model_config(
+            &both.base_url,
+            Some("m".to_string()),
+            ModelPreset::LocalVllm,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("snapshot");
+        assert_eq!(snap.health_status, HealthStatus::Offline);
+        let diag = snap.diagnostic.expect("offline carries its diagnostic");
+        assert_eq!(diag.code, "models_http_error");
+        assert_eq!(diag.http_status, Some(405));
+        assert_eq!(
+            both.hits_for("/models"),
+            1,
+            "the configured route is retried once"
         );
     }
 
@@ -1802,7 +1893,7 @@ mod tests {
         metrics.push_str(&"#".repeat(9 * 1024 * 1024));
         let mock = models_mock::spawn(&[
             (
-                "/models",
+                "/v1/models",
                 200,
                 r#"{"data":[{"id":"served-model","max_model_len":131072}]}"#.into(),
             ),
@@ -1840,7 +1931,7 @@ mod tests {
         );
         assert!(listing.len() as u64 > MAX_MODELS_BODY_BYTES);
         let mock = models_mock::spawn(&[
-            ("/models", 200, listing),
+            ("/v1/models", 200, listing),
             ("/metrics", 200, "vllm:num_requests_running 0\n".to_string()),
         ]);
         let snap = snapshot_for_model_config(
@@ -1854,7 +1945,7 @@ mod tests {
         .await
         .expect("snapshot completes despite the over-cap listing");
         assert_eq!(
-            mock.hits_for("/models"),
+            mock.hits_for("/v1/models"),
             1,
             "the probe must reach the models endpoint exactly once"
         );
@@ -1877,7 +1968,7 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner());
         let mock = models_mock::spawn(&[
             (
-                "/models",
+                "/v1/models",
                 200,
                 r#"{"data":[{"id":"happy-model","max_model_len":131072}]}"#.into(),
             ),
@@ -1924,7 +2015,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mock = models_mock::spawn(&[
-            ("/models", 200, r#"{"data":[{"id":"dp-model"}]}"#.into()),
+            ("/v1/models", 200, r#"{"data":[{"id":"dp-model"}]}"#.into()),
             (
                 "/metrics",
                 200,
@@ -1971,7 +2062,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mock = models_mock::spawn(&[
-            ("/models", 200, r#"{"data":[{"id":"m"}]}"#.into()),
+            ("/v1/models", 200, r#"{"data":[{"id":"m"}]}"#.into()),
             ("/metrics", 200, "<html>not prometheus</html>".into()),
         ]);
         let snap = snapshot_for_model_config(
@@ -2077,7 +2168,7 @@ mod tests {
         );
 
         // Non-success HTTP (not 401/403) → models_http_error with the status.
-        let mock = models_mock::spawn(&[("/models", 500, "boom".into())]);
+        let mock = models_mock::spawn(&[("/v1/models", 500, "boom".into())]);
         let http_err = snapshot_for_model_config(
             &mock.base_url,
             Some("m".to_string()),
@@ -2116,7 +2207,7 @@ mod tests {
 
         // 401 with a key → auth_failed; the verdict is the answer, so no
         // refinement diagnostic rides along.
-        let mock = models_mock::spawn(&[("/models", 401, "{}".into())]);
+        let mock = models_mock::spawn(&[("/v1/models", 401, "{}".into())]);
         let auth = snapshot_for_model_config(
             &mock.base_url,
             Some("m".to_string()),
@@ -2137,7 +2228,7 @@ mod tests {
         // /metrics missing → metrics_unavailable (a local target classifies
         // any loopback base, so this fires for a Deepseek-preset model too).
         let mock = models_mock::spawn(&[(
-            "/models",
+            "/v1/models",
             200,
             r#"{"data":[{"id":"windowless-model","max_model_len":8192}]}"#.into(),
         )]);
@@ -2162,7 +2253,11 @@ mod tests {
 
         // Mismatch → the verdict itself; no refinement diagnostic.
         let mock = models_mock::spawn(&[
-            ("/models", 200, r#"{"data":[{"id":"served-other"}]}"#.into()),
+            (
+                "/v1/models",
+                200,
+                r#"{"data":[{"id":"served-other"}]}"#.into(),
+            ),
             ("/metrics", 200, "".into()),
         ]);
         let mismatch = snapshot_for_model_config(
@@ -2229,7 +2324,7 @@ mod tests {
         );
 
         // auth_failed (401 with a key): the same declaration survives.
-        let mock = models_mock::spawn(&[("/models", 401, "{}".into())]);
+        let mock = models_mock::spawn(&[("/v1/models", 401, "{}".into())]);
         let auth = snapshot_for_model_config(
             &mock.base_url,
             Some("m".to_string()),
@@ -2253,7 +2348,7 @@ mod tests {
         // above carries an empty notices vec because a declaration is not
         // flagged inferred, so only this leg pins the auth_failed
         // `notices` field.)
-        let mock = models_mock::spawn(&[("/models", 401, "{}".into())]);
+        let mock = models_mock::spawn(&[("/v1/models", 401, "{}".into())]);
         let auth_inferred = snapshot_for_model_config(
             &mock.base_url,
             Some("m".to_string()),
@@ -2283,7 +2378,7 @@ mod tests {
         // status, e.g. 503 while the engine restarts): the same declaration
         // survives the third early-exit verbatim, still not flagged
         // inferred.
-        let mock = models_mock::spawn(&[("/models", 503, "unavailable".into())]);
+        let mock = models_mock::spawn(&[("/v1/models", 503, "unavailable".into())]);
         let http_err = snapshot_for_model_config(
             &mock.base_url,
             Some("m".to_string()),
@@ -2347,7 +2442,7 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner());
         let mock = models_mock::spawn(&[
             (
-                "/models",
+                "/v1/models",
                 200,
                 r#"{"data":[{"id":"deepseek-v4-pro"}]}"#.into(),
             ),
@@ -2754,11 +2849,11 @@ mod tests {
     #[tokio::test]
     async fn snapshot_wiring_drives_native_display_window() {
         use crate::core::model_endpoint::models_mock;
-        // The snapshot's listing leg requests `{base}/models`
-        // (`models_probe_url` deliberately never appends `/v1`).
+        // The snapshot's listing leg requests the shared versioned probe URL
+        // (version-less local bases get `/v1/models`).
         let mock = models_mock::spawn(&[
             (
-                "/models",
+                "/v1/models",
                 200,
                 r#"{"data":[{"id":"wiring-e2e-model"}]}"#.into(),
             ),
@@ -2795,7 +2890,7 @@ mod tests {
         // with the Ollama API).
         let listed = models_mock::spawn(&[
             (
-                "/models",
+                "/v1/models",
                 200,
                 r#"{"data":[{"id":"wiring-e2e-listed","max_model_len":262144}]}"#.into(),
             ),

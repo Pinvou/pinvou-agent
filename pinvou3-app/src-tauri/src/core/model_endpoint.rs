@@ -118,21 +118,30 @@ pub(crate) fn parse_entry_output_limit(item: &serde_json::Value) -> Option<u32> 
 /// 直接由该预算派生，两处 JSON 读取帽不会各自漂移。
 pub(crate) const BOUNDED_JSON_BODY_CAP_BYTES: usize = 8 * 1024 * 1024;
 
-/// 通用 OpenAI 兼容 `/models` 探测。探测地址与云端 probe / 连接测试同一口径
-/// （`models_probe_url`）：upstream 不带 `/v1` 也不补——glm `/paas/v4`、火山方舟
-/// `/api/v3`、gemini `/v1beta/openai` 的 `/models` 端点均存在，补 `/v1` 会拼成
-/// 不存在的地址永远 404。本地候选（vLLM/Ollama/LM Studio）由 discover 统一
-/// 归一成 `/v1` 结尾后传入，行为不变。
+/// Generic OpenAI-compatible `/models` probe. Uses the same URL convention as
+/// cloud probes and connection tests (`models_probe_url`): mirrors the engine's
+/// `versioned_base_url` rule — version-less bases gain `/v1`, versioned paths
+/// keep their segment (glm `/paas/v4`, Volcengine Ark `/api/v3`), and the
+/// Gemini `/v1beta/openai` base stays unversioned.
 pub async fn probe_openai_models(base_url: &str) -> Option<OpenAiModelsProbe> {
     let client = shared_probe_client()?;
     let url = models_probe_url(base_url);
     // Same consistency hardening as fetch_v1_models: gateway probes carry the
     // session-affinity header (feature-label key); no-op off-gateway. All
     // current callers are loopback-only, so this is latent-gap hardening.
-    let mut resp = with_opencode_session_header(client.get(url), base_url, "models-probe")
+    let mut resp = with_opencode_session_header(client.get(&url), base_url, "models-probe")
         .send()
         .await
         .ok()?;
+    // Route preservation: the unversioned original route keeps pre-mirror
+    // endpoints listing (see `models_probe_fallback_url`).
+    if resp.status().as_u16() == 404 {
+        let fallback = models_probe_fallback_url(base_url)?;
+        resp = with_opencode_session_header(client.get(fallback), base_url, "models-probe")
+            .send()
+            .await
+            .ok()?;
+    }
     if !resp.status().is_success() {
         return None;
     }
@@ -938,8 +947,156 @@ pub fn model_probe_transport_code(err: &reqwest::Error) -> (&'static str, String
     (code, raw)
 }
 
+/// Generic model-list probe URL: mirrors the engine's `versioned_base_url`
+/// rule (`client.rs` + `api_url`):
+/// - a base already ending in a version segment (`/v1`, `/v4`, `/api/v3`, ...)
+///   keeps that path and appends `/models`;
+/// - a version-less base gets `/v1/models` (so bare official Moonshot/MiniMax
+///   authorities, bare hosts, and version-less local/custom bases dial the same
+///   path the engine chat path dials);
+/// - the Google OpenAI-compat base `/v1beta/openai` is the documented
+///   exception: it exposes `/models` at its base path (a forced `/v1` 404s);
+/// - explicit ports, trailing root dots, userinfo, query/fragment, and
+///   uppercase paths all normalize for URL assembly here; exact-route semantic
+///   classification still fails closed in the foundation predicates.
+///
+/// Route preservation (P2 review): the rewrite is the PRIMARY candidate only.
+/// When it moves the route (version-less bases), the original configured
+/// route stays reachable through [`models_probe_fallback_url`] — callers
+/// retry it once on 404 or 405 (round-16 review) so existing custom
+/// endpoints that only serve an unversioned `/models` keep listing (the
+/// pre-mirror behavior), while versioned endpoints and bare official
+/// authorities (which answer the rewritten route) never pay a second
+/// request.
 pub fn models_probe_url(upstream: &str) -> String {
-    format!("{}/models", upstream.trim_end_matches('/'))
+    versioned_api_url(upstream, "models")
+}
+
+/// The original configured route for `endpoint` on `base_url` — the naive
+/// join (`{base}/{endpoint}`, never inventing a version segment) that the
+/// probes and aux chat lanes used before the route-mirror rewrite. `Some`
+/// only when the engine-mirrored rewrite actually moved the route; equality
+/// cases (versioned bases, the Gemini `/v1beta/openai` surface) return `None`
+/// so callers never re-request the same URL twice. A query/fragment suffix is
+/// kept after the assembled path — the same discipline as the primary
+/// builder — because appending the endpoint to the raw base would produce
+/// `.../api?key=1/chat/completions`: a request that misses the configured
+/// path, mutates the query value, and makes an already-versioned suffixed
+/// base look moved (a spurious second candidate).
+fn unversioned_route_fallback(base_url: &str, endpoint: &str) -> Option<String> {
+    let primary = versioned_api_url(base_url, endpoint);
+    let trimmed = base_url.trim();
+    let (route_base, suffix) = match trimmed.find(['?', '#']) {
+        Some(index) => (&trimmed[..index], &trimmed[index..]),
+        None => (trimmed, ""),
+    };
+    let mut original = format!("{}/{endpoint}", route_base.trim_end_matches('/'));
+    original.push_str(suffix);
+    (primary != original).then_some(original)
+}
+
+/// Model-list fallback route for [`models_probe_url`]. Retry convention
+/// (round-16 review): once, on 404 or 405 — both are the signals that the
+/// rewritten path is not a GET listing route and the configured route may
+/// still serve one (the same 404/405 pair the kind detector's
+/// `fetch_v1_models` fallback already retries; a bare local server answering
+/// `GET /models` with a 405 on `/v1/models` used to list and must keep
+/// listing). When both routes answer 405 the fallback's status is the final
+/// answer, so nothing is laundered. Auth failures are not helped by
+/// switching paths, and transport errors mean the host is unreachable —
+/// neither is retried.
+pub fn models_probe_fallback_url(base_url: &str) -> Option<String> {
+    unversioned_route_fallback(base_url, "models")
+}
+
+/// Chat fallback route for [`chat_completions_url`]: restores the unversioned
+/// `{base}/chat/completions` route the aux one-shot lanes (voice postprocess,
+/// model review, memory review, image capability probe) dialed before the
+/// route-mirror rewrite. Retry convention (round-34 review P2): once, on 404
+/// or 405 — for an unversioned custom service the `/v1` join is our own
+/// guess, so a 405 on the inferred path is the explicit method refusal that
+/// points at the configured route (voice postprocess used to stop there and
+/// lose a working route: the CLI failed outright and the desktop fell back
+/// to unprocessed text). Transport failures and 5xx stay distinct — neither
+/// is helped by switching paths. A 404 on an existing route (e.g. OpenAI-style
+/// `model_not_found`) costs one extra request whose failure is surfaced
+/// instead — the configured route semantics win over request-count optimism.
+pub fn chat_completions_fallback_url(base_url: &str) -> Option<String> {
+    unversioned_route_fallback(base_url, "chat/completions")
+}
+
+/// The effective versioned base URL for ROUTE CLASSIFICATION: applies the
+/// engine's `versioned_base_url` path rule (version-less bases gain `/v1`,
+/// versioned paths keep their segment) to the base alone, so predicates that
+/// key on an exact route see the URL the wire layer would actually dial.
+/// Round-34 review P2: the loose Kimi Code spelling `https://api.kimi.com/coding`
+/// requests the same `/coding/v1/…` path as the exact membership route, so
+/// aux-lane classification must resolve the membership shape BEFORE applying
+/// direct-service alias folds — otherwise the image probe folds the
+/// configured id (`kimi` → `kimi-k3`) on a route where ordinary chat sends
+/// it verbatim, testing a different model than the one the user talks to.
+pub fn versioned_base_url(base_url: &str) -> String {
+    versioned_api_url(base_url, "")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Builds `{versioned base}/{endpoint}` mirroring the engine's
+/// `versioned_base_url` / `api_url` path rule (see [`models_probe_url`]).
+/// Query and fragment are preserved and kept after the assembled path.
+fn versioned_api_url(base_url: &str, endpoint: &str) -> String {
+    let trimmed = base_url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return format!("{}/{endpoint}", trimmed.trim_end_matches('/'));
+    };
+    let (authority_and_path, suffix) = match rest
+        .find(['?', '#'])
+        .map(|index| (&rest[..index], &rest[index..]))
+    {
+        Some(parts) => parts,
+        None => (rest, ""),
+    };
+    let (authority, path_and_query) = match authority_and_path.find('/') {
+        Some(index) => (&authority_and_path[..index], &authority_and_path[index..]),
+        None => (authority_and_path, ""),
+    };
+    let path = path_and_query.trim_end_matches('/');
+    let google_openai_compat = path.eq_ignore_ascii_case("/v1beta/openai");
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let last = segments.last().copied().unwrap_or("");
+    let new_path = if path.is_empty() {
+        format!("/v1/{endpoint}")
+    } else if google_openai_compat {
+        format!("{path}/{endpoint}")
+    } else if last.eq_ignore_ascii_case("beta") {
+        let parent_segments = &segments[..segments.len().saturating_sub(1)];
+        let parent = format!("/{}", parent_segments.join("/"));
+        let parent_path = if parent == "/" { "" } else { parent.as_str() };
+        let parent_last = parent_segments.last().copied().unwrap_or("");
+        if parent_last.is_empty() {
+            format!("/v1/{endpoint}")
+        } else if is_version_segment(parent_last) {
+            format!("{parent_path}/{endpoint}")
+        } else {
+            format!("{parent_path}/v1/{endpoint}")
+        }
+    } else if is_version_segment(last) {
+        format!("{path}/{endpoint}")
+    } else {
+        format!("{path}/v1/{endpoint}")
+    };
+    format!("{scheme}://{authority}{new_path}{suffix}")
+}
+
+fn is_version_segment(segment: &str) -> bool {
+    segment.eq_ignore_ascii_case("beta")
+        || segment
+            .strip_prefix('v')
+            .or_else(|| segment.strip_prefix('V'))
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
 }
 
 /// 去掉 upstream 末尾的 `/v1`，取 API 根（Prometheus `/metrics`、Ollama `/api/tags`、
@@ -1646,10 +1803,29 @@ pub(crate) fn apply_anthropic_auth_headers(
     }
 }
 
-/// Messages 协议请求地址：upstream 带 `/v1` 后缀直接拼 `/messages`，否则补
-/// `/v1/messages`（官方 preset 上游为 `https://api.anthropic.com`，Messages
-/// 端点在 `/v1/messages`；模型列表探测的 `models_probe_url` 不补 `/v1`，
-/// 二者口径不同，不要混用）。
+/// OpenAI-compatible Chat Completions request URL.
+///
+/// Mirrors the engine's `api_url(base_url, "chat/completions")` path rule
+/// (`versioned_base_url`): version-less bases — including bare official
+/// Moonshot/MiniMax authorities, explicit `:443`, trailing root dots, userinfo,
+/// query/fragment bases, `api.kimi.com/coding`, and version-less local or
+/// OpenAI-compatible bases — get `/v1/chat/completions`; bases already ending
+/// in a version segment keep it; the Google `/v1beta/openai` base keeps its
+/// documented unversioned chat path. Route preservation: this is the PRIMARY
+/// route only — when the rewrite moves it, [`chat_completions_fallback_url`]
+/// exposes the original configured route for a one-shot 404/405 retry.
+/// Exact-route semantic predicates remain fail-closed elsewhere; this helper
+/// only normalizes URL assembly.
+pub fn chat_completions_url(base_url: &str) -> String {
+    versioned_api_url(base_url, "chat/completions")
+}
+
+/// Messages protocol request URL: appends `/messages` directly when upstream
+/// ends in `/v1`, otherwise inserts `/v1/messages` (the official preset upstream
+/// is `https://api.anthropic.com` whose Messages endpoint lives at
+/// `/v1/messages`; model-list probing via `models_probe_url` follows the
+/// engine's versioned rule (see there) — the two conventions differ and must
+/// not be mixed).
 pub fn anthropic_messages_url(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
     if trimmed.ends_with("/v1") {
@@ -2963,8 +3139,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// 模型探测地址：带 `/v1` 结尾保持既有行为；不带时不补 `/v1`，直接拼 `/models`
-    /// （glm `/paas/v4`、火山方舟 `/api/v3`、gemini `/v1beta/openai` 的 `/models` 均存在）。
+    /// Model probe URL: versioned bases keep their path, version-less bases
+    /// gain `/v1` (matching the engine's `versioned_base_url`), and the
+    /// Google `/v1beta/openai` base keeps its unversioned `/models` path.
     #[test]
     fn models_probe_url_appends_models_without_extra_v1() {
         assert_eq!(
@@ -2988,9 +3165,439 @@ pub(crate) mod tests {
             "https://generativelanguage.googleapis.com/v1beta/openai/models"
         );
         assert_eq!(
-            models_probe_url("https://api.anthropic.com"),
-            "https://api.anthropic.com/models"
+            models_probe_url("https://generativelanguage.googleapis.com/v1beta/openai/"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/models"
         );
+        assert_eq!(
+            models_probe_url("https://generativelanguage.googleapis.com/V1BETA/OpenAI"),
+            "https://generativelanguage.googleapis.com/V1BETA/OpenAI/models"
+        );
+        // Version-less hosts dial /v1/models like the engine's api_url(models).
+        assert_eq!(
+            models_probe_url("http://127.0.0.1:8000"),
+            "http://127.0.0.1:8000/v1/models"
+        );
+        assert_eq!(
+            models_probe_url("http://127.0.0.1:8000/"),
+            "http://127.0.0.1:8000/v1/models"
+        );
+        assert_eq!(
+            models_probe_url("https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            models_probe_url("https://gateway.example/custom"),
+            "https://gateway.example/custom/v1/models"
+        );
+        assert_eq!(
+            models_probe_url("https://api.moonshot.ai/custom"),
+            "https://api.moonshot.ai/custom/v1/models"
+        );
+        // Engine beta surface: base `/beta` maps to the standard `/v1` surface.
+        assert_eq!(
+            models_probe_url("https://api.deepseek.com/beta"),
+            "https://api.deepseek.com/v1/models"
+        );
+    }
+
+    /// Route preservation (P2 review): the fallback mirrors the naive
+    /// `{base}/{endpoint}` join exactly where the rewrite moved the route,
+    /// and is `None` wherever the primary already IS the original route, so
+    /// callers never re-request the same URL twice.
+    #[test]
+    fn route_fallback_urls_keep_the_original_configured_route() {
+        // Version-less bases: rewritten primary + original fallback.
+        assert_eq!(
+            models_probe_fallback_url("http://127.0.0.1:8000"),
+            Some("http://127.0.0.1:8000/models".to_string())
+        );
+        assert_eq!(
+            models_probe_fallback_url("https://gateway.example/custom"),
+            Some("https://gateway.example/custom/models".to_string())
+        );
+        // Whitespace and trailing slashes fold like the primary builder.
+        assert_eq!(
+            models_probe_fallback_url("  https://gateway.example/custom/  "),
+            Some("https://gateway.example/custom/models".to_string())
+        );
+        // Versioned bases keep their route: no second request.
+        assert_eq!(models_probe_fallback_url("http://127.0.0.1:8000/v1"), None);
+        assert_eq!(
+            models_probe_fallback_url("https://open.bigmodel.cn/api/paas/v4"),
+            None
+        );
+        assert_eq!(
+            models_probe_fallback_url("https://ark.cn-beijing.volces.com/api/v3/"),
+            None
+        );
+        // Gemini compat surface: the primary already is the original route.
+        assert_eq!(
+            models_probe_fallback_url("https://generativelanguage.googleapis.com/v1beta/openai/"),
+            None
+        );
+        // Chat endpoint variant mirrors the same rule.
+        assert_eq!(
+            chat_completions_fallback_url("http://127.0.0.1:9000/api"),
+            Some("http://127.0.0.1:9000/api/chat/completions".to_string())
+        );
+        assert_eq!(
+            chat_completions_fallback_url("https://api.moonshot.ai"),
+            Some("https://api.moonshot.ai/chat/completions".to_string())
+        );
+        assert_eq!(
+            chat_completions_fallback_url("https://api.moonshot.ai/v1"),
+            None
+        );
+        // Query/fragment suffixes stay after the assembled path on both
+        // candidates: appending the endpoint after the suffix would target
+        // the wrong path or mutate the query value.
+        assert_eq!(
+            models_probe_fallback_url("https://gw.example/api?key=abc"),
+            Some("https://gw.example/api/models?key=abc".to_string())
+        );
+        assert_eq!(
+            chat_completions_fallback_url("https://gw.example/api?key=abc"),
+            Some("https://gw.example/api/chat/completions?key=abc".to_string())
+        );
+        assert_eq!(
+            chat_completions_fallback_url("https://gw.example/api/#frag"),
+            Some("https://gw.example/api/chat/completions#frag".to_string())
+        );
+        // Round-34 review P2: the classification-side versioned base mirrors
+        // the request-path rule, so the loose Kimi Code spellings resolve onto
+        // the exact membership route the wire dials — on both membership
+        // domains, with trailing slashes insignificant and versioned inputs
+        // unchanged.
+        assert_eq!(
+            versioned_base_url("https://api.kimi.com/coding"),
+            "https://api.kimi.com/coding/v1"
+        );
+        assert_eq!(
+            versioned_base_url("https://api.kimi.ai/coding/"),
+            "https://api.kimi.ai/coding/v1"
+        );
+        assert_eq!(
+            versioned_base_url("https://api.kimi.com/coding/v1"),
+            "https://api.kimi.com/coding/v1",
+            "an already-versioned base is its own effective URL"
+        );
+        // Neighboring paths must not version onto the membership route.
+        assert_eq!(
+            versioned_base_url("https://api.kimi.com/coding/preview"),
+            "https://api.kimi.com/coding/preview/v1"
+        );
+        // Bare authorities and version-less custom bases gain `/v1`; a
+        // versioned custom path keeps its segment.
+        assert_eq!(
+            versioned_base_url("https://api.moonshot.ai"),
+            "https://api.moonshot.ai/v1"
+        );
+        assert_eq!(
+            versioned_base_url("http://127.0.0.1:8000"),
+            "http://127.0.0.1:8000/v1"
+        );
+        assert_eq!(
+            versioned_base_url("https://open.bigmodel.cn/api/paas/v4"),
+            "https://open.bigmodel.cn/api/paas/v4"
+        );
+        // An already-versioned suffixed base is NOT a moved route: the
+        // candidates must compare equal after the suffix is kept separate,
+        // so no spurious second request is armed.
+        assert_eq!(
+            models_probe_fallback_url("https://gw.example/v1?key=abc"),
+            None
+        );
+        assert_eq!(
+            chat_completions_fallback_url("https://gw.example/v1?key=abc"),
+            None
+        );
+        assert_eq!(
+            chat_completions_fallback_url("https://gw.example/v1#frag"),
+            None
+        );
+    }
+
+    #[test]
+    fn models_probe_url_versioned_shapes_cover_official_spellings() {
+        for (base, expected) in [
+            (
+                "https://api.moonshot.ai",
+                "https://api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai/",
+                "https://api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai//",
+                "https://api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.moonshot.cn",
+                "https://api.moonshot.cn/v1/models",
+            ),
+            (
+                "https://api.moonshot.cn/",
+                "https://api.moonshot.cn/v1/models",
+            ),
+            (
+                "HTTPS://API.MOONSHOT.AI/",
+                "HTTPS://API.MOONSHOT.AI/v1/models",
+            ),
+            (
+                "  https://api.moonshot.cn//  ",
+                "https://api.moonshot.cn/v1/models",
+            ),
+            ("https://api.minimax.io", "https://api.minimax.io/v1/models"),
+            (
+                "https://api.minimax.io/",
+                "https://api.minimax.io/v1/models",
+            ),
+            (
+                "https://api.minimax.io//",
+                "https://api.minimax.io/v1/models",
+            ),
+            (
+                "https://api.minimaxi.com",
+                "https://api.minimaxi.com/v1/models",
+            ),
+            (
+                "HTTPS://API.MINIMAXI.COM/",
+                "HTTPS://API.MINIMAXI.COM/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.moonshot.cn/v1/",
+                "https://api.moonshot.cn/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai:443",
+                "https://api.moonshot.ai:443/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai:443/v1",
+                "https://api.moonshot.ai:443/v1/models",
+            ),
+            (
+                "https://api.moonshot.ai./v1",
+                "https://api.moonshot.ai./v1/models",
+            ),
+            (
+                "https://api.moonshot.ai?foo=bar",
+                "https://api.moonshot.ai/v1/models?foo=bar",
+            ),
+            (
+                "https://user:pass@api.moonshot.ai",
+                "https://user:pass@api.moonshot.ai/v1/models",
+            ),
+            (
+                "https://api.kimi.com/coding",
+                "https://api.kimi.com/coding/v1/models",
+            ),
+            ("http://api.moonshot.ai", "http://api.moonshot.ai/v1/models"),
+            (
+                "https://api.minimax.io/v1",
+                "https://api.minimax.io/v1/models",
+            ),
+            (
+                "https://api.minimax.io:443",
+                "https://api.minimax.io:443/v1/models",
+            ),
+            (
+                "https://api.minimax.io?foo=bar",
+                "https://api.minimax.io/v1/models?foo=bar",
+            ),
+            (
+                "https://user@api.minimax.io",
+                "https://user@api.minimax.io/v1/models",
+            ),
+            ("http://api.minimax.io", "http://api.minimax.io/v1/models"),
+        ] {
+            assert_eq!(models_probe_url(base), expected, "{base}");
+        }
+        assert_eq!(
+            models_probe_url("  https://gateway.example/v1/  "),
+            "https://gateway.example/v1/models"
+        );
+    }
+
+    /// Chat Completions URL: mirrors the engine's `api_url` versioned rule for
+    /// version-less bases (bare official authorities, `:443`, root dot,
+    /// userinfo, query/fragment, `/coding`, local/custom bases), while keeping
+    /// versioned paths and the Google `/v1beta/openai` exception.
+    #[test]
+    fn chat_completions_url_mirrors_engine_versioned_rule() {
+        for (base, expected) in [
+            (
+                "https://api.moonshot.ai",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai//",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "HTTPS://API.MOONSHOT.AI/",
+                "HTTPS://API.MOONSHOT.AI/v1/chat/completions",
+            ),
+            (
+                "  https://api.moonshot.cn//  ",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.minimax.io",
+                "https://api.minimax.io/v1/chat/completions",
+            ),
+            (
+                "https://api.minimax.io/",
+                "https://api.minimax.io/v1/chat/completions",
+            ),
+            (
+                "https://api.minimax.io///",
+                "https://api.minimax.io/v1/chat/completions",
+            ),
+            (
+                "https://api.minimaxi.com",
+                "https://api.minimaxi.com/v1/chat/completions",
+            ),
+            (
+                "HTTPS://API.MINIMAXI.COM/",
+                "HTTPS://API.MINIMAXI.COM/v1/chat/completions",
+            ),
+            (
+                "  https://api.minimaxi.com//  ",
+                "https://api.minimaxi.com/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai/v1",
+                "https://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.cn/v1/",
+                "https://api.moonshot.cn/v1/chat/completions",
+            ),
+            (
+                "https://api.minimax.io/v1",
+                "https://api.minimax.io/v1/chat/completions",
+            ),
+            (
+                "https://api.minimaxi.com/v1/",
+                "https://api.minimaxi.com/v1/chat/completions",
+            ),
+            (
+                "https://api.kimi.com/coding",
+                "https://api.kimi.com/coding/v1/chat/completions",
+            ),
+            (
+                "https://api.kimi.com/coding/v1",
+                "https://api.kimi.com/coding/v1/chat/completions",
+            ),
+            (
+                "https://api.kimi.ai/coding/v1/",
+                "https://api.kimi.ai/coding/v1/chat/completions",
+            ),
+            (
+                "https://api.openai.com/v1",
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                "https://gateway.example/custom",
+                "https://gateway.example/custom/v1/chat/completions",
+            ),
+            (
+                "http://127.0.0.1:8000",
+                "http://127.0.0.1:8000/v1/chat/completions",
+            ),
+            (
+                "https://gateway.example/v2",
+                "https://gateway.example/v2/chat/completions",
+            ),
+            (
+                "  https://gateway.example/v1/  ",
+                "https://gateway.example/v1/chat/completions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/V1BETA/OpenAI",
+                "https://generativelanguage.googleapis.com/V1BETA/OpenAI/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai:443",
+                "https://api.moonshot.ai:443/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai:443/v1",
+                "https://api.moonshot.ai:443/v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai.",
+                "https://api.moonshot.ai./v1/chat/completions",
+            ),
+            (
+                "https://api.moonshot.ai?foo=bar",
+                "https://api.moonshot.ai/v1/chat/completions?foo=bar",
+            ),
+            (
+                "https://api.moonshot.ai#frag",
+                "https://api.moonshot.ai/v1/chat/completions#frag",
+            ),
+            (
+                "https://u@api.moonshot.ai",
+                "https://u@api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "http://api.moonshot.ai",
+                "http://api.moonshot.ai/v1/chat/completions",
+            ),
+            (
+                "https://api.minimax.io:443",
+                "https://api.minimax.io:443/v1/chat/completions",
+            ),
+            (
+                "https://api.minimaxi.com:443",
+                "https://api.minimaxi.com:443/v1/chat/completions",
+            ),
+            (
+                "https://api.minimax.io?foo=bar",
+                "https://api.minimax.io/v1/chat/completions?foo=bar",
+            ),
+            (
+                "https://user:pass@api.minimax.io",
+                "https://user:pass@api.minimax.io/v1/chat/completions",
+            ),
+            (
+                "http://api.minimax.io",
+                "http://api.minimax.io/v1/chat/completions",
+            ),
+            (
+                "http://api.minimaxi.com",
+                "http://api.minimaxi.com/v1/chat/completions",
+            ),
+            (
+                "https://api.minimax.io/v2",
+                "https://api.minimax.io/v2/chat/completions",
+            ),
+            (
+                "https://api.minimax.io.evil.example",
+                "https://api.minimax.io.evil.example/v1/chat/completions",
+            ),
+        ] {
+            assert_eq!(chat_completions_url(base), expected, "{base}");
+        }
     }
 
     /// Messages 地址：`/v1` 结尾直接拼 `/messages`；裸上游补 `/v1/messages`。
@@ -4112,6 +4719,47 @@ pub(crate) mod tests {
             mock.hits_for("/models"),
             0,
             "a /v1-shaped configured root has a single candidate, no fallback path"
+        );
+    }
+
+    /// P2 review regression: an endpoint that serves ONLY the unversioned
+    /// `{base}/models` keeps listing — the rewritten `/v1/models` 404s and
+    /// the original configured route (the pre-mirror request shape) is
+    /// retried once.
+    #[tokio::test]
+    async fn probe_openai_models_falls_back_to_unversioned_route() {
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 404, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"legacy"}]}"#.into()),
+        ]);
+        let probe = probe_openai_models(&mock.base_url)
+            .await
+            .expect("unversioned-only endpoints must still list");
+        assert_eq!(probe.models.len(), 1);
+        assert_eq!(probe.models[0].id, "legacy");
+        assert_eq!(
+            mock.hits_for("/v1/models"),
+            1,
+            "rewritten route tried first"
+        );
+        assert_eq!(mock.hits_for("/models"), 1, "original route retried once");
+    }
+
+    /// The versioned twin stays exact: a `/v1`-shaped base never grows a
+    /// second request when the rewritten route is the only candidate.
+    #[tokio::test]
+    async fn probe_openai_models_versioned_base_has_no_fallback_leg() {
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 404, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"shadow"}]}"#.into()),
+        ]);
+        let base = format!("{}/v1", mock.base_url);
+        assert!(probe_openai_models(&base).await.is_none());
+        assert_eq!(mock.hits_for("/v1/models"), 1);
+        assert_eq!(
+            mock.hits_for("/models"),
+            0,
+            "versioned bases must not take a fallback request"
         );
     }
 

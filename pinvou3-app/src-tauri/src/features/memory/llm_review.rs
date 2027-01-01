@@ -573,7 +573,7 @@ pub(super) async fn send_memory_llm_request(
         .build()
         .with_context(|| format!("build memory {label} client"))?;
     let base_url = bridge.memory_base_url();
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let url = crate::core::model_endpoint::chat_completions_url(&base_url);
     let provider = bridge.memory_provider();
     let preset = bridge.memory_model_preset();
     let model_name = if provider == "vllm" || provider == "tachyon" {
@@ -614,25 +614,66 @@ pub(super) async fn send_memory_llm_request(
         }
         return Ok(completion.text);
     }
-    let mut body = memory_review_request_body(&model_name, prompt, user_content, max_tokens);
-    apply_memory_review_reasoning_controls(&mut body, preset, &provider, &base_url, &model_name);
-    // A keyless-declared endpoint receives no Authorization header at all —
-    // an empty `Bearer ` would contradict the toggle's "no credentials are
-    // sent" contract (keyed records keep the bearer; undeclared empty-key
-    // records keep the historical empty-bearer shape).
-    let mut request = client.post(url);
-    if !bridge.memory_declares_no_auth() {
-        request = request.bearer_auth(bridge.memory_api_key());
-    }
-    let resp = crate::core::model_endpoint::with_opencode_session_header(
-        request,
+    let wire_model = crate::core::model_wire::canonical_wire_model_for_provider_string(
+        &provider,
         &base_url,
-        &bridge.aux_conversation_key("memory-review"),
-    )
-    .json(&body)
-    .send()
-    .await
-    .with_context(|| format!("post memory {label} chat/completions"))?;
+        &model_name,
+    );
+    let max_tokens_field = crate::core::model_wire::chat_token_limit_field_for_provider_string(
+        &provider,
+        &base_url,
+        &wire_model,
+    );
+    let mut body = memory_review_request_body(
+        &wire_model,
+        prompt,
+        user_content,
+        max_tokens,
+        max_tokens_field,
+    );
+    apply_memory_review_reasoning_controls(&mut body, preset, &provider, &base_url, &wire_model);
+    crate::core::model_wire::apply_exact_kimi_low_effort_for_provider(
+        &provider,
+        &mut body,
+        &base_url,
+        &wire_model,
+    );
+    // Route preservation (P2 review): the primary route mirrors the engine's
+    // versioned join, and the pre-mirror unversioned `{base}/chat/completions`
+    // route stays reachable via one 404/405 retry (round-39 review P2, same
+    // convention as the model-list probes and voice postprocess: for an
+    // unversioned custom service the `/v1` join is our own guess, so the
+    // explicit method refusal points at the configured route). Transport
+    // failures and 5xx stay distinct — neither is helped by switching paths.
+    let fallback_url = crate::core::model_endpoint::chat_completions_fallback_url(&base_url);
+    let build_request = |url: &str| {
+        // A keyless-declared endpoint receives no Authorization header at all —
+        // an empty `Bearer ` would contradict the toggle's "no credentials are
+        // sent" contract (keyed records keep the bearer; undeclared empty-key
+        // records keep the historical empty-bearer shape).
+        let mut request = client.post(url);
+        if !bridge.memory_declares_no_auth() {
+            request = request.bearer_auth(bridge.memory_api_key());
+        }
+        crate::core::model_endpoint::with_opencode_session_header(
+            request,
+            &base_url,
+            &bridge.aux_conversation_key("memory-review"),
+        )
+        .json(&body)
+    };
+    let mut resp = build_request(&url)
+        .send()
+        .await
+        .with_context(|| format!("post memory {label} chat/completions"))?;
+    if resp.status().as_u16() == 404 || resp.status().as_u16() == 405 {
+        if let Some(fallback) = fallback_url.as_deref() {
+            resp = build_request(fallback)
+                .send()
+                .await
+                .with_context(|| format!("post memory {label} chat/completions"))?;
+        }
+    }
     let mut resp = crate::core::model_endpoint::error_for_status_with_body(
         resp,
         &format!("memory {label} chat/completions status"),
@@ -797,7 +838,7 @@ async fn request_llm_memory_review(
 }
 
 /// One-shot Chat Completions body for memory review/consolidation. Field set
-/// mirrors the main-session engine wire (`model`/`messages`/`max_tokens`/
+/// mirrors the main-session engine wire (`model`/`messages`/token-limit field/
 /// `stream`, and — pinned by foundation tests — **no `temperature`**): a
 /// hard-coded 0 400s on gateways that pin sampling server-side (Kimi Coding
 /// Plan, live-probed 2026-09-30: "invalid temperature: only 1 is allowed for
@@ -809,17 +850,19 @@ pub(super) fn memory_review_request_body(
     prompt: &str,
     user_content: &str,
     max_tokens: u32,
+    max_tokens_field: &str,
 ) -> Value {
-    json!({
+    let mut body = json!({
         "model": model,
         "messages": [
             { "role": "system", "content": prompt },
             { "role": "user", "content": user_content }
         ],
-        "max_tokens": max_tokens,
         "stream": false,
         "response_format": { "type": "json_object" }
-    })
+    });
+    body[max_tokens_field] = json!(max_tokens);
+    body
 }
 
 /// Apply a parsed review result. `explicit_remember` means this turn hit an explicit
@@ -1083,6 +1126,10 @@ pub(super) fn extract_json_object(value: &str) -> Option<&str> {
     (start <= end).then(|| &value[start..=end])
 }
 
+/// Thin wrapper for the memory-review lane's reasoning controls: dialect
+/// selection and request-body writing are delegated to
+/// `core::reasoning_dialect` (the provider/preset dispatch shares
+/// `aux_reasoning_dialect` with voice).
 pub(super) fn apply_memory_review_reasoning_controls(
     body: &mut Value,
     preset: ModelPreset,
@@ -1092,60 +1139,6 @@ pub(super) fn apply_memory_review_reasoning_controls(
 ) {
     crate::core::reasoning_dialect::apply_reasoning_dialect_controls(
         body,
-        memory_review_reasoning_dialect(preset, provider, base_url, model),
+        crate::core::reasoning_dialect::aux_reasoning_dialect(preset, provider, base_url, model),
     );
-}
-
-fn memory_review_reasoning_dialect(
-    preset: ModelPreset,
-    provider: &str,
-    base_url: &str,
-    model: &str,
-) -> crate::core::reasoning_dialect::ReasoningDialect {
-    use crate::core::reasoning_dialect::{
-        ReasoningDialect, kimi_supports_disabled_thinking, reasoning_dialect_from_base_url,
-    };
-    if provider == "vllm" || provider == "tachyon" || preset == ModelPreset::LocalVllm {
-        return ReasoningDialect::VllmChatTemplate;
-    }
-    if provider == "deepseek" || preset == ModelPreset::Deepseek {
-        return ReasoningDialect::ThinkingDisabled;
-    }
-    match preset {
-        ModelPreset::Qwen => ReasoningDialect::QwenEnableThinking,
-        ModelPreset::Doubao | ModelPreset::Glm | ModelPreset::Mimo => {
-            ReasoningDialect::ThinkingDisabled
-        }
-        ModelPreset::Minimax => ReasoningDialect::Minimax,
-        ModelPreset::Kimi => {
-            // Wave 3 统一：使用共享的 kimi_supports_disabled_thinking（memory/voice
-            // 共用；review 自 2026-11-06 起改走永不关闭的
-            // features/review::apply_review_thinking_controls，不再经本模块）。
-            // 原 memory 用 model.contains("k2.6")||model.contains("kimi-k2") 门控更宽，
-            // 统一后 kimi-k2.5 也被正确识别，k2.7/thinking 变体被正确排除。
-            if kimi_supports_disabled_thinking(model) {
-                ReasoningDialect::ThinkingDisabled
-            } else {
-                ReasoningDialect::None
-            }
-        }
-        // LocalVllm / Deepseek never reach this fallback (both presets are
-        // intercepted by the preceding `provider`/`preset` ifs), so the
-        // remaining presets share the URL-sniff fallback below.
-        _ => {
-            // 先取共享的 URL sniff 结果;若 URL 无法识别厂商,回退到 model 名匹配
-            // (保留原 memory 的 model.contains 回退,覆盖自定义 OpenAI 兼容端点)。
-            let d = reasoning_dialect_from_base_url(base_url, model);
-            if matches!(d, ReasoningDialect::None) {
-                let lower = model.to_ascii_lowercase();
-                if lower.contains("qwen") {
-                    return ReasoningDialect::QwenEnableThinking;
-                }
-                if lower.contains("deepseek") {
-                    return ReasoningDialect::ThinkingDisabled;
-                }
-            }
-            d
-        }
-    }
 }

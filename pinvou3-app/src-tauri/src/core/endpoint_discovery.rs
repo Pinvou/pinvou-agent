@@ -38,9 +38,9 @@ use crate::core::model_context::{resolved_context_window, resolved_output_limit}
 use crate::core::model_endpoint::{
     LocalServerKind, apply_anthropic_auth_headers, apply_bearer, base_url_uses_local_or_private,
     cached_ollama_show_context, error_chain_looks_like_tls, is_anthropic_endpoint,
-    models_probe_url, parse_entry_output_limit, parse_ollama_tag_names, parse_positive_u32,
-    probe_lmstudio_models, probe_local_server_kind, probe_ollama_models, strip_v1_suffix,
-    with_opencode_session_header,
+    models_probe_fallback_url, models_probe_url, parse_entry_output_limit, parse_ollama_tag_names,
+    parse_positive_u32, probe_lmstudio_models, probe_local_server_kind, probe_ollama_models,
+    strip_v1_suffix, with_opencode_session_header,
 };
 use crate::platform::prefs::ModelPreset;
 
@@ -653,11 +653,32 @@ fn discovery_client() -> Option<reqwest::Client> {
         .clone()
 }
 
-/// OpenAI 兼容阶梯:GET [`models_probe_url(base_url)`](不强行补 /v1——glm
-/// `/paas/v4`、火山 `/api/v3`、gemini 兼容端点的 `/models` 都存在,补了
-/// 反而 404)。本地与远端共用同一函数,错误分类口径一致。
+/// OpenAI-compatible ladder: GET [`models_probe_url(base_url)`], which mirrors
+/// the engine's `versioned_base_url` rule (version-less bases gain `/v1`;
+/// versioned paths such as glm `/paas/v4` and Volcengine `/api/v3` keep their
+/// segment; the Gemini `/v1beta/openai` base is the documented unversioned
+/// exception). Route preservation (P2 review): when the rewrite moved the
+/// route, the original configured route is retried once on 404 or 405 — both
+/// are the signals that the rewritten path is not a GET listing route, and
+/// the configured route may still serve one (a bare local server answering
+/// `GET /models` with a 405 on `/v1/models` used to list and lost its list
+/// when the ladder started at the versioned path; the same 404/405 pair is
+/// what the kind detector's `fetch_v1_models` fallback already retries).
+/// Existing custom endpoints that only serve an unversioned `/models` keep
+/// listing (the pre-mirror behavior) — versioned endpoints and bare official
+/// authorities never take the extra leg, and when both routes answer 405 the
+/// status is kept. Authentication failures (401/403) and transport errors
+/// are never helped by switching paths. Local and remote share this
+/// function and use the same error-classification rules.
 async fn ladder_openai(base_url: &str, api_key: Option<&str>, timeout: Duration) -> Terminal {
-    ladder_openai_url(&models_probe_url(base_url), base_url, api_key, timeout).await
+    let primary = models_probe_url(base_url);
+    let terminal = ladder_openai_url(&primary, base_url, api_key, timeout).await;
+    if let Terminal::Unsupported(Some(404 | 405)) = terminal {
+        if let Some(fallback) = models_probe_fallback_url(base_url) {
+            return ladder_openai_url(&fallback, base_url, api_key, timeout).await;
+        }
+    }
+    terminal
 }
 
 /// 指定完整列表地址的 OpenAI 兼容阶梯(base_url 仅用于网关亲和头判定)。
@@ -688,22 +709,14 @@ async fn ladder_openai_url(
     }
 }
 
-/// 本地短路的 OpenAI 兼容阶梯 + 裸 base 的 `/v1` 回退:健康的本地 vLLM /
-/// Ollama 常以裸地址(`http://127.0.0.1:8000`)配置,`{base}/models` 404
-/// 而 kind 判别探测(fetch_v1_models)确认服务在 `{base}/v1/models`——
-/// 仅本地路径在 Unsupported(404/405) 且 base 不带 `/v1` 时补一发
-/// `{base}/v1/models`(与 fetch_v1_models 的 URL 装配同一口径)。远端行为
-/// 不变:远端版本根各异(glm `/paas/v4` 等),盲补 /v1 会把「路径不存在」
-/// 的真实事实洗成另一条 404。
+/// OpenAI-compatible ladder that short-circuits locally: `models_probe_url`
+/// already appends `/v1` to a version-less base per the engine's
+/// `versioned_base_url` rule (a bare local address such as
+/// `http://127.0.0.1:8000` dials `/v1/models` directly), and the
+/// unversioned-route preservation leg lives in [`ladder_openai`] (shared with
+/// the remote lane), so this wrapper carries no extra retry of its own.
 async fn ladder_openai_local(base_url: &str, api_key: Option<&str>, timeout: Duration) -> Terminal {
-    let terminal = ladder_openai(base_url, api_key, timeout).await;
-    let trimmed = base_url.trim_end_matches('/');
-    match terminal {
-        Terminal::Unsupported(Some(404 | 405)) if !trimmed.ends_with("/v1") => {
-            ladder_openai_url(&format!("{trimmed}/v1/models"), base_url, api_key, timeout).await
-        }
-        terminal => terminal,
-    }
+    ladder_openai(base_url, api_key, timeout).await
 }
 
 /// Anthropic 模型列表地址:与 `anthropic_messages_url` 同一规整口径——
@@ -1155,7 +1168,7 @@ mod tests {
         // max_completion_tokens → output,来源 Endpoint;loopback mock 走本地
         // 短路(kind 判别 Generic)→ OpenAI 兼容阶梯。
         let mock = models_mock::spawn(&[(
-            "/models",
+            "/v1/models",
             200,
             r#"{"object":"list","data":[
                 {"id":"vllm-qwen","max_model_len":262144,"max_completion_tokens":8192},
@@ -1173,11 +1186,104 @@ mod tests {
         assert_endpoint(model_of(&listing, "bare-id"), None, None);
         assert_eq!(model_of(&listing, "vllm-qwen").title, None);
         // 空列表(200 但 0 条)同样是 Listed + models 空。
-        let mock = models_mock::spawn(&[("/models", 200, r#"{"data":[]}"#.into())]);
+        let mock = models_mock::spawn(&[("/v1/models", 200, r#"{"data":[]}"#.into())]);
         let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
         assert_eq!(listing.status, ListingStatus::Listed);
         assert!(listing.models.is_empty());
         assert!(!listing.truncated);
+    }
+
+    /// P2 review regression: an existing custom endpoint that serves ONLY the
+    /// unversioned `{base}/models` keeps listing — the rewritten `/v1/models`
+    /// 404s and the original configured route (the ladder's pre-mirror first
+    /// request) is retried once. The loopback mock walks the local
+    /// short-circuit, so the kind probe's `fetch_v1_models` also walks both
+    /// candidates; both routes must have been requested, and the listing
+    /// itself comes from the fallback body.
+    #[tokio::test]
+    async fn unversioned_only_endpoint_keeps_listing_through_route_fallback() {
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 404, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"legacy"}]}"#.into()),
+        ]);
+        let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
+        assert_eq!(listing.status, ListingStatus::Listed);
+        assert_eq!(model_of(&listing, "legacy").id, "legacy");
+        assert!(
+            mock.hits_for("/v1/models") >= 1,
+            "the rewritten route is tried first"
+        );
+        assert!(
+            mock.hits_for("/models") >= 1,
+            "the original configured route stays reachable"
+        );
+    }
+
+    /// Review round-16 P2: a bare local endpoint that serves `GET /models`
+    /// but answers `GET /v1/models` with 405 used to list and lost its list
+    /// when the rewrite made the final listing start at the versioned path —
+    /// the kind detector still read the original list (its `fetch_v1_models`
+    /// fallback already retries the 404/405 pair), so detection and the
+    /// final listing disagreed. A 405 on the rewritten route now retries the
+    /// configured route once, same as a 404.
+    #[tokio::test]
+    async fn unversioned_only_endpoint_keeps_listing_through_405_fallback() {
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 405, "{}".into()),
+            ("/models", 200, r#"{"data":[{"id":"legacy-405"}]}"#.into()),
+        ]);
+        let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
+        assert_eq!(
+            listing.status,
+            ListingStatus::Listed,
+            "a 405 on the rewritten route must not drop a working unversioned list"
+        );
+        assert_eq!(model_of(&listing, "legacy-405").id, "legacy-405");
+        assert!(
+            mock.hits_for("/v1/models") >= 1,
+            "the rewritten route is tried first"
+        );
+        assert!(
+            mock.hits_for("/models") >= 1,
+            "the original configured route stays reachable"
+        );
+    }
+
+    /// The status pair stays distinct from everything else the rewritten
+    /// route can answer: a 405 that BOTH routes answer keeps its own status,
+    /// and an authentication failure is never helped by switching paths —
+    /// 401 keeps its auth classification and never touches the configured
+    /// route.
+    #[tokio::test]
+    async fn route_fallback_stays_distinct_from_auth_and_405_kept() {
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 405, "{}".into()),
+            ("/models", 405, "{}".into()),
+        ]);
+        let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
+        assert_eq!(listing.status, ListingStatus::Unsupported);
+        assert_eq!(listing.http_status, Some(405), "the 405 status is kept");
+        assert!(
+            mock.hits_for("/models") >= 1,
+            "the configured route is retried once by the ladder"
+        );
+
+        let mock = models_mock::spawn(&[
+            ("/v1/models", 401, "{}".into()),
+            (
+                "/models",
+                200,
+                r#"{"data":[{"id":"must-not-list"}]}"#.into(),
+            ),
+        ]);
+        let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
+        assert_eq!(listing.status, ListingStatus::AuthRequired);
+        assert_eq!(listing.http_status, Some(401));
+        assert_eq!(
+            mock.hits_for("/models"),
+            0,
+            "an auth failure must leave the configured route untouched"
+        );
     }
 
     /// 自审补钉(round-1 fix wave):`max_context_length` 是 LM Studio 能力
@@ -1187,7 +1293,7 @@ mod tests {
     #[tokio::test]
     async fn compat_lane_refuses_lmstudio_capability_cap() {
         let mock = models_mock::spawn(&[(
-            "/models",
+            "/v1/models",
             200,
             r#"{"data":[
                 {"id":"cap-only","max_context_length":131072},
@@ -1404,7 +1510,7 @@ mod tests {
         // Unsupported(200),绝不无界吃内存,也绝不把半截数据当 Listed。
         let oversized = format!("{{\"data\":[{}", "1,".repeat(5 * 1024 * 1024));
         assert!(oversized.len() > 8 * 1024 * 1024);
-        let mock = models_mock::spawn(&[("/models", 200, oversized)]);
+        let mock = models_mock::spawn(&[("/v1/models", 200, oversized)]);
         let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
         assert_eq!(listing.status, ListingStatus::Unsupported);
         assert_eq!(listing.http_status, Some(200));
@@ -1417,7 +1523,7 @@ mod tests {
         // 规格 §2.10-2:Together 的裸数组形态;context 字段归一化
         // (context_length / context_window)与输出 max_output_tokens。
         let mock = models_mock::spawn(&[(
-            "/models",
+            "/v1/models",
             200,
             r#"[
                 {"id":"together-a","context_length":32768,"max_output_tokens":4096},
@@ -1436,7 +1542,7 @@ mod tests {
         // 规格 §2.10-3:OpenRouter 网关形态,top_provider.max_completion_tokens
         // 是输出上限;同条目的 context_length 归一化为 context。
         let mock = models_mock::spawn(&[(
-            "/models",
+            "/v1/models",
             200,
             r#"{"data":[
                 {"id":"or-model","context_length":1000000,
@@ -1875,37 +1981,33 @@ mod tests {
         assert_eq!(model_of(&listing, "legacy-z").loaded, None);
     }
 
-    /// minor-6 钉:裸 base 的本地 vLLM——kind 判别确认 `/v1/models` 可服务
-    /// (fetch_v1_models),但 OpenAI 兼容阶梯先打 `{base}/models` 404。
-    /// 仅本地路径在 Unsupported(404/405) 且 base 不带 /v1 时补一发
-    /// `{base}/v1/models`,否则健康 vLLM 被钉成 Unsupported(404)。远端
-    /// 不走本地短路,行为不变。
+    /// Version-less local base now dials `/v1/models` directly through the
+    /// shared versioned URL rule (kind probe + ladder each hit `/v1/models`;
+    /// no `/models` 404 fallback dance).
     #[tokio::test]
-    async fn bare_local_base_retries_v1_models_after_404() {
-        let mock = models_mock::spawn(&[
-            (
-                "/v1/models",
-                200,
-                r#"{"data":[{"id":"vllm-bare","max_model_len":16384}]}"#.into(),
-            ),
-            ("/models", 404, "{}".into()),
-        ]);
+    async fn bare_local_base_dials_v1_models_directly() {
+        let mock = models_mock::spawn(&[(
+            "/v1/models",
+            200,
+            r#"{"data":[{"id":"vllm-bare","max_model_len":16384}]}"#.into(),
+        )]);
         let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
         assert_eq!(listing.status, ListingStatus::Listed);
         assert_eq!(listing.server_kind.as_deref(), Some("generic"));
         assert_endpoint(model_of(&listing, "vllm-bare"), Some(16_384), None);
-        // kind 判别的 fetch_v1_models(裸 base 主候选)+ 阶梯回退各一次;
-        // /models 只被阶梯首发命中一次,且 404/405 才回退(只补一发)。
-        assert_eq!(mock.hits_for("/models"), 1);
         assert_eq!(mock.hits_for("/v1/models"), 2);
-        // 带 /v1 结尾的 base 不回退(主候选 404 就是终局);两次命中 =
-        // kind 判别的 fetch_v1_models + 阶梯首发,绝无第三发回退。
+        assert_eq!(mock.hits_for("/models"), 0);
+        // Explicit `/v1` base keeps the same wire (no extra fallback request).
         let mock = models_mock::spawn(&[("/v1/models", 404, "{}".into())]);
         let base = format!("{}/v1", mock.base_url);
         let listing = probe(&base, None, DiscoveryProtocol::OpenAiCompatible).await;
         assert_eq!(listing.status, ListingStatus::Unsupported);
         assert_eq!(listing.http_status, Some(404));
-        assert_eq!(mock.hits_for("/v1/models"), 2, "/v1 形 base 无回退候选");
+        assert_eq!(
+            mock.hits_for("/v1/models"),
+            2,
+            "/v1 base has no fallback request"
+        );
     }
 
     /// minor-7 钉:kind 判别(/api/tags 200)确认 Ollama 后,列表探测与
@@ -2008,7 +2110,7 @@ mod tests {
             (500, ListingStatus::Error),
         ];
         for (http, expected) in cases {
-            let mock = models_mock::spawn(&[("/models", http, "{}".into())]);
+            let mock = models_mock::spawn(&[("/v1/models", http, "{}".into())]);
             let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
             assert_eq!(listing.status, expected, "HTTP {http} 分类");
             assert_eq!(listing.http_status, Some(http));
@@ -2018,7 +2120,7 @@ mod tests {
         }
         // 2xx 非 JSON(Cloudflare HTML 盾页)→ Unsupported。
         let mock = models_mock::spawn(&[(
-            "/models",
+            "/v1/models",
             200,
             "<html><body>Just a moment...</body></html>".into(),
         )]);
@@ -2047,7 +2149,7 @@ mod tests {
     /// (Location 目标 0 命中),携带 key 的请求不会重发给从未点名的主机。
     #[tokio::test]
     async fn redirect_is_not_followed_and_classified_as_error() {
-        let mock = models_mock::spawn_redirect("/v1/models", "/models");
+        let mock = models_mock::spawn_redirect("/v1/models", "/redirected/models");
         let listing = probe(
             &mock.base_url,
             Some("sk-ant-redirect-secret"),
@@ -2060,7 +2162,7 @@ mod tests {
         assert!(listing.models.is_empty());
         assert_eq!(mock.hits_for("/v1/models"), 1, "首跳发生一次");
         assert_eq!(
-            mock.hits_for("/models"),
+            mock.hits_for("/redirected/models"),
             0,
             "禁用重定向:Location 目标(第二跳)从不被请求,key 不重发"
         );
@@ -2298,7 +2400,7 @@ mod tests {
         // Listed,且不带任何鉴权头。
         for key in [None, Some(""), Some("   ")] {
             let mock = models_mock::spawn(&[(
-                "/models",
+                "/v1/models",
                 200,
                 r#"{"data":[{"id":"free-tier-model"}]}"#.into(),
             )]);
@@ -2306,7 +2408,7 @@ mod tests {
             assert_eq!(listing.status, ListingStatus::Listed);
             assert_eq!(listing.models.len(), 1);
             assert_eq!(model_of(&listing, "free-tier-model").id, "free-tier-model");
-            assert_eq!(mock.header_for("/models", "authorization"), None);
+            assert_eq!(mock.header_for("/v1/models", "authorization"), None);
         }
     }
 
@@ -2315,7 +2417,7 @@ mod tests {
         // 规格 §2.10-10:端点未报的字段由本地目录补 Catalog 来源
         // (kimi-k3 → 1M 窗口);endpoint 自报的值绝不覆盖。
         let mock = models_mock::spawn(&[(
-            "/models",
+            "/v1/models",
             200,
             r#"{"data":[
                 {"id":"kimi-k3"},
@@ -2346,14 +2448,14 @@ mod tests {
                 .join(",");
             format!(r#"{{"data":[{entries}]}}"#)
         };
-        let mock = models_mock::spawn(&[("/models", 200, body(2001))]);
+        let mock = models_mock::spawn(&[("/v1/models", 200, body(2001))]);
         let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
         assert_eq!(listing.status, ListingStatus::Listed);
         assert_eq!(listing.models.len(), 2000);
         assert!(listing.truncated);
         assert_eq!(model_of(&listing, "m0").id, "m0");
         assert_eq!(model_of(&listing, "m1999").id, "m1999");
-        let mock = models_mock::spawn(&[("/models", 200, body(2000))]);
+        let mock = models_mock::spawn(&[("/v1/models", 200, body(2000))]);
         let listing = probe(&mock.base_url, None, DiscoveryProtocol::OpenAiCompatible).await;
         assert_eq!(listing.models.len(), 2000);
         assert!(!listing.truncated);
@@ -2530,7 +2632,7 @@ mod tests {
         // 规格 §2.10-12:错误路径的序列化串不含 mock URL 与 key(脱敏纪律:
         // 结果结构只携带分类码,不携带 reqwest 文本 / URL / key)。
         let key = "sk-discovery-secret-777";
-        let mock = models_mock::spawn(&[("/models", 500, "{}".into())]);
+        let mock = models_mock::spawn(&[("/v1/models", 500, "{}".into())]);
         let listing = probe(
             &mock.base_url,
             Some(key),
@@ -2543,7 +2645,7 @@ mod tests {
         assert!(!json.contains(&mock.base_url));
         assert!(!json.contains("127.0.0.1"));
         // 鉴权失败路径同样不携带 key。
-        let mock = models_mock::spawn(&[("/models", 401, "{}".into())]);
+        let mock = models_mock::spawn(&[("/v1/models", 401, "{}".into())]);
         let listing = probe(
             &mock.base_url,
             Some(key),
