@@ -1462,6 +1462,33 @@ fn merge_uninstall_warning(existing: Option<String>, warning: &str) -> String {
     }
 }
 
+/// Combines a login-flow error with the persistent runtime-error clauses
+/// without dropping either (round-38 review item 5). The status folds used
+/// `or_else`, so a previous login error masked a just-recorded runtime
+/// warning — the uninstall flow's provider-removal-failure clause — in every
+/// subsequent status, and the trailing refresh right after the uninstall hid
+/// again the clause the uninstall response itself carried. Both messages
+/// stay visible until each is resolved; containment dedupes, matching
+/// [`merge_uninstall_warning`].
+fn merge_status_errors(
+    login_error: Option<String>,
+    runtime_error: Option<String>,
+) -> Option<String> {
+    match (login_error, runtime_error) {
+        (Some(login), Some(runtime)) => {
+            if runtime.contains(&login) {
+                Some(runtime)
+            } else if login.contains(&runtime) {
+                Some(login)
+            } else {
+                Some(format!("{login}; {runtime}"))
+            }
+        }
+        (login, None) => login,
+        (None, runtime) => runtime,
+    }
+}
+
 /// The stable suffix of the channel-flip uninstall warning (round-16 review
 /// P2-5): the interpolated display name and install source live in the
 /// prefix, so both recording and retirement match on the part that never
@@ -1530,8 +1557,14 @@ fn retire_channel_flip_warning(
 /// recording and retirement match on the part that never changes. The full-
 /// width "；" keeps the "; " clause separator (the same one
 /// `merge_uninstall_warning` joins with) from cutting inside the clause.
+/// Round-38 review item 5: the guidance names only actions that stay
+/// reachable — deleting the leftover records in the Provider list (the
+/// status-side reconcile then retires the clause) and retrying the uninstall
+/// while an installation (and therefore an uninstall entry point) still
+/// exists. The old text unconditionally told the user to retry the uninstall,
+/// which the command rejects once the last installation is gone.
 const PROVIDER_REMOVAL_FAILURE_MARKER: &str =
-    "Provider 记录未能删除，记录仍保留；请重试卸载或检查磁盘与权限后重试";
+    "Provider 记录未能删除，记录仍保留；请在 Provider 列表中删除残留记录，或仍有安装时重试卸载";
 
 /// Renders the user-facing clause for failed uninstall record removals:
 /// count + provider ids (same redaction rule as `KeyringCleanupWarning` —
@@ -1609,16 +1642,45 @@ fn record_or_retire_provider_removal_failures(
     *status_error = Some(merge_uninstall_warning(status_error.take(), &clause));
 }
 
+/// Round-38 review item 5: reconciles the recorded provider-removal-failure
+/// clause against the provider records that ACTUALLY remain. The clause fires
+/// when an uninstall's store-record removals failed; once the records are
+/// gone — the user deleted the leftovers through the Provider list, a path
+/// that does not run the uninstall flow's own retirement — the clause would
+/// keep demanding a cleanup with no target (and after the last installation
+/// is gone, the uninstall command itself rejects the retry it suggests).
+/// Called from the status composition, so every status view tells the truth
+/// about what remains; records still present keep the clause visible.
+fn reconcile_provider_removal_failures(
+    runtime_errors: &AgentRuntimeErrors,
+    backend: AgentBackend,
+    records_remaining: usize,
+    status_error: &mut Option<String>,
+) {
+    let clause_pending = runtime_errors
+        .get(backend)
+        .is_some_and(|stored| stored.contains(PROVIDER_REMOVAL_FAILURE_MARKER));
+    if clause_pending && records_remaining == 0 {
+        // The empty-failures arm retires the clause from BOTH the persistent
+        // store and the status view, leaving unrelated errors untouched.
+        record_or_retire_provider_removal_failures(runtime_errors, backend, &[], status_error);
+    }
+}
+
 #[cfg(test)]
 mod uninstall_cleanup_aggregation_tests {
     use super::{
-        AgentBackend, AgentRuntimeErrors, CHANNEL_FLIP_WARNING_MARKER, KeyringCleanupWarning,
-        ProviderRemovalFailure, UnresolvedKeyringCleanup, cleanup_warning_for_unresolved,
+        AgentBackend, AgentLoginState, AgentRuntimeErrors, CHANNEL_FLIP_WARNING_MARKER,
+        KeyringCleanupWarning, ProviderRemovalFailure, RuntimeProbeCache, StatusApp, StatusContext,
+        UnresolvedKeyringCleanup, cleanup_warning_for_unresolved, merge_status_errors,
         merge_uninstall_warning, provider_removal_failure_warning,
-        record_or_retire_provider_removal_failures, retire_channel_flip_warning,
-        strip_channel_flip_warning, strip_provider_removal_failure_warning,
+        reconcile_provider_removal_failures, record_or_retire_provider_removal_failures,
+        retire_channel_flip_warning, strip_channel_flip_warning,
+        strip_provider_removal_failure_warning,
     };
     use crate::platform::credential_store::CredentialReference;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::AtomicBool;
 
     /// The warning must cover the remaining unresolved providers (sorted,
     /// deduplicated by map key) and stay None only when nothing unresolved
@@ -1828,6 +1890,149 @@ mod uninstall_cleanup_aggregation_tests {
 
         // The strip helper leaves errors without the marker untouched.
         assert_eq!(strip_provider_removal_failure_warning("login failed"), None);
+    }
+
+    /// Round-38 review item 5: the recorded clause must reconcile against the
+    /// records that ACTUALLY remain. With records still present it stays
+    /// visible in both the store and the status; with none left (the user
+    /// deleted the leftovers through the Provider list) every status retires
+    /// it from both, without touching an unrelated error.
+    #[test]
+    fn removal_failure_clause_reconciles_against_remaining_records() {
+        let backend = AgentBackend::CodexAcp;
+        let failures = vec![ProviderRemovalFailure {
+            provider_id: "pv-left".to_owned(),
+            reason: "injected persist failure".to_owned(),
+        }];
+
+        // Records remain: the clause stays visible everywhere.
+        let errors = AgentRuntimeErrors::default();
+        let mut status_error = None;
+        record_or_retire_provider_removal_failures(&errors, backend, &failures, &mut status_error);
+        let clause = provider_removal_failure_warning(&failures);
+        reconcile_provider_removal_failures(&errors, backend, 1, &mut status_error);
+        assert!(
+            errors
+                .get(backend)
+                .is_some_and(|stored| stored.contains(&clause)),
+            "records still remain, so the clause must stay recorded: {:?}",
+            errors.get(backend)
+        );
+        assert!(
+            status_error
+                .as_deref()
+                .is_some_and(|rendered| rendered.contains(&clause)),
+            "records still remain, so the status must keep the clause: {status_error:?}"
+        );
+
+        // Every record gone: the clause retires from both places.
+        reconcile_provider_removal_failures(&errors, backend, 0, &mut status_error);
+        assert_eq!(
+            errors.get(backend),
+            None,
+            "no records remain, so the clause must not persist in the store"
+        );
+        assert_eq!(
+            status_error, None,
+            "no records remain, so the status must not keep the clause"
+        );
+
+        // An unrelated error beside the (already retired) clause survives:
+        // the reconcile only ever strips the removal-failure clauses.
+        let errors = AgentRuntimeErrors::default();
+        errors.set(backend, "login failed".to_owned());
+        let mut status_error = Some("login failed".to_owned());
+        record_or_retire_provider_removal_failures(&errors, backend, &failures, &mut status_error);
+        reconcile_provider_removal_failures(&errors, backend, 0, &mut status_error);
+        assert_eq!(
+            errors.get(backend).as_deref(),
+            Some("login failed"),
+            "the unrelated error must survive the reconcile"
+        );
+        assert_eq!(status_error.as_deref(), Some("login failed"));
+    }
+
+    /// Round-38 review item 5: a status composed while a previous login error
+    /// is still recorded must keep the provider-removal-failure clause
+    /// visible beside it — the uninstall response carried the clause, and the
+    /// old `or_else` fold let the trailing refresh right after the uninstall
+    /// replace it with the login error alone.
+    #[test]
+    fn removal_failure_clause_survives_a_previous_login_error_in_every_status() {
+        let backend = AgentBackend::ClaudeAcp;
+        let failures = vec![ProviderRemovalFailure {
+            provider_id: "pv-left".to_owned(),
+            reason: "injected persist failure".to_owned(),
+        }];
+        let clause = provider_removal_failure_warning(&failures);
+
+        // The uninstall response's own error carries the clause, and the
+        // clause is recorded into the persistent store.
+        let runtime_errors = AgentRuntimeErrors::default();
+        let mut response_error = None;
+        record_or_retire_provider_removal_failures(
+            &runtime_errors,
+            backend,
+            &failures,
+            &mut response_error,
+        );
+        assert!(
+            response_error
+                .as_deref()
+                .is_some_and(|e| e.contains(&clause))
+        );
+
+        // The merge helper must keep both messages...
+        let merged = merge_status_errors(
+            Some("previous login failed".to_owned()),
+            runtime_errors.get(backend),
+        )
+        .expect("both errors present");
+        assert!(
+            merged.contains("previous login failed") && merged.contains(&clause),
+            "the login error must not mask the removal-failure clause: {merged}"
+        );
+
+        // ...and the STATUS FOLD itself (what the immediate refresh reads)
+        // must produce the same merged error through the real composition.
+        let login_states = parking_lot::RwLock::new(HashMap::from([(
+            backend,
+            AgentLoginState {
+                error: Some("previous login failed".to_owned()),
+                ..Default::default()
+            },
+        )]));
+        let installing_agents = parking_lot::RwLock::new(HashSet::new());
+        let install_active = parking_lot::RwLock::new(HashSet::new());
+        let runtime_probe = parking_lot::RwLock::new(RuntimeProbeCache::default());
+        let codex_upgrade_required = AtomicBool::new(false);
+        let bundled_claude_adapter = None;
+        let warnings = parking_lot::RwLock::new(HashMap::new());
+        let context = StatusContext {
+            app: StatusApp(None),
+            login_states: &login_states,
+            installing_agents: &installing_agents,
+            install_active: &install_active,
+            runtime_errors: &runtime_errors,
+            keyring_cleanup_warnings: &warnings,
+            runtime_probe: &runtime_probe,
+            codex_upgrade_required: &codex_upgrade_required,
+            bundled_adapter: None,
+            bundled_claude_adapter: &bundled_claude_adapter,
+            cli_probe_for: &|_| None,
+            cached_agent_authenticated: &|_, _| false,
+            resolve_node: &|_| None,
+        };
+        let status = context.status_for(backend);
+        let rendered = status.error.expect("the folded error must survive");
+        assert!(
+            rendered.contains("previous login failed"),
+            "the login error must stay visible: {rendered}"
+        );
+        assert!(
+            rendered.contains(&clause),
+            "the removal-failure clause must not be masked by the login error: {rendered}"
+        );
     }
 }
 
@@ -3485,7 +3690,12 @@ impl StatusContext<'_> {
                 login_code: login.code,
                 login_input_required: false,
                 installing,
-                error: login.error.or_else(|| self.runtime_errors.get(backend)),
+                // Round-38 review item 5: merge, don't mask — a previous
+                // login error must not hide a just-recorded runtime warning
+                // (the uninstall flow's provider-removal-failure clause) in
+                // the status the trailing refresh right after the uninstall
+                // reads.
+                error: merge_status_errors(login.error, self.runtime_errors.get(backend)),
                 keyring_cleanup_warning: self
                     .keyring_cleanup_warnings
                     .read()
@@ -3659,7 +3869,11 @@ impl StatusContext<'_> {
             login_input_required: login.input_required,
             // 安装状态按 Agent 隔离；Claude/Kimi 的任务不会污染 Codex 状态，反之亦然。
             installing,
-            error: login.error.or_else(|| self.runtime_errors.get(backend)),
+            // Round-38 review item 5: merge, don't mask — a previous login
+            // error must not hide a just-recorded runtime warning (the
+            // uninstall flow's provider-removal-failure clause) in the status
+            // the trailing refresh right after the uninstall reads.
+            error: merge_status_errors(login.error, self.runtime_errors.get(backend)),
             keyring_cleanup_warning: self.keyring_cleanup_warnings.read().get(&backend).cloned(),
             // installed=false 多为桥或 Node 缺失，不属于认证问题，不给认证类提示；
             // Claude Code 不再随包内置；仅在 CLI 缺失或低于最低版本时给 missing
@@ -4092,7 +4306,7 @@ impl AcpPool {
         let cached_agent_authenticated =
             |backend, path: &Path| self.cached_agent_authenticated(backend, path);
         let resolve_node = |adapter: &Path| self.resolve_node(adapter);
-        StatusContext {
+        let mut status = StatusContext {
             app: StatusApp(Some(&self.app)),
             login_states: self.login_states.as_ref(),
             installing_agents: self.installing_agents.as_ref(),
@@ -4107,7 +4321,25 @@ impl AcpPool {
             cached_agent_authenticated: &cached_agent_authenticated,
             resolve_node: &resolve_node,
         }
-        .status_for(backend)
+        .status_for(backend);
+        // Round-38 review item 5: reconcile the recorded provider-removal-
+        // failure clause against the records that actually remain, so a
+        // clause whose records the user already deleted (a manual
+        // `delete_acp_provider` does not run the uninstall retirement) stops
+        // demanding a cleanup with no target.
+        if let Some(agent_id) = backend.agent_id() {
+            reconcile_provider_removal_failures(
+                &self.runtime_errors,
+                backend,
+                self.providers
+                    .store()
+                    .state_after_reload(agent_id)
+                    .providers
+                    .len(),
+                &mut status.error,
+            );
+        }
+        status
     }
 
     async fn refresh_runtime_probe(&self, force: bool) {
