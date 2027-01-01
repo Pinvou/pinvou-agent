@@ -1154,19 +1154,25 @@ assert.match(
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /acp-providers-notice[\s\S]{0,400}noticeKind === 'warn'|noticeKind === 'warn'[\s\S]{0,400}acp-providers-notice/,
+  /acp-providers-notice[\s\S]{0,400}currentNotice\.kind === 'warn'|currentNotice\.kind === 'warn'[\s\S]{0,400}acp-providers-notice/,
   'warning notices must use the warning style branch'
 );
 // Round-38 review item 2: visible deletion feedback must be bound to the
-// initiating agent, not just the parked queue. The notice state records the
-// agent it belongs to, the render gates on the selected tab, and the delete
-// completion passes the pinned agent — so a warning delivered while A's tab
-// was up cannot linger on B for the toast duration, and a delete success
-// landing after the user switched away cannot toast on B.
+// initiating agent, not just the parked queue. Round-44 review item 2
+// (zhuowp) extends this: active notices AND their timers are kept PER AGENT —
+// a single slot let a background success replace the active tab's cleanup
+// warning and cancel its timer, leaving no warning anywhere. The notice map
+// keys entries by agent, the render gates on the selected tab's entry, and
+// the delete completion passes the pinned agent.
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /const \[noticeAgent, setNoticeAgent\] = useState\(null\);/,
-  'the notice must record the agent it belongs to'
+  /const \[notices, setNotices\] = useState\(\(\) => new Map\(\)\);/,
+  'notices must be keyed per agent — a single slot lets a background success erase the active tab\'s warning and cancel its timer'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const currentNotice = notices\.get\(activeAgent\) \|\| null;/,
+  'the rendered notice must be the selected tab\'s own entry'
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
@@ -1175,8 +1181,13 @@ assert.match(
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /\{notice && noticeAgent === activeAgent && \(/,
-  'the notice render must gate on the initiating agent being the selected tab'
+  /\{currentNotice && \(/,
+  'the notice render must show only the selected tab\'s entry'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const timers = noticeTimers\.current;[\s\S]{0,200}for \(const timer of timers\.values\(\)\) \{\s*\n\s*window\.clearTimeout\(timer\);/,
+  'unmount cleanup must clear every agent\'s notice timer'
 );
 // Round-38 review item 3: an install that FAILS before any progress event
 // (no command, no log — the initial availability check) lost its outcome for
@@ -1201,7 +1212,7 @@ assert.match(
   'the restore effect must consume the parked outcome when the initiating tab is selected again'
 );
 assert.ok(
-  PROVIDERS_SECTION_CODE.includes('(displayedError || statusCleanupWarning || notice) &&'),
+  PROVIDERS_SECTION_CODE.includes('(displayedError || statusCleanupWarning || currentNotice) &&'),
   'the sticky notice container must render when only the cleanup warning is present'
 );
 assert.match(
@@ -1570,6 +1581,80 @@ assert.match(
       'inverse order: A\'s pre-progress failure renders no phase card there'
     );
   }
+}
+// Round-44 review item 2 (zhuowp) behavioral model: active notices and
+// their timers must be kept PER AGENT, mirroring the shipped notify pipeline
+// (single slot + single timer under review) and the parked-delete-warning
+// delivery. The reviewer's scenario: delete on A, switch to B; once A's
+// cleanup warning is delivered on A, start a successful deletion on B and
+// return to A before B responds — B's completion replaces the only visible
+// notice, cancels its timer, and hides B's notice on A, leaving no warning.
+{
+  // Mirror of src/features/settings/provider-notice-logic.js (ESM, not
+  // requirable from this CJS file); the exact values are not load-bearing.
+  const providerNoticeDurationMs = kind => (kind === 'warn' ? 15000 : 3200);
+  const makeNoticeModel = () => {
+    // Fixed shape: one notice entry + one timer PER AGENT; notify() replaces
+    // only that agent's entry and re-arms only that agent's timer. Born-red
+    // proof: against the shipped single slot, B's completion erased A's
+    // active warning (rendered 'A residue' became null).
+    const notices = new Map(); // agent -> { message, kind }
+    const expiries = new Map(); // agent -> expiry time
+    let now = 0;
+    const notify = (message, kind, agent) => {
+      notices.set(agent, { message, kind });
+      expiries.set(agent, now + providerNoticeDurationMs(kind));
+    };
+    const advance = ms => {
+      now += ms;
+      for (const [agent, at] of expiries) {
+        if (now >= at) {
+          notices.delete(agent);
+          expiries.delete(agent);
+        }
+      }
+    };
+    const rendered = agent => notices.get(agent) || null;
+    return { notify, advance, rendered };
+  };
+
+  const model = makeNoticeModel();
+  model.notify('deleted', 'ok', 'codex'); // baseline traffic on A
+  model.advance(providerNoticeDurationMs('ok'));
+  assert.strictEqual(model.rendered('codex'), null, 'baseline: A\'s first toast expired');
+
+  // A's delete parks a keyring-residue warning; returning to A delivers it.
+  model.notify('A residue', 'warn', 'codex');
+  assert.strictEqual(
+    model.rendered('codex').kind,
+    'warn',
+    'the delivered cleanup warning renders warn-styled on A'
+  );
+
+  // B's delete completes while the user is back on A: the shipped notify
+  // REPLACES the shared slot (erasing A's warning) and cancels its timer,
+  // and B's notice is hidden on A — no warning remains anywhere.
+  model.notify('deleted', 'ok', 'claude');
+  assert.strictEqual(
+    model.rendered('codex') && model.rendered('codex').message,
+    'A residue',
+    "B's completion must not erase A's active cleanup warning"
+  );
+  assert.strictEqual(
+    model.rendered('claude') && model.rendered('claude').message,
+    'deleted',
+    "B's success toast still belongs to B"
+  );
+  // Each agent's timer runs independently: A's warn toast outlives B's ok
+  // toast and clears only its own entry.
+  model.advance(providerNoticeDurationMs('ok'));
+  assert.strictEqual(
+    model.rendered('codex') && model.rendered('codex').message,
+    'A residue',
+    'expiring the ok toast must not clear the warn toast'
+  );
+  model.advance(providerNoticeDurationMs('warn'));
+  assert.strictEqual(model.rendered('codex'), null, 'the warn toast still expires on its own schedule');
 }
 const codexAcpModSource = fs.readFileSync(
   path.join(TAU, 'features', 'codex_acp', 'mod.rs'),

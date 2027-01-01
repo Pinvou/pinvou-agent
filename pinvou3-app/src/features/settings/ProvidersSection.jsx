@@ -181,15 +181,14 @@ export function ProvidersSection({ t }) {
     setBusyAgent(null);
   };
   const busyOnAgent = busy !== '' && busyAgent === activeAgent;
-  const [notice, setNotice] = useState('');
-  // 'ok' renders the green success toast; 'warn' renders an amber warning
-  // toast — the keyring-residue surfacing must not read as success
-  // (round-51 review). All other notify callers keep the default.
-  const [noticeKind, setNoticeKind] = useState('ok');
-  // The agent the current notice belongs to (round-38 review item 2): the
-  // render gates on it being the selected tab, so feedback that landed while
-  // A's tab was up cannot linger on B for the toast duration.
-  const [noticeAgent, setNoticeAgent] = useState(null);
+  // Notices are keyed by the agent they belong to (round-44 review item 2):
+  // a single slot let a background success replace the active tab's notice —
+  // B's delete completion overwrote A's just-delivered keyring cleanup
+  // warning, cancelled its timer, and B's notice was hidden on A, leaving no
+  // warning anywhere. Each agent keeps its own message + kind + timer; a
+  // tab switch swaps which entry renders instead of dropping anything.
+  const [notices, setNotices] = useState(() => new Map()); // agent -> { message, kind }
+  const currentNotice = notices.get(activeAgent) || null;
   const [exportOpen, setExportOpen] = useState(false);
   const [exportJson, setExportJson] = useState('');
   const [importOpen, setImportOpen] = useState(false);
@@ -197,7 +196,7 @@ export function ProvidersSection({ t }) {
   const [loginWaiting, setLoginWaiting] = useState(false);
   const [loginCode, setLoginCode] = useState('');
   const loginPollRef = useRef(null);
-  const noticeTimer = useRef(null);
+  const noticeTimers = useRef(new Map()); // agent -> timer id (one timer per agent)
   // Set false on unmount: late delete results must not setState on an
   // unmounted component (mount guard for the P2-4 parked delivery).
   const sectionMountedRef = useRef(true);
@@ -323,13 +322,24 @@ export function ProvidersSection({ t }) {
   const activeAgentRef = useRef(activeAgent);
   activeAgentRef.current = activeAgent; // eslint-disable-line react-hooks/refs -- synchronously mirror the latest activeAgent during render so async callbacks can tell "still the current tab"
   const notify = useCallback((message, kind = 'ok', agent = activeAgentRef.current) => {
-    setNotice(message);
-    setNoticeKind(kind);
-    setNoticeAgent(agent);
-    if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
-    noticeTimer.current = window.setTimeout(
-      () => setNotice(''),
-      providerNoticeDurationMs(kind),
+    setNotices(prev => {
+      const next = new Map(prev);
+      next.set(agent, { message, kind });
+      return next;
+    });
+    const timers = noticeTimers.current;
+    if (timers.has(agent)) window.clearTimeout(timers.get(agent));
+    timers.set(
+      agent,
+      window.setTimeout(() => {
+        timers.delete(agent);
+        setNotices(prev => {
+          if (!prev.has(agent)) return prev;
+          const next = new Map(prev);
+          next.delete(agent);
+          return next;
+        });
+      }, providerNoticeDurationMs(kind)),
     );
   }, []);
 
@@ -615,9 +625,13 @@ export function ProvidersSection({ t }) {
   }, [status, installPhase, busy, activeAgent, installLog, applyInstallRecord]);
 
   useEffect(() => {
+    const timers = noticeTimers.current; // stable Map instance for this mount
     return () => {
       sectionMountedRef.current = false;
-      if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
     };
   }, []);
 
@@ -967,7 +981,7 @@ export function ProvidersSection({ t }) {
 
       {/* 顶部提示区：红错 + 绿色通知统一吸顶（滚动到任何操作位置都可见）；
           同容器避免两者同时出现时各自吸顶互相重叠 */}
-      {(displayedError || statusCleanupWarning || notice) && (
+      {(displayedError || statusCleanupWarning || currentNotice) && (
         <div className="sticky top-0 z-10 space-y-2">
           {displayedError && (
             <div
@@ -990,19 +1004,19 @@ export function ProvidersSection({ t }) {
               <span>{statusCleanupWarning}</span>
             </div>
           )}
-          {notice && noticeAgent === activeAgent && (
+          {currentNotice && (
             <div
               data-testid="acp-providers-notice"
               role="status"
               aria-live="polite"
               className={
-                noticeKind === 'warn'
+                currentNotice.kind === 'warn'
                   ? `flex items-start gap-1.5 rounded-xl px-3 py-2.5 text-[12px] shadow-lg backdrop-blur-md bg-[#FFFBEB]/95 text-amber-700 dark:bg-[#2A2110]/95 dark:text-amber-300`
                   : `rounded-xl px-3 py-2.5 text-[12px] shadow-lg backdrop-blur-md bg-[#F0FDF4]/95 text-emerald-700 dark:bg-[#0F2A1A]/95 dark:text-emerald-300`
               }
             >
-              {noticeKind === 'warn' && <AlertTriangle size={14} className="mt-0.5 shrink-0" />}
-              <span>{notice}</span>
+              {currentNotice.kind === 'warn' && <AlertTriangle size={14} className="mt-0.5 shrink-0" />}
+              <span>{currentNotice.message}</span>
             </div>
           )}
         </div>
