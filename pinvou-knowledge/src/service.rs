@@ -950,10 +950,46 @@ impl KnowledgeService {
         let relative = PathBuf::from(random_secret(18)).join(&filename);
         let absolute = self.documents_dir.join(&relative);
         write_atomic(&absolute, &bytes)?;
-        let prepared = match self.prepare_index(&absolute) {
+        let (chunks, warnings) = match prepare_chunks_from_file(&absolute) {
             Ok(value) => value,
             Err(error) => {
                 let _ = std::fs::remove_file(&absolute);
+                // Matches the other failure branches below: the randomly named
+                // staging directory must be cleaned up too, or every replace
+                // whose parse fails leaves an empty shell in documents_dir.
+                let _ = std::fs::remove_dir(absolute.parent().unwrap_or(&self.documents_dir));
+                return Err(error);
+            }
+        };
+        // Replace completeness gate (fail closed): when the new file parses
+        // only partially while the old document carries a complete index,
+        // refuse to overwrite the complete index with a partial one, which
+        // would silently shrink the searchable scope. When the old document
+        // has no index to begin with (failed/pending) or is itself a partial
+        // index, the partial new index is still an improvement, so allow it
+        // (warnings surface with the persisted record). The rejection message
+        // carries the parse warnings themselves (truncated at creation, so
+        // bounded in size): they are the user's direct evidence for repairing
+        // the file, and this error is passed through verbatim to the client
+        // UI.
+        if !warnings.is_empty()
+            && current.document.status == "ready"
+            && current.document.parse_warnings.is_empty()
+        {
+            let _ = std::fs::remove_file(&absolute);
+            let _ = std::fs::remove_dir(absolute.parent().unwrap_or(&self.documents_dir));
+            return Err(format!(
+                "the replacement file only partially parsed ({}) and would downgrade the \
+                 complete index to a partial one; the existing index was kept — fix the \
+                 file and retry",
+                warnings.join("; ")
+            ));
+        }
+        let vectors = match self.embed_chunks(&chunks) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = std::fs::remove_file(&absolute);
+                let _ = std::fs::remove_dir(absolute.parent().unwrap_or(&self.documents_dir));
                 return Err(error);
             }
         };
@@ -969,8 +1005,9 @@ impl KnowledgeService {
                 storage_path: &relative.to_string_lossy(),
                 size: bytes.len() as i64,
                 sha256: &sha256_hex(&bytes),
-                chunks: &prepared.0,
-                vectors: &prepared.1,
+                chunks: &chunks,
+                vectors: &vectors,
+                warnings: &warnings,
             },
         ) {
             let _ = std::fs::remove_file(&absolute);
@@ -1033,7 +1070,16 @@ impl KnowledgeService {
             return Ok(());
         }
         let absolute = self.documents_dir.join(&stored.storage_path);
-        let prepared = match self.prepare_index(&absolute) {
+        let (chunks, warnings) = match prepare_chunks_from_file(&absolute) {
+            Ok(value) => value,
+            Err(error) => {
+                self.store
+                    .mark_document_failed(document_id, &error)
+                    .map_err(|db_error| db_error.to_string())?;
+                return Err(error);
+            }
+        };
+        let vectors = match self.embed_chunks(&chunks) {
             Ok(value) => value,
             Err(error) => {
                 self.store
@@ -1050,8 +1096,9 @@ impl KnowledgeService {
                 storage_path: &stored.storage_path,
                 size: stored.document.size,
                 sha256: &stored.document.sha256,
-                chunks: &prepared.0,
-                vectors: &prepared.1,
+                chunks: &chunks,
+                vectors: &vectors,
+                warnings: &warnings,
             },
         ) {
             let message = format!("索引落库失败：{error}");
@@ -1061,12 +1108,10 @@ impl KnowledgeService {
         Ok(())
     }
 
-    fn prepare_index(&self, path: &Path) -> Result<(Vec<String>, Vec<Vec<f32>>), String> {
-        let text = parse_document(path)?;
-        let chunks = prepare_chunks(&text)?;
-        if chunks.is_empty() {
-            return Err("文档没有可索引文本".to_string());
-        }
+    /// Parse and chunk (without embedding). Warnings (e.g. a skipped
+    /// worksheet) come back together with the chunks, for ready-with-warning
+    /// persistence and the replace completeness gate.
+    fn embed_chunks(&self, chunks: &[String]) -> Result<Vec<Vec<f32>>, String> {
         let embedder = self
             .embedder
             .read()
@@ -1090,7 +1135,7 @@ impl KnowledgeService {
         if vectors.len() != chunks.len() {
             return Err("embedding 返回的向量数量不完整".to_string());
         }
-        Ok((chunks, vectors))
+        Ok(vectors)
     }
 
     pub fn trash_document(&self, id: i64) -> Result<(), String> {
@@ -1532,6 +1577,29 @@ fn prepare_chunks(text: &str) -> Result<Vec<String>, String> {
         ));
     }
     Ok(chunks)
+}
+
+/// Parse and chunk (without embedding). Partial-index warnings (e.g. a skipped
+/// worksheet) come back together with the chunks, for ready-with-warning
+/// persistence and the replace completeness gate.
+fn prepare_chunks_from_file(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+    let parsed = parse_document(path)?;
+    let chunks = prepare_chunks(&parsed.text)?;
+    if chunks.is_empty() {
+        // Empty text does not mean an empty reason: when every sheet in a
+        // workbook was skipped, the warnings are the only evidence the user
+        // can see, so they must be folded into the error and keep surfacing,
+        // not be dropped in the empty-chunks branch (otherwise "all worksheets
+        // were skipped" masquerades as an ordinary unparseable failure).
+        if parsed.warnings.is_empty() {
+            return Err("the document has no indexable text".to_string());
+        }
+        return Err(format!(
+            "the document has no indexable text ({})",
+            parsed.warnings.join("; ")
+        ));
+    }
+    Ok((chunks, parsed.warnings))
 }
 
 fn validate_vectors(vectors: &[Vec<f32>]) -> Result<(), String> {
@@ -2527,5 +2595,318 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(&format!(".{MODEL_NAME}.candidate-"))
         }));
+    }
+
+    // -- Replace completeness gate: a partial file must not silently overwrite
+    // a complete index. The old index is seeded directly through the store
+    // (without a model environment it cannot be produced via the full
+    // pipeline); the completeness gate only judges parse warnings, embedding
+    // happens after the gate and does not affect the semantics here.
+    fn seed_ready_document(
+        service: &KnowledgeService,
+        collection_id: i64,
+        name: &str,
+        ext: Option<&str>,
+        sha: &str,
+        warnings: &[&str],
+    ) -> i64 {
+        let document = service
+            .store
+            .insert_document(collection_id, name, ext, "managed-seed", 8, sha)
+            .unwrap();
+        let chunks = vec!["seeded chunk".to_string()];
+        let vectors = vec![vec![1.0_f32, 0.0]];
+        let warnings = warnings
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>();
+        service
+            .store
+            .replace_document_index(
+                document.id,
+                DocumentIndexUpdate {
+                    name,
+                    ext,
+                    storage_path: "managed-seed",
+                    size: 8,
+                    sha256: sha,
+                    chunks: &chunks,
+                    vectors: &vectors,
+                    warnings: &warnings,
+                },
+            )
+            .unwrap();
+        document.id
+    }
+
+    // broken(溢出行号,触发跳过告警)+ good 两张表的部分工作簿。
+    fn partial_xlsx_bytes() -> Vec<u8> {
+        use crate::parser::test_fixtures::{
+            GOOD_SHEET_XML, OVERFLOW_SHEET_XML, ROOT_RELS, XLSX_CONTENT_TYPES, workbook_rels_xml,
+            workbook_xml, xlsx_bytes,
+        };
+        xlsx_bytes(&[
+            ("[Content_Types].xml", XLSX_CONTENT_TYPES),
+            ("_rels/.rels", ROOT_RELS),
+            (
+                "xl/workbook.xml",
+                workbook_xml(&[("broken", "rId1"), ("good", "rId2")]).as_str(),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                workbook_rels_xml(&[
+                    ("rId1", "worksheets/sheet1.xml"),
+                    ("rId2", "worksheets/sheet2.xml"),
+                ])
+                .as_str(),
+            ),
+            ("xl/worksheets/sheet1.xml", OVERFLOW_SHEET_XML),
+            ("xl/worksheets/sheet2.xml", GOOD_SHEET_XML),
+        ])
+    }
+
+    // A workbook where every sheet is skipped: empty body, and the warnings
+    // are the only reason the user can see.
+    fn all_skipped_xlsx_bytes() -> Vec<u8> {
+        use crate::parser::test_fixtures::{
+            OVERFLOW_SHEET_XML, ROOT_RELS, XLSX_CONTENT_TYPES, workbook_rels_xml, workbook_xml,
+            xlsx_bytes,
+        };
+        xlsx_bytes(&[
+            ("[Content_Types].xml", XLSX_CONTENT_TYPES),
+            ("_rels/.rels", ROOT_RELS),
+            (
+                "xl/workbook.xml",
+                workbook_xml(&[("broken", "rId1")]).as_str(),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                workbook_rels_xml(&[("rId1", "worksheets/sheet1.xml")]).as_str(),
+            ),
+            ("xl/worksheets/sheet1.xml", OVERFLOW_SHEET_XML),
+        ])
+    }
+
+    // All worksheets skipped: the empty-chunks branch must fold the parse
+    // warnings into the error and keep them surfacing, not masquerade as an
+    // ordinary unparseable failure (the warnings are the only reason signal);
+    // like every other failure branch, the replace path of a parse failure
+    // must clean up the randomly named staging directory as well.
+    #[test]
+    fn a_fully_skipped_workbook_reports_its_warnings_and_cleans_the_staging_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let service = KnowledgeService::boot(root.path().to_path_buf(), None)
+            .unwrap()
+            .service;
+        let collection = service
+            .create_collection(CreateCollectionRequest {
+                name: "tables".to_string(),
+                description: None,
+            })
+            .unwrap();
+        let document_id = seed_ready_document(
+            &service,
+            collection.id,
+            "full.xlsx",
+            Some("xlsx"),
+            "old-sha",
+            &[],
+        );
+
+        let error = service
+            .replace_document_blocking(document_id, "skipped.xlsx", all_skipped_xlsx_bytes())
+            .unwrap_err();
+        assert!(
+            error.contains("no indexable text"),
+            "the empty-body failure must still be named: {error}"
+        );
+        assert!(
+            error.contains("was skipped"),
+            "the skipped-sheet warnings must keep flowing on the empty-chunk path: {error}"
+        );
+        // The old index is untouched; neither the staged file nor its
+        // directory is left behind.
+        let stored = service.store.document(document_id, false).unwrap().unwrap();
+        assert_eq!(stored.document.sha256, "old-sha");
+        assert_eq!(stored.document.status, "ready");
+        assert_eq!(
+            std::fs::read_dir(&service.documents_dir).unwrap().count(),
+            0,
+            "the parse-error branch must not leak the staging directory"
+        );
+    }
+
+    #[test]
+    fn replace_refuses_a_partial_file_over_a_complete_prior_index() {
+        let root = tempfile::tempdir().unwrap();
+        let service = KnowledgeService::boot(root.path().to_path_buf(), None)
+            .unwrap()
+            .service;
+        let collection = service
+            .create_collection(CreateCollectionRequest {
+                name: "tables".to_string(),
+                description: None,
+            })
+            .unwrap();
+        let document_id = seed_ready_document(
+            &service,
+            collection.id,
+            "full.xlsx",
+            Some("xlsx"),
+            "old-sha",
+            &[],
+        );
+
+        let error = service
+            .replace_document_blocking(document_id, "partial.xlsx", partial_xlsx_bytes())
+            .unwrap_err();
+        assert!(
+            error.contains("partially parsed") && error.contains("the existing index was kept"),
+            "refusal must name the partial-over-complete regression: {error}"
+        );
+        // The refusal message must carry the parse warnings themselves: they
+        // are the user's direct evidence for repairing the file.
+        assert!(
+            error.contains("Worksheet broken was skipped"),
+            "the refusal must carry the parse warnings: {error}"
+        );
+
+        // The old index is untouched: the record, its chunks, and its warning
+        // state were not overwritten by the partial index.
+        let stored = service.store.document(document_id, false).unwrap().unwrap();
+        assert_eq!(stored.document.name, "full.xlsx");
+        assert_eq!(stored.document.sha256, "old-sha");
+        assert_eq!(stored.document.status, "ready");
+        assert!(stored.document.parse_warnings.is_empty());
+        assert_eq!(stored.document.n_chunks, 1);
+        // The staged new file must be cleaned up; documents_dir keeps no
+        // residue.
+        assert_eq!(
+            std::fs::read_dir(&service.documents_dir).unwrap().count(),
+            0,
+            "the staged partial replacement must not leave files behind"
+        );
+    }
+
+    #[test]
+    fn replace_allows_a_partial_file_when_the_prior_index_is_not_complete() {
+        let root = tempfile::tempdir().unwrap();
+        let service = KnowledgeService::boot(root.path().to_path_buf(), None)
+            .unwrap()
+            .service;
+        let collection = service
+            .create_collection(CreateCollectionRequest {
+                name: "tables".to_string(),
+                description: None,
+            })
+            .unwrap();
+        // The old document is itself a partial index: a partial new index is
+        // not a regression, so the gate must allow it.
+        let document_id = seed_ready_document(
+            &service,
+            collection.id,
+            "partial-old.xlsx",
+            Some("xlsx"),
+            "old-sha",
+            &["Worksheet broken was skipped: overflow"],
+        );
+
+        let error = service
+            .replace_document_blocking(document_id, "partial.xlsx", partial_xlsx_bytes())
+            .unwrap_err();
+        // The next stop after the gate is embedding; without a model
+        // environment it fails here, proving the gate did not reject early.
+        assert!(error.contains("embedding"), "{error}");
+        assert!(!error.contains("the existing index was kept"), "{error}");
+        assert_eq!(
+            std::fs::read_dir(&service.documents_dir).unwrap().count(),
+            0,
+            "the failed embed path must not leave the staged file behind"
+        );
+    }
+
+    #[test]
+    fn replace_allows_partial_over_failed_or_pending_prior_status() {
+        let root = tempfile::tempdir().unwrap();
+        let service = KnowledgeService::boot(root.path().to_path_buf(), None)
+            .unwrap()
+            .service;
+        let collection = service
+            .create_collection(CreateCollectionRequest {
+                name: "tables".to_string(),
+                description: None,
+            })
+            .unwrap();
+
+        let failed_id = seed_ready_document(
+            &service,
+            collection.id,
+            "failed.xlsx",
+            Some("xlsx"),
+            "failed-sha",
+            &[],
+        );
+        service
+            .store
+            .mark_document_failed(failed_id, "previous failure")
+            .unwrap();
+        let error = service
+            .replace_document_blocking(failed_id, "partial.xlsx", partial_xlsx_bytes())
+            .unwrap_err();
+        assert!(error.contains("embedding"), "{error}");
+        assert!(!error.contains("the existing index was kept"), "{error}");
+
+        let pending = service
+            .store
+            .insert_document(
+                collection.id,
+                "pending.xlsx",
+                Some("xlsx"),
+                "managed-pending",
+                8,
+                "pending-sha",
+            )
+            .unwrap();
+        assert_eq!(pending.status, "pending");
+        let error = service
+            .replace_document_blocking(pending.id, "partial.xlsx", partial_xlsx_bytes())
+            .unwrap_err();
+        assert!(error.contains("embedding"), "{error}");
+        assert!(!error.contains("the existing index was kept"), "{error}");
+    }
+
+    #[test]
+    fn replace_allows_a_complete_file_over_a_complete_index() {
+        let root = tempfile::tempdir().unwrap();
+        let service = KnowledgeService::boot(root.path().to_path_buf(), None)
+            .unwrap()
+            .service;
+        let collection = service
+            .create_collection(CreateCollectionRequest {
+                name: "tables".to_string(),
+                description: None,
+            })
+            .unwrap();
+        let document_id = seed_ready_document(
+            &service,
+            collection.id,
+            "full.xlsx",
+            Some("xlsx"),
+            "old-sha",
+            &[],
+        );
+
+        // Complete -> complete is a pre-existing benign path; the gate must
+        // not intercept it.
+        let error = service
+            .replace_document_blocking(document_id, "fresh.md", b"# complete text".to_vec())
+            .unwrap_err();
+        assert!(error.contains("embedding"), "{error}");
+        assert!(!error.contains("the existing index was kept"), "{error}");
+        assert_eq!(
+            std::fs::read_dir(&service.documents_dir).unwrap().count(),
+            0,
+            "the failed embed path must not leave the staged file behind"
+        );
     }
 }

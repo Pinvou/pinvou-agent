@@ -188,6 +188,15 @@ pub struct Document {
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
     pub error: Option<String>,
+    /// Partial-index warnings (e.g. a skipped worksheet). Empty = complete
+    /// index; when non-empty the document stays `ready` (searchable), but the
+    /// user must see that the index covers only part of the content.
+    /// Serialization emits the key only when non-empty, which legacy clients
+    /// ignore as an unknown key; a missing key from a legacy server falls back
+    /// to the serde default (see the parseWarnings direction pins in
+    /// wire_compat_tests).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parse_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub already_exists: bool,
 }
@@ -379,6 +388,7 @@ mod wire_compat_tests {
             updated_at: 0,
             deleted_at: None,
             error: None,
+            parse_warnings: Vec::new(),
             already_exists: false,
         };
         let grant = DeviceGrant {
@@ -416,6 +426,64 @@ mod wire_compat_tests {
         }
     }
 
+    // parseWarnings is a new optional wire key: a complete index (empty
+    // warnings) must not appear on the wire at all (legacy clients have zero
+    // awareness of it); a partial index sends parseWarnings, and a missing key
+    // from a legacy server falls back to an empty serde default so a new
+    // client never misreads a missing key as having warnings.
+    #[test]
+    fn document_parse_warnings_stay_off_the_wire_until_partial() {
+        let mut document = Document {
+            id: 1,
+            collection_id: 1,
+            name: "d.xlsx".into(),
+            ext: Some("xlsx".into()),
+            size: 0,
+            sha256: String::new(),
+            status: "ready".into(),
+            n_chunks: 1,
+            created_at: 0,
+            updated_at: 0,
+            deleted_at: None,
+            error: None,
+            parse_warnings: vec!["Worksheet broken was skipped: overflow".into()],
+            already_exists: false,
+        };
+        let partial = serde_json::to_value(&document).unwrap();
+        assert_eq!(
+            partial.get("parseWarnings"),
+            Some(&serde_json::Value::from(vec![
+                "Worksheet broken was skipped: overflow".to_string()
+            ])),
+            "a partial index must carry its warnings on the wire"
+        );
+        document.parse_warnings.clear();
+        let complete = serde_json::to_value(&document).unwrap();
+        assert!(
+            complete.get("parseWarnings").is_none(),
+            "a complete index must not add the key to the wire at all"
+        );
+        // A legacy server (1.0.4 and earlier) never sends this key: a missing
+        // key deserializes to empty warnings.
+        let legacy: Document = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "collectionId": 1,
+            "name": "d.xlsx",
+            "ext": "xlsx",
+            "size": 0,
+            "sha256": "",
+            "status": "ready",
+            "nChunks": 1,
+            "deletedAt": null,
+            "error": null,
+        }))
+        .unwrap();
+        assert!(
+            legacy.parse_warnings.is_empty(),
+            "missing key from a legacy server must deserialize as no warnings"
+        );
+    }
+
     // 回收站文档条目的官方线形:collectionName 与文档字段并列在同一层
     // (serde(flatten) 摊平),绝不能出现嵌套 "document" 包装——其他测试
     // 都经同一 Rust 结构往返,改回嵌套序列化它们依然全绿,只有对着
@@ -437,6 +505,7 @@ mod wire_compat_tests {
                 updated_at: 0,
                 deleted_at: Some(123),
                 error: None,
+                parse_warnings: Vec::new(),
                 already_exists: false,
             },
             collection_name: "知识集".into(),

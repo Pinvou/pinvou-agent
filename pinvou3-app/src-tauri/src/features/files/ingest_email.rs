@@ -33,6 +33,7 @@ pub(super) fn ingest_email(
             token_estimate,
             byte_size,
             warning,
+            partial_warnings: Vec::new(),
         }
     };
 

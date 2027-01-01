@@ -652,41 +652,15 @@ pub(super) fn ocr_pdf(
                         Err(_) => failed_pages += 1,
                     }
                 }
-                let mut content = parts.join("\n\n");
-                if truncated {
-                    content.push_str(&format!(
-                        "\n\n> ⚠️ 扫描件页数较多，OCR 仅处理前 {PDF_OCR_MAX_PAGES} 页"
-                    ));
-                }
-                // 仅「部分成功 + 部分失败」时在正文里注记；全部失败时 parts
-                // 为空，走下方「未识别到文字」警告，失败注记不充当正文。
-                if failed_pages > 0 && !parts.is_empty() {
-                    content.push_str(&format!(
-                        "\n\n> ⚠️ 有 {failed_pages} 页 OCR 处理失败（可能超时），内容可能不完整"
-                    ));
-                }
-                if content.trim().is_empty() {
-                    IngestResult::warning(
-                        "pdf",
-                        &basename,
-                        result_path,
-                        byte_size,
-                        "扫描件 OCR 未识别到文字",
-                    )
-                } else {
-                    // 同时带 markdown 与 warning（OCR 误差提示），不符合任何构造器，
-                    // 保留字面量 —— 这是「正文 + 告警」的特例。
-                    let tokens = super::estimate_tokens(&content);
-                    IngestResult {
-                        kind: "pdf".into(),
-                        basename,
-                        path: path_str.clone(),
-                        markdown: Some(content),
-                        token_estimate: tokens,
-                        byte_size,
-                        warning: Some("扫描件 PDF，内容由 OCR 提取，可能有识别误差".into()),
-                    }
-                }
+                ocr_verdict(
+                    parts,
+                    failed_pages,
+                    truncated,
+                    PDF_OCR_MAX_PAGES,
+                    basename,
+                    path_str,
+                    byte_size,
+                )
             }
         }
         Err(message) => IngestResult::warning("pdf", &basename, result_path, byte_size, message),
@@ -694,6 +668,72 @@ pub(super) fn ocr_pdf(
 
     let _ = std::fs::remove_dir_all(&tmpdir);
     result
+}
+
+/// Verdict after the OCR page loop (pure function). Branch first on whether
+/// text was actually recovered: an empty `parts` (every attempted page failed
+/// or was blank) is a zero-text extraction failure returned as the "no text
+/// recognized" warning — the truncation note must never act as the body,
+/// otherwise a 31-page scan with every page failed would have a non-empty
+/// string because of the note and be stored as a partial body (review P2:
+/// inconsistent with the no-text path taken when 30 pages all fail). Only
+/// when some text was recovered are the truncation/failed-page notes appended
+/// and partial_warnings carried faithfully.
+fn ocr_verdict(
+    parts: Vec<String>,
+    failed_pages: usize,
+    truncated: bool,
+    max_pages: u32,
+    basename: String,
+    path_str: String,
+    byte_size: u64,
+) -> IngestResult {
+    let result_path = Path::new(&path_str);
+    if parts.is_empty() {
+        return IngestResult::warning(
+            "pdf",
+            &basename,
+            result_path,
+            byte_size,
+            "扫描件 OCR 未识别到文字",
+        );
+    }
+    let mut content = parts.join("\n\n");
+    if truncated {
+        content.push_str(&format!(
+            "\n\n> ⚠️ 扫描件页数较多，OCR 仅处理前 {max_pages} 页"
+        ));
+    }
+    // Partial page failures must be annotated: silently dropping them would
+    // make the user/model believe the content is complete.
+    if failed_pages > 0 {
+        content.push_str(&format!(
+            "\n\n> ⚠️ 有 {failed_pages} 页 OCR 处理失败（可能超时），内容可能不完整"
+        ));
+    }
+    let mut partial_warnings = Vec::new();
+    if truncated {
+        partial_warnings.push(format!(
+            "OCR processed only the first {max_pages} PDF pages"
+        ));
+    }
+    if failed_pages > 0 {
+        partial_warnings.push(format!("{failed_pages} PDF page(s) failed OCR"));
+    }
+    // Carries both markdown and a warning (the OCR accuracy caveat), which
+    // matches no constructor, so the literal is kept — this is the special
+    // "body + warning" case.
+    let tokens = super::estimate_tokens(&content);
+    IngestResult {
+        kind: "pdf".into(),
+        basename,
+        path: path_str,
+        markdown: Some(content),
+        token_estimate: tokens,
+        byte_size,
+        warning: Some("扫描件 PDF，内容由 OCR 提取，可能有识别误差".into()),
+        partial_warnings,
+    }
 }
 
 #[cfg(test)]
@@ -1009,6 +1049,74 @@ mod tests {
         assert_eq!(page_cap_window(30, 30), (30, false));
         assert_eq!(page_cap_window(31, 30), (30, true));
         assert_eq!(page_cap_window(0, 30), (0, false));
+    }
+
+    /// Round-1061 review P2: zero recovered OCR text is an extraction failure
+    /// even when the page cap truncated the document — the truncation note
+    /// must never become the body (a 31-page PDF whose 30 attempted pages all
+    /// failed used to be classified as a partial index whose body was just
+    /// the note), and it takes the same no-text path as a non-truncated PDF.
+    #[test]
+    fn ocr_zero_recovered_text_reports_failure_not_partial() {
+        let verdict = |parts: Vec<String>, failed: usize, truncated: bool| {
+            ocr_verdict(
+                parts,
+                failed,
+                truncated,
+                30,
+                "scan.pdf".to_string(),
+                "/tmp/scan.pdf".to_string(),
+                4096,
+            )
+        };
+        // All 30 attempted pages failed on a 31-page (truncated) document.
+        let all_failed = verdict(Vec::new(), 30, true);
+        assert!(all_failed.markdown.is_none(), "{all_failed:?}");
+        assert!(all_failed.partial_warnings.is_empty(), "{all_failed:?}");
+        assert!(all_failed.warning.unwrap().contains("未识别到文字"));
+        // Parity: the same failure on an exactly-at-cap document.
+        let at_cap = verdict(Vec::new(), 30, false);
+        assert!(at_cap.markdown.is_none(), "{at_cap:?}");
+        assert!(at_cap.warning.unwrap().contains("未识别到文字"));
+        // Blank pages (recognized but empty) take the same no-text path.
+        let blank = verdict(Vec::new(), 0, true);
+        assert!(blank.markdown.is_none(), "{blank:?}");
+    }
+
+    /// Complement of the zero-text verdict: when some text WAS recovered, the
+    /// truncation note stays in the body and the partial warnings survive
+    /// (truncation + failed pages), while a clean extraction carries none.
+    #[test]
+    fn ocr_partial_text_keeps_truncation_and_failed_page_warnings() {
+        let verdict = |parts: Vec<String>, failed: usize, truncated: bool| {
+            ocr_verdict(
+                parts,
+                failed,
+                truncated,
+                30,
+                "scan.pdf".to_string(),
+                "/tmp/scan.pdf".to_string(),
+                4096,
+            )
+        };
+        let partial = verdict(vec!["## 第 1 页\n\nhello".to_string()], 3, true);
+        let md = partial
+            .markdown
+            .as_deref()
+            .expect("recovered text must stay the body");
+        assert!(md.contains("hello"), "{md}");
+        assert!(md.contains("仅处理前 30 页"), "{md}");
+        assert!(md.contains("有 3 页 OCR 处理失败"), "{md}");
+        assert_eq!(
+            partial.partial_warnings,
+            vec![
+                "OCR processed only the first 30 PDF pages".to_string(),
+                "3 PDF page(s) failed OCR".to_string(),
+            ],
+            "{partial:?}"
+        );
+        let clean = verdict(vec!["## 第 1 页\n\nhello".to_string()], 0, false);
+        assert!(clean.partial_warnings.is_empty(), "{clean:?}");
     }
 
     #[test]

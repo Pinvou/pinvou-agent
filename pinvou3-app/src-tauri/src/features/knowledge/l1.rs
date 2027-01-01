@@ -562,7 +562,9 @@ impl L1Store {
         tx.commit()
     }
 
-    /// 仅测试夹具使用；生产状态迁移在导入事务内完成。
+    /// 仅测试夹具使用；生产状态迁移在导入事务内完成。夹具不写 parse_complete：
+    /// 该行保持 NULL（未知），部分-覆盖-完整的降级守卫对未知不拒绝——需要
+    /// 「已知完整」夹具的测试请走 run_one_import 的真实写入路径。
     #[cfg(test)]
     fn set_doc_status(&self, doc_id: i64, status: &str, n_chunks: usize) {
         let _ = self.conn.lock().execute(
@@ -612,6 +614,7 @@ impl L1Store {
 
         let res = crate::features::files::file_ingest::ingest(path);
         let warning = res.warning.clone();
+        let partial_warnings = res.partial_warnings.clone();
         let body = match res.markdown {
             Some(md) if !md.trim().is_empty() => Some(md),
             _ if res.kind == "image" => crate::features::files::file_ingest::ocr_image_for_kb(path),
@@ -634,7 +637,7 @@ impl L1Store {
                 // 重导同一路径但新内容为空/不可解析时，旧正式块必须与 skipped 状态原子清除，
                 // 否则检索仍会命中已经不存在的旧内容。
                 tx.execute("DELETE FROM chunks WHERE document_id=?1", params![doc_id])?;
-                tx.execute("UPDATE documents SET parse_status='skipped',n_chunks=0,parsed_at=?2 WHERE id=?1", params![doc_id, now()])?;
+                tx.execute("UPDATE documents SET parse_status='skipped',n_chunks=0,parsed_at=?2,parse_warnings='[]',parse_complete=1 WHERE id=?1", params![doc_id, now()])?;
                 tx.execute(
                     "UPDATE knowledge_import_items SET state='skipped',error=?3,total_chunks=0,completed_chunks=0,updated_at=?4 WHERE id=?1 AND job_id=?2 AND state='running'",
                     params![item_id, job_id, warning, now()],
@@ -794,6 +797,8 @@ impl L1Store {
         if cancel.load(Ordering::Relaxed) {
             return ImportIngestOutcome::Cancelled;
         }
+        let parse_warnings_json =
+            serde_json::to_string(&partial_warnings).unwrap_or_else(|_| "[]".to_string());
         let mut c = self.conn.lock();
         let result = c.transaction().and_then(|tx| {
             ensure_import_item_running(&tx, job_id, item_id)?;
@@ -804,6 +809,48 @@ impl L1Store {
             )?;
             if staged != chunks.len() as i64 {
                 return Err(rusqlite::Error::InvalidQuery);
+            }
+            let prior: Option<(String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT parse_status,parse_complete FROM documents \
+                     WHERE collection_id=?1 AND path=?2",
+                    params![collection_id, path_str],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            // Completeness is the explicit v7 marker, never inferred from
+            // empty `parse_warnings`: the v6 migration stamped `'[]'` onto
+            // every pre-existing row and older versions could persist
+            // partially indexed documents as `parsed` without warnings, so
+            // empty warnings are not evidence. NULL (migrated legacy row, or
+            // a row not yet written by a v7 parse) means UNKNOWN — the guard
+            // must not fire on it, letting the refresh proceed and re-
+            // establish the row's true completeness.
+            let downgrades_complete = prior
+                .as_ref()
+                .is_some_and(|(status, complete)| status == "parsed" && *complete == Some(1));
+            if !partial_warnings.is_empty() && downgrades_complete {
+                // Keep the complete prior index and its chunks intact; record
+                // the refusal on the import item as skipped (not failed).
+                let detail: String = partial_warnings
+                    .join("; ")
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .take(400)
+                    .collect();
+                let reason = format!(
+                    "Refused to overwrite a complete index with a partial parse: {detail}"
+                );
+                tx.execute(
+                    "DELETE FROM knowledge_import_staged_chunks WHERE job_id=?1 AND item_id=?2",
+                    params![job_id, item_id],
+                )?;
+                tx.execute(
+                    "UPDATE knowledge_import_items SET state='skipped',error=?3,total_chunks=0,completed_chunks=0,updated_at=?4 WHERE id=?1 AND job_id=?2 AND state='running'",
+                    params![item_id, job_id, reason, now()],
+                )?;
+                tx.commit()?;
+                return Ok(false);
             }
             let doc_id = upsert_import_document(
                 &tx,
@@ -822,8 +869,14 @@ impl L1Store {
                 params![job_id, item_id, doc_id, collection_id],
             )?;
             tx.execute(
-                "UPDATE documents SET parse_status='parsed',n_chunks=?2,parsed_at=?3 WHERE id=?1",
-                params![doc_id, chunks.len() as i64, now()],
+                "UPDATE documents SET parse_status='parsed',n_chunks=?2,parsed_at=?3,parse_warnings=?4,parse_complete=?5 WHERE id=?1",
+                params![
+                    doc_id,
+                    chunks.len() as i64,
+                    now(),
+                    parse_warnings_json,
+                    if partial_warnings.is_empty() { 1 } else { 0 },
+                ],
             )?;
             tx.execute(
                 "UPDATE knowledge_import_items SET state='completed',completed_chunks=total_chunks,error=NULL,updated_at=?2 WHERE id=?1",
@@ -833,10 +886,17 @@ impl L1Store {
                 "DELETE FROM knowledge_import_staged_chunks WHERE job_id=?1 AND item_id=?2",
                 params![job_id, item_id],
             )?;
-            tx.commit()
+            tx.commit()?;
+            Ok(true)
         });
         match result {
-            Ok(()) => ImportIngestOutcome::Completed,
+            Ok(true) => ImportIngestOutcome::Completed,
+            Ok(false) => {
+                eprintln!(
+                    "[knowledge] refused partial reindex over complete local index: {path_str}"
+                );
+                ImportIngestOutcome::Skipped
+            }
             Err(rusqlite::Error::QueryReturnedNoRows) => ImportIngestOutcome::Cancelled,
             Err(e) => ImportIngestOutcome::Failed(format!("提交文档失败: {e}")),
         }
@@ -1979,6 +2039,819 @@ mod tests {
                 .unwrap()
                 .hits
                 .is_empty()
+        );
+    }
+
+    fn run_one_import(
+        l1: &L1Store,
+        cid: i64,
+        file: &Path,
+    ) -> (ImportJobStore, String, i64, ImportIngestOutcome) {
+        let (jobs, job_id, item_id) = prepare_import(l1, cid, file);
+        let outcome = l1.ingest_import_item(&job_id, item_id, cid, file, &AtomicBool::new(false));
+        (jobs, job_id, item_id, outcome)
+    }
+
+    fn doc_parse_warnings(l1: &L1Store, path: &Path) -> String {
+        l1.conn
+            .lock()
+            .query_row(
+                "SELECT parse_warnings FROM documents WHERE path=?1",
+                params![path.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn partial_warnings_lifecycle_disambiguation_and_overflow_on_documents() {
+        let l1 = mem();
+        let cid = l1
+            .create_collection("partial-lifecycle", None, None)
+            .unwrap();
+        let jobs = ImportJobStore::new(l1.conn.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let east_dir = dir.path().join("east");
+        let west_dir = dir.path().join("west");
+        fs::create_dir_all(&east_dir).unwrap();
+        fs::create_dir_all(&west_dir).unwrap();
+        let partial_bytes = crate::features::files::file_ingest::partial_workbook_fixture_bytes();
+
+        let east_book = east_dir.join("Report.xlsx");
+        let west_book = west_dir.join("Report.xlsx");
+        fs::write(&east_book, &partial_bytes).unwrap();
+        fs::write(&west_book, &partial_bytes).unwrap();
+
+        let (j1, j1_id, item1, out1) = run_one_import(&l1, cid, &east_book);
+        assert!(matches!(out1, ImportIngestOutcome::Completed));
+        j1.finish(&j1_id).unwrap();
+        let (j2, j2_id, item2, out2) = run_one_import(&l1, cid, &west_book);
+        assert!(matches!(out2, ImportIngestOutcome::Completed));
+        j2.finish(&j2_id).unwrap();
+
+        // Partial success is a completed item with error=NULL on the item row.
+        for item_id in [item1, item2] {
+            let err: Option<String> = l1
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT error FROM knowledge_import_items WHERE id=?1",
+                    params![item_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(err, None);
+        }
+        assert_ne!(doc_parse_warnings(&l1, &east_book), "[]");
+
+        let east_label = std::path::PathBuf::from("east")
+            .join("Report.xlsx")
+            .to_string_lossy()
+            .into_owned();
+        let west_label = std::path::PathBuf::from("west")
+            .join("Report.xlsx")
+            .to_string_lossy()
+            .into_owned();
+        let st2 = jobs.latest_state().unwrap().unwrap();
+        assert_eq!(st2.partial_warnings.len(), 2);
+        assert!(st2.partial_warnings.contains(&east_label), "{st2:?}");
+        assert!(st2.partial_warnings.contains(&west_label), "{st2:?}");
+        assert_eq!(st2.partial_warnings_more, 0);
+        // Every read path computes the same warning view.
+        assert_eq!(
+            jobs.state(&j1_id).unwrap().partial_warnings,
+            st2.partial_warnings
+        );
+        assert_eq!(
+            jobs.state(&j2_id).unwrap().partial_warnings,
+            st2.partial_warnings
+        );
+        let wire = serde_json::to_value(&st2).unwrap();
+        assert!(wire.get("partialWarnings").is_some());
+        assert!(wire.get("partialWarningsMore").is_some());
+        assert!(wire.get("partial_warnings").is_none());
+
+        // Unrelated newer clean batch must not clear another file's warnings.
+        let clean_txt = dir.path().join("clean-notes.txt");
+        fs::write(&clean_txt, "complete text without skipped sheets").unwrap();
+        let (j_clean, clean_job, _, out_clean) = run_one_import(&l1, cid, &clean_txt);
+        assert!(matches!(out_clean, ImportIngestOutcome::Completed));
+        j_clean.finish(&clean_job).unwrap();
+        let after_clean = jobs.latest_state().unwrap().unwrap();
+        assert_eq!(after_clean.partial_warnings, st2.partial_warnings);
+        assert_eq!(
+            jobs.state(&clean_job).unwrap().partial_warnings,
+            st2.partial_warnings
+        );
+
+        // Newer interrupted batch (highest priority tier) keeps prior partial warnings.
+        let pending_file = dir.path().join("pending-later.txt");
+        fs::write(&pending_file, "not claimed yet").unwrap();
+        let interrupted_id = jobs.create(cid, &[dir.path().to_path_buf()]).unwrap();
+        jobs.prepare_items(&interrupted_id, std::slice::from_ref(&pending_file))
+            .unwrap();
+        jobs.claim_next(&interrupted_id).unwrap();
+        assert!(jobs.interrupt(&interrupted_id));
+        let interrupted_state = jobs.latest_state().unwrap().unwrap();
+        assert_eq!(
+            interrupted_state.job_id.as_deref(),
+            Some(interrupted_id.as_str())
+        );
+        assert!(interrupted_state.resumable);
+        assert_eq!(interrupted_state.partial_warnings, st2.partial_warnings);
+        assert_eq!(
+            jobs.state(&interrupted_id).unwrap().partial_warnings,
+            st2.partial_warnings
+        );
+
+        // Cap at 5 shown items and exact remaining count for >5 partial docs.
+        for index in 0..5 {
+            let extra = dir.path().join(format!("extra-{index}.xlsx"));
+            fs::write(&extra, &partial_bytes).unwrap();
+            let (je, jid, _, oe) = run_one_import(&l1, cid, &extra);
+            assert!(matches!(oe, ImportIngestOutcome::Completed));
+            je.finish(&jid).unwrap();
+        }
+        let capped = jobs.latest_state().unwrap().unwrap();
+        assert_eq!(capped.partial_warnings.len(), 5);
+        assert_eq!(capped.partial_warnings_more, 2);
+
+        // Clean reimport of one partial document clears its warning immediately.
+        fs::write(
+            &east_book,
+            crate::features::files::file_ingest::clean_workbook_fixture_bytes(),
+        )
+        .unwrap();
+        let (jr, rjob, _, out_re) = run_one_import(&l1, cid, &east_book);
+        assert!(matches!(out_re, ImportIngestOutcome::Completed));
+        jr.finish(&rjob).unwrap();
+        assert_eq!(doc_parse_warnings(&l1, &east_book), "[]");
+        let after_reimport = jr.state(&rjob).unwrap();
+        assert!(!after_reimport.partial_warnings.contains(&east_label));
+        assert_ne!(doc_parse_warnings(&l1, &west_book), "[]");
+        assert_eq!(after_reimport.partial_warnings_more, 1);
+        assert_eq!(
+            after_reimport.partial_warnings.len() + after_reimport.partial_warnings_more,
+            6
+        );
+
+        // Removing a partial document removes its warnings from every state view.
+        let west_doc_id: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT id FROM documents WHERE path=?1",
+                params![west_book.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(l1.remove_document(west_doc_id).unwrap());
+        let after_remove = jobs.latest_state().unwrap().unwrap();
+        assert!(!after_remove.partial_warnings.contains(&west_label));
+        assert_eq!(
+            after_remove.partial_warnings.len() + after_remove.partial_warnings_more,
+            5
+        );
+    }
+
+    #[test]
+    fn partial_warnings_same_path_across_collections_stay_distinct() {
+        let l1 = mem();
+        let alpha = l1.create_collection("alpha", None, None).unwrap();
+        let beta = l1.create_collection("beta", None, None).unwrap();
+        let jobs = ImportJobStore::new(l1.conn.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("Report.xlsx");
+        fs::write(
+            &book,
+            crate::features::files::file_ingest::partial_workbook_fixture_bytes(),
+        )
+        .unwrap();
+
+        // The same file indexed by two collections produces two document rows
+        // with identical paths; a path-only warning key would collapse them.
+        let (ja, aid, _, oa) = run_one_import(&l1, alpha, &book);
+        assert!(matches!(oa, ImportIngestOutcome::Completed));
+        ja.finish(&aid).unwrap();
+        let (jb, bid, _, ob) = run_one_import(&l1, beta, &book);
+        assert!(matches!(ob, ImportIngestOutcome::Completed));
+        jb.finish(&bid).unwrap();
+
+        let st = jobs.latest_state().unwrap().unwrap();
+        assert_eq!(st.partial_warnings.len(), 2);
+        assert_eq!(st.partial_warnings_more, 0);
+        let path_label = book.to_string_lossy().into_owned();
+        let alpha_label = format!("alpha/{}", path_label);
+        let beta_label = format!("beta/{}", path_label);
+        assert!(
+            st.partial_warnings.contains(&alpha_label) && st.partial_warnings.contains(&beta_label),
+            "{:?}",
+            st.partial_warnings
+        );
+
+        // Cleaning one collection's copy drops that collection's label; with
+        // the ambiguity gone the ladder returns to the bare file name.
+        fs::write(
+            &book,
+            crate::features::files::file_ingest::clean_workbook_fixture_bytes(),
+        )
+        .unwrap();
+        let (jr, rid, _, or) = run_one_import(&l1, alpha, &book);
+        assert!(matches!(or, ImportIngestOutcome::Completed));
+        jr.finish(&rid).unwrap();
+        let after = jr.state(&rid).unwrap();
+        assert_eq!(after.partial_warnings, vec!["Report.xlsx".to_string()]);
+    }
+
+    #[test]
+    fn lossless_encoding_notes_do_not_produce_partial_warnings() {
+        let l1 = mem();
+        let cid = l1.create_collection("encoding-notes", None, None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut gbk = b"GBK notes: ".to_vec();
+        gbk.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4, 0xB2, 0xE2, 0xCA, 0xD4]);
+        let gbk_path = dir.path().join("gbk-notes.txt");
+        fs::write(&gbk_path, &gbk).unwrap();
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "UTF-16 notes 中文内容".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let utf16_path = dir.path().join("utf16-notes.txt");
+        fs::write(&utf16_path, &utf16).unwrap();
+
+        for path in [&gbk_path, &utf16_path] {
+            let ingest_res = crate::features::files::file_ingest::ingest(path);
+            assert!(
+                ingest_res.warning.is_some(),
+                "lossless conversion note expected"
+            );
+            assert!(ingest_res.partial_warnings.is_empty());
+            let (jobs, job_id, _, outcome) = run_one_import(&l1, cid, path);
+            assert!(matches!(outcome, ImportIngestOutcome::Completed));
+            jobs.finish(&job_id).unwrap();
+            assert_eq!(doc_parse_warnings(&l1, path), "[]");
+            let state = jobs.state(&job_id).unwrap();
+            assert!(state.partial_warnings.is_empty());
+            assert_eq!(state.partial_warnings_more, 0);
+        }
+    }
+
+    #[test]
+    fn partial_over_complete_refuses_downgrade_but_allows_partial_or_missing_prior() {
+        let l1 = mem();
+        let cid = l1.create_collection("fail-closed", None, None).unwrap();
+        let jobs = ImportJobStore::new(l1.conn.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("guard.xlsx");
+        fs::write(
+            &file,
+            crate::features::files::file_ingest::clean_workbook_fixture_bytes(),
+        )
+        .unwrap();
+        let (j1, j1_id, _, out1) = run_one_import(&l1, cid, &file);
+        assert!(matches!(out1, ImportIngestOutcome::Completed));
+        j1.finish(&j1_id).unwrap();
+
+        let (doc_id, prior_n_chunks, prior_complete): (i64, i64, i64) = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT id,n_chunks,parse_complete FROM documents WHERE path=?1",
+                params![file.to_string_lossy().as_ref()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            prior_complete, 1,
+            "a completed import with empty warnings must stamp parse_complete=1"
+        );
+        let prior_chunks: Vec<(i64, String)> = {
+            let conn = l1.conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT ord,text FROM chunks WHERE document_id=?1 ORDER BY ord")
+                .unwrap();
+            stmt.query_map(params![doc_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert!(!prior_chunks.is_empty());
+
+        // Partial over complete: refused, prior row and chunks kept, item skipped (not failed).
+        fs::write(
+            &file,
+            crate::features::files::file_ingest::partial_workbook_fixture_bytes(),
+        )
+        .unwrap();
+        let (j2, j2_id, item2, out2) = run_one_import(&l1, cid, &file);
+        assert!(matches!(out2, ImportIngestOutcome::Skipped));
+        j2.finish(&j2_id).unwrap();
+        assert_eq!(doc_parse_warnings(&l1, &file), "[]");
+        let after_chunks: Vec<(i64, String)> = {
+            let conn = l1.conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT ord,text FROM chunks WHERE document_id=?1 ORDER BY ord")
+                .unwrap();
+            stmt.query_map(params![doc_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(after_chunks, prior_chunks);
+        assert_eq!(
+            l1.conn
+                .lock()
+                .query_row(
+                    "SELECT n_chunks FROM documents WHERE id=?1",
+                    params![doc_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap(),
+            prior_n_chunks
+        );
+        let (item_state, item_error, staged): (String, Option<String>, i64) = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT state,error,(SELECT COUNT(*) FROM knowledge_import_staged_chunks WHERE item_id=?1) \
+                 FROM knowledge_import_items WHERE id=?1",
+                params![item2],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(item_state, "skipped");
+        assert!(item_error.unwrap_or_default().contains("complete index"));
+        assert_eq!(staged, 0);
+        let refused_state = j2.state(&j2_id).unwrap();
+        assert_eq!(refused_state.failed, 0);
+        assert!(refused_state.failed_files.is_empty());
+        assert!(refused_state.partial_warnings.is_empty());
+        // Round-1061 review P2: the finished state itself must carry the
+        // refusal — before `skipped_files` existed, this job read as a clean
+        // `done` (zero failures, empty warnings) while search kept serving
+        // the preserved previous index.
+        assert_eq!(refused_state.skipped_files.len(), 1, "{refused_state:?}");
+        assert_eq!(refused_state.skipped_files[0].item_id, item2);
+        assert!(
+            refused_state.skipped_files[0]
+                .error
+                .contains("complete index")
+        );
+        assert_eq!(refused_state.skipped_files_more, 0);
+        // The wire keeps the camelCase field names the GUI reads.
+        let wire = serde_json::to_value(&refused_state).unwrap();
+        assert!(wire.get("skippedFiles").is_some());
+        assert!(wire.get("skippedFilesMore").is_some());
+        assert!(wire.get("skipped_files").is_none());
+
+        // Partial over missing: allowed and recorded on documents.
+        let other = dir.path().join("other-partial.xlsx");
+        fs::write(
+            &other,
+            crate::features::files::file_ingest::partial_workbook_fixture_bytes(),
+        )
+        .unwrap();
+        let (j3, j3_id, _, out3) = run_one_import(&l1, cid, &other);
+        assert!(matches!(out3, ImportIngestOutcome::Completed));
+        j3.finish(&j3_id).unwrap();
+        assert_ne!(doc_parse_warnings(&l1, &other), "[]");
+        assert_eq!(jobs.state(&j3_id).unwrap().partial_warnings.len(), 1);
+        let partial_complete: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT parse_complete FROM documents WHERE path=?1",
+                params![other.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            partial_complete, 0,
+            "a partial parse must stamp parse_complete=0, not leave it unknown"
+        );
+
+        // Partial over prior partial: allowed to update.
+        let (j4, j4_id, _, out4) = run_one_import(&l1, cid, &other);
+        assert!(matches!(out4, ImportIngestOutcome::Completed));
+        j4.finish(&j4_id).unwrap();
+        assert_eq!(j4.state(&j4_id).unwrap().partial_warnings.len(), 1);
+    }
+
+    /// Round-1061 review P2 (both reviewers): a migrated legacy row whose
+    /// completeness is UNKNOWN must not trigger the partial-refresh refusal.
+    /// Older versions could persist partially indexed documents as `parsed`
+    /// without retaining warnings, and the v6 migration stamped the `'[]'`
+    /// default onto every pre-existing row — so "parsed with empty warnings"
+    /// used to masquerade as a complete index and the refresh that would fix
+    /// it was refused as a downgrade. With the v7 marker the guard only
+    /// refuses on `parse_complete = 1`; NULL lets the refresh proceed and
+    /// re-establish the row's true (partial) state.
+    #[test]
+    fn partial_refresh_proceeds_on_a_legacy_row_of_unknown_completeness() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("knowledge-legacy.db");
+        {
+            // Pre-v6 store shape: documents WITHOUT parse_warnings and
+            // parse_complete; `Store::open` migrates in place and creates the
+            // remaining tables (same fixture shape as the store.rs v5 test).
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE documents (
+                    id INTEGER PRIMARY KEY,
+                    collection_id INTEGER NOT NULL,
+                    path TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    ext TEXT,
+                    mtime INTEGER NOT NULL DEFAULT 0,
+                    size INTEGER NOT NULL DEFAULT 0,
+                    parse_status TEXT NOT NULL DEFAULT 'pending',
+                    n_chunks INTEGER NOT NULL DEFAULT 0,
+                    parsed_at INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(collection_id, path)
+                 );
+                 PRAGMA user_version=5;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        let l1 = L1Store::new(store.conn_arc());
+        let cid = l1.create_collection("legacy-partial", None, None).unwrap();
+        let file = dir.path().join("legacy.xlsx");
+        fs::write(
+            &file,
+            crate::features::files::file_ingest::partial_workbook_fixture_bytes(),
+        )
+        .unwrap();
+        // The legacy hazard, spelled out the way an old version could have
+        // persisted it: `parsed` + chunks, no warnings retained, and (after
+        // the migration) a NULL completeness marker.
+        l1.conn.lock().execute(
+            "INSERT INTO documents(collection_id,path,name,ext,size,mtime,parse_status,n_chunks,parsed_at) \
+             VALUES(?1,?2,'legacy.xlsx','xlsx',10,0,'parsed',2,123)",
+            params![cid, file.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        let doc_id: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT id FROM documents WHERE collection_id=?1 AND path=?2",
+                params![cid, file.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        {
+            let conn = l1.conn.lock();
+            conn.execute(
+                "INSERT INTO chunks(document_id,collection_id,ord,text,n_tokens) \
+                 VALUES(?1,?2,0,'旧的完整内容',5)",
+                params![doc_id, cid],
+            )
+            .unwrap();
+        }
+        let complete_before: Option<i64> = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT parse_complete FROM documents WHERE id=?1",
+                params![doc_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            complete_before, None,
+            "the migrated legacy row must read completeness-unknown"
+        );
+
+        let (jobs, job_id, _, outcome) = run_one_import(&l1, cid, &file);
+        assert!(
+            matches!(outcome, ImportIngestOutcome::Completed),
+            "a partial refresh must proceed on an unknown-completeness row, not be refused"
+        );
+        jobs.finish(&job_id).unwrap();
+        assert_ne!(doc_parse_warnings(&l1, &file), "[]");
+        let complete_after: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT parse_complete FROM documents WHERE id=?1",
+                params![doc_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            complete_after, 0,
+            "the refresh must re-establish the marker as partial"
+        );
+        let old_text_gone: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE document_id=?1 AND text='旧的完整内容'",
+                params![doc_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            old_text_gone, 0,
+            "the refresh must actually replace the legacy index"
+        );
+    }
+
+    /// Round-1061 review P2: member partial-extraction warnings must survive
+    /// archive ingestion. An archive holding a workbook with a readable sheet
+    /// and a skipped sheet must be stored as a partial document (warnings
+    /// carried with the member prefix, parse_complete=0), and its reimport
+    /// over a known-complete index must be REFUSED with the previous chunks
+    /// preserved — before the aggregation the archive read as complete and
+    /// the incomplete body silently replaced a complete index. Requires 7z
+    /// for the real extraction path (same gate as the file_ingest zip e2e).
+    #[test]
+    #[ignore = "requires 7z (p7zip-full)"]
+    fn archive_member_partial_warnings_flow_into_import_and_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_zip = |zip_path: &Path, inner_name: &str, bytes: &[u8]| {
+            let staging = dir.path().join(format!("staging-{}", now()));
+            fs::create_dir_all(&staging).unwrap();
+            fs::write(staging.join(inner_name), bytes).unwrap();
+            let out = std::process::Command::new("7z")
+                .current_dir(&staging)
+                .arg("a")
+                .arg("-tzip")
+                .arg(zip_path)
+                .arg(inner_name)
+                .output()
+                .expect("run 7z");
+            let _ = fs::remove_dir_all(&staging);
+            assert!(
+                out.status.success(),
+                "7z a failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let chunks_of = |l1: &L1Store, doc: i64| -> Vec<(i64, String)> {
+            let conn = l1.conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT ord,text FROM chunks WHERE document_id=?1 ORDER BY ord")
+                .unwrap();
+            stmt.query_map(params![doc], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+
+        let l1 = mem();
+        let cid = l1.create_collection("archive-partial", None, None).unwrap();
+        let clean_bytes = crate::features::files::file_ingest::clean_workbook_fixture_bytes();
+        let partial_bytes = crate::features::files::file_ingest::partial_workbook_fixture_bytes();
+
+        // First import of the clean archive at this path: a complete index.
+        let zip = dir.path().join("bundle.zip");
+        make_zip(&zip, "Report.xlsx", &clean_bytes);
+        let (j1, j1_id, _, out1) = run_one_import(&l1, cid, &zip);
+        assert!(matches!(out1, ImportIngestOutcome::Completed));
+        j1.finish(&j1_id).unwrap();
+        let (doc_id, prior_complete, prior_warnings): (i64, i64, String) = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT id,parse_complete,parse_warnings FROM documents WHERE path=?1",
+                params![zip.to_string_lossy().as_ref()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            prior_complete, 1,
+            "an archive with no member warnings must be recorded complete"
+        );
+        assert_eq!(prior_warnings, "[]", "{prior_warnings}");
+        let prior_chunks = chunks_of(&l1, doc_id);
+        assert!(!prior_chunks.is_empty());
+
+        // Reimport the SAME path whose archive now holds the mixed workbook:
+        // the aggregated member warning must trip the downgrade guard instead
+        // of letting the incomplete archive replace the complete index.
+        make_zip(&zip, "Report.xlsx", &partial_bytes);
+        let (j2, j2_id, item2, out2) = run_one_import(&l1, cid, &zip);
+        assert!(
+            matches!(out2, ImportIngestOutcome::Skipped),
+            "the incomplete archive must not replace a known-complete index"
+        );
+        j2.finish(&j2_id).unwrap();
+        assert_eq!(chunks_of(&l1, doc_id), prior_chunks, "prior chunks kept");
+        assert_eq!(doc_parse_warnings(&l1, &zip), "[]");
+        let (item_state, item_error): (String, Option<String>) = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT state,error FROM knowledge_import_items WHERE id=?1",
+                params![item2],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(item_state, "skipped");
+        assert!(item_error.unwrap_or_default().contains("complete index"));
+        let refused = j2.state(&j2_id).unwrap();
+        assert_eq!(refused.skipped_files.len(), 1, "{refused:?}");
+        assert_eq!(refused.skipped_files[0].item_id, item2);
+
+        // Fresh path: the FIRST import of a partial archive records the
+        // member warning (member-prefixed) and stamps completeness 0, with
+        // the readable member's chunks preserved as the body.
+        let partial_zip = dir.path().join("partial.zip");
+        make_zip(&partial_zip, "Report.xlsx", &partial_bytes);
+        let (j3, j3_id, _, out3) = run_one_import(&l1, cid, &partial_zip);
+        assert!(matches!(out3, ImportIngestOutcome::Completed));
+        j3.finish(&j3_id).unwrap();
+        let warnings = doc_parse_warnings(&l1, &partial_zip);
+        assert!(warnings.contains("Report.xlsx:"), "{warnings}");
+        assert!(warnings.contains("Worksheet Map skipped"), "{warnings}");
+        let first_complete: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT parse_complete FROM documents WHERE path=?1",
+                params![partial_zip.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            first_complete, 0,
+            "a partial archive must stamp parse_complete=0"
+        );
+        let partial_doc: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT id FROM documents WHERE path=?1",
+                params![partial_zip.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!chunks_of(&l1, partial_doc).is_empty());
+    }
+
+    /// Round-1061 review P2 (second case): a FAILED member extraction must
+    /// classify the archive partial at the archive level. A body-less member
+    /// (here a corrupt PDF whose extraction errors out — the same shape as a
+    /// scanned PDF whose OCR yields no text) contributes no member
+    /// `partial_warnings`, so before the archive-level classification the
+    /// outer result read as complete (parse_complete=1) and a same-path
+    /// reimport replaced a known-complete index with the member's text gone.
+    /// Requires 7z for the real extraction path (same gate as the sibling
+    /// zip e2e above).
+    #[test]
+    #[ignore = "requires 7z (p7zip-full)"]
+    fn archive_failed_member_classifies_partial_and_preserves_prior_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_zip = |zip_path: &Path, members: &[(&str, &[u8])]| {
+            let staging = dir.path().join(format!("staging-{}", now()));
+            fs::create_dir_all(&staging).unwrap();
+            for (inner_name, bytes) in members {
+                fs::write(staging.join(inner_name), bytes).unwrap();
+            }
+            let mut command = std::process::Command::new("7z");
+            command
+                .current_dir(&staging)
+                .arg("a")
+                .arg("-tzip")
+                .arg(zip_path);
+            for (inner_name, _) in members {
+                command.arg(inner_name);
+            }
+            let out = command.output().expect("run 7z");
+            let _ = fs::remove_dir_all(&staging);
+            assert!(
+                out.status.success(),
+                "7z a failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let chunks_of = |l1: &L1Store, doc: i64| -> Vec<(i64, String)> {
+            let conn = l1.conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT ord,text FROM chunks WHERE document_id=?1 ORDER BY ord")
+                .unwrap();
+            stmt.query_map(params![doc], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+
+        let l1 = mem();
+        let cid = l1
+            .create_collection("archive-failed-member", None, None)
+            .unwrap();
+        let text_member: &[u8] = "压缩包内完整文本 成员齐全时索引完整".as_bytes();
+        // Corrupt PDF: extraction fails on every environment shape — with
+        // pdftotext it errors on the non-PDF payload; without it the
+        // missing-tool placeholder fires. Both are markdown=None + warning
+        // on a body-expected kind, i.e. the failed-member classification.
+        let broken_pdf: &[u8] = b"this is not a pdf payload";
+
+        // First import of the complete archive at this path.
+        let zip = dir.path().join("bundle.zip");
+        make_zip(&zip, &[("notes.txt", text_member)]);
+        let (j1, j1_id, _, out1) = run_one_import(&l1, cid, &zip);
+        assert!(matches!(out1, ImportIngestOutcome::Completed));
+        j1.finish(&j1_id).unwrap();
+        let (doc_id, prior_complete, prior_warnings): (i64, i64, String) = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT id,parse_complete,parse_warnings FROM documents WHERE path=?1",
+                params![zip.to_string_lossy().as_ref()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            prior_complete, 1,
+            "an archive whose members all extract must be recorded complete"
+        );
+        assert_eq!(prior_warnings, "[]", "{prior_warnings}");
+        let prior_chunks = chunks_of(&l1, doc_id);
+        assert!(!prior_chunks.is_empty());
+        assert!(
+            prior_chunks
+                .iter()
+                .any(|(_, text)| text.contains("成员齐全时索引完整")),
+            "the complete index must contain the text member: {prior_chunks:?}"
+        );
+
+        // Same-path reimport whose archive now holds a FAILED member: the
+        // archive-level partial classification must trip the downgrade
+        // guard — the previous complete index and its chunks stay intact.
+        make_zip(
+            &zip,
+            &[("notes.txt", text_member), ("broken.pdf", broken_pdf)],
+        );
+        let (j2, j2_id, item2, out2) = run_one_import(&l1, cid, &zip);
+        assert!(
+            matches!(out2, ImportIngestOutcome::Skipped),
+            "an archive with a failed member must not replace a known-complete index"
+        );
+        j2.finish(&j2_id).unwrap();
+        assert_eq!(chunks_of(&l1, doc_id), prior_chunks, "prior chunks kept");
+        assert_eq!(doc_parse_warnings(&l1, &zip), "[]");
+        let (item_state, item_error): (String, Option<String>) = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT state,error FROM knowledge_import_items WHERE id=?1",
+                params![item2],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(item_state, "skipped");
+        assert!(
+            item_error.unwrap_or_default().contains("complete index"),
+            "the refusal reason must name the partial-over-complete guard"
+        );
+
+        // Fresh path: the FIRST import of a failed-member archive records the
+        // member-prefixed failure, stamps completeness 0, and keeps the
+        // readable member's chunks as the body.
+        let failed_zip = dir.path().join("failed-member.zip");
+        make_zip(
+            &failed_zip,
+            &[("notes.txt", text_member), ("broken.pdf", broken_pdf)],
+        );
+        let (j3, j3_id, _, out3) = run_one_import(&l1, cid, &failed_zip);
+        assert!(matches!(out3, ImportIngestOutcome::Completed));
+        j3.finish(&j3_id).unwrap();
+        let warnings = doc_parse_warnings(&l1, &failed_zip);
+        assert!(warnings.contains("broken.pdf:"), "{warnings}");
+        assert!(warnings.contains("member extraction failed"), "{warnings}");
+        let first_complete: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT parse_complete FROM documents WHERE path=?1",
+                params![failed_zip.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            first_complete, 0,
+            "an archive with a failed member must stamp parse_complete=0"
+        );
+        let failed_doc: i64 = l1
+            .conn
+            .lock()
+            .query_row(
+                "SELECT id FROM documents WHERE path=?1",
+                params![failed_zip.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let failed_chunks = chunks_of(&l1, failed_doc);
+        assert!(
+            failed_chunks
+                .iter()
+                .any(|(_, text)| text.contains("成员齐全时索引完整")),
+            "the readable member's content must remain indexed: {failed_chunks:?}"
         );
     }
 }

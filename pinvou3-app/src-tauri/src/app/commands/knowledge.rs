@@ -335,8 +335,19 @@ sync_command_passthrough!(
     ) -> IndexState
 );
 #[tauri::command]
-pub fn kb_index_status(state: State<'_, KnowledgeService>) -> IndexState {
-    state.index_status()
+pub fn kb_index_status(
+    state: State<'_, KnowledgeService>,
+    job_id: Option<String>,
+) -> Result<IndexState, String> {
+    // With a jobId, read the named job's state: the desktop poll pins the job
+    // started by this view's own actions by ID until its terminal receipt has
+    // been displayed (review P2), so the global selector must not swap in an
+    // older failed job mid-poll. Without a jobId, keep the global-selector
+    // semantics (older still-actionable failures resurface).
+    match job_id {
+        Some(id) => state.index_job_state(&id),
+        None => Ok(state.index_status()),
+    }
 }
 #[tauri::command]
 pub fn kb_index_cancel(state: State<'_, KnowledgeService>) -> Result<(), String> {

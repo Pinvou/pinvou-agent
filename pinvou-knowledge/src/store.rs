@@ -14,7 +14,9 @@ use crate::model::{
     PAGE_LIMIT_CAP, SearchHit, ShareRecord, SourceChunk, TrashedDocument,
 };
 
-const SCHEMA_VERSION: i64 = 3;
+// 4: documents.parse_warnings (partial-index warnings, see
+// ensure_parse_warnings_schema).
+const SCHEMA_VERSION: i64 = 4;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const VECTOR_SIGNATURE_BITS: u32 = 16;
 const VECTOR_SIGNATURE_RADIUS: u32 = 3;
@@ -93,7 +95,8 @@ CREATE TABLE IF NOT EXISTS documents (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     deleted_at INTEGER,
-    error TEXT
+    error TEXT,
+    parse_warnings TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_remote_documents_collection
     ON documents(collection_id, deleted_at, updated_at DESC);
@@ -193,6 +196,10 @@ pub(crate) struct DocumentIndexUpdate<'a> {
     pub sha256: &'a str,
     pub chunks: &'a [String],
     pub vectors: &'a [Vec<f32>],
+    /// Partial-index warnings (e.g. a skipped worksheet). When non-empty the
+    /// document still lands as `ready`, but it surfaces with the warnings and
+    /// never silently masquerades as a complete index.
+    pub warnings: &'a [String],
 }
 
 struct NewDocument<'a> {
@@ -244,6 +251,7 @@ impl Store {
         configure_connection(&connection)?;
         connection.execute_batch(SCHEMA)?;
         ensure_vector_signature_schema(&connection)?;
+        ensure_parse_warnings_schema(&connection)?;
         connection.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
         Ok(Self {
             conn: Arc::new(Mutex::new(connection)),
@@ -257,6 +265,7 @@ impl Store {
         configure_connection(&connection)?;
         connection.execute_batch(SCHEMA)?;
         ensure_vector_signature_schema(&connection)?;
+        ensure_parse_warnings_schema(&connection)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(connection)),
             read_path: None,
@@ -590,7 +599,8 @@ impl Store {
             "AND deleted_at IS NULL"
         };
         let sql = format!(
-            "SELECT id,collection_id,name,ext,size,sha256,status,n_chunks,deleted_at,error \
+            "SELECT id,collection_id,name,ext,size,sha256,status,n_chunks,deleted_at,error,\
+             parse_warnings \
              FROM documents WHERE collection_id=?1 {filter} ORDER BY created_at DESC,id DESC \
              LIMIT ?2 OFFSET ?3"
         );
@@ -621,7 +631,7 @@ impl Store {
         self.with_read_connection(|connection| {
             let mut statement = connection.prepare(
                 "SELECT d.id,d.collection_id,d.name,d.ext,d.size,d.sha256,d.status,d.n_chunks,\
-                 d.deleted_at,d.error,c.name \
+                 d.deleted_at,d.error,d.parse_warnings,c.name \
                  FROM documents d JOIN collections c ON c.id=d.collection_id \
                  WHERE d.deleted_at IS NOT NULL AND c.deleted_at IS NULL \
                  ORDER BY d.deleted_at DESC,d.id DESC LIMIT ?1 OFFSET ?2",
@@ -629,7 +639,7 @@ impl Store {
             let rows = statement.query_map(params![limit, offset], |row| {
                 Ok(TrashedDocument {
                     document: map_document(row)?,
-                    collection_name: row.get(10)?,
+                    collection_name: row.get(11)?,
                 })
             })?;
             rows.collect()
@@ -647,7 +657,8 @@ impl Store {
             "AND deleted_at IS NULL"
         };
         let sql = format!(
-            "SELECT id,collection_id,name,ext,size,sha256,status,n_chunks,deleted_at,error,storage_path \
+            "SELECT id,collection_id,name,ext,size,sha256,status,n_chunks,deleted_at,error,\
+             parse_warnings,storage_path \
              FROM documents WHERE id=?1 {filter}"
         );
         self.with_read_connection(|connection| {
@@ -655,7 +666,7 @@ impl Store {
                 .query_row(&sql, params![id], |row| {
                     Ok(StoredDocument {
                         document: map_document(row)?,
-                        storage_path: row.get(10)?,
+                        storage_path: row.get(11)?,
                     })
                 })
                 .optional()
@@ -677,7 +688,7 @@ impl Store {
         }
         let sql = format!(
             "SELECT d.id,d.collection_id,d.name,d.ext,d.size,d.sha256,d.status,d.n_chunks,\
-             d.deleted_at,d.error FROM documents d \
+             d.deleted_at,d.error,d.parse_warnings FROM documents d \
              JOIN collections c ON c.id=d.collection_id WHERE d.id IN ({}) \
              AND d.deleted_at IS NULL AND c.deleted_at IS NULL ORDER BY d.id",
             id_list(&ids)
@@ -721,9 +732,13 @@ impl Store {
                 ])?;
             }
         }
+        // Warnings land in the column as a JSON array; serializing &[&str]
+        // cannot fail, and the fallback to the empty string (an empty string
+        // means "complete index") is only defensive.
+        let warnings_json = serde_json::to_string(update.warnings).unwrap_or_default();
         transaction.execute(
             "UPDATE documents SET name=?2,ext=?3,storage_path=?4,size=?5,sha256=?6,status='ready',\
-             n_chunks=?7,updated_at=?8,error=NULL WHERE id=?1",
+             n_chunks=?7,parse_warnings=?8,updated_at=?9,error=NULL WHERE id=?1",
             params![
                 id,
                 update.name,
@@ -732,6 +747,7 @@ impl Store {
                 update.size,
                 update.sha256,
                 update.chunks.len() as i64,
+                warnings_json,
                 now()
             ],
         )?;
@@ -1682,6 +1698,28 @@ fn ensure_vector_signature_schema(connection: &Connection) -> rusqlite::Result<(
     Ok(())
 }
 
+// Databases from pinvou-knowledge <=1.0.4 lack the documents.parse_warnings
+// column; SCHEMA's CREATE TABLE IF NOT EXISTS has no effect on existing tables,
+// so the column must be added here (the same migration shape as
+// ensure_vector_signature_schema), otherwise partial-index warnings would have
+// nowhere to land.
+fn ensure_parse_warnings_schema(connection: &Connection) -> rusqlite::Result<()> {
+    let has_warnings = {
+        let mut statement = connection.prepare("PRAGMA table_info(documents)")?;
+        let column_names = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        column_names.iter().any(|name| name == "parse_warnings")
+    };
+    if !has_warnings {
+        connection.execute(
+            "ALTER TABLE documents ADD COLUMN parse_warnings TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn vector_signature(vector: &[f32]) -> i64 {
     let mut signature = 0i64;
     for bit in 0..VECTOR_SIGNATURE_BITS {
@@ -1759,6 +1797,21 @@ fn map_collection(row: &rusqlite::Row<'_>) -> rusqlite::Result<Collection> {
 }
 
 fn map_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
+    let parse_warnings_json: String = row.get(10)?;
+    // Legacy rows carry '' (pre-migration default) which means no warnings;
+    // non-empty malformed JSON is a conversion error rather than a silent
+    // clean index.
+    let parse_warnings = if parse_warnings_json.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&parse_warnings_json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                10,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?
+    };
     Ok(Document {
         id: row.get(0)?,
         collection_id: row.get(1)?,
@@ -1773,6 +1826,7 @@ fn map_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
         updated_at: 0,
         deleted_at: row.get(8)?,
         error: row.get(9)?,
+        parse_warnings,
         already_exists: false,
     })
 }
@@ -2051,6 +2105,7 @@ mod tests {
                     sha256: "source-sha",
                     chunks: &chunks,
                     vectors: &vectors,
+                    warnings: &[],
                 },
             )
             .unwrap();
@@ -2235,6 +2290,7 @@ mod tests {
                         sha256: "sha",
                         chunks: &chunks,
                         vectors: &vectors,
+                        warnings: &[],
                     },
                 )
                 .is_err()
@@ -2368,6 +2424,7 @@ mod tests {
                     sha256: "semantic-sha",
                     chunks: &chunks,
                     vectors: &[stored_vector],
+                    warnings: &[],
                 },
             )
             .unwrap();
@@ -2411,6 +2468,7 @@ mod tests {
                     sha256: "sha",
                     chunks: &chunks,
                     vectors: &vectors,
+                    warnings: &[],
                 },
             )
             .unwrap();
@@ -2704,6 +2762,7 @@ mod tests {
                     sha256: "first-sha",
                     chunks: &chunks,
                     vectors: &vectors,
+                    warnings: &[],
                 },
             )
             .unwrap();
@@ -2883,6 +2942,7 @@ mod tests {
                     sha256: "sha",
                     chunks: &chunks,
                     vectors: &vectors,
+                    warnings: &[],
                 },
             )
             .unwrap();
@@ -2899,5 +2959,223 @@ mod tests {
         // exist, and the retained set keeps the best ones first.
         assert_eq!(hits.len(), super::MAX_VECTOR_CANDIDATE_HEAP);
         assert_eq!(hits.iter().filter(|hit| hit.score > 0.0).count(), total / 2);
+    }
+
+    // Partial-index warnings land with the ready status and surface from every
+    // document read path (single lookup, pagination, batch status polling): a
+    // document is neither a silent ready nor failed; status='ready' plus
+    // non-empty parse_warnings is the only expression of "searchable but
+    // incomplete"; a later complete reindex must clear the old warnings
+    // (replace_document_index is also the persistence point of the replace
+    // path).
+    #[test]
+    fn partial_index_lands_ready_with_warnings_on_every_read_path() {
+        let store = Store::in_memory().unwrap();
+        let collection = store.create_collection("表格", None).unwrap();
+        let document = store
+            .insert_document(
+                collection.id,
+                "book.xlsx",
+                Some("xlsx"),
+                "managed-book",
+                9,
+                "book-sha",
+            )
+            .unwrap();
+        let chunks = vec!["good sheet cells".to_string()];
+        let vectors = vec![vec![1.0_f32, 0.0]];
+        let warnings = vec!["工作表 broken 已跳过: overflow".to_string()];
+        store
+            .replace_document_index(
+                document.id,
+                DocumentIndexUpdate {
+                    name: "book.xlsx",
+                    ext: Some("xlsx"),
+                    storage_path: "managed-book",
+                    size: 9,
+                    sha256: "book-sha",
+                    chunks: &chunks,
+                    vectors: &vectors,
+                    warnings: &warnings,
+                },
+            )
+            .unwrap();
+
+        let stored = store.document(document.id, false).unwrap().unwrap();
+        assert_eq!(stored.document.status, "ready");
+        assert_eq!(stored.document.error, None);
+        assert_eq!(
+            stored.document.parse_warnings,
+            vec!["工作表 broken 已跳过: overflow".to_string()],
+            "a partial index must not land as a silent ready"
+        );
+        let listed = store
+            .list_documents_page(collection.id, false, None, 0)
+            .unwrap();
+        assert_eq!(listed[0].parse_warnings, stored.document.parse_warnings);
+        let by_ids = store.documents_by_ids(&[document.id]).unwrap();
+        assert_eq!(by_ids[0].parse_warnings, stored.document.parse_warnings);
+
+        store
+            .replace_document_index(
+                document.id,
+                DocumentIndexUpdate {
+                    name: "book.xlsx",
+                    ext: Some("xlsx"),
+                    storage_path: "managed-book",
+                    size: 9,
+                    sha256: "book-sha-2",
+                    chunks: &chunks,
+                    vectors: &vectors,
+                    warnings: &[],
+                },
+            )
+            .unwrap();
+        let complete = store.document(document.id, false).unwrap().unwrap();
+        assert!(
+            complete.document.parse_warnings.is_empty(),
+            "a complete reindex must clear stale warnings"
+        );
+    }
+
+    // Migration: databases <=1.0.4 lack the parse_warnings column on the
+    // documents table; Store::open must add the column instead of relying on
+    // SCHEMA (CREATE TABLE IF NOT EXISTS has no effect on existing tables).
+    #[test]
+    fn legacy_database_gains_the_parse_warnings_column_on_open() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("knowledge.db");
+        {
+            let connection = Connection::open(&db).unwrap();
+            connection
+                .execute(
+                    "CREATE TABLE documents (
+                        id INTEGER PRIMARY KEY,
+                        collection_id INTEGER NOT NULL,
+                        name TEXT NOT NULL,
+                        ext TEXT,
+                        storage_path TEXT NOT NULL,
+                        size INTEGER NOT NULL,
+                        sha256 TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        n_chunks INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        deleted_at INTEGER,
+                        error TEXT
+                    )",
+                    [],
+                )
+                .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        let collection = store.create_collection("旧库", None).unwrap();
+        let document = store
+            .insert_document(collection.id, "legacy.txt", Some("txt"), "m", 1, "sha")
+            .unwrap();
+        let chunks = vec!["content".to_string()];
+        let vectors = vec![vec![1.0_f32, 0.0]];
+        let warnings = vec!["工作表 broken 已跳过: overflow".to_string()];
+        store
+            .replace_document_index(
+                document.id,
+                DocumentIndexUpdate {
+                    name: "legacy.txt",
+                    ext: Some("txt"),
+                    storage_path: "m",
+                    size: 1,
+                    sha256: "sha",
+                    chunks: &chunks,
+                    vectors: &vectors,
+                    warnings: &warnings,
+                },
+            )
+            .unwrap();
+        let stored = store.document(document.id, false).unwrap().unwrap();
+        assert_eq!(stored.document.parse_warnings.len(), 1);
+    }
+
+    #[test]
+    fn empty_legacy_warning_column_decodes_empty_and_corrupt_json_errors() {
+        let store = Store::in_memory().unwrap();
+        let collection = store.create_collection("warnings", None).unwrap();
+        let document = store
+            .insert_document(
+                collection.id,
+                "book.xlsx",
+                Some("xlsx"),
+                "managed-book",
+                9,
+                "sha",
+            )
+            .unwrap();
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "UPDATE documents SET parse_warnings='' WHERE id=?1",
+                params![document.id],
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .document(document.id, false)
+                .unwrap()
+                .unwrap()
+                .document
+                .parse_warnings
+                .is_empty()
+        );
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "UPDATE documents SET parse_warnings='{corrupt' WHERE id=?1",
+                params![document.id],
+            )
+            .unwrap();
+        }
+        assert!(store.document(document.id, false).is_err());
+        assert!(store.documents_by_ids(&[document.id]).is_err());
+    }
+
+    #[test]
+    fn trashed_documents_carry_parse_warnings_and_collection_name() {
+        let store = Store::in_memory().unwrap();
+        let collection = store.create_collection("回收站表格", None).unwrap();
+        let document = store
+            .insert_document(
+                collection.id,
+                "book.xlsx",
+                Some("xlsx"),
+                "managed-book",
+                9,
+                "sha",
+            )
+            .unwrap();
+        let chunks = vec!["good".to_string()];
+        let vectors = vec![vec![1.0_f32, 0.0]];
+        let warnings = vec!["Worksheet broken was skipped".to_string()];
+        store
+            .replace_document_index(
+                document.id,
+                DocumentIndexUpdate {
+                    name: "book.xlsx",
+                    ext: Some("xlsx"),
+                    storage_path: "managed-book",
+                    size: 9,
+                    sha256: "sha",
+                    chunks: &chunks,
+                    vectors: &vectors,
+                    warnings: &warnings,
+                },
+            )
+            .unwrap();
+        store.trash_document(document.id).unwrap();
+
+        let trashed = store.list_trashed_documents_page(Some(10), 0).unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].document.id, document.id);
+        assert_eq!(trashed[0].document.parse_warnings, warnings);
+        assert_eq!(trashed[0].collection_name, "回收站表格");
     }
 }

@@ -170,6 +170,12 @@ pub struct IngestResult {
     pub byte_size: u64,
     /// 警告或错误消息：超大、缺工具、不支持视觉等。前端 chip 上 ⚠️ 显示。
     pub warning: Option<String>,
+    /// Details of incomplete body extraction (e.g. a skipped worksheet, a CSV
+    /// fallback containing only the first sheet, partially failed page OCR, or
+    /// a truncated page count). Lossless encoding conversion and OCR accuracy
+    /// hints are `warning`s and are not written to this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_warnings: Vec<String>,
 }
 
 impl IngestResult {
@@ -193,6 +199,7 @@ impl IngestResult {
             token_estimate: 0,
             byte_size,
             warning: Some(warning.into()),
+            partial_warnings: Vec::new(),
         }
     }
 
@@ -217,6 +224,7 @@ impl IngestResult {
             token_estimate,
             byte_size,
             warning: None,
+            partial_warnings: Vec::new(),
         }
     }
 
@@ -231,6 +239,7 @@ impl IngestResult {
             token_estimate: 0,
             byte_size,
             warning: None,
+            partial_warnings: Vec::new(),
         }
     }
 }
@@ -247,6 +256,16 @@ fn estimate_tokens(text: &str) -> u32 {
 /// [`ingest_attachment`] so a rejected file never becomes a sendable chip.
 pub fn ingest(path: &Path) -> IngestResult {
     ingest_checked(path).unwrap_or_else(|violation| violation.into_warning(path))
+}
+
+#[cfg(test)]
+pub(crate) fn partial_workbook_fixture_bytes() -> Vec<u8> {
+    spreadsheet_structure::mixed_values_and_overflow_fixture()
+}
+
+#[cfg(test)]
+pub(crate) fn clean_workbook_fixture_bytes() -> Vec<u8> {
+    include_bytes!("../../../test-fixtures/multi_sheet.xlsx").to_vec()
 }
 
 /// Ingest a user-selected chat attachment and reject hard size/archive limits
@@ -618,6 +637,7 @@ mod tests {
             token_estimate: 0,
             byte_size: 5,
             warning: Some("缺工具".into()),
+            partial_warnings: Vec::new(),
         };
         assert_eq!(via_ctor.kind, literal.kind);
         assert_eq!(via_ctor.basename, literal.basename);
@@ -641,6 +661,7 @@ mod tests {
             token_estimate: estimate_tokens(&md),
             byte_size: 5,
             warning: None,
+            partial_warnings: Vec::new(),
         };
         assert_eq!(via_ctor.kind, literal.kind);
         assert_eq!(via_ctor.path, literal.path);
@@ -816,6 +837,7 @@ mod tests {
                 "{name} 应标编码转换 warning,实际={:?}",
                 r.warning
             );
+            assert!(r.partial_warnings.is_empty());
         }
     }
 
@@ -909,6 +931,7 @@ mod tests {
             "应明确提示发生 UTF-16 转换,实际={:?}",
             r.warning
         );
+        assert!(r.partial_warnings.is_empty());
     }
 
     #[test]

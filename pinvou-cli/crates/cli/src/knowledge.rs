@@ -2354,6 +2354,34 @@ mod phase_tests {
         let zero = render_index_state(&state(false, false, false, Some("j"), 0));
         assert!(!zero.contains("skipped by index rules"), "{zero}");
     }
+
+    #[test]
+    fn render_surface_labels_library_wide_partial_documents_separately() {
+        // Round-1061 review P3: `partialWarnings` is library-wide (any current
+        // document with parse warnings), so the human line must carry that
+        // scope label plus the count (preview labels + honest tail), instead
+        // of leaving the data JSON-only or implying this job caused it.
+        let mut partial = state(false, false, false, Some("j"), 0);
+        partial.partial_warnings = vec!["Report.xlsx".into(), "docs/brief.pdf".into()];
+        partial.partial_warnings_more = 2;
+        let rendered = render_index_state(&partial);
+        assert!(
+            rendered.contains("partial documents (library-wide): 4"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("not necessarily caused by this job"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("partial: Report.xlsx"), "{rendered}");
+        assert!(rendered.contains("partial: docs/brief.pdf"), "{rendered}");
+        assert!(rendered.contains("partial: …and 2 more"), "{rendered}");
+        // Zero stays byte-absent from the human surface (conditional
+        // disclosure, mirroring the excluder line).
+        let zero = render_index_state(&state(false, false, false, Some("j"), 0));
+        assert!(!zero.contains("partial documents"), "{zero}");
+        assert!(!zero.contains("partial:"), "{zero}");
+    }
 }
 
 fn render_index_state(state: &IndexState) -> String {
@@ -2377,6 +2405,46 @@ fn render_index_state(state: &IndexState) -> String {
              folders matched by exclusion rules are not descended into)",
             state.skipped_by_excluder
         ));
+    }
+    // Round-1061 review P2: a refused partial-over-complete reimport keeps
+    // the previous index and finishes with zero failures, so without these
+    // lines the refusal was invisible on the human surface. JSON always
+    // carries `skippedFiles`/`skippedFilesMore`.
+    for file in &state.skipped_files {
+        lines.push(format!(
+            "skipped: {} — {}",
+            crate::support::collapse_control_characters(&file.name),
+            crate::support::collapse_control_characters(&file.error),
+        ));
+    }
+    if state.skipped_files_more > 0 {
+        lines.push(format!("skipped: …and {} more", state.skipped_files_more));
+    }
+    // Round-1061 review P3: `partialWarnings` is a library-wide snapshot of
+    // current documents whose last parse carried warnings — not a per-job
+    // result — so the human surface must label it as such instead of letting
+    // users attribute every warning to this job. Without these lines the
+    // warnings are visible only in the JSON payload. Zero stays byte-absent
+    // like the excluder line above; the JSON payload always carries the
+    // fields (`partialWarnings`/`partialWarningsMore`).
+    let partial_count = state.partial_warnings.len() + state.partial_warnings_more;
+    if partial_count > 0 {
+        lines.push(format!(
+            "partial documents (library-wide): {partial_count} (any current document \
+             carrying parse warnings, not necessarily caused by this job)"
+        ));
+        for label in &state.partial_warnings {
+            lines.push(format!(
+                "partial: {}",
+                crate::support::collapse_control_characters(label)
+            ));
+        }
+        if state.partial_warnings_more > 0 {
+            lines.push(format!(
+                "partial: …and {} more",
+                state.partial_warnings_more
+            ));
+        }
     }
     if let Some(path) = &state.current_path {
         // The path originates from DB import rows (a Unix filename may

@@ -103,6 +103,13 @@ function injectSource() {
             window.__KB_GATE_INDEX__ = false;
             return new Promise(resolve => { window.__KB_RESOLVE_INDEX__ = resolve; });
           }
+          // Review-P2 pinned polling: requests with a jobId are answered from
+          // the named-job table (the desktop poll reads this view's started
+          // job by ID to its terminal receipt); unregistered named jobs fall
+          // back to the global state.
+          if (args && args.jobId && window.__KB_NAMED_INDEX_STATES__ && window.__KB_NAMED_INDEX_STATES__[args.jobId]) {
+            return Promise.resolve(window.__KB_NAMED_INDEX_STATES__[args.jobId]);
+          }
           return Promise.resolve(window.__KB_INDEX_STATE__ || {running:false,done:0,total:0,failed:0});
         case 'kb_index_resume': window.__KB_INDEX_STATE__={...window.__KB_INDEX_STATE__,running:true,resumable:false}; return Promise.resolve(window.__KB_INDEX_STATE__);
         case 'kb_index_cancel': window.__KB_INDEX_STATE__={...window.__KB_INDEX_STATE__,running:false,resumable:false}; return Promise.resolve(null);
@@ -112,7 +119,7 @@ function injectSource() {
           return Promise.resolve(window.__KB_FAILED_PAGE__ || {files:[],nextOffset:null});
         case 'kb_index_retry_file': window.__KB_INDEX_STATE__={...window.__KB_INDEX_STATE__,running:true,failed:0,failedFiles:[]}; return Promise.resolve(window.__KB_INDEX_STATE__);
         case 'kb_collection_create': return Promise.resolve(3);
-        case 'kb_collection_add_sources': return Promise.resolve({running:true,done:0,total:2});
+        case 'kb_collection_add_sources': return Promise.resolve(window.__KB_ADD_SOURCES_STATE__ || {running:true,done:0,total:2});
         case 'kb_remove_document': {
           if (window.__KB_FAIL_REMOVE_DOCUMENT__) {
             window.__KB_FAIL_REMOVE_DOCUMENT__ = false;
@@ -134,7 +141,20 @@ function injectSource() {
           finish();
           return Promise.resolve(null);
         }
-        case 'kb_embed_info': return Promise.resolve({enabled:true,baseUrl:'local(fastembed)',model:'bge-m3'});
+        case 'kb_embed_info':
+          // Round-17 P2 delay gate: parks in-flight loadColls right before
+          // their ownership check, so a receipt landing mid-flight can be
+          // tested against the delayed global refresh. Resolvers QUEUE: the
+          // receiptPending flip re-creates loadColls and re-fires the sub
+          // effect, so closures created BEFORE the flip and closures created
+          // AFTER it can be parked at the same time — the release must wake
+          // every one of them (releasing only the last one would resume just
+          // the post-flip closure and never exercise the stale capture).
+          if (window.__KB_DEFER_EMBED_INFO__) {
+            window.__KB_EMBED_RESOLVERS__ = window.__KB_EMBED_RESOLVERS__ || [];
+            return new Promise(resolve => { window.__KB_EMBED_RESOLVERS__.push(resolve); });
+          }
+          return Promise.resolve({enabled:true,baseUrl:'local(fastembed)',model:'bge-m3'});
         case 'kb_model_status': return Promise.resolve(window.__KB_MODEL_STATUS__ || null);
         case 'kb_model_download': {
           // 安装中断恢复链路：立即加载走 complete-dir 快路径，返回就绪状态。
@@ -1642,6 +1662,589 @@ async function chooseRemoteUploadSource(page, testId) {
   rec('⑫ 索引完成轮询落地后刷新真实当前集(当前 B 补全刷新,旧 A 不得回写)',
     gateHeld && docsAtSwitch.includes(2) && currentRefreshed && !staleReloaded,
     JSON.stringify({ gateHeld, docsAtSwitch, docsAfterRelease, currentRefreshed, staleReloaded }));
+
+  // Review P2 (zhuowp @ 4a756d24): jobs started by this view's own actions
+  // must pin the poll by ID until the terminal receipt is displayed, then
+  // hand back to the global state. An old failed job A (done_with_errors)
+  // always outranks, in the global selector, a new job B that just landed
+  // with a done terminal state after refusing a partial replace — without
+  // the pin, B's refusal receipt (skippedFiles) is overridden by A on the
+  // next poll tick and the poll stops, so the user keeps relying on the old
+  // index without knowing the reimport was refused. Regression shape: one
+  // old failed job + one new completion that contains only a refusal; the
+  // refusal receipt must be visible first, and A's failure panel then
+  // resurfaces as usual.
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__ = {
+      'kb-import-refusal': {
+        jobId:'kb-import-refusal',running:true,resumable:false,collectionId:2,
+        done:1,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+        skippedFiles:[],failedFiles:[],
+      },
+    };
+    window.__KB_ADD_SOURCES_STATE__ = { jobId:'kb-import-refusal', running:true, done:0, total:2 };
+    window.__KB_INDEX_STATE__ = {
+      jobId:'kb-import-old-failed',running:false,resumable:false,collectionId:1,phase:'done_with_errors',
+      done:2,total:2,completed:0,skipped:0,failed:2,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      failedFiles:[{itemId:1,name:'旧失败-1.md',path:'/tmp/旧失败-1.md',error:'解析失败'}],
+    };
+  });
+  // Re-enter the view: the mount-time global state fetch makes A's failure
+  // panel visible first (baseline: the old failure is reachable).
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地文件管理')?.click());
+  await sleep(150);
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地知识库')?.click());
+  await sleep(450);
+  const oldFailureBaseline = await page.evaluate(() => document.body.innerText.includes('旧失败-1.md'));
+  // Trigger the import (add -> file, same flow as step ⑤): add_sources
+  // returns the new job B with a jobId.
+  await page.evaluate(() => { const b = [...document.querySelectorAll('button')].find(b => (b.textContent || '').includes('添加') && !b.disabled); if (b) b.click(); });
+  await sleep(300);
+  await page.evaluate(() => { const item = document.querySelector('[data-testid="kb-add-files"]'); if (item) item.click(); });
+  await sleep(500);
+  const namedPolled = await page.waitForFunction(() => window.__KB_CALLS__.some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-refusal'), { timeout: 5000 }).then(() => true).catch(() => false);
+  // B lands with a "refused partial replace" terminal state: the named
+  // state flips to done + a skippedFiles receipt.
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-refusal'] = {
+      jobId:'kb-import-refusal',running:false,resumable:false,collectionId:2,
+      done:2,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[{itemId:9,name:'拒绝.md',path:'/tmp/拒绝.md',error:'Refused to overwrite a complete index with a partial parse: sheet 2'}],
+      failedFiles:[],
+    };
+  });
+  const refusalShown = await page.waitForFunction(() => {
+    const notice = document.querySelector('[data-testid="kb-import-skipped-files"]');
+    return !!notice && (notice.innerText || '').includes('拒绝.md');
+  }, { timeout: 5000 }).then(() => true).catch(() => false);
+  // After the receipt is displayed, hand back to the global state: A's
+  // failure panel is visible again (older-failure reachability preserved).
+  const oldFailureBack = await page.waitForFunction(() => document.body.innerText.includes('旧失败-1.md'), { timeout: 5000 }).then(() => true).catch(() => false);
+  const namedCallsAtReturn = await page.evaluate(() => window.__KB_CALLS__.filter(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-refusal').length);
+  await sleep(1600);
+  const namedSettled = await page.evaluate((before) => window.__KB_CALLS__
+    .filter(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-refusal').length === before, namedCallsAtReturn);
+  rec('⑬ 本视图启动的任务按 ID 钉住到拒绝回执展示再交还全局状态(旧失败任务不得遮蔽新拒绝)',
+    oldFailureBaseline && namedPolled && refusalShown && oldFailureBack && namedSettled,
+    JSON.stringify({ oldFailureBaseline, namedPolled, refusalShown, oldFailureBack, namedSettled, namedCallsAtReturn }));
+  // Review P2 (zhuowp @ 9ab0ca5e): the same receipt must also survive the
+  // user leaving the KB tab mid-import. The poll keeps running while the
+  // skipped-files notice is unmounted (sub === 'files'), so before this fix
+  // B's terminal tick pinned the receipt, the next tick handed back to the
+  // global selector (older failed job A wins), and returning to the KB
+  // reloaded A again — the refusal was consumed without ever being
+  // displayed. Regression shape: switch to Files BEFORE B lands, flip B's
+  // refusal while away, then return: the retained receipt must become
+  // visible first, and A (with its retry entries) must resurface after the
+  // usual hand-back.
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-refusal'] = {
+      jobId:'kb-import-refusal',running:true,resumable:false,collectionId:2,
+      done:1,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[],failedFiles:[],
+    };
+  });
+  await page.evaluate(() => { const b = [...document.querySelectorAll('button')].find(b => (b.textContent || '').includes('添加') && !b.disabled); if (b) b.click(); });
+  await sleep(300);
+  await page.evaluate(() => { const item = document.querySelector('[data-testid="kb-add-files"]'); if (item) item.click(); });
+  await sleep(500);
+  const awayNamedPolled = await page.waitForFunction(() => window.__KB_CALLS__.some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-refusal'), { timeout: 5000 }).then(() => true).catch(() => false);
+  // Leave the KB panel while B is still running: the skipped-files notice
+  // (and every other named receipt surface) unmounts here.
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地文件管理')?.click());
+  await sleep(1300);
+  const callsBeforeLanding = await page.evaluate(() => window.__KB_CALLS__.filter(c => c.cmd === 'kb_index_status').length);
+  // B lands with the refusal while the panel cannot display it.
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-refusal'] = {
+      jobId:'kb-import-refusal',running:false,resumable:false,collectionId:2,
+      done:2,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[{itemId:9,name:'拒绝.md',path:'/tmp/拒绝.md',error:'Refused to overwrite a complete index with a partial parse: sheet 2'}],
+      failedFiles:[],
+    };
+  });
+  await sleep(2600);
+  // While away, the pending receipt must be held: after B's terminal tick
+  // no global (args-less) status call may override it with A.
+  const awayReceiptHeld = await page.evaluate((before) => window.__KB_CALLS__
+    .filter(c => c.cmd === 'kb_index_status').slice(before)
+    .every(c => c.args && c.args.jobId), callsBeforeLanding);
+  // Returning to the KB displays the retained receipt (B's reason visible).
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地知识库')?.click());
+  const awayRefusalShown = await page.waitForFunction(() => {
+    const notice = document.querySelector('[data-testid="kb-import-skipped-files"]');
+    return !!notice && (notice.innerText || '').includes('拒绝.md');
+  }, { timeout: 5000 }).then(() => true).catch(() => false);
+  // After the one-visible-tick hand-back, A resurfaces and stays retryable.
+  const awayOldFailureBack = await page.waitForFunction(() => document.body.innerText.includes('旧失败-1.md'), { timeout: 5000 }).then(() => true).catch(() => false);
+  const awayRetryEnabled = await page.waitForFunction(() => [...document.querySelectorAll('button')]
+    .some(b => (b.textContent || '').trim() === '重试' && !b.disabled), { timeout: 5000 }).then(() => true).catch(() => false);
+  rec('⑭ 页签外到达的拒绝回执保留到知识库页可展示(全局旧失败不得吞掉回执,回库先见原因再交还)',
+    awayNamedPolled && awayReceiptHeld && awayRefusalShown && awayOldFailureBack && awayRetryEnabled,
+    JSON.stringify({ awayNamedPolled, awayReceiptHeld, awayRefusalShown, awayOldFailureBack, awayRetryEnabled }));
+  // Cleanup: remove the named/startup mocks and restore the global state
+  // left by step ⑫ so later cases are unaffected.
+  await page.evaluate(() => {
+    delete window.__KB_NAMED_INDEX_STATES__;
+    delete window.__KB_ADD_SOURCES_STATE__;
+    window.__KB_INDEX_STATE__ = { running: false, done: 2, total: 2, failed: 0, jobId: 'kb-race', collectionId: 1 };
+  });
+
+  // Review P2 (zhuowp @ 65feba4c, round-17): the held receipt lived in the
+  // same transient pinned-progress state, so three more paths could still
+  // consume it before display:
+  // ⑮ a second import started from the Files row plus button — pinImportJob
+  //   reset the pending flags and replaced the displayed state, and B's
+  //   refusal never reached the notice;
+  // ⑯ a full main-navigation away and back — the view unmounts, its poll and
+  //   component state die, the cache keeps no job id, and on return the
+  //   global query selects the older failed job A (a refusal counts as done);
+  // ⑰ a loadColls already in flight when B finishes — it applied the stale
+  //   global status across its awaits without re-checking ownership.
+  // Fix shape: unread receipts live in a module-level store keyed by job id
+  // (plus the last started job id), displayed when the notice becomes
+  // visible, cleared only on actual display; global apply sites re-check
+  // ownership at the point of applying.
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__ = {
+      'kb-import-r17': {
+        jobId:'kb-import-r17',running:true,resumable:false,collectionId:2,
+        done:1,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+        skippedFiles:[],failedFiles:[],
+      },
+    };
+    window.__KB_ADD_SOURCES_STATE__ = { jobId:'kb-import-r17', running:true, done:0, total:2 };
+    window.__KB_INDEX_STATE__ = {
+      jobId:'kb-import-r17-old-failed',running:false,resumable:false,collectionId:1,phase:'done_with_errors',
+      done:2,total:2,completed:0,skipped:0,failed:2,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      failedFiles:[{itemId:21,name:'旧失败-21.md',path:'/tmp/旧失败-21.md',error:'解析失败'}],
+    };
+  });
+  // Fresh KB entry: the old failure is reachable while B is still running
+  // (the global selector prefers done_with_errors — same baseline as ⑬).
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地文件管理')?.click());
+  await sleep(150);
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地知识库')?.click());
+  await sleep(450);
+  const r17OldBaseline = await page.evaluate(() => document.body.innerText.includes('旧失败-21.md'));
+
+  // —— ⑮ second import from the Files row plus button ——————————————
+  // Start B (add files), switch to Files, land the refusal where the notice
+  // cannot render, then add C from a row's plus button.
+  await page.evaluate(() => { const b = [...document.querySelectorAll('button')].find(b => (b.textContent || '').includes('添加') && !b.disabled); if (b) b.click(); });
+  await sleep(300);
+  await page.evaluate(() => { const item = document.querySelector('[data-testid="kb-add-files"]'); if (item) item.click(); });
+  await sleep(500);
+  const r17NamedPolled = await page.waitForFunction(() => window.__KB_CALLS__.some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-r17'), { timeout: 5000 }).then(() => true).catch(() => false);
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地文件管理')?.click());
+  await sleep(300);
+  const r17CallsBeforeLanding = await page.evaluate(() => window.__KB_CALLS__.filter(c => c.cmd === 'kb_index_status').length);
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-r17'] = {
+      jobId:'kb-import-r17',running:false,resumable:false,collectionId:2,
+      done:2,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[{itemId:31,name:'拒绝-17.md',path:'/tmp/拒绝-17.md',error:'Refused to overwrite a complete index with a partial parse: sheet 17'}],
+      failedFiles:[],
+    };
+  });
+  await sleep(1600);
+  // While the receipt is unread, the hold must keep every read named.
+  const r17ReceiptHeld = await page.evaluate((before) => window.__KB_CALLS__
+    .filter(c => c.cmd === 'kb_index_status').slice(before)
+    .every(c => c.args && c.args.jobId), r17CallsBeforeLanding);
+  // Add C from the row's plus button: the modal lists the collections and
+  // add_sources returns a NEW running job — pinImportJob resets the pin
+  // machinery, but the refusal must survive it in the unread store.
+  // C is registered in the named table so the pinned poll keeps reading it
+  // (an unregistered job would fall back to the global selector and the pin
+  // would be dropped as a foreign response — a mock artifact, not the
+  // behavior under test).
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-r17-c'] = {
+      jobId:'kb-import-r17-c',running:true,resumable:false,collectionId:1,
+      done:0,total:1,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[],failedFiles:[],
+    };
+    window.__KB_ADD_SOURCES_STATE__ = { jobId:'kb-import-r17-c', running:true, done:0, total:1 };
+  });
+  await page.evaluate(() => { const b = [...document.querySelectorAll('button[title]')].find(b => (b.getAttribute('title') || '') === '加入知识库'); if (b) b.click(); });
+  await sleep(300);
+  const r17ModalShown = await page.evaluate(() => document.body.innerText.includes('加入知识库') && document.body.innerText.includes('产品资料库'));
+  const r17PlusMarker = await page.evaluate(() => window.__KB_CALLS__.length);
+  await page.evaluate(() => { const b = [...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '产品资料库' && !b.disabled); if (b) b.click(); });
+  await sleep(400);
+  const r17CNamedPolled = await page.waitForFunction(() => window.__KB_CALLS__.some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-r17-c'), { timeout: 5000 }).then(() => true).catch(() => false);
+  // B's refusal reaches the notice even though C now owns the pinned display.
+  const r17RefusalShown = await page.waitForFunction(() => {
+    const notice = document.querySelector('[data-testid="kb-import-skipped-files"]');
+    return !!notice && (notice.innerText || '').includes('拒绝-17.md');
+  }, { timeout: 5000 }).then(() => true).catch(() => false);
+  const r17CRunning = await page.evaluate(() => document.body.innerText.includes('解析中'));
+  // After one visible tick the receipt hands off (cleared on actual display).
+  const r17RefusalCleared = await page.waitForFunction(() => !document.querySelector('[data-testid="kb-import-skipped-files"]'), { timeout: 5000 }).then(() => true).catch(() => false);
+  await sleep(1500);
+  // C keeps the pinned poll: every status read since the plus-button add is
+  // a named C read (the hold window is silent; no args-less global read).
+  const r17CStillPinned = await page.evaluate((marker) => {
+    const calls = window.__KB_CALLS__.slice(marker).filter(c => c.cmd === 'kb_index_status');
+    return calls.length > 0 && calls.every(c => c.args && c.args.jobId === 'kb-import-r17-c');
+  }, r17PlusMarker);
+  // Land C cleanly (a done terminal without refusal reasons): its receipt
+  // cycle runs to hand-back, leaving no pin and no unread receipt, so the
+  // next scenarios start from an idle panel (the add button re-enables).
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-r17-c'] = {
+      jobId:'kb-import-r17-c',running:false,resumable:false,collectionId:1,
+      done:1,total:1,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[],failedFiles:[],
+    };
+  });
+  const r17CHandBack = await page.waitForFunction(() => document.body.innerText.includes('旧失败-21.md'), { timeout: 6000 }).then(() => true).catch(() => false);
+  rec('⑮ 行内+按钮二次导入不得吞掉未读拒绝回执(回执独立于钉住进度,先展示再清除)',
+    r17OldBaseline && r17NamedPolled && r17ReceiptHeld && r17ModalShown && r17CNamedPolled && r17RefusalShown && r17CRunning && r17RefusalCleared && r17CStillPinned && r17CHandBack,
+    JSON.stringify({ r17OldBaseline, r17NamedPolled, r17ReceiptHeld, r17ModalShown, r17CNamedPolled, r17RefusalShown, r17CRunning, r17RefusalCleared, r17CStillPinned, r17CHandBack }));
+
+  // —— ⑮b the add dialog confirms C before any poll has read B terminal ——
+  // Round-36 review P2 (zhuowp @ 01c552ee): ⑮ lets the pinned read observe
+  // B's refusal while the user is away, so the receipt is already in the
+  // unread store when C starts. The harder ordering needs no away time at
+  // all: open the Files row's add dialog while reimport B runs, land B's
+  // refusal just after a running status poll, and confirm C before the next
+  // one-second tick. pinImportJob then replaces the pinned id and NO poll
+  // ever read B terminal — the worker releases B between polls, so
+  // start_index can create C, and the global selector favors running C and
+  // later a newer completion, so before the fix the kept-reason receipt was
+  // lost for good. The fix keeps every started job tracked until its
+  // terminal receipt has been collected: C keeps the progress display and
+  // B's reason still surfaces through the unread notice.
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__ = {
+      'kb-import-r18': {
+        jobId:'kb-import-r18',running:true,resumable:false,collectionId:2,
+        done:1,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+        skippedFiles:[],failedFiles:[],
+      },
+    };
+    window.__KB_ADD_SOURCES_STATE__ = { jobId:'kb-import-r18', running:true, done:0, total:2 };
+    window.__KB_INDEX_STATE__ = {
+      jobId:'kb-import-r18-old-failed',running:false,resumable:false,collectionId:1,phase:'done_with_errors',
+      done:2,total:2,completed:0,skipped:0,failed:2,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      failedFiles:[{itemId:41,name:'旧失败-18.md',path:'/tmp/旧失败-18.md',error:'解析失败'}],
+    };
+  });
+  // Fresh baseline on the KB tab: the old failure is reachable while idle.
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地文件管理')?.click());
+  await sleep(150);
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地知识库')?.click());
+  await sleep(450);
+  const r18OldBaseline = await page.evaluate(() => document.body.innerText.includes('旧失败-18.md'));
+  // Start B (same start sequence as ⑮), then move to Files and open the row's
+  // add dialog while B is still running.
+  await page.evaluate(() => { const b = [...document.querySelectorAll('button')].find(b => (b.textContent || '').includes('添加') && !b.disabled); if (b) b.click(); });
+  await sleep(300);
+  await page.evaluate(() => { const item = document.querySelector('[data-testid="kb-add-files"]'); if (item) item.click(); });
+  await sleep(500);
+  const r18NamedPolled = await page.waitForFunction(() => window.__KB_CALLS__.some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-r18'), { timeout: 5000 }).then(() => true).catch(() => false);
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地文件管理')?.click());
+  await sleep(300);
+  await page.evaluate(() => { const b = [...document.querySelectorAll('button[title]')].find(b => (b.getAttribute('title') || '') === '加入知识库'); if (b) b.click(); });
+  await sleep(300);
+  const r18ModalShown = await page.evaluate(() => document.body.innerText.includes('加入知识库') && document.body.innerText.includes('产品资料库'));
+  // One atomic evaluate: B lands the refusal between polls AND the user
+  // confirms C in the still-open dialog. Timers cannot interleave with a
+  // single evaluate task, so C is pinned before the next one-second tick —
+  // the poll never observes B terminal while it is the pinned job.
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-r18'] = {
+      jobId:'kb-import-r18',running:false,resumable:false,collectionId:2,
+      done:2,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[{itemId:42,name:'拒绝-18.md',path:'/tmp/拒绝-18.md',error:'Refused to overwrite a complete index with a partial parse: sheet 18'}],
+      failedFiles:[],
+    };
+    window.__KB_NAMED_INDEX_STATES__['kb-import-r18-c'] = {
+      jobId:'kb-import-r18-c',running:true,resumable:false,collectionId:1,
+      done:0,total:1,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[],failedFiles:[],
+    };
+    window.__KB_ADD_SOURCES_STATE__ = { jobId:'kb-import-r18-c', running:true, done:0, total:1 };
+    const b = [...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '产品资料库' && !b.disabled);
+    if (b) b.click();
+  });
+  const r18ConfirmMarker = await page.evaluate(() => window.__KB_CALLS__.length);
+  const r18CNamedPolled = await page.waitForFunction(() => window.__KB_CALLS__.some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-r18-c'), { timeout: 5000 }).then(() => true).catch(() => false);
+  // B's refusal is collected by the continued tracking sweep: the notice
+  // surfaces the kept-reason while C owns the pinned progress display.
+  const r18RefusalShown = await page.waitForFunction(() => {
+    const notice = document.querySelector('[data-testid="kb-import-skipped-files"]');
+    return !!notice && (notice.innerText || '').includes('拒绝-18.md');
+  }, { timeout: 5000 }).then(() => true).catch(() => false);
+  const r18CProgress = await page.evaluate(() => document.body.innerText.includes('解析中') && document.body.innerText.includes('0/1'));
+  // The mechanism assertion: after the handoff the poll must have read B by
+  // ID (the sweep) — before the fix no poll ever read B terminal, so the
+  // refusal could not be collected. (The confirm's sub switch fires one
+  // legitimate args-less global read through loadColls: at that instant no
+  // receipt is owed yet, and the real selector answers with running C, so
+  // an every-read-named window would be over-strict here.)
+  const r18BSweptNamed = await page.evaluate((marker) => window.__KB_CALLS__
+    .slice(marker).some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-r18'), r18ConfirmMarker);
+  // After one visible tick the receipt hands off; C keeps the pinned poll.
+  const r18RefusalCleared = await page.waitForFunction(() => !document.querySelector('[data-testid="kb-import-skipped-files"]'), { timeout: 5000 }).then(() => true).catch(() => false);
+  // Land C cleanly: its receipt cycle runs to hand-back, resurfacing the old
+  // failure panel and leaving the panel idle for ⑯.
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-r18-c'] = {
+      jobId:'kb-import-r18-c',running:false,resumable:false,collectionId:1,
+      done:1,total:1,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[],failedFiles:[],
+    };
+  });
+  const r18CHandBack = await page.waitForFunction(() => document.body.innerText.includes('旧失败-18.md'), { timeout: 6000 }).then(() => true).catch(() => false);
+  rec('⑮b 两拍间隙交接:对话框在 B 终态被读取前确认 C(继续追踪回收 B 的拒绝原因,C 进度不被顶掉)',
+    r18OldBaseline && r18NamedPolled && r18ModalShown && r18CNamedPolled && r18RefusalShown && r18CProgress && r18BSweptNamed && r18RefusalCleared && r18CHandBack,
+    JSON.stringify({ r18OldBaseline, r18NamedPolled, r18ModalShown, r18CNamedPolled, r18RefusalShown, r18CProgress, r18BSweptNamed, r18RefusalCleared, r18CHandBack }));
+  // Cleanup: drop the ⑮b mocks and restore the ⑯ baseline (old failed job
+  // 旧失败-21) so the following cases run unchanged.
+  await page.evaluate(() => {
+    delete window.__KB_NAMED_INDEX_STATES__['kb-import-r18'];
+    delete window.__KB_NAMED_INDEX_STATES__['kb-import-r18-c'];
+    delete window.__KB_ADD_SOURCES_STATE__;
+    window.__KB_INDEX_STATE__ = {
+      jobId:'kb-import-r17-old-failed',running:false,resumable:false,collectionId:1,phase:'done_with_errors',
+      done:2,total:2,completed:0,skipped:0,failed:2,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      failedFiles:[{itemId:21,name:'旧失败-21.md',path:'/tmp/旧失败-21.md',error:'解析失败'}],
+    };
+  });
+
+  // —— ⑯ full main navigation away (unmount) and back ————————————
+  // Restart B and leave the Knowledge view entirely while it runs: the poll
+  // and the component state die; only the module store survives. The refusal
+  // lands unobserved, and on return the receipt must display before the
+  // global selector resurfaces the older failed job.
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-r17'] = {
+      jobId:'kb-import-r17',running:true,resumable:false,collectionId:2,
+      done:2,total:3,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[],failedFiles:[],
+    };
+    window.__KB_ADD_SOURCES_STATE__ = { jobId:'kb-import-r17', running:true, done:2, total:3 };
+  });
+  const r17NavMarker = await page.evaluate(() => window.__KB_CALLS__.length);
+  await page.evaluate(() => { const b = [...document.querySelectorAll('button')].find(b => (b.textContent || '').includes('添加') && !b.disabled); if (b) b.click(); });
+  await sleep(300);
+  await page.evaluate(() => { const item = document.querySelector('[data-testid="kb-add-files"]'); if (item) item.click(); });
+  await sleep(500);
+  const r17AwayNamedPolled = await page.waitForFunction((marker) => window.__KB_CALLS__.slice(marker)
+    .some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-r17'), { timeout: 5000 }, r17NavMarker).then(() => true).catch(() => false);
+  await page.evaluate(() => document.querySelector('[data-nav="outputs"]')?.click());
+  await sleep(1200);
+  const r17AwayUnmounted = await page.evaluate(() => document.querySelector('[data-testid="app-root"]')?.getAttribute('data-current-view') === 'outputs');
+  const r17AwayCallsBefore = await page.evaluate(() => window.__KB_CALLS__.filter(c => c.cmd === 'kb_index_status').length);
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-r17'] = {
+      jobId:'kb-import-r17',running:false,resumable:false,collectionId:2,
+      done:3,total:3,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[{itemId:32,name:'拒绝-17b.md',path:'/tmp/拒绝-17b.md',error:'Refused to overwrite a complete index with a partial parse: sheet 18'}],
+      failedFiles:[],
+    };
+  });
+  await sleep(2600);
+  // While away, every status read stays named (the re-pinned mount holds the
+  // receipt; no args-less global read may consume it).
+  const r17AwayAllNamed = await page.evaluate((before) => window.__KB_CALLS__
+    .filter(c => c.cmd === 'kb_index_status').slice(before)
+    .every(c => c.args && c.args.jobId), r17AwayCallsBefore);
+  await page.evaluate(() => document.querySelector('[data-nav="knowledge"]')?.click());
+  const r17AwayRefusalShown = await page.waitForFunction(() => {
+    const notice = document.querySelector('[data-testid="kb-import-skipped-files"]');
+    return !!notice && (notice.innerText || '').includes('拒绝-17b.md');
+  }, { timeout: 5000 }).then(() => true).catch(() => false);
+  const r17AwayOldBack = await page.waitForFunction(() => document.body.innerText.includes('旧失败-21.md'), { timeout: 5000 }).then(() => true).catch(() => false);
+  rec('⑯ 整页导航离开再返回不得吞掉拒绝回执(卸载后按最后任务号补读回执,回库先见原因再交还)',
+    r17AwayNamedPolled && r17AwayUnmounted && r17AwayAllNamed && r17AwayRefusalShown && r17AwayOldBack,
+    JSON.stringify({ r17AwayNamedPolled, r17AwayUnmounted, r17AwayAllNamed, r17AwayRefusalShown, r17AwayOldBack }));
+
+  // —— ⑰ delayed global refresh cannot override an unread receipt ——————
+  // Start B again, park an in-flight loadColls on the embed gate, land the
+  // refusal mid-flight, then release: the delayed global read-back must be
+  // skipped (ownership re-checked at apply time), the receipt must survive
+  // until its visible tick, and the hand-back afterwards restores A.
+  // ⑯'s round trip remounted the view, so no collection is focused and the
+  // collection-scoped add button is gone — focus one again first.
+  await page.evaluate(() => {
+    const cards = [...document.querySelectorAll('div')].filter(d => typeof d.className === 'string' && d.className.includes('cursor-pointer') && (d.textContent || '').includes('产品资料库'));
+    if (cards.length) cards[0].click();
+  });
+  await sleep(600);
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-r17'] = {
+      jobId:'kb-import-r17',running:true,resumable:false,collectionId:2,
+      done:3,total:4,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[],failedFiles:[],
+    };
+    window.__KB_ADD_SOURCES_STATE__ = { jobId:'kb-import-r17', running:true, done:3, total:4 };
+    window.__KB_DEFER_EMBED_INFO__ = true;
+  });
+  const r17GateMarker = await page.evaluate(() => window.__KB_CALLS__.length);
+  await page.evaluate(() => { const b = [...document.querySelectorAll('button')].find(b => (b.textContent || '').includes('添加') && !b.disabled); if (b) b.click(); });
+  await sleep(300);
+  await page.evaluate(() => { const item = document.querySelector('[data-testid="kb-add-files"]'); if (item) item.click(); });
+  await sleep(500);
+  // The restarted import must be pinned and polled before the parking steps.
+  const r17GateNamedPolled = await page.waitForFunction((marker) => window.__KB_CALLS__.slice(marker)
+    .some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-r17'), { timeout: 5000 }, r17GateMarker).then(() => true).catch(() => false);
+  // Park loadColls via a Files→KB sub switch (the effect fires loadColls on
+  // both switches; each parks at the gated embed read).
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地文件管理')?.click());
+  await sleep(300);
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地知识库')?.click());
+  await sleep(400);
+  const r17LoadCollsParked = await page.evaluate(() => (window.__KB_EMBED_RESOLVERS__ || []).length > 0);
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-r17'] = {
+      jobId:'kb-import-r17',running:false,resumable:false,collectionId:2,
+      done:4,total:4,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[{itemId:33,name:'拒绝-17c.md',path:'/tmp/拒绝-17c.md',error:'Refused to overwrite a complete index with a partial parse: sheet 19'}],
+      failedFiles:[],
+    };
+  });
+  const r17GateRefusalShown = await page.waitForFunction(() => {
+    const notice = document.querySelector('[data-testid="kb-import-skipped-files"]');
+    return !!notice && (notice.innerText || '').includes('拒绝-17c.md');
+  }, { timeout: 5000 }).then(() => true).catch(() => false);
+  // Release the gate: every parked loadColls resumes into the ownership
+  // check (the pre-flip closures captured receiptPending=false — only the
+  // application-time ownership re-check may keep them from applying the
+  // stale global status).
+  const r17ArgsLessBefore = await page.evaluate(() => window.__KB_CALLS__
+    .filter(c => c.cmd === 'kb_index_status' && !(c.args && c.args.jobId)).length);
+  await page.evaluate(() => {
+    const resolvers = window.__KB_EMBED_RESOLVERS__ || [];
+    resolvers.forEach(resolve => resolve({ enabled: true, baseUrl: 'local(fastembed)', model: 'bge-m3' }));
+    window.__KB_EMBED_RESOLVERS__ = [];
+  });
+  await sleep(600);
+  // Within the release window no args-less (global) status read may fire:
+  // a stale pre-flip loadColls applying its captured false would fetch the
+  // global state immediately and, before the fix, replace the displayed
+  // receipt with the older failed job. The hand-back's own global read
+  // lands ~1s after the terminal tick — outside this window.
+  const r17NoStaleApply = await page.evaluate((before) => {
+    const argsLess = window.__KB_CALLS__
+      .filter(c => c.cmd === 'kb_index_status' && !(c.args && c.args.jobId)).length;
+    return argsLess === before && !!document.querySelector('[data-testid="kb-import-skipped-files"]');
+  }, r17ArgsLessBefore);
+  const r17OldBackAgain = await page.waitForFunction(() => document.body.innerText.includes('旧失败-21.md'), { timeout: 6000 }).then(() => true).catch(() => false);
+  rec('⑰ 迟到的全局刷新不得覆盖未读回执(在途 loadColls 落点复查归属,回执展示到可见一拍)',
+    r17GateNamedPolled && r17LoadCollsParked && r17GateRefusalShown && r17NoStaleApply && r17OldBackAgain,
+    JSON.stringify({ r17GateNamedPolled, r17LoadCollsParked, r17GateRefusalShown, r17NoStaleApply, r17OldBackAgain, tail: await page.evaluate(() => window.__KB_CALLS__.slice(-12).map(c => ({ cmd: c.cmd, jobId: c.args && c.args.jobId }))) }));
+
+  // Cleanup: remove the round-17 mocks so later cases are unaffected; the
+  // parked loadColls from the embed gate never resumes and stays silent.
+  await page.evaluate(() => {
+    delete window.__KB_NAMED_INDEX_STATES__;
+    delete window.__KB_ADD_SOURCES_STATE__;
+    delete window.__KB_DEFER_EMBED_INFO__;
+    delete window.__KB_EMBED_RESOLVERS__;
+    window.__KB_INDEX_STATE__ = { running: false, done: 2, total: 2, failed: 0, jobId: 'kb-race', collectionId: 1 };
+  });
+
+  // —— ⑱ opening a collection right after returning must not throw ——
+  // Round-36 review P2 (zhuowp @ 01c552ee): with an unread refusal receipt,
+  // the remount restores the pin (kbLastStartedJobId) while idx is still
+  // null, and the mount-time global read is skipped by the ownership check —
+  // the pin alone makes indexing true, so the focused-collection add button
+  // dereferenced idx.done/idx.total during render and the whole view threw
+  // (ViewErrorBoundary fallback) when a collection was opened before the
+  // first poll tick could land any progress. Regression shape: let the
+  // refusal arrive on Files, navigate away (unmount), return, and open a
+  // cached collection BEFORE the first tick: the click must not throw, the
+  // button shows a pending label until progress exists, and the usual
+  // hand-back follows.
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__ = {
+      'kb-import-r19': {
+        jobId:'kb-import-r19',running:true,resumable:false,collectionId:2,
+        done:1,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+        skippedFiles:[],failedFiles:[],
+      },
+    };
+    window.__KB_ADD_SOURCES_STATE__ = { jobId:'kb-import-r19', running:true, done:0, total:2 };
+    window.__KB_INDEX_STATE__ = {
+      jobId:'kb-import-r19-old-failed',running:false,resumable:false,collectionId:1,phase:'done_with_errors',
+      done:2,total:2,completed:0,skipped:0,failed:2,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      failedFiles:[{itemId:51,name:'旧失败-19.md',path:'/tmp/旧失败-19.md',error:'解析失败'}],
+    };
+  });
+  await page.evaluate(() => { const b = [...document.querySelectorAll('button')].find(b => (b.textContent || '').includes('添加') && !b.disabled); if (b) b.click(); });
+  await sleep(300);
+  await page.evaluate(() => { const item = document.querySelector('[data-testid="kb-add-files"]'); if (item) item.click(); });
+  await sleep(500);
+  const r19NamedPolled = await page.waitForFunction(() => window.__KB_CALLS__.some(c => c.cmd === 'kb_index_status' && c.args && c.args.jobId === 'kb-import-r19'), { timeout: 5000 }).then(() => true).catch(() => false);
+  // Leave for Files so the refusal lands where the notice cannot render.
+  await page.evaluate(() => [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').trim() === '本地文件管理')?.click());
+  await sleep(1300);
+  const r19CallsBeforeLanding = await page.evaluate(() => window.__KB_CALLS__.filter(c => c.cmd === 'kb_index_status').length);
+  await page.evaluate(() => {
+    window.__KB_NAMED_INDEX_STATES__['kb-import-r19'] = {
+      jobId:'kb-import-r19',running:false,resumable:false,collectionId:2,
+      done:2,total:2,failed:0,currentPath:null,currentChunksDone:0,currentChunksTotal:0,
+      skippedFiles:[{itemId:52,name:'拒绝-19.md',path:'/tmp/拒绝-19.md',error:'Refused to overwrite a complete index with a partial parse: sheet 19'}],
+      failedFiles:[],
+    };
+  });
+  await sleep(1600);
+  const r19ReceiptHeld = await page.evaluate((before) => window.__KB_CALLS__
+    .filter(c => c.cmd === 'kb_index_status').slice(before)
+    .every(c => c.args && c.args.jobId), r19CallsBeforeLanding);
+  // Navigate away (unmount) and come back with the unread receipt.
+  await page.evaluate(() => document.querySelector('[data-nav="outputs"]')?.click());
+  await sleep(1200);
+  const r19AwayUnmounted = await page.evaluate(() => document.querySelector('[data-testid="app-root"]')?.getAttribute('data-current-view') === 'outputs');
+  const r19ErrsBefore = errs.length;
+  await page.evaluate(() => document.querySelector('[data-nav="knowledge"]')?.click());
+  // Open a collection BEFORE the first poll tick can land any progress: the
+  // card is clicked the moment it renders (cached collections are clickable).
+  const r19CardClicked = await page.waitForFunction(() => {
+    const card = [...document.querySelectorAll('div[role="button"]')].find(d => (d.textContent || '').includes('产品资料库'));
+    if (card) { card.click(); return true; }
+    return false;
+  }, { polling: 50, timeout: 4000 }).then(() => true).catch(() => false);
+  await sleep(300);
+  const r19NoThrow = errs.length === r19ErrsBefore;
+  // With no progress fetched yet the button shows the pending label only
+  // (before the fix this render threw instead).
+  const r19PendingLabel = await page.evaluate(() => [...document.querySelectorAll('button')]
+    .some(b => (b.textContent || '').trim() === '解析中' && b.disabled));
+  const r19StillInKb = await page.evaluate(() => document.querySelector('[data-testid="app-root"]')?.getAttribute('data-current-view') === 'knowledge');
+  // The refusal notice still surfaces on return, and the usual hand-back to
+  // the old failure follows (the flow recovers after the safe click).
+  const r19RefusalShown = await page.waitForFunction(() => {
+    const notice = document.querySelector('[data-testid="kb-import-skipped-files"]');
+    return !!notice && (notice.innerText || '').includes('拒绝-19.md');
+  }, { timeout: 5000 }).then(() => true).catch(() => false);
+  const r19OldBack = await page.waitForFunction(() => document.body.innerText.includes('旧失败-19.md'), { timeout: 6000 }).then(() => true).catch(() => false);
+  rec('⑱ 带未读回执返回后立即打开知识集不得抛错(按钮先显示等待文案,首拍后照常交还)',
+    r19NamedPolled && r19ReceiptHeld && r19AwayUnmounted && r19CardClicked && r19NoThrow && r19PendingLabel && r19StillInKb && r19RefusalShown && r19OldBack,
+    JSON.stringify({ r19NamedPolled, r19ReceiptHeld, r19AwayUnmounted, r19CardClicked, r19NoThrow, r19PendingLabel, r19StillInKb, r19RefusalShown, r19OldBack, errsTail: errs.slice(-3) }));
+  // Cleanup: remove the round-36 mocks so later cases are unaffected.
+  await page.evaluate(() => {
+    delete window.__KB_NAMED_INDEX_STATES__;
+    delete window.__KB_ADD_SOURCES_STATE__;
+    window.__KB_INDEX_STATE__ = { running: false, done: 2, total: 2, failed: 0, jobId: 'kb-race', collectionId: 1 };
+  });
 
   const localRowsBeforeDelete = await page.$$eval('[data-testid="kb-remove-document"]', buttons => buttons.length);
   await page.evaluate(() => { window.__KB_DEFER_REMOVE_DOCUMENT__ = true; });

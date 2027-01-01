@@ -26,6 +26,7 @@ use super::now;
 
 const FAILED_FILES_PREVIEW_LIMIT: usize = 20;
 const FAILED_FILES_PAGE_MAX: usize = 50;
+const SKIPPED_FILES_PREVIEW_LIMIT: usize = 20;
 
 #[derive(Debug, Clone)]
 pub(super) struct ImportItem {
@@ -87,7 +88,145 @@ pub struct ImportJobState {
     /// the column existed (pre-v5 stores).
     #[serde(default)]
     pub skipped_by_excluder: u64,
+    /// Disambiguated labels of currently partial local documents, read from
+    /// `documents` (never job item history). Scope is all current local
+    /// `parsed` documents with non-empty `parse_warnings`, so `state(None)`,
+    /// `state(Some(id))` and `latest_state()` agree. Labels are bare filenames
+    /// when unique among partial documents, otherwise parent-qualified names
+    /// (falling back to full path if parent names also collide, and prefixing
+    /// the collection name when the same path is partial in several
+    /// collections).
+    #[serde(default)]
+    pub partial_warnings: Vec<String>,
+    /// Number of further partial documents not listed in `partial_warnings`.
+    #[serde(default)]
+    pub partial_warnings_more: usize,
+    /// Import items that finished as `skipped` WITH a recorded reason,
+    /// preview-limited like `failed_files` (see `skipped_files_more`). The
+    /// two writers are (a) a reimport whose content is empty/unparseable and
+    /// (b) the refused partial-over-complete replacement (round-1061 review
+    /// P2): the refusal keeps the previous complete index and its chunks
+    /// intact, so without this list the job silently finished `done` with
+    /// zero failures and empty `partial_warnings` while search kept serving
+    /// the old contents. Preview cap mirrors `failed_files`: skipped items
+    /// are rare, so no dedicated pagination endpoint — the honest tail count
+    /// discloses truncation instead.
+    #[serde(default)]
+    pub skipped_files: Vec<FailedImportFile>,
+    /// Number of further skipped-with-reason items not listed in
+    /// `skipped_files`.
+    #[serde(default)]
+    pub skipped_files_more: usize,
     pub failed_files: Vec<FailedImportFile>,
+}
+
+const PARTIAL_WARNINGS_KEEP: usize = 5;
+
+/// A document row is identified by `(collection_id, path)` (see the
+/// `documents` UNIQUE constraint), so the same file can legitimately be
+/// indexed by several collections; a path-only key here would collapse
+/// distinct collections' partial warnings into one entry.
+fn load_partial_warnings(c: &Connection) -> rusqlite::Result<(Vec<String>, usize)> {
+    let mut stmt = c.prepare(
+        "SELECT d.path,d.name,d.collection_id,COALESCE(cn.name,'') FROM documents d \
+         LEFT JOIN collections cn ON cn.id=d.collection_id \
+         WHERE d.parse_status='parsed' AND d.parse_warnings<>'' AND d.parse_warnings<>'[]' \
+         ORDER BY d.path,d.collection_id",
+    )?;
+    let mapped = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut seen_docs = std::collections::HashSet::new();
+    let mut rows: Vec<(String, String, i64, String)> = Vec::new();
+    for row in mapped {
+        let row = row?;
+        // `documents` enforces UNIQUE(collection_id, path); keep the explicit
+        // guard so databases created before that constraint still dedupe to
+        // one entry per document.
+        if seen_docs.insert((row.2, row.0.clone())) {
+            rows.push(row);
+        }
+    }
+    if rows.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
+    let mut name_counts = std::collections::HashMap::<String, usize>::new();
+    for (_, name, _, _) in &rows {
+        *name_counts.entry(name.clone()).or_insert(0) += 1;
+    }
+    let mut labels: Vec<String> = rows
+        .iter()
+        .map(|(path, name, _, _)| {
+            if name_counts.get(name).copied().unwrap_or(1) == 1 {
+                name.clone()
+            } else {
+                let parent = std::path::Path::new(path)
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().into_owned());
+                match parent {
+                    Some(parent) if !parent.is_empty() => std::path::PathBuf::from(parent)
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned(),
+                    _ => path.clone(),
+                }
+            }
+        })
+        .collect();
+
+    let mut label_counts = std::collections::HashMap::<String, usize>::new();
+    for label in &labels {
+        *label_counts.entry(label.clone()).or_insert(0) += 1;
+    }
+    let colliding: Vec<usize> = labels
+        .iter()
+        .enumerate()
+        .filter(|(_, label)| label_counts.get(*label).copied().unwrap_or(1) > 1)
+        .map(|(index, _)| index)
+        .collect();
+    for index in colliding {
+        labels[index] = rows[index].0.clone();
+    }
+
+    // After the full-path fallback an identical label can only mean the same
+    // path indexed by different collections; prefix each with its collection
+    // name (plus the numeric id when collection names also collide) so every
+    // partial document stays visible and distinguishable.
+    let mut path_counts = std::collections::HashMap::<String, usize>::new();
+    for (path, _, _, _) in &rows {
+        *path_counts.entry(path.clone()).or_insert(0) += 1;
+    }
+    let mut coll_name_counts = std::collections::HashMap::<String, usize>::new();
+    for (path, _, _, coll) in &rows {
+        if !coll.is_empty() && path_counts.get(path).copied().unwrap_or(1) > 1 {
+            *coll_name_counts.entry(coll.clone()).or_insert(0) += 1;
+        }
+    }
+    for index in 0..labels.len() {
+        if path_counts.get(&rows[index].0).copied().unwrap_or(1) > 1 {
+            let (_, _, coll_id, coll) = &rows[index];
+            let coll_name = if coll.is_empty() {
+                format!("collection {}", coll_id)
+            } else if coll_name_counts.get(coll).copied().unwrap_or(1) > 1 {
+                format!("{}#{}", coll, coll_id)
+            } else {
+                coll.clone()
+            };
+            labels[index] = format!("{}/{}", coll_name, labels[index]);
+        }
+    }
+
+    let total = labels.len();
+    let more = total.saturating_sub(PARTIAL_WARNINGS_KEEP);
+    labels.truncate(PARTIAL_WARNINGS_KEEP);
+    Ok((labels, more))
 }
 
 #[derive(Clone)]
@@ -615,9 +754,36 @@ impl ImportJobStore {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Skipped items always carry a reason from their two writers, but the
+        // `COALESCE(error,'')<>''` guard keeps the mapping total: an item a
+        // future writer skips without a reason stays invisible here rather
+        // than surfacing as an empty row. The tail count is a real COUNT, not
+        // a limit+1 probe, so truncation stays honest past one extra row.
+        let skipped_total: i64 = c.query_row(
+            "SELECT COUNT(*) FROM knowledge_import_items \
+             WHERE job_id=?1 AND state='skipped' AND COALESCE(error,'')<>''",
+            params![id],
+            |r| r.get(0),
+        )?;
+        let mut skipped_stmt = c.prepare(
+            "SELECT id,name,path,COALESCE(error,'') FROM knowledge_import_items \
+             WHERE job_id=?1 AND state='skipped' AND COALESCE(error,'')<>'' ORDER BY id LIMIT ?2",
+        )?;
+        let skipped_files: Vec<FailedImportFile> = skipped_stmt
+            .query_map(params![id, SKIPPED_FILES_PREVIEW_LIMIT as i64], |r| {
+                Ok(FailedImportFile {
+                    item_id: r.get(0)?,
+                    name: r.get(1)?,
+                    path: r.get(2)?,
+                    error: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let skipped_files_more = (skipped_total as usize).saturating_sub(skipped_files.len());
         let (current_path, current_chunks_done, current_chunks_total) = current
             .map(|(path, done, total)| (Some(path), done as u64, total as u64))
             .unwrap_or((None, 0, 0));
+        let (partial_warnings, partial_warnings_more) = load_partial_warnings(&c)?;
         let skipped_by_excluder: i64 = c.query_row(
             "SELECT COALESCE(skipped_by_excluder,0) FROM knowledge_import_jobs WHERE id=?1",
             params![id],
@@ -637,6 +803,10 @@ impl ImportJobStore {
             current_chunks_total,
             updated_at,
             skipped_by_excluder: skipped_by_excluder.max(0) as u64,
+            partial_warnings,
+            partial_warnings_more,
+            skipped_files,
+            skipped_files_more,
             failed_files,
         }))
     }
@@ -1124,5 +1294,78 @@ mod tests {
         let cancelled = jobs.state(&job_id).unwrap();
         assert!(cancelled.cancelled);
         assert_eq!(cancelled.skipped_by_excluder, 4321);
+    }
+
+    /// Round-1061 review P2: skipped items with a recorded reason surface in
+    /// the job state — the refused partial-over-complete replacement used to
+    /// finish as an invisible clean `done` (zero failures, empty
+    /// `partial_warnings`) while search kept serving the preserved previous
+    /// index. The mapping stays total: a skip WITHOUT a reason does not
+    /// surface as an empty row, and the preview truncates with an honest
+    /// tail count.
+    #[test]
+    fn skipped_files_surface_their_reason_in_the_job_state() {
+        let (jobs, _l1, collection_id) = setup();
+        let roots = vec![PathBuf::from("/tmp")];
+        let job_id = jobs.create(collection_id, &roots).unwrap();
+        {
+            let c = jobs.conn.lock();
+            for index in 0..(SKIPPED_FILES_PREVIEW_LIMIT + 2) {
+                c.execute(
+                    "INSERT INTO knowledge_import_items(job_id,path,name,state,error,total_chunks,completed_chunks,updated_at) \
+                     VALUES(?1,?2,?3,'skipped',?4,0,0,?5)",
+                    params![
+                        job_id,
+                        format!("/tmp/skipped-{index}.md"),
+                        format!("skipped-{index}.md"),
+                        format!(
+                            "Refused to overwrite a complete index with a partial parse: sheet {index}"
+                        ),
+                        now(),
+                    ],
+                )
+                .unwrap();
+            }
+            // A skip without a recorded reason (a legacy/future writer) must
+            // not surface as an empty-reason row.
+            c.execute(
+                "INSERT INTO knowledge_import_items(job_id,path,name,state,error,total_chunks,completed_chunks,updated_at) \
+                 VALUES(?1,'/tmp/quiet.md','quiet.md','skipped',NULL,0,0,?2)",
+                params![job_id, now()],
+            )
+            .unwrap();
+        }
+        let state = jobs.state(&job_id).unwrap();
+        assert_eq!(
+            state.skipped_files.len(),
+            SKIPPED_FILES_PREVIEW_LIMIT,
+            "the preview caps at the limit"
+        );
+        assert_eq!(
+            state.skipped_files_more, 2,
+            "the tail count discloses the truncated rows (the reason-less skip is not counted)"
+        );
+        assert_eq!(state.skipped_files[0].name, "skipped-0.md");
+        assert!(
+            state.skipped_files[0]
+                .error
+                .contains("Refused to overwrite a complete index"),
+            "the refusal reason rides the state, got {:?}",
+            state.skipped_files[0].error
+        );
+        // The plain tally still counts every skipped row, reason or not.
+        assert_eq!(state.done, (SKIPPED_FILES_PREVIEW_LIMIT + 3) as u64);
+        // Wire shape: camelCase names the GUI reads, no snake_case leakage.
+        let wire = serde_json::to_value(&state).unwrap();
+        assert!(wire.get("skippedFiles").is_some());
+        assert!(wire.get("skippedFilesMore").is_some());
+        assert!(wire.get("skipped_files").is_none());
+        // A clean job keeps both fields present-but-empty on the wire.
+        let other = jobs
+            .create(collection_id, &[PathBuf::from("/tmp")])
+            .unwrap();
+        let clean = jobs.state(&other).unwrap();
+        assert!(clean.skipped_files.is_empty());
+        assert_eq!(clean.skipped_files_more, 0);
     }
 }
