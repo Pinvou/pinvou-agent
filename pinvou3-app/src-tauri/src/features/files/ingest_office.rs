@@ -235,8 +235,9 @@ fn spreadsheet_ingest_result(
                     }
                     (
                         Some(body),
-                        // 回退产物只是首个工作表的导出，未必含全部工作表——
-                        // 正文里的注记不足以让附件消费者撤下「完整内容」宣称。
+                        // The fallback output is only a first-worksheet export and may not
+                        // include every sheet — the notes in the body are not enough for
+                        // attachment consumers to withdraw the "complete content" claim.
                         Some(
                             "表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into(),
                         ),
