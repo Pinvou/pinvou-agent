@@ -230,6 +230,40 @@ class BoundedCapturePins(unittest.TestCase):
         self.assertIsNone(getattr(result, "capture_reason", None),
                           "capture_reason must be None without a trip")
 
+    def test_output_exactly_at_the_cap_round_trips_intact(self):
+        # Boundary pin (r8 verdict P3: the missing exactly-at-cap leg — the
+        # file pinned cap+1 trips and 1 KiB passes, so a `>` -> `>=` mutant
+        # in the drain loop's `len(chunks) + len(chunk) > capture_cap`
+        # stayed green). Exactly MAX_CHILD_CAPTURE_BYTES bytes is the
+        # largest honest payload: every chunk boundary sums to == cap, the
+        # strict `>` never trips, and the run must round-trip byte-exact
+        # with exit 0 and no capture note. Under the `>=` mutant the chunk
+        # that completes the cap trips the ceiling and this leg goes RED
+        # (capture_exceeded True, forced nonzero returncode, truncated
+        # stream), so the boundary is pinned from both sides together with
+        # the cap+1 leg above.
+        cap = getattr(sandbox, "MAX_CHILD_CAPTURE_BYTES", 8 * 1024 * 1024)
+        self.assertEqual(cap, 8 * 1024 * 1024)
+        code = ("import sys\n"
+                "sys.stdout.write('X' * %d)\n"
+                "sys.stdout.flush()\n" % cap)
+        result = sandbox.run_isolated([sys.executable, "-c", code],
+                                      capture_output=True, text=True,
+                                      timeout=30)
+        self.assertIs(
+            getattr(result, "capture_exceeded", True), False,
+            "exactly-at-cap output must not trip the capture ceiling "
+            "(mutant `>=` in the drain loop RED: the exactly-cap run is "
+            "rejected as over-cap)")
+        self.assertEqual(result.returncode, 0,
+                         "exactly-at-cap output must not fail the child")
+        self.assertEqual(result.stdout, "X" * cap,
+                         "exactly-at-cap output must round-trip byte-exact")
+        self.assertNotIn(CAP_REASON, result.stderr,
+                         "an exactly-at-cap run must carry no capture note")
+        self.assertIsNone(getattr(result, "capture_reason", None),
+                          "capture_reason must be None without a trip")
+
     def test_bounded_run_timeout_raises_timeoutexpired(self):
         # Contract pin: the wall-clock timeout keeps its existing
         # TimeoutExpired semantics through the capped runner (the verdict
