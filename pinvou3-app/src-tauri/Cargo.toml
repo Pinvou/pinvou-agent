@@ -221,7 +221,7 @@ walkdir = "2"
 # 消费方（ingest_office.rs）只用 DataType::is_empty() + Display（不 match Data::）,
 # Error 单元格 is_empty()==false 且 Display 原样输出错误串,行为等价,无需补臂。
 # 残留的 quick-xml 0.41 仅来自 wayland-scanner/xcb 的 Linux 构建链（`cargo tree -i quick-xml`）。
-calamine = "0.40"
+calamine = "0.41"
 # XLSX structure preservation: inspect OOXML cell styles, formulas, and merged
 # ranges that calamine's value-only Range intentionally does not expose.
 quick-xml = "0.42"
