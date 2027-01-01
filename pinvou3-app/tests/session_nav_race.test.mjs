@@ -139,6 +139,15 @@ function loadSessionsFeature(overrides, options) {
       isScheduledRunSession(id) { return String(id || '').indexOf('sched-') === 0; },
       turnUsageDirty: {},
     };
+    // Minimal routing shell of the shared onSessionEvent: listeners such as
+    // chat:transient_error wrap their recording body in it, so the Proxy
+    // no-op fallback would silently swallow the callback. Foreground runs
+    // inline; background routes through the stub runSyncOnSession above.
+    chatDefaults.onSessionEvent = function (e, fn) {
+      const sid = e && e.payload && e.payload.session_id;
+      if (sid && sid !== state.activeSessionId) { chatDefaults.runSyncOnSession(sid, fn); return; }
+      fn();
+    };
     const chatContext = new Proxy(chatDefaults, {
       get(target, prop) { if (prop in target) return target[prop]; return function () {}; },
     });
@@ -578,7 +587,10 @@ test('desktop fetch-wins switch-back clears an orphan activeTurnTimelineId befor
   // start — a post-switch-back foreground transient_error was recorded under
   // an orphan id the timeline cannot resolve. The switch must clear the id
   // when the committed fetched timeline does not carry it, so the consult
-  // falls to the fetched open start.
+  // falls to the fetched open start. End-to-end like the web twin: the
+  // receipt is driven through the real chat-events listener, whose
+  // transient_error body records via the shared latestOpenTimelineStart over
+  // the committed state — no locally mirrored selection.
   const t0 = Date.now() - 60_000;
   const uiId = 'ui_switch_target_1_0';
   const localTurnTimeline = [
@@ -588,7 +600,7 @@ test('desktop fetch-wins switch-back clears an orphan activeTurnTimelineId befor
     state: 'waiting', operation_id: 'orphan-consult', attempt: 1, max_attempts: 5,
     next_retry_at_ms: t0 + 120_000,
   };
-  const rt = loadSessionsFeature({});
+  const rt = loadSessionsFeature({}, { chatEvents: true });
   rt.state.activeSessionId = 'other';
   rt.sessionStates['switch-target'] = {
     loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
@@ -610,20 +622,13 @@ test('desktop fetch-wins switch-back clears an orphan activeTurnTimelineId befor
   assert.equal(rt.state.turnTimeline[0].turn_id, 'turn_be_switch');
   assert.equal(rt.state.activeTurnTimelineId, null,
     'a fetched timeline that lacks the restored id must clear it before any recovery consult');
-  // chat-events passes latestOpenTimelineStart() over the committed state —
-  // the sessions harness does not mount that cluster, so mirror its exact
-  // selection (latest user_start without an assistant_done) here.
-  const events = rt.state.turnTimeline;
-  const completed = Object.create(null);
-  events.forEach(event => { if (event && event.event === 'assistant_done') completed[event.turn_id] = true; });
-  let openStart = null;
-  for (let index = events.length - 1; index >= 0; index--) {
-    const event = events[index];
-    if (event && event.event === 'user_start' && !completed[event.turn_id]) { openStart = event; break; }
-  }
-  const record = rt.shared.recordModelRecoveryTimeline(rt.state, openStart, receipt);
-  assert.ok(record, 'the post-switch-back foreground receipt is recorded');
-  assert.equal(record.turn_id, 'turn_be_switch',
+  assert.ok(rt.chatListeners['chat:transient_error'], 'precondition: the real chat-events listener is mounted');
+  rt.chatListeners['chat:transient_error']({ event: 'chat:transient_error', payload: {
+    session_id: 'switch-target', error: 'Provider timeout: orphan consult', model_recovery: receipt,
+  } });
+  const recorded = rt.state.turnTimeline.filter(row => row && row.event === 'model_recovery');
+  assert.equal(recorded.length, 1, 'the post-switch-back foreground receipt is recorded once');
+  assert.equal(recorded[0].turn_id, 'turn_be_switch',
     'the owning turn id must be a fetched turn id, never the orphaned ui_* id');
 });
 
