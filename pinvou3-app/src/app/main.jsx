@@ -1045,16 +1045,49 @@ const App = () => {
       const [enabledSearchProviders, setEnabledSearchProviders] = useState(['bing']);
       const [searchKeyDrafts, setSearchKeyDrafts] = useState({});
       const [searchKeyActions, setSearchKeyActions] = useState({});
+      // Latest-ref mirrors (round-43 982 P2): the save handlers serialize
+      // through searchSaveGateRef, so a queued submission (Later then
+      // Restart Now) executes after newer renders happened — the payload
+      // builder must read the CURRENT state through these refs at execution
+      // time instead of the render snapshot its closure captured (the stale
+      // empty snapshot of a first addition replayed a committed Replace,
+      // which the file fallback refuses before the restart runs). Same
+      // pattern as bsRef above.
+      const searchKeyDraftsRef = useRef({});
+      searchKeyDraftsRef.current = searchKeyDrafts;
+      const searchKeyActionsRef = useRef({});
+      searchKeyActionsRef.current = searchKeyActions;
+      const searchProviderRef = useRef(searchProvider);
+      searchProviderRef.current = searchProvider;
+      const enabledSearchProvidersRef = useRef(enabledSearchProviders);
+      enabledSearchProvidersRef.current = enabledSearchProviders;
+      // Round-43 982 P2: per-provider edit ledger — a provider maps to the
+      // sequence number of its latest unconsumed user edit (keystroke, modal
+      // save, provider delete), and a save consumes it only when that SAME
+      // edit instance is still the latest (a newer re-entry typed while the
+      // save was pending keeps its own id). The committed-intent map cannot
+      // tell a retained value from an external rewrite (the snapshot
+      // evidence is value-blind; the file fallback stores only a pointer),
+      // so the ledger is what decides: an untouched draft is never re-sent
+      // (an unrelated save can neither replay a stale Replace over an
+      // externally changed credential nor run a stale Delete over a newly
+      // configured value), and an explicit re-entry is a new edit that is
+      // always sent.
+      let searchKeyEditSeq = 0;
+      const searchKeyEditsRef = useRef({});
+      // The edits the in-flight payload carries (provider → edit sequence
+      // number), recorded at build time and consumed by the save handler on
+      // success — only the submitted edit instance is ever consumed
+      // (round-43 982 P2).
+      const searchSubmittedEditsRef = useRef({});
       // The credential intents (per provider: action + trimmed draft) the
       // last successful search save committed. A committed intent that has
       // not changed in flight is already on disk — replaying it into the
       // next payload makes every later save re-run the same credential
       // transaction (and, with the OS keyring unavailable + file fallback,
-      // refuse the whole save as an "unverified replacement"). Consumed in
-      // buildSearchSettingsPayload (together with the live snapshot's
-      // credential evidence — an externally cleared credential must not
-      // consume a re-entry); only recorded on a SUCCESSFUL save
-      // (round-32 982 P2).
+      // refuse the whole save as an "unverified replacement"). Only recorded
+      // on a SUCCESSFUL save (round-32 982 P2); the builder's decision is
+      // the ledger above.
       const searchCommittedKeyIntentsRef = useRef({});
       // Round-38 982 P2: payload construction must serialize through the
       // successful commit. The search settings payload is built from live
@@ -1278,9 +1311,14 @@ const App = () => {
           drafts[p] = '';
           actions[p] = 'keep_existing';
         });
+        // Round-43 982 P2: a fresh init starts with no unconsumed edits. The
+        // legacy top-level api_key migration seed below is the one genuine
+        // pending edit, so the first save still carries it into credentials.
+        searchKeyEditsRef.current = {};
         if (saved.apiKey && saved.provider !== 'bing') {
           drafts[saved.provider] = saved.apiKey;
           actions[saved.provider] = 'replace';
+          markSearchKeyEdit(saved.provider);
         }
         setSearchProvider(saved.provider);
         setEnabledSearchProviders(saved.enabledProviders);
@@ -1392,27 +1430,37 @@ const App = () => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [bs, sessionSyncEpoch]);
 
+      // Mark a provider's latest user edit unconsumed with a fresh sequence
+      // number (round-43 982 P2).
+      function markSearchKeyEdit(provider) {
+        searchKeyEditSeq += 1;
+        searchKeyEditsRef.current = { ...searchKeyEditsRef.current, [provider]: searchKeyEditSeq };
+      }
       function searchProviderKeyAction(provider) {
-        return searchKeyActions[provider] || 'keep_existing';
+        return searchKeyActionsRef.current[provider] || 'keep_existing';
       }
       function buildSearchSettingsPayload() {
-        const baseSearch = (bs && bs.settings && bs.settings.search) || {};
+        // Round-43 982 P2: every read goes through the latest-ref mirrors.
+        // A submission queued behind a pending save (Later then Restart Now)
+        // executes after newer renders happened and must not rebuild the
+        // payload from the render snapshot its closure captured.
+        const currentBs = bsRef.current;
+        const baseSearch = (currentBs && currentBs.settings && currentBs.settings.search) || {};
         const credentials = { ...baseSearch.credentials };
+        const submittedEdits = {};
         SEARCH_KEY_PROVIDERS.forEach(provider => {
-          const pendingAction = searchProviderKeyAction(provider);
-          const draft = searchKeyDrafts[provider] || '';
-          // Consume only the exact intent the last successful save committed,
-          // and only while the snapshot evidence still agrees with it: an
-          // unchanged committed action collapses to keep_existing; a newer
-          // in-flight edit (different action or draft) is still pending and
-          // is sent; an externally changed credential (e.g. a CLI clear in
-          // an open desktop session) makes the committed map stale, so an
-          // explicit re-entry is sent too (round-32/38 982 P2).
+          const draft = searchKeyDraftsRef.current[provider] || '';
+          // Per-provider edit ledger (round-43 982 P2): only a provider with
+          // an unconsumed user edit contributes a credential action, so an
+          // unrelated save can neither replay a stale Replace over an
+          // externally (CLI) changed credential nor run a stale Delete over
+          // a newly configured value. An explicit re-entry is a NEW edit and
+          // is sent verbatim: the committed-intent map cannot distinguish a
+          // retained value from an external rewrite, so the backend's
+          // verified-replacement gate stays the referee for re-entries.
           const action = effectiveSearchKeyAction(
-            searchCommittedKeyIntentsRef.current[provider],
-            pendingAction,
-            draft,
-            baseSearch.credentials ? baseSearch.credentials[provider] : undefined,
+            searchProviderKeyAction(provider),
+            !!searchKeyEditsRef.current[provider],
           );
           if (action === 'delete' || (action === 'replace' && draft.trim())) {
             credentials[provider] = {
@@ -1420,12 +1468,17 @@ const App = () => {
               api_key: action === 'replace' ? draft.trim() : '',
               credential_action: action,
             };
+            // Record the edit INSTANCE this payload carries, so the success
+            // path consumes exactly it — a newer re-entry of the same
+            // provider stays unconsumed (round-43 982 P2).
+            submittedEdits[provider] = searchKeyEditsRef.current[provider];
           }
         });
+        searchSubmittedEditsRef.current = submittedEdits;
         return {
           ...baseSearch,
-          provider: searchProvider,
-          enabled_providers: [...new Set(['bing', ...enabledSearchProviders, searchProvider])],
+          provider: searchProviderRef.current,
+          enabled_providers: [...new Set(['bing', ...enabledSearchProvidersRef.current, searchProviderRef.current])],
           api_key: null,
           credentials,
         };
@@ -3404,6 +3457,9 @@ const App = () => {
         });
         setSearchKeyDrafts(prev => ({ ...prev, [p]: '' }));
         setSearchKeyActions(prev => ({ ...prev, [p]: 'delete' }));
+        // Round-43 982 P2: a genuine user edit — mark it unconsumed; only a
+        // save that carries it may consume it.
+        markSearchKeyEdit(p);
         if (searchProvider === p) handleSetSearchProvider('bing');
       }
 
@@ -3411,6 +3467,9 @@ const App = () => {
         const targetProvider = providerOverride || searchProvider;
         setSearchKeyDrafts(prev => ({ ...prev, [targetProvider]: k }));
         setSearchKeyActions(prev => ({ ...prev, [targetProvider]: k.trim() ? 'replace' : 'keep_existing' }));
+        // Round-43 982 P2: a genuine user edit — mark it unconsumed; only a
+        // save that carries that same edit instance may consume it.
+        markSearchKeyEdit(targetProvider);
       }
 
       // Serialize search-save submissions through the successful commit
@@ -3433,6 +3492,24 @@ const App = () => {
         }
       }
 
+      // Consume exactly the edits the last built payload carried (round-43
+      // 982 P2): a save that passed an untouched provider through must leave
+      // that provider's ledger untouched, and only the submitted providers
+      // become consumed.
+      function consumeSubmittedSearchKeyEdits() {
+        const submitted = searchSubmittedEditsRef.current;
+        const submittedProviders = Object.keys(submitted);
+        if (!submittedProviders.length) return;
+        const remaining = { ...searchKeyEditsRef.current };
+        submittedProviders.forEach(provider => {
+          // Only the edit INSTANCE this payload carried is consumed: a newer
+          // re-entry typed while the save was pending holds a larger sequence
+          // number and stays unconsumed (round-43 982 P2).
+          if (remaining[provider] === submitted[provider]) delete remaining[provider];
+        });
+        searchKeyEditsRef.current = remaining;
+      }
+
       async function handleConfirmSearchConfig() {
         if (!bridge.available) return;
         await runSerializedSearchSave(async () => {
@@ -3445,8 +3522,10 @@ const App = () => {
             setSettingsToast(t.uiMainApp.searchSaveFailed);
             return;
           }
-          // The commit landed: consume the credential actions this payload
-          // carried, so a later save never replays them (round-32 982 P2).
+          // The commit landed: consume exactly the edits this payload
+          // carried (round-43 982 P2) and record the credential intents it
+          // committed, so a later save never replays them (round-32 982 P2).
+          consumeSubmittedSearchKeyEdits();
           searchCommittedKeyIntentsRef.current = mergeCommittedSearchKeyIntents(
             searchCommittedKeyIntentsRef.current,
             committedSearchKeyIntents(search.credentials),
@@ -3463,8 +3542,9 @@ const App = () => {
             setSettingsToast(t.uiMainApp.searchSaveFailed);
             return false;
           }
-          // The commit landed: consume the credential actions this payload
-          // carried (round-32 982 P2).
+          // The commit landed: consume exactly the edits this payload
+          // carried (round-43 982 P2).
+          consumeSubmittedSearchKeyEdits();
           searchCommittedKeyIntentsRef.current = mergeCommittedSearchKeyIntents(
             searchCommittedKeyIntentsRef.current,
             committedSearchKeyIntents(search.credentials),
