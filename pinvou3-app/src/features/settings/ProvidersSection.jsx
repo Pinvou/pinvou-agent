@@ -128,6 +128,15 @@ const PENDING_DELETE_WARNINGS = new Map(); // initiating agent -> string[] (FIFO
 // gone and no mount/tab-switch effect will re-run while the user stays put —
 // still reaches the live consumer through it.
 let PENDING_DELETE_WARNING_CONSUMER = null;
+// Terminal install outcomes that finished while the initiating tab was NOT
+// selected and before any progress event arrived (round-38 review item 3):
+// the initiating instance's guarded completion skipped the phase/error
+// writes, and the cross-mount heal cannot converge a run with no log and no
+// installing phase — returning to the initiating tab used to restore a stuck
+// "checking" card with no error. Parked per initiating agent; the restore
+// effect consumes the entry when that tab is selected again. A new install
+// run for the same agent drops its parked predecessor.
+const PENDING_INSTALL_OUTCOMES = new Map(); // initiating agent -> { phase, error }
 
 function keyringCleanupWarningText(warning, copy) {
   if (!warning || !warning.count) return '';
@@ -174,6 +183,10 @@ export function ProvidersSection({ t }) {
   // toast — the keyring-residue surfacing must not read as success
   // (round-51 review). All other notify callers keep the default.
   const [noticeKind, setNoticeKind] = useState('ok');
+  // The agent the current notice belongs to (round-38 review item 2): the
+  // render gates on it being the selected tab, so feedback that landed while
+  // A's tab was up cannot linger on B for the toast duration.
+  const [noticeAgent, setNoticeAgent] = useState(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportJson, setExportJson] = useState('');
   const [importOpen, setImportOpen] = useState(false);
@@ -288,15 +301,25 @@ export function ProvidersSection({ t }) {
     }
   };
 
-  const notify = (message, kind = 'ok') => {
+  // One-shot toast. The notice is bound to the agent it belongs to
+  // (round-38 review item 2): the render only shows it while that agent is
+  // the selected tab. Callers that pinned the initiating agent before
+  // awaiting pass it explicitly; everyone else defaults to the tab selected
+  // at call time. Stabilized with useCallback so effects can list it in
+  // their deps (round-38 review item 1 — the [activeAgent] catch-up effect
+  // must name its dependency).
+  const activeAgentRef = useRef(activeAgent);
+  activeAgentRef.current = activeAgent; // eslint-disable-line react-hooks/refs -- synchronously mirror the latest activeAgent during render so async callbacks can tell "still the current tab"
+  const notify = useCallback((message, kind = 'ok', agent = activeAgentRef.current) => {
     setNotice(message);
     setNoticeKind(kind);
+    setNoticeAgent(agent);
     if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
     noticeTimer.current = window.setTimeout(
       () => setNotice(''),
       providerNoticeDurationMs(kind),
     );
-  };
+  }, []);
 
   // recheck=true 强制后端忽略探测缓存重新检测 CLI：安装/卸载/切换后的状态
   // 必须反映真实环境（读缓存会出现「装上了却没有卸载按钮」）。
@@ -305,8 +328,6 @@ export function ProvidersSection({ t }) {
   // 先显示缓存、后台静默更新，不再闪加载态。
   // loadAgent 按 agent 加载并写缓存，仅当该 agent 仍是当前标签页时更新展示；
   // 进入页面即三路并行加载（见下方 effect），切标签页全部读缓存秒开。
-  const activeAgentRef = useRef(activeAgent);
-  activeAgentRef.current = activeAgent; // eslint-disable-line react-hooks/refs -- synchronously mirror the latest activeAgent during render so async callbacks can tell "still the current tab"
   const loadAgent = useCallback(async (agent, recheck = false, quiet = false) => {
     if (!quiet && agent === activeAgentRef.current) setLoading(true);
     // Capture the install-run sequence at dispatch: a response for a fetch
@@ -356,14 +377,17 @@ export function ProvidersSection({ t }) {
   // notice so a second result can never overwrite an undelivered first one.
   // Results parked for other agents stay queued and are delivered by the
   // mount/tab-switch effect below.
-  const deliverPendingDeleteWarnings = () => {
+  const deliverPendingDeleteWarnings = useCallback(() => {
     if (!sectionMountedRef.current) return;
     const agent = activeAgentRef.current;
     const parked = PENDING_DELETE_WARNINGS.get(agent);
     if (!parked || parked.length === 0) return;
     PENDING_DELETE_WARNINGS.delete(agent);
-    notify(parked.join('\n'), 'warn');
-  };
+    // The delivered warning is bound to the agent whose queue it came from
+    // (round-38 review item 2): an unscoped toast used to linger on another
+    // tab for the whole warn duration.
+    notify(parked.join('\n'), 'warn', agent);
+  }, [notify]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronously hydrate from cache/clear on tab switch; instant open without flashing a loading state
@@ -404,8 +428,7 @@ export function ProvidersSection({ t }) {
     return () => {
       PENDING_DELETE_WARNING_CONSUMER = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- the notifier only touches refs and stable setState closures, so the first-render closure is intentionally kept
-  }, []);
+  }, [deliverPendingDeleteWarnings]);
 
   // P2-4 catch-up delivery: when the delete completes the component may
   // already be unmounted or parked on another tab, so the results survive
@@ -416,7 +439,7 @@ export function ProvidersSection({ t }) {
   // onto B's page.
   useEffect(() => {
     deliverPendingDeleteWarnings();
-  }, [activeAgent]);
+  }, [activeAgent, deliverPendingDeleteWarnings]);
 
   // Poll every 2s while installing. The installing flag comes from the
   // backend install lifecycle (entry through recorded outcome), independent
@@ -483,6 +506,18 @@ export function ProvidersSection({ t }) {
     const cachedLog = INSTALL_LOG_CACHE.log;
     if (cachedLog && cachedLog.agent === activeAgent && INSTALL_LOG_CACHE.phase) {
       setInstallPhase(INSTALL_LOG_CACHE.phase); // eslint-disable-line react-hooks/set-state-in-effect -- synchronously restore the cached install phase when the panel reopens
+      return;
+    }
+    // Consume an outcome parked while another tab was selected (round-38
+    // review item 3): a failed first install without progress has no log and
+    // no installing phase, so neither branch below can restore it.
+    const parkedOutcome = PENDING_INSTALL_OUTCOMES.get(activeAgent);
+    if (parkedOutcome) {
+      PENDING_INSTALL_OUTCOMES.delete(activeAgent);
+      setInstallPhase(parkedOutcome.phase);
+      if (parkedOutcome.error) {
+        setError(parkedOutcome.error);
+      }
       return;
     }
     if (status && status.installing && status.install_command) {
@@ -617,7 +652,10 @@ export function ProvidersSection({ t }) {
         // 删除当前 Provider 即回到官方：同样探一次拿官方真实模型列表。
         markAcpModelsProbePending(agent);
       }
-      notify(copy.deleted);
+      // Round-38 review item 2: the success toast belongs to the initiating
+      // agent like everything else in this flow — a completion landing after
+      // the user switched away used to toast A's success on B.
+      notify(copy.deleted, 'ok', agent);
       // Deletion commits first: a keyring delete failure cannot fail the
       // command, so it comes back through the return value (keyringWarning).
       // It must be surfaced truthfully — otherwise the UI reports a successful
@@ -684,6 +722,9 @@ export function ProvidersSection({ t }) {
     // nothing.
     const agent = activeAgent;
     runBusy('install:' + agent);
+    // A new run for this agent supersedes any outcome a previous one parked
+    // (round-38 review item 3).
+    PENDING_INSTALL_OUTCOMES.delete(agent);
     resetInstallLog();
     // 自检中：后端开始前跑预检（脚本源可达性/坏残留），通过后第一条
     // acp:install-progress command 事件切换为「下载安装中」。
@@ -699,12 +740,19 @@ export function ProvidersSection({ t }) {
         // Keep the final state on display (no auto-collapse): closing and
         // reopening the settings window still shows the result.
         setInstallPhase('done');
+      } else {
+        // Round-38 review item 3: the initiating tab is not selected. The
+        // cross-mount heal cannot converge this terminal (it requires the
+        // installing phase plus this run's log — a success before the first
+        // progress event has neither), so park the outcome for the
+        // initiating agent.
+        PENDING_INSTALL_OUTCOMES.set(agent, { phase: 'done', error: null });
       }
     } catch (e) {
       // 后端把取消写成失败退出；这里按结构化标记收口为「已取消」，不重复报
-      // 红错（不依赖中文文案子串，复审低危 5）。The wrap-up likewise happens
-      // only in the tab that initiated the Agent: after switching tabs, the
-      // cross-mount heal converges on the recorded outcome.
+      // 红错（不依赖中文文案子串，复审低危 5）。Round-38 item 3: on another
+      // tab the outcome parks for the initiating agent — the heal cannot
+      // converge a pre-progress failure (no installing phase, no log).
       if (agent === activeAgentRef.current) {
         if (String(e).includes('install_cancelled')) {
           setInstallPhase('cancelled');
@@ -712,6 +760,11 @@ export function ProvidersSection({ t }) {
           setInstallPhase('failed');
           setError(String(e));
         }
+      } else {
+        PENDING_INSTALL_OUTCOMES.set(agent, {
+          phase: String(e).includes('install_cancelled') ? 'cancelled' : 'failed',
+          error: String(e).includes('install_cancelled') ? null : String(e),
+        });
       }
     } finally {
       clearBusy();
@@ -910,7 +963,7 @@ export function ProvidersSection({ t }) {
               <span>{statusCleanupWarning}</span>
             </div>
           )}
-          {notice && (
+          {notice && noticeAgent === activeAgent && (
             <div
               data-testid="acp-providers-notice"
               role="status"

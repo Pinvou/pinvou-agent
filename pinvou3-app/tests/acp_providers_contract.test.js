@@ -261,6 +261,34 @@ assert.ok(
   '卸载必须带运行中会话拦截与可选清理'
 );
 
+// Round-38 review item 4: the save's under-lock revalidation must run BEFORE
+// any keychain write. A peer's first-ever save for the same record can
+// complete between the pre-lock read and the lock acquisition; the old shape
+// wrote its own value first and only then detected the divergence — and the
+// ownership gate skipped recovery because the surviving record owns the same
+// deterministic reference, leaving the FAILED edit's value effective. The
+// fresh read, the removed-record bail and the pointer divergence bail must
+// all appear before the Replace lane's `self.credentials.set`.
+{
+  const saveStart = PROVIDERS_MOD.indexOf('pub fn save(');
+  assert.ok(saveStart >= 0, 'providers/mod.rs must define save');
+  const writeStart = PROVIDERS_MOD.indexOf('self.credentials.set(&reference, key)?', saveStart);
+  assert.ok(writeStart > 0, 'the Replace lane must write the canonical slot');
+  const saveBeforeWrite = PROVIDERS_MOD.slice(saveStart, writeStart);
+  assert.ok(
+    saveBeforeWrite.includes('self.store.record_fresh_locked(agent, id.as_str())'),
+    'the under-lock fresh re-read must run before the first keychain write'
+  );
+  assert.ok(
+    saveBeforeWrite.includes('被并发修改'),
+    'the pointer divergence bail must run before the first keychain write'
+  );
+  assert.ok(
+    PROVIDERS_MOD.indexOf('self.divergence_gate.wait_while_armed();', saveStart) < writeStart,
+    'the divergence gate seam parks in the pre-lock window the revalidation re-checks'
+  );
+}
+
 // ---------------------------------------------------------------- 6. 前端结构契约（主链回归保护）
 // UI smoke 只在 test:bridge-smoke 链（需 Chromium）；这里在主链静态断言关键
 // 结构，避免 ProvidersSection 被改坏时 npm test 无感知。
@@ -1129,6 +1157,49 @@ assert.match(
   /acp-providers-notice[\s\S]{0,400}noticeKind === 'warn'|noticeKind === 'warn'[\s\S]{0,400}acp-providers-notice/,
   'warning notices must use the warning style branch'
 );
+// Round-38 review item 2: visible deletion feedback must be bound to the
+// initiating agent, not just the parked queue. The notice state records the
+// agent it belongs to, the render gates on the selected tab, and the delete
+// completion passes the pinned agent — so a warning delivered while A's tab
+// was up cannot linger on B for the toast duration, and a delete success
+// landing after the user switched away cannot toast on B.
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const \[noticeAgent, setNoticeAgent\] = useState\(null\);/,
+  'the notice must record the agent it belongs to'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /notify\(copy\.deleted, 'ok', agent\);/,
+  'the delete success toast must be scoped to the initiating agent pinned before the await'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /\{notice && noticeAgent === activeAgent && \(/,
+  'the notice render must gate on the initiating agent being the selected tab'
+);
+// Round-38 review item 3: an install that FAILS before any progress event
+// (no command, no log — the initial availability check) lost its outcome for
+// a user who had switched tabs: the initiating instance's guarded catch
+// skipped the phase/error writes, and the cross-mount heal requires the
+// installing phase plus this run's log, so returning to the initiating tab
+// restored a stuck "checking" card with no error. The terminal outcome must
+// park per initiating agent and be consumed on return.
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const PENDING_INSTALL_OUTCOMES = new Map\(\);/,
+  'terminal install outcomes must park per initiating agent when the initiating tab cannot display them'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /PENDING_INSTALL_OUTCOMES\.set\(agent, \{\s*phase: String\(e\)\.includes\('install_cancelled'\) \? 'cancelled' : 'failed',\s*error: String\(e\)\.includes\('install_cancelled'\) \? null : String\(e\),\s*\}\);/,
+  'the install catch must park the terminal outcome for the initiating agent when another tab is selected'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const parkedOutcome = PENDING_INSTALL_OUTCOMES\.get\(activeAgent\);[\s\S]{0,200}PENDING_INSTALL_OUTCOMES\.delete\(activeAgent\);/,
+  'the restore effect must consume the parked outcome when the initiating tab is selected again'
+);
 assert.ok(
   PROVIDERS_SECTION_CODE.includes('(displayedError || statusCleanupWarning || notice) &&'),
   'the sticky notice container must render when only the cleanup warning is present'
@@ -1194,8 +1265,8 @@ assert.match(
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /const deliverPendingDeleteWarnings = \(\) => \{[\s\S]{0,300}sectionMountedRef\.current\) return;[\s\S]{0,300}PENDING_DELETE_WARNINGS\.delete\(agent\);[\s\S]{0,200}notify\(parked\.join\('\\n'\), 'warn'\);/,
-  'delivery must require the section still mounted, drain the current agent queue, and render warn-styled with every parked entry joined'
+  /const deliverPendingDeleteWarnings = useCallback\(\(\) => \{[\s\S]{0,300}sectionMountedRef\.current\) return;[\s\S]{0,300}PENDING_DELETE_WARNINGS\.delete\(agent\);[\s\S]{0,200}notify\(parked\.join\('\\n'\), 'warn', agent\);/,
+  'delivery must require the section still mounted, drain the current agent queue, and render warn-styled feedback scoped to the initiating agent (stabilized callback: the effect deps must be able to name it)'
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
@@ -1204,8 +1275,8 @@ assert.match(
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /useEffect\(\(\) => \{\s*deliverPendingDeleteWarnings\(\);\s*\}, \[activeAgent\]\);/,
-  'parked warnings must be re-delivered when the section remounts or the initiating tab is reopened'
+  /useEffect\(\(\) => \{\s*deliverPendingDeleteWarnings\(\);\s*\}, \[activeAgent, deliverPendingDeleteWarnings\]\);/,
+  'parked warnings must be re-delivered when the section remounts or the initiating tab is reopened, with the stabilized callback in the effect deps'
 );
 // Round-32 review P2-3: install/update completion is scoped to the initiating
 // agent, the same way uninstall scopes its response. A late success after the

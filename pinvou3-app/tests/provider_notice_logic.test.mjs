@@ -25,5 +25,15 @@ test('ProvidersSection drives its notice timer through providerNoticeDurationMs'
     'utf8',
   );
   assert.match(source, /setTimeout\(\s*\(\)\s*=>\s*setNotice\(''\),\s*providerNoticeDurationMs\(kind\),?\s*\)/);
-  assert.match(source, /notify\(warning,\s*'warn'\)/);
+  // Round-38 review: the parked per-agent deletion warnings deliver through
+  // the same notify pipeline, and every rendered notice is bound to the
+  // agent it belongs to — the old single-warning call no longer matches the
+  // source, and an unscoped notice used to linger on another tab for the
+  // whole toast duration.
+  assert.match(source, /notify\(parked\.join\('\\n'\), 'warn', agent\)/);
+  assert.match(
+    source,
+    /noticeAgent === activeAgent/,
+    "a rendered notice must be bound to its initiating agent so one tab's feedback never shows on another tab",
+  );
 });
