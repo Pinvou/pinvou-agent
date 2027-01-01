@@ -29,9 +29,10 @@ function loadSessionsFeature(overrides, options) {
   const root = { PinvouModelRecovery: modelRecovery };
   const src = fs.readFileSync(path.join(bridgeDir, 'sessions.js'), 'utf8');
   const sources = [fs.readFileSync(path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-shared-helpers.js'), 'utf8') + '\n' + src];
-  // 可选同上下文挂载真实 chat-events 监听器：chat:done 是 session-terminal
-  // fence 的唯一 bump 方（round-35 P2-5），栅栏竞态 pin 需要在会话切换在途时
-  // 驱动真实事件，而不是手工改写 state.sessionTerminalFenceSeq。
+  // Optionally mount the real chat-events listeners in the same context:
+  // chat:done is the sole bumper of the session-terminal fence (round-35
+  // P2-5), so the fence-race pin must drive real events while a session
+  // switch is in flight instead of hand-rewriting state.sessionTerminalFenceSeq.
   if (options && options.chatEvents) {
     sources.push(fs.readFileSync(path.join(bridgeDir, '..', '..', '..', 'shared', 'bridge-messages.js'), 'utf8'));
     sources.push(fs.readFileSync(path.join(bridgeDir, 'chat-events.js'), 'utf8'));
@@ -119,9 +120,10 @@ function loadSessionsFeature(overrides, options) {
     scheduledRunSessionOwners: {},
     personaPlaceholderTitles: {},
   }, overrides || {}));
-  // 同一 state/sessionStates/invoke 上启动 chat-events（Proxy 兜底未知依赖，
-  // 与 classic_recovery_parity 的 bootTauriChatEventsListener 同型）；真实
-  // 监听器注册表返回给需要驱动事件的 pin。
+  // Start chat-events over the same state/sessionStates/invoke (a Proxy
+  // falls back for unknown dependencies, same shape as classic_recovery_parity's
+  // bootTauriChatEventsListener); the real listener registry is returned for
+  // pins that need to drive events.
   const chatListeners = {};
   if (options && options.chatEvents) {
     const chatDefaults = {
