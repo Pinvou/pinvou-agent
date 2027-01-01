@@ -2038,7 +2038,14 @@ fn web_session_mutations_fold_storage_prefixes() {
 #[cfg(test)]
 #[test]
 fn visibility_commands_reconcile_report_eviction_and_archive_fallback() {
-    let source = include_str!("sessions.rs");
+    // CRLF-safe source pin: Windows CI checks the tree out with
+    // core.autocrlf=true, so include_str! embeds \r\n and the byte-exact
+    // multi-line needles below (the pinned `if retention_evicted {` blocks)
+    // never match. These pins assert source structure, not the checkout's
+    // line terminator, so normalize to \n before scanning — the same
+    // normalization the sibling fold pins get from comment_filtered's
+    // .lines() re-join.
+    let source = include_str!("sessions.rs").replace("\r\n", "\n");
     let body_of = |fn_name: &str, end_marker: &str| {
         let start = source
             .find(fn_name)
@@ -2148,7 +2155,7 @@ fn visibility_commands_reconcile_report_eviction_and_archive_fallback() {
         "post-Ok archive must verify durable pin removal before reconciling/claiming success"
     );
 
-    let retention = include_str!("../../features/sessions/retention.rs");
+    let retention = include_str!("../../features/sessions/retention.rs").replace("\r\n", "\n");
     let fresh_reconcile = retention
         .find("pub fn reconcile_retention_with_fresh_metadata")
         .expect("fresh-metadata reconcile must exist");
