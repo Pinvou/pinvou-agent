@@ -178,6 +178,16 @@ pub async fn checkpoint_diff(
     store: State<'_, SessionStore>,
 ) -> Result<CheckpointDiffView, String> {
     let (ledger, execution) = resolve_code_session_roots(&session_id, &store)?;
+    // The generation is sampled BEFORE the busy gates (PR #1025 review
+    // 6585027595 P2): the pre-fix order checked idleness first, so a peer
+    // turn reserving in that gap incremented the generation, wrote files
+    // after the diff was taken and finished before the user confirmed — the
+    // rewind then saw an idle root and the SAME generation on both sides, and
+    // a preview that never reflected the peer's writes passed the freshness
+    // credential. Sampling first puts that peer inside the bracketed interval
+    // below; a peer starting after the sample remains the rewind-time
+    // generation comparison's job (rewind_preview_is_fresh).
+    let root_generation = pool.execution_root_generation(&execution);
     // 软忙碌门：diff 会先 add -A 写影子 index，turn 进行中会与引擎写文件及
     // create_checkpoint 抢同一 index.lock（偶发失败或抓到写了一半的中间态），
     // 如实拒绝让前端稍后重试（确认弹窗只在空闲时可开，竞态窗口在点击之后）。
@@ -195,24 +205,35 @@ pub async fn checkpoint_diff(
         "请稍后再读取变更预览",
     )
     .await?;
-    // The generation is read AFTER the busy gates: a peer turn reserving from
-    // here on is a post-preview turn and invalidates this preview at rewind
-    // time (PR #1025 review P2).
-    let root_generation = pool.execution_root_generation(&execution);
-    tauri::async_runtime::spawn_blocking(move || {
+    // The blocking diff owns the root paths; the interval's second sample
+    // needs the execution root after the join, so keep a clone.
+    let execution_after = execution.clone();
+    let diff = tauri::async_runtime::spawn_blocking(move || {
         // `false`: the webview renders only the `changes` list (RewindChip);
         // generating the unified diff here would cost a full `git diff` per
         // preview open for bytes nothing reads. The patch surface is the
         // CLI's, whose caller passes `true`.
         checkpoints::diff_checkpoint(&ledger, &execution, &checkpoint_id, false)
-            .map(|diff| CheckpointDiffView {
-                diff,
-                root_generation: Some(root_generation),
-            })
             .map_err(|error| format!("读取检查点差异失败: {error:#}"))
     })
     .await
-    .map_err(|error| format!("读取检查点差异任务失败: {error}"))?
+    .map_err(|error| format!("读取检查点差异任务失败: {error}"))??;
+    // Stable preview interval: a same-root turn reserved anywhere between the
+    // first sample and this second read (after the blocking diff) makes the
+    // diff a race snapshot rather than a settled preview. Fail the preview
+    // instead of handing out a credential over a moving tree; the caller
+    // retries and the dialog re-fetches.
+    let generation_after_diff = pool.execution_root_generation(&execution_after);
+    if !preview_interval_is_stable(root_generation, generation_after_diff) {
+        return Err(
+            "项目目录在预览期间发生了变化（例如其它会话写入了同一目录），变更预览可能不完整；请稍后重试以获取完整预览"
+                .to_string(),
+        );
+    }
+    Ok(CheckpointDiffView {
+        diff,
+        root_generation: Some(root_generation),
+    })
 }
 
 /// `rewind_to_turn` 的编排结果（设计 §4：供前端刷新与提示）。
@@ -272,6 +293,14 @@ fn rewind_preview_is_fresh(
     pre_reservation_root_generation: u64,
 ) -> bool {
     preview_root_generation.is_none_or(|preview| preview == pre_reservation_root_generation)
+}
+
+/// PR #1025 review 6585027595 P2 pure core of the stable-preview-interval
+/// check: the preview credential is only trustworthy when no same-root turn
+/// was reserved anywhere between the first sample (taken before the activity
+/// checks) and the second sample (taken after the blocking diff).
+fn preview_interval_is_stable(before: u64, after: u64) -> bool {
+    before == after
 }
 
 /// PR #1025 review 6585027595 P1 pure core of the preview-identity gate: a
@@ -2411,6 +2440,101 @@ mod tests {
         );
     }
 
+    /// PR #1025 review 6585027595 P2 (preview sampling order): checkpoint_diff
+    /// used to check idleness BEFORE reading the generation. A peer turn
+    /// reserving in that gap incremented the generation, wrote files after
+    /// the diff was taken and finished before the user confirmed — the rewind
+    /// then saw an idle root and the SAME generation on both sides, so the
+    /// preview was treated as fresh although it never reflected the peer's
+    /// writes. The generation must be sampled BEFORE the activity checks and
+    /// re-sampled after the blocking diff: a stable bracketing interval
+    /// proves no same-root reservation occurred anywhere between the sample
+    /// and the diff. (A peer starting AFTER the sample is the separate
+    /// rewind-time generation comparison — rewind_preview_is_fresh — and is
+    /// deliberately not covered here.)
+    #[test]
+    fn checkpoint_diff_samples_the_generation_before_the_activity_checks() {
+        let source = include_str!("checkpoints.rs").replace("\r\n", "\n");
+        let start = source
+            .find("pub async fn checkpoint_diff")
+            .expect("checkpoint_diff must exist");
+        let end = source[start..]
+            .find("#[derive(Debug, Clone, Serialize)]")
+            .expect("the region end marker must exist");
+        let region = &source[start..start + end];
+        let sample = region
+            .find("execution_root_generation(&execution)")
+            .expect("the preview's generation must be sampled");
+        let busy = region
+            .find("pool.is_turn_active(&session_id)")
+            .expect("the same-session soft busy gate must stay wired");
+        let peer = region
+            .find("reject_if_peer_busy(")
+            .expect("the cross-session soft busy gate must stay wired");
+        assert!(
+            sample < busy && sample < peer,
+            "the generation must be sampled BEFORE the activity checks: a peer \
+             reserving between the checks and the sample used to escape the \
+             preview's freshness credential entirely (P2)"
+        );
+        assert_eq!(
+            region
+                .matches("execution_root_generation(&execution")
+                .count(),
+            2,
+            "the preview interval must be bracketed by two samples: a second \
+             read after the blocking diff proves no same-root reservation \
+             happened while the diff ran"
+        );
+        let stability = region
+            .find("preview_interval_is_stable(")
+            .expect("the stable preview interval must be validated through the pure core");
+        assert!(
+            peer < stability,
+            "the stability check must run after the activity checks (it \
+             covers the whole sampling interval)"
+        );
+    }
+
+
+    /// Pure cores of the two preview gates (PR #1025 review 6585027595): the
+    /// stable-interval check and the preview-identity check, both fail-closed.
+    #[test]
+    fn preview_gate_pure_cores_fail_closed() {
+        assert!(preview_interval_is_stable(7, 7));
+        assert!(!preview_interval_is_stable(7, 8));
+        assert!(!preview_interval_is_stable(0, 0 + 1));
+
+        let plan_checkpoint = RewindPlan {
+            checkpoint: Some(checkpoints::CheckpointMeta {
+                id: "c12-42".to_string(),
+                turn: Some(2),
+                kind: checkpoints::CheckpointKind::Turn,
+                label: String::new(),
+                commit: "abc123".to_string(),
+                created_at: 42,
+            }),
+            degraded: false,
+        };
+        assert!(confirmed_preview_matches_plan(Some("c12-42"), &plan_checkpoint).is_ok());
+        let missing_id_error = confirmed_preview_matches_plan(None, &plan_checkpoint).expect_err(
+            "an absent previewed id must fail closed for a code-restoring rewind (a missing \
+                 credential must not skip the identity check)",
+        );
+        assert!(missing_id_error.contains("c12-42"));
+        let mismatch_error = confirmed_preview_matches_plan(Some("c12-7"), &plan_checkpoint)
+            .expect_err("a different checkpoint id must refuse");
+        assert!(mismatch_error.contains("c12-7") && mismatch_error.contains("c12-42"));
+
+        // Conversation-only and degraded rewinds restore no code: nothing to
+        // compare, no refusal even without an id.
+        let plan_conversation_only = RewindPlan {
+            checkpoint: None,
+            degraded: true,
+        };
+        assert!(confirmed_preview_matches_plan(None, &plan_conversation_only).is_ok());
+        assert!(confirmed_preview_matches_plan(Some("c12-42"), &plan_conversation_only).is_ok());
+    }
     /// limits-audit review P2 (undo direction): the undo orchestrator used to
     /// restore the working tree FIRST and only then enter
     /// `restore_rewound_turns`, which acquires scheduled_mutation → backup
