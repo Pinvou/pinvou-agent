@@ -895,18 +895,26 @@ const LocalModelRow = ({ row, saved, busyAny, settingsCopy, actionClass, mutedTe
         setProviderModelPickerOpen(false);
         setPickerOpen(false);
       }
-      // 手输编辑模型 ID / base_url 时,思考深度的「显式选择」逐字保留,只在
-      // 终态路由上收敛(round-44 审 P2-2)。旧实现(round-16 P2)对每个按键都把
-      // 归一化结果写回表单:等价端点的逐键输入必然经过临时非路由拼法——在
-      // K3.1 端点上逐字补 /chat/completions 时,/v1/c 等前缀解析为通用
-      // Off/High 档表,Low/Max 在该次按键被改写成 High;后缀补全后 High 仍
-      // 是合法档位并随之落库(一次性粘贴则没有中间态、选择不受影响)。收敛
-      // 点只剩两个:编辑结束(输入框 blur)与保存 payload(权威口径,与
-      // picker 同一 persistenceEffectiveModel 描述符)。
-      // Review round-16 P2 仍成立的部分:收敛必须跑在与持久化相同的生效路由
-      // 上(suffix strip + trim + 托管改戳,见 persistenceModelDescriptor);
-      // 真实跨路由编辑的回落语义(off→low、medium→high、无档位→null 等)
-      // 与旧实现一致,只是时机从逐键移到终态。
+      // While the model ID / base_url is hand-edited, the explicit reasoning
+      // effort selection is kept verbatim and reconciled only on the final
+      // route (round-44 review P2-2). The old implementation (round-16 P2)
+      // wrote the normalized result back into the form on every keystroke:
+      // typing an equivalent endpoint key by key necessarily passes through
+      // transient non-route spellings — completing /chat/completions
+      // character by character on a K3.1 endpoint, prefixes like /v1/c
+      // resolve the generic Off/High ladder and Low/Max got rewritten to
+      // High on that keystroke; once the suffix was completed High was still
+      // a legal tier and was persisted as such (a one-shot paste has no
+      // intermediate states, so the selection is unaffected). Only two
+      // reconciliation points remain: the end of editing (input blur) and
+      // the save payload (the authoritative source; the same
+      // persistenceEffectiveModel descriptor the picker uses).
+      // What still holds from review round-16 P2: the reconciliation must
+      // run on the same effective route as persistence (suffix strip +
+      // trim + managed-endpoint restamp, see persistenceModelDescriptor);
+      // the fallback semantics for genuine cross-route edits (off→low,
+      // medium→high, no tier→null, etc.) match the old implementation —
+      // only the timing moved from per-keystroke to the final state.
       function reconcileReasoningEffortWithRoute() {
         setReasoningEffort(effort => normalizeStoredReasoningEffort(persistenceModelDescriptor, effort));
       }

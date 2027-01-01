@@ -2306,13 +2306,17 @@ test('real ESM linker (子进程): SettingsView 的 model-catalog 具名导入�
   }
 });
 
-// ── 有效身份=渲染与保存同一口径(round-34 审 P2;round-44 审 P2-1 收紧)──
-// Round-34 只把 hook 调用点锁到 suffix-stripped URL;round-44 review
-// 6585470842 指出剩余劈叉:hook 描述符仍携带「原始逐键 model ID + 草稿
-// vendor/provider_kind」,而保存 payload 是 JS trim 后的 ID、Rust 持久化还会
-// 给托管端点改戳 vendor/coding_plan。picker 与 payload 必须从同一个
-// persistenceEffectiveModel 描述符取身份;逐键 renormalize 一并移除(P2-2,
-// 见下方专用 wiring 测试)。
+// ── Effective identity = one source for render and save
+// (round-34 review P2; tightened by round-44 review P2-1) ──
+// Round-34 only pinned the hook call site to the suffix-stripped URL; the
+// round-44 review (6585470842) exposed the remaining split: the hook
+// descriptor still carried the raw per-keystroke model ID plus the draft
+// vendor/provider_kind, while the save payload carries the JS-trimmed ID
+// and Rust persistence additionally restamps vendor/coding_plan on managed
+// endpoints. The picker and the payload must take their identity from the
+// same persistenceEffectiveModel descriptor; the per-keystroke
+// renormalization is removed along with it (P2-2, see the dedicated wiring
+// tests below).
 const settingsViewSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'SettingsView.jsx'), 'utf8');
 test('tier hook 调用点必须用持久化有效身份(渲染与保存同一口径)', () => {
   assert.match(
@@ -2335,8 +2339,9 @@ test('tier hook 调用点必须用持久化有效身份(渲染与保存同一口
     /storedEffort: reasoningEffort,\s*\n\s*baseUrl: persistenceBaseUrl,/,
     'the local probe must target the same effective route (persistence strips the suffix there too)',
   );
-  // P2-1: payload 与 picker 同一身份——vendor/provider_kind 下发持久化将
-  // 改戳的生效值,effort 经同一描述符收敛。
+  // P2-1: the payload and the picker share one identity — the vendor /
+  // provider_kind sent down are the effective values persistence would
+  // stamp, and the effort reconciles through the same descriptor.
   assert.match(
     settingsViewSource,
     /reasoning_effort: reasoningEffortTiers\.length > 0 \? \(normalizeStoredReasoningEffort\(persistenceModelDescriptor, reasoningEffort\) \|\| null\) : null,/,
@@ -2352,7 +2357,8 @@ test('tier hook 调用点必须用持久化有效身份(渲染与保存同一口
     /provider_kind: persistenceModelDescriptor\.provider_kind \|\| null,/,
     'the payload provider_kind must be the persistence-effective stamp',
   );
-  // 逐键 renormalize 是 P2-2 的根源:任何残留在源码层面直接禁止。
+  // Per-keystroke renormalization is the root cause of P2-2: any remnant
+  // is forbidden outright at the source level.
   assert.doesNotMatch(
     settingsViewSource,
     /renormalizeReasoningEffort/,
@@ -2408,14 +2414,18 @@ test('真实模块往返(子进程):混合大小写成员端点的可见档位�
 });
 
 // ── round-44 review 6585470842 (CHANGES_REQUESTED on d0ce16af) ─────────────
-// P2-1「The form can still offer Off and save Low」:doSave 持久化的是 JS
-// trim 后的 model ID(1514–1525 行 model.trim() 连 U+FEFF 一起剥掉,而 Rust
-// str::trim 保留 U+FEFF),Rust upsert_model 的 normalize_provider_metadata
-// 再按 URL 给托管端点改戳 vendor/coding_plan,随后规范 K3.1 记录把存量
-// Off 归一为 Low(prefs/mod.rs 2189–2192/867–870/834–840)。旧 wiring 给
-// picker 喂原始逐键 ID:`k3.1-pro\uFEFF`(本文件既有的 helper fixture,
-// 1262–1267 行)不命中 K3.1 名册,表单 Offer 通用 Off/High;payload 却把
-// ID trim 到规范 K3.1 记录上、持久化落 Low——可见选择与落库值劈叉。
+// P2-1 "The form can still offer Off and save Low": doSave persists the
+// JS-trimmed model ID (the `model: model.trim()` in the doSave payload,
+// SettingsView.jsx line 1533, strips the U+FEFF too, while Rust str::trim
+// keeps it), Rust upsert_model's normalize_provider_metadata then restamps
+// vendor/coding_plan on managed endpoints by URL alone, and the canonical
+// K3.1 record normalizes a stored Off to Low (prefs/mod.rs
+// 2189–2192/867–870/834–840). The old wiring fed the picker the raw
+// per-keystroke ID: `k3.1-pro\uFEFF` (the pre-existing helper fixture in
+// this file, lines 1262–1267) misses the K3.1 roster, so the form offered
+// the generic Off/High table while the payload trimmed the ID onto the
+// canonical K3.1 record and persistence stored Low — the visible selection
+// and the stored value split.
 test('round-44 P2-1(子进程): BOM 尾自定义 ID 的 picker 档表与保存/重开同口径', () => {
   const edited = spawnEsmLinkChild({
     model: { preset: 'kimi', vendor: 'kimi', model: 'k3.1-pro\uFEFF' },
@@ -2455,11 +2465,13 @@ test('round-44 P2-1(子进程): BOM 尾自定义 ID 的 picker 档表与保存/�
   assert.strictEqual(reopened.roundTrip.display.low, 'low');
 });
 
-// P2-1 的 DeepSeek 草稿变体(review 要求查序列化与重开值):自定义 DeepSeek
-// 草稿指向托管 Kimi 路由时,Rust identify_coding_plan_endpoint 仅凭 URL 就把
-// vendor 改戳为 kimi(provider_kind=coding_plan)——草稿的 deepseek 戳不
-// 出现在落库记录上,picker 元数据必须用改戳后的身份,否则表单按 deepseek
-// 身份供档、落库却按 kimi 身份归一。
+// The DeepSeek-draft variant of P2-1 (the review asks for the serialized
+// and reopened values): when a custom DeepSeek draft points at the managed
+// Kimi route, Rust identify_coding_plan_endpoint restamps the vendor to
+// kimi (provider_kind=coding_plan) on the URL alone — the draft's deepseek
+// stamp never appears on the stored record, so the picker metadata must use
+// the restamped identity; otherwise the form offers tiers by the deepseek
+// identity while persistence normalizes by the kimi identity.
 test('round-44 P2-1(子进程): 自定义 DeepSeek 草稿指向托管 Kimi 路由,持久化改戳 vendor', () => {
   const draft = spawnEsmLinkChild({
     model: { preset: 'deepseek', vendor: 'deepseek', model: 'k3.1-pro\uFEFF' },
@@ -2487,10 +2499,12 @@ test('round-44 P2-1(子进程): 自定义 DeepSeek 草稿指向托管 Kimi 路�
   assert.strictEqual(reopened.roundTrip.normalized.low, 'low', 'the serialized Low reopens visibly Low');
 });
 
-// identifyCodingPlanEndpoint 是 prefs::identify_coding_plan_endpoint 的前端
-// 镜像(经 coding_plan 目录组的 baseUrl+endpointAliases,分组测试已有
-// 「canonical host ⊆ Rust arms」的结构互检):只认 URL 折叠后的托管端点,
-// 裸 authority/近似域/其它路径 fail closed,与 Rust arms 同败。
+// identifyCodingPlanEndpoint is the frontend mirror of
+// prefs::identify_coding_plan_endpoint (via the coding_plan catalog groups'
+// baseUrl+endpointAliases; the grouping tests already cross-check
+// structurally that "canonical host ⊆ Rust arms"): it only recognizes the
+// managed endpoint after URL folding; a bare authority, a lookalike host,
+// or any other path fails closed, matching the Rust arms' failures.
 test('round-44 P2-1: identifyCodingPlanEndpoint 只认托管端点,近似拼法 fail closed', () => {
   // [vendor, providerKind] tuples: the helper's return object lives in the vm
   // realm (a different Object.prototype), so structural asserts compare fields.
@@ -2517,10 +2531,13 @@ test('round-44 P2-1: identifyCodingPlanEndpoint 只认托管端点,近似拼法 
   assert.strictEqual(stamp(''), null);
 });
 
-// P2-2「Typing an equivalent endpoint changes the selected effort」:两种输入
-// 序列经保存的档位契约。修复后编辑期间显式选择逐字保留(逐键不再改写状态,
-// 由下方 wiring 源码钉保证),保存对最终生效路由做唯一一次收敛;
-// normalizeOpenAiBaseUrl 在后缀补全时剥回等价端点,两次序列同归。
+// P2-2 "Typing an equivalent endpoint changes the selected effort": both
+// input sequences must land on the same tier contract through save. After
+// the fix the explicit selection is kept verbatim during editing (no more
+// per-keystroke state writes; pinned by the wiring source checks below),
+// and the save performs exactly one reconciliation against the final
+// effective route; normalizeOpenAiBaseUrl strips the completed suffix back
+// to the equivalent endpoint, so both sequences converge.
 test('round-44 P2-2: 两种输入序列经保存的档位契约(逐键 vs 粘贴)', () => {
   const base = { preset: 'kimi', vendor: 'kimi', model: 'kimi-k3.1-pro' };
   const host = 'https://api.moonshot.cn/v1';
@@ -2564,9 +2581,10 @@ test('round-44 P2-2: 两种输入序列经保存的档位契约(逐键 vs 粘贴
   assert.strictEqual(corrupted, 'high', 'per-keystroke renormalization corrupts Low to High (documented root cause; the wiring must stay dead)');
 });
 
-// P2-2 wiring:手输模型 ID / base URL 期间表单状态逐字保留显式选择;
-// 收敛只发生在「终态路由」——输入框 blur 与保存 payload。旧的两处逐键
-// renormalize 调用已删,防止回潮。
+// P2-2 wiring: while the model ID / base URL is hand-edited the form state
+// keeps the explicit selection verbatim; reconciliation happens only on the
+// "final route" — the input blur and the save payload. The two old
+// per-keystroke renormalize calls are deleted to prevent a regression.
 test('round-44 P2-2 wiring: 编辑保持显式档位选择,终态才收敛(blur + save)', () => {
   // Single reconciliation point, normalizing against the shared descriptor.
   assert.match(
