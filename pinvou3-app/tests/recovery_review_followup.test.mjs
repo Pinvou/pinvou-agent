@@ -742,10 +742,36 @@ test('chat:done hides non-waiting foreground recovery notices consistently with 
     const lane = createNativeLane();
     appendLocalUserMessage(lane, 'q');
     applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: { operation_id: `op-live-${status}`, state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline } }, { language: 'en' });
+    // Creation precondition: the hide assertions below are only meaningful
+    // when the waiting card actually existed before chat:done — a no-op
+    // creation regression must fail here instead of passing vacuously
+    // through the post-done zero-count.
+    assert.equal(visibleWaits(lane.items).length, 1, `${status}: pre: the waiting card exists before chat:done`);
     applyNativeChatEvent(lane, 'chat:done', { status, error }, { language: 'en' });
     const liveVisible = projectNativeLane(lane, 's', { language: 'en' }).turns.at(-1)
       .presentation.filter(item => item.legacyItem?.modelRecovery);
     assert.equal(liveVisible.length, 0, `${status}: live view has 0 standalone recovery bubbles after chat:done`);
+  }
+
+  // Consistency leg: hydration never restores non-waiting foreground
+  // recovery bubbles (terminal presentation comes from the collapsed
+  // timeline card), so the hidden live view above must agree with the
+  // post-hydration reconstruction for the same settled status family.
+  for (const [status, settledState] of [
+    ['Completed', 'recovered'],
+    ['Interrupted', 'cancelled'],
+    ['Cancelled', 'cancelled'],
+    ['Failed', 'stopped'],
+  ]) {
+    const lane = createNativeLane();
+    hydrateNativeLane(lane, { messages: [userMsg('q')] }, [
+      { turn_id: 'T1', event: 'user_start', timestamp: deadline - 130_000 },
+      { turn_id: 'T1', event: 'model_recovery', timestamp: deadline - 129_000, model_recovery: { operation_id: `op-hydr-${status}`, state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline } },
+      { turn_id: 'T1', event: 'model_recovery', timestamp: deadline - 128_000, model_recovery: { operation_id: `op-hydr-${status}`, state: settledState, attempt: 2, max_attempts: 20, next_retry_at_ms: null } },
+    ], { language: 'en', busy: false });
+    const hydratedVisible = projectNativeLane(lane, 's', { language: 'en' }).turns.at(-1)
+      .presentation.filter(item => item.legacyItem?.modelRecovery);
+    assert.equal(hydratedVisible.length, 0, `${status}: hydrated view has 0 standalone recovery bubbles (agrees with the hidden live view)`);
   }
 });
 
