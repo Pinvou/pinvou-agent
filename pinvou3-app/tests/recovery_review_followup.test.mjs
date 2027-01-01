@@ -67,8 +67,10 @@ function bootWebBridge(recoveryApi = modelRecovery) {
   const handlers = {};
   const listeners = {};
   const windowListeners = {};
-  // Counter-unique instead of a constant: id-keyed assertions must never be
-  // decided by uuid collisions across calls or boots.
+  // Counter-unique instead of a constant: id-keyed assertions within one
+  // boot must never be decided by uuid collisions. The counter resets per
+  // bootWebBridge call — ids repeat across boots, which is safe because
+  // each boot owns isolated bridge/lane state.
   let uuidSeq = 0;
   const commandAliases = {
     web_access_list_sessions: 'list_sessions',
