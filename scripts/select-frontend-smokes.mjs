@@ -58,6 +58,14 @@ const FULL_PREFIXES = [
   "pinvou3-app/src-tauri/tauri.conf.json",
   "pinvou3-app/tests/",
   "pinvou3-app/vite.config.mjs",
+  // The fixture receipt-ledger gate script is test infrastructure (it is
+  // routed to frontend-test by pr-check.yml and judged by CONTRIBUTING.md's
+  // "shared, unknown, or test-infrastructure paths fall back to the complete
+  // smoke set" rule). Without this entry a ledger-gate diff mixed with any
+  // frontend-relevant path (e.g. remote-control-relay/) selected only the two
+  // unwrapped smokes, so the after-smoke gate required zero smoke diagnostic
+  // evidence (round-31 review P2).
+  "scripts/ci/check_fixture_ledger.mjs",
   "scripts/mcp-server-contract-smoke.py",
   "scripts/run-frontend-smokes.mjs",
   "scripts/run-user-journey-tests.sh",

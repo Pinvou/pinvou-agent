@@ -7228,9 +7228,23 @@ async function modalWidth(page, headingText) {
 
   const failed = results.filter(result => !result.pass).length;
   console.log(failed ? `\n❌ ${failed}/${results.length} FAILED` : `\n✅ ALL ${results.length} PASS`);
+  const { fixtureScope } = await import('./helpers/fixture-scope.mjs');
+  await fixtureScope.close();
   process.exit(failed ? 1 : 0);
 // eslint-disable-next-line unicorn/prefer-top-level-await -- smoke script keeps its existing async main() structure
-})().catch(error => {
+})().catch(async error => {
   console.error('FATAL', error.stack || error.message);
+  // startUiTestServer has already filed a registered http receipt into the CI
+  // ledger before the browser launch could fail. Exiting without close() used
+  // to leave that receipt registered, so the ledger gate failed the job even
+  // when the runner's one retry released only its own receipts. Await the
+  // teardown on the error path; a teardown that cannot confirm its resources
+  // keeps them blocking on purpose.
+  try {
+    const { fixtureScope } = await import('./helpers/fixture-scope.mjs');
+    await fixtureScope.close();
+  } catch (teardownError) {
+    console.error('fixture teardown after the failure failed; unconfirmed receipts stay blocking', teardownError);
+  }
   process.exit(1);
 });

@@ -620,6 +620,11 @@ jobs:
               - 'scripts/run-frontend-smokes.mjs'
               - 'scripts/select-frontend-smokes.mjs'
               - 'scripts/mcp-server-contract-smoke.py'
+              # The fixture receipt-ledger/smoke evidence gate script is consumed
+              # by frontend-test's two verification steps and its subprocess
+              # suite; without it, script-only PRs would silently skip this gate
+              # (test_ci_gate_policy locks this route, round-16 review P2).
+              - 'scripts/ci/check_fixture_ledger.mjs'
               - 'pinvou3-app/package.json'
               - 'pinvou3-app/package-lock.json'
               - 'pinvou3-app/vite.config.mjs'
@@ -699,6 +704,10 @@ jobs:
               - 'pinvou3-app/tests/browser_wrapper_lazy.test.mjs'
               # Helpers imported or preloaded by the suites run natively in
               # windows-codex-runtime-test; a helper-only PR must still run it.
+              # browser-prepare-phase-observer.mjs is consumed by a
+              # win32-only lifecycle test, so the Ubuntu frontend lane only
+              # skips it (round-16 review P2; test_ci_gate_policy locks this).
+              - 'pinvou3-app/tests/helpers/browser-prepare-phase-observer.mjs'
               - 'pinvou3-app/tests/helpers/browser-wrapper-host-fixture.mjs'
               - 'pinvou3-app/tests/helpers/browser-wrapper-fixture-cleanup.mjs'
               - 'pinvou3-app/tests/helpers/browser-wrapper-held-result.mjs'
@@ -958,8 +967,43 @@ jobs:
       - name: WebView compatibility audit (Safari 14 baseline)
         run: npm run audit:compat
 
+      # The fixture scope only files resource receipts, and browser-diagnostics
+      # only writes evidence, when both variables point at plain absolute
+      # directories that already exist. Prep exports both via GITHUB_ENV and
+      # check steps verify them against runner.temp via EXPECTED_* step env;
+      # upload uses the exact same ${{ runner.temp }} paths (runner context is
+      # not available in job-level env). Only wrapped browser fixtures
+      # (launchBrowser / observeBrowser / puppeteer-fixture) emit receipts and
+      # browser diagnostics; raw puppeteer.launch smokes (ui_smoke.js,
+      # settings_ui_smoke.js, tool_store_smoke.js) write neither. Fail on stale
+      # ledger contents so dormant producers on persistent runners cannot
+      # pass on old files.
+      - name: 准备 fixture 回执台账与 fixture 根目录
+        run: |
+          ledger="${{ runner.temp }}/pinvou-ci-ledger"
+          fixture_root="${{ runner.temp }}/pinvou-ci-fixtures"
+          mkdir -p "$ledger" "$fixture_root"
+          stale="$(find "$ledger" -mindepth 1 -print -quit)"
+          if [ -n "$stale" ]; then
+            echo "::error::fixture receipt ledger is not empty before tests run: $stale"
+            exit 1
+          fi
+          echo "PINVOU_CI_RESOURCE_LEDGER=$ledger" >> "$GITHUB_ENV"
+          echo "PINVOU_CI_FIXTURE_ROOT=$fixture_root" >> "$GITHUB_ENV"
+
       - name: 前端逻辑测试 (pet 全套 + diff parser + markdown)
         run: npm test
+
+      # Fail on non-released receipts or leftover fixture dirs, not only on a
+      # missing ledger. Also validates any browser-* diagnostic dirs that
+      # npm test itself produced; smoke-produced diagnostics are verified by
+      # the post-smoke step below. Runs on failure too to pinpoint leaks.
+      - name: 校验 fixture 回执台账非空
+        if: ${{ !cancelled() }}
+        env:
+          EXPECTED_PINVOU_CI_RESOURCE_LEDGER: ${{ runner.temp }}/pinvou-ci-ledger
+          EXPECTED_PINVOU_CI_FIXTURE_ROOT: ${{ runner.temp }}/pinvou-ci-fixtures
+        run: node ../scripts/ci/check_fixture_ledger.mjs after-test
 
       - name: 准备浏览器
         if: ${{ github.event_name == 'merge_group' || github.event.pull_request.draft == false }}
@@ -997,6 +1041,48 @@ jobs:
           git diff --name-only "$BASE_SHA" "$HEAD_SHA" \
             | node ../scripts/select-frontend-smokes.mjs \
             | node ../scripts/run-frontend-smokes.mjs --selected
+
+      # Require real smoke browser-diagnostics evidence (not copied probe
+      # output) whenever the diff-selected smoke set includes wrapped smokes,
+      # plus still-released receipts and an empty fixture root. Raw-only sets
+      # (relay-only diffs) produce no browser-* dirs by design. Uses the same
+      # Draft-skip condition as both smoke steps above and runs even when a
+      # smoke step failed (!cancelled() without success()).
+      - name: 校验浏览器 smoke 证据与 fixture 清理
+        if: ${{ !cancelled() && (github.event_name == 'merge_group' || github.event.pull_request.draft == false) }}
+        env:
+          EXPECTED_PINVOU_CI_RESOURCE_LEDGER: ${{ runner.temp }}/pinvou-ci-ledger
+          EXPECTED_PINVOU_CI_FIXTURE_ROOT: ${{ runner.temp }}/pinvou-ci-fixtures
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+        run: node ../scripts/ci/check_fixture_ledger.mjs after-smoke
+
+      # upload-artifact dereferences symlinks; unlink them first so evidence
+      # upload can never archive files outside the two evidence directories.
+      - name: 清理 fixture 证据目录中的符号链接
+        if: ${{ always() }}
+        env:
+          PINVOU_CI_RESOURCE_LEDGER: ${{ runner.temp }}/pinvou-ci-ledger
+          PINVOU_CI_FIXTURE_ROOT: ${{ runner.temp }}/pinvou-ci-fixtures
+        run: |
+          mkdir -p "$PINVOU_CI_RESOURCE_LEDGER" "$PINVOU_CI_FIXTURE_ROOT"
+          find "$PINVOU_CI_RESOURCE_LEDGER" "$PINVOU_CI_FIXTURE_ROOT" -xdev -type l -print -delete
+
+      # Upload last so both npm test and browser-smoke evidence are captured
+      # even on failure. Paths match the exact runner.temp paths prep exports
+      # via GITHUB_ENV and check steps pin via EXPECTED_*. Raw puppeteer.launch
+      # smokes contribute no browser diagnostics by design (only wrapped
+      # fixtures do).
+      - name: 上传 fixture 证据 (回执台账与浏览器诊断)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-fixture-evidence
+          path: |
+            ${{ runner.temp }}/pinvou-ci-ledger
+            ${{ runner.temp }}/pinvou-ci-fixtures
+          retention-days: 7
+          if-no-files-found: warn
 
   relay-test:
     name: relay-test
