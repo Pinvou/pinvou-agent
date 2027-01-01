@@ -2283,9 +2283,12 @@ pub fn restore_checkpoint(
     // 暂存副本可能是仅存数据；失败路径仍尝试放回，并如实报告已完成的阶段
     // （checkpoint 已写回、新建文件未清理、敏感文件去向）与暂存目录位置。
     if let Err(clean_error) = git_ok(&repo, &execution_root, RESTORE_CLEAN_ARGS) {
-        // 恢复影子 exclude 原文优先于处置汇报：污染的规则会持续影响后续
-        // 快照/回退的忽略判定，而 ensure_repo 每次快照都会校正，这里先尽力
-        // 归位；失败仅留痕（下一次快照自愈）。
+        // Restoring the shadow exclude's original content takes priority over
+        // the disposition report: a polluted rule keeps affecting the ignore
+        // decisions of subsequent snapshots/rewinds until ensure_repo
+        // re-corrects it on the next snapshot, so make a best-effort restore
+        // here first; on failure only leave a trace (the next snapshot
+        // self-heals).
         if let Some(backup) = exclude_backup.as_deref() {
             if let Err(error) = restore_info_exclude(&repo, backup) {
                 eprintln!("[checkpoints] 恢复影子排除文件失败（下次快照自动校正）: {error:#}");
@@ -2337,9 +2340,11 @@ pub fn restore_checkpoint(
     if let Err(error) = fs::remove_dir_all(&keep_dir) {
         eprintln!("[checkpoints] 恢复暂存目录清理失败（留待随账本生命周期处理）: {error:#}");
     }
-    // clean 已结束：立即归位影子 exclude 原文，注入的保护规则不再影响后续
-    // 操作。被保护的文件留在工作区（回退前被忽略的文件全部存活）；若恢复
-    // 失败，下一次快照的 ensure_repo 会校正，不阻塞回执。
+    // clean has finished: restore the shadow exclude's original content right
+    // away so the injected protection rules no longer affect later operations.
+    // The protected files stay in the workspace (every file ignored before the
+    // rewind survives); if the restore fails, the next snapshot's ensure_repo
+    // corrects it, without blocking the receipt.
     if let Some(backup) = exclude_backup.as_deref() {
         if let Err(error) = restore_info_exclude(&repo, backup) {
             eprintln!("[checkpoints] 恢复影子排除文件失败（下次快照自动校正）: {error:#}");
@@ -3150,17 +3155,25 @@ fn ignore_flip_possible(path: &Path, flip_dirs: &[String]) -> bool {
         .any(|dir| dir.is_empty() || path.starts_with(&format!("{}/", dir.to_ascii_lowercase())))
 }
 
-/// 替换冲突探针的路径比较键。两份清单对同一盘上目录可能给出不同拼写：
-/// `ls-files -m`（读 index）给 index 拼写，`ls-files --others --ignored`
-/// （走工作区）给盘上拼写——大小写不敏感的执行根上二者解析到同一个名字，
-/// 逐字节查找会漏掉冲突（`item` 跟踪条目 vs 盘上目录 `Item/`，写回会连
-/// 带删除目录里的忽略文件，2027-01-01 review P1 场景 1）。执行根大小写
-/// 不敏感时按 ASCII 折叠比较（Unix/Windows 常见语义的最小保守子集）；大小
-/// 写敏感时保持原字节精确比较——敏感根上折叠会把真实存在的两个不同拼写
-/// 并成一个键，误拒合法回退。非 ASCII 字节原样参与：宿主对非 ASCII 的大小
-/// 写折叠是按 locale 的，ASCII 折叠既不覆盖也无法安全外推；漏掉一个仅非
-/// ASCII 大小写变体的冲突是被记录的残余风险（目录内同名非 ASCII 变体在
-/// 真实工作区罕见），误拒不丢任何文件、漏判则与旧行为同级。
+/// The path comparison key for the replacement-conflict probes. The two
+/// listings can spell the same on-disk directory differently: `ls-files -m`
+/// (reading the index) yields the index spelling, while `ls-files --others
+/// --ignored` (walking the work tree) yields the on-disk spelling — on a
+/// case-insensitive execution root the two resolve to the same name, and a
+/// byte-exact lookup misses the conflict (`item` tracked entry vs on-disk
+/// directory `Item/`, whose ignored files the write-back would delete along
+/// with the directory — 2027-01-01 review P1, scenario 1). When the
+/// execution root is case-insensitive, compare with ASCII case folding (the
+/// minimal conservative subset of the common Unix/Windows semantics); when
+/// it is case-sensitive, keep exact byte comparison — on a case-sensitive
+/// root, folding would merge two genuinely distinct spellings into one key
+/// and wrongly reject a legitimate rewind. Non-ASCII bytes take part as-is:
+/// the host's non-ASCII case folding is locale-dependent, and ASCII folding
+/// neither covers it nor can safely extrapolate it; missing a conflict that
+/// differs only in a non-ASCII case variant is a recorded residual risk
+/// (same-name non-ASCII variants within one directory are rare in real
+/// workspaces). A false rejection loses no files, and a miss is on par with
+/// the old behavior.
 fn work_tree_path_key(path: &Path, fold: bool) -> Vec<u8> {
     let bytes = platform::pathspec_bytes(path);
     if fold {
