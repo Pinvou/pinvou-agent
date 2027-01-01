@@ -3,6 +3,14 @@
 //! pinvou3 只做 ACP client、进程托管、权限路由、事件持久化和 `acp:event` 投影；
 //! Codex、Claude Code 与 Kimi 的模型调用、工具循环、会话与权限协议都由各自
 //! ACP Agent 提供。
+//!
+// architecture-guard: allow-target-cfg -- the round-32 failed-record-removal
+// pin gates its fault on cfg(unix): the fault is a chmod-0555 providers home
+// with no portable non-unix equivalent, the same shape the persist-fault
+// pins in features/codex_acp/providers/mod.rs document, and the test
+// self-skips when the mode is not enforced. Routing the test's fault
+// injection through a platform adapter would split it from the cleanup pass
+// it pins.
 
 mod agent_probe;
 mod attachments;
@@ -1256,12 +1264,24 @@ fn cleanup_warning_for_unresolved(
 /// retained pointer (only when no live store record claims it). Each pointer
 /// entry is dropped ONLY when its OWN deletion against a reachable OS keyring
 /// succeeded — never because another pointer for the same provider id succeeded.
+///
+/// Round-32 review: a provider record whose `ProviderManager::delete` itself
+/// FAILED (the store commit could not remove it — the record is still on disk)
+/// is reported through the third tuple element, SEPARATELY from the
+/// post-removal keyring-residue warning. The old shape logged the failure and
+/// omitted it from the result, so a last-channel uninstall whose only defect
+/// was a failed record deletion returned a clean status.
 fn run_provider_keyring_cleanup(
     providers: &ProviderManager,
     agent_id: &str,
     prior_unresolved: &UnresolvedKeyringCleanup,
-) -> (UnresolvedKeyringCleanup, Option<KeyringCleanupWarning>) {
+) -> (
+    UnresolvedKeyringCleanup,
+    Option<KeyringCleanupWarning>,
+    Vec<ProviderRemovalFailure>,
+) {
     let mut unresolved = prior_unresolved.clone();
+    let mut removal_failures = Vec::new();
     let store_providers = providers.store().state_after_reload(agent_id).providers;
     let mut attempted_pointers = HashSet::new();
     for record in &store_providers {
@@ -1302,6 +1322,15 @@ fn run_provider_keyring_cleanup(
                     "uninstall cleanup provider delete failed for {}: {error:#}",
                     record.id
                 );
+                // The record survived (the store commit failed before any
+                // removal). It must reach the RESULT, not only the log, and
+                // ride its own channel — folding it into the keyring-residue
+                // warning would mislabel a live provider record as keychain
+                // residue (round-32 review).
+                removal_failures.push(ProviderRemovalFailure {
+                    provider_id: record.id.clone(),
+                    reason: format!("{error:#}"),
+                });
             }
         }
     }
@@ -1329,12 +1358,14 @@ fn run_provider_keyring_cleanup(
         log::warn!("uninstall cleanup could not clear current provider for {agent_id}: {error:#}");
     }
     let warning = cleanup_warning_for_unresolved(&unresolved);
-    (unresolved, warning)
+    (unresolved, warning, removal_failures)
 }
 
 /// Pool-level uninstall keyring cleanup entry point containing the real
 /// `cleanup` gate and retained-map read/write. Extracted so tests execute the
-/// exact guard and pool-map lifecycle instead of manual local maps.
+/// exact guard and pool-map lifecycle instead of manual local maps. Returns
+/// the failed STORE-RECORD removals (round-32 review) so the uninstall flow
+/// can report them separately from the retained keyring-residue warning.
 async fn run_pool_keyring_cleanup_pass(
     providers: &Arc<ProviderManager>,
     backend: AgentBackend,
@@ -1344,9 +1375,9 @@ async fn run_pool_keyring_cleanup_pass(
         HashMap<AgentBackend, UnresolvedKeyringCleanup>,
     >,
     keyring_cleanup_warnings: &parking_lot::RwLock<HashMap<AgentBackend, KeyringCleanupWarning>>,
-) -> Result<()> {
+) -> Result<Vec<ProviderRemovalFailure>> {
     if !cleanup {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let prior_unresolved = keyring_cleanup_unresolved
         .read()
@@ -1355,7 +1386,7 @@ async fn run_pool_keyring_cleanup_pass(
         .unwrap_or_default();
     let providers = providers.clone();
     let cleanup_agent = agent_id.to_string();
-    let (unresolved, cleanup_warning) = tokio::task::spawn_blocking(move || {
+    let (unresolved, cleanup_warning, removal_failures) = tokio::task::spawn_blocking(move || {
         run_provider_keyring_cleanup(&providers, &cleanup_agent, &prior_unresolved)
     })
     .await
@@ -1367,7 +1398,7 @@ async fn run_pool_keyring_cleanup_pass(
         keyring_cleanup_unresolved,
         keyring_cleanup_warnings,
     );
-    Ok(())
+    Ok(removal_failures)
 }
 
 fn apply_provider_keyring_cleanup_result(
@@ -1494,12 +1525,98 @@ fn retire_channel_flip_warning(
     }
 }
 
+/// The stable suffix of the provider-removal-failure clause (round-32 review):
+/// the interpolated failure count and provider ids live in the prefix, so
+/// recording and retirement match on the part that never changes. The full-
+/// width "；" keeps the "; " clause separator (the same one
+/// `merge_uninstall_warning` joins with) from cutting inside the clause.
+const PROVIDER_REMOVAL_FAILURE_MARKER: &str =
+    "Provider 记录未能删除，记录仍保留；请重试卸载或检查磁盘与权限后重试";
+
+/// Renders the user-facing clause for failed uninstall record removals:
+/// count + provider ids (same redaction rule as `KeyringCleanupWarning` —
+/// per-provider backend diagnostics stay in the logs), ending with the stable
+/// marker the retirement matches on.
+fn provider_removal_failure_warning(failures: &[ProviderRemovalFailure]) -> String {
+    let ids = failures
+        .iter()
+        .map(|failure| failure.provider_id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "卸载清理未能删除 {} 个 Provider 记录: {ids}（{PROVIDER_REMOVAL_FAILURE_MARKER}）",
+        failures.len()
+    )
+}
+
+/// Removes every recorded provider-removal-failure clause from a merged
+/// error, leaving unrelated errors untouched; mirrors
+/// [`strip_channel_flip_warning`]. Returns `None` when no such clause is
+/// present (the caller must leave the error untouched); `Some(remainder)`
+/// carries the unrelated text that survives — an EMPTY remainder means the
+/// error was only the clause and must be cleared outright.
+fn strip_provider_removal_failure_warning(existing: &str) -> Option<String> {
+    if !existing.contains(PROVIDER_REMOVAL_FAILURE_MARKER) {
+        return None;
+    }
+    Some(
+        existing
+            .split("; ")
+            .filter(|clause| !clause.contains(PROVIDER_REMOVAL_FAILURE_MARKER))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+/// Records (or retires) the uninstall flow's failed provider-record removals
+/// in the persistent per-backend error store AND the uninstall response's own
+/// error (round-32 review). The status readers (`status_for` /
+/// `status_for_async`) fold `runtime_errors` into every subsequent
+/// `status.error`, so the failure stays visible across the trailing refresh —
+/// a one-shot response clause alone would be wiped by it. Non-empty failures
+/// merge the clause without dropping existing errors; an empty list retires
+/// previously recorded clauses (a later pass that removes every record must
+/// not keep demanding a retry).
+fn record_or_retire_provider_removal_failures(
+    runtime_errors: &AgentRuntimeErrors,
+    backend: AgentBackend,
+    failures: &[ProviderRemovalFailure],
+    status_error: &mut Option<String>,
+) {
+    if failures.is_empty() {
+        if let Some(stored) = runtime_errors.get(backend)
+            && let Some(remainder) = strip_provider_removal_failure_warning(&stored)
+        {
+            if remainder.is_empty() {
+                runtime_errors.clear(backend);
+            } else {
+                runtime_errors.set(backend, remainder);
+            }
+        }
+        // Borrow, don't take: an error with no matching clause must survive
+        // untouched (the same rule retire_channel_flip_warning applies).
+        if let Some(remainder) = status_error
+            .as_deref()
+            .and_then(strip_provider_removal_failure_warning)
+        {
+            *status_error = (!remainder.is_empty()).then_some(remainder);
+        }
+        return;
+    }
+    let clause = provider_removal_failure_warning(failures);
+    let merged_stored = merge_uninstall_warning(runtime_errors.get(backend), &clause);
+    runtime_errors.set(backend, merged_stored);
+    *status_error = Some(merge_uninstall_warning(status_error.take(), &clause));
+}
+
 #[cfg(test)]
 mod uninstall_cleanup_aggregation_tests {
     use super::{
         AgentBackend, AgentRuntimeErrors, CHANNEL_FLIP_WARNING_MARKER, KeyringCleanupWarning,
-        UnresolvedKeyringCleanup, cleanup_warning_for_unresolved, merge_uninstall_warning,
-        retire_channel_flip_warning, strip_channel_flip_warning,
+        ProviderRemovalFailure, UnresolvedKeyringCleanup, cleanup_warning_for_unresolved,
+        merge_uninstall_warning, provider_removal_failure_warning,
+        record_or_retire_provider_removal_failures, retire_channel_flip_warning,
+        strip_channel_flip_warning, strip_provider_removal_failure_warning,
     };
     use crate::platform::credential_store::CredentialReference;
 
@@ -1632,6 +1749,86 @@ mod uninstall_cleanup_aggregation_tests {
         assert_eq!(errors.get(backend).as_deref(), Some("other runtime error"));
         assert_eq!(status_error.as_deref(), Some("other runtime error"));
     }
+
+    /// Round-32 review: a failed STORE-RECORD removal must reach the result,
+    /// reported SEPARATELY from the keyring-residue warning. Recording merges
+    /// the clause into the persistent store AND the response error without
+    /// dropping existing errors; an empty failure list retires the clause from
+    /// both (a later pass that removes every record must not keep demanding a
+    /// retry); unrelated errors survive everywhere.
+    #[test]
+    fn removal_failures_record_and_retire_separately_from_residue() {
+        let backend = AgentBackend::CodexAcp;
+        let failures = vec![
+            ProviderRemovalFailure {
+                provider_id: "pv-a".to_owned(),
+                reason: "injected persist failure".to_owned(),
+            },
+            ProviderRemovalFailure {
+                provider_id: "pv-b".to_owned(),
+                reason: "injected persist failure".to_owned(),
+            },
+        ];
+        let clause = provider_removal_failure_warning(&failures);
+        assert!(
+            clause.contains("2 个 Provider 记录") && clause.contains("pv-a, pv-b"),
+            "the clause reports count + ids: {clause}"
+        );
+        assert!(
+            clause.contains("Provider 记录未能删除"),
+            "the clause carries the stable retirement marker: {clause}"
+        );
+        assert!(
+            !clause.contains("injected persist failure"),
+            "per-provider backend diagnostics stay out of the user-facing clause"
+        );
+
+        // Recording: store + response error both carry the clause; an
+        // existing keyring-residue-style error survives beside it.
+        let errors = AgentRuntimeErrors::default();
+        errors.set(backend, "login failed".to_owned());
+        let mut status_error = Some("login failed".to_owned());
+        record_or_retire_provider_removal_failures(&errors, backend, &failures, &mut status_error);
+        let stored = errors.get(backend).expect("the clause must persist");
+        assert!(
+            stored.contains("login failed"),
+            "existing error survives: {stored}"
+        );
+        assert!(
+            stored.contains(&clause),
+            "the clause is merged in: {stored}"
+        );
+        assert_eq!(status_error.as_deref(), Some(stored.as_str()));
+
+        // Re-recording identical failures must not duplicate the clause.
+        record_or_retire_provider_removal_failures(&errors, backend, &failures, &mut status_error);
+        assert_eq!(
+            errors.get(backend).as_deref(),
+            Some(stored.as_str()),
+            "merge_uninstall_warning deduplicates identical clauses"
+        );
+
+        // Retirement: a later pass with no failures clears the clause from
+        // both the store and the status; unrelated errors survive.
+        record_or_retire_provider_removal_failures(&errors, backend, &[], &mut status_error);
+        assert_eq!(
+            errors.get(backend).as_deref(),
+            Some("login failed"),
+            "the unrelated error must survive the retirement"
+        );
+        assert_eq!(status_error.as_deref(), Some("login failed"));
+
+        // Clause-only errors are cleared outright by the retirement.
+        let errors = AgentRuntimeErrors::default();
+        errors.set(backend, clause.clone());
+        let mut status_error = Some(clause);
+        record_or_retire_provider_removal_failures(&errors, backend, &[], &mut status_error);
+        assert_eq!(errors.get(backend), None, "clause-only errors clear");
+        assert_eq!(status_error, None, "clause-only response errors clear");
+
+        // The strip helper leaves errors without the marker untouched.
+        assert_eq!(strip_provider_removal_failure_warning("login failed"), None);
+    }
 }
 
 #[cfg(test)]
@@ -1746,8 +1943,12 @@ mod keyring_cleanup_lifecycle_tests {
             .fail_accounts
             .lock()
             .insert(p_old.account.clone());
-        let (u1, w1) =
+        let (u1, w1, f1) =
             run_provider_keyring_cleanup(&manager, "codex", &UnresolvedKeyringCleanup::new());
+        assert!(
+            f1.is_empty(),
+            "record removal succeeded; no failure to report"
+        );
         assert!(u1.contains_key(&unresolved_pointer_key(&p_old)));
         assert!(w1.is_some());
         assert!(
@@ -1762,7 +1963,11 @@ mod keyring_cleanup_lifecycle_tests {
         store_double.set(&p_canon, "sk-new-pcanon").unwrap();
 
         // Scenario A: P_canon delete succeeds while P_old still fails -> P_old must stay retained + warning kept.
-        let (u2, w2) = run_provider_keyring_cleanup(&manager, "codex", &u1);
+        let (u2, w2, f2) = run_provider_keyring_cleanup(&manager, "codex", &u1);
+        assert!(
+            f2.is_empty(),
+            "record removals still succeed; only keyring fails"
+        );
         assert!(
             u2.contains_key(&unresolved_pointer_key(&p_old)),
             "P_old must NOT be dropped just because P_canon succeeded"
@@ -1789,7 +1994,8 @@ mod keyring_cleanup_lifecycle_tests {
             .lock()
             .insert(p_canon.account.clone());
         // Also simulate separate prior P_old still failing by removing pv-1 store record manually? Loop 1 attempts pv-1 delete on store -> fails at keyring after commit -> adds P_canon; prior P_old retried -> fails -> kept.
-        let (u3, w3) = run_provider_keyring_cleanup(&manager, "codex", &u2);
+        let (u3, w3, f3) = run_provider_keyring_cleanup(&manager, "codex", &u2);
+        assert!(f3.is_empty());
         assert!(
             u3.contains_key(&unresolved_pointer_key(&p_old))
                 && u3.contains_key(&unresolved_pointer_key(&p_canon)),
@@ -1805,7 +2011,8 @@ mod keyring_cleanup_lifecycle_tests {
 
         // Scenario C: only P_old resolves; P_canon still failing keeps warning & P_canon entry.
         store_double.fail_accounts.lock().remove(&p_old.account);
-        let (u4, w4) = run_provider_keyring_cleanup(&manager, "codex", &u3);
+        let (u4, w4, f4) = run_provider_keyring_cleanup(&manager, "codex", &u3);
+        assert!(f4.is_empty());
         assert!(!u4.contains_key(&unresolved_pointer_key(&p_old)));
         assert!(u4.contains_key(&unresolved_pointer_key(&p_canon)));
         assert!(
@@ -1814,7 +2021,8 @@ mod keyring_cleanup_lifecycle_tests {
         );
 
         store_double.fail_accounts.lock().clear();
-        let (u5, w5) = run_provider_keyring_cleanup(&manager, "codex", &u4);
+        let (u5, w5, f5) = run_provider_keyring_cleanup(&manager, "codex", &u4);
+        assert!(f5.is_empty());
         assert!(u5.is_empty() && w5.is_none());
         assert_eq!(store_double.get_authoritative(&p_canon).unwrap(), None);
 
@@ -2006,8 +2214,12 @@ mod keyring_cleanup_lifecycle_tests {
 
         // Cleanup #1: keyring delete fails after provider removed from store.
         store_double.fail_delete();
-        let (unresolved1, warning1) =
+        let (unresolved1, warning1, failures1) =
             run_provider_keyring_cleanup(&manager, "codex", &UnresolvedKeyringCleanup::new());
+        assert!(
+            failures1.is_empty(),
+            "a keyring-residue failure is not a record-removal failure: {failures1:?}"
+        );
         apply_provider_keyring_cleanup_result(
             backend,
             unresolved1,
@@ -2043,7 +2255,12 @@ mod keyring_cleanup_lifecycle_tests {
             .cloned()
             .unwrap_or_default();
         assert!(prior2.contains_key(&unresolved_pointer_key(&pointer)));
-        let (unresolved2, warning2) = run_provider_keyring_cleanup(&manager, "codex", &prior2);
+        let (unresolved2, warning2, failures2) =
+            run_provider_keyring_cleanup(&manager, "codex", &prior2);
+        assert!(
+            failures2.is_empty(),
+            "no record removal failures: the record is already gone"
+        );
         apply_provider_keyring_cleanup_result(
             backend,
             unresolved2,
@@ -2079,7 +2296,9 @@ mod keyring_cleanup_lifecycle_tests {
             .get(&backend)
             .cloned()
             .unwrap_or_default();
-        let (unresolved3, warning3) = run_provider_keyring_cleanup(&manager, "codex", &prior3);
+        let (unresolved3, warning3, failures3) =
+            run_provider_keyring_cleanup(&manager, "codex", &prior3);
+        assert!(failures3.is_empty());
         apply_provider_keyring_cleanup_result(
             backend,
             unresolved3,
@@ -2200,6 +2419,82 @@ mod keyring_cleanup_lifecycle_tests {
         assert!(!warnings.read().contains_key(&AgentBackend::ClaudeAcp));
         assert!(!unresolved.read().contains_key(&AgentBackend::ClaudeAcp));
     }
+
+    /// Round-32 review: a provider record whose STORE deletion fails (read-only
+    /// data dir) is reported through the pass's third channel — the failed
+    /// removal list — while the keyring-residue warning stays untouched (no
+    /// keyring delete was attempted for a record that was never removed). The
+    /// old shape logged the failure and returned a clean result, so a
+    /// last-channel uninstall looked complete while the record survived on
+    /// disk.
+    #[test]
+    #[cfg(unix)]
+    fn failed_record_removal_is_reported_separately_from_keyring_residue() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = cleanup_test_root("removal-failure-reported");
+        let store_double = Arc::new(RecordingCredentialStore::new());
+        let manager = ProviderManager::new_for_test(&root, store_double.clone());
+        let created = manager
+            .save(
+                "codex",
+                None,
+                "Stuck Record".into(),
+                "https://stuck.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-stuck-record".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+
+        // Fault induction mirrors the persist-fault tests in providers/mod.rs:
+        // a read-only data dir makes the store commit fail.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let fault_induced = std::fs::write(root.join(".persist-fault-probe"), b"x").is_err();
+        if !fault_induced {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+                .expect("restore the data dir");
+            eprintln!("skipping persist-fault test: chmod read-only not enforced on this host");
+            return;
+        }
+        let (unresolved, warning, failures) =
+            run_provider_keyring_cleanup(&manager, "codex", &UnresolvedKeyringCleanup::new());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+
+        assert_eq!(
+            failures.len(),
+            1,
+            "the failed record deletion must reach the result: {failures:?}"
+        );
+        assert_eq!(failures[0].provider_id, created.id);
+        assert!(
+            !failures[0].reason.is_empty(),
+            "the failure carries the delete error chain for logs and tests"
+        );
+        assert!(
+            unresolved.is_empty(),
+            "a record that was never removed contributes no keyring-residue pointer: {unresolved:?}"
+        );
+        assert!(
+            warning.is_none(),
+            "with the residue channel empty the warning must stay None — the failure is reported \
+             through its own channel instead"
+        );
+        assert!(
+            manager
+                .store()
+                .record_after_reload("codex", &created.id)
+                .is_some(),
+            "the provider record must still be present on disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// Structured in-band warning from `uninstall_acp_agent(cleanup=true)`:
@@ -2211,6 +2506,20 @@ mod keyring_cleanup_lifecycle_tests {
 pub struct KeyringCleanupWarning {
     pub count: usize,
     pub details: String,
+}
+
+/// Round-32 review: a provider record whose `ProviderManager::delete` FAILED
+/// during the uninstall cleanup pass — the store commit could not remove it,
+/// so the record is still on disk. Reported SEPARATELY from the
+/// post-removal keyring-residue warning (which means "record removed, secret
+/// possibly stranded"); folding the two together would mislabel a live
+/// provider record as keychain residue. `reason` is the delete error chain
+/// for logs and tests; the user-facing clause carries provider ids only,
+/// same redaction rule as [`KeyringCleanupWarning`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProviderRemovalFailure {
+    pub provider_id: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5254,7 +5563,10 @@ impl AcpPool {
                 .await
                 .context("删除 Agent 配置任务异常退出")??;
         }
-        if let Some(agent_id) = if cleanup {
+        // Round-32 review: failed STORE-RECORD removals ride their own channel
+        // (see record_or_retire_provider_removal_failures) — a clean result
+        // here must not hide a provider record that could not be deleted.
+        let removal_failures = if let Some(agent_id) = if cleanup {
             Some(backend.agent_id().context("非 ACP 后端")?)
         } else {
             backend.agent_id()
@@ -5267,8 +5579,10 @@ impl AcpPool {
                 self.keyring_cleanup_unresolved.as_ref(),
                 self.keyring_cleanup_warnings.as_ref(),
             )
-            .await?;
-        }
+            .await?
+        } else {
+            Vec::new()
+        };
         // 渠道翻转防护：卸载后仍探测到「已安装」说明存在另一渠道的安装（如
         // 脚本目录删除后探测回落到 npm/PATH 的另一份）。如实告知，避免
         // 「卸不掉」的错觉；再次卸载会按新探测到的渠道处理另一份。
@@ -5277,6 +5591,12 @@ impl AcpPool {
         // never overwritten by it; `status.error` still carries the channel
         // flip (merged with any pre-existing status/login error, not replaced).
         let mut status = self.status_for_async(backend).await;
+        record_or_retire_provider_removal_failures(
+            &self.runtime_errors,
+            backend,
+            &removal_failures,
+            &mut status.error,
+        );
         if status.installed {
             let warning = format!(
                 "{} 已按 {} 渠道卸载，但{}",
