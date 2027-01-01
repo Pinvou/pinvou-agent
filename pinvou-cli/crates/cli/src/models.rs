@@ -15402,12 +15402,11 @@ mod tests {
         // End to end: the resolver reads the STORED pointer, so the rotated
         // value is what search would use (the env override is dropped first).
         drop(key);
-        assert_eq!(
-            resolve_search_key(&store, SearchProvider::Metaso)
-                .expect("the resolver reads the stored pointer")
-                .as_deref(),
-            Some("sk-new"),
-            "search must resolve the key at the stored slot"
+        let resolved = resolve_search_key(&store, SearchProvider::Metaso)
+            .expect("the resolver reads the stored pointer");
+        assert!(
+            matches!(&resolved, ResolvedSearchKey::Key(key) if key == "sk-new"),
+            "search must resolve the key at the stored slot: {resolved:?}"
         );
 
         // Leg 2: a failed commit on a read-only data dir — the in-lock
