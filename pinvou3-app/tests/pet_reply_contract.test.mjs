@@ -28,9 +28,9 @@ const css = readFileSync(
   'utf8',
 );
 
-assert.match(bridgeImplementation, /async function sendMessageToSession\(sessionId, text, meta\)/);
+assert.match(bridgeImplementation, /async function sendMessageToSession\(sessionId, text, meta, expectedMode\)/);
 assert.match(bridgeImplementation, /await ensureSessionBufferLoaded\(sid\)/);
-assert.match(bridgeImplementation, /if \(isBusyFor\(sid\)\)/);
+assert.match(bridgeImplementation, /if \(isBusyFor\(sid\) \|\| \(targetQueue && targetQueue\.length > 0\)\)/);
 assert.match(bridgeImplementation, /runSyncOnSession\(sid/);
 assert.match(bridgeImplementation, /doSendFor\(sid, content, content, \[\]/);
 assert.match(bridge, /sendMessageToSession\s*:\s*sendMessageToSession|sendMessageToSession(?=\s*[,}])/);

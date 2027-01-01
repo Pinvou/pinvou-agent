@@ -27,6 +27,6 @@ pub(crate) mod windowless_host;
 #[cfg(test)]
 mod multiagent_regression_tests;
 #[cfg(test)]
-mod route_wire_cap_tests;
+pub(crate) mod route_wire_cap_tests;
 #[cfg(test)]
 mod strict_mode_validation_tests;

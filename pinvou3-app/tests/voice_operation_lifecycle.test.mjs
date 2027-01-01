@@ -459,7 +459,7 @@ test("chatview: the task lane consumes only its own draft and maps restored to n
   const chatViewSource = read("src/features/chat/ChatView.jsx");
   assert.match(
     chatViewSource,
-    /sendChatMessage\(outgoingText, \{ \.\.\.context, draftOwner: owner \}\)/,
+    /sendChatMessage\(outgoingText, \{\s*\.\.\.context, draftOwner: owner, unsentDraftReservation, unsentDraftText: constrained\.text,\s*\}\)/,
     "the task lane must pass the draft owner through sendChatMessage",
   );
   assert.match(
@@ -880,7 +880,7 @@ test("sends: dispatched sends settle their voice operation as accepted in both l
   // (a source-regex count of the settle calls cannot see that — this pin can).
   const chatViewSource = read("src/features/chat/ChatView.jsx");
   const mergeAnchor = chatViewSource.indexOf("meta = Object.assign({}, meta, voiceMeta);");
-  const sendAnchor = chatViewSource.indexOf("bridge.chat.sendMessage(visibleOutgoing, meta, voiceOwner)");
+  const sendAnchor = chatViewSource.search(/bridge\.chat\.sendMessage\(visibleOutgoing, meta, voiceOwner, composerMode, \{\s*steerTarget: voiceMeta\?\.steerTarget \?\? null,/);
   assert.ok(mergeAnchor >= 0, "dispatchChatMessage must merge voiceMeta into meta");
   assert.ok(sendAnchor > mergeAnchor, "the voiceMeta merge must happen before the sendMessage call");
   // Above the merge: sendChatMessage must resolve the parked operation id,
@@ -892,13 +892,15 @@ test("sends: dispatched sends settle their voice operation as accepted in both l
   const funnelStart = chatViewSource.indexOf("const sendChatMessage = useCallback(async (text, voiceContext) => {");
   const resolveAnchor = chatViewSource.indexOf("bridge.voice.getVoiceOperationId(activeSessionId || null, 'chat')", funnelStart);
   const beginAnchor = chatViewSource.indexOf("bridge.voice.beginVoiceSubmission(operationId)", funnelStart);
-  const metaAnchor = chatViewSource.indexOf("const meta = { voiceOperationId: operationId };", funnelStart);
-  const dispatchAnchor = chatViewSource.indexOf("dispatchChatMessage(text, meta, voiceContext?.draftOwner)", funnelStart);
+  const metaAnchor = chatViewSource.indexOf("voiceOperationId: operationId,", funnelStart);
+  const dispatchAnchor = chatViewSource.indexOf("dispatchChatMessage(text, meta, owner, unsentDraftReservation, unsentDraftText)", funnelStart);
   assert.ok(funnelStart >= 0, "the ChatView send funnel must exist");
   assert.ok(resolveAnchor > funnelStart, "sendChatMessage must resolve the parked chat-lane operation id");
-  assert.ok(beginAnchor > resolveAnchor, "sendChatMessage must begin the submission before dispatching");
-  assert.ok(metaAnchor > beginAnchor, "sendChatMessage must build the meta funnel object before dispatching");
-  assert.ok(dispatchAnchor > metaAnchor, "sendChatMessage must pass the meta object into dispatchChatMessage");
+  const reservationGate = chatViewSource.indexOf("if (unsentDraftReservation === false) return false;", funnelStart);
+  assert.ok(metaAnchor > resolveAnchor, "sendChatMessage must build the meta funnel object before dispatching");
+  assert.ok(reservationGate > metaAnchor, "recovery capacity must be confirmed before starting the submission");
+  assert.ok(beginAnchor > reservationGate, "sendChatMessage must begin the submission only after recovery admission");
+  assert.ok(dispatchAnchor > beginAnchor, "sendChatMessage must pass the meta object into dispatchChatMessage");
   assert.match(
     chatViewSource,
     /!== voiceOwner\.draftEpoch\)\)\) \{[\s\S]{0,300}?pendingModeScopeMigrationRef\.current = null;[\s\S]{0,100}?return false;/,

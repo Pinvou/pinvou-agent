@@ -81,7 +81,7 @@
   const STATE_SLICE_FIELDS = {
     platform: ["appVersion", "backendOnline", "platformCapabilities"],
     sessions: ["sessions", "archivedSessions", "activeSessionId", "sessionBusy", "draftEpoch", "draftWorkspacePath"],
-    chat: ["activeSkill", "artifacts", "artifactChange", "attachments", "busy", "chatItems", "compactionSeq", "compactionStarts", "compactingSessions", "composerDraft", "composerPrefill", "messages", "modeState", "planSnapshot", "queued", "thinking", "tokens", "turnDirtyArtifacts", "turnPresentedArtifacts", "turnTimeline"],
+    chat: ["activeSkill", "artifacts", "artifactChange", "attachments", "busy", "chatItems", "compactionSeq", "compactionStarts", "compactingSessions", "composerDraft", "composerDraftRevision", "composerPrefill", "messages", "modeState", "planSnapshot", "queued", "thinking", "tokens", "turnDirtyArtifacts", "turnPresentedArtifacts", "turnTimeline", "unsentDrafts"],
     voice: ["voiceInput", "voiceAsrSetup"],
     knowledge: ["kbModelSetup", "mountedCollection", "mountedCollections", "mountedRemoteCollections", "mountedCollectionsRevision"],
     scheduled: ["scheduledRunContext", "scheduledTaskAutoOpenId", "scheduledTaskBusyAction", "scheduledTaskCreationSessionId", "scheduledTaskDetail", "scheduledTaskError", "scheduledTaskErrorKind", "scheduledTaskLoading", "scheduledTaskPendingGuide", "scheduledTaskRecentRuns", "scheduledTaskRuns", "scheduledTasks", "scheduledTaskSelectionGeneration", "selectedScheduledTaskId"],
@@ -141,7 +141,7 @@
       scheduledTaskBackendInput, forgetScheduledTaskTemplateSource, addChatItem, enterDraft,
       switchToSessionInternal, openScheduledRunChatOnce, purgeSessionBuffer, refreshHistoryList,
       normalizeTerminalTail, latestShellToolIsWaitObserver, clearMonitorBaseline,
-      loadSessionModel, setActiveModel, currentDraftModeState, setDraftMode,
+      loadSessionModel, setActiveModel, currentDraftModeState, setDraftMode, initialSessionMode = "auto",
       applyAuthoritativeModeState, sendMessage, pushUserEcho, dialogOpen, addAttachmentByPath,
       ensureSession, stopMediaTracks, finishVoiceInput, BT_TABLE, PINVOU_SCENE_EVENTS_STORAGE_PREFIX, sessionStates,
       sessionBufferTouchClock, scheduledRunSessionOwners, scheduledRunOwnerTouchClock, MAX_SCHEDULED_RUN_SESSION_OWNERS, scheduledTaskTemplateSources, scheduledTaskRequestTokens,
@@ -302,11 +302,7 @@
     // (pinvouSummonTicket,见 summonPinvou)只入账不写 UI(r3 审 m-minor:否则
     // 新会话里品/悟最长被静默吞 180s)。旧 settle 的 finally 命中同令牌时再赋
     // false 也幂等。
-    // 注意:本函数不止切 session 时跑——runSyncOnSession 后台同步(定时任务/记忆
-    // 运行等)也会借它临时换缓冲,守卫随之被放,等于"在途也允许再召唤"。后果只是
-    // 已接受的两次并发付费调用(dismiss 同代价);序号门保证无泄漏、无错窗注入
-    // (r4 审 m6 核过)。若要收紧成严格 session-switch 语义,在切走时 bump
-    // pinvouSummonTicket 即可让旧 settle 永不匹配。
+    // Temporary background projection saves and restores the visible review.
     state.pinvouSummoning = false;
     state.turnDirtyArtifacts = []; // turn 临时态,切 session 清空,别串到新 session
     state.turnPresentedArtifacts = [];
@@ -723,10 +719,8 @@
       remoteCommittedRevision: "",
       sessionRevision: "",
       planSnapshot: { plan: null, todos: null },
-      // Fresh buffers start at the lane default ("auto") like the bridge's
-      // own state init — a stray event materializing this buffer before the
-      // awaited sync lands must not display full-auto (round-8 L7-6).
-      modeState: { mode: "auto" },
+      // A materialized desktop session remains unconfirmed until hydration.
+      modeState: { mode: initialSessionMode },
       thinking: { active: false, phase: "thinking", toolName: "", startedAt: 0 },
       tokens: { input: 0, max: state.tokens.max },
       activePersona: null, // 卡片池: 该 session 加持的专家面具(挂件用)
@@ -1704,7 +1698,7 @@
   }
 
   // web+tauriChat 共享（DI：itemIdSeq 由两条 lane 以 get/set 单元格传入）
-  async function sendMessageToSession(sessionId, text, meta) {
+  async function sendMessageToSession(sessionId, text, meta, expectedMode) {
     const sid = String(sessionId || "").trim();
     const content = String(text || "").trim();
     if (!sid) throw new Error(bt("targetSessionMissing"));
@@ -1712,15 +1706,22 @@
     const exists = state.sessions.some(function (session) { return String(session.id) === sid; });
     if (!exists) throw new Error(bt("targetSessionMissing"));
 
+    if (expectedMode !== undefined && !["plan", "auto", "yolo"].includes(expectedMode)) {
+      throw new Error("session_mode_changed");
+    }
+    const enqueue = () => runSyncOnSession(sid, function () {
+      const item = makeQueuedMessage(++itemIdSeq.value, content, content, content, [], meta || null, false);
+      if (expectedMode !== undefined) {
+        item.expectedMode = expectedMode;
+        item.requiredVisibleMode = expectedMode;
+      }
+      state.queued.push(item);
+    });
     await ensureSessionBufferLoaded(sid);
     let targetBuffer = getBuffer(sid);
     const targetQueue = targetBuffer && targetBuffer.queued;
     if (isBusyFor(sid) || (targetQueue && targetQueue.length > 0)) {
-      runSyncOnSession(sid, function () {
-        state.queued.push(makeQueuedMessage(
-          ++itemIdSeq.value, content, content, content, [], meta || null, false
-        ));
-      });
+      enqueue();
       notifyContained();
       if (!isBusyFor(sid)) flushQueuedContainingThrow(sid);
       return { accepted: true, queued: true };
@@ -1733,16 +1734,12 @@
     }
     targetBuffer = getBuffer(sid);
     if (isBusyFor(sid) || (targetBuffer.queued && targetBuffer.queued.length > 0)) {
-      runSyncOnSession(sid, function () {
-        state.queued.push(makeQueuedMessage(
-          ++itemIdSeq.value, content, content, content, [], meta || null, false
-        ));
-      });
+      enqueue();
       notifyContained();
       if (!isBusyFor(sid)) flushQueuedContainingThrow(sid);
       return { accepted: true, queued: true };
     }
-    const completion = doSendFor(sid, content, content, [], meta || null, false, true)
+    const completion = doSendFor(sid, content, content, [], meta || null, false, true, expectedMode)
       .then(
         function () { return { ok: true }; },
         function (error) { return { ok: false, error }; }
@@ -2238,6 +2235,9 @@
   function applyDeletedSession(id) {
     if (typeof id !== "string" || !id) return false;
     purgeModeSyncStateForSession(id);
+    for (const source of activeComposerSends.get(state) || []) {
+      if (source.sessionId === id) source.deleted = true;
+    }
     invalidateScheduledRecentRunsForSession(id);
     purgeSessionBuffer(id);
     state.sessions = state.sessions.filter(function (session) { return session.id !== id; });
@@ -3493,6 +3493,7 @@
 
   // web+tauriChat 共享
   function dismissPinvouReview() {
+    if (state.pinvouModal?.transferDispatching) return;
     // 关窗即解召唤守卫:否则若在 await 期间被关(切 session 等路径),会留下"窗没了但
     // pinvouSummoning 仍 held"的死区——重复点品/悟在守卫处(summonPinvou 开头)被吞,要等
     // 整个直连模型调用(本地 5-30s,云端思考模型最长 180s 超时)返回才解锁。注意关窗
@@ -4702,7 +4703,7 @@
       // the effects below run in one synchronous continuation.
       if (!settleModeSwitchSuccess(sid, switchAttempt)) { notify(); return; }
       const st = outcome && outcome.state ? outcome.state : outcome;
-      applyAuthoritativeModeState(sid, st);
+      applyAuthoritativeModeState(sid, st, "plan");
       if (outcome && outcome.persist_error) {
         // Durability signal (review round-r8 P2): effective now, not
         // persisted — an unsaved note, not a failure.
@@ -4761,7 +4762,7 @@
   }
 
   // web+tauriInteraction 共享
-  async function exitPlanToYolo(targetSessionId) {
+  async function exitPlanToYolo(targetSessionId, options) {
     // The caller may pin the target session explicitly: the YOLO confirmation
     // gate issues the switch only after several await round-trips, by which
     // time the user may have switched away and the live active session is no
@@ -4787,7 +4788,7 @@
       // its old state back or emit its durability note.
       if (!settleModeSwitchSuccess(sid, switchAttempt)) { notify(); return; }
       const st = outcome && outcome.state ? outcome.state : outcome;
-      applyAuthoritativeModeState(sid, st);
+      applyAuthoritativeModeState(sid, st, options?.resumeQueued ? "yolo" : undefined);
       if (outcome && outcome.persist_error) {
         addSystemItemFor(sid, bt("modePersistFailed") + outcome.persist_error);
       }
@@ -4795,10 +4796,43 @@
     notify();
   }
 
+  function isModeRejection(error) {
+    return error === "session_mode_changed" || error?.message === "session_mode_changed";
+  }
+
   // web+tauriInteraction 共享
-  async function planStuckReplan(itemId) {
-    patchItemById(itemId, { resolved: true, statusLabel: bt("replanRequested") }); notify();
-    await sendMessage(bt("planStuckReplanPrompt"));
+  async function planStuckReplan(itemId, options = { restoreToDraft: false }) {
+    const sid = state.activeSessionId;
+    const item = state.chatItems.find(card => card.id === itemId);
+    if (!sid || !item || item.resolved) return;
+    const requested = bt("replanRequested");
+    const previousStatus = item.statusLabel;
+    // Hydration copies presentation cards and may assign a new row id.
+    // The private symbol survives that copy without entering published state.
+    const attempt = Symbol("replan");
+    item[attempt] = true;
+    patchItemById(itemId, { resolved: true, statusLabel: requested });
+    notify();
+    let declined = false;
+    try {
+      const result = state.activeSessionId === sid && await sendMessage(
+        bt("planStuckReplanPrompt"), undefined, undefined, undefined, options,
+      );
+      declined = result === false;
+    } catch {
+      declined = true;
+    } finally {
+      const cards = state.activeSessionId === sid ? state.chatItems : sessionStates.value[sid]?.chatItems;
+      const current = cards?.find(card => card[attempt]);
+      if (current) {
+        delete current[attempt];
+        if (declined && current.resolved && current.statusLabel === requested) {
+          Object.assign(current, { resolved: false, statusLabel: previousStatus });
+          notify();
+        }
+      }
+      delete item[attempt];
+    }
   }
 
   // web+tauriInteraction 共享
@@ -5653,23 +5687,53 @@
   // web+tauriChat 共享（FE14 wave 4）
   // §2 按勾选裁决:resolution 已由前端写回 review 对象(引用→sidecar),这里持久化 +
   // 把勾「让AI改」的条目走 B1 发定向修订指令(只改对应段落、禁全文重写)。Boss 驾驶,非自动。
-  async function resolvePinvouReview(resolutions, actions) {
-    // 检阅发生的会话归属捕获：persist 挂起期间用户可能切走，修订指令必须发回
-    // 检阅会话，不得漂进当前 active 会话（审计）。
+  async function resolvePinvouReview(resolutions, actions, expectedMode) {
+    const modal = state.pinvouModal;
+    if (!modal || modal.transferPending) return;
+    // Persistence and admission can both outlive the originating dialog.
     const reviewSid = state.activeSessionId;
-    // 弹窗只一个 review(state.pinvouModal.review),直接在它上面写 resolution——不靠 pos 定位
-    // (根治连续召唤 pos 重复串卡)。它和 sidecar entry.review 同引用,写它=写 sidecar。
-    const isWu = !!(state.pinvouModal && state.pinvouModal.coverage); // 关窗前取,供转交标品/悟
-    const review = state.pinvouModal && state.pinvouModal.review;
+    const review = modal.review;
     if (review && resolutions) {
       (review.recommendations || []).forEach(function (r, k) { if (resolutions.recs && resolutions.recs[k]) r.resolution = resolutions.recs[k]; });
       (review.issues || []).forEach(function (x, k) { if (resolutions.issues && resolutions.issues[k]) x.resolution = resolutions.issues[k]; });
       (review.coverage || []).forEach(function (g, k) { if (resolutions.coverage && resolutions.coverage[k]) g.resolution = resolutions.coverage[k]; });
     }
-    await persistPinvouReviews(); // 落盘,配合后端 preserve_resolutions 防覆盖
-    state.pinvouModal = null; // 裁决完关窗
-    notify();
-    if (!actions || !actions.length) return;
+    modal.transferPending = true;
+    modal.transferError = null;
+    try {
+      const persistence = persistPinvouReviews();
+      notify();
+      await persistence;
+      if (state.activeSessionId !== reviewSid || state.pinvouModal !== modal) return;
+      const transferText = reviewTransferPrompt(actions || []);
+      if (reviewSid && transferText) {
+        modal.transferDispatching = true;
+        notify();
+        if (state.activeSessionId !== reviewSid || state.pinvouModal !== modal) return;
+        const result = await sendMessage(
+          transferText, { pinvouTransfer: modal.coverage ? "悟" : "品" }, undefined, expectedMode, { restoreToDraft: false },
+        );
+        if (result === false) {
+          modal.transferError = "unsent";
+          return;
+        }
+      }
+      if (state.pinvouModal === modal) state.pinvouModal = null;
+    } catch (error) {
+      if (isModeRejection(error)) {
+        modal.requiresModeConfirmation = true;
+        modal.transferError = bt("sessionModeChanged");
+      } else {
+        modal.transferError = "unsent";
+      }
+    } finally {
+      modal.transferPending = false;
+      modal.transferDispatching = false;
+      notify();
+    }
+  }
+
+  function reviewTransferPrompt(actions) {
     // 按动作类型分组,组装一条 Boss 消息发给主 AI(Boss 驾驶,非自动回传):
     //   fix/verify=产物缺陷定向修订(verify 先核实);adopt=Boss 已定的决策;ask=让 AI 正式问。
     const fix = actions.filter(function (a) { return a.t === "fix"; });
@@ -5703,8 +5767,7 @@
       fill.forEach(function (a) { parts.push("- " + a.dimension + (a.suggestion ? "：" + a.suggestion : "")); });
       parts.push(bt("reviewFillFooter"));
     }
-    // 已切走则放弃发指令（修订指令属于检阅会话，漂进别的会话会误导其上下文）。
-    if (parts.length && reviewSid && state.activeSessionId === reviewSid) sendMessage(parts.join("\n"), { pinvouTransfer: isWu ? "悟" : "品" });
+    return parts.join("\n");
   }
 
   // web:158313+tauriSessions:47342 共享
@@ -6454,6 +6517,7 @@
     buf.loadedFromDisk = true;
     buf.sessionRevision = String(saved.transcript_revision || saved.transcriptRevision || buf.sessionRevision || "");
     buf.localTurnOwned = false;
+    buf.localTurnAdmission = null;
     buf.remoteTurnActive = false;
     buf.remoteTerminalSeen = false;
     buf.remoteBaselineMessageCount = null;
@@ -6670,6 +6734,111 @@
     return record;
   }
 
+  // A late event may recreate a buffer after deletion. Track the source
+  // independently for the lifetime of each pending composer send.
+  const activeComposerSends = new WeakMap();
+  async function trackComposerSend(state, send) {
+    let pending = activeComposerSends.get(state);
+    if (!pending) {
+      pending = new Set();
+      activeComposerSends.set(state, pending);
+    }
+    const source = { sessionId: state.activeSessionId, deleted: false };
+    pending.add(source);
+    try {
+      return await send(source);
+    } finally {
+      pending.delete(source);
+      if (!pending.size) activeComposerSends.delete(state);
+    }
+  }
+
+  let unsentDraftId = 0;
+  const MAX_UNSENT_DRAFTS = 256;
+  const MAX_UNSENT_DRAFT_CHARS = 1000000;
+  const pendingUnsentDrafts = new WeakMap();
+
+  function unsentDraftUsage(state, reservations, except) {
+    const drafts = state.unsentDrafts || [];
+    let count = drafts.length;
+    let chars = drafts.reduce((total, draft) => total + String(draft.text || "").length, 0);
+    for (const [token, reservation] of reservations || []) {
+      if (token === except) continue;
+      count++;
+      chars += reservation.chars;
+    }
+    return { count, chars };
+  }
+
+  // Reserve before a send can clear the source or await navigation. An
+  // accepted in-flight send must have room to restore its text if needed.
+  function reserveUnsentDraft(state, text, originSessionId = state.activeSessionId || null) {
+    if (!text) return null;
+    let reservations = pendingUnsentDrafts.get(state);
+    const usage = unsentDraftUsage(state, reservations);
+    if (usage.count >= MAX_UNSENT_DRAFTS || usage.chars + text.length > MAX_UNSENT_DRAFT_CHARS) return false;
+    if (!reservations) {
+      reservations = new Map();
+      pendingUnsentDrafts.set(state, reservations);
+    }
+    const token = {};
+    reservations.set(token, { chars: text.length, originSessionId });
+    return token;
+  }
+
+  function fitUnsentDraftReservation(state, token, text) {
+    const reservations = pendingUnsentDrafts.get(state);
+    const reservation = reservations?.get(token);
+    if (!reservation) return false;
+    if (text.length <= reservation.chars) return true;
+    const usage = unsentDraftUsage(state, reservations, token);
+    if (usage.chars + text.length > MAX_UNSENT_DRAFT_CHARS) return false;
+    reservation.chars = text.length;
+    return true;
+  }
+
+  function releaseUnsentDraft(state, token) {
+    const reservations = pendingUnsentDrafts.get(state);
+    if (!reservations) return;
+    reservations.delete(token);
+    if (!reservations.size) pendingUnsentDrafts.delete(state);
+  }
+
+  function retainUnsentDraft(state, text, notify, reservationToken) {
+    if (!text) return false;
+    const token = reservationToken || reserveUnsentDraft(state, text);
+    if (!token || !fitUnsentDraftReservation(state, token, text)) return false;
+    const reservation = pendingUnsentDrafts.get(state).get(token);
+    releaseUnsentDraft(state, token);
+    state.unsentDrafts = [...(state.unsentDrafts || []), {
+      id: ++unsentDraftId, text, originSessionId: reservation.originSessionId,
+    }];
+    try {
+      notify();
+    } catch {
+      // The draft is already retained; a subscriber error must not report a
+      // failed restore or cause the same text to be recovered twice.
+    }
+    return true;
+  }
+
+  function takeUnsentDraft(state, id, notify, destination, setComposerDraft) {
+    const drafts = state.unsentDrafts || [];
+    const draft = drafts.find(entry => entry.id === id);
+    if (!draft) return false;
+    if (destination) {
+      if (state.activeSessionId !== destination.sessionId || state.draftEpoch !== destination.draftEpoch) return false;
+      const current = String(state.composerDraft || "");
+      const text = current ? current + "\n" + draft.text : draft.text;
+      if (text.length > destination.maxLength) return "too_long";
+      setComposerDraft(text);
+      state.composerDraftRevision = (state.composerDraftRevision || 0) + 1;
+    }
+    state.unsentDrafts = drafts.filter(entry => entry.id !== id);
+    notify();
+    return true;
+  }
+
   // Approval resolution/tombstone state machine shared by the desktop and web
   // bridges (review MAJOR): the decision allowlist, session\0approvalId key,
   // 512-entry hard cap, in-flight replay pinning, window-close trim, and
@@ -6842,6 +7011,12 @@
     STATE_SLICE_FIELDS,
     // F-FE13-2：assistant_done 时间线记录构建器（无 deps，静态共享）。
     buildAssistantDoneTimelineRecord,
+    trackComposerSend,
+    reserveUnsentDraft,
+    fitUnsentDraftReservation,
+    releaseUnsentDraft,
+    retainUnsentDraft,
+    takeUnsentDraft,
     // Shared approval-resolution/tombstone tracker (web + desktop lanes).
     isApprovalResolutionDecision,
     createApprovalTombstoneTracker,

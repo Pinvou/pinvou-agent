@@ -15,6 +15,7 @@ const packageJson = JSON.parse(
 
 const helperFiles = new Set([
   "bridge_domain_contract.mjs",
+  "chat_steer_cases.js",
   "ui_test_server.js",
 ]);
 const platformRuntimeSmokes = new Set([

@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
- * Static and behavioral regression checks for the scheduled-task frontend shell.
+ * Regression checks for scheduled tasks, the chat bridges, and review transfer.
  *
  * Run: node --test pinvou3-app/tests/scheduled_tasks_unit.test.js
  * The scheduled-task page now exposes four templates (three office templates + the
  * "记忆整理" (memory organize) template; see the memory_organize kind assertion).
  */
 const assert = require('assert');
+const runChatSteerCases = require('./chat_steer_cases.js');
 const fs = require('fs');
 const hostConsole = console;
 const path = require('path');
@@ -52,11 +53,13 @@ const captureFeatureSurfaceGlue = `
 ;(function () {
   const registry = window.__PINVOU_TAURI_BRIDGE_FEATURES__;
   const captured = window.__PINVOU_TEST_FEATURE_SURFACE__ = {};
+  const contexts = window.__PINVOU_TEST_FEATURE_CONTEXTS__ = {};
   Object.keys(registry).forEach(function (name) {
     const factory = registry[name];
     registry[name] = function (context) {
       const feature = factory(context);
       captured[name] = feature;
+      contexts[name] = context;
       return feature;
     };
   });
@@ -969,18 +972,25 @@ function createBridgeHarness(sharedStorage, runtimeOptions) {
   const rawBridge = window.TauriBridge;
   const featureSurface = window.__PINVOU_TEST_FEATURE_SURFACE__ || {};
   const bridge = bridgeKind === "web" ? {
+    lifecycle: { init: rawBridge.init },
     sessions: {
       switchToSession: function (id) { return rawBridge.switchToSession(id); },
       createNewSession: function () { return rawBridge.createNewSession(); },
     },
     chat: {
       sendMessage: function (text, meta) { return rawBridge.sendMessage(text, meta); },
+      getComposerDraft: rawBridge.getComposerDraft,
+      setComposerDraft: rawBridge.setComposerDraft,
       sendMessageToSession: function (sid, text, meta) { return rawBridge.sendMessageToSession(sid, text, meta); },
       prioritizeQueued: function (sid, id) { return rawBridge.prioritizeQueued(sid, id); },
       editQueued: function (sid, id, text) { return rawBridge.editQueued(sid, id, text); },
     },
     interaction: {
       editLastTurn: function (text) { return rawBridge.editLastTurn(text); },
+      planStuckReplan: rawBridge.planStuckReplan,
+      syncModeState: rawBridge.syncModeState,
+      summonPinvou: rawBridge.summonPinvou,
+      resolvePinvouReview: rawBridge.resolvePinvouReview,
     },
     attachments: {
       addAttachmentByPath: function (path) { return rawBridge.addAttachmentByPath(path); },
@@ -1024,6 +1034,9 @@ function createBridgeHarness(sharedStorage, runtimeOptions) {
     calls,
     storageData,
     dialogCalls,
+    desktopChatBuffer: function (sid) {
+      return window.__PINVOU_TEST_FEATURE_CONTEXTS__.chat.sessionStates[sid];
+    },
     getStructuredCloneCalls: function () { return structuredCloneCalls; },
     getWindowEvents: function (type) {
       return dispatchedWindowEvents.filter(function (event) { return !type || event.type === type; });
@@ -3651,7 +3664,7 @@ async function interruptQueuedSteeredChipWithdrawsBeforeSending() {
   );
 }
 
-async function interruptQueuedFailureRestoresChipToQueue() {
+async function interruptQueuedFailureRestoresChipToQueue(throwDuringDrain = false) {
   const harness = createBridgeHarness();
   const bridge = harness.bridge;
   assert.strictEqual(await bridge.sessions.switchToSession("chat-queue-zap-fail"), true);
@@ -3666,8 +3679,28 @@ async function interruptQueuedFailureRestoresChipToQueue() {
   await tick();
   const queuedId = bridge.state.getMany(['sessions', 'chat', 'scheduled']).queued[0].id;
 
-  const result = await bridge.chat.interruptAndSendQueued("chat-queue-zap-fail", queuedId);
+  let sawRestoredChip = false;
+  let subscriberThrew = false;
+  const unsubscribe = throwDuringDrain
+    ? bridge.state.subscribe("chat", function (snapshot) {
+      const restored = snapshot.queued.some(item => item.id === queuedId && !item.steered);
+      if (restored) sawRestoredChip = true;
+      if (sawRestoredChip && !restored && !subscriberThrew) {
+        subscriberThrew = true;
+        throw new Error("compensating drain subscriber failure");
+      }
+    })
+    : () => {};
+  let result;
+  try {
+    result = await bridge.chat.interruptAndSendQueued("chat-queue-zap-fail", queuedId);
+  } finally {
+    unsubscribe();
+  }
   assert.strictEqual(result, false, "zap failure returns false");
+  if (throwDuringDrain) {
+    assert.ok(subscriberThrew, "the subscriber interrupted the compensating drain");
+  }
   await tick();
   await tick();
   const view = bridge.state.getMany(['sessions', 'chat', 'scheduled']);
@@ -9442,6 +9475,14 @@ function scheduledTaskDraftCronRejectBehavior() {
     });
   }
 
+let suiteCompleted = false;
+process.once('beforeExit', () => {
+  if (!suiteCompleted && !process.exitCode) {
+    console.error('Scheduled tasks tests stopped before the final assertion');
+    process.exitCode = 1;
+  }
+});
+
 Promise.resolve()
   .then(scheduleCronExprBehavior)
   .then(scheduleRruleFieldsBehavior)
@@ -9547,7 +9588,8 @@ Promise.resolve()
   .then(prioritizeQueuedSteerPromotesVisuallyWithoutWithdrawal)
   .then(prioritizeQueuedSteerBehindSteerRefuses)
   .then(interruptQueuedSteeredChipWithdrawsBeforeSending)
-  .then(interruptQueuedFailureRestoresChipToQueue)
+  .then(() => interruptQueuedFailureRestoresChipToQueue())
+  .then(() => interruptQueuedFailureRestoresChipToQueue(true))
   .then(interruptQueuedWhileIdleSendsWithoutCancel)
   .then(steerInvokeHangTimesOutAndRestoresInput)
   .then(interruptQueuedFailureLeavesFlushableChip)
@@ -9608,6 +9650,7 @@ Promise.resolve()
   .then(function () { return editLastTurnCutsAtRealUserMessageBeforeToolResult("web"); })
   .then(function () { return rejectedEditRestoresAuthoritativeTranscript("tauri"); })
   .then(function () { return rejectedEditRestoresAuthoritativeTranscript("web"); })
+  .then(() => runChatSteerCases({ createBridgeHarness, indexHtml, tick }))
   .then(remoteAcceptPlanConvergesAcrossClients)
   .then(activePlanSurvivesUnrelatedTerminalHydrate)
   .then(activePlanHydrateMigratesTicketWithoutDuplicate)
@@ -9634,7 +9677,10 @@ Promise.resolve()
   .then(scheduledDeliveredTargetCompositionBehavior)
   .then(scheduledTaskWriteSanitizationBehavior)
   .then(remoteSessionDeletionConvergesPresentationState)
-  .then(function () { console.log('PASS scheduled tasks unit'); })
+  .then(function () {
+    suiteCompleted = true;
+    console.log('PASS scheduled tasks unit');
+  })
   // eslint-disable-next-line unicorn/prefer-top-level-await -- the smoke script already has an async main() structure
   .catch(function (error) {
     console.error(error && error.stack || error);

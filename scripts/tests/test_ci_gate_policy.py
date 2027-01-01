@@ -3423,6 +3423,7 @@ class CiGatePolicyTests(unittest.TestCase):
         for relative in (
             "pinvou3-app/src-tauri/src/features/assistant/forwarder_native_tests.rs",
             "pinvou3-app/src-tauri/src/app/commands/marketplace/uninstall_native_tests.rs",
+            "pinvou3-app/src-tauri/src/app/commands/native_test_support.rs",
         ):
             source = (ROOT / relative).read_text(encoding="utf-8")
             self.assertIn(
@@ -3435,6 +3436,17 @@ class CiGatePolicyTests(unittest.TestCase):
                 source,
                 f"{relative} must give its harness thread the 16 MiB stack floor",
             )
+        for relative in (
+            "pinvou3-app/src-tauri/src/app/commands/chat/mode_admission_native_tests.rs",
+            "pinvou3-app/src-tauri/src/app/commands/marketplace/uninstall_native_tests.rs",
+        ):
+            source = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn("native_test_support::with_native_pool", source)
+            self.assertIn("with_native_pool(", source)
+        engine = (ROOT / "pinvou3-app/src-tauri/src/features/assistant/engine.rs").read_text(encoding="utf-8")
+        checked = engine.split("fn checked_steer_terminal_retires_bound_input_and_preserves_unchecked_input() {", 1)[1]
+        checked = checked.split("\n    }", 1)[0]
+        self.assertIn("run_on_engine_thread(", checked)
         # (6) the Linux CLI legs install libclang-dev (libspa-sys bindgen
         # build input) and tzdata (named-zone data for DST contracts), and
         # assert the zone file actually landed.

@@ -25,11 +25,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import * as modelRecovery from '../src/features/conversation/model-recovery.js';
+import './helpers/i18n-all.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 
-let invokeResponse = async () => null;
+let invokeResponse = async command => command === 'list_sessions' ? [] : null;
+const tauriListeners = new Map();
 const localStorage = {
   getItem: () => null,
   setItem() {},
@@ -38,9 +41,17 @@ const localStorage = {
 const windowObject = {
   __TAURI__: {
     core: { invoke: (...args) => invokeResponse(...args) },
-    event: { listen: async () => () => {} },
+    event: {
+      listen: async (name, listener) => {
+        const entries = tauriListeners.get(name) ?? new Set();
+        entries.add(listener);
+        tauriListeners.set(name, entries);
+        return () => entries.delete(listener);
+      },
+    },
     dialog: { open: async () => null },
   },
+  PinvouModelRecovery: modelRecovery,
   performance: { now: () => 0 },
   addEventListener() {},
   localStorage,
@@ -49,6 +60,7 @@ const windowObject = {
 };
 const context = vm.createContext({
   window: windowObject,
+  PinvouModelRecovery: modelRecovery,
   document: {
     addEventListener() {},
     createElement: () => ({ style: {} }),
@@ -259,3 +271,54 @@ assert.deepEqual(replayRows(), expectedReplayRows);
 assert.deepEqual(replayLoads, ['replay-A', 'replay-B']);
 assert.equal(firstReplaySnapshot.chatItems[1].output, 'complete', 'later navigation must not mutate an old published tool');
 unsubscribeReplay();
+
+// A detached child may emit its final recovery event after the source
+// session was deleted and while the checked composer send is still pending.
+const sourceId = 'deleted-source';
+const destinationId = 'next-session';
+let signalAdmission;
+let rejectAdmission;
+let signalHistoryLoaded;
+const historyLoaded = new Promise(resolve => { signalHistoryLoaded = resolve; });
+const admissionRequested = new Promise(resolve => { signalAdmission = resolve; });
+const admissionResult = new Promise((_, reject) => { rejectAdmission = reject; });
+invokeResponse = async (command, args) => {
+  if (command === 'load_session') return { metadata: { id: args.id, title: args.id }, messages: [], artifacts: [] };
+  if (command === 'list_sessions') return [{ id: sourceId }, { id: destinationId }];
+  if (command === 'list_archived_sessions') {
+    signalHistoryLoaded();
+    return [];
+  }
+  if (command === 'get_mode_state') return { mode: 'yolo' };
+  if (command === 'chat') {
+    signalAdmission(args);
+    return admissionResult;
+  }
+  return null;
+};
+const emitTauriEvent = (event, payload) => {
+  assert.ok(tauriListeners.get(event)?.size);
+  for (const listener of tauriListeners.get(event)) listener({ event, payload });
+};
+const emitChildRecovery = state => emitTauriEvent('chat:transient_error', {
+  session_id: sourceId,
+  error: 'Rate limit exceeded: model recovery state changed',
+  model_recovery: { agent_id: 'child', operation_id: 'source-recovery', state, attempt: 1, max_attempts: 3 },
+});
+emitTauriEvent('session:list_changed', {});
+await historyLoaded;
+assert.equal(await api.sessions.switchToSession(sourceId), true);
+emitChildRecovery('waiting');
+assert.equal(api.state.get('chat').chatItems.filter(modelRecovery.isActiveChildRecoveryNotice).length, 1);
+const send = api.chat.sendMessage('unsent source text', null, null, 'yolo');
+const request = await admissionRequested;
+assert.equal(request.sessionId, sourceId);
+assert.equal(request.expectedMode, 'yolo');
+assert.equal(await api.sessions.switchToSession(destinationId), true);
+api.chat.setComposerDraft('destination text');
+assert.equal(await api.sessions.deleteSession(sourceId), true, api.state.get('chat').chatItems.at(-1)?.text);
+emitChildRecovery('stopped');
+rejectAdmission(new Error('session_mode_changed'));
+assert.equal(await send, 'restored');
+assert.equal(api.chat.getComposerDraft(), 'destination text');
+assert.equal(api.state.get('chat').unsentDrafts?.[0]?.text, 'unsent source text');

@@ -141,7 +141,7 @@ const REFS = [{ sessionId: 'abc123', title: '设计稿' }];
 const REFS_ONLY_BLOCK = buildSessionMentionBlock(REFS);
 const BLOCK_AND_BODY = REFS_ONLY_BLOCK + '把配色用到 PPT 里';
 const BACKEND_TIMEOUT =
-  'steer_chat_not_enqueued: timed out after 20s waiting for engine channel capacity; nothing was enqueued';
+  'steer_chat_not_enqueued: timed out after 20s waiting for steer admission; nothing was enqueued';
 
 function steerItem(text) {
   return { id: 'q1', text, payloadText: null, displayText: text, steered: true, steerId: 'st-1', attachments: [] };
@@ -294,7 +294,7 @@ test('the backend rejection keeps the machine token the frontend classifies on',
   );
   assert.match(
     chatRs,
-    /format!\("\{STEER_NOT_ENQUEUED\} timed out after \{secs\}s waiting for engine channel capacity; nothing was enqueued"\)/,
+    /format!\("\{STEER_NOT_ENQUEUED\} timed out after \{secs\}s waiting for steer admission; nothing was enqueued"\)/,
     'the timeout rejection must carry the token',
   );
   const bridge = readNormalized('src', 'platform', 'tauri', 'bridge', 'chat.js');
@@ -482,6 +482,11 @@ test('a late commit for a held chip links and removes it without a duplicate bub
   harness.state.busy = true;
   const accepted = await harness.api.sendMessage(REFS_ONLY_BLOCK);
   assert.equal(accepted, true);
+  const call = harness.calls.find(({ cmd }) => cmd === 'steer_chat');
+  assert.ok(call);
+  assert.deepEqual(new Set(Object.keys(call.args)), new Set(['content', 'sessionId']));
+  assert.equal(call.args.sessionId, 'A');
+  assert.equal(call.args.content, REFS_ONLY_BLOCK.trim());
   assert.equal(harness.state.queued.length, 1);
   const chip = harness.state.queued[0];
   assert.equal(chip.steered, true);

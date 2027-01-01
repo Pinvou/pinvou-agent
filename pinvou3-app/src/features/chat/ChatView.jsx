@@ -2093,6 +2093,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         && !!(bs && bs.modeState && bs.modeState.multiAgent);
       // Read-only mirror of the swarm mode switch: mood border color of the
       // top-right running overlay (on = purple / off = blue).
+      const composerMode = bs?.modeState?.mode ?? null;
       const swarmModeOn = !!(bs && bs.modeState && bs.modeState.multiAgent);
       const artifactsVisible = Boolean(activeSessionId && artifactsOpen);
       const artifactFullscreenPublicationReady = useRightDockOcclusion(
@@ -2387,6 +2388,16 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         return () => window.removeEventListener('pinvou:present-artifact', onPresentArtifact);
       }, [activeSessionId, showArtifactsPreview]);
       const draftEpoch = bs ? bs.draftEpoch : 0;
+      const composerDraftRevision = bs?.composerDraftRevision;
+      useEffect(() => {
+        if (!composerDraftRevision) return;
+        const current = bridge.state.get('sessions');
+        if (current.activeSessionId !== activeSessionId || current.draftEpoch !== draftEpoch) return;
+        // Refresh the visible text after the bridge writes the live draft.
+        // Its identity and selected session references stay the same.
+        const text = bridge.chat.getComposerDraft();
+        if (text !== inputTextRef.current) setInputText(text);
+      }, [activeSessionId, composerDraftRevision, draftEpoch, setInputText]);
       // Round-31 m5 (review #455): the async send-flow guards compare the
       // CURRENT draft epoch at write time; the callback closure would go
       // stale, so mirror the epoch in a ref (same pattern as
@@ -2570,7 +2581,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         && (hasDraftText || hasReadyAttachment || hasSessionRefs);
       const sceneCapabilityPreparing = sceneCapabilityStatus && sceneCapabilityStatus.kind === 'preparing';
       // eslint-disable-next-line sonarjs/cognitive-complexity -- scene-capability preflight and send orchestration are cohesive in a single callback; split refactor tracked separately
-      const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner) => {
+      const dispatchChatMessage = useCallback(async (text, voiceMeta, voiceOwner, unsentDraftReservation, unsentDraftText) => {
         if (!bridge.available) return false;
         // Round-29 m8 (review #455): this flow awaits IPC between status
         // writes — a slow welcome enable settling after a session switch
@@ -2772,8 +2783,13 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         // round-24 closure leg was dead code on the default send path. Always
         // hand the bridge a real out-param object.
         meta = meta || {};
+        if (voiceMeta?.followUpSessionId) meta.followUpSessionId = voiceMeta.followUpSessionId;
         try {
-          dispatchResult = await bridge.chat.sendMessage(visibleOutgoing, meta, voiceOwner);
+          dispatchResult = await bridge.chat.sendMessage(visibleOutgoing, meta, voiceOwner, composerMode, {
+            steerTarget: voiceMeta?.steerTarget ?? null,
+            unsentDraftReservation,
+            unsentDraftText,
+          });
         } catch (error) {
           pendingModeScopeMigrationRef.current = null;
           throw error;
@@ -2799,21 +2815,43 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         // as-is: the voice task lane needs to tell "restored" apart from
         // accepted, while ordinary sends treat both as not-false.
         return dispatchResult;
-      }, [activeSessionId, dataVisualizationSceneActive, documentWritingSceneActive, hasReadyAttachment, personalWorkbenchSceneActive, pptDesignSceneActive, sessionMentionEnabled, t, visualPosterSceneActive]);
+      }, [activeSessionId, composerMode, dataVisualizationSceneActive, documentWritingSceneActive, hasReadyAttachment, personalWorkbenchSceneActive, pptDesignSceneActive, sessionMentionEnabled, t, visualPosterSceneActive]);
 
       const sendChatMessage = useCallback(async (text, voiceContext) => {
+        const suppliedReservation = voiceContext?.unsentDraftReservation;
+        const owner = voiceContext?.draftOwner || {
+          sessionId: activeSessionIdRef.current || null,
+          draftEpoch: Number(draftEpochRef.current || 0),
+        };
         const operationId = voiceContext?.operationId
           || (bridge.voice?.getVoiceOperationId
             ? bridge.voice.getVoiceOperationId(activeSessionId || null, 'chat')
             : null);
-        if (operationId && bridge.voice?.beginVoiceSubmission) bridge.voice.beginVoiceSubmission(operationId);
         // Caller-owned out-param plus the dispatch-time scope key: the
         // recording below is the unmount-proof leg of the materialization
         // ledger (round-24 MAJOR) — this closure outlives the view.
-        const meta = { voiceOperationId: operationId };
+        const meta = {
+          voiceOperationId: operationId,
+          followUpSessionId: bridge.state?.get?.('sessions')?.sessionBusy?.[owner.sessionId] ? owner.sessionId : null,
+          steerTarget: bridge.chat.captureSteerTarget?.(owner.sessionId) ?? null,
+        };
         const draftKeyAtDispatch = mentionDraftKeyRef.current;
+        const hasSendOwner = () => {
+          const current = bridge.state?.get?.('sessions');
+          if (!current) return true;
+          const sourceSessionId = meta.materializedSessionId || owner.sessionId;
+          return current.activeSessionId === sourceSessionId &&
+            (sourceSessionId !== null || current.draftEpoch === owner.draftEpoch);
+        };
+        const unsentDraftText = voiceContext?.unsentDraftText;
+        const recoveryText = unsentDraftText ?? text;
+        const unsentDraftReservation = suppliedReservation || bridge.chat.reserveUnsentDraft?.(recoveryText);
+        if (unsentDraftReservation === false) return false;
+        const retainAfterNavigation = () => !hasSendOwner() &&
+          bridge.chat.retainUnsentDraft?.(recoveryText, unsentDraftReservation, unsentDraftText !== undefined);
         try {
-          const dispatched = await dispatchChatMessage(text, meta, voiceContext?.draftOwner);
+          if (operationId && bridge.voice?.beginVoiceSubmission) bridge.voice.beginVoiceSubmission(operationId);
+          const dispatched = hasSendOwner() ? await dispatchChatMessage(text, meta, owner, unsentDraftReservation, unsentDraftText) : false;
           recordSendMaterialization(draftKeyAtDispatch, meta);
           // Round-25 asto MAJOR 3: "restored" after a COMMITTED materialization
           // (the textful abandonToOwnSession window during the attachment-
@@ -2824,7 +2862,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
           // distinguishes this from the aborted-materialization "restored"
           // (draft still alive, mapping provisional, must be cleared).
           const accepted = dispatched === 'restored' && meta.materializedSessionId
-            ? 'restored-materialized' : dispatched;
+            ? 'restored-materialized' : (dispatched === false && retainAfterNavigation() ? 'restored' : dispatched);
           if ([false, 'restored', 'restored-materialized'].includes(accepted) && operationId
             && bridge.voice?.completeVoiceSubmission) {
             bridge.voice.completeVoiceSubmission(operationId, null, false);
@@ -2838,7 +2876,10 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
           if (operationId && bridge.voice?.completeVoiceSubmission) {
             bridge.voice.completeVoiceSubmission(operationId, null, false);
           }
+          if (retainAfterNavigation()) return 'restored';
           throw error;
+        } finally {
+          if (!suppliedReservation) bridge.chat.releaseUnsentDraft?.(unsentDraftReservation);
         }
       }, [activeSessionId, dispatchChatMessage]);
       // Single-sourced verdict/ledger tail for every send lane (round-19
@@ -2881,7 +2922,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         // failure/"restored" re-scope through the materialization ledger
         // (an aborted materialization also rolls the mid-await carry back
         // into the draft). Never rejects.
-        return Promise.resolve(sendChatMessage(outgoingText)).then((accepted) => {
+        return Promise.resolve(sendChatMessage(outgoingText, { unsentDraftText: body })).then((accepted) => {
           settleSessionRefSend(refsAtSend, draftKeyAtSend, accepted);
           settlePendingDraftSend();
           return accepted;
@@ -3347,8 +3388,19 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
       // round-47 M5: the resolver body lives in features/chat/bound-draft-mode.js
       // (shared with main.jsx's chatLaneGrantMode) — one body, no drift twin.
       const boundDraftNoticeMode = () => boundDraftNoticeModeOf(bridge, bs);
-      async function handleModeChipSwitch(target, { isPlan } = {}) {
+      const parkedQueueHead = bs?.queued?.find(item => item && !item.unconfirmed);
+      const reconfirmCurrentMode = parkedQueueHead?.modeChanged
+        && parkedQueueHead.expectedMode === bs?.modeState?.mode;
+      async function handleModeChipSwitch(target, { isPlan, reconfirm } = {}) {
         if (!bridge.available || !bridge.interaction) return;
+        if (reconfirm) {
+          if (reconfirmCurrentMode && activeSessionId) {
+            await bridge.interaction.syncModeState({
+              sessionId: activeSessionId, itemId: parkedQueueHead.id, mode: target,
+            });
+          }
+          return;
+        }
         if (target === 'plan' && !isPlan) {
           await bridge.interaction.setPlanModeNext();
           return;
@@ -3559,9 +3611,20 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
           : t.uiAttachments.imageCloudUpload)
         : '';
 
+      function restoreUnsentDraft(draft) {
+        const result = bridge.chat.takeUnsentDraft(draft.id, {
+          sessionId: activeSessionId,
+          draftEpoch,
+          maxLength: CHAT_INPUT_MAX_LENGTH,
+        });
+        if (result === 'too_long') setInputLimitReached(true);
+      }
+
       async function handleSend() {
-        // 不再因 busy 拦截:bridge.chat.sendMessage 在生成中会把这句排队(本轮跑完自动发)。
         if (isMultiAgentReadOnly || !canSend) return;
+        const source = bridge.state?.get?.('sessions');
+        if (source && (source.activeSessionId !== activeSessionId ||
+          (!activeSessionId && source.draftEpoch !== draftEpoch))) return;
         if (chatVoice && chatVoice.editPreview) {
           await chatVoice.applyVoiceEditPreview({ send: true });
           return;
@@ -3580,18 +3643,16 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         // blocks already present in history are untouched.
         const mentionBlock = sessionMentionEnabled ? buildSessionMentionBlock(sessionRefs) : '';
         const outgoingText = mentionBlock ? mentionBlock + text : text;
+        const unsentDraftReservation = bridge.chat.reserveUnsentDraft?.(text);
+        if (unsentDraftReservation === false) return;
         // Clear the composer the moment the button is clicked (before the
         // await returns); on failure (reserve conflict etc.) or a notice-only
         // not-dispatched resolution (attachments still parsing, remote-turn
         // sync block — sendMessage reports false) restore the text — a message
-        // is never silently lost. While busy the bridge steers into
-        // the current turn (with attachments it queues locally), see
-        // sendMessage. The restore replaces wholesale only when the composer is
+        // is never silently lost. The restore replaces the composer only when it is
         // empty: sendChatMessage awaits capability installs etc. and the user
         // may have started the next message meanwhile — an unconditional
-        // overwrite would clobber it, so a non-empty composer degrades to an
-        // append-style prefill (newline separator, re-review #4) that does not
-        // interrupt typing.
+        // overwrite would clobber it, so a non-empty composer appends the text.
         setInputText('');
         // Refs-only double-send race (round-8 M5): canSend stays true through
         // the send await via hasSessionRefs, so a second Enter inside the
@@ -3607,22 +3668,38 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
         // must not wipe the target scope's freshly picked chips.
         const draftKeyAtSend = mentionDraftKeyRef.current;
         if (draftKeyAtSend?.startsWith('draft:')) mentionPendingDraftSendsRef.current.add(draftKeyAtSend);
+        function restoreRejectedText() {
+          if (!text) return;
+          const current = bridge.state?.get?.('sessions');
+          if (current) {
+            if (!chatViewMountedRef.current) {
+              bridge.chat.retainUnsentDraft(text, unsentDraftReservation, true);
+              return;
+            }
+            const currentKey = current.activeSessionId ? `session:${current.activeSessionId}` : `draft:${current.draftEpoch}`;
+            const materialized = materializationCarry(draftKeyAtSend);
+            if (currentKey !== draftKeyAtSend && !(materialized?.reported && currentKey === materialized.target)) {
+              bridge.chat.retainUnsentDraft(text, unsentDraftReservation, true);
+              return;
+            }
+          }
+          const draft = current ? bridge.chat.getComposerDraft() : inputTextRef.current;
+          const merged = draft ? `${draft}\n${text}` : text;
+          if (constrainChatInput(merged).truncated && bridge.chat.retainUnsentDraft?.(text, unsentDraftReservation, true)) return;
+          setInputText(merged);
+        }
         // The verdict/ledger tail lives in the shared settle helper
         // (round-19 M3); this lane keeps only its text-restore glue.
         try {
-          const accepted = await sendChatMessage(outgoingText);
+          const accepted = await sendChatMessage(outgoingText, { unsentDraftReservation, unsentDraftText: text });
+          if (!accepted) restoreRejectedText();
           settleSessionRefSend(refsAtSend, draftKeyAtSend, accepted);
-          if (!accepted) {
-            if (inputTextRef.current === '') setInputText(text);
-            else if (text) bridge.chat.prefillComposer(text, true);
-          }
         } catch (error) {
           // A throw is a post-dispatch failure (the aborted-materialization
           // outcome resolves "restored", never throws), so the provisional
           // ledger entry stands.
+          restoreRejectedText();
           settleSessionRefSend(refsAtSend, draftKeyAtSend);
-          if (inputTextRef.current === '') setInputText(text);
-          else if (text) bridge.chat.prefillComposer(text, true);
           // Swallow here: the bridge already surfaced the failure (notice +
           // restore), and the primary send paths (Enter / send button) have
           // no catch of their own — a rethrow would only produce an
@@ -3630,6 +3707,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
           console.warn("[pinvou3][chat-ui] send failed", error);
         } finally {
           mentionPendingDraftSendsRef.current.delete(draftKeyAtSend);
+          bridge.chat.releaseUnsentDraft?.(unsentDraftReservation);
         }
         personalWorkbenchTemplateIdRef.current = null;
         setPersonalWorkbenchTemplateId(null);
@@ -3651,7 +3729,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
           console.warn("[pinvou3][chat-ui] interruptAndSendQueued unavailable on this host");
           return;
         }
-        await bridge.chat.interruptAndSendQueued(activeSessionId, queuedId);
+        await bridge.chat.interruptAndSendQueued(activeSessionId, queuedId, composerMode);
       }
 
       /**
@@ -3846,6 +3924,8 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
           // Consume only the exact draft this task owns. The bridge's #406
           // restored path may then append it once without duplicating writeback.
           if (inputTextRef.current !== constrained.text) return false;
+          const unsentDraftReservation = bridge.chat.reserveUnsentDraft?.(constrained.text);
+          if (unsentDraftReservation === false) return false;
           const owner = {
             sessionId: (activeSessionIdRef && activeSessionIdRef.current) || null,
             draftEpoch: Number(draftEpoch || 0),
@@ -3871,7 +3951,9 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
           // passes the RAW result (before the "restored"→false mapping) so
           // the aborted-materialization rollback can key on it.
           try {
-            const result = await sendChatMessage(outgoingText, { ...context, draftOwner: owner });
+            const result = await sendChatMessage(outgoingText, {
+              ...context, draftOwner: owner, unsentDraftReservation, unsentDraftText: constrained.text,
+            });
             if (result === true) {
               // The composer was cleared before the await, so deliverVoiceTask's
               // draftUntouched check can never fire onTaskAccepted; its one
@@ -3896,6 +3978,7 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
             return false;
           } finally {
             mentionPendingDraftSendsRef.current.delete(draftKeyAtSend);
+            bridge.chat.releaseUnsentDraft?.(unsentDraftReservation);
           }
         },
       });
@@ -4317,6 +4400,18 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
             style={responsiveGutterStyle}
           >
             <div className="max-w-[800px] w-full mx-auto" data-testid="chat-composer-box">
+              {bs?.unsentDrafts?.length > 0 && (
+                <section aria-label={t.unsentDraftsTitle} className="mb-2 max-h-40 overflow-y-auto rounded-xl border border-black/10 bg-white/90 text-xs dark:border-white/10 dark:bg-[#161618]/90">
+                  <p className="px-3 pt-2 font-medium">{t.unsentDraftsTitle}</p>
+                  {bs.unsentDrafts.map(draft => (
+                    <div key={draft.id} className="flex items-center gap-2 px-3 py-2">
+                      <span className="flex-1 truncate" title={draft.text}>{draft.text}</span>
+                      <button type="button" className={cardBtnCls('primary')} disabled={isMultiAgentReadOnly} onClick={() => restoreUnsentDraft(draft)}>{t.restoreUnsentDraftHere}</button>
+                      <button type="button" className={cardBtnCls()} onClick={() => bridge.chat.takeUnsentDraft(draft.id)}>{t.discardUnsentDraft}</button>
+                    </div>
+                  ))}
+                </section>
+              )}
               {COMPUTER_USE_ENABLED && (
                 <ComputerUseBanner slice={computerUseSlice} copy={computerUseCopy} />
               )}
@@ -4340,7 +4435,9 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
                   <div key={q.id}
                     title={q.unconfirmed ? t.queuedUnconfirmedHint : undefined}
                     className={`flex items-center gap-2 px-3 py-2 text-[12px] text-[#444746] dark:text-[#C4C7C5] ${index > 0 ? 'border-t border-black/[0.06] dark:border-white/10' : ''} ${q.unconfirmed ? 'bg-amber-50/70 dark:bg-amber-500/[0.06]' : ''}`}>
-                    <span className="opacity-60 shrink-0">{t.queuedTag}</span>
+                    <span className={q.modeChanged ? "shrink-0 text-amber-800 dark:text-amber-300" : "opacity-60 shrink-0"}>
+                      {q.modeChanged ? `${t.queuedModeChanged} · ${q.expectedMode === 'plan' ? t.modePlan : q.expectedMode === 'auto' ? t.modeAuto : q.expectedMode === 'yolo' ? t.modeYolo : t.modeUnconfirmed}` : t.queuedTag}
+                    </span>
                     {q.unconfirmed && (
                       <span data-testid={`queued-message-unconfirmed-${q.id}`}
                         className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
@@ -4780,7 +4877,8 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
                     askToggleDisabled={!activeSessionId
                       || !(bridge.interaction && typeof bridge.interaction.setAskOnGuardrail === 'function')}
                     autoRowDisabled={!!isWeb}
-                    onToggleAskOnGuardrail={handleToggleAskOnGuardrail} />
+                    onToggleAskOnGuardrail={handleToggleAskOnGuardrail}
+                    reconfirmCurrentMode={reconfirmCurrentMode} />
                   {/* Scheduled run conversations expose no swarm toggle:
                       the backend's swarm_mode_available excludes them (the
                       engine always assembles plain config there), so the
@@ -4822,9 +4920,8 @@ const ToolWelcomeCard = ({ toolId, t, onSend }) => {
                 {(() => {
                   // While busy, Stop is always shown (typing mid-generation
                   // must still allow "stop but keep the draft").
-                  // The send button while busy = steer into the current turn
-                  // (with attachments, local queuing); zap-send moved onto the
-                  // queued chips (one per entry), not the send area.
+                  // While busy, desktop follow-ups may be held in Unsent messages.
+                  // Messages with attachments queue and can be sent from their chip.
                   // While a voice rewrite preview is open, disable the primary send: sending is
                   // funneled into the preview card (apply and send), so buttons based on
                   // inputText cannot send the raw text or double-send during the preview.
