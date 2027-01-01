@@ -444,6 +444,19 @@ function privateTimeoutProbeEnv(tmpParent, extra = {}) {
 
 const OBSERVE_FIXTURE_ROOT = "const seen = fs.readdirSync(process.env.PINVOU_CI_FIXTURE_ROOT).filter(name => name.startsWith('pinvou-vite-')); console.log('OBSERVED_VITE_FIXTURES:' + JSON.stringify(seen));";
 
+// Round-37 review P3: the caller deadline can fire while the hook is still
+// inside `await server.listen()` on a slow agent, so a probe loop that reads
+// the captured port would crash on `undefined` instead of observing the
+// shutdown. Every child waits a bounded time for the hook's listener-ready
+// marker (the port assignment) before it starts probing the port.
+const WAIT_LISTENER_READY = [
+  'const listenerReadyDeadline = Date.now() + 8000;',
+  'while (latePort === undefined && Date.now() < listenerReadyDeadline) {',
+  '  await new Promise(resolve => setTimeout(resolve, 20));',
+  '}',
+  'if (latePort === undefined) throw new Error("plugin listener never became ready within its bound");',
+].join('\n');
+
 // `expectedState` distinguishes the two legitimate endings of a caller-side
 // setup timeout: 'released' (the late server actually settled and its
 // confirmed shutdown let the scope release) versus a non-released retention
@@ -606,6 +619,7 @@ test('a createViteServer that settles after the timeout is closed and releases o
       '}',
       "console.log('INTERIM_RECEIPTS:' + JSON.stringify(receiptStates()));",
       "console.log('INTERIM_FIXTURE_DIRS:' + JSON.stringify(fixtureDirs()));",
+      `${WAIT_LISTENER_READY}`,
       'const lateShutdownDeadline = Date.now() + 8000;',
       'while (Date.now() < lateShutdownDeadline) {',
       '  const stillOpen = await new Promise(resolve => {',
@@ -681,6 +695,7 @@ test('a failed late close files an unconfirmed receipt and retains the owned cac
       '} catch (error) {',
       "  console.log('CAUGHT_TIMEOUT:' + error.message);",
       '}',
+      `${WAIT_LISTENER_READY}`,
       'const lateShutdownDeadline = Date.now() + 8000;',
       'while (Date.now() < lateShutdownDeadline) {',
       '  const stillOpen = await new Promise(resolve => {',
@@ -768,6 +783,7 @@ test('a late setup rejection cannot hide a failed shutdown from the timeout rece
       '} catch (error) {',
       "  console.log('CAUGHT_TIMEOUT:' + error.message);",
       '}',
+      `${WAIT_LISTENER_READY}`,
       'const lateShutdownDeadline = Date.now() + 8000;',
       'while (Date.now() < lateShutdownDeadline) {',
       '  const stillOpen = await new Promise(resolve => {',
@@ -861,5 +877,99 @@ test('an early setup rejection stays a confirmed never-started release even with
     assert.doesNotMatch(result.stderr, /timed-out setup rejected/u,
       'a rejection before the caller deadline must not use the post-deadline channel');
     assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result, 'released');
+  } finally { fs.rmSync(tmpParent, OWNED_DIRECTORY_REMOVAL); }
+});
+
+test('a pre-deadline setup rejection after listening files an unconfirmed receipt with a failing closeServer hook', () => {
+  // Round-37 review P2, third member of the family: the SAME listening +
+  // double-failure fixture as the post-deadline rejection above, but with the
+  // default 30-second timeout so the rejection beats the caller deadline. A
+  // rejection that had already bound a real port is not a never-started
+  // release: Vite's unwind attempts server.close() internally
+  // (dist/node/chunks/node.js:26021-26043), swallows the failing closeServer
+  // hook, and rethrows only the setup error, so this path can never produce
+  // affirmative close evidence (the native close function is never bound).
+  // The port does stop — the child proves the listener stopped accepting —
+  // yet the receipt must stay unconfirmed and the owned cacheDir retained,
+  // in contrast with the never-listened control above, whose release is
+  // confirmed precisely because nothing ever listened.
+  const tmpParent = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-early-reject-listened-'));
+  try {
+    const viteModule = new URL('./helpers/vite-fixture.mjs', import.meta.url).href;
+    const scopeModule = new URL('./helpers/fixture-scope.mjs', import.meta.url).href;
+    // Same deterministic child structure as the post-deadline rejection test
+    // above: wait for the listener to become ready, wait for it to stop
+    // accepting, then drive the scope close so the FINAL markers observe the
+    // settled lifecycle state.
+    const source = [
+      "import fs from 'node:fs';",
+      "import net from 'node:net';",
+      "import path from 'node:path';",
+      `import { createServer } from ${JSON.stringify(viteModule)};`,
+      `import { fixtureScope } from ${JSON.stringify(scopeModule)};`,
+      'const ledger = process.env.PINVOU_CI_RESOURCE_LEDGER;',
+      'const fixtureRoot = process.env.PINVOU_CI_FIXTURE_ROOT;',
+      "const receiptStates = () => fs.readdirSync(ledger).filter(name => name.endsWith('.json'))",
+      "  .map(name => JSON.parse(fs.readFileSync(path.join(ledger, name), 'utf8')).state);",
+      "const fixtureDirs = () => fs.readdirSync(fixtureRoot).filter(name => name.startsWith('pinvou-vite-'));",
+      'let latePort;',
+      'try {',
+      `  await createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'silent',`,
+      '    optimizeDeps: { noDiscovery: true },',
+      "    plugins: [{ name: 'controlled-early-rejecting-listening-configure-server', async configureServer(server) {",
+      `      ${OBSERVE_FIXTURE_ROOT}`,
+      '      await server.listen();',
+      '      latePort = server.httpServer.address().port;',
+      "      console.log('SETUP_LISTEN_PORT:' + latePort);",
+      '      await new Promise(resolve => setTimeout(resolve, 900));',
+      "      console.log('EARLY_SETUP_THROWING');",
+      "      throw new Error('controlled combined setup failure');",
+      "    }, closeServer() { throw new Error('controlled early close failure'); } }] });",
+      "  console.log('UNEXPECTED_SETUP_SUCCESS');",
+      '} catch (error) {',
+      "  console.log('CAUGHT_SETUP:' + error.message);",
+      '}',
+      `${WAIT_LISTENER_READY}`,
+      'const lateShutdownDeadline = Date.now() + 8000;',
+      'while (Date.now() < lateShutdownDeadline) {',
+      '  const stillOpen = await new Promise(resolve => {',
+      '    const socket = net.connect({ port: latePort, host: "127.0.0.1" });',
+      '    socket.once("connect", () => { socket.destroy(); resolve(true); });',
+      '    socket.once("error", () => resolve(false));',
+      '  });',
+      '  if (!stillOpen) break;',
+      '  await new Promise(resolve => setTimeout(resolve, 20));',
+      '}',
+      'if (Date.now() >= lateShutdownDeadline) throw new Error("listener never closed");',
+      'try { await fixtureScope.close(); } catch (error) { console.log(\'SCOPE_CLOSE_FAILED:\' + error.message); }',
+      "console.log('FINAL_RECEIPTS:' + JSON.stringify(receiptStates()));",
+      "console.log('FINAL_FIXTURE_DIRS:' + JSON.stringify(fixtureDirs()));",
+    ].join('\n');
+    const { env, ledger, fixtureRoot } = privateTimeoutProbeEnv(tmpParent);
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
+      env, encoding: 'utf8', timeout: 15_000,
+    });
+    assert.equal(result.error, undefined, `child must exit on its own without leaked handles: ${result.stderr}`);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /SETUP_LISTEN_PORT:\d+/u,
+      'the hook must have bound a real port before the rejection beat the deadline');
+    assert.match(result.stdout, /EARLY_SETUP_THROWING/u,
+      'the rejection must materialise during the run, well inside the default deadline');
+    assert.match(result.stdout, /CAUGHT_SETUP:controlled combined setup failure/u,
+      'the caller must see the original setup error, not a caller-side timeout');
+    assert.doesNotMatch(result.stdout, /UNEXPECTED_SETUP_SUCCESS/u);
+    assert.doesNotMatch(result.stdout + result.stderr, /Vite fixture setup timeout exceeded/u,
+      'the default deadline must not fire in this fixture at all');
+    assert.doesNotMatch(result.stderr, /timed-out/u,
+      'a rejection before the caller deadline must not use the post-deadline channel');
+    assert.match(result.stderr, /shutdown was not confirmed/u,
+      'the unconfirmed shutdown must stay visible on its own channel');
+    assert.match(result.stdout, /SCOPE_CLOSE_FAILED:fixture scope did not become clean/u,
+      'the scope close must refuse to confirm a shutdown whose evidence never arrived');
+    assert.match(result.stdout, /FINAL_RECEIPTS:\["unconfirmed"\]/u,
+      'a pre-deadline rejection after listening must never promote the receipt to released');
+    assert.match(result.stdout, /FINAL_FIXTURE_DIRS:\["pinvou-vite-/u,
+      'without affirmative close evidence the owned cacheDir must be retained');
+    assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result, 'unconfirmed');
   } finally { fs.rmSync(tmpParent, OWNED_DIRECTORY_REMOVAL); }
 });

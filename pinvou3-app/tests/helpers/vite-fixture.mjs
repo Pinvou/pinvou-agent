@@ -108,6 +108,13 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
   let server;
   let nativeClose;
   let setupFailed = false;
+  // True once the fixture's HTTP listener actually emitted 'listening'. A
+  // plugin hook can call server.listen() itself while setup is still pending,
+  // so a setup that ultimately rejects may still have bound a real port.
+  // This flag distinguishes a known never-started setup from a rejection
+  // that reached listening independently of the caller deadline (review
+  // round 37).
+  let reachedListening = false;
   // True once the caller-side deadline rejected the race while
   // createViteServer was still pending. A timeout is not a definitive setup
   // rejection: the native server may still be starting (a configureServer
@@ -152,12 +159,23 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
       // deadline check must therefore precede the pre-start shortcut below
       // (review round 33).
       if (setupTimedOut) return lateClosedConfirmed;
-      // A definitively failed setup never started a server: there is nothing
-      // whose shutdown needs confirming, so verification passes and the
-      // owned directory is retired. Retention is for unconfirmed LIVE
-      // servers, not for never-started ones (a poisoned verify here leaked
-      // the cacheDir and filed a misleading unconfirmed receipt per failure).
-      if (setupFailed) return true;
+      // A definitively failed setup is a known never-started release only
+      // when nothing ever listened (review round 37): the deadline is not
+      // what makes the release safe, the absence of a bound listener is.
+      // Retention is for unconfirmed LIVE servers, not for never-started
+      // ones (a poisoned verify here leaked the cacheDir and filed a
+      // misleading unconfirmed receipt per failure).
+      if (setupFailed && !reachedListening) return true;
+      // A setup that rejected after its listener already bound a port is not
+      // a never-started release: Vite's unwind attempts server.close()
+      // internally, swallows a failing closeServer hook, and rethrows only
+      // the setup error (locked Vite 8.4.2 dist/node/chunks/node.js
+      // 26021-26043), so this path can never produce affirmative close
+      // evidence — nativeClose stays unbound because the server object is
+      // never surfaced. Without that evidence the shutdown stays unconfirmed
+      // and the owned cacheDir is retained, even though Vite's allSettled
+      // teardown usually stops the port (review round 37).
+      if (setupFailed) return false;
       return !server?.httpServer?.listening;
     },
     remove: () => directory.remove(),
@@ -167,9 +185,25 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
     }
     throw primary;
   }
+  // Observes the fixture's own HTTP listener without changing caller config
+  // semantics. Vite awaits configureServer hooks sequentially in plugin
+  // order, so a hook that binds a port and then rejects must already find
+  // this observer attached: it is enforced pre and placed first, ahead of
+  // every caller hook (review round 37). Middleware-mode fixtures have no
+  // httpServer and never listen, and the wrapper never listens on its own,
+  // so this can only fire for a port a caller-owned hook actually bound.
+  const listeningObserver = {
+    name: 'pinvou-vite-fixture-listen-observer',
+    enforce: 'pre',
+    configureServer(observedServer) {
+      observedServer.httpServer?.once('listening', () => { reachedListening = true; });
+    },
+  };
+  const callerPlugins = Array.isArray(config.plugins) ? config.plugins : config.plugins ? [config.plugins] : [];
   try {
     const vitePromise = Promise.resolve().then(() => createViteServer({
       ...config,
+      plugins: [listeningObserver, ...callerPlugins],
       cacheDir: directory.path,
       server: { ...config.server, host: '127.0.0.1', port: 0, strictPort: true, hmr: false, ws: config.server?.middlewareMode ? false : {}, watch: null },
     }));
@@ -189,12 +223,15 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
         lateClosedConfirmed = true;
       }, error => console.error('Vite fixture timed-out server close failed', error));
     }, (error) => {
-      // A rejection that beats the caller deadline is a definitive pre-start
-      // failure. A rejection AFTER the deadline is not (see setupTimedOut):
-      // the start could already have been listening, and Vite's unwind hides
-      // any shutdown failure behind the setup error, so it must stay distinct
-      // from setupFailed and leave the receipt to the affirmative-evidence
-      // rule in verify (review round 33).
+      // A rejection that beats the caller deadline is definitive — the race
+      // result is final and the server object will never surface — but it is
+      // a known never-started failure only when nothing listened (review
+      // round 37). A rejection AFTER the deadline is not definitive at all
+      // (see setupTimedOut): the start could already have been listening, and
+      // Vite's unwind hides any shutdown failure behind the setup error, so
+      // it must stay distinct from setupFailed and leave the receipt to the
+      // affirmative-evidence rule in verify (review round 33; round 37 moved
+      // the pre-deadline distinction into verify via reachedListening).
       if (setupTimedOut) {
         console.error('Vite fixture timed-out setup rejected without affirmative shutdown evidence', error);
         return;
@@ -227,9 +264,15 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
   } catch (primary) {
     settle();
     if (!setupTimedOut) {
-      // A definitive setup rejection never started a server: confirm the
-      // never-started release right here (review round 6). A timeout is
-      // different: the setup is still pending, so the resource stays
+      // A definitive rejection files its outcome right here (review round 6).
+      // verify decides between the two shapes: a never-started failure
+      // verifies immediately and retires the owned directory, while a
+      // rejection that had already reached listening cannot confirm (Vite's
+      // unwind hides the shutdown outcome, so no affirmative close evidence
+      // is available) and files an unconfirmed receipt with the cacheDir
+      // retained — the console.error below keeps that evidence gap visible
+      // without masking the primary setup error (review round 37). A timeout
+      // is different: the setup is still pending, so the resource stays
       // registered with its cacheDir intact and the late-settlement handlers
       // above close any late server; the next scope close then files either
       // a confirmed release (shutdown confirmed) or an unconfirmed receipt
