@@ -412,6 +412,12 @@ class ExtraAliasVerifierChildMigrationTests(unittest.TestCase):
                          "(RED pre-fix: bare [sys.executable, '-c', ...])")
 
     def test_planted_workspace_copy_module_cannot_shadow_the_child(self):
+        # Unlike the sibling shadow pins below, this pin has no unsandboxed
+        # leg: extra_alias.check spawns the real sandboxed verifier child,
+        # so without bwrap it fails on the missing capability itself — skip
+        # loudly instead of reporting that environment RED.
+        if not sandbox.isolation_available():
+            self.skipTest("requires bwrap isolation (sandboxed verifier child)")
         # Behavioral prebind pin: VerifierSubprocess.run resolves the sandbox
         # project as Path(argv[-1]).parent — the graded module's own directory
         # — and spawns the child under bwrap with --ro-bind <project>
