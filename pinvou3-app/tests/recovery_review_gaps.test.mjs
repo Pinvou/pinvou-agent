@@ -291,6 +291,25 @@ test('Finding 2: op-less waiting heartbeat mirrors onto a unique open op-keyed e
   assert.equal(mirror.entries[0].receipt.next_retry_at_ms, 1900000003000, 'the newer heartbeat receipt wins in place');
   assert.deepEqual(mirror.waitingForegroundReceipts().map(receipt => receipt.operation_id), ['op-mirror-3s'],
     'the mirrored lineage reports exactly one waiting foreground card');
+
+  // Boundary-adjacent positive (pins the 5000ms window constant from below):
+  // a 4.9s deadline gap is still inside the mirror window and must adopt —
+  // tightening the window below 4.9s (or changing its units) fails here.
+  const nearWait = {
+    operation_id: 'op-mirror-4p9s', state: 'waiting', attempt: 1, max_attempts: 20,
+    next_retry_at_ms: 1900000000000,
+  };
+  const nearHeartbeat = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000004900 };
+  const nearMirror = analyzeRecoveryTimeline([
+    { turn_id: 'turn-mirror-4p9s', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-mirror-4p9s', event: 'model_recovery', timestamp: 1001, model_recovery: nearWait },
+    { turn_id: 'turn-mirror-4p9s', event: 'model_recovery', timestamp: 1002, model_recovery: nearHeartbeat },
+  ]);
+  assert.equal(nearMirror.entries.length, 1, 'a 4.9s-deadline heartbeat still mirrors (inside the 5s window)');
+  assert.equal(nearMirror.entries[0].receipt.operation_id, 'op-mirror-4p9s',
+    'the boundary-adjacent mirrored entry keeps the operation identity');
+  assert.equal(nearMirror.entries[0].receipt.next_retry_at_ms, 1900000004900,
+    'the newer heartbeat receipt wins in place at the boundary-adjacent gap');
 });
 
 test('Finding 2: op-less waiting heartbeat with a retry deadline over 5s off never mirrors', () => {
@@ -320,6 +339,29 @@ test('Finding 2: op-less waiting heartbeat with a retry deadline over 5s off nev
   assert.deepEqual(mirror.waitingForegroundReceipts().map(receipt => receipt.operation_id || null),
     ['op-mirror-20s', null],
     'both open lineages report waiting foreground cards (render-both, closure heals the stale row)');
+
+  // Boundary-adjacent negative (pins the 5000ms window constant from above):
+  // a 6s deadline gap sits just outside the 5s mirror window — widening the
+  // window (e.g. to 15s) would admit it and fail this pin. Still realistic
+  // backoff progression, not a same-wait mirror.
+  const justOverWait = {
+    operation_id: 'op-mirror-6s', state: 'waiting', attempt: 1, max_attempts: 20,
+    next_retry_at_ms: 1900000000000,
+  };
+  const justOverHeartbeat = { state: 'waiting', attempt: 1, max_attempts: 20, next_retry_at_ms: 1900000006000 };
+  const justOverMirror = analyzeRecoveryTimeline([
+    { turn_id: 'turn-mirror-6s', event: 'user_start', timestamp: 1000 },
+    { turn_id: 'turn-mirror-6s', event: 'model_recovery', timestamp: 1001, model_recovery: justOverWait },
+    { turn_id: 'turn-mirror-6s', event: 'model_recovery', timestamp: 1002, model_recovery: justOverHeartbeat },
+  ]);
+  assert.equal(justOverMirror.entries.length, 2, 'a 6s-deadline heartbeat never mirrors (just outside the 5s window)');
+  const justOverOpEntry = justOverMirror.entries.find(entry => entry.receipt.operation_id === 'op-mirror-6s');
+  assert.ok(justOverOpEntry, 'the op-keyed entry survives the refused 6s mirror');
+  assert.equal(justOverOpEntry.receipt.next_retry_at_ms, 1900000000000,
+    'the op entry keeps its own (older) deadline at the boundary-adjacent gap');
+  assert.deepEqual(justOverMirror.waitingForegroundReceipts().map(receipt => receipt.operation_id || null),
+    ['op-mirror-6s', null],
+    'both open lineages report waiting foreground cards after the refused 6s mirror');
 });
 
 // ── Finding 3: child no-op lineage spans attempts; rollback key carries turn ─
