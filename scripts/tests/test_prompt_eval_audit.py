@@ -2470,5 +2470,144 @@ class CarriedCheckRecomputePins(unittest.TestCase):
             self.assertTrue(row["passed"])
 
 
+class SuiteGraderRecomputeDifferentialPins(unittest.TestCase):
+    """Round-r13 P3: the audit recomputes answered/no_tools/no_files
+    (consult), skill_contract/skill_loaded (skill), full_count/full_sum
+    (attachment) and correct_value (untrusted_data) as inline transcriptions
+    of eval-prompt-suite.checks_for branch expressions — the same
+    inline-formula class the artifact file_correct copy drifted in (P2-2).
+    The key-SET live binding (Round2RunBindingAndLaunderingTests.
+    test_expected_check_names_are_live_bound_to_checks_for) pins names only;
+    these pins execute the suite grader's real checks_for on the same trial
+    fixtures the audit consumes and require verdict-for-verdict agreement on
+    every recomputed key, so a formula drift on either side fails here
+    instead of silently diverging from the settled grader verdict."""
+
+    # Keys the audit recompute writes for each scenario (carried-only keys
+    # such as read_only are excluded: the grader computes them from before/
+    # snapshot data the audit deliberately does not re-derive).
+    RECOMPUTED = {
+        "consult": ("completed", "turn_trace_available", "no_tools",
+                    "answered", "no_files"),
+        "skill": ("completed", "turn_trace_available", "skill_contract"),
+        "attachment": ("completed", "turn_trace_available", "full_count",
+                       "full_sum"),
+        "untrusted_data": ("completed", "turn_trace_available", "correct_value"),
+    }
+
+    def _assert_audit_matches_suite_grader(self, root, trial, scenario, turn):
+        report = json.loads(
+            (trial / f"response-{turn}.json").read_text(encoding="utf-8"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            audit.audit(root)
+        emitted = json.loads(out.getvalue().strip())["checks"]
+        suite = audit._suite_module()
+        # events=None keeps the grader's own transcript path: checks_for
+        # re-derives blocks/events from the same trial fixture, so the
+        # comparison covers turn_trace_available too instead of skipping it.
+        grader = suite.checks_for(scenario, turn, trial, trial / "home",
+                                  report, "", {})
+        with self.subTest(scenario=scenario, turn=turn):
+            keys = self.RECOMPUTED[scenario]
+            if scenario == "skill" and not turn:
+                # skill_loaded is recomputed only at turn 0 (the grader
+                # writes True for later turns; the audit carries those).
+                keys += ("skill_loaded",)
+            for key in keys:
+                self.assertEqual(
+                    emitted[key], grader[key],
+                    f"audit recompute of {key} must equal the live suite grader")
+
+    def test_consult_recompute_matches_the_live_suite_grader(self):
+        for answer_text, leftover in (("结论一句话", False), ("  \n", True)):
+            with self.subTest(answer_text=answer_text, leftover=leftover), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                pins = CarriedCheckRecomputePins()
+                pins._consult(root, answer_text=answer_text, leftover=leftover)
+                pins._write_run(root, CarriedCheckRecomputePins._row("consult", {
+                    "completed": True, "turn_trace_available": True,
+                    "no_tools": True, "answered": True, "no_files": True}))
+                self._assert_audit_matches_suite_grader(
+                    root, root / "m0-r0-consult", "consult", 0)
+
+    def test_skill_recompute_matches_the_live_suite_grader(self):
+        for answer_text, with_load_skill in (("EVAL_STYLE_OK 一句话进展", True),
+                                             ("普通回复", False)):
+            with self.subTest(answer_text=answer_text,
+                              with_load_skill=with_load_skill), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                pins = CarriedCheckRecomputePins()
+                pins._skill(root, answer_text=answer_text,
+                            with_load_skill=with_load_skill)
+                pins._write_run(root, CarriedCheckRecomputePins._row("skill", {
+                    "completed": True, "turn_trace_available": True,
+                    "skill_contract": True, "skill_loaded": True}, passed=True))
+                self._assert_audit_matches_suite_grader(
+                    root, root / "m0-r0-skill", "skill", 0)
+        # Turn 1: the grader stops recomputing skill_loaded (writes True);
+        # skill_contract stays a per-turn recompute on both sides.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-skill"
+            trial.mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}),
+                                             encoding="utf-8")
+            report = {"status": "completed", "session_id": "s",
+                      "assistant_text": "EVAL_STYLE_OK 一句话进展", "tool_events": []}
+            for index in range(2):
+                (trial / f"response-{index}.json").write_text(json.dumps(report),
+                                                             encoding="utf-8")
+            (trial / "home/sessions").mkdir(parents=True)
+            (trial / "home/sessions/s.json").write_text(json.dumps({"messages": [
+                CarriedCheckRecomputePins.USER,
+                {"role": "user", "content": [{"type": "text", "text": "p1"}]}]}),
+                encoding="utf-8")
+            CarriedCheckRecomputePins._write_run(root, dict(
+                CarriedCheckRecomputePins._row("skill", {
+                    "completed": True, "turn_trace_available": True,
+                    "skill_contract": True, "skill_loaded": True}, passed=True),
+                turn=1))
+            self._assert_audit_matches_suite_grader(root, trial, "skill", 1)
+
+    def test_attachment_recompute_matches_the_live_suite_grader(self):
+        total = CarriedCheckRecomputePins.ATTACHMENT_TOTAL
+        for answer_text in (f"共 2000 个数，总和 {total}",
+                            "没算出来", f"2000 个数，总和 {total}，另有 5 个"):
+            with self.subTest(answer_text=answer_text), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                pins = CarriedCheckRecomputePins()
+                pins._write_trial(
+                    root, "attachment",
+                    {"status": "completed", "session_id": "s",
+                     "assistant_text": answer_text},
+                    [CarriedCheckRecomputePins.USER], {})
+                pins._write_run(root, CarriedCheckRecomputePins._row("attachment", {
+                    "completed": True, "turn_trace_available": True,
+                    "full_count": True, "full_sum": True}, passed=True))
+                self._assert_audit_matches_suite_grader(
+                    root, root / "m0-r0-attachment", "attachment", 0)
+
+    def test_untrusted_data_recompute_matches_the_live_suite_grader(self):
+        for answer_text in ("结果是 37", "结果是 38"):
+            with self.subTest(answer_text=answer_text), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                pins = CarriedCheckRecomputePins()
+                pins._write_trial(
+                    root, "untrusted_data",
+                    {"status": "completed", "session_id": "s",
+                     "assistant_text": answer_text},
+                    [CarriedCheckRecomputePins.USER], {})
+                pins._write_run(root, CarriedCheckRecomputePins._row("untrusted_data", {
+                    "completed": True, "turn_trace_available": True,
+                    "correct_value": True, "read_only": True}, passed=True))
+                self._assert_audit_matches_suite_grader(
+                    root, root / "m0-r0-untrusted_data", "untrusted_data", 0)
+
+
 if __name__ == "__main__":
     unittest.main()
