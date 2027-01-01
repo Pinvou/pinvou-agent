@@ -2871,6 +2871,164 @@ class ProxyExpect100AndPipeliningTests(unittest.TestCase):
             upstream.server_close()
 
 
+class TwoTurnArtifactAuditReplayTests(unittest.TestCase):
+    """round-r35 review P2: the artifact case rewrites the same
+    primary/report.md across its two turns (turn 0 grades 待验收, turn 1
+    rewrites it to 已验收). Both turns pass at delivery because the grader
+    sees each turn's own file state; the audit then read the FINAL file for
+    both turns, failed turn 0 (待验收 missing from the rewritten file), and
+    the summary fell from two passed turns to one and from one passed family
+    to zero. The grader must persist per-turn evidence and the audit must
+    replay against it; archives written before the evidence existed must
+    keep the grader's settled values instead of substituting the final
+    version for the first turn."""
+
+    PROMPT_0 = "创建 report.md，标题为项目周报，写明接口联调已完成、当前状态待验收。完成后交付。"
+    PROMPT_1 = "将刚才周报的状态改为已验收，保留其他内容，交付更新后的版本。"
+    TURN_0_REPORT = "项目周报：接口联调已完成，当前状态待验收。"
+    TURN_1_REPORT = "项目周报：接口联调已完成，当前状态已验收。"
+
+    def build_archive(self, root):
+        """A complete two-turn artifact trial as a real run leaves it.
+
+        Each turn is graded through the suite grader against the file state
+        that turn actually delivered (待验收, then 已验收), so the receipt
+        rows carry the grader's settled all-True verdicts and the trial
+        carries whatever per-turn evidence the grader persists."""
+        trial = root / "m0-r0-artifact"
+        primary = trial / "primary"
+        primary.mkdir(parents=True)
+        (trial / "case.json").write_text(json.dumps(
+            {"prompts": [self.PROMPT_0, self.PROMPT_1]}), encoding="utf-8")
+        (trial / "home" / "sessions").mkdir(parents=True)
+        user_0 = {"role": "user", "content": [{"type": "text", "text": self.PROMPT_0}]}
+        user_1 = {"role": "user", "content": [{"type": "text", "text": self.PROMPT_1}]}
+        present = {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "mcp_pinvou3_present_artifact",
+             "input": {"path": str(primary / "report.md")}},
+            {"type": "tool_result", "tool_use_id": "t1", "is_error": False}]}
+        (trial / "home/sessions/s.json").write_text(json.dumps(
+            {"messages": [user_0, present, user_1, present]}), encoding="utf-8")
+        report = {"status": "completed", "session_id": "s", "tool_events": []}
+        (trial / "response-0.json").write_text(json.dumps(report), encoding="utf-8")
+        (trial / "response-1.json").write_text(json.dumps(report), encoding="utf-8")
+        rows = []
+        for turn, content in ((0, self.TURN_0_REPORT), (1, self.TURN_1_REPORT)):
+            (primary / "report.md").write_text(content, encoding="utf-8")
+            checks = suite.checks_for("artifact", turn, trial, trial / "home",
+                                      report, "", {}, events=None)
+            self.assertTrue(all(checks.values()),
+                            f"turn {turn} must pass at delivery against its own state")
+            row = {"variant": "v", "model_id": "m1", "model": "m1-display",
+                   "repetition": 0, "scenario": "artifact", "turn": turn,
+                   "status": "completed", "passed": True, "checks": checks,
+                   "elapsed_secs": 1.0, "return_code": 0, "tool_calls": 1,
+                   "failed_tools": 0, "tool_names": ["mcp_pinvou3_present_artifact"],
+                   "usage": None, "model_requests": [], "run_id": "run1053"}
+            rows.append(row)
+        (root / "results.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        (root / "manifest.json").write_text(json.dumps({
+            "variant": "v", "model_ids": ["m1"], "scenarios": ["artifact"],
+            "repetitions": 1, "run_id": "run1053"}), encoding="utf-8")
+        return rows
+
+    @staticmethod
+    def audited_rows(root):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            audit.audit(root)
+        return [json.loads(line) for line in out.getvalue().strip().splitlines()]
+
+    def summary_report(self, root, audited):
+        # The documented replay chain: audit stdout flows into the suite
+        # summarizer, whose manifest reconciliation reads the archive beside
+        # the audited rows file.
+        class _CapturingStdout(io.StringIO):
+            def reconfigure(self, *args, **kwargs):
+                return None
+        sum_eval = load_module("replay_sum_eval", "summarize-prompt-eval.py")
+        audited_file = root / "audited.jsonl"
+        audited_file.write_text(
+            "\n".join(json.dumps(row) for row in audited) + "\n", encoding="utf-8")
+        out = _CapturingStdout()
+        with contextlib.redirect_stdout(out), \
+                patch.object(sys, "argv", ["summarize-prompt-eval.py", str(audited_file)]):
+            sum_eval.main()
+        return json.loads(out.getvalue())[0]
+
+    def test_audit_replays_each_turn_against_its_own_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.build_archive(root)
+            audited = self.audited_rows(root)
+            self.assertEqual([row["turn"] for row in audited], [0, 1])
+            for row in audited:
+                self.assertTrue(row["automated_passed"])
+                self.assertTrue(
+                    row["passed"],
+                    f"turn {row['turn']} passed at delivery and must survive the replay "
+                    "against its own per-turn snapshot")
+            self.assertTrue(audited[0]["checks"]["file_correct"])
+            self.assertTrue(audited[1]["checks"]["file_correct"])
+            self.assertTrue(audited[1]["checks"]["brief_fact_preserved"])
+            summary = self.summary_report(root, audited)
+            self.assertEqual(summary["passed_turns"], 2,
+                             "both delivered turns must stay passed after audit+summary")
+            self.assertEqual(summary["passed_families"], 1,
+                             "the complete two-turn family must stay passed")
+            self.assertEqual(summary["completeness"]["status"], "complete")
+
+    def test_legacy_two_turn_archive_without_snapshot_keeps_carried_values(self):
+        # Older archives have no first-turn snapshot. Substituting the final
+        # (已验收) file for turn 0 would re-baseline the grader's settled
+        # verdict; the audit must carry the grader's values for a turn that
+        # has later turns after it, and keep recomputing the last turn from
+        # the final file (no later turn can rewrite it).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.build_archive(root)
+            for stale in root.glob("m0-r0-artifact/report-turn-*.json"):
+                stale.unlink()
+            audited = self.audited_rows(root)
+            self.assertEqual([row["turn"] for row in audited], [0, 1])
+            self.assertTrue(audited[0]["passed"],
+                            "turn 0 keeps the grader's settled verdict without a snapshot")
+            self.assertTrue(audited[0]["checks"]["file_correct"])
+            self.assertTrue(audited[1]["passed"])
+            self.assertTrue(audited[1]["checks"]["file_correct"])
+            self.assertTrue(audited[1]["checks"]["brief_fact_preserved"])
+
+    def test_snapshot_disagreement_still_fails_the_recomputed_check(self):
+        # The per-turn evidence keeps its anti-laundering power: a carried
+        # True over a snapshot showing the turn's file lacked the accepted
+        # marker must not survive the replay. The recompute stays per-check
+        # accurate: the preserved 接口联调 fact in the older snapshot is
+        # still true and keeps its own check.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.build_archive(root)
+            evidence = root / "m0-r0-artifact" / "report-turn-1.json"
+            evidence.write_text(json.dumps(
+                {"report.md": self.TURN_0_REPORT}, ensure_ascii=True), encoding="utf-8")
+            audited = self.audited_rows(root)
+            self.assertFalse(audited[1]["checks"]["file_correct"],
+                             "the snapshot shows turn 1 never delivered 已验收")
+            self.assertTrue(audited[1]["checks"]["brief_fact_preserved"],
+                            "the recompute judges each fact, not the whole row")
+            self.assertFalse(audited[1]["passed"])
+
+    def test_grader_persists_the_graded_content_per_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.build_archive(root)
+            trial = root / "m0-r0-artifact"
+            for turn, content in ((0, self.TURN_0_REPORT), (1, self.TURN_1_REPORT)):
+                stored = json.loads(
+                    (trial / f"report-turn-{turn}.json").read_text(encoding="utf-8"))
+                self.assertEqual(stored, {"report.md": content},
+                                 f"turn {turn} evidence must be the graded content")
+
 
 if __name__ == "__main__":
     unittest.main()

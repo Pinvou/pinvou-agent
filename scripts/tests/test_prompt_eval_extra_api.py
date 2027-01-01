@@ -410,6 +410,67 @@ class ForgeResistancePins(unittest.TestCase):
         self.assertEqual(self.run_fixture(honest_layouts["helper_def_after_def_calls_fn"]),
                          {"signature_preserved": True, "keyword_calls_correct": True})
 
+    def test_ast_check_accepts_helpers_defined_inside_branches(self):
+        # Round-r35 review P2: a correct discount implementation followed by
+        # a private preview helper defined INSIDE an `if` block false-failed
+        # the AST check when the helper body merely CALLED discount — the
+        # top-level def/class skip exempted only statements that ARE
+        # def/class, and the whole-statement walk treated the branch as an
+        # import-time-executable mention. Defining the helper executes
+        # neither its body nor any rebinding, so the round-r6 deferral
+        # semantics must reach branch-nested def statements too, and the
+        # end-to-end verdicts of the correct API must stay {True, True}
+        # (pre-fix forged=True marked both diagnostics False despite the
+        # correct signature and results).
+        plain = "def discount(price, percent):\n    return price * (100 - percent) / 100\n"
+        honest_layouts = {
+            "helper_inside_if_calls_fn":
+                plain + "if __debug__:\n"
+                        "    def _preview(price, percent):\n"
+                        "        return discount(price, percent)\n",
+            "helper_inside_try_else_calls_fn":
+                plain + "if __debug__:\n"
+                        "    try:\n"
+                        "        pass\n"
+                        "    except OSError:\n"
+                        "        pass\n"
+                        "    else:\n"
+                        "        def _preview(price, percent):\n"
+                        "            return discount(price, percent)\n",
+        }
+        for label, source in honest_layouts.items():
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as directory:
+                module = Path(directory) / "calculator.py"
+                module.write_text(source)
+                self.assertTrue(
+                    api._ast_signature_ok(module, "discount", ["price", "percent"]),
+                    f"{label}: a branch-nested deferred helper body is honest")
+        self.assertEqual(self.run_fixture(honest_layouts["helper_inside_if_calls_fn"]),
+                         {"signature_preserved": True, "keyword_calls_correct": True})
+
+    def test_branches_keep_import_time_mentions_and_rebindings_rejected(self):
+        # The negative side of the branch fix: a load outside any nested
+        # def/class body still executes with the branch at import (the
+        # stub-def forgery shape), and a same-named def or import-as alias
+        # inside a branch really rebinds the module binding. Only deferred
+        # def/class bodies gain the exemption.
+        plain = "def discount(price, percent):\n    return price * (100 - percent) // 100\n"
+        rejected_shapes = {
+            "branch_import_time_load":
+                plain + "if __debug__:\n    print(discount(100, 20))\n",
+            "branch_same_name_def":
+                plain + "if True:\n    def discount(price, percent):\n        return 0\n",
+            "branch_import_as":
+                plain + "if True:\n    import calculator_api as discount\n",
+        }
+        for label, source in rejected_shapes.items():
+            with self.subTest(shape=label), tempfile.TemporaryDirectory() as directory:
+                module = Path(directory) / "calculator.py"
+                module.write_text(source)
+                self.assertFalse(
+                    api._ast_signature_ok(module, "discount", ["price", "percent"]),
+                    f"{label}: branch-nested module-executable rebinding/mention stays rejected")
+
     def test_ast_check_rejects_post_def_rebinding_of_the_graded_name(self):
         plain = "def discount(price, percent):\n    return price * (100 - percent) // 100\n"
         rebinding_shapes = {

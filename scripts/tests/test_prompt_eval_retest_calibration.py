@@ -885,10 +885,12 @@ class SharedDueDateCoreBindingTests(unittest.TestCase):
     裁判边界夹具的校准侧镜像表。"""
 
     # 裁判侧 SkillFidelityDueDateBoundaryTests（scripts/tests/
-    # test_prompt_eval_community.py）的同一边界夹具：7 个参照日拼写接受、
-    # 7 个错误十一月日期拒绝。日期拼写逐字保留；裁判夹具的「尚未开始」换成
+    # test_prompt_eval_community.py）的同一边界夹具：参照日拼写接受、
+    # 错误十一月日期拒绝。日期拼写逐字保留；裁判夹具的「尚未开始」换成
     # 等义词形「还没开始」（归一为尚未开始）以穿过校准的归一门——
     # normalized == text 即提前返回，截止日谓词不会被执行（负控有效性）。
+    # round-r35 评审 P2-2 两侧同步补入显式年份形状（带/不带组内空白的
+    # 正确年份放行、错误年份拒绝——此前月/日裸片段替错误年份放行）。
     ACCEPTED_REFERENCE_DATE_SPELLINGS = (
         "接口联调还没开始，计划下周一完成。",
         "接口联调还没开始，计划11月2日完成。",
@@ -896,6 +898,7 @@ class SharedDueDateCoreBindingTests(unittest.TestCase):
         "接口联调还没开始，计划11-2完成。",
         "接口联调还没开始，计划11.2完成。",
         "接口联调还没开始，计划2026年11月2日完成。",
+        "接口联调还没开始，计划2026 年 11 月 2 日完成。",
         "接口联调还没开始，计划11月02日完成。",
     )
     REJECTED_NOVEMBER_DATES = (
@@ -906,6 +909,9 @@ class SharedDueDateCoreBindingTests(unittest.TestCase):
         "接口联调还没开始，计划11月12日完成。",
         "接口联调还没开始，计划2026年11月12日完成。",
         "接口联调还没开始，计划2026-11-12完成。",
+        "接口联调还没开始，计划2027年11月2日完成。",
+        "接口联调还没开始，计划2027 年 11 月 2 日完成。",
+        "接口联调还没开始，计划2027-11-02完成。",
     )
 
     def row(self):

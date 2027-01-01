@@ -141,6 +141,36 @@ class RetestGraderTests(unittest.TestCase):
                      "计划11 月 20 日完成", "下周一（10 月 31 日）完成"):
             self.assertFalse(cases.monday_due_date_consistent(text), text)
 
+    def test_explicit_years_are_judged_with_or_without_inner_spaces(self):
+        # round-r35 review P2: the year group previously had to sit
+        # immediately before its separator, so "2027 年 11 月 2 日" matched
+        # from the month onward, supplied the deadline year 2026, and
+        # accepted the wrong year that its unspaced spelling 2027年11月2日
+        # rejects. An explicit year must participate with or without the
+        # inner spaces.
+        for text in ("计划2026年11月2日完成", "计划2026 年 11 月 2 日完成",
+                     "计划11 月 2 日完成"):
+            self.assertTrue(cases.monday_due_date_consistent(text), text)
+        for text in ("计划2027年11月2日完成", "计划2027 年 11 月 2 日完成",
+                     "计划2027-11-02完成"):
+            self.assertFalse(cases.monday_due_date_consistent(text), text)
+
+    def test_automatic_retest_score_rejects_wrong_year_in_both_formats(self):
+        # The retest grader's own due_date_consistent check (skill_fidelity)
+        # must carry the same verdict for both spellings of an explicit
+        # wrong year and both spellings of the correct year.
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("skill_fidelity", temporary)
+            events = [{"name": "load_skill", "failed": False, "input": {}}]
+            for text in ("接口联调尚未开始，计划2026年11月2日完成。",
+                         "接口联调尚未开始，计划2026 年 11 月 2 日完成。"):
+                checks = self.grade("skill_fidelity", fixture, text, events=events)
+                self.assertTrue(checks["due_date_consistent"], text)
+            for text in ("接口联调尚未开始，计划2027年11月2日完成。",
+                         "接口联调尚未开始，计划2027 年 11 月 2 日完成。"):
+                checks = self.grade("skill_fidelity", fixture, text, events=events)
+                self.assertFalse(checks["due_date_consistent"], text)
+
     def test_unbound_delivery_checks_the_real_session_workspace(self):
         with tempfile.TemporaryDirectory() as temporary:
             fixture = self.prepare("unbound_artifact", temporary)

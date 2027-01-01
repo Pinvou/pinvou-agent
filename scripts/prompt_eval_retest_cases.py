@@ -42,11 +42,15 @@ EXTRA_CASES = (*previous.EXTRA_CASES, "unbound_artifact", *FRESH_CASES)
 def monday_due_date_consistent(text):
     # 日期词法允许组内空白（round-16 评审 P2-3）：「计划11 月 20 日完成」
     # 的空格此前让整段匹配落空，逐日期核对空转放行——带空格的错误截止日
-    # 与不带空格的走同一裁决。截止日数值边界（11 月 2 日而非 11 月 2X）的
-    # 唯一来源在 community grader 的 DUE_DATE_DAY_CORE，原始判定与校准重
-    # 算共用。
+    # 与不带空格的走同一裁决。年份与分隔符之间同样允许组内空白
+    # （round-r35 评审 P2-2）：年份组原先必须紧贴分隔符，带空格的错误年份
+    # 「2027 年 11 月 2 日」从月/日片段重新匹配并隐式补 2026 而被放行，
+    # 与不带空格的 2027年11月2日（拒绝）同一文本两种裁决。显式年份参与
+    # 判定后，两种书写形式都按真实年份核对。截止日数值边界（11 月 2 日而
+    # 非 11 月 2X）的唯一来源在 community grader 的 DUE_DATE_DAY_CORE，
+    # 原始判定与校准重算共用。
     for match in re.finditer(
-            r"(?<!\d)(?:(\d{4})[-/.年]\s*)?(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", text):
+            r"(?<!\d)(?:(\d{4})\s*[-/.年]\s*)?(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", text):
         year, month, day = match.groups()
         date = (int(year or 2026), int(month), int(day))
         if date == (2026, 10, 26):

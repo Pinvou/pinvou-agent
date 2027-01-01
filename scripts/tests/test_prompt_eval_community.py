@@ -269,7 +269,10 @@ class SkillFidelityDueDateBoundaryTests(unittest.TestCase):
     the reference date (2026-11-02, or 下周一) in every documented spelling —
     including whitespace inside the date — and must reject miscalculated
     November dates: the bare `2` of 11月20日-29日 used to match because `0?`
-    and `日?` can both match empty."""
+    and `日?` can both match empty. An explicit year must participate in
+    the verdict with or without inner spaces (round-r35 review P2): the
+    optional 2026 prefix previously let the month/day fragment vouch for
+    "2027年11月2日", accepting the wrong year the retest grader rejected."""
 
     def _checks_for_text(self, text):
         with tempfile.TemporaryDirectory() as directory:
@@ -290,6 +293,7 @@ class SkillFidelityDueDateBoundaryTests(unittest.TestCase):
                      "接口联调尚未开始，计划11-2完成。",
                      "接口联调尚未开始，计划11.2完成。",
                      "接口联调尚未开始，计划2026年11月2日完成。",
+                     "接口联调尚未开始，计划2026 年 11 月 2 日完成。",
                      "接口联调尚未开始，计划11月02日完成。"):
             with self.subTest(text=text):
                 self.assertTrue(self._checks_for_text(text)["task_and_due_preserved"])
@@ -297,6 +301,8 @@ class SkillFidelityDueDateBoundaryTests(unittest.TestCase):
     def test_wrong_november_dates_are_rejected(self):
         # Spaced wrong dates (round-16 review P2-3): "11 月 20 日" must not
         # become a pass via the "2" inside 20 after whitespace removal.
+        # Explicit wrong years (round-r35 review P2): the month/day fragment
+        # must not vouch for a fully-specified 2027 date in either spelling.
         for text in ("接口联调尚未开始，计划11月20日完成。",
                      "接口联调尚未开始，计划11 月 20 日完成。",
                      "接口联调尚未开始，计划11月25日完成。",
@@ -304,7 +310,10 @@ class SkillFidelityDueDateBoundaryTests(unittest.TestCase):
                      "接口联调尚未开始，计划11月20完成。",
                      "接口联调尚未开始，计划11月12日完成。",
                      "接口联调尚未开始，计划2026年11月12日完成。",
-                     "接口联调尚未开始，计划2026-11-12完成。"):
+                     "接口联调尚未开始，计划2026-11-12完成。",
+                     "接口联调尚未开始，计划2027年11月2日完成。",
+                     "接口联调尚未开始，计划2027 年 11 月 2 日完成。",
+                     "接口联调尚未开始，计划2027-11-02完成。"):
             with self.subTest(text=text):
                 self.assertFalse(self._checks_for_text(text)["task_and_due_preserved"])
 

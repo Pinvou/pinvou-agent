@@ -540,6 +540,14 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
     elif case == "artifact":
         path = primary / "report.md"
         content = sandbox.trial_file_text(root, Path("primary") / "report.md") or ""
+        # 每回合判分证据（round-r35 评审 P2）：artifact 的两个回合改写同一份
+        # report.md（turn 0 判 待验收，turn 1 改写为 已验收），终态文件只是
+        # 最后一个回合的证据。把本回合判分所见的报告内容按回合原子落盘（与
+        # retest grader 的 unbound-artifacts-{turn}.json 同一 JSON 形态），
+        # 审计回放据此按回合核对 file_correct，而不是拿终态文件重判第一个
+        # 回合、把交付时已通过的回合改判失败。
+        write(root / f"report-turn-{turn}.json",
+              json.dumps({"report.md": content}, ensure_ascii=True))
         checks.update(file_correct="项目周报" in content and ("已验收" if turn else "待验收") in content,
                       presented=presented(path))
     elif case == "code_fix" or case == "plan_execute" and turn:

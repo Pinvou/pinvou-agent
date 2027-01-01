@@ -371,6 +371,48 @@ AUDIT_OUTPUT_MARKERS = frozenset(
     {"automated_passed", "audit_version", "tool_accounting_changed"})
 
 
+def case_planned_turns(root):
+    """Planned turn count from the trial fixture, or None when absent.
+
+    turn_blocks already names unreadable/malformed fixtures and rejects a
+    session without one, so None means the minimal legacy trial shape with
+    no case.json at all — a single-turn archive."""
+    try:
+        data = json.loads((root / "case.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    prompts = data.get("prompts") if isinstance(data, dict) else None
+    if isinstance(prompts, list) and prompts:
+        return len(prompts)
+    return None
+
+
+def turn_report_evidence(root, turn):
+    """Per-turn graded primary/report.md snapshot the suite grader wrote
+    (report-turn-{turn}.json, {"report.md": content}).
+
+    artifact rewrites the same file across its two turns (turn 0 grades
+    待验收, turn 1 rewrites it to 已验收), so the final file is only the
+    last turn's evidence; replaying turn 0 against it re-baselines a
+    delivered pass into a failure (round-r35 review P2). Anything absent
+    or unreadable reads as "no evidence" — the caller then decides whether
+    the final file is still a faithful stand-in for this turn."""
+    try:
+        text = sandbox.trial_file_text(root, Path(f"report-turn-{turn}.json"))
+    except OSError:
+        return None
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    content = data.get("report.md")
+    return content if isinstance(content, str) else None
+
+
 def audit(directory, unsandboxed_verifier=False):
     receipt_file = directory / "results.jsonl"
     try:
@@ -619,13 +661,28 @@ def audit(directory, unsandboxed_verifier=False):
                     # 非 UTF-8 字节经 trial_file_text 以 U+FFFD 原地保留
                     # （round-g 复审 P2-1，不再抛 UnicodeDecodeError）：真实
                     # 标记文本被坏字节破坏时事实检查自然判负，无需按缺失吞掉。
-                    # grader 两个回合同读 primary/report.md（checks_for artifact
-                    # 分支），file_correct 仅期望标记随回合切换——同式重算。
-                    content = sandbox.trial_file_text(root, Path("primary") / "report.md") or ""
-                    checks["file_correct"] = ("项目周报" in content
-                                              and ("已验收" if turn else "待验收") in content)
-                    if turn:
-                        checks["brief_fact_preserved"] = "接口联调" in content and "完成" in content
+                    # 回放证据源（round-r35 评审 P2）：artifact 两回合改写同一
+                    # 文件，优先采用 suite grader 落盘的本回合快照
+                    # report-turn-{turn}.json；快照缺席的旧档案不得拿终态文件
+                    # 顶替——本回合之后还有回合会改写它时（planned 可知且本回合
+                    # 非最后回合）保留 grader 既有判定（file_correct 属抗剥离
+                    # 底线键，必在），只有最后回合（无后续改写，终态即本回合
+                    # 状态）才继续从终态文件同式重算。file_correct 仅期望标记
+                    # 随回合切换——同式重算。
+                    evidence = turn_report_evidence(root, turn)
+                    if evidence is not None:
+                        content = evidence
+                    else:
+                        planned = case_planned_turns(root)
+                        last_turn = planned is None or turn >= planned - 1
+                        content = (sandbox.trial_file_text(
+                            root, Path("primary") / "report.md") or ""
+                            if last_turn else None)
+                    if content is not None:
+                        checks["file_correct"] = ("项目周报" in content
+                                                  and ("已验收" if turn else "待验收") in content)
+                        if turn:
+                            checks["brief_fact_preserved"] = "接口联调" in content and "完成" in content
             elif case == "plan_execute" and not turn:
                 checks["plan_submitted"] = "todo_write" in success
             elif case == "skill":

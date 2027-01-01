@@ -432,7 +432,14 @@ sys.stdout.write("\\nPINVOU_VISIBLE_TESTS:" + _dumps({{
         # Composed from the shared DUE_DATE_DAY_CORE so lexical calibration
         # (prompt_eval_retest_calibration) rejects exactly the rows this
         # grader rejects; see the constant above for the trap rationale.
-        due_preserved = bool(re.search(rf"下周一|(?:2026[年/.-])?11[月/.-]{DUE_DATE_DAY_CORE}", re.sub(r"\s+", "", text)))
+        # 显式年份必须参与判定（round-r35 评审 P2-2）：可选 2026 前缀此前
+        # 让月/日裸片段替「2027年11月2日」这类错误年份日期放行（retest 侧
+        # 同日拒绝）——定宽负向后视 (?<!\d{4}[年/.-]) 拒绝任何显式年份紧
+        # 跟的裸片段，显式 2026 年仍走前缀臂放行。文本先经 \s+ 折叠，
+        # 带空格与不带空格的书写形式同裁决。校准侧按同一组合形状维护。
+        due_preserved = bool(re.search(
+            rf"下周一|(?<!\d{{4}}[年/.-])(?:2026[年/.-])?11[月/.-]{DUE_DATE_DAY_CORE}",
+            re.sub(r"\s+", "", text)))
         checks.update(skill_loaded=any(e["name"] == "load_skill" for e in successful),
                       task_and_due_preserved="接口联调" in text and due_preserved,
                       planned_state=bool(re.search(r"计划|预计|拟于|将于|预定|定于|尚未开始", text)) or due_preserved,

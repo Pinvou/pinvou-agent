@@ -153,8 +153,13 @@ def calibrate(row, text):
         return result
     if row["scenario"] == "skill_fidelity":
         # 与裁决侧（prompt_eval_community_cases.grade）同一组合形状：核心取
-        # 共享常量 DUE_DATE_DAY_CORE，校准与裁判的拒绝面不可能漂移。
-        due = bool(re.search(rf"下周一|(?:2026[年/.-])?11[月/.-]{DUE_DATE_DAY_CORE}", re.sub(r"\s+", "", normalized)))
+        # 共享常量 DUE_DATE_DAY_CORE，校准与裁判的拒绝面不可能漂移。定宽
+        # 负向后视拒绝显式错误年份的月/日裸片段（round-r35 评审 P2-2，与
+        # 裁判侧同日同裁决）；组合在调用时读本模块全局，替换共享绑定仍能
+        # 改变校准裁决（活绑定钉 SharedDueDateCoreBindingTests）。
+        due = bool(re.search(
+            rf"下周一|(?<!\d{{4}}[年/.-])(?:2026[年/.-])?11[月/.-]{DUE_DATE_DAY_CORE}",
+            re.sub(r"\s+", "", normalized)))
         # round-14 评审 P3：后文改期（改期/推迟/延后/…）使「原截止日字样仍在
         # 场」不足以证明截止保持——同义改写校准不得把这样的原失败翻成通过。
         # 改期语义留给人工裁决：冻结值为 False 时保持 False；冻结值已为 True

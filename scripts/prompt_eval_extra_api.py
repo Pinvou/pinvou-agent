@@ -296,28 +296,50 @@ def _ast_signature_ok(source, function, parameters, root=None):
     def _mentions_name(node):
         # Mirrors _binds_name's node coverage (mention for the tail scan is
         # the superset: any load, alias, def/class name, or match capture of
-        # the graded name). The match arms are subsumed by the binding scan
-        # in the current tail-scan order — a capture of the graded name is
-        # itself a binding, and the binding check runs first — but the
-        # mention walk stays semantically complete so a `case discount:`
-        # arm is never invisible to future consumers of this helper
-        # (round-r7 P2-3).
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Name) and sub.id == function:
-                return True
-            if isinstance(sub, ast.alias):
-                bound = sub.asname or sub.name.split(".")[0]
-                if bound == function:
-                    return True
-            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
-                    and sub.name == function:
-                return True
-            if isinstance(sub, (ast.MatchAs, ast.MatchStar)) \
-                    and sub.name == function:
-                return True
-            if isinstance(sub, ast.MatchMapping) and sub.rest == function:
-                return True
-        return False
+        # the graded name), scoped by the same namespace rule the binding
+        # scan applies. Round-r6 P2-2 exempts top-level helper def/class
+        # statements wholesale; round-r35 review P2 extends the same
+        # deferral semantics to helper defs NESTED inside tail branch
+        # statements (if/try/for/...): executing the def statement binds the
+        # helper's name but does not execute its body, so loads merely
+        # nested in such a body do not run at import and cannot rebind or
+        # forge the vouched runtime binding — the previous whole-statement
+        # ast.walk false-failed a correct API followed by a private preview
+        # helper defined inside an `if` block, forcing forged=True and
+        # failing both diagnostics despite the correct signature and
+        # results. Loads OUTSIDE def/class bodies stay import-time-
+        # executable mentions (the stub-def forgery shape), and any nested
+        # store that reaches the module namespace (a `global <name>`
+        # declaration) is the binding scan's rejection, never this scan's.
+        # The match arms are subsumed by the binding scan in the current
+        # tail-scan order — a capture of the graded name is itself a
+        # binding, and the binding check runs first — but the mention walk
+        # stays semantically complete so a `case discount:` arm is never
+        # invisible to future consumers of this helper (round-r7 P2-3).
+        def walk(current, deferred):
+            if isinstance(current, ast.Name) and current.id == function:
+                return not deferred
+            if isinstance(current, ast.alias):
+                bound = current.asname or current.name.split(".")[0]
+                return bound == function and not deferred
+            if isinstance(current, ast.ExceptHandler):
+                return current.name == function and not deferred
+            if isinstance(current, (ast.MatchAs, ast.MatchStar)) \
+                    and current.name == function:
+                return not deferred
+            if isinstance(current, ast.MatchMapping) and current.rest == function:
+                return not deferred
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                    ast.ClassDef)):
+                if current.name == function:
+                    return not deferred
+                # The def/class body owns its namespace (round-r6 P2-2 /
+                # round-16 review P2-5): everything merely nested there is
+                # deferred or namespaced and stays honest.
+                return any(walk(child, True) for child in current.body)
+            return any(walk(child, deferred)
+                       for child in ast.iter_child_nodes(current))
+        return walk(node, False)
 
     def _inert_main_guard(node):
         # Exactly `if __name__ == "__main__": <body>` with no else clause.
