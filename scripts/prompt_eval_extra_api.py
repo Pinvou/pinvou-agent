@@ -243,13 +243,21 @@ def _ast_signature_ok(source, function, parameters, root=None):
         return False
 
     def _global_declared(scope_body):
-        # `global`/`nonlocal` statements are only legal as direct body
-        # statements, so a shallow scan is exact; nonlocal can never target
-        # module scope, so only ast.Global makes local stores rebind it.
+        # `global <name>` rebinds the module namespace from ANY depth of the
+        # scope it is declared in: nested inside an if/try/for block of a
+        # function or class body it still compiles and still retargets that
+        # scope's name stores (round-r8 review P2-3 — the previous direct-
+        # statement-only scan missed block-nested declarations and let a
+        # genuinely rebound graded name pass the binding check), and a
+        # nested def's declaration retargets its own scope, so the whole
+        # subtree of the inspected scope is scanned. nonlocal can never
+        # target module scope, so only ast.Global makes local stores reach
+        # it.
         declared = set()
-        for sub in scope_body:
-            if isinstance(sub, ast.Global):
-                declared.update(sub.names)
+        for statement in scope_body:
+            for sub in ast.walk(statement):
+                if isinstance(sub, ast.Global):
+                    declared.update(sub.names)
         return declared
 
     def _binds_name(node):

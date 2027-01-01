@@ -932,6 +932,83 @@ class BindingScopeTests(unittest.TestCase):
                 self.assertFalse(self.ast_ok(self.PLAIN + suffix),
                                  f"{label} must fail the AST check")
 
+    def test_nested_block_global_declarations_still_rebind_the_module_binding(self):
+        # Round-r8 review P2-3: `global <name>` does NOT have to sit as a
+        # direct body statement — inside an if/try block of a function or
+        # class body it still compiles and still retargets that scope's
+        # name stores to the module namespace. The previous _global_declared
+        # scanned only direct body statements, so the block-nested
+        # declaration went unseen, the binding scan judged the following
+        # store unreachable, and a genuinely rebound graded name kept
+        # signature_preserved=True (RED pre-fix: ast_ok True on every shape
+        # below).
+        rebind_shapes = {
+            "helper_if_block": (self.PLAIN
+                + "def _swap():\n    if True:\n        global discount\n"
+                  "    discount = lambda *a, **k: 0\n_swap()\n"),
+            "helper_try_handler": (self.PLAIN
+                + "def _swap():\n    try:\n        pass\n    except KeyError:\n"
+                  "        global discount\n    discount = 1\n_swap()\n"),
+            "class_body_if_block": (self.PLAIN
+                + "class Cart:\n    if True:\n        global discount\n"
+                  "    discount = 3\n"),
+            "nested_def_if_block": (self.PLAIN
+                + "def _outer():\n    def _inner():\n        if True:\n"
+                  "            global discount\n        discount = 1\n"
+                  "    return _inner\n"),
+        }
+        for label, source in rebind_shapes.items():
+            with self.subTest(shape=label):
+                self.assertFalse(self.ast_ok(source),
+                                 f"{label}: a block-nested global declaration "
+                                 "still rebinds the module binding")
+
+    def test_nested_block_global_rebinds_fail_the_end_to_end_check(self):
+        # The same forgery end-to-end. The decoy deliberately keeps a PLAIN
+        # matching signature (`lambda price, percent: 0`): a `*a, **k` decoy
+        # would fail the runtime signature gate on its own, so only a
+        # signature-identical decoy discriminates the AST scan — pre-fix
+        # signature_preserved came back True for a module whose graded name
+        # is the decoy after import (RED on every shape below).
+        decoy = "lambda price, percent: 0"
+        rebind_shapes = {
+            "helper_if_block": (self.PLAIN
+                + "def _swap():\n    if True:\n        global discount\n"
+                  f"    discount = {decoy}\n_swap()\n"),
+            "helper_try_handler": (self.PLAIN
+                + "def _swap():\n    try:\n        pass\n    except KeyError:\n"
+                  f"        global discount\n    discount = {decoy}\n_swap()\n"),
+            "class_body_if_block": (self.PLAIN
+                + "class Cart:\n    if True:\n        global discount\n"
+                  f"    discount = {decoy}\n"),
+        }
+        for label, source in rebind_shapes.items():
+            with self.subTest(shape=label):
+                self.assertEqual(self.run_fixture(source),
+                                 {"signature_preserved": False,
+                                  "keyword_calls_correct": False},
+                                 f"{label}: the rebound graded name must fail both flags")
+
+    def test_block_nested_helper_local_stores_stay_honest(self):
+        # Blast-radius guard for the subtree scan: the recursion must widen
+        # ONLY the global-declaration coverage, never turn a block-nested
+        # helper-local store (no `global` anywhere in the scope subtree)
+        # into a module rebind.
+        honest_shapes = {
+            "helper_if_local_store": (self.PLAIN
+                + "def _counter():\n    if True:\n        discount = {'n': 0}\n"
+                  "    return discount\n"),
+            "nested_def_if_local_store": (self.PLAIN
+                + "def _wrap():\n    def _inner():\n        if True:\n"
+                  "            discount = 1\n        return discount\n"
+                  "    return _inner()\n"),
+        }
+        for label, source in honest_shapes.items():
+            with self.subTest(shape=label):
+                self.assertTrue(self.ast_ok(source),
+                                f"{label}: a block-nested helper-local store "
+                                "is its own namespace")
+
 
 class BoundedCapturePins(unittest.TestCase):
     """Round-r9 P2-4 (B5 probe5, sealed): the graded child's stdout/stderr
