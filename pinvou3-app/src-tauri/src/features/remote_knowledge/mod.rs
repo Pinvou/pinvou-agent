@@ -475,8 +475,11 @@ impl RemoteKnowledgeService {
         // verify, so an unreachable OS keyring (auto file fallback active)
         // must not refuse its first write. Only a REPLACEMENT over an
         // existing connection fails closed on an ambiguous miss.
-        let unverified_message =
-            "系统凭据库不可达，无法确认现有远程知识库凭据，拒绝覆盖；请恢复系统凭据访问后重试";
+        // Same sticky-fallback caveat as `pending_join_secrets`: once this
+        // instance selected the file fallback, retrying in-process cannot
+        // pick up a healed OS keyring, so the refusal must ask for a restart
+        // alongside the access fix (round-32 review).
+        let unverified_message = "系统凭据库不可达，无法确认现有远程知识库凭据，拒绝覆盖；请恢复系统凭据访问并重启应用后重试";
         let previous = match capture_previous_credential(self.credentials.as_ref(), reference) {
             PreviousCredential::Present(value) => {
                 if !fresh_slot && self.credentials.os_keyring_unreachable(reference) {
@@ -950,8 +953,15 @@ impl RemoteKnowledgeService {
         {
             Some(secret) => secret,
             None if self.credentials.os_keyring_unreachable(&reference) => {
+                // The file-fallback selection is sticky for this store
+                // instance's whole lifetime (platform/credential_store.rs:
+                // the probe runs once per instance, "a healed OS keyring is
+                // picked up on the next process start"), so a retry inside
+                // THIS process would fail again even after the user restores
+                // keychain access. The message must therefore say that a
+                // restart is required, not merely "retry" (round-32 review).
                 return Err(
-                    "系统凭据库不可达，无法读取加入申请的本机凭据；请修复系统凭据访问后重试"
+                    "系统凭据库不可达，无法读取加入申请的本机凭据；请修复系统凭据访问并重启应用后重试"
                         .to_string(),
                 );
             }
