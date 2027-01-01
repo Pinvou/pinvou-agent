@@ -6,7 +6,7 @@ import { createTurndownService } from '../../shared/turndown-factory.js';
 import { getSyntaxHighlightVersion, subscribeSyntaxHighlight } from '../../shared/syntax-highlighter.js';
 import { artifactErrorCode, artifactErrorText } from '../../shared/artifact-utils.js';
 import { isWeb } from '../../shared/platform.js';
-import { discardMarkdownDraft, rebaseMarkdownDraftBaseline, rememberMarkdownDraft, rememberPendingHtmlDraft } from './markdown-draft-cache.mjs';
+import { discardMarkdownDraft, peekMarkdownDraftRecord, rebaseMarkdownDraftBaseline, rememberMarkdownDraft, rememberPendingHtmlDraft } from './markdown-draft-cache.mjs';
 import { waitTurndownReady } from './markdown-turndown-wait.mjs';
 import { createMarkdownReload } from './markdown-reload-controller.mjs';
 import { isMarkdownFlushSettled, mayDiscardMarkdownDraft, settleMarkdownSaveOutcome } from './markdown-save-confirmation.mjs';
@@ -61,6 +61,13 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
   t,
   onSaved,
   onReloaded,
+  // Write-confirmation mirror (round-31 review P1): the panel's render-time
+  // draft reconciliation compares record baselines against its preview text,
+  // which stays at the pre-save body until the settlement delivers — a panel
+  // redraw inside the metadata wait would evict records whose baseline is the
+  // just-confirmed content. The panel mirrors the content delivered here and
+  // reconciles against it until a real delivery or a fresh load supersedes.
+  onWriteConfirmed,
 }, ref) {
   const rootRef = useRef(null);
   const editableRef = useRef(null);
@@ -466,6 +473,30 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
         // below still decides the final keep/discard plan (the same CAS there
         // becomes an idempotent no-op).
         rebaseMarkdownDraftBaseline(artifact?.path, expectedBaseline, content, draftOwnerRef.current, draftScopeRef.current);
+        // Round-31 review P1 (preserve the current successor on confirmation):
+        // the undo-to-baseline path DISCARDS the record at input time, so the
+        // rebase above can face a missing entry — and neither the unmount
+        // fallback (writeInFlightRef is already false from this synchronous
+        // section on) nor the late settlement rebase can recreate a missing
+        // record. Re-register the current successor against the just-confirmed
+        // baseline when this write did not cover it. Owner-safe: a record a
+        // NEWER instance registered under the same path is never overwritten,
+        // and an unprojected-DOM record keeps its own baseline-only CAS (the
+        // pendingHtml shape must not be replaced by a plain text record).
+        if (latestDraftRef.current !== content && !pendingDomEditRef.current) {
+          const existing = peekMarkdownDraftRecord(artifact?.path, draftScopeRef.current);
+          const existingRecord = existing && existing.record;
+          if (!existingRecord || (existingRecord.owner === draftOwnerRef.current && existingRecord.pendingHtml === undefined)) {
+            rememberMarkdownDraft(artifact?.path, latestDraftRef.current, content, draftOwnerRef.current, draftScopeRef.current);
+          }
+        }
+        // Hand the confirmed baseline to the panel BEFORE the metadata wait
+        // (round-31 review P1): the panel's render-time cache reconciliation
+        // compares record baselines against its preview text, which is still
+        // the pre-save body until the settlement delivers. The panel mirrors
+        // this content and reconciles against it until a real delivery or a
+        // fresh selection load supersedes it.
+        onWriteConfirmed?.(content);
         // Reload generation snapshot (review 2026-11-28, sixth round P2):
         // pinned at the same point as the version advance to record "the
         // reload progress this write is aware of". Every reload started after
@@ -602,7 +633,7 @@ const EditableMarkdownPreview = forwardRef(function EditableMarkdownPreview({
       // rejection must never escape outward.
       return false;
     }
-  }, [artifact?.path, initialInfo, onSaved, projectPendingDomForSave]);
+  }, [artifact?.path, initialInfo, onSaved, onWriteConfirmed, projectPendingDomForSave]);
 
   useEffect(() => {
     saveNowRef.current = saveNow;

@@ -196,6 +196,7 @@ export {
   rememberPendingHtmlDraft,
   rebaseMarkdownDraftBaseline,
   discardMarkdownDraft,
+  peekMarkdownDraftRecord,
   peekRestorableMarkdownDraft,
   peekRestorableMarkdownDraftHtml,
   migrateMarkdownDraftKey,

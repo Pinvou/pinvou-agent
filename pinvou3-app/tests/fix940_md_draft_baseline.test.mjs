@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import * as draftCacheMod from '../src/features/artifacts/markdown-draft-cache.mjs';
+import { isOwnedByCurrentEditor } from '../src/features/artifacts/markdown-callback-ownership.mjs';
 import * as confirmMod from '../src/features/artifacts/markdown-save-confirmation.mjs';
 import * as reloadMod from '../src/features/artifacts/markdown-reload-controller.mjs';
 import * as waitMod from '../src/features/artifacts/markdown-turndown-wait.mjs';
@@ -1424,4 +1425,283 @@ test('round-16 F2: web editor file ops carry the owning session', async () => {
   } finally {
     restoreGlobals();
   }
+});
+
+// ===================== round-31 finding 3 =====================
+// (PR #940 round-31 review P1) Edits can disappear between write confirmation
+// and metadata completion. The reviewer's mirror moves the round-16 F3 unmount
+// to JUST AFTER the write succeeds, holding the metadata response:
+// - the undo (D1 → B0) inside the write window DISCARDS the cache record at
+//   input time (net-zero against the then-baseline);
+// - the confirmation clears the in-flight flag and advances the baseline to
+//   D1, so the unmount fallback (writeInFlight && draft === lastSaved) no
+//   longer tracks the successor, and neither the confirmation rebase nor the
+//   late settlement rebase can recreate a MISSING entry;
+// - reopening shows D1: the user's undo is silently lost.
+// With a newer D2 typed during the same wait, a panel render peeks the cache
+// against the panel's still-stale preview text (B0) and evicts the freshly
+// rebased draft instead. The confirmation must preserve the current successor
+// against the confirmed baseline, and the panel's cache reconciliation must
+// consult that confirmed baseline instead of its stale preview text.
+
+test('round-31 finding 3: undo settled between write confirmation and the metadata wait survives navigation', async () => {
+  const p = '/fix940/post-confirm-undo-handoff.md';
+  let disk = 'B0';
+  const writeStarted = deferredPromise();
+  const infoStarted = deferredPromise();
+  let releaseWrite = null;
+  let releaseInfo = null;
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async (path, content) => {
+        writeStarted.resolve();
+        await new Promise((resolve) => { releaseWrite = resolve; });
+        disk = content;
+      },
+      artifactInfo: async () => {
+        infoStarted.resolve();
+        await new Promise((resolve) => { releaseInfo = resolve; });
+        return {};
+      },
+      readArtifactText: async () => disk,
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const turndown = { turndown: (html) => simpleHtmlToMarkdown(html) };
+  const runtime = createEditorRuntime({ bridgeMock, turndownFactory: () => Promise.resolve(turndown) });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    const ref = { current: null };
+    const inst = runtime.mountEditor({ artifact: { path: p }, initialText: 'B0', initialSavedText: 'B0', t: T }, ref);
+    await tickMicrotasks(20);
+    inst.flushRafs();
+
+    // Type D1 and let the flush carry it into the gated write.
+    inst.ceEl().innerHTML = '<p>D1</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    const flushPromise = ref.current.flush();
+    await writeStarted.promise;
+    await tickMicrotasks(5);
+
+    // Undo back to the baseline inside the write window: the net-zero input
+    // drops the record (the pre-existing invariant).
+    inst.ceEl().innerHTML = '<p>B0</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    assert.equal(draftCacheMod.peekRestorableMarkdownDraft(p, 'B0'), undefined);
+
+    // The write settles at D1 while the metadata response stays held.
+    releaseWrite();
+    await tickMicrotasks(20);
+    assert.equal(disk, 'D1', 'the gated write landed D1');
+    // THE PIN: the confirmation must preserve the current successor (the
+    // restored B0) against the confirmed baseline (D1) — the rebase alone
+    // cannot recreate a record the undo discarded.
+    assert.equal(
+      draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'),
+      'B0',
+      'the confirmation must re-register the current successor against the confirmed baseline',
+    );
+
+    // Navigate away JUST AFTER the write succeeded, holding the metadata
+    // response (the reviewer's unmount position): the unmount fallback no
+    // longer tracks (writeInFlight already cleared) — the record must already
+    // exist from the confirmation.
+    inst.unmount();
+    assert.equal(
+      draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'),
+      'B0',
+      'navigation inside the metadata window keeps the preserved successor',
+    );
+
+    // The settlement completes late: it must not leave the record missing.
+    releaseInfo();
+    await flushPromise;
+    await tickMicrotasks(20);
+    assert.equal(
+      draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'),
+      'B0',
+      'the undo stays restorable at the settled disk text after the full settlement',
+    );
+    // A remounted panel restores B0 as an unsaved draft over disk D1.
+    const refN = { current: null };
+    const instN = runtime.mountEditor({
+      artifact: { path: p },
+      initialText: draftCacheMod.peekRestorableMarkdownDraft(p, 'D1'),
+      initialSavedText: 'D1',
+      t: T,
+    }, refN);
+    await tickMicrotasks(20);
+    instN.flushRafs();
+    assert.equal(refN.current.hasDirty(), true, 'the reopened editor presents the surviving undo as unsaved');
+    instN.unmount();
+  } finally {
+    restoreGlobals();
+  }
+});
+
+test('round-31 finding 3: the editor hands the confirmed baseline to the panel at write confirmation', async () => {
+  const p = '/fix940/confirmed-baseline-delivery.md';
+  let disk = 'B0';
+  const writeStarted = deferredPromise();
+  let releaseWrite = null;
+  const confirmed = [];
+  const bridgeMock = {
+    artifacts: {
+      writeArtifactText: async (path, content) => {
+        writeStarted.resolve();
+        await new Promise((resolve) => { releaseWrite = resolve; });
+        disk = content;
+      },
+      artifactInfo: async () => ({}),
+      readArtifactText: async () => disk,
+    },
+    rendering: { renderMarkdown: (md) => `<p>${md}</p>` },
+    chat: {},
+  };
+  const turndown = { turndown: (html) => simpleHtmlToMarkdown(html) };
+  const runtime = createEditorRuntime({ bridgeMock, turndownFactory: () => Promise.resolve(turndown) });
+  const restoreGlobals = installEditorDomGlobals(runtime.rafQueue);
+  try {
+    const ref = { current: null };
+    const inst = runtime.mountEditor({
+      artifact: { path: p },
+      initialText: 'B0',
+      initialSavedText: 'B0',
+      t: T,
+      onWriteConfirmed: (text) => { confirmed.push(text); },
+    }, ref);
+    await tickMicrotasks(20);
+    inst.flushRafs();
+
+    inst.ceEl().innerHTML = '<p>D1</p>';
+    inst.ce().onInput();
+    inst.renderStable();
+    const flushPromise = ref.current.flush();
+    await writeStarted.promise;
+    assert.deepEqual(confirmed, [], 'no confirmation before the write lands');
+
+    releaseWrite();
+    await tickMicrotasks(20);
+    assert.deepEqual(
+      confirmed,
+      ['D1'],
+      'the write confirmation must deliver the confirmed baseline to the panel before the metadata wait',
+    );
+    await flushPromise;
+  } finally {
+    restoreGlobals();
+  }
+});
+
+// Panel side of finding 3: during the metadata wait the panel's pv.text is
+// still the pre-save body, and its render-time peek reconciles the cache
+// against that stale text — evicting records whose baseline is the
+// just-confirmed content (a D2 typed during the wait dies at the next panel
+// redraw). The panel must keep a confirmed-baseline mirror written by the
+// editor's onWriteConfirmed callback and reconcile against it until a real
+// delivery (onSaved/onReloaded) or a fresh selection load supersedes it.
+const PANEL_SOURCE = readFileSync(
+  fileURLToPath(new URL('../src/features/artifacts/ArtifactsPanel.jsx', import.meta.url)),
+  'utf8',
+).replace(/\r\n/g, '\n');
+
+function extractPanelFunction(name) {
+  const signature = new RegExp(`\\n\\s*function ${name}\\(`);
+  const match = signature.exec(PANEL_SOURCE);
+  assert.ok(match, `ArtifactsPanel.jsx must define function ${name}`);
+  const start = match.index + 1;
+  const open = PANEL_SOURCE.indexOf('{', PANEL_SOURCE.indexOf(')', start));
+  assert.ok(open > start, `${name} body is incomplete`);
+  let depth = 0;
+  for (let i = open; i < PANEL_SOURCE.length; i += 1) {
+    if (PANEL_SOURCE[i] === '{') depth += 1;
+    else if (PANEL_SOURCE[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return PANEL_SOURCE.slice(start, i + 1);
+    }
+  }
+  assert.fail(`${name} braces are unbalanced`);
+}
+
+test('round-31 finding 3: the panel reconciles the cache against the confirmed baseline, not the stale preview text', () => {
+  const mirror = { current: null };
+  const setMdConfirmedSave = (value) => { mirror.current = value; };
+  const pvState = { text: 'B0' };
+  const setPv = (updater) => {
+    const prev = { ...pvState };
+    const next = typeof updater === 'function' ? updater(prev) : updater;
+    Object.assign(pvState, next);
+  };
+  const selRef = { current: { path: '/panel/notes.md' } };
+  const mdEditorSessionRef = { current: 5 };
+  const env = {
+    isOwnedByCurrentEditor,
+    setPv,
+    setExternalUpdateBlocked: () => {},
+    setInfos: () => {},
+    selRef,
+    mdEditorSessionRef,
+    setMdConfirmedSave,
+  };
+  const factory = new Function('env', `
+    const isOwnedByCurrentEditor = env.isOwnedByCurrentEditor;
+    const setPv = env.setPv;
+    const setExternalUpdateBlocked = env.setExternalUpdateBlocked;
+    const setInfos = env.setInfos;
+    const selRef = env.selRef;
+    const mdEditorSessionRef = env.mdEditorSessionRef;
+    const setMdConfirmedSave = env.setMdConfirmedSave;
+    ${extractPanelFunction('updateMarkdownPreview')}
+    ${extractPanelFunction('confirmMarkdownPreview')}
+    return { updateMarkdownPreview, confirmMarkdownPreview };
+  `)(env);
+
+  // The editor confirmed D1 on disk while the panel still shows B0.
+  factory.confirmMarkdownPreview('D1', '/panel/notes.md', 5);
+  assert.deepEqual(
+    mirror.current,
+    { path: '/panel/notes.md', text: 'D1' },
+    'the confirmed baseline must be mirrored for the peek reconciliation',
+  );
+  // A stale-session callback must not write the mirror.
+  factory.confirmMarkdownPreview('X', '/panel/notes.md', 99);
+  assert.deepEqual(mirror.current, { path: '/panel/notes.md', text: 'D1' });
+
+  // The render-time reconciliation reads the mirror as STATE (never a ref)
+  // and prefers it over the stale pv.text for the same path.
+  const baselineSource = PANEL_SOURCE.match(
+    /const markdownPeekBaseline = \(confirmedSave, selPath, pvText\) => \{([\s\S]*?)\n};/,
+  );
+  assert.ok(baselineSource, 'the panel must carry the markdownPeekBaseline helper');
+  assert.match(baselineSource[1], /confirmedSave && confirmedSave\.path === selPath/, 'the mirror wins only for the same path');
+  assert.match(baselineSource[1], /return confirmedSave\.text;/, 'the mirror text is the baseline');
+  assert.match(baselineSource[1], /return pvText \|\| '';/, 'otherwise the preview text is the baseline');
+  assert.match(
+    PANEL_SOURCE,
+    /const peekBaseline = markdownPeekBaseline\(mdConfirmedSave, sel\.path, pv\.text\);/,
+    'the render must reconcile against the confirmed baseline through the helper',
+  );
+  assert.match(
+    PANEL_SOURCE,
+    /peekRestorableMarkdownDraft\(sel\.path, peekBaseline, draftScope\)/,
+    'the text-half peek must reconcile against the confirmed baseline',
+  );
+  assert.match(
+    PANEL_SOURCE,
+    /peekRestorableMarkdownDraftHtml\(sel\.path, peekBaseline, draftScope\)/,
+    'the html-half peek must reconcile against the confirmed baseline',
+  );
+  assert.doesNotMatch(
+    PANEL_SOURCE,
+    /mdConfirmedSaveRef/,
+    'the mirror must be state, not a ref accessed during render',
+  );
+
+  // A real delivery supersedes the mirror (pv.text catches up with the disk).
+  factory.updateMarkdownPreview('D1', null, '/panel/notes.md', 5);
+  assert.equal(mirror.current, null, 'a delivered disk truth must clear the mirror');
+  assert.equal(pvState.text, 'D1', 'the delivery back-fills the preview text');
 });

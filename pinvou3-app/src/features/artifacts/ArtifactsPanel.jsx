@@ -19,6 +19,18 @@ import { mapMarkdownReloadResult } from './markdown-reload-result.mjs';
 import { loadArtifactPreview } from './artifact-preview.js';
 import { localizedVisualWarning, visualWarningNeedsDependencyCheck } from './visual-warning.js';
 
+// Draft-cache reconciliation baseline for the Markdown preview (round-31
+// review P1): while a confirmed write is still waiting for its save-side
+// metadata, pv.text is the pre-save body and a render-time peek against it
+// would evict records whose baseline is the just-confirmed content; the
+// confirmed-save mirror (mdConfirmedSave) carries the confirmed disk truth
+// until a real delivery (onSaved/onReloaded) or a fresh selection load
+// supersedes it. Pure so the render-time call stays rule-clean.
+const markdownPeekBaseline = (confirmedSave, selPath, pvText) => {
+  if (confirmedSave && confirmedSave.path === selPath) return confirmedSave.text;
+  return pvText || '';
+};
+
 const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls = 'w-5 h-5' }) => {
       return (
         <span className={`shrink-0 inline-flex items-center justify-center bg-black/[0.04] dark:bg-white/[0.08] ${tileCls}`}>
@@ -108,6 +120,18 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       // 内有无更新的文件通知」，使已取得旧正文、还在等元信息的读取过期作废，
       // 不再用旧正文覆盖磁盘更新、清掉较新的横幅。
       const mdNotifySeqRef = useRef(0);
+      // Write-confirmation mirror (round-31 review P1): the editor's write
+      // confirmation lands the content on disk BEFORE the save-side metadata
+      // wait delivers a preview back-fill, so between the two the panel's
+      // pv.text is still the pre-save body. The render-time draft peek
+      // reconciles record baselines against that stale text and would evict
+      // records whose baseline is the just-confirmed content (a draft typed
+      // during the wait dies at the next panel redraw). The editor delivers
+      // the confirmed content here (onWriteConfirmed); the peek reconciles
+      // against the mirror until a real delivery (onSaved/onReloaded) or a
+      // fresh selection load supersedes it. State, not a ref: the render-time
+      // reconciliation reads it (refs must not be accessed during render).
+      const [mdConfirmedSave, setMdConfirmedSave] = useState(null);
 
       const currentZoomOption = HTML_ZOOM_OPTIONS.find((option) => option.key === htmlZoomMode) || HTML_ZOOM_OPTIONS[0];
       const setPresetZoomMode = (mode) => {
@@ -435,7 +459,13 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
           // path in another session can never resolve this preview to the
           // other workspace (bridge default: active session).
           const result = await loadArtifactPreview(sel.path, isWeb ? (sel.sessionId || activeSessionId) : undefined, { includeInfo: true, includeJson: true, isCancelled: () => cancelled });
-          if (!cancelled) setPv(result);
+          if (!cancelled) {
+            // A fresh selection load brings its own disk truth (round-31
+            // review P1): a stale confirmation mirror from a previous
+            // selection must not reconcile the new file's records.
+            setMdConfirmedSave(null);
+            setPv(result);
+          }
         })();
         return () => { cancelled = true; };
         // eslint-disable-next-line react-hooks/exhaustive-deps -- load once on the selected-path + loading edge only; unrelated deps like artifacts would trigger duplicate fetches
@@ -514,11 +544,24 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
       // 普通重渲染不再被误判成换了实例，首次失败横幅与重试入口得以保留。
       function updateMarkdownPreview(text, info, forPath, forSession) {
         if (!isOwnedByCurrentEditor({ callbackSession: forSession, liveSession: mdEditorSessionRef.current, callbackPath: forPath, livePath: selRef.current?.path })) return;
+        // A delivered disk truth supersedes the confirmation mirror (round-31
+        // review P1): from here the preview text itself is the reconciliation
+        // baseline again.
+        setMdConfirmedSave(null);
         setPv((prev) => ({ ...prev, text, info: info || prev.info }));
         setExternalUpdateBlocked(false);
         if (selRef.current?.path && info) {
           setInfos((prev) => ({ ...prev, [selRef.current.path]: info }));
         }
+      }
+
+      // Write-confirmation mirror intake (round-31 review P1): the editor
+      // delivers the just-confirmed content synchronously at write
+      // confirmation, before the save-side metadata wait. Ownership uses the
+      // same two keys as the save/reload deliveries.
+      function confirmMarkdownPreview(text, forPath, forSession) {
+        if (!isOwnedByCurrentEditor({ callbackSession: forSession, liveSession: mdEditorSessionRef.current, callbackPath: forPath, livePath: selRef.current?.path })) return;
+        setMdConfirmedSave({ path: forPath, text });
       }
 
       useEffect(() => {
@@ -737,10 +780,16 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
           // included, unified by the tracker's rel→abs rekey contract), so the
           // unscoped key stays consistent across editor/tracker/peek.
           const draftScope = sel && isWeb ? (sel.sessionId || activeSessionId) : undefined;
-          const unsavedDraft = sel ? peekRestorableMarkdownDraft(sel.path, pv.text || '', draftScope) : undefined;
+          // Reconciliation baseline (round-31 review P1): while a confirmed
+          // write is still waiting for its save-side metadata, pv.text is the
+          // pre-save body and would evict records whose baseline is the
+          // just-confirmed content; the mirror carries the confirmed disk
+          // truth until a delivery or a fresh load supersedes it.
+          const peekBaseline = markdownPeekBaseline(mdConfirmedSave, sel.path, pv.text);
+          const unsavedDraft = sel ? peekRestorableMarkdownDraft(sel.path, peekBaseline, draftScope) : undefined;
           // 转换器超时/不可用时上一实例登记的未投影 DOM 状态(与草稿同一基线
           // 对账;普通草稿记录无此半边,返回 undefined)。
-          const unsavedDraftHtml = sel ? peekRestorableMarkdownDraftHtml(sel.path, pv.text || '', draftScope) : undefined;
+          const unsavedDraftHtml = sel ? peekRestorableMarkdownDraftHtml(sel.path, peekBaseline, draftScope) : undefined;
           const mdInitialText = unsavedDraft ?? (pv.text || '');
           // 2026-11-28 评审 P2-①（第四轮）：发起时固定身份。旧写法在回调执
           // 行时才读 mdEditorSessionRef.current——等待元信息期间同路径重开
@@ -796,6 +845,7 @@ const ArtifactTileIcon = ({ name, tileCls = 'w-9 h-9 rounded-[10px]', glyphCls =
                 t={t}
                 onSaved={(text, info) => updateMarkdownPreview(text, info, mdEditorPath, mdEditorSession)}
                 onReloaded={(text, info) => updateMarkdownPreview(text, info, mdEditorPath, mdEditorSession)}
+                onWriteConfirmed={(text) => confirmMarkdownPreview(text, mdEditorPath, mdEditorSession)}
               />
             </div>
           );
