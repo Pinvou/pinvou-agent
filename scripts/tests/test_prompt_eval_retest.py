@@ -155,6 +155,32 @@ class RetestGraderTests(unittest.TestCase):
                      "计划2027-11-02完成"):
             self.assertFalse(cases.monday_due_date_consistent(text), text)
 
+    def test_digit_internal_spacing_is_vacuously_consistent_but_fails_closed(self):
+        # Scope note for the spacing pins above: the consistency parser
+        # tolerates whitespace BETWEEN date components only. A digit-
+        # internal space ("11 月 2 0 日") splits the day "20" into two lone
+        # groups — the day group matches "2", finditer restarts after the
+        # space and the (?<!\d) guard blocks the "0" — so the parser only
+        # ever sees 11月2 and returns True vacuously. Both halves are
+        # pinned so the limitation is explicit and a future lexer fix
+        # flips this pin deliberately: the parser leg asserts the vacuous
+        # True, and the grading leg asserts the same text fails closed
+        # (the community boundary folds all whitespace, sees 11月20日,
+        # rejects; its frozen task_and_due_preserved verdict dominates the
+        # retest chain).
+        text = "计划11 月 2 0 日完成"
+        self.assertTrue(cases.monday_due_date_consistent(text), text)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "primary").mkdir()
+            legacy = SimpleNamespace(checks_for=lambda *a, **k: {},
+                                     project_snapshot=lambda root: {})
+            checks, _ = cases.previous.grade(
+                "skill_fidelity", 0, root, root,
+                {"status": "completed", "assistant_text": text},
+                "", {}, [], legacy, SimpleNamespace())
+            self.assertFalse(checks["task_and_due_preserved"], text)
+
     def test_automatic_retest_score_rejects_wrong_year_in_both_formats(self):
         # The retest grader's own due_date_consistent check (skill_fidelity)
         # must carry the same verdict for both spellings of an explicit
