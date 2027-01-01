@@ -1712,19 +1712,21 @@ pub async fn set_session_archived(
         crate::platform::paths::redact_storage_prefix(&format!("set_session_archived({id}): {e:#}"))
     })?;
     // Round-34 P2-6 (restore direction only): un-archiving re-enters the
-    // counted population with the record's archived-era age; at the cap the
-    // restored record IS the oldest counted record and the next retention
-    // reconciliation (this command's successor saves, or a CLI store-open
-    // boot sweep) would delete the conversation the user just asked to
-    // restore. Gate BEFORE the hidden state changes: decline and keep the
-    // archive (the durable protection) when the sweep's victim would be the
-    // restored record itself.
+    // counted population with the record's archived-era age. The gate uses the
+    // sweep's category budgets and refuses ANY restore that pushes the
+    // record's own budget over its cap (PR #1025 review 6585027595 P1-1): the
+    // pre-fix "not the oldest by main timestamp" exception ignored the sweep's
+    // aux-pair freshness ranking and its separate headless quota, and broke
+    // down across two restores (the second at-cap restore's sweep victim was
+    // the first restored chat). Gate BEFORE the hidden state changes: decline
+    // and keep the archive (the durable protection) so the user resolves the
+    // capacity explicitly.
     if !archived {
         match store.restore_from_archive_is_safe(&id) {
             Ok(true) => {}
             Ok(false) => {
                 return Err(format!(
-                    "set_session_archived({id}): 从归档恢复会使计数历史超出保留上限，且该记录是其中最老的一条，下一次对账将删除即将恢复的会话；已保持归档状态，请先清理容量（删除或归档其它会话）后再恢复"
+                    "set_session_archived({id}): 从归档恢复会使该记录的保留预算超出上限，下一次对账将按保留策略删除计数历史以腾出空间；已保持归档状态，请先清理容量（删除或归档其它会话）后再恢复"
                 ));
             }
             Err(error) => {
@@ -1771,6 +1773,20 @@ pub async fn set_session_archived(
         retention_evicted = mutated_evicted;
         // Same notification duty as unpin: the sweep's committed removals may
         // hit conversations other than the archived one.
+        emit_other_retention_removals(&app, &evicted_ids, &id);
+    }
+    if !archived {
+        // PR #1025 review 6585027595 P1 (restore direction): the restore
+        // reconciles immediately too — the same duty as unpin/archive and the
+        // CLI restore. The restore-capacity gate above keeps the population
+        // within the restored record's budget, so this sweep evicts nothing
+        // on the restore's own account; it only surfaces pre-existing drift
+        // over the shared on-disk budget instead of silently waiting for the
+        // next command's boot sweep, and reports every committed removal.
+        let (mutated_evicted, evicted_ids) =
+            reconcile_session_visibility_retention(store.inner().clone(), id.clone(), "restore")
+                .await?;
+        retention_evicted = mutated_evicted;
         emit_other_retention_removals(&app, &evicted_ids, &id);
     }
     let action = if archived { "archived" } else { "restored" };

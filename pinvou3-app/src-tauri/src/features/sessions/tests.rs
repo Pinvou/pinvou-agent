@@ -13019,12 +13019,16 @@ fn visibility_change_reconcile_evicts_the_oldest_record_at_the_cap() {
 /// Round-34 P2-6 (PR #1025 review): the restore-capacity gate must protect
 /// the conversation the user just asked to restore. At the cap the archived
 /// record — still carrying its archived-era age — would re-enter the counted
-/// population as the OLDEST record, and the next store-open boot sweep (each
-/// CLI command opens one; the desktop sweeps on its next reconciliation)
-/// would delete it before the first read. The gate declines that restore
-/// (keeping the archive), allows it once the record's age is no longer the
-/// oldest (the sweep's victim is provably some other record), and allows any
-/// restore when the counted population stays within the cap.
+/// population, and the next store-open boot sweep (each CLI command opens
+/// one; the desktop sweeps on its next reconciliation) resolves the capacity
+/// on some counted record. The gate declines any restore that pushes the
+/// record's own retention budget over its cap (PR #1025 review 6585027595
+/// P1-1): the pre-fix "the restored record is not the oldest" exception
+/// compared MAIN timestamps while the sweep ranks by the newer of main and
+/// auxiliary activity, and the exception let a SECOND at-cap restore evict
+/// the FIRST restored chat (the first restore's record became the sweep's
+/// oldest counted victim). Within the cap no eviction can occur, so any
+/// restore is safe.
 #[test]
 fn restore_from_archive_gate_protects_the_restored_record_at_the_cap() {
     let (store, _g) = isolated_store();
@@ -13061,13 +13065,20 @@ fn restore_from_archive_gate_protects_the_restored_record_at_the_cap() {
          store-open sweep delete it (P2-6)"
     );
 
-    // Refreshing A's age past every counted record makes the sweep's victim
-    // provably some other record: the restore is safe.
+    // Refreshing A's age past every counted record does NOT make the restore
+    // safe (PR #1025 review 6585027595 P1-1): the gate refuses ANY restore
+    // that pushes the counted history over the cap. The pre-fix exception
+    // ("the sweep's victim is provably some other record") compared main
+    // timestamps the sweep never uses for its eviction ranking — auxiliary
+    // activity can make that "some other record" the NEWEST counted record —
+    // and it broke down across two restores (the second restore's sweep
+    // victim was the first restored chat).
     rewrite_updated_at(&store, &a_id, 1);
     store.invalidate_list_cache();
     assert!(
-        store.restore_from_archive_is_safe(&a_id).expect("gate"),
-        "a restored record that is not the oldest counted record is safe"
+        !store.restore_from_archive_is_safe(&a_id).expect("gate"),
+        "any restore that pushes the counted history over the cap must be \
+         refused regardless of the record's own age (P1-1)"
     );
 
     // Within the cap any restore is safe, whatever the age.
@@ -13097,6 +13108,216 @@ fn restore_from_archive_gate_protects_the_restored_record_at_the_cap() {
     assert!(
         store.restore_from_archive_is_safe(&a_id).expect("gate"),
         "within the cap the restore is safe regardless of the record's age"
+    );
+}
+
+/// PR #1025 review 6585027595 P1-1 case (a): the gate's pre-fix admission
+/// compared MAIN timestamps while the sweep's eviction ranking uses the
+/// newer of the main record and its auxiliary pair. Fixture: B is the oldest
+/// counted record by main `updated_at` but owns the FRESHEST auxiliary
+/// activity, and the archived A sits between B and the other 499 by main
+/// timestamp. The pre-fix gate compared A against B (A is "younger" than the
+/// oldest) and admitted; the sweep ranks B FIRST (aux freshness) and A LAST —
+/// rank 501 — so the restore the gate admitted was the record the sweep then
+/// deleted (the CLI restore path even reconciles immediately and reports
+/// success with `retention_evicted`). The gate must refuse the restore.
+#[test]
+fn restore_gate_refuses_when_aux_activity_hides_the_true_eviction_rank() {
+    let (store, _g) = isolated_store();
+    let rewrite_updated_at = |store: &SessionStore, id: &str, age_minutes: i64| {
+        let path = store.manager.sessions_dir().join(format!("{id}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["metadata"]["updated_at"] = serde_json::json!(
+            (chrono::Utc::now() - chrono::Duration::minutes(age_minutes)).to_rfc3339()
+        );
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+
+    // A: archived FIRST — every archive-protagonist record is created and
+    // hidden before the counted population is filled, so no setup save can
+    // push the store over the cap and let a mid-setup sweep delete a counted
+    // record this test needs alive.
+    let a = store
+        .create_new("/retention-aux-restore".into(), None, std::env::temp_dir())
+        .expect("create A");
+    let a_id = a.metadata.id.clone();
+    rewrite_updated_at(&store, &a_id, 900);
+    store.set_hidden(&a_id, true).expect("archive A");
+
+    // B: the oldest counted record by main timestamp, with the freshest
+    // auxiliary activity in the store (the sweep's effective ranking puts it
+    // FIRST, never the eviction victim).
+    let b = store
+        .create_new("/retention-aux-oldest".into(), None, std::env::temp_dir())
+        .expect("create B");
+    let b_id = b.metadata.id.clone();
+    rewrite_updated_at(&store, &b_id, 1200);
+    let aux = store.create_aux_session(&b_id).expect("create B's aux");
+    store
+        .update_messages(&aux.id, Vec::new())
+        .expect("aux turn save refreshes the aux record");
+
+    // 499 newer counted chats: A(hidden) + B + 499 = exactly the cap.
+    for index in 0..499 {
+        let session = store
+            .create_new("test-model".into(), None, std::env::temp_dir())
+            .expect("create filler");
+        rewrite_updated_at(&store, &session.metadata.id, 600 - index);
+    }
+    store.invalidate_list_cache();
+
+    assert!(
+        !store.restore_from_archive_is_safe(&a_id).expect("gate"),
+        "the gate must refuse a restore that pushes the chat budget over the \
+         cap even when the record is younger than the oldest MAIN timestamp \
+         (P1-1 case a: the sweep ranks by aux-adjusted activity, not by the \
+         main timestamp the gate compared)"
+    );
+
+    // The contradiction the pre-fix gate relied on, documented by running the
+    // sweep over the restored record: restoring anyway (the gate is a
+    // caller-side check, so the test can bypass it) puts A at effective rank
+    // 501 — the sweep deletes the very conversation the user just restored,
+    // while the aux-fresh B survives.
+    store.set_hidden(&a_id, false).expect("restore A anyway");
+    store.invalidate_list_cache();
+    let (_outcome, evicted, enforce_error) = store.enforce_session_retention_locked();
+    assert!(
+        enforce_error.is_none(),
+        "enforce retention: {enforce_error:?}"
+    );
+    assert!(
+        evicted.iter().any(|id| id == &a_id),
+        "the restored record is the sweep's effective-rank-501 victim: the \
+         gate's refusal is the only protection against restoring into deletion"
+    );
+    assert!(
+        !evicted.iter().any(|id| id == &b_id),
+        "aux activity keeps B out of the eviction ranking's tail"
+    );
+}
+
+/// PR #1025 review 6585027595 P1-1 case (b): the gate must use the sweep's
+/// CATEGORY budgets. The pre-fix gate counted only ordinary chats, so an
+/// archived headless (`agentic_`) record was admitted against an empty chat
+/// budget while its own headless budget was already full — and the sweep's
+/// separate headless quota then evicted it as rank 501.
+#[test]
+fn restore_gate_counts_the_headless_budget_the_sweep_uses() {
+    let (store, _g) = isolated_store();
+
+    // 500 headless records fill the headless budget; no ordinary chats exist.
+    for index in 0..500 {
+        let mut session = retention_model_session(format!("agentic_restore_budget_{index}"));
+        session.metadata.updated_at = Utc::now() - chrono::Duration::minutes(600 - index as i64);
+        store
+            .save_session_atomic(&session)
+            .expect("seed headless record");
+    }
+
+    // A: an archived OLDER headless record (its own budget, not the chat
+    // budget, decides its fate).
+    let mut a = retention_model_session("agentic_restore_budget_archived".to_string());
+    a.metadata.updated_at = Utc::now() - chrono::Duration::minutes(1200);
+    store
+        .save_session_atomic(&a)
+        .expect("seed archived headless A");
+    let a_id = a.metadata.id.clone();
+    store.set_hidden(&a_id, true).expect("archive A");
+    store.invalidate_list_cache();
+
+    assert!(
+        !store.restore_from_archive_is_safe(&a_id).expect("gate"),
+        "the gate must count the headless budget for an agentic_ record: the \
+         pre-fix gate counted only ordinary chats and admitted the restore \
+         into a full headless budget (P1-1 case b)"
+    );
+}
+
+/// PR #1025 review 6585027595 P1-1 case (c): two restores above the same
+/// oldest counted chat. The pre-fix gate compared each requested record
+/// against the single oldest MAIN timestamp, so BOTH restores were admitted;
+/// the desktop restore path reconciles no sweep, the population drifts over
+/// the cap, and the next sweep evicts the OLDER RESTORED chat (effective
+/// rank 501). The gate must refuse at-cap restores outright so a restored
+/// chat can never become a later sweep's victim.
+#[test]
+fn restore_gate_refuses_the_second_restore_after_the_first_drifted_the_cap() {
+    let (store, _g) = isolated_store();
+    let rewrite_updated_at = |store: &SessionStore, id: &str, age_minutes: i64| {
+        let path = store.manager.sessions_dir().join(format!("{id}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["metadata"]["updated_at"] = serde_json::json!(
+            (chrono::Utc::now() - chrono::Duration::minutes(age_minutes)).to_rfc3339()
+        );
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+
+    // Archive protagonists FIRST (created and hidden before the counted
+    // population is filled): no setup save may push the store over the cap
+    // and let a mid-setup sweep delete a counted record this test needs
+    // alive.
+    let a1 = store
+        .create_new(
+            "/retention-two-restore-a1".into(),
+            None,
+            std::env::temp_dir(),
+        )
+        .expect("create A1");
+    let a1_id = a1.metadata.id.clone();
+    rewrite_updated_at(&store, &a1_id, 1000);
+    store.set_hidden(&a1_id, true).expect("archive A1");
+    let a2 = store
+        .create_new(
+            "/retention-two-restore-a2".into(),
+            None,
+            std::env::temp_dir(),
+        )
+        .expect("create A2");
+    let a2_id = a2.metadata.id.clone();
+    rewrite_updated_at(&store, &a2_id, 900);
+    store.set_hidden(&a2_id, true).expect("archive A2");
+
+    // Counted population at the cap: 499 newer chats + the oldest counted C.
+    for index in 0..499 {
+        let session = store
+            .create_new("test-model".into(), None, std::env::temp_dir())
+            .expect("create filler");
+        rewrite_updated_at(&store, &session.metadata.id, 600 - index);
+    }
+    let c = store
+        .create_new(
+            "/retention-two-restore-oldest".into(),
+            None,
+            std::env::temp_dir(),
+        )
+        .expect("create C");
+    let c_id = c.metadata.id.clone();
+    rewrite_updated_at(&store, &c_id, 1200);
+    store.invalidate_list_cache();
+
+    assert!(
+        !store.restore_from_archive_is_safe(&a1_id).expect("gate"),
+        "the FIRST at-cap restore must already be refused: each admitted \
+         restore drifts the counted population over the cap, and a later \
+         sweep then resolves the capacity on the oldest counted record — \
+         which is the FIRST restored chat (P1-1 case c)"
+    );
+    // Simulate the pre-fix flow (the desktop restore path runs no sweep, so
+    // the restored record simply becomes counted) and prove the SECOND
+    // restore must also be refused: the pre-fix gate still compared A2
+    // against the untouched oldest main timestamp and admitted it, putting
+    // A1 at the sweep's rank 501.
+    store
+        .set_hidden(&a1_id, false)
+        .expect("restore A1 (pre-fix flow)");
+    store.invalidate_list_cache();
+    assert!(
+        !store.restore_from_archive_is_safe(&a2_id).expect("gate"),
+        "the SECOND at-cap restore must be refused: its admission is what \
+         made the next sweep delete the first restored chat (P1-1 case c)"
     );
 }
 

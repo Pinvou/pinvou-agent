@@ -357,15 +357,31 @@ impl SessionStore {
     /// Round-34 P2-6 (PR #1025 review): whether un-archiving `id` is safe
     /// against the retention cap. The restored record re-enters the counted
     /// population carrying its archived-era activity age — restoring is not a
-    /// transcript write, so nothing refreshes its `updated_at` — and at the
-    /// cap that makes it the OLDEST counted record: the next store-open boot
-    /// sweep (every CLI command opens one) or the next desktop reconciliation
-    /// deletes the conversation the user just asked to restore before it is
-    /// ever read. Safe when the counted population stays within the cap after
-    /// the restore, or when the restored record is not the oldest counted
-    /// record (the sweep then resolves the capacity on some other record,
-    /// never the one the user just restored). Unsafe or undecidable → callers
-    /// must decline the restore and keep the archive (the durable protection).
+    /// transcript write, so nothing refreshes its `updated_at` — and the next
+    /// store-open boot sweep (every CLI command opens one) or the next desktop
+    /// reconciliation resolves capacity on the OLDEST effectively-ranked
+    /// records of the record's own category.
+    ///
+    /// PR #1025 review 6585027595 P1-1: the gate must use the sweep's CATEGORY
+    /// budgets and refuse when the restore cannot be promised safe. Three
+    /// pre-fix holes shared one admission shape — comparing the restored
+    /// record's MAIN timestamp against the oldest counted record:
+    /// - the sweep ranks candidates by the NEWER of the main record and its
+    ///   auxiliary pair, so a record "younger than the oldest" by main
+    ///   timestamp could still rank LAST in the effective ordering and be
+    ///   evicted (the CLI restore even reconciles immediately and returns
+    ///   success with `retention_evicted`);
+    /// - the counted population ignored the headless budget entirely, so an
+    ///   `agentic_` record was admitted against an empty chat budget while
+    ///   its own budget was full;
+    /// - the "not the oldest" exception cannot be honored statelessly across
+    ///   TWO restores: each at-cap restore drifts the population over the cap
+    ///   without refreshing any age, so the second restore's sweep victim is
+    ///   the FIRST restored chat.
+    /// Within the category cap no eviction can occur at all, so the restore
+    /// is safe; over the cap the gate declines and the caller keeps the
+    /// archive (the durable protection) while the user resolves the capacity
+    /// explicitly. Unsafe or undecidable → callers must decline.
     ///
     /// Caller contract: `id` is still hidden (the gate runs BEFORE
     /// `set_hidden(id, false)`), so `id` itself is not part of the counted
@@ -381,44 +397,68 @@ impl SessionStore {
             // archive, which is never the destructive direction.
             _ => return Ok(false),
         };
+        // A pinned record keeps its exemption through the restore (archiving
+        // clears the pin, and a restored half-landed archive stays pinned):
+        // the sweep skips it before any budget, so the restore is safe
+        // whatever the counted population looks like.
+        if pinned.contains(id) {
+            return Ok(true);
+        }
         let sessions = self
             .list_sessions_cached()
             .context("list sessions for the restore-capacity gate")?;
-        let Some(restored) = sessions.iter().find(|metadata| metadata.id == id) else {
+        let Some(_restored) = sessions.iter().find(|metadata| metadata.id == id) else {
             // Listing blind spot (round-33 MAJOR-7): a record the cache cannot
             // see must not be waved through.
             return Ok(false);
         };
-        let mut counted = 0usize;
-        let mut counted_oldest: Option<chrono::DateTime<chrono::Utc>> = None;
+        // Scheduled and auxiliary records are excluded from the sweep's
+        // candidates entirely — they consume no budget, so restoring one can
+        // never cause an eviction.
+        if super::validators::is_sched_session_id(id) || super::validators::is_aux_session_id(id) {
+            return Ok(true);
+        }
+        // The record's own category decides its fate (the sweep's budget
+        // split): an `agentic_` record competes for the headless quota, any
+        // other record for the chat budget.
+        let restored_is_headless = id.starts_with(HEADLESS_SESSION_PREFIX);
+        let mut chat_count = 0usize;
+        let mut headless_count = 0usize;
         for metadata in sessions.iter() {
+            // The restored record is still hidden here and not yet part of
+            // the counted population.
+            if metadata.id == id {
+                continue;
+            }
             // Same population the sweep counts (mirrors
             // `plain_chat_budget_full`): pins and archives are exempt, and
-            // scheduled/aux/headless records live outside this budget.
+            // scheduled/aux records live outside both budgets.
             if pinned.contains(&metadata.id)
                 || hidden.contains(&metadata.id)
                 || super::validators::is_sched_session_id(&metadata.id)
                 || super::validators::is_aux_session_id(&metadata.id)
-                || metadata.id.starts_with(HEADLESS_SESSION_PREFIX)
             {
                 continue;
             }
-            counted += 1;
-            counted_oldest = Some(match counted_oldest {
-                Some(oldest) => oldest.min(metadata.updated_at),
-                None => metadata.updated_at,
-            });
+            if metadata.id.starts_with(HEADLESS_SESSION_PREFIX) {
+                headless_count += 1;
+            } else {
+                chat_count += 1;
+            }
         }
-        if counted + 1 <= MAX_SESSIONS_PER_KIND {
-            return Ok(true);
-        }
-        // Over the cap after the restore: the sweep evicts the oldest counted
-        // record. Ties count against the restore (a tied age could sort either
-        // way, and the conservative arm keeps the archive).
-        match counted_oldest {
-            Some(oldest) => Ok(restored.updated_at > oldest),
-            None => Ok(false),
-        }
+        let (counted, cap) = if restored_is_headless {
+            (headless_count, MAX_HEADLESS_SESSIONS)
+        } else {
+            (chat_count, MAX_SESSIONS_PER_KIND)
+        };
+        // Strict budget check: within the cap the sweep evicts nothing, so
+        // the restored record can never become a victim — now or after any
+        // number of later restores. Over the cap the gate declines instead of
+        // trying to prove some OTHER record is the sweep's victim: the
+        // effective ranking (aux-pair freshness, quota split, and the drift a
+        // second restore introduces) is not decidable from a main-timestamp
+        // comparison, and the conservative arm keeps the archive.
+        Ok(counted + 1 <= cap)
     }
 
     /// Returns the sweep outcome, the ids the destructive pass committed (in

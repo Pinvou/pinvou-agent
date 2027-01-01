@@ -772,23 +772,25 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
     }
     require_existing(&store, id, verb)?;
     // Round-34 P2-6 (restore direction only): un-archiving re-enters the
-    // counted population with the record's archived-era age. At the cap the
-    // restored record IS the oldest counted record, and the NEXT command's
-    // store-open boot sweep would delete the conversation this command is
-    // about to restore before `sessions show` ever reads it. Gate BEFORE the
-    // hidden state changes: within cap, or when the sweep's victim is
-    // provably some other record, proceed (and reconcile immediately after,
-    // same duty as unpin); otherwise decline and keep the archive — the
-    // durable protection — so the user resolves the capacity explicitly.
+    // counted population with the record's archived-era age. The gate uses the
+    // sweep's category budgets and refuses ANY restore that pushes the
+    // record's own budget over its cap (PR #1025 review 6585027595 P1-1): the
+    // pre-fix "not the oldest by main timestamp" exception ignored the sweep's
+    // aux-pair freshness ranking and its separate headless quota, and broke
+    // down across two restores (the second at-cap restore's sweep victim was
+    // the first restored chat). Gate BEFORE the hidden state changes;
+    // over budget → decline and keep the archive — the durable protection —
+    // so the user resolves the capacity explicitly (and reconcile immediately
+    // after, same duty as unpin).
     if !hidden {
         match store.restore_from_archive_is_safe(id) {
             Ok(true) => {}
             Ok(false) => {
                 return Err(CliError::failed(format!(
-                    "sessions {verb}({id}): restoring would push the counted history over the \
-                     retention cap with this record as its oldest, so the next store-open sweep \
-                     would delete the conversation this command is about to restore; the archive \
-                     is kept — resolve the capacity first (delete or archive other sessions)"
+                    "sessions {verb}({id}): restoring would push this record's retention budget \
+                     over the cap, so the next sweep would have to evict counted history to make \
+                     room; the archive is kept — resolve the capacity first (delete or archive \
+                     other sessions)"
                 )));
             }
             Err(error) => {
@@ -873,13 +875,12 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
         store.reconcile_retention_with_fresh_metadata("sessions archive");
     }
     // Round-34 P2-6: the restore direction resolves the capacity immediately
-    // too (same duty as unpin/archive): the gate above proved the restored
-    // record is not the sweep's victim, so this reconciliation may evict some
-    // other oldest counted record — a shared on-disk budget that must not
-    // silently wait for the next command's boot sweep. The eviction report
-    // below stays truthful for both directions (defensively so for restore:
-    // the gate makes an evicted restored record unreachable, and a truthful
-    // report beats a silent lie).
+    // too (same duty as unpin/archive): the gate above proved the counted
+    // population stays within the record's budget cap, so this reconciliation
+    // evicts nothing on the restore's own account — it only surfaces
+    // pre-existing drift over the shared on-disk budget instead of silently
+    // waiting for the next command's boot sweep. The eviction report below
+    // stays truthful for both directions.
     if !hidden {
         store.reconcile_retention_with_fresh_metadata("sessions restore");
     }
