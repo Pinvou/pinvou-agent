@@ -27,6 +27,28 @@ const fullSuiteCases = [
     ["scripts/select-frontend-smokes.mjs"],
   ],
   [
+    // The fixture receipt ledger gate script is consumed by frontend-test and
+    // is test infrastructure, so per CONTRIBUTING.md (shared, unknown, or
+    // test-infrastructure paths fall back to the complete smoke set) it must
+    // fail closed on its own instead of relying on the no-frontend-path
+    // fallback.
+    "fixture ledger gate script changes fail closed to the full browser suite",
+    ["scripts/ci/check_fixture_ledger.mjs"],
+  ],
+  [
+    // Round-31 review P2: the workflow routes the ledger gate to
+    // frontend-test, but this selector ignored the path, so a mixed diff
+    // selected only the two unwrapped smokes and the after-smoke gate then
+    // required zero smoke diagnostic evidence. Test infrastructure mixed
+    // with any frontend-relevant path must fail closed in both orders.
+    "a ledger gate diff mixed with relay paths fails closed to the full browser suite",
+    ["scripts/ci/check_fixture_ledger.mjs", "remote-control-relay/server.js"],
+  ],
+  [
+    "the same mixed ledger gate diff fails closed in the reverse order",
+    ["remote-control-relay/server.js", "scripts/ci/check_fixture_ledger.mjs"],
+  ],
+  [
     "Linux knowledge host package resources run the full suite",
     [
       "pinvou3-app/src-tauri/resources/platforms/linux/knowledge-host/pinvou-knowledge-host-helper",
