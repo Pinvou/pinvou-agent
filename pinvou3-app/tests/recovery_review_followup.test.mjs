@@ -729,7 +729,16 @@ test('bare transient warnings and careful_blocked cards survive a switch-back hy
 });
 
 test('chat:done hides non-waiting foreground recovery notices consistently with hydration for all statuses', () => {
-  for (const [status, error] of [['Interrupted', 'Rate limit exceeded: int'], ['Failed', 'Rate limit exceeded: fatal']]) {
+  // Covers every settleRecoveryNotices status family: Completed with no error
+  // settles recovered, Interrupted/Cancelled with no error settle cancelled,
+  // and an errored terminal settles stopped — the hide loop runs on all of
+  // them, so the live view must drop the standalone bubble in each case.
+  for (const [status, error] of [
+    ['Completed', null],
+    ['Interrupted', null],
+    ['Cancelled', null],
+    ['Failed', 'Rate limit exceeded: fatal'],
+  ]) {
     const lane = createNativeLane();
     appendLocalUserMessage(lane, 'q');
     applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: { operation_id: `op-live-${status}`, state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline } }, { language: 'en' });
