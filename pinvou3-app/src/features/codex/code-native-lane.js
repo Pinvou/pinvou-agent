@@ -609,12 +609,16 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
       return true;
     }
     case 'chat:reasoning_done': {
-      // Finalize no-op guard (round-8 P2-1): with no streaming reasoning item
-      // to finalize and no empty completed item to drop, this broadcast
-      // changes nothing and must not move the epoch — its bare bump used to
-      // flip the conservative pending-failure busy on a quiet lane.
+      // Finalize/drop no-op guard (round-8 P2-1): the bump is honest only
+      // when the drop changes DETECTOR-visible state — finalizing a
+      // streaming reasoning item removes live state the detector counts, so
+      // that loss needs the bump. Dropping a non-streaming empty item moves
+      // nothing the detector sees (it never counts non-streaming reasoning),
+      // and its bump used to flip the conservative pending-failure busy on a
+      // quiet lane (a stale finalize of an empty item tool_start had already
+      // settled).
       const settlesReasoning = lane.items.some(item => (
-        item && item.type === 'reasoning' && (item.streaming || !item.text)
+        item && item.type === 'reasoning' && item.streaming
       ));
       if (settlesReasoning) bumpLaneEventEpoch(lane);
       finalizeReasoning(lane);

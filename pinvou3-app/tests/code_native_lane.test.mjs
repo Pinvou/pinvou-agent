@@ -2346,6 +2346,94 @@ try {
       'the string-typed owner control keeps refusing the regressive replay');
   }
 
+  // ── r13 P3: chat:reasoning_done must bump only for DETECTOR-visible
+  // drops. settlesReasoning counted non-streaming EMPTY reasoning items,
+  // but nativeLaneLiveStateActive never counts non-streaming reasoning: a
+  // stale finalize of an already-settled empty item (reasoning_start closed
+  // by tool_start's finalizeReasoning) moved the epoch on detector-invisible
+  // state, and inside a load window the resulting liveChanged=true with a
+  // quiet detector flipped the conservative pending-failure busyOption false
+  // and dropped the persisted open wait. The bump now gates on the
+  // streaming-item finalize alone (the detector-visible loss); the
+  // empty-item drop itself keeps happening, bump-free.
+  {
+    const reasoningSettleLane = createNativeLane();
+    applyNativeChatEvent(reasoningSettleLane, 'chat:reasoning_start', { session_id: 's' }, { language: 'en' });
+    // tool_start finalizes the (still empty) streaming reasoning item and
+    // leaves a settled empty item behind; tool_end then settles the tool
+    // card, so the lane ends quiet with exactly that item.
+    applyNativeChatEvent(reasoningSettleLane, 'chat:tool_start', { id: 'r13-empty-reasoning-tool', name: 'shell', args: {} }, { language: 'en' });
+    applyNativeChatEvent(reasoningSettleLane, 'chat:tool_end', { id: 'r13-empty-reasoning-tool', output: 'ok', success: true }, { language: 'en' });
+    const staleEmptyItem = reasoningSettleLane.items.find(item => item?.type === 'reasoning');
+    assert.ok(staleEmptyItem && !staleEmptyItem.streaming && !staleEmptyItem.text,
+      'precondition: the lane holds a settled empty reasoning item');
+    const quietBefore = reasoningSettleLane.eventEpoch;
+    applyNativeChatEvent(reasoningSettleLane, 'chat:reasoning_done', { session_id: 's' }, { language: 'en' });
+    assert.equal(reasoningSettleLane.eventEpoch, quietBefore,
+      'dropping a non-streaming empty reasoning item is detector-invisible and must not move the epoch');
+    assert.equal(reasoningSettleLane.items.some(item => item?.type === 'reasoning'), false,
+      'the empty reasoning item is still dropped');
+
+    // Keep-side: finalizing a STREAMING reasoning item removes live state
+    // the detector counts — that bump must stay.
+    const streamingLane = createNativeLane();
+    applyNativeChatEvent(streamingLane, 'chat:reasoning_start', { session_id: 's' }, { language: 'en' });
+    const streamingBefore = streamingLane.eventEpoch;
+    applyNativeChatEvent(streamingLane, 'chat:reasoning_done', { session_id: 's' }, { language: 'en' });
+    assert.equal(streamingLane.eventEpoch, streamingBefore + 1,
+      'finalizing a streaming reasoning item still moves the epoch (detector-visible loss)');
+  }
+
+  // Load-window leg: the same stale finalize during a failed-pending load
+  // must not flip the conservative busy and drop the persisted open wait.
+  {
+    const reasoningDoneLoad = fireDone => new Promise(resolveCase => {
+      const lane = createNativeLane();
+      applyNativeChatEvent(lane, 'chat:reasoning_start', { session_id: 's' }, { language: 'en' });
+      applyNativeChatEvent(lane, 'chat:tool_start', { id: 'r13-load-reasoning-tool', name: 'shell', args: {} }, { language: 'en' });
+      applyNativeChatEvent(lane, 'chat:tool_end', { id: 'r13-load-reasoning-tool', output: 'ok', success: true }, { language: 'en' });
+      const timeline = [
+        { event: 'user_start', turn_id: 't1', timestamp: 1000 },
+        { event: 'assistant_done', turn_id: 't1', timestamp: 2000, status: 'Completed' },
+        { event: 'user_start', turn_id: 't2', timestamp: 3000 },
+        { event: 'model_recovery', turn_id: 't2', timestamp: 3100, model_recovery: { state: 'waiting', attempt: 1, max_attempts: 3 } },
+      ];
+      const saved = { messages: [
+        { role: 'user', content: [{ type: 'text', text: 'q1' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'a1' }] },
+        { role: 'user', content: [{ type: 'text', text: 'q2' }] },
+      ] };
+      let pendingCalls = 0;
+      const invoke = cmd => {
+        if (cmd === 'load_session') return Promise.resolve(saved);
+        if (cmd === 'get_session_timeline') return Promise.resolve(timeline);
+        if (cmd === 'get_pending_user_inputs') {
+          pendingCalls += 1;
+          if (pendingCalls === 1 && fireDone) {
+            return new Promise((_resolve, reject) => {
+              setTimeout(() => {
+                applyNativeChatEvent(lane, 'chat:reasoning_done', { session_id: 's' }, { language: 'en' });
+                reject(new Error('registry down'));
+              }, 20);
+            });
+          }
+          return Promise.reject(new Error('registry down'));
+        }
+        return Promise.resolve([]);
+      };
+      loadNativeSessionLaneSnapshot({ lane, sessionId: 'r13-reasoning-done', language: 'en', invoke })
+        .then(result => resolveCase({
+          pendingUnavailable: result.pendingUnavailable,
+          busy: result.lane.busy,
+          waits: result.lane.items.filter(item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly).length,
+        }));
+    });
+    assert.deepEqual(await reasoningDoneLoad(false), { pendingUnavailable: true, busy: true, waits: 1 },
+      'control: the cold reopen materializes the persisted foreground wait conservatively');
+    assert.deepEqual(await reasoningDoneLoad(true), { pendingUnavailable: true, busy: true, waits: 1 },
+      'a stale empty-reasoning finalize inside the failed-pending window must not drop the persisted open wait');
+  }
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });
