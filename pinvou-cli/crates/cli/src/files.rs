@@ -230,12 +230,19 @@ fn write_file(
             // body still holds no stored cell values — the receipt must not
             // claim "cell values are unaffected" and must not repeat an
             // omission disclosure.
-            human.push(
-                "Note: the extraction is complete but carries only worksheet \
-                 annotation notes — uncached formulas were not evaluated and \
-                 no stored cell values are included."
-                    .into(),
-            );
+            // Round-39 review P3: the CSV-fallback-failure path retains this
+            // scope alongside the conversion-failure warning; reserving the
+            // "complete" claim for warning-free results keeps the receipt
+            // self-consistent — the Warning line above already tells that
+            // story, and the retained diagnostics lose no values.
+            if result.warning.is_none() {
+                human.push(
+                    "Note: the extraction is complete but carries only worksheet \
+                     annotation notes — uncached formulas were not evaluated and \
+                     no stored cell values are included."
+                        .into(),
+                );
+            }
         }
         file_ingest::AnnotationOmissionScope::None => {}
     }
@@ -671,6 +678,42 @@ mod tests {
         assert!(
             !outcome.stdout.contains("were not extracted"),
             "no omission disclosure to repeat: {}",
+            outcome.stdout
+        );
+
+        // Round-39 review P3: the CSV-fallback-failure path retains the
+        // CompleteWithoutStoredValues scope ALONGSIDE the conversion-failure
+        // warning. The "extraction is complete" claim is reserved for
+        // warning-free results — juxtaposing it with the Warning line is
+        // contradictory copy (the retained diagnostics lose no stored values,
+        // and the warning already tells the story). The warning itself must
+        // stay visible.
+        let complete_with_warning = IngestResult {
+            markdown: Some("## 工作表：Map\n".into()),
+            warning: Some(
+                "表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into(),
+            ),
+            annotation_omission_scope:
+                file_ingest::AnnotationOmissionScope::CompleteWithoutStoredValues,
+            ..result.clone()
+        };
+        let destination = std::env::temp_dir().join(format!(
+            "pinvou-files-receipt-complete-with-warning-test-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&destination);
+        let outcome = write_file(&complete_with_warning, &destination, OutputMode::Human).unwrap();
+        let _ = std::fs::remove_file(&destination);
+        assert!(
+            !outcome
+                .stdout
+                .contains("extraction is complete but carries only worksheet annotation notes"),
+            "a warned result must not claim the extraction is complete: {}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains("Warning: "),
+            "the conversion-failure warning must stay visible: {}",
             outcome.stdout
         );
 

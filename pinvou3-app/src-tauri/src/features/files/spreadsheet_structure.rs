@@ -809,8 +809,11 @@ fn parse_sheet_annotations(
     Ok(annotations)
 }
 
+/// Shared parts of [`synthetic_xlsx_fixture`] with a caller-supplied
+/// `xl/worksheets/sheet1.xml`, so reviewed fixture variants stay a one-argument
+/// diff from the original instead of duplicating the part list.
 #[cfg(test)]
-pub(super) fn synthetic_xlsx_fixture() -> Vec<u8> {
+pub(super) fn synthetic_xlsx_workbook(sheet1_xml: &str) -> Vec<u8> {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 
@@ -839,10 +842,7 @@ pub(super) fn synthetic_xlsx_fixture() -> Vec<u8> {
                 "xl/styles.xml",
                 r#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fills count="3"><fill><patternFill patternType="none"><fgColor rgb="FFFF0000"/></patternFill></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF00FF00"/><bgColor indexed="64"/></patternFill></fill></fills><cellXfs count="2"><xf numFmtId="0" fillId="0"/><xf numFmtId="0" fillId="2" applyFill="1"/></cellXfs></styleSheet>"#,
             ),
-            (
-                "xl/worksheets/sheet1.xml",
-                r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:D4"/><sheetData><row r="1"><c r="A1" s="1" t="inlineStr"><is><t>START</t></is></c></row><row r="2"><c r="C2" s="1"/></row><row r="3"><c r="D3"><f t="shared" ref="D3:D4" si="0">SUM(A1:B1)</f><v>3</v></c></row><row r="4"><c r="D4"><f t="shared" si="0"/><v>5</v></c></row></sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>"#,
-            ),
+            ("xl/worksheets/sheet1.xml", sheet1_xml),
         ];
         for (path, content) in files {
             zip.start_file(path, options).unwrap();
@@ -851,6 +851,27 @@ pub(super) fn synthetic_xlsx_fixture() -> Vec<u8> {
         zip.finish().unwrap();
     }
     bytes.into_inner()
+}
+
+#[cfg(test)]
+pub(super) fn synthetic_xlsx_fixture() -> Vec<u8> {
+    synthetic_xlsx_workbook(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:D4"/><sheetData><row r="1"><c r="A1" s="1" t="inlineStr"><is><t>START</t></is></c></row><row r="2"><c r="C2" s="1"/></row><row r="3"><c r="D3"><f t="shared" ref="D3:D4" si="0">SUM(A1:B1)</f><v>3</v></c></row><row r="4"><c r="D4"><f t="shared" si="0"/><v>5</v></c></row></sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>"#,
+    )
+}
+
+/// Round-39 review P2 fixture: the reviewer's variant of
+/// [`synthetic_xlsx_fixture`] — A1's inline string is one preserved space
+/// instead of "START" and the shared-formula rows 3-4 are removed, while the
+/// green fills (A1, C2) and merge A1:B1 stay. calamine 0.40 sees a non-empty
+/// value range that renders zero stored values and emits zero formulas: a
+/// diagnostic-only body whose only substantive facts are the extracted
+/// fill/merge structure notes.
+#[cfg(test)]
+pub(super) fn space_fill_merge_no_formula_fixture() -> Vec<u8> {
+    synthetic_xlsx_workbook(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:D4"/><sheetData><row r="1"><c r="A1" s="1" t="inlineStr"><is><t> </t></is></c></row><row r="2"><c r="C2" s="1"/></row></sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>"#,
+    )
 }
 
 #[cfg(test)]
