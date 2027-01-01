@@ -540,10 +540,6 @@ class ModelTurnSpawnRoutingPins(unittest.TestCase):
                                  "the flood must fail closed via the cap, not crash on routing")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FallbackVerifierCaptureCapPins(unittest.TestCase):
     """Round-r8 P2-1: the --allow-unsandboxed-verifier fallback left the
     grading lane's child capture uncapped. main() swapped subprocess to the
@@ -1187,3 +1183,7 @@ class CommunityPostSpendContainedRowPins(unittest.TestCase):
                 self.assertIn("no_tools", row["checks"],
                               "the honest consult row keeps its scenario "
                               "grader keys")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -618,10 +618,6 @@ class HostileEnvProbePins(unittest.TestCase):
             "rejected)")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class BoundedRunTimeoutEvidencePins(unittest.TestCase):
     """Round-r8 P3: bounded_run discarded the drained bytes on the
     TimeoutExpired re-raise path, so the drivers' host-timeout except
@@ -691,3 +687,7 @@ class BoundedRunTimeoutEvidencePins(unittest.TestCase):
                 timeout=0.5, spawner=subprocess.run)
         self.assertEqual(captured.exception.stdout, b"")
         self.assertEqual(captured.exception.stderr, b"")
+
+
+if __name__ == "__main__":
+    unittest.main()
