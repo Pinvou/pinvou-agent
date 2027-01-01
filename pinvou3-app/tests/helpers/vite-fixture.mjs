@@ -142,16 +142,22 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
     verify: async () => {
       // An unsettled setup can still start a server, so it is never confirmable.
       if (!settled) return false;
+      // A timed-out setup is not a definitive rejection (see setupTimedOut):
+      // it is confirmable only through the late server's actual shutdown,
+      // never through `server`, which the race never populated, and never
+      // through a late setup rejection — Vite unwinds a rejected start by
+      // attempting server.close() internally, swallowing a failing closeServer
+      // hook, and rethrowing only the setup error, so a rejection after the
+      // deadline proves nothing about whether a shutdown succeeded. The
+      // deadline check must therefore precede the pre-start shortcut below
+      // (review round 33).
+      if (setupTimedOut) return lateClosedConfirmed;
       // A definitively failed setup never started a server: there is nothing
       // whose shutdown needs confirming, so verification passes and the
       // owned directory is retired. Retention is for unconfirmed LIVE
       // servers, not for never-started ones (a poisoned verify here leaked
       // the cacheDir and filed a misleading unconfirmed receipt per failure).
       if (setupFailed) return true;
-      // A timed-out setup is not a definitive rejection (see setupTimedOut):
-      // it is confirmable only through the late server's actual shutdown,
-      // never through `server`, which the race never populated.
-      if (setupTimedOut) return lateClosedConfirmed;
       return !server?.httpServer?.listening;
     },
     remove: () => directory.remove(),
@@ -182,7 +188,19 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
       return closeNative().then(() => {
         lateClosedConfirmed = true;
       }, error => console.error('Vite fixture timed-out server close failed', error));
-    }, () => { setupFailed = true; });
+    }, (error) => {
+      // A rejection that beats the caller deadline is a definitive pre-start
+      // failure. A rejection AFTER the deadline is not (see setupTimedOut):
+      // the start could already have been listening, and Vite's unwind hides
+      // any shutdown failure behind the setup error, so it must stay distinct
+      // from setupFailed and leave the receipt to the affirmative-evidence
+      // rule in verify (review round 33).
+      if (setupTimedOut) {
+        console.error('Vite fixture timed-out setup rejected without affirmative shutdown evidence', error);
+        return;
+      }
+      setupFailed = true;
+    });
     let timer;
     try {
       server = await Promise.race([
@@ -212,11 +230,11 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
       // A definitive setup rejection never started a server: confirm the
       // never-started release right here (review round 6). A timeout is
       // different: the setup is still pending, so the resource stays
-      // registered with its cacheDir intact and the late-settlement handler
-      // above closes any late server; the next scope close then files either
+      // registered with its cacheDir intact and the late-settlement handlers
+      // above close any late server; the next scope close then files either
       // a confirmed release (shutdown confirmed) or an unconfirmed receipt
-      // (late close failed, or the setup never settled so no shutdown could
-      // be confirmed).
+      // (late close failed, a post-deadline rejection whose shutdown was
+      // never observable, or the setup never settled at all).
       setupFailed = true;
       try { await release(); } catch (cleanup) { console.error('Vite fixture cleanup failed', cleanup); }
     }
