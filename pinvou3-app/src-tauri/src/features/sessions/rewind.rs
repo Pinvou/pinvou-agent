@@ -1077,6 +1077,55 @@ impl SessionStore {
             .unwrap_or_default())
     }
 
+    /// Persist the retry PreRestore binding evidence after a post-restore
+    /// failure (round-34 P2-5, PR #1025 review). A rewind attempt that
+    /// restored the workspace and then failed BETWEEN the restore and the
+    /// truncation's own record write — the post-restore index reread, or the
+    /// retry-binding resolution — used to leave NO sidecar record: its
+    /// PreRestore (a snapshot of the ORIGINAL tree W0) stayed live in the
+    /// ledger but unbound, and the retry then bound its own fresh PreRestore
+    /// (a snapshot of the ALREADY-RESTORED tree), so Undo restored the
+    /// rewound tree instead of W0. The orchestrators call this on those
+    /// failure arms with the restore's freshly captured PreRestore id; the
+    /// record carries the pre-truncation `original_revision` and the
+    /// requested `kept_turns` — exactly the matching keys
+    /// `matching_retry_pre_restore_id` / `matching_prior_retry_bound_id` /
+    /// `resolve_retry_pre_restore_id` use to rebind the original target on
+    /// the retry. It carries no committed-truncation evidence (empty
+    /// `truncated_revision`, no removed messages), so the stale-Turn
+    /// reconciler skips it and the undo probe reads it as not-undoable until
+    /// the retry's real truncation record supersedes it.
+    ///
+    /// Caller must hold the rewind admission flock (the locked-reader
+    /// contract, same as the truncate sidecar RMW this mirrors).
+    pub fn record_pending_rewind_binding(
+        &self,
+        id: &str,
+        keep_turns: u32,
+        pre_restore_checkpoint_id: &str,
+        original_revision: &str,
+    ) -> Result<()> {
+        validate_session_id(id)?;
+        let record = RewoundTurnsRecord {
+            rewound_at: Utc::now().to_rfc3339(),
+            original_revision: original_revision.to_string(),
+            kept_turns: keep_turns,
+            pre_restore_checkpoint_id: Some(pre_restore_checkpoint_id.to_string()),
+            truncated_revision: String::new(),
+            kept_message_count: 0,
+            removed_messages: Vec::new(),
+        };
+        let _backup_guard = REWIND_BACKUP_LOCK.lock();
+        let mut backups = load_rewound_turns_map()?;
+        append_rewound_record_capped(backups.entry(id.to_string()).or_default(), record);
+        // Same budget discipline as the truncate landing site: a tiny record
+        // cannot make a healthy map oversized, but an already-over-budget map
+        // must not grow silently.
+        enforce_rewound_map_budget(&mut backups, MAX_REWIND_TURNS_MAP_BYTES)
+            .context("回退备份预算不足，无法记录重试回退绑定")?;
+        persist_rewound_turns_map(&backups).context("重试回退绑定记录写入失败")
+    }
+
     /// 回退反悔：把最新备份记录的被截消息追加回 transcript 尾部并持久化，随后从
     /// sidecar 删除该条记录，返回恢复的消息条数。
     ///

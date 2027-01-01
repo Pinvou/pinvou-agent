@@ -717,6 +717,19 @@ impl SessionStore {
 
     /// Archives or un-archives the session, durably. Reports the persist
     /// failure for the same reason as [`SessionStore::set_pinned`].
+    ///
+    /// Round-34 P1-3 (PR #1025 review): the archive direction persists the
+    /// hidden protection BEFORE clearing the pin. The pre-fix order (unpin →
+    /// persist hidden) meant a hidden-index write failure left the session
+    /// with NEITHER durable exemption — the pin removal had already landed
+    /// while the hidden flag rolled back with the failed write — so the
+    /// immediate retention reconciliation (both orchestrators run one after
+    /// an archive) deleted the original conversation at the cap. Persisting
+    /// protection first keeps every failure fully exempt (the pin is still
+    /// on disk), making the refusal a clean retryable no-op; only after the
+    /// hidden flag is durably recorded does the best-effort pin clear run,
+    /// where a failed clear leaves the harmless "hidden + pinned" shape the
+    /// callers' durable pin verification already reports.
     pub fn set_hidden(&self, id: &str, hidden: bool) -> Result<()> {
         // Same single-critical-section contract as `set_pinned` (its own io
         // mutex; the nested `set_pinned` below takes the pin mutex, never the
@@ -730,14 +743,6 @@ impl SessionStore {
                 hidden_sessions.insert(id.to_string(), timestamp.clone());
             } else {
                 hidden_sessions.remove(id);
-            }
-        }
-        if hidden {
-            // Best-effort: hiding is the user's stated direction and a
-            // session that stays pinned is still hidden. Its own persist
-            // failure is already reported on its own channel.
-            if let Err(error) = self.set_pinned(id, false) {
-                eprintln!("[sessions] clearing the pin while archiving failed: {error:#}");
             }
         }
         let (upserts, removes): (&[(&str, String)], &[&str]) = if hidden {
@@ -754,11 +759,20 @@ impl SessionStore {
         );
         if let Err(error) = result {
             // Roll the hidden-cache entry back (same durable-truth contract
-            // as `set_pinned`). The pin-clearing side effect above is
-            // intentional and kept: hiding is the user's stated direction,
-            // and a session that failed to hide stays unpinned either way.
+            // as `set_pinned`). P1-3: no side effect has run yet — the pin
+            // is untouched, so the session keeps its durable pin exemption
+            // and the caller's retry starts from the exact prior state.
             restore_cached_entry(&self.hidden_sessions, id, previous);
             return Err(error).context("persist hidden state");
+        }
+        if hidden {
+            // Best-effort, AFTER the protection landed (P1-3): hiding is the
+            // user's stated direction and a session that stays pinned is
+            // still hidden. Its own persist failure is already reported on
+            // its own channel.
+            if let Err(error) = self.set_pinned(id, false) {
+                eprintln!("[sessions] clearing the pin while archiving failed: {error:#}");
+            }
         }
         Ok(())
     }

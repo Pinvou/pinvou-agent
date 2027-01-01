@@ -687,6 +687,105 @@ fn sessions_timeline_reads_timing_events_and_tolerates_missing_file() {
 /// depends on). Without that verification the CLI printed "pinned <id>"
 /// and exited 0 with nothing written, so a script on a read-only
 /// `~/.pinvou3` recorded a pin (or an archive) that no later run can see.
+/// Round-34 P2-6 reproduction: at the cap, `sessions restore` of the OLDEST
+/// archived record must DECLINE (keeping the archive) instead of leaving the
+/// restored record as the oldest counted one. The pre-fix sequence let the
+/// restore succeed and the NEXT command's store-open boot sweep deleted the
+/// conversation before `sessions show` ever read it.
+#[test]
+fn restore_of_the_oldest_archived_record_declines_at_the_cap_and_keeps_the_archive() {
+    let _env_guard = env_lock();
+    let home = HomeGuard::new("sessions", "restore-oldest-cap", Isolation::ProductHome);
+
+    // The protagonist: created first and stamped deterministically oldest,
+    // then archived.
+    let protagonist = create_session_fixture();
+    seed_transcript(&protagonist, "hello", "hi there");
+    mutate_session_record(&protagonist, |value| {
+        value["metadata"]["created_at"] = serde_json::json!("2020-01-01T00:00:00Z");
+        value["metadata"]["updated_at"] = serde_json::json!("2020-01-01T00:00:00Z");
+    });
+    let value = run_json(&["pinvou", "sessions", "archive", &protagonist]);
+    assert_eq!(value["action"], "archived");
+
+    // 500 unpinned filler records put the counted population at exactly the
+    // cap; the archived protagonist is exempt from the count.
+    let filler = SessionStore::boot().expect("boot the filler store");
+    for _ in 0..500 {
+        filler
+            .create_new("test-model".to_owned(), None, std::env::temp_dir())
+            .expect("create filler record");
+    }
+    drop(filler);
+
+    // The restore must DECLINE: at the cap the restored record is the oldest
+    // counted record and the next store-open sweep would delete it.
+    let error = expect_failed(&["pinvou", "sessions", "restore", &protagonist]);
+    let message = error.to_string();
+    assert!(
+        message.contains("the archive is kept"),
+        "the refusal must state that the archive is kept: {message}"
+    );
+
+    // The archive survived: the record is still on disk and still exempt.
+    assert!(
+        home.session_record(&protagonist).exists(),
+        "the declined restore must keep the record"
+    );
+    let hidden = std::fs::read_to_string(home.sessions_root().join("_hidden_sessions.json"))
+        .expect("the hidden registry must stay readable");
+    assert!(
+        hidden.contains(&protagonist),
+        "the declined restore must keep the archive exemption"
+    );
+
+    // The pre-fix failure mode — the NEXT command's boot sweep deleting the
+    // conversation before the first read — cannot happen: `show` still
+    // serves the archived record.
+    run_json(&["pinvou", "sessions", "show", &protagonist]);
+    assert!(
+        home.session_record(&protagonist).exists(),
+        "the archived record must survive the follow-up show"
+    );
+}
+
+/// The safe arm of the restore-capacity gate: restoring an archived record
+/// whose age is not the oldest proceeds, resolves the capacity immediately
+/// (the sweep's victim is some other counted record), and keeps the restored
+/// record readable by the follow-up `show`.
+#[test]
+fn restore_of_a_fresh_archived_record_succeeds_and_resolves_the_capacity() {
+    let _env_guard = env_lock();
+    let home = HomeGuard::new("sessions", "restore-fresh-cap", Isolation::ProductHome);
+
+    // 500 unpinned filler records first: the counted population sits exactly
+    // at the cap, and every filler is older than the protagonist below.
+    let filler = SessionStore::boot().expect("boot the filler store");
+    for _ in 0..500 {
+        filler
+            .create_new("test-model".to_owned(), None, std::env::temp_dir())
+            .expect("create filler record");
+    }
+    drop(filler);
+
+    // The protagonist: created last (newest updated_at), then archived.
+    let protagonist = create_session_fixture();
+    seed_transcript(&protagonist, "hello", "hi there");
+    let value = run_json(&["pinvou", "sessions", "archive", &protagonist]);
+    assert_eq!(value["action"], "archived");
+
+    // Restoring the NEWEST archived record at the cap is safe: the sweep's
+    // victim is provably some other counted record.
+    let value = run_json(&["pinvou", "sessions", "restore", &protagonist]);
+    assert_eq!(value["action"], "restored");
+    assert!(
+        home.session_record(&protagonist).exists(),
+        "the restored record must survive its own reconciliation"
+    );
+    run_json(&["pinvou", "sessions", "show", &protagonist]);
+    assert!(home.session_record(&protagonist).exists());
+}
+
 /// Make the write genuinely impossible and require a non-zero exit plus a
 /// message that names the sidecar.
 #[cfg(unix)]
@@ -1745,14 +1844,16 @@ fn unpin_reconciles_the_shared_history_before_the_command_returns() {
     );
 }
 
-/// Archiving a pinned session at the cap must reconcile the shared budget
-/// before returning: `sessions archive` clears the durable pin (an archived
-/// record still counts toward the cap), which is the same exemption
-/// transition an unpin is. Same eviction observation as the unpin test: the
-/// CLI's boot sweep runs at exactly the cap (nothing to do) and the archive's
-/// own reconciliation must evict exactly one counted record.
+/// Archiving a pinned session must PRESERVE the record through the command's
+/// own reconciliation: archived records are exempt from both the cap and the
+/// eviction (the archive surfaces promise the conversation stays saved and
+/// restorable), so leaving the pin set for the hidden set never re-enters
+/// the counted population and the shared budget needs no eviction. The
+/// pre-exemption-era shape (the archive's reconciliation evicting a counted
+/// record) contradicted that promise and is aligned here (PR #1025 review
+/// round-34, reviewer's sessions_contract alignment note).
 #[test]
-fn archive_reconciles_the_shared_history_before_the_command_returns() {
+fn archive_preserves_the_archived_record_and_needs_no_eviction() {
     let _env_guard = env_lock();
     let home = HomeGuard::new("sessions", "archive-reconcile", Isolation::ProductHome);
 
@@ -1768,36 +1869,38 @@ fn archive_reconciles_the_shared_history_before_the_command_returns() {
     }
     drop(filler);
 
-    // The protagonist: created last (newest `updated_at`), pinned while one
-    // filler record refills the budget to exactly the cap.
+    // The protagonist: created last (newest `updated_at`); its create-time
+    // reconcile lands over the cap by one and evicts exactly one oldest
+    // filler.
     let protagonist = create_session_fixture();
     seed_transcript(&protagonist, "hello", "hi there");
     let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
     assert_eq!(value["action"], "pinned");
 
-    // A second pinned record keeps the pin registry file in place across the
-    // pin clear below: with the protagonist as the sole pin, clearing it
-    // deletes `_pinned_sessions.json`, changes the store's filename-set
-    // token, and the reconciliation's fresh metadata would not be isolated
-    // from that incidental cache invalidation. The extra exemption is
-    // refilled below, so the over-cap transition is unchanged.
-    let second_pin = create_session_fixture();
-    seed_transcript(&second_pin, "hello", "hi there");
-    let value = run_json(&["pinvou", "sessions", "pin", &second_pin]);
-    assert_eq!(value["action"], "pinned");
     let refill = SessionStore::boot().expect("boot the refill store");
     refill
         .create_new("test-model".to_owned(), None, std::env::temp_dir())
         .expect("create the refill record");
     drop(refill);
+    let alive_before = filler_ids
+        .iter()
+        .filter(|id| home.session_record(id).exists())
+        .count();
+    assert_eq!(
+        alive_before, 499,
+        "fixture setup: 500 filler minus the create-time eviction"
+    );
 
-    // Archive: the durable pin-clear lands (the half-landed guard verifies
-    // it), the protagonist re-enters the counted population, and the
-    // archive's reconciliation must evict exactly one counted record before
-    // the command returns. The archived protagonist record itself survives —
-    // archiving hides, it does not delete.
+    // Archive: the pin-clear lands (verified by the half-landed guard), the
+    // protagonist joins the hidden (archived) set, and the archive's own
+    // reconciliation must NOT evict anything — archived records occupy
+    // neither the cap nor the eviction order. The record must survive.
     let value = run_json(&["pinvou", "sessions", "archive", &protagonist]);
     assert_eq!(value["action"], "archived");
+    assert!(
+        value["retention_evicted"].is_null(),
+        "the archive must not report an eviction: archived records are exempt"
+    );
 
     assert!(
         home.session_record(&protagonist).exists(),
@@ -1807,31 +1910,26 @@ fn archive_reconciles_the_shared_history_before_the_command_returns() {
         .iter()
         .filter(|id| home.session_record(id).exists())
         .count();
-    // 500 filler records were created; the protagonist's create-time
-    // reconcile (it lands over the cap by one) evicted one of them, and the
-    // refill record that refilled the budget is not among these ids — so
-    // exactly 499 of the original filler ids survive at the cap. The
-    // archive's own reconciliation must then evict exactly one more.
     assert_eq!(
-        alive, 498,
-        "the archive's reconciliation must evict exactly one counted record before returning"
+        alive, alive_before,
+        "the archive's reconciliation must not evict any counted record: the \
+         archived protagonist is exempt from the cap"
     );
 }
 
-/// A FAILED archive must still reconcile a committed pin removal.
+/// A FAILED archive must keep the durable pin protection and reconcile
+/// NOTHING (round-34 P1-3).
 ///
-/// `set_hidden` clears the durable pin BEFORE the hidden persist; a failure
-/// confined to the hidden registry keeps that removal and surfaces only the
-/// hidden error, and the CLI used to return without reconciling — at the
-/// cap, the counted history would sit over capacity with only the CLI's
-/// disposable stamp cleared. The observation is the same eviction as in the
-/// successful-archive test, driven through a corrupted hidden registry that
-/// makes the hidden persist fail after the pin removal has landed. The
-/// original archive error must surface, the protagonist record must survive
-/// (a failed archive neither hides nor deletes it), and the reconciliation
-/// must evict exactly one counted record.
+/// `set_hidden` persists the hidden protection BEFORE clearing the pin, so a
+/// failure confined to the hidden registry leaves the session fully exempt —
+/// the pin is intact on disk — and the CLI must neither reconcile retention
+/// nor delete anything: the refusal is a clean retryable sidecar error over
+/// an intact conversation. The pre-P1-3 shape (pin cleared first, error-path
+/// reconciliation then evicting a counted record) is exactly the deletion of
+/// a still-visible conversation this contract now refuses. Driven through a
+/// corrupted hidden registry that makes the hidden persist fail.
 #[test]
-fn a_failed_archive_still_reconciles_a_committed_pin_removal() {
+fn a_failed_archive_keeps_the_pin_protection_and_reconciles_nothing() {
     let _env_guard = env_lock();
     let home = HomeGuard::new(
         "sessions",
@@ -1856,17 +1954,6 @@ fn a_failed_archive_still_reconciles_a_committed_pin_removal() {
     seed_transcript(&protagonist, "hello", "hi there");
     let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
     assert_eq!(value["action"], "pinned");
-
-    // A second pinned record keeps the pin registry file in place across the
-    // pin clear below: with the protagonist as the sole pin, clearing it
-    // deletes `_pinned_sessions.json`, changes the store's filename-set
-    // token, and the reconciliation's fresh metadata would not be isolated
-    // from that incidental cache invalidation. The extra exemption is
-    // refilled below, so the over-cap transition is unchanged.
-    let second_pin = create_session_fixture();
-    seed_transcript(&second_pin, "hello", "hi there");
-    let value = run_json(&["pinvou", "sessions", "pin", &second_pin]);
-    assert_eq!(value["action"], "pinned");
     let refill = SessionStore::boot().expect("boot the refill store");
     refill
         .create_new("test-model".to_owned(), None, std::env::temp_dir())
@@ -1877,31 +1964,47 @@ fn a_failed_archive_still_reconciles_a_committed_pin_removal() {
         .filter(|id| home.session_record(id).exists())
         .count();
 
-    // Corrupt the hidden registry: the archive's pin-clear half lands, then
-    // the hidden persist fails to parse and the command reports failure.
+    // Corrupt the hidden registry: the hidden persist fails to parse (the
+    // bytes are quarantined) and the command reports failure BEFORE any pin
+    // side effect.
     let hidden_registry = home.sessions_root().join("_hidden_sessions.json");
     std::fs::write(&hidden_registry, b"{ not json").unwrap();
 
     let error = expect_failed(&["pinvou", "sessions", "archive", &protagonist]);
-    let _ = error;
 
-    // The pin removal committed (the durable registry no longer holds the
-    // protagonist), so the error path must have reconciled before returning:
-    // exactly one more counted record is evicted than in the successful
-    // run-up.
+    // The pin protection survived (persisted before the pin removal was
+    // attempted): the durable registry still holds the protagonist.
+    let pins = std::fs::read_to_string(home.sessions_root().join("_pinned_sessions.json"))
+        .expect("the pin registry must stay readable");
+    assert!(
+        pins.contains(&protagonist),
+        "a failed archive must keep the durable pin (protection before unpin, P1-3)"
+    );
+    // The message is the retryable sidecar refusal, not an eviction report.
+    let message = error.to_string();
+    assert!(
+        message.contains("did not persist"),
+        "the stock sidecar refusal must surface"
+    );
+    assert!(
+        !message.contains("retention removed the session"),
+        "the error must not claim an eviction: nothing was deleted"
+    );
+
+    // Nothing was reconciled away: the protagonist and every counted record
+    // that existed before the failed archive are still on disk.
+    assert!(
+        home.session_record(&protagonist).exists(),
+        "a failed archive must not delete the protagonist record"
+    );
     let alive_after = filler_ids
         .iter()
         .filter(|id| home.session_record(id).exists())
         .count();
     assert_eq!(
-        alive_after,
-        alive_before - 1,
-        "the error path must reconcile a committed pin removal: exactly one \
-         counted record is evicted even though the archive reports failure"
-    );
-    assert!(
-        home.session_record(&protagonist).exists(),
-        "a failed archive must not delete the protagonist record"
+        alive_after, alive_before,
+        "the error path must not reconcile: no counted record may be evicted by \
+         a failed archive"
     );
     let listed = run_json(&["pinvou", "sessions", "list"]);
     let visible: Vec<&serde_json::Value> = listed["sessions"]
@@ -1917,16 +2020,15 @@ fn a_failed_archive_still_reconciles_a_committed_pin_removal() {
     );
 }
 
-/// Archiving the OLDEST pinned session at the cap must report the outcome
-/// truthfully: the archive's own reconciliation sorts the counted history
-/// and can evict the just-archived session itself (it is the oldest counted
-/// record the moment its pin clears). The command used to report a bare
-/// `archived` over a record that no longer existed to list or restore; the
-/// outcome now carries `retention_evicted: true` and the record is indeed
-/// gone. The other counted records are untouched (exactly the protagonist
-/// takes the reduction).
+/// Archiving the OLDEST pinned session at the cap must PRESERVE it: the
+/// archive surfaces promise the conversation stays saved and restorable, and
+/// archived records are exempt from both the cap and the eviction, so the
+/// just-archived oldest record is never the sweep's victim. The outcome is a
+/// plain `archived` (no `retention_evicted`), the record stays on disk, and
+/// every counted filler is untouched (PR #1025 review round-34 alignment;
+/// pre-exemption-era shape removed by the reviewer's sessions_contract note).
 #[test]
-fn archiving_the_oldest_pinned_session_at_the_cap_reports_its_eviction() {
+fn archiving_the_oldest_pinned_session_at_the_cap_preserves_it() {
     let _env_guard = env_lock();
     let home = HomeGuard::new("sessions", "archive-oldest-evicted", Isolation::ProductHome);
 
@@ -1934,23 +2036,13 @@ fn archiving_the_oldest_pinned_session_at_the_cap_reports_its_eviction() {
     let protagonist = create_session_fixture();
     seed_transcript(&protagonist, "hello", "hi there");
     // Make the protagonist deterministically the oldest record: the fixture
-    // creations below land inside one clock tick, and without this stamp the
-    // eviction would pick its victim from that tie group at random.
+    // creations below land inside one clock tick, and without this stamp any
+    // over-cap eviction would pick its victim from that tie group at random.
     mutate_session_record(&protagonist, |value| {
         value["metadata"]["created_at"] = serde_json::json!("2020-01-01T00:00:00Z");
         value["metadata"]["updated_at"] = serde_json::json!("2020-01-01T00:00:00Z");
     });
     let value = run_json(&["pinvou", "sessions", "pin", &protagonist]);
-    assert_eq!(value["action"], "pinned");
-
-    // A second pinned record keeps the pin registry file in place across the
-    // archive's pin clear: with the protagonist as the sole pin, clearing it
-    // deletes `_pinned_sessions.json`, changes the store's filename-set
-    // token, and the sweep's fresh metadata would not be isolated from that
-    // incidental cache invalidation.
-    let second_pin = create_session_fixture();
-    seed_transcript(&second_pin, "hello", "hi there");
-    let value = run_json(&["pinvou", "sessions", "pin", &second_pin]);
     assert_eq!(value["action"], "pinned");
 
     // 500 unpinned filler records bring the counted history to exactly the
@@ -1965,40 +2057,40 @@ fn archiving_the_oldest_pinned_session_at_the_cap_reports_its_eviction() {
     }
     drop(filler);
 
-    // Archive the oldest pinned session at the cap: its pin clears, it
-    // re-enters the counted population (501 > cap), and the archive's own
-    // fresh-metadata reconciliation evicts it as the oldest counted record.
+    // Archive the oldest pinned session at the cap: its pin clears, it joins
+    // the hidden (archived) set, and the archive's own reconciliation must
+    // NOT evict it — the archived record occupies neither the cap nor the
+    // eviction order.
     let value = run_json(&["pinvou", "sessions", "archive", &protagonist]);
     assert_eq!(value["action"], "archived");
-    assert_eq!(
-        value["retention_evicted"], true,
-        "the outcome must state that retention removed the archived session"
+    assert!(
+        value["retention_evicted"].is_null(),
+        "the archive must not report an eviction: the archived record is exempt"
     );
     assert!(
-        !home.session_record(&protagonist).exists(),
-        "the evicted protagonist record must actually be gone"
+        home.session_record(&protagonist).exists(),
+        "the archived protagonist must survive its own reconciliation: the \
+         archive promise keeps it restorable"
     );
 
-    // Exactly the protagonist took the reduction: every filler record
-    // survives, and the durable pin registry no longer holds the id.
+    // Every filler record survives untouched.
     let survivors = filler_ids
         .iter()
         .filter(|id| home.session_record(id).exists())
         .count();
     assert_eq!(
         survivors, 500,
-        "the fillers must be untouched: the protagonist itself took the eviction"
+        "the fillers must be untouched: nothing takes any reduction"
     );
 }
 
-/// A FAILED archive of the OLDEST pinned session at the cap must report the
-/// eviction truthfully on the error path too: the pin-clear commits, the
-/// reconciliation evicts the just-archived oldest record, and the stock
-/// sidecar error would still claim the session is visible and retryable —
-/// both false once the record is gone. The original hidden-registry error
-/// must stay in the message; what must go is the visible/retry claim.
+/// A FAILED archive of the OLDEST pinned session at the cap must PRESERVE
+/// the record and stay retryable: the hidden persist fails before the pin
+/// clear (protection first, round-34 P1-3), so no exemption is lost, no
+/// reconciliation runs, and the honest error is the stock retryable sidecar
+/// refusal — never an eviction report over a record that is in fact intact.
 #[test]
-fn a_failed_archive_of_the_oldest_session_reports_its_eviction() {
+fn a_failed_archive_of_the_oldest_session_preserves_it() {
     let _env_guard = env_lock();
     let home = HomeGuard::new("sessions", "archive-failed-oldest", Isolation::ProductHome);
 
@@ -2025,41 +2117,47 @@ fn a_failed_archive_of_the_oldest_session_reports_its_eviction() {
     }
     drop(filler);
 
-    // Corrupt the hidden registry: the archive's pin-clear half lands, the
-    // hidden persist fails to parse, and the command reports failure.
+    // Corrupt the hidden registry: the hidden persist fails to parse (the
+    // bytes are quarantined) and the command reports failure. Round-34 P1-3:
+    // the failure lands BEFORE any pin side effect, so the record is never
+    // evicted — the refusal must be the retryable sidecar error over an
+    // intact conversation, not an eviction report.
     let hidden_registry = home.sessions_root().join("_hidden_sessions.json");
     std::fs::write(&hidden_registry, b"{ not json").unwrap();
 
     let error = expect_failed(&["pinvou", "sessions", "archive", &protagonist]);
 
-    // The reconciliation evicted the protagonist (confirmed by the record
-    // being gone); the error must state that instead of claiming the session
-    // is still visible and retryable, while keeping the root cause visible.
+    // The protagonist survived: no exemption was lost (the durable pin is
+    // intact) and no reconciliation ran, so the oldest record stays on disk.
     assert!(
-        !home.session_record(&protagonist).exists(),
-        "fixture: the reconciliation must have evicted the oldest protagonist"
+        home.session_record(&protagonist).exists(),
+        "a failed archive must preserve the oldest record (protection before \
+         unpin, no reconciliation on the error path)"
+    );
+    // The pin protection survived the failed archive.
+    let pins = std::fs::read_to_string(home.sessions_root().join("_pinned_sessions.json"))
+        .expect("the pin registry must stay readable");
+    assert!(
+        pins.contains(&protagonist),
+        "a failed archive must keep the durable pin (P1-3)"
     );
     // The assertion messages stay path-free: the raw error text embeds the
     // sandbox home location, and echoing it here would write that path into
     // the test log (CodeQL flags exactly that). The boolean results carry the
-    // diagnosis; the four `contains` probes below identify which leg failed
-    // without ever copying the message itself.
+    // diagnosis; the probes below identify which leg failed without ever
+    // copying the message itself.
     let message = error.to_string();
     let reports_eviction = message.contains("retention removed the session");
-    let drops_retry = message.contains("nothing to retry");
-    let drops_visible = !message.contains("is still visible");
+    let retryable = message.contains("retry");
     let keeps_root_cause = message.contains("did not persist");
     assert!(
-        reports_eviction,
-        "the error must report the committed eviction (leg: reports_eviction)"
+        !reports_eviction,
+        "the error must not report an eviction: nothing was deleted \
+         (leg: reports_eviction)"
     );
     assert!(
-        drops_retry,
-        "the error must not suggest retrying a record that is gone (leg: drops_retry)"
-    );
-    assert!(
-        drops_visible,
-        "the error must not claim the evicted session is still visible (leg: drops_visible)"
+        retryable,
+        "the record is intact, so the error must stay retryable (leg: retryable)"
     );
     assert!(
         keeps_root_cause,

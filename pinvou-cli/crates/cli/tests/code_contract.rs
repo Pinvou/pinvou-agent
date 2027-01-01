@@ -2207,6 +2207,266 @@ fn checkpoints_list_zero_state_and_full_rewind_undo_round_trip() {
     assert_eq!(error.exit_code(), ExitCode::Failed, "{error}");
 }
 
+/// Seeds a three-turn transcript by editing the persisted `SavedSession` JSON
+/// (same fixture technique as [`seed_two_turn_transcript`]).
+fn seed_three_turn_transcript(id: &str) {
+    let home = PathBuf::from(std::env::var_os("PINVOU3_HOME").unwrap());
+    let path = home.join("sessions").join(format!("{id}.json"));
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    value["messages"] = serde_json::json!([
+        {"role": "user", "content": [{"type": "text", "text": "turn one"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "answer one"}]},
+        {"role": "user", "content": [{"type": "text", "text": "turn two"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "answer two"}]},
+        {"role": "user", "content": [{"type": "text", "text": "turn three"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "answer three"}]},
+    ]);
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+
+/// Round-34 P1-2 reproduction: a LEGACY rewind (an era whose sidecar record
+/// carried a real `truncatedRevision` but no `keptMessageCount`) interrupted
+/// after the transcript commit but before invalidating the abandoned branch's
+/// snapshots, followed by redoing turns 2 and 3 with different files, then a
+/// CLI rewind to turn 2. The stale reconciliation must verify the legacy
+/// prefix evidence at the era's truncation boundary and retire the abandoned
+/// snapshots, so the rewind restores the REDONE turn-3 snapshot — first-wins
+/// over the surviving duplicates restored the abandoned workspace instead.
+#[test]
+fn checkpoints_rewind_after_legacy_upgrade_restores_the_redone_branch() {
+    let _env_guard = common::env_lock();
+    let home = sandbox_home("rewind-legacy");
+    let project = home.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let id = create_code_session_fixture(Some(&project));
+    seed_three_turn_transcript(&id);
+
+    let store = SessionStore::boot().unwrap();
+    let agents = SessionAgentStore::load_or_empty();
+    store.set_execution_root_resolver(std::sync::Arc::new(move |session_id: &str| {
+        agents.code_project_workspace(session_id)
+    }));
+    let roots = store.session_roots(&id).unwrap();
+
+    // Old branch snapshots: turn-1 = pre-turn state, turn-2 = turn one's
+    // file, turn-3 = both files.
+    let _turn1 = checkpoints::create_checkpoint(
+        &roots.ledger,
+        &roots.execution,
+        Some(1),
+        checkpoints::CheckpointKind::Turn,
+        "turn one",
+    )
+    .expect("create turn-1 checkpoint");
+    std::fs::write(project.join("turn-one.txt"), "first\n").unwrap();
+    let _old_turn2 = checkpoints::create_checkpoint(
+        &roots.ledger,
+        &roots.execution,
+        Some(2),
+        checkpoints::CheckpointKind::Turn,
+        "turn two",
+    )
+    .expect("create turn-2 checkpoint");
+    std::fs::write(project.join("turn-two.txt"), "second\n").unwrap();
+    let _old_turn3 = checkpoints::create_checkpoint(
+        &roots.ledger,
+        &roots.execution,
+        Some(3),
+        checkpoints::CheckpointKind::Turn,
+        "turn three",
+    )
+    .expect("create turn-3 checkpoint");
+
+    // The legacy rewind committed its transcript truncation (kept turn 1)
+    // and was interrupted BEFORE invalidating the abandoned branch's
+    // snapshots. Its record is the era shape: a real `truncatedRevision`, NO
+    // `keptMessageCount` key.
+    let loaded = store.load(&id).unwrap();
+    assert_eq!(loaded.messages.len(), 6, "three turns seeded");
+    // Same era boundary the truncation used: everything before the second
+    // user-turn prompt (this simple transcript's prompts sit at 0/2/4).
+    let truncated_revision =
+        pinvou3_lib::features::sessions::transcript_revision(&loaded.messages[..2]).unwrap();
+    let original_revision =
+        pinvou3_lib::features::sessions::transcript_revision(&loaded.messages).unwrap();
+    let removed_messages = serde_json::to_value(&loaded.messages[2..]).unwrap();
+    drop(store);
+    // Computed AFTER the old snapshots, so every abandoned entry's
+    // `created_at` second satisfies the reconciler's `<= rewoundAt` cut; the
+    // sleep below keeps the new branch's snapshots strictly after it.
+    let rewound_at = chrono::Utc::now().to_rfc3339();
+    let mut record = serde_json::Map::new();
+    record.insert(
+        "rewoundAt".into(),
+        serde_json::Value::String(rewound_at.clone()),
+    );
+    record.insert(
+        "originalRevision".into(),
+        serde_json::Value::String(original_revision),
+    );
+    record.insert("keptTurns".into(), serde_json::json!(1));
+    record.insert("preRestoreCheckpointId".into(), serde_json::Value::Null);
+    record.insert(
+        "truncatedRevision".into(),
+        serde_json::Value::String(truncated_revision),
+    );
+    record.insert("removedMessages".into(), removed_messages.clone());
+    let mut sidecar = serde_json::Map::new();
+    sidecar.insert(id.clone(), serde_json::Value::Array(vec![record.into()]));
+    let sessions_dir = home.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    std::fs::write(
+        sessions_dir.join("_rewound_turns.json"),
+        serde_json::to_vec(&sidecar).unwrap(),
+    )
+    .expect("write legacy sidecar");
+
+    // Transcript commit lands: only turn 1 survives on disk.
+    let path = sessions_dir.join(format!("{id}.json"));
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    value["messages"] = value["messages"].as_array().unwrap()[..2].to_vec().into();
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    // Turns 2 and 3 are redone with DIFFERENT content (the interruption's
+    // already-applied code restore is mirrored by dropping the abandoned
+    // branch's file), and the engine re-snapshots both turns on the new
+    // branch. Sleep first so the new snapshots' created_at is strictly after
+    // the record's `rewoundAt` second (the reconciler's cut is `<=`).
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    std::fs::remove_file(project.join("turn-two.txt")).unwrap();
+    let store = SessionStore::boot().unwrap();
+    let _new_turn2 = checkpoints::create_checkpoint(
+        &roots.ledger,
+        &roots.execution,
+        Some(2),
+        checkpoints::CheckpointKind::Turn,
+        "turn two redone",
+    )
+    .expect("create new turn-2 checkpoint");
+    std::fs::write(project.join("turn-two.txt"), "second-redone\n").unwrap();
+    let _new_turn3 = checkpoints::create_checkpoint(
+        &roots.ledger,
+        &roots.execution,
+        Some(3),
+        checkpoints::CheckpointKind::Turn,
+        "turn three redone",
+    )
+    .expect("create new turn-3 checkpoint");
+    // Redo the transcript: turns 2/3 with different content.
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    value["messages"] = serde_json::json!([
+        {"role": "user", "content": [{"type": "text", "text": "turn one"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "answer one"}]},
+        {"role": "user", "content": [{"type": "text", "text": "turn two redone"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "answer two redone"}]},
+        {"role": "user", "content": [{"type": "text", "text": "turn three redone"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "answer three redone"}]},
+    ]);
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    drop(store);
+
+    // Rewind to turn 2: must restore the REDONE turn-3 snapshot (the
+    // reconciliation retired the abandoned duplicates) and truncate to two
+    // turns.
+    let outcome = run_json(&["pinvou", "code", "checkpoints", "rewind", &id, "2", "--yes"]);
+    assert_eq!(outcome["rewoundTurns"], 1);
+    assert_eq!(outcome["degraded"], false);
+    assert_eq!(
+        std::fs::read_to_string(project.join("turn-two.txt")).unwrap(),
+        "second-redone\n",
+        "the rewind must restore the redone branch, never the abandoned branch's \
+         first-created duplicate (P1-2)"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("turn-one.txt")).unwrap(),
+        "first\n"
+    );
+    let store = SessionStore::boot().unwrap();
+    let session = store.load(&id).unwrap();
+    assert_eq!(
+        session.messages.len(),
+        4,
+        "transcript truncated to two turns"
+    );
+    assert!(
+        serde_json::to_value(&session.messages)
+            .unwrap()
+            .to_string()
+            .contains("turn two redone")
+    );
+    drop(store);
+}
+
+/// Round-34 P1-2: when duplicate same-number Turn snapshots remain and
+/// snapshot ownership cannot be established (no reconcilable record — here:
+/// no record at all, mirroring the unresolved window), the CLI rewind must
+/// STOP instead of first-wins restoring the first-created — potentially
+/// abandoned-branch — snapshot.
+#[test]
+fn checkpoints_rewind_refuses_when_snapshot_ownership_is_ambiguous() {
+    let _env_guard = common::env_lock();
+    let home = sandbox_home("rewind-ambiguous");
+    let project = home.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let id = create_code_session_fixture(Some(&project));
+    seed_two_turn_transcript(&id);
+
+    let store = SessionStore::boot().unwrap();
+    let agents = SessionAgentStore::load_or_empty();
+    store.set_execution_root_resolver(std::sync::Arc::new(move |session_id: &str| {
+        agents.code_project_workspace(session_id)
+    }));
+    let roots = store.session_roots(&id).unwrap();
+    let _turn1 = checkpoints::create_checkpoint(
+        &roots.ledger,
+        &roots.execution,
+        Some(1),
+        checkpoints::CheckpointKind::Turn,
+        "turn one",
+    )
+    .expect("create turn-1 checkpoint");
+    std::fs::write(project.join("turn-one.txt"), "first\n").unwrap();
+    let _turn2_first = checkpoints::create_checkpoint(
+        &roots.ledger,
+        &roots.execution,
+        Some(2),
+        checkpoints::CheckpointKind::Turn,
+        "turn two",
+    )
+    .expect("create first turn-2 checkpoint");
+    std::fs::write(project.join("turn-two.txt"), "second\n").unwrap();
+    let _turn2_second = checkpoints::create_checkpoint(
+        &roots.ledger,
+        &roots.execution,
+        Some(2),
+        checkpoints::CheckpointKind::Turn,
+        "turn two again",
+    )
+    .expect("create duplicate turn-2 checkpoint (interrupted-invalidation shape)");
+    drop(store);
+
+    let error = run(&["pinvou", "code", "checkpoints", "rewind", &id, "1", "--yes"])
+        .expect_err("duplicate same-number snapshots must stop the rewind");
+    let message = error.to_string();
+    assert!(
+        message.contains("checkpoint_ambiguous"),
+        "the refusal must carry the stable error code: {message}"
+    );
+    assert_eq!(error.exit_code(), ExitCode::Failed);
+    // Nothing was touched: the workspace keeps both files and the transcript
+    // keeps both turns.
+    assert_eq!(
+        std::fs::read_to_string(project.join("turn-two.txt")).unwrap(),
+        "second\n"
+    );
+    let store = SessionStore::boot().unwrap();
+    assert_eq!(store.load(&id).unwrap().messages.len(), 4);
+    drop(store);
+}
+
 #[test]
 fn checkpoints_refuse_non_native_code_sessions() {
     let _env_guard = common::env_lock();

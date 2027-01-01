@@ -669,6 +669,27 @@ fn spawn_deleted_session_browser_cleanup(app: tauri::AppHandle, store: SessionSt
     });
 }
 
+/// Round-34 P2-7 (PR #1025 review): publish every COMMITTED session deletion
+/// to the frontend as `session:deleted`. Retention evictions commit on paths
+/// that own no command-layer event surface — a busy save-path sweep counts
+/// its later removals without delivering them
+/// (`persist_then_reconcile_impl`), and the boot reconciliation sweeps before
+/// any command could emit — while frontend consumers key on exactly this
+/// event (`applyDeletedSession`, and the Code lane's selection cleanup, which
+/// clears only a still-matching selection). The command layer's own
+/// `session:deleted` emissions stay untouched: consumers are idempotent (a
+/// duplicate clears an already-cleared selection — a no-op), and their
+/// remote-control forwarding is deliberately not duplicated here. Like the
+/// browser cleanup above, there is no process-lifetime replay: boot-time
+/// sweep evictions predate any webview, and the frontend's startup fetch is
+/// the fresh state.
+fn emit_session_deleted_for_committed_deletions(app: tauri::AppHandle, store: SessionStore) {
+    store.register_session_deleted_hook(std::sync::Arc::new(move |session_id: &str| {
+        use tauri::Emitter;
+        let _ = app.emit("session:deleted", serde_json::json!({ "id": session_id }));
+    }));
+}
+
 /// Funnel for process env writes inside the single-threaded startup window
 /// (besides the release defaults of `ensure_release_env`).
 ///
@@ -1284,6 +1305,10 @@ pub fn run() {
                 ));
                 features::browser::BrowserManager::spawn_watch(app.handle().clone());
                 spawn_deleted_session_browser_cleanup(
+                    app.handle().clone(),
+                    store_for_engine.clone(),
+                );
+                emit_session_deleted_for_committed_deletions(
                     app.handle().clone(),
                     store_for_engine.clone(),
                 );
@@ -2303,6 +2328,47 @@ mod startup_order_contract {
             "load_disabled_bundles_startup()",
             "Pinvou3Bridge::boot()",
             "dump_system_prompt.rs",
+        );
+    }
+
+    /// Round-34 P2-7: every COMMITTED session deletion must reach the
+    /// frontend as `session:deleted`. The busy save-path sweep commits
+    /// removals on a path with no command-layer event surface
+    /// (`persist_then_reconcile_impl` counts its later removals without
+    /// delivering them), so the composition root must register the deletion
+    /// hook that emits the event — and wire the call in the setup hook next
+    /// to the browser-cleanup registration, on the same store instance the
+    /// sweeps run on.
+    #[test]
+    fn committed_deletions_are_published_to_the_frontend() {
+        let source = include_str!("lib.rs");
+        let emitter_def = source
+            .find("fn emit_session_deleted_for_committed_deletions(")
+            .expect("the committed-deletion event emitter must exist (P2-7)");
+        let emitter_body = &source[emitter_def..];
+        let register = emitter_body
+            .find("register_session_deleted_hook(")
+            .expect("the emitter must register a session-deleted hook");
+        assert!(
+            emitter_body[register..].contains(r#"emit("session:deleted""#),
+            "the registered hook must emit session:deleted for the committed id"
+        );
+        // Wired in the setup composition, after the browser-cleanup
+        // registration (the same store instance the sweeps run on). The
+        // searches start after the definitions so this test module's own
+        // needle text cannot self-match: `find` takes the first occurrence,
+        // and both definitions precede the call site.
+        let browser_call = source
+            .find("spawn_deleted_session_browser_cleanup(")
+            .expect("the browser cleanup definition must exist");
+        let wiring = source[browser_call..]
+            .find("emit_session_deleted_for_committed_deletions(")
+            .map(|offset| browser_call + offset)
+            .filter(|position| *position > emitter_def)
+            .expect("the emitter must be CALLED from the setup hook, after the browser cleanup");
+        assert!(
+            wiring > emitter_def,
+            "the setup call must reference the emitter definition"
         );
     }
 

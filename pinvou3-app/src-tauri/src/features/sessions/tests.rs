@@ -6964,6 +6964,59 @@ fn rewind_bypasses_guard_while_update_messages_stays_protected() {
     assert!(store.load(&id).expect("load").messages.is_empty());
 }
 
+/// Round-34 P2-5: the pending retry-binding record written by
+/// `record_pending_rewind_binding` must persist and expose exactly the keys
+/// the retry binding resolvers match on (kept_turns + non-empty
+/// original_revision + the bound PreRestore id), while carrying NO
+/// committed-truncation evidence (empty truncated_revision and no removed
+/// messages) so the stale-Turn reconciler skips it and the undo probe reads
+/// it as not-undoable until the retry's real truncation record supersedes it.
+#[test]
+fn record_pending_rewind_binding_persists_the_retry_evidence() {
+    let (store, _g) = isolated_store();
+    let session = store
+        .create_new("/model".into(), None, std::env::temp_dir())
+        .expect("create");
+    let id = session.metadata.id.clone();
+    let revision =
+        crate::features::sessions::transcript_revision(&session.messages).expect("revision");
+    store
+        .record_pending_rewind_binding(&id, 2, "P2", &revision)
+        .expect("record pending binding");
+
+    let records = store.rewound_turns_records(&id).expect("records");
+    assert_eq!(records.len(), 1, "exactly the pending record");
+    let record = &records[0];
+    assert_eq!(record.kept_turns, 2);
+    assert_eq!(record.pre_restore_checkpoint_id.as_deref(), Some("P2"));
+    assert_eq!(record.original_revision, revision);
+    assert!(
+        record.truncated_revision.is_empty(),
+        "no committed-truncation evidence (P2-5: the stale-Turn reconciler must skip it)"
+    );
+    assert!(record.removed_messages.is_empty());
+    assert_eq!(record.kept_message_count, 0);
+    // The undo probe's data source sees it too.
+    let latest = store
+        .latest_rewound_turns_record(&id)
+        .expect("latest record")
+        .expect("the pending record is the latest");
+    assert_eq!(latest.pre_restore_checkpoint_id.as_deref(), Some("P2"));
+
+    // Not undoable: the transcript was never truncated, so the undo probe's
+    // turn-count condition cannot hold against this record.
+    let loaded = store.load(&id).expect("load");
+    let current_turns = deepseek_tui::user_turn_prompt_indices(&loaded.messages).len() as u32;
+    assert_ne!(
+        current_turns, 2,
+        "fixture: the transcript's turn count differs from the pending record's kept count"
+    );
+    // (The stale-Turn reconciler's skip of this record shape is pinned in the
+    // code_checkpoints pending-binding test — a sessions-side call there
+    // would complete a cross-feature import cycle the architecture guard
+    // forbids.)
+}
+
 /// Multiple rewinds append to the sidecar; past the per-session capacity
 /// the oldest is trimmed, preventing unbounded growth.
 #[test]
@@ -12963,6 +13016,184 @@ fn visibility_change_reconcile_evicts_the_oldest_record_at_the_cap() {
     );
 }
 
+/// Round-34 P2-6 (PR #1025 review): the restore-capacity gate must protect
+/// the conversation the user just asked to restore. At the cap the archived
+/// record — still carrying its archived-era age — would re-enter the counted
+/// population as the OLDEST record, and the next store-open boot sweep (each
+/// CLI command opens one; the desktop sweeps on its next reconciliation)
+/// would delete it before the first read. The gate declines that restore
+/// (keeping the archive), allows it once the record's age is no longer the
+/// oldest (the sweep's victim is provably some other record), and allows any
+/// restore when the counted population stays within the cap.
+#[test]
+fn restore_from_archive_gate_protects_the_restored_record_at_the_cap() {
+    let (store, _g) = isolated_store();
+    let rewrite_updated_at = |store: &SessionStore, id: &str, age_minutes: i64| {
+        let path = store.manager.sessions_dir().join(format!("{id}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["metadata"]["updated_at"] = serde_json::json!(
+            (chrono::Utc::now() - chrono::Duration::minutes(age_minutes)).to_rfc3339()
+        );
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+
+    // A: the oldest record, archived (the user is about to restore it).
+    let a = store
+        .create_new("/archive-target".into(), None, std::env::temp_dir())
+        .expect("create A");
+    let a_id = a.metadata.id.clone();
+    rewrite_updated_at(&store, &a_id, 1200);
+    store.set_hidden(&a_id, true).expect("archive A");
+
+    // 500 unpinned fillers put the counted population at exactly the cap (A
+    // is hidden-exempt and does not count).
+    for index in 0..500 {
+        let session = store
+            .create_new("test-model".into(), None, std::env::temp_dir())
+            .expect("create filler");
+        rewrite_updated_at(&store, &session.metadata.id, 600 - index);
+    }
+    store.invalidate_list_cache();
+    assert!(
+        !store.restore_from_archive_is_safe(&a_id).expect("gate"),
+        "restoring the oldest archived record at the cap would let the next \
+         store-open sweep delete it (P2-6)"
+    );
+
+    // Refreshing A's age past every counted record makes the sweep's victim
+    // provably some other record: the restore is safe.
+    rewrite_updated_at(&store, &a_id, 1);
+    store.invalidate_list_cache();
+    assert!(
+        store.restore_from_archive_is_safe(&a_id).expect("gate"),
+        "a restored record that is not the oldest counted record is safe"
+    );
+
+    // Within the cap any restore is safe, whatever the age.
+    let filler_dir = store.manager.sessions_dir();
+    let removed = std::fs::read_dir(filler_dir)
+        .expect("list sessions dir")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".json")
+                && !name.starts_with('_')
+                && !name.starts_with("aux-")
+                && !name.starts_with("sched-")
+                && !name.starts_with("headless-")
+                && name.trim_end_matches(".json") != a_id
+        })
+        .take(3)
+        .collect::<Vec<_>>();
+    assert!(removed.len() >= 2, "fixture: filler records to remove");
+    for entry in &removed {
+        std::fs::remove_file(entry.path()).expect("remove filler record");
+    }
+    store.invalidate_list_cache();
+    rewrite_updated_at(&store, &a_id, 1200);
+    store.invalidate_list_cache();
+    assert!(
+        store.restore_from_archive_is_safe(&a_id).expect("gate"),
+        "within the cap the restore is safe regardless of the record's age"
+    );
+}
+
+/// Round-34 P1-3 (PR #1025 review): archiving must persist the hidden
+/// protection BEFORE clearing the pin. The pre-fix order (unpin → persist
+/// hidden) meant a hidden-index write failure left the oldest pinned session
+/// with NEITHER exemption — the pin removal had landed on disk, the hidden
+/// flag rolled back with the failed write — and the immediate retention
+/// reconciliation at the cap then deleted the original conversation. With
+/// the fixed order the failed archive keeps the durable pin, the session
+/// stays exempt through the reconciliation, and the failure is a clean
+/// retryable refusal over an intact conversation (record and its artifacts
+/// on disk).
+#[test]
+fn failed_archive_persist_keeps_the_pin_exemption_and_the_conversation() {
+    let (store, _g) = isolated_store();
+    let rewrite_updated_at = |store: &SessionStore, id: &str, age_minutes: i64| {
+        let path = store.manager.sessions_dir().join(format!("{id}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["metadata"]["updated_at"] = serde_json::json!(
+            (chrono::Utc::now() - chrono::Duration::minutes(age_minutes)).to_rfc3339()
+        );
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    let record_path = |id: &str| store.manager.sessions_dir().join(format!("{id}.json"));
+
+    // Same population shape as
+    // `visibility_change_reconcile_evicts_the_oldest_record_at_the_cap`:
+    // the store sits AT the cap, so any reconciliation that loses A's
+    // exemption must evict the oldest counted record — A.
+    let mut filler_ids = Vec::new();
+    for _ in 0..500 {
+        let session = store
+            .create_new("test-model".into(), None, std::env::temp_dir())
+            .expect("create filler");
+        filler_ids.push(session.metadata.id);
+    }
+    for (index, id) in filler_ids.iter().enumerate() {
+        rewrite_updated_at(&store, id, 600 - index as i64);
+    }
+    store.list_sessions_cached().expect("refill the cache");
+    let a = store
+        .create_new("/archive-target".into(), None, std::env::temp_dir())
+        .expect("create archive target");
+    let a_id = a.metadata.id.clone();
+    store.set_pinned(&a_id, true).expect("pin archive target");
+    store
+        .create_new("test-model".into(), None, std::env::temp_dir())
+        .expect("refill after pin");
+    rewrite_updated_at(&store, &a_id, 900);
+
+    // Fail ONLY the hidden-index replacement while the pin registry keeps
+    // working: park a directory at the hidden sidecar path so the mutation
+    // can never replace it (the mutation loader refuses a non-file path and
+    // the write can never rename over a directory). The pin sidecar is
+    // untouched, so the pre-fix "unpin first" order still commits its pin
+    // removal; the fresh hidden state can never land.
+    let hidden_path = store.manager.sessions_dir().join("_hidden_sessions.json");
+    std::fs::remove_file(&hidden_path).ok();
+    std::fs::create_dir(&hidden_path).expect("block the hidden sidecar path");
+
+    let result = store.set_hidden(&a_id, true);
+    assert!(
+        result.is_err(),
+        "the blocked hidden persist must fail the archive"
+    );
+
+    // The pin exemption survived: protection was persisted BEFORE the pin
+    // removal was attempted.
+    let pins = store
+        .durable_pinned_sessions()
+        .expect("the pin registry must stay readable");
+    assert!(
+        pins.contains(&a_id),
+        "a failed archive must keep the durable pin (protection before unpin, P1-3)"
+    );
+
+    // The conversation (and its record artifacts) survived the immediate
+    // reconciliation at the cap.
+    store.reconcile_retention_with_fresh_metadata("failed archive");
+    assert!(
+        !store.durable_session_record_is_absent(&a_id),
+        "the failed archive must not let retention delete the original conversation"
+    );
+    assert!(
+        record_path(&a_id).exists(),
+        "the archived target's record file must remain on disk"
+    );
+    assert!(
+        !store.durable_session_record_is_absent(&filler_ids[1]),
+        "the fillers are untouched by the failed archive's reconciliation"
+    );
+
+    // Cleanup the blocking directory so the shared temp store stays sane.
+    std::fs::remove_dir(&hidden_path).expect("remove the blocking directory");
+}
 /// Archived sessions are exempt from retention eviction and the cap (PR #1025
 /// review P1): a bulk archive of the two oldest records over a full-cap
 /// population must keep BOTH archives on disk — the archived list's only

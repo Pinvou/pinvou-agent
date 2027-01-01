@@ -2104,6 +2104,20 @@ pub fn invalidate_turn_checkpoints_after_deferred(
 /// transcript check below: a transcript still carrying the removed messages
 /// as its prefix skips, anything else (empty, or a different new first turn)
 /// proves the truncation committed and reconciles.
+///
+/// Round-34 P1-2: records from the era that persisted a real
+/// `truncated_revision` but no `kept_message_count` (serde-defaulted to 0)
+/// used to fall out of that zero handling with a permanent mismatch — the
+/// recorded revision hashes the kept multi-turn prefix while the attempt
+/// hashes the empty prefix — so the abandoned branch's same-number snapshots
+/// survived a redone conversation forever and first-wins selection restored
+/// the abandoned workspace. Such a record now verifies the era's own
+/// truncation boundary instead: the kept prefix was the first `kept_turns`
+/// complete turns, whose end is the (kept_turns+1)-th user-turn prompt index
+/// — the exact cut `truncate_to_user_turn_locked` wrote. A boundary whose
+/// revision does not match (edited prefix), a transcript without that turn,
+/// or one still carrying the removed suffix at the boundary keeps skipping
+/// conservatively.
 pub fn should_reconcile_stale_turn(
     record: &crate::features::sessions::RewoundTurnsRecord,
     current_messages: &[deepseek_tui::models::Message],
@@ -2112,13 +2126,40 @@ pub fn should_reconcile_stale_turn(
     if record.truncated_revision.is_empty() || record.kept_message_count > current_messages.len() {
         return false;
     }
-    let Ok(prefix_revision) = crate::features::sessions::transcript_revision(
-        &current_messages[..record.kept_message_count],
-    ) else {
-        return false;
-    };
-    if prefix_revision != record.truncated_revision {
-        return false;
+    let mut kept_len = record.kept_message_count;
+    let prefix_matches = matches!(
+        crate::features::sessions::transcript_revision(&current_messages[..kept_len]),
+        Ok(prefix_revision) if prefix_revision == record.truncated_revision
+    );
+    if !prefix_matches {
+        // Round-34 P1-2 (legacy prefix evidence): `kept_message_count == 0`
+        // with a real `truncated_revision` is ambiguous between the recorded
+        // zero-prefix shape and a LEGACY record from the era that persisted
+        // the revision but not the count (serde-defaulted to 0 — the count
+        // comparison above already passed because a zero never exceeds the
+        // transcript length). Reconstruct the era's truncation boundary: the
+        // kept prefix was the first `kept_turns` complete turns, whose end is
+        // the (kept_turns+1)-th user-turn prompt index — the exact cut
+        // `truncate_to_user_turn_locked` wrote (`turn_prompt_indices
+        // [keep_turns]`). Verify that boundary's revision against the record
+        // before trusting it; an empty-prefix record still resolves through
+        // the direct attempt above (boundary 0 hashes the same), so this leg
+        // only adds evidence, never weakens it.
+        if kept_len != 0 {
+            return false;
+        }
+        let boundary = deepseek_tui::user_turn_prompt_indices(current_messages)
+            .get(record.kept_turns as usize)
+            .copied();
+        let Some(boundary) = boundary else {
+            return false;
+        };
+        match crate::features::sessions::transcript_revision(&current_messages[..boundary]) {
+            Ok(prefix_revision) if prefix_revision == record.truncated_revision => {
+                kept_len = boundary;
+            }
+            _ => return false,
+        }
     }
     // Exclude the still-untruncated original transcript (S5→S6 crash window):
     // if the removed suffix is still present immediately after the kept prefix,
@@ -2127,7 +2168,6 @@ pub fn should_reconcile_stale_turn(
     // turn identical in content to the removed original reads the same as
     // "never truncated" and skips — the ambiguous-restore refusal in the
     // rewind planner handles that window instead.
-    let kept_len = record.kept_message_count;
     let removed_len = record.removed_messages.len();
     if current_messages.len() >= kept_len + removed_len
         && current_messages[kept_len..kept_len + removed_len] == record.removed_messages[..]
@@ -2135,6 +2175,44 @@ pub fn should_reconcile_stale_turn(
         return false;
     }
     true
+}
+
+/// Round-34 P1-2: outcome of the shared "rewind to turn N" snapshot
+/// selection both rewind orchestrators (GUI and CLI) must use.
+#[derive(Debug)]
+pub enum RewindTurnSnapshot {
+    /// Exactly one live Turn snapshot for the target turn.
+    Exact(CheckpointMeta),
+    /// No Turn snapshot for the target turn (never captured or evicted).
+    Missing,
+    /// Multiple same-number Turn snapshots: a healthy ledger holds at most
+    /// one per turn (invalidation removes the entry), so duplicates mean an
+    /// interrupted invalidation whose reconciliation evidence cannot
+    /// establish which snapshot belongs to the current conversation branch.
+    /// First-wins selection would restore the abandoned branch's workspace
+    /// while the transcript kept the redone branch, so the caller must stop.
+    Ambiguous,
+}
+
+/// Shared "rewind to turn N" target selection for BOTH the GUI and CLI
+/// rewind orchestrators (prevents logic drift — PR #1025 review round-34
+/// P1-2): "rewind to turn N" restores the Turn snapshot of turn N+1; a
+/// same-number duplicate is reported as [`RewindTurnSnapshot::Ambiguous`]
+/// instead of silently selecting the first-created entry.
+pub fn resolve_rewind_turn_snapshot(
+    entries: &[CheckpointMeta],
+    keep_turns: u32,
+) -> RewindTurnSnapshot {
+    // 「回退到第 N 轮」= 恢复第 N+1 轮写入之前的快照；N=0 = 恢复第 1 轮快照。
+    let target_turn = keep_turns + 1;
+    let mut matches = entries
+        .iter()
+        .filter(|entry| entry.kind == CheckpointKind::Turn && entry.turn == Some(target_turn));
+    match (matches.next(), matches.next()) {
+        (Some(entry), None) => RewindTurnSnapshot::Exact(entry.clone()),
+        (None, _) => RewindTurnSnapshot::Missing,
+        (Some(_), Some(_)) => RewindTurnSnapshot::Ambiguous,
+    }
 }
 
 /// Shared stale Turn reconciliation pass for BOTH GUI and CLI rewind
@@ -5029,6 +5107,213 @@ mod tests {
         assert!(
             !should_reconcile_stale_turn(&recorded_zero, &removed, 1),
             "identical-content first turn is ambiguous: skip"
+        );
+    }
+
+    /// Round-34 P1-2: a LEGACY record from the era that persisted a real
+    /// `truncated_revision` but no `kept_message_count` (serde-defaulted to
+    /// 0) must still reconcile through the era's own truncation boundary:
+    /// the kept prefix was the first `kept_turns` complete turns, whose end
+    /// is the (kept_turns+1)-th user-turn prompt index — the exact cut the
+    /// truncation wrote (`truncate_to_user_turn_locked` splits at
+    /// `turn_prompt_indices[keep_turns]`). Without this leg the abandoned
+    /// branch's same-number Turn snapshots survive a redone conversation
+    /// forever, and first-wins snapshot selection restored the abandoned
+    /// workspace (PR #1025 review round-34 P1-2). The untruncated-original
+    /// exclusion still applies to the reconstructed boundary, and any
+    /// unverifiable shape keeps skipping conservatively.
+    #[test]
+    fn should_reconcile_stale_turn_verifies_legacy_prefix_evidence_at_the_turn_boundary() {
+        let prefix = vec![test_message("user", "u1"), test_message("assistant", "a1")];
+        let removed = vec![test_message("user", "u2"), test_message("assistant", "a2")];
+        let prefix_revision = crate::features::sessions::transcript_revision(&prefix).unwrap();
+        // Legacy shape: truncated_revision present, kept_message_count
+        // missing (0), kept_turns = 1, removed suffix recorded.
+        let mut legacy = stale_record_with_truncated("orig-rev", 1, None, &prefix_revision);
+        legacy.kept_message_count = 0;
+        legacy.removed_messages = removed.clone();
+
+        // Turns 2+ redone with DIFFERENT content after an upgraded record:
+        // the boundary prefix matches the recorded revision and the removed
+        // suffix is absent — positive committed-truncation evidence.
+        let redone: Vec<_> = prefix
+            .iter()
+            .cloned()
+            .chain([
+                test_message("user", "u2-redone"),
+                test_message("assistant", "a2-redone"),
+            ])
+            .collect();
+        assert!(
+            should_reconcile_stale_turn(&legacy, &redone, 2),
+            "legacy prefix evidence verified at the turn boundary: the abandoned branch's snapshots must be invalidated"
+        );
+
+        // The still-untruncated original (removed suffix still present right
+        // after the kept prefix) must keep skipping: truncation never
+        // committed, the branch's snapshots are live.
+        let untruncated: Vec<_> = prefix
+            .iter()
+            .cloned()
+            .chain(removed.iter().cloned())
+            .collect();
+        assert!(
+            !should_reconcile_stale_turn(&legacy, &untruncated, 2),
+            "an untruncated original must not read as committed-truncation evidence"
+        );
+
+        // An edited kept prefix hashes differently at the boundary: skip.
+        let mut edited = redone.clone();
+        edited[0] = test_message("user", "u1-edited");
+        assert!(
+            !should_reconcile_stale_turn(&legacy, &edited, 2),
+            "an edited kept prefix is not committed-truncation evidence"
+        );
+
+        // A transcript without the recorded (kept_turns+1)-th turn has no
+        // boundary to verify: skip.
+        assert!(
+            !should_reconcile_stale_turn(&legacy, &prefix, 1),
+            "no boundary to verify: skip conservatively"
+        );
+    }
+
+    /// Round-34 P1-2: the shared "rewind to turn N" snapshot selection both
+    /// orchestrators must use. Two same-number Turn entries mean an
+    /// interrupted invalidation; first-wins would restore the abandoned
+    /// branch's workspace, so the ambiguity is reported to the caller
+    /// instead of silently selecting.
+    #[test]
+    fn rewind_turn_snapshot_selection_refuses_ambiguous_duplicates() {
+        fn turn_meta(id: &str, turn: u32, created_at: i64) -> CheckpointMeta {
+            CheckpointMeta {
+                id: id.to_string(),
+                turn: Some(turn),
+                kind: CheckpointKind::Turn,
+                label: String::new(),
+                commit: format!("commit-{id}"),
+                created_at,
+            }
+        }
+        let entries = vec![
+            turn_meta("t1", 1, 10),
+            turn_meta("t2-old", 2, 20),
+            turn_meta("t2-new", 2, 30),
+            turn_meta("t3", 3, 40),
+            CheckpointMeta {
+                id: "pr".to_string(),
+                turn: Some(2),
+                kind: CheckpointKind::PreRestore,
+                label: String::new(),
+                commit: "commit-pr".to_string(),
+                created_at: 35,
+            },
+        ];
+        match resolve_rewind_turn_snapshot(&entries, 2) {
+            RewindTurnSnapshot::Exact(meta) => {
+                assert_eq!(
+                    meta.id, "t3",
+                    "exactly one Turn entry for turn 3: select it"
+                );
+            }
+            other => panic!("single Turn entry must resolve Exact, got {other:?}"),
+        }
+        match resolve_rewind_turn_snapshot(&entries, 1) {
+            RewindTurnSnapshot::Ambiguous => {}
+            other => panic!(
+                "two same-number Turn entries must refuse as Ambiguous, got {other:?} \
+                 (first-wins would restore the abandoned branch)"
+            ),
+        }
+        match resolve_rewind_turn_snapshot(&entries, 3) {
+            RewindTurnSnapshot::Missing => {}
+            other => panic!("a turn without any Turn entry must report Missing, got {other:?}"),
+        }
+    }
+
+    /// Round-34 P2-5: the PENDING binding record (what
+    /// `SessionStore::record_pending_rewind_binding` writes on a post-restore
+    /// failure) must drive the retry rebind exactly like an uncommitted
+    /// truncation record: the preserve leg pins the original PreRestore
+    /// through the fresh restore's eviction, the resolver rebinds it when the
+    /// retried restore's tree still matches the target, and a diverged
+    /// workspace keeps the fresh snapshot. Without the evidence, the retry
+    /// bound its own fresh PreRestore — a snapshot of the ALREADY-RESTORED
+    /// tree — and Undo could no longer reach the original workspace.
+    #[test]
+    fn pending_rewind_binding_record_drives_the_retry_rebind() {
+        let current_revision = "rev-of-untruncated";
+        let mut pending = stale_record_with_truncated(current_revision, 2, Some("P2"), "");
+        // The pending shape: no committed-truncation evidence.
+        pending.kept_message_count = 0;
+        pending.removed_messages = Vec::new();
+        let entries = vec![
+            CheckpointMeta {
+                id: "P2".to_string(),
+                turn: None,
+                kind: CheckpointKind::PreRestore,
+                label: String::new(),
+                commit: "c-p2".to_string(),
+                created_at: 1,
+            },
+            CheckpointMeta {
+                id: "P3".to_string(),
+                turn: None,
+                kind: CheckpointKind::PreRestore,
+                label: String::new(),
+                commit: "c-p3".to_string(),
+                created_at: 2,
+            },
+        ];
+        // Preserve leg: P2 survives the retry restore's PreRestore eviction.
+        assert_eq!(
+            matching_retry_pre_restore_id(
+                std::slice::from_ref(&pending),
+                2,
+                Some(current_revision),
+                &entries,
+            ),
+            Some("P2".to_string()),
+            "the pending record must pin the original rollback point on the retry"
+        );
+        // Resolve leg, workspace still matching the target: rebind P2.
+        assert_eq!(
+            resolve_retry_pre_restore_id(
+                std::slice::from_ref(&pending),
+                2,
+                Some(current_revision),
+                &entries,
+                Some("P3".to_string()),
+                true,
+            )
+            .expect("resolve"),
+            Some("P2".to_string()),
+            "the retry must rebind the original PreRestore so Undo reaches the original tree"
+        );
+        // Resolve leg, workspace edited between attempts: keep the fresh P3.
+        assert_eq!(
+            resolve_retry_pre_restore_id(
+                std::slice::from_ref(&pending),
+                2,
+                Some(current_revision),
+                &entries,
+                Some("P3".to_string()),
+                false,
+            )
+            .expect("resolve"),
+            Some("P3".to_string()),
+            "a diverged workspace must not be overwritten by a stale binding"
+        );
+
+        // The pending shape carries no committed-truncation evidence: the
+        // stale-Turn reconciler must skip it (its SessionStore-side writer is
+        // `record_pending_rewind_binding`; the skip is pinned here because a
+        // sessions-side call would complete a cross-feature import cycle the
+        // architecture guard forbids).
+        let transcript = vec![test_message("user", "u1"), test_message("assistant", "a1")];
+        assert!(
+            !should_reconcile_stale_turn(&pending, &transcript, 1),
+            "the pending binding record must never read as committed-truncation evidence"
         );
     }
 

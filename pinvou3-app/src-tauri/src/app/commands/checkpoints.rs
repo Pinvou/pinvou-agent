@@ -257,18 +257,28 @@ struct RewindPlan {
     degraded: bool,
 }
 
+/// Round-34 P1-1 pure core of the preview-freshness gate: the confirmed
+/// preview is fresh iff the rewind carries no credential (`None` — older
+/// callers, conversation-only flows and unresolvable roots skip the check)
+/// or it matches the PRE-reservation root generation captured inside
+/// `establish_execution_root_rewind`'s critical section. That capture
+/// excludes the rewind's own reservation, so a quiet rewind passes, only
+/// genuinely intervening same-root work (any reservation granted after the
+/// preview, even a turn that already finished) mismatches, and after a
+/// refusal a refreshed preview taken at the advanced generation lets the
+/// reconfirmation succeed.
+fn rewind_preview_is_fresh(
+    preview_root_generation: Option<u64>,
+    pre_reservation_root_generation: u64,
+) -> bool {
+    preview_root_generation.is_none_or(|preview| preview == pre_reservation_root_generation)
+}
+
 fn resolve_rewind_plan(
     entries: Vec<CheckpointMeta>,
     keep_turns: u32,
     conversation_only: bool,
 ) -> Result<RewindPlan, String> {
-    // 「回退到第 N 轮」= 恢复第 N+1 轮写入之前的快照；N=0 = 恢复第 1 轮快照。
-    let target_turn = keep_turns + 1;
-    let mut matches = entries
-        .into_iter()
-        .filter(|entry| entry.kind == CheckpointKind::Turn && entry.turn == Some(target_turn));
-    let checkpoint = matches.next();
-    let ambiguous = matches.next().is_some();
     // conversation_only 优先：调用方明确仅回退对话（前端「无可用快照」变体），
     // 即便快照存在也绝不动代码——用户确认弹窗上看到的是「代码保持不变」。
     // Conversation-only rewinds never touch code: a same-number duplicate is
@@ -279,18 +289,22 @@ fn resolve_rewind_plan(
             degraded: true,
         });
     }
-    if ambiguous {
-        return Err(format!(
-            "第 {target_turn} 轮存在多个候选快照（历史作废未完成的异常状态），为避免恢复出被遗弃分支的代码已中止回退；仅回退对话请使用 conversation_only，重试一次回退通常可完成快照和解"
-        ));
-    }
-    match checkpoint {
-        Some(checkpoint) => Ok(RewindPlan {
+    // Round-34 P1-2: target selection lives in the shared feature layer
+    // (resolve_rewind_turn_snapshot) so the GUI and CLI orchestrators cannot
+    // drift — a same-number duplicate (interrupted invalidation) refuses
+    // instead of first-wins restoring the abandoned branch's snapshot.
+    match checkpoints::resolve_rewind_turn_snapshot(&entries, keep_turns) {
+        checkpoints::RewindTurnSnapshot::Exact(checkpoint) => Ok(RewindPlan {
             checkpoint: Some(checkpoint),
             degraded: false,
         }),
-        None => Err(format!(
-            "第 {target_turn} 轮的检查点不存在（可能已被淘汰或当时快照失败）；仅回退对话请使用 conversation_only"
+        checkpoints::RewindTurnSnapshot::Ambiguous => Err(format!(
+            "第 {} 轮存在多个候选快照（历史作废未完成的异常状态），为避免恢复出被遗弃分支的代码已中止回退；仅回退对话请使用 conversation_only，重试一次回退通常可完成快照和解",
+            keep_turns + 1
+        )),
+        checkpoints::RewindTurnSnapshot::Missing => Err(format!(
+            "第 {} 轮的检查点不存在（可能已被淘汰或当时快照失败）；仅回退对话请使用 conversation_only",
+            keep_turns + 1
         )),
     }
 }
@@ -313,6 +327,37 @@ fn matching_prior_retry_bound_id<'a>(
             .then_some(prev.pre_restore_checkpoint_id.as_deref())
             .flatten()
     })
+}
+
+/// Round-34 P2-5: persist the retry binding evidence after a post-restore
+/// failure. A rewind that restored the workspace and then failed before the
+/// truncation's own record write (the post-restore index reread, or the
+/// retry-binding resolution) used to leave no sidecar record: the restore's
+/// PreRestore (a snapshot of the ORIGINAL tree) stayed live but unbound, and
+/// the retry bound its own fresh PreRestore (a snapshot of the
+/// ALREADY-RESTORED tree), so Undo returned to the rewound tree and the
+/// original workspace was unreachable. With the restore's captured PreRestore
+/// id plus the untruncated revision and requested keep_turns, the pending
+/// record gives the retry exactly the matching keys it needs to rebind the
+/// original target. No revision evidence or no restore → nothing to bind.
+fn persist_retry_binding_evidence(
+    store: &SessionStore,
+    session_id: &str,
+    keep_turns: u32,
+    restored: Option<&checkpoints::CheckpointMeta>,
+    current_revision: Option<&str>,
+) {
+    let (Some(checkpoint), Some(revision)) = (restored, current_revision) else {
+        return;
+    };
+    if let Err(error) =
+        store.record_pending_rewind_binding(session_id, keep_turns, &checkpoint.id, revision)
+    {
+        eprintln!(
+            "[checkpoints] 记录重试回退绑定失败（回滚点 {}）: {error:#}",
+            checkpoint.id
+        );
+    }
 }
 
 /// Finish deferred checkpoint ref cleanups off the async worker, after the
@@ -501,20 +546,29 @@ pub async fn rewind_to_turn(
     // Same-session busy gate: atomic slot reservation; the reservation is
     // held until orchestration ends (Drop auto-returns the slot on
     // uncommitted paths; any early error is released via RAII).
+    // Round-34 P1-1: the slot is reserved WITHOUT the root gate — the
+    // rewinding refusal, this rewind's own generation bump and the flag set
+    // happen atomically in `establish_execution_root_rewind` right below.
+    // The pre-fix order (gated reserve_turn → post-reservation generation
+    // re-read → flag set) handed the freshness gate the rewind's OWN bumped
+    // generation, so a quiet previewed rewind rejected itself even with no
+    // competing activity (including the fresh-root zero case) and every
+    // refresh repeated the failure.
     let reservation = pool
-        .reserve_turn(&session_id)
+        .reserve_turn_without_root_gate(&session_id)
         .map_err(|error| format!("预约会话 turn 失败（会话忙碌？）: {error:#}"))?;
-    // Root generation granted with this reservation (PR #1025 review P2):
-    // reserve_turn advances the per-root generation, so this value pins "the
-    // root state as of our reservation". A peer turn reserving on the same
-    // root after the user's diff preview was taken (and even one that started
-    // AND finished entirely inside the admission-wait window above, which the
-    // in-flight busy check below cannot see) advances it past the preview's
-    // value and the restore is refused before any file is touched.
-    let reservation_root_generation = pool.execution_root_generation(&execution);
-    // 执行根互斥：check-and-set 置位后同根会话的新 turn 预约（含 scheduled）
-    // 全部被拒；另一个回退已在飞时如实拒绝（胜者优先，败者不持 Guard）。
-    let _root_guard = pool.begin_execution_root_rewind(&execution)?;
+    // Round-34 P1-1: refuse / capture / bump / set in ONE critical section
+    // on the same cell lock reserve_turn uses. The returned pre-bump
+    // generation is the preview-freshness base: any same-root peer turn
+    // reserved after the user's diff preview was taken (and even one that
+    // started AND finished entirely inside the admission-wait window above,
+    // which the in-flight busy check below cannot see) advanced the
+    // generation before our lock, so it is inside the capture and mismatches
+    // the preview at the freshness gate before any file is touched; this
+    // rewind's own reservation is excluded from it, and a peer reserving
+    // after establishment is refused by the flag inside reserve_turn.
+    let (pre_reservation_root_generation, _root_guard) =
+        pool.establish_execution_root_rewind(&execution)?;
     // 跨会话忙碌门：恢复单位是执行根，同根其它会话在跑时回退会撤销它正在写的
     // 文件，如实拒绝并告知哪个会话在忙。全量枚举（含 scheduled）是阻塞 IO，
     // 移出 async worker。
@@ -622,18 +676,23 @@ pub async fn rewind_to_turn(
                 }
                 let plan = resolve_rewind_plan(entries.clone(), keep_turns, conversation_only)?;
 
-                // Preview freshness gate (PR #1025 review P2): a code restore
-                // may only apply over the workspace the user actually saw.
-                // Any same-root turn reserved after the confirmed preview
-                // (peer turn, scheduled run — even one that finished inside
-                // the admission-wait window) advances the root generation
-                // past the preview's value; refuse before touching files and
-                // let the caller re-confirm a fresh preview. conversation_only
-                // never restores code, so there is nothing to invalidate.
+                // Preview freshness gate (PR #1025 review P2; base capture
+                // fixed in round-34 P1-1): a code restore may only apply over
+                // the workspace the user actually saw. The comparison uses
+                // the PRE-reservation generation captured inside
+                // establish_execution_root_rewind's critical section — the
+                // rewind's own reservation is excluded (P1-1) — so any
+                // same-root turn reserved after the confirmed preview (peer
+                // turn, scheduled run — even one that finished inside the
+                // admission-wait window) mismatches; refuse before touching
+                // files and let the caller re-confirm a fresh preview.
+                // conversation_only never restores code, so there is nothing
+                // to invalidate.
                 if plan.checkpoint.is_some()
-                    && preview_root_generation.is_some_and(|preview_generation| {
-                        preview_generation != reservation_root_generation
-                    })
+                    && !rewind_preview_is_fresh(
+                        preview_root_generation,
+                        pre_reservation_root_generation,
+                    )
                 {
                     return Err(
                         "项目目录在预览之后发生了变化（例如其它会话写入了同一目录），为避免覆盖未预览到的改动已中止回退；请刷新预览后重新确认"
@@ -758,52 +817,89 @@ pub async fn rewind_to_turn(
                 let undo_disclosure_id = restored_checkpoint
                     .as_ref()
                     .map(|checkpoint| checkpoint.id.clone());
-                let (live_entries, workspace_matches_target) =
-                    tauri::async_runtime::spawn_blocking(move || {
-                        let live_entries = checkpoints::list_checkpoints(&ledger_retry_entries)
-                            .map_err(|error| match undo_disclosure_id.as_ref() {
-                                Some(checkpoint_id) => format!(
-                                    "代码已回退（原代码保存在回滚点 {checkpoint_id}），但读取检查点索引失败: {error:#}；对话未截断。请直接重试回退以完成截断"
-                                ),
-                                None => format!("读取回滚检查点列表失败: {error:#}"),
-                            })?;
-                        let matches = match (undo_commit.as_deref(), target_commit.as_deref()) {
-                            (Some(undo_commit), Some(target_commit)) => {
-                                checkpoints::checkpoint_trees_match(
-                                    &ledger_retry_entries,
-                                    undo_commit,
-                                    target_commit,
-                                )
-                            }
-                            _ => false,
-                        };
-                        Ok::<_, String>((live_entries, matches))
-                    })
-                    .await
-                    .map_err(|error| format!("读取回滚检查点列表任务失败: {error}"))??;
+                let reread_join = tauri::async_runtime::spawn_blocking(move || {
+                    let live_entries = checkpoints::list_checkpoints(&ledger_retry_entries)
+                        .map_err(|error| match undo_disclosure_id.as_ref() {
+                            Some(checkpoint_id) => format!(
+                                "代码已回退（原代码保存在回滚点 {checkpoint_id}），但读取检查点索引失败: {error:#}；对话未截断。请直接重试回退以完成截断"
+                            ),
+                            None => format!("读取回滚检查点列表失败: {error:#}"),
+                        })?;
+                    let matches = match (undo_commit.as_deref(), target_commit.as_deref()) {
+                        (Some(undo_commit), Some(target_commit)) => {
+                            checkpoints::checkpoint_trees_match(
+                                &ledger_retry_entries,
+                                undo_commit,
+                                target_commit,
+                            )
+                        }
+                        _ => false,
+                    };
+                    Ok::<_, String>((live_entries, matches))
+                })
+                .await
+                .map_err(|error| format!("读取回滚检查点列表任务失败: {error}"));
+                let (live_entries, workspace_matches_target) = match reread_join {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(error)) => {
+                        // Round-34 P2-5: the restore already rewrote the
+                        // workspace, so this failure must leave the retry
+                        // binding evidence — without it the retry binds its
+                        // own fresh PreRestore (the already-restored tree)
+                        // and Undo can no longer reach the original tree.
+                        let store_evidence = store_work.clone();
+                        let session_id_evidence = session_id_work.clone();
+                        persist_retry_binding_evidence(
+                            &store_evidence,
+                            &session_id_evidence,
+                            keep_turns,
+                            restored_checkpoint.as_ref(),
+                            current_revision.as_deref(),
+                        );
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                };
                 let store_truncate = store_work.clone();
                 let session_id_truncate = session_id_work.clone();
                 let default_pre_restore_id = restored_checkpoint
                     .as_ref()
                     .map(|checkpoint| checkpoint.id.clone());
-                let pre_restore_id = checkpoints::resolve_retry_pre_restore_id(
+                let pre_restore_id = match checkpoints::resolve_retry_pre_restore_id(
                     &prev_records,
                     keep_turns,
                     current_revision.as_deref(),
                     &live_entries,
                     default_pre_restore_id,
                     workspace_matches_target,
-                )
-                .map_err(|error| match &restored_checkpoint {
-                    // Code was already restored: disclose it and the fresh
-                    // PreRestore id (mirroring the truncate-failure wording)
-                    // instead of implying nothing irreversible happened.
-                    Some(checkpoint) => format!(
-                        "代码已回退（原代码保存在回滚点 {}），但重试回退绑定失败: {error:#}。请直接重试回退以完成截断；应用内没有单独恢复代码的入口",
-                        checkpoint.id
-                    ),
-                    None => format!("重试回退回滚点绑定失败，已中止截断: {error:#}"),
-                })?;
+                ) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        // Round-34 P2-5: same binding-evidence duty as the
+                        // reread failure above — the workspace is already
+                        // restored, so the retry must be able to rebind the
+                        // original rollback target.
+                        let store_evidence = store_work.clone();
+                        let session_id_evidence = session_id_work.clone();
+                        persist_retry_binding_evidence(
+                            &store_evidence,
+                            &session_id_evidence,
+                            keep_turns,
+                            restored_checkpoint.as_ref(),
+                            current_revision.as_deref(),
+                        );
+                        return Err(match &restored_checkpoint {
+                            // Code was already restored: disclose it and the fresh
+                            // PreRestore id (mirroring the truncate-failure wording)
+                            // instead of implying nothing irreversible happened.
+                            Some(checkpoint) => format!(
+                                "代码已回退（原代码保存在回滚点 {}），但重试回退绑定失败: {error:#}。请直接重试回退以完成截断；应用内没有单独恢复代码的入口",
+                                checkpoint.id
+                            ),
+                            None => format!("重试回退回滚点绑定失败，已中止截断: {error:#}"),
+                        });
+                    }
+                };
                 // The admission lock is already held (acquired before stale
                 // reconciliation and precheck), so truncation uses the locked
                 // variant with the guard passed in — no duplicate flock inside
@@ -1303,6 +1399,39 @@ mod tests {
         let plan = resolve_rewind_plan(entries, 1, true).expect("degraded plan");
         assert!(plan.degraded);
         assert!(plan.checkpoint.is_none());
+    }
+
+    /// Round-34 P1-1: the freshness gate must compare the confirmed preview
+    /// against the PRE-reservation root generation. The rewind's own turn
+    /// reservation advances the root generation (reserve_turn's bump), so
+    /// the former post-reservation re-read handed the gate the rewind's OWN
+    /// bumped value and made every quiet previewed rewind reject itself —
+    /// including the fresh-root zero case — with the rejection repeating on
+    /// every refresh. Scenarios pinned here: quiet success (the preview
+    /// matches the pre-reservation capture, including generation zero);
+    /// intervening same-root work (any post-preview reservation — even a
+    /// turn that already finished — mismatches and must refuse); successful
+    /// reconfirmation (a refreshed preview taken at the advanced generation
+    /// matches the next rewind's capture); and no credential (`None` —
+    /// older callers, conversation-only, unresolvable root) stays fresh.
+    #[test]
+    fn rewind_preview_freshness_excludes_the_rewind_own_reservation() {
+        // Quiet success on a fresh root: the preview read 0 before any
+        // reservation ever touched the root; the rewind's own bump to 1 must
+        // not participate in the comparison.
+        assert!(rewind_preview_is_fresh(Some(0), 0));
+        // Quiet success after prior activity: preview read 5, no peer since.
+        assert!(rewind_preview_is_fresh(Some(5), 5));
+        // Intervening work: a peer reserved after the preview (root advanced
+        // 5 → 6), even if that turn already finished — refuse.
+        assert!(!rewind_preview_is_fresh(Some(5), 6));
+        // Same shape at the zero boundary: preview 0, peer bumped to 1.
+        assert!(!rewind_preview_is_fresh(Some(0), 1));
+        // Successful reconfirmation: the refreshed preview reads the
+        // advanced generation and the next rewind's capture matches it.
+        assert!(rewind_preview_is_fresh(Some(6), 6));
+        // No credential: the check is skipped entirely.
+        assert!(rewind_preview_is_fresh(None, 7));
     }
 
     fn isolated_store(label: &str) -> (SessionStore, std::sync::MutexGuard<'static, ()>) {
@@ -2040,10 +2169,10 @@ mod tests {
             .find("crate::features::sessions::lock_rewind_admission(")
             .expect("rewind_to_turn must take the operation-level admission flock itself");
         let reserve = region
-            .find("reserve_turn(&session_id)")
-            .expect("the turn reservation must stay wired");
+            .find("reserve_turn_without_root_gate(&session_id)")
+            .expect("the turn slot reservation must stay wired (P1-1: the root gate moved into establish_execution_root_rewind)");
         let root_rewind = region
-            .find("begin_execution_root_rewind(&execution)")
+            .find("establish_execution_root_rewind(&execution)")
             .expect("the execution-root rewind flag must stay wired");
         let reconcile = region
             .find("rewound_turns_records_under_admission(&session_id_snapshot)")
@@ -2134,6 +2263,55 @@ mod tests {
         assert!(
             !region.contains("lock_rewound_turns_file("),
             "rewind_to_turn must use the 180s operation admission lock, not the 10s sidecar RMW lock"
+        );
+        // Round-34 P1-1: the freshness gate must compare the confirmed
+        // preview against the PRE-reservation generation captured inside
+        // establish_execution_root_rewind's critical section — the rewind's
+        // own reservation advances the root generation, so re-reading the
+        // generation AFTER that reservation (the pre-fix shape) made every
+        // quiet previewed rewind reject itself. The freshness decision must
+        // go through the shared pure helper, and the region must not
+        // re-read the generation after the reservation at all.
+        let freshness = region
+            .find("rewind_preview_is_fresh(")
+            .expect("the preview-freshness gate must stay wired");
+        assert!(
+            root_rewind < freshness,
+            "the freshness gate must run after establishment captured the pre-reservation base"
+        );
+        assert!(
+            !region.contains("execution_root_generation(&execution)"),
+            "rewind_to_turn must not re-read the root generation after its own reservation (P1-1: it must use the pre-reservation capture from establish_execution_root_rewind)"
+        );
+        // Round-34 P2-5: BOTH post-restore failure arms (the index reread and
+        // the retry-binding resolution) must persist the retry binding
+        // evidence. Without it, an attempt that restored the workspace and
+        // then failed there left no sidecar record — the restore's PreRestore
+        // (a snapshot of the ORIGINAL tree) stayed live but unbound, and the
+        // retry bound its own fresh PreRestore (the ALREADY-RESTORED tree),
+        // making Undo restore the rewound tree instead of the original.
+        assert_eq!(
+            region.matches("persist_retry_binding_evidence(").count(),
+            2,
+            "both post-restore failure arms must persist the retry binding evidence (P2-5)"
+        );
+        let evidence_first = region
+            .find("persist_retry_binding_evidence(")
+            .expect("the evidence persistence must be present");
+        assert!(
+            restore < evidence_first,
+            "the evidence persistence must sit in the post-restore failure path"
+        );
+        // The helper itself must route through the store's pending-binding
+        // writer (checked at file scope: the helper lives outside the
+        // rewind_to_turn region).
+        let helper_start = source
+            .find("fn persist_retry_binding_evidence(")
+            .expect("the shared evidence helper must exist");
+        let helper_region = &source[helper_start..helper_start + 1200];
+        assert!(
+            helper_region.contains("record_pending_rewind_binding("),
+            "the evidence must go through the store's pending-binding writer"
         );
     }
     /// limits-audit review P2 (undo direction): the undo orchestrator used to

@@ -5781,27 +5781,34 @@ fn count_user_turns_exact(messages: &serde_json::Value) -> Result<u32, CliError>
         .map_err(|error| CliError::failed(format!("code session transcript is malformed: {error}")))
 }
 
-/// Mirrors `resolve_rewind_plan`: "rewind to turn N" restores the first-created
-/// Turn snapshot of turn N+1. Degraded (conversation-only) rewinds are a GUI
-/// confirmation variant; the CLI always attempts the restore and errors when
-/// the snapshot is missing.
+/// Mirrors `resolve_rewind_plan`: "rewind to turn N" restores the Turn
+/// snapshot of turn N+1, selected through the SHARED
+/// `resolve_rewind_turn_snapshot` so the CLI cannot drift from the GUI.
+/// Degraded (conversation-only) rewinds are a GUI confirmation variant; the
+/// CLI always attempts the restore and errors when the snapshot is missing.
+/// Round-34 P1-2: multiple same-number Turn snapshots (an interrupted
+/// historical invalidation whose reconciliation could not establish
+/// ownership) refuse with `checkpoint_ambiguous` instead of first-wins
+/// selecting the first-created — potentially abandoned-branch — snapshot
+/// while the transcript kept the redone branch.
 fn resolve_rewind_plan(
     entries: &[checkpoints::CheckpointMeta],
     keep_turns: u32,
 ) -> Result<checkpoints::CheckpointMeta, CliError> {
     let target_turn = keep_turns + 1;
-    entries
-        .iter()
-        .find(|entry| {
-            entry.kind == checkpoints::CheckpointKind::Turn && entry.turn == Some(target_turn)
-        })
-        .cloned()
-        .ok_or_else(|| {
-            CliError::failed(format!(
-                "checkpoint_missing: no checkpoint for turn {target_turn} (evicted or capture \
-                 failed at the time); use a turn that still has a snapshot"
-            ))
-        })
+    match checkpoints::resolve_rewind_turn_snapshot(entries, keep_turns) {
+        checkpoints::RewindTurnSnapshot::Exact(checkpoint) => Ok(checkpoint),
+        checkpoints::RewindTurnSnapshot::Ambiguous => Err(CliError::failed(format!(
+            "checkpoint_ambiguous: turn {target_turn} has multiple candidate snapshots (an \
+             interrupted invalidation whose ownership cannot be established); refusing to \
+             restore an abandoned branch's workspace — retry the rewind once (it reconciles \
+             resolvable duplicates) or rewind the conversation only"
+        ))),
+        checkpoints::RewindTurnSnapshot::Missing => Err(CliError::failed(format!(
+            "checkpoint_missing: no checkpoint for turn {target_turn} (evicted or capture \
+             failed at the time); use a turn that still has a snapshot"
+        ))),
+    }
 }
 
 /// Newest matching prior rewind record's bound PreRestore id (if any): same
@@ -5821,6 +5828,38 @@ fn matching_prior_retry_bound_id<'a>(
             .then_some(prev.pre_restore_checkpoint_id.as_deref())
             .flatten()
     })
+}
+
+/// Round-34 P2-5: persist the retry binding evidence after a post-restore
+/// failure. A rewind that restored the workspace and then failed before the
+/// truncation's own record write (the post-restore index reread, or the
+/// retry-binding resolution) used to leave no sidecar record: the restore's
+/// PreRestore (a snapshot of the ORIGINAL tree) stayed live but unbound, and
+/// the retry bound its own fresh PreRestore (a snapshot of the
+/// ALREADY-RESTORED tree), so Undo returned to the rewound tree and the
+/// original workspace was unreachable. The pending record carries the
+/// captured PreRestore id plus the untruncated revision and requested
+/// keep_turns — exactly the keys the retry's binding resolvers match on.
+/// No revision evidence or no restore → nothing to bind.
+fn persist_retry_binding_evidence(
+    store: &SessionStore,
+    session: &str,
+    keep_turns: u32,
+    restored: Option<&checkpoints::CheckpointMeta>,
+    current_revision: Option<&str>,
+) {
+    let (Some(checkpoint), Some(revision)) = (restored, current_revision) else {
+        return;
+    };
+    if let Err(error) =
+        store.record_pending_rewind_binding(session, keep_turns, &checkpoint.id, revision)
+    {
+        note!(
+            "[pinvou-cli] recording the retry rollback-point binding failed (rollback point {}): \
+             {error:#}",
+            checkpoint.id
+        );
+    }
 }
 
 /// `code checkpoints rewind <session> <turn> --yes`: the headless mirror of
@@ -6003,32 +6042,59 @@ fn checkpoints_rewind(
         // the restore just committed (it stays a live ledger entry) — and
         // state plainly that files changed while the conversation did not,
         // instead of a bare read error that reads as "nothing happened".
-        let live_entries = checkpoints::list_checkpoints(&ledger).map_err(|error| {
-            CliError::failed(format!(
-                "code checkpoints rewind: code was restored (original code kept in rollback point \
-                 {}), but reading the checkpoint index failed: {error:#}; the conversation was \
-                 not truncated. Retry the rewind to complete the truncation",
-                undo.id
-            ))
-        })?;
-        let pre_restore_id = checkpoints::resolve_retry_pre_restore_id(
+        let live_entries = match checkpoints::list_checkpoints(&ledger) {
+            Ok(entries) => entries,
+            Err(error) => {
+                // Round-34 P2-5: the restore already rewrote the workspace, so
+                // this failure must leave the retry binding evidence — without
+                // it the retry binds its own fresh PreRestore (the
+                // already-restored tree) and Undo can no longer reach the
+                // original tree.
+                persist_retry_binding_evidence(
+                    &store,
+                    session,
+                    keep_turns,
+                    Some(&undo),
+                    current_revision.as_deref(),
+                );
+                return Err(CliError::failed(format!(
+                    "code checkpoints rewind: code was restored (original code kept in rollback \
+                     point {}), but reading the checkpoint index failed: {error:#}; the \
+                     conversation was not truncated. Retry the rewind to complete the truncation",
+                    undo.id
+                )));
+            }
+        };
+        let pre_restore_id = match checkpoints::resolve_retry_pre_restore_id(
             &prev_records,
             keep_turns,
             current_revision.as_deref(),
             &live_entries,
             Some(undo.id.clone()),
             workspace_matches_target,
-        )
-        .map_err(|error| {
-            // Code was already restored: disclose that and the fresh
-            // PreRestore id (mirroring the truncate-failure wording).
-            CliError::failed(format!(
-                "code checkpoints rewind: code was restored (original code kept in rollback point \
-                 {}), but retry rollback-point binding failed: {error:#}. Retry the rewind to \
-                 complete the truncation",
-                undo.id
-            ))
-        })?;
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                // Round-34 P2-5: same binding-evidence duty as the reread
+                // failure above — the workspace is already restored, so the
+                // retry must be able to rebind the original rollback target.
+                persist_retry_binding_evidence(
+                    &store,
+                    session,
+                    keep_turns,
+                    Some(&undo),
+                    current_revision.as_deref(),
+                );
+                // Code was already restored: disclose that and the fresh
+                // PreRestore id (mirroring the truncate-failure wording).
+                return Err(CliError::failed(format!(
+                    "code checkpoints rewind: code was restored (original code kept in rollback \
+                     point {}), but retry rollback-point binding failed: {error:#}. Retry the \
+                     rewind to complete the truncation",
+                    undo.id
+                )));
+            }
+        };
         let outcome = store
             .truncate_to_user_turn_locked(session, keep_turns, pre_restore_id, &admission)
             .map_err(|error| {
@@ -6368,6 +6434,65 @@ mod tests {
         );
     }
 
+    /// Round-34 P1-2: "rewind to turn N" must refuse when the ledger holds
+    /// MULTIPLE same-number Turn snapshots (an interrupted historical
+    /// invalidation). The pre-fix first-wins `find` silently selected the
+    /// first-created — abandoned-branch — snapshot while the transcript kept
+    /// the redone branch, restoring a workspace unrelated to the current
+    /// conversation. Missing stays the honest `checkpoint_missing` error.
+    #[test]
+    fn rewind_plan_refuses_an_ambiguous_duplicate_turn_snapshot() {
+        fn turn_meta(id: &str, turn: u32, created_at: i64) -> checkpoints::CheckpointMeta {
+            checkpoints::CheckpointMeta {
+                id: id.to_string(),
+                turn: Some(turn),
+                kind: checkpoints::CheckpointKind::Turn,
+                label: String::new(),
+                commit: format!("commit-{id}"),
+                created_at,
+            }
+        }
+        // Single entry: resolves to it (unchanged behavior).
+        let plan = resolve_rewind_plan(
+            &[
+                turn_meta("t1", 1, 10),
+                turn_meta("t2", 2, 20),
+                turn_meta("t3", 3, 30),
+            ],
+            2,
+        )
+        .expect("a single target-turn snapshot resolves");
+        assert_eq!(
+            plan.id, "t3",
+            "rewind to turn 2 restores the turn-3 snapshot"
+        );
+
+        // Missing: the stable honest error code.
+        let error = resolve_rewind_plan(&[turn_meta("t1", 1, 10)], 1)
+            .expect_err("a turn without a snapshot must be refused");
+        assert!(error.to_string().contains("checkpoint_missing"), "{error}");
+
+        // Two same-number Turn entries for the target turn: refuse.
+        let error = resolve_rewind_plan(
+            &[
+                turn_meta("t1", 1, 10),
+                turn_meta("t2-old", 2, 20),
+                turn_meta("t2-new", 2, 30),
+            ],
+            1,
+        )
+        .expect_err(
+            "duplicate same-number snapshots must refuse (first-wins would restore the \
+             abandoned branch)",
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("checkpoint_ambiguous"),
+            "the refusal must carry the stable error code: {message}"
+        );
+        assert_eq!(error.exit_code(), ExitCode::Failed);
+    }
+
     #[test]
     fn undo_failure_classification_is_independent_of_the_store_message_text() {
         // The condition_broken branch is selected by the re-derived undo
@@ -6640,8 +6765,8 @@ max_context_size = 1000
             .find("lock_root_for_mutation(")
             .expect("the per-root mutation guard must stay wired");
         let reconcile = region
-            .find("store.rewound_turns_records_under_admission(session)")
-            .expect("stale turn snapshot reconciliation must use the locked reader");
+            .find(".rewound_turns_records_under_admission(session)")
+            .expect("stale turn snapshot reconciliation must use the locked reader (round-34: the needle matches the call across its rustfmt line break — the receiver sits on its own line, so the previous `store.`-prefixed literal never appears contiguously)");
         let reconcile_call = region
             .find("reconcile_stale_turn_checkpoints_deferred(")
             .expect("the shared stale-turn reconciler must stay wired");
@@ -6715,6 +6840,36 @@ max_context_size = 1000
         assert!(
             region.contains("but retry rollback-point binding failed"),
             "a post-restore retry-binding failure must disclose that the code was already restored (mirroring the truncate-failure wording)"
+        );
+        // Round-34 P2-5: BOTH post-restore failure arms (the index reread and
+        // the retry-binding resolution) must persist the retry binding
+        // evidence. Without it, an attempt that restored the workspace and
+        // then failed there left no sidecar record — the restore's PreRestore
+        // (a snapshot of the ORIGINAL tree) stayed live but unbound, and the
+        // retry bound its own fresh PreRestore (the ALREADY-RESTORED tree),
+        // making Undo restore the rewound tree instead of the original.
+        assert_eq!(
+            region.matches("persist_retry_binding_evidence(").count(),
+            2,
+            "both post-restore failure arms must persist the retry binding evidence (P2-5)"
+        );
+        let evidence_first = region
+            .find("persist_retry_binding_evidence(")
+            .expect("the evidence persistence must be present");
+        assert!(
+            restore < evidence_first,
+            "the evidence persistence must sit in the post-restore failure path"
+        );
+        // The helper itself must route through the store's pending-binding
+        // writer (checked at file scope: the helper lives outside the
+        // checkpoints_rewind region).
+        let helper_start = source
+            .find("fn persist_retry_binding_evidence(")
+            .expect("the shared evidence helper must exist");
+        let helper_region = &source[helper_start..helper_start + 1400];
+        assert!(
+            helper_region.contains("record_pending_rewind_binding("),
+            "the evidence must go through the store's pending-binding writer"
         );
         assert!(
             !region.contains("checkpoints::restore_checkpoint("),

@@ -2042,6 +2042,40 @@ pub(crate) struct ExecutionRootRewindCell {
     pub(crate) generation: u64,
 }
 
+/// Round-34 P1-1 (PR #1025 review): establish the rewind exclusion and
+/// capture the preview-freshness base in ONE critical section on the same
+/// cell lock `reserve_turn` check-and-bumps against — refuse when another
+/// rewind/rollback already holds the root, capture the PRE-bump generation,
+/// advance it for this rewind's own root-touching reservation, then set the
+/// rewinding flag. Returning the pre-bump value lets the rewind orchestrator
+/// compare the confirmed preview against a base that EXCLUDES its own
+/// reservation: the pre-fix shape (gated `reserve_turn`, then re-read the
+/// generation, then set the flag) compared the preview against the rewind's
+/// OWN bumped value, so a quiet previewed rewind rejected itself even with
+/// no competing activity — including a fresh root whose generation is zero —
+/// and every refresh repeated the failure. Peer evidence stays intact: any
+/// peer reservation granted before establishment (even a turn that already
+/// finished) is necessarily inside the capture, and one granted after sees
+/// the rewinding flag and is refused in `reserve_turn`.
+fn establish_execution_root_rewind_on_cell(
+    cell: &Arc<SyncMutex<ExecutionRootRewindCell>>,
+) -> Result<(u64, ExecutionRootRewindGuard), String> {
+    let mut guard = cell.lock();
+    if guard.rewinding {
+        return Err("该会话绑定的项目目录正在回退/回滚，请稍后再试".to_string());
+    }
+    let generation = guard.generation;
+    guard.generation = guard.generation.wrapping_add(1);
+    guard.rewinding = true;
+    drop(guard);
+    Ok((
+        generation,
+        ExecutionRootRewindGuard {
+            flag: Arc::clone(cell),
+        },
+    ))
+}
+
 // `IdleReaperGuard` (on Drop it cancels first, then aborts — a double
 // safeguard for stopping the sweep) and the sweep loop converge into
 // `core::reaper`, sharing one implementation with the ACP side.
@@ -4308,6 +4342,22 @@ impl EnginePool {
         if let Some(cell) = _flag_guard.as_deref_mut() {
             cell.generation = cell.generation.wrapping_add(1);
         }
+        self.reserve_turn_without_root_gate(session_id)
+    }
+
+    /// Turn-slot reservation without the execution-root gate (round-34
+    /// P1-1): `reserve_turn` delegates here after its rewinding check and
+    /// generation bump; the rewind orchestrator calls this variant directly
+    /// because `establish_execution_root_rewind` already performed the
+    /// rewinding refusal, this rewind's own generation bump, and the flag
+    /// set atomically on the same cell lock — going through the gated path
+    /// would re-check the flag the rewind itself just set (self-refuse) and
+    /// bump again, and a post-reservation generation read would hand the
+    /// freshness gate the rewind's own bumped value (the P1-1 self-rejection).
+    pub(crate) fn reserve_turn_without_root_gate(
+        &self,
+        session_id: &str,
+    ) -> Result<TurnReservation> {
         let mut reservation = self
             .marketplace_uninstall
             .reserve(&self.turn_lifecycles.for_session(session_id))?;
@@ -4371,6 +4421,20 @@ impl EnginePool {
         guard.rewinding = true;
         drop(guard);
         Ok(ExecutionRootRewindGuard { flag })
+    }
+
+    /// Establish the execution-root rewind critical section and capture the
+    /// preview-freshness base in one atomic step (round-34 P1-1): see
+    /// [`establish_execution_root_rewind_on_cell`] for the critical-section
+    /// contract. Canonical-root deduplication matches
+    /// `execution_root_generation` / `begin_execution_root_rewind`; callers
+    /// reserve the turn slot via `reserve_turn_without_root_gate` (the
+    /// gated `reserve_turn` would self-refuse on the flag this call sets).
+    pub(crate) fn establish_execution_root_rewind(
+        &self,
+        execution_root: &std::path::Path,
+    ) -> Result<(u64, ExecutionRootRewindGuard), String> {
+        establish_execution_root_rewind_on_cell(&self.execution_root_rewind_flag(execution_root))
     }
 
     /// Whether this session has a scheduled turn in flight (in the
@@ -13304,5 +13368,74 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Round-34 P1-1 (PR #1025 review): rewind establishment must be ONE
+    /// atomic cell-lock critical section that refuses a concurrent rewind,
+    /// captures the PRE-bump generation as the preview-freshness base,
+    /// advances the generation for the rewind's own root-touching
+    /// reservation, and sets the rewinding exclusion. The pre-fix shape
+    /// (gated reserve_turn → post-reservation generation re-read → flag
+    /// set) handed the rewind its OWN bumped value as the comparison base,
+    /// so every quiet previewed rewind rejected itself at the freshness
+    /// gate — including a fresh root whose generation is zero — and every
+    /// refresh repeated the failure.
+    #[test]
+    fn rewind_establishment_captures_pre_bump_generation_and_excludes_own_reservation() {
+        use super::*;
+        // Quiet rewind on a fresh root: generation zero is a valid preview
+        // credential, so the capture must be the pre-bump 0 even though the
+        // rewind's own reservation advances the cell to 1.
+        let cell = Arc::new(SyncMutex::new(ExecutionRootRewindCell::default()));
+        let (captured, guard) =
+            establish_execution_root_rewind_on_cell(&cell).expect("quiet establish must succeed");
+        assert_eq!(
+            captured, 0,
+            "the rewind's own reservation must not reject itself (P1-1: the \
+             freshness base is the pre-bump generation, including zero)"
+        );
+        assert!(
+            cell.lock().rewinding,
+            "establishment must hold the rewinding exclusion"
+        );
+        assert_eq!(
+            cell.lock().generation,
+            1,
+            "the rewind's own reservation still advances the generation so \
+             previews taken before it are invalidated"
+        );
+        drop(guard);
+        assert!(
+            !cell.lock().rewinding,
+            "the guard's Drop must release the exclusion"
+        );
+
+        // Intervening same-root work: a peer reservation granted between the
+        // preview (read 6) and establishment is necessarily inside the
+        // capture — the stale preview mismatches and the command refuses,
+        // while the rewind's own bump never masquerades as peer evidence.
+        let cell = Arc::new(SyncMutex::new(ExecutionRootRewindCell::default()));
+        cell.lock().generation = 6;
+        let (captured, _guard) = establish_execution_root_rewind_on_cell(&cell)
+            .expect("establish after peer work must succeed");
+        assert_eq!(
+            captured, 6,
+            "the capture is the pre-bump generation, which contains the peer bump"
+        );
+        assert_ne!(
+            captured,
+            cell.lock().generation,
+            "the captured base must exclude the rewind's own bump"
+        );
+
+        // Concurrent rewind: the loser is refused while the winner holds the
+        // exclusion (no second rewind may enter the same root).
+        let cell = Arc::new(SyncMutex::new(ExecutionRootRewindCell::default()));
+        let _winner =
+            establish_execution_root_rewind_on_cell(&cell).expect("the winner must establish");
+        assert!(
+            establish_execution_root_rewind_on_cell(&cell).is_err(),
+            "a second rewind on the same root must be refused while one is in flight"
+        );
     }
 }

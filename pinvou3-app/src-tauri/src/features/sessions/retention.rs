@@ -354,6 +354,73 @@ impl SessionStore {
         Ok(plain >= MAX_SESSIONS_PER_KIND)
     }
 
+    /// Round-34 P2-6 (PR #1025 review): whether un-archiving `id` is safe
+    /// against the retention cap. The restored record re-enters the counted
+    /// population carrying its archived-era activity age — restoring is not a
+    /// transcript write, so nothing refreshes its `updated_at` — and at the
+    /// cap that makes it the OLDEST counted record: the next store-open boot
+    /// sweep (every CLI command opens one) or the next desktop reconciliation
+    /// deletes the conversation the user just asked to restore before it is
+    /// ever read. Safe when the counted population stays within the cap after
+    /// the restore, or when the restored record is not the oldest counted
+    /// record (the sweep then resolves the capacity on some other record,
+    /// never the one the user just restored). Unsafe or undecidable → callers
+    /// must decline the restore and keep the archive (the durable protection).
+    ///
+    /// Caller contract: `id` is still hidden (the gate runs BEFORE
+    /// `set_hidden(id, false)`), so `id` itself is not part of the counted
+    /// population below.
+    pub fn restore_from_archive_is_safe(&self, id: &str) -> Result<bool> {
+        let (pinned, hidden) = match (
+            self.durable_pinned_sessions(),
+            self.durable_hidden_sessions(),
+        ) {
+            (Some(pinned), Some(hidden)) => (pinned, hidden),
+            // Unknown exemption sets: the sweep itself refuses to evict, but
+            // the RESTORE decision must fail closed too — declining keeps the
+            // archive, which is never the destructive direction.
+            _ => return Ok(false),
+        };
+        let sessions = self
+            .list_sessions_cached()
+            .context("list sessions for the restore-capacity gate")?;
+        let Some(restored) = sessions.iter().find(|metadata| metadata.id == id) else {
+            // Listing blind spot (round-33 MAJOR-7): a record the cache cannot
+            // see must not be waved through.
+            return Ok(false);
+        };
+        let mut counted = 0usize;
+        let mut counted_oldest: Option<chrono::DateTime<chrono::Utc>> = None;
+        for metadata in sessions.iter() {
+            // Same population the sweep counts (mirrors
+            // `plain_chat_budget_full`): pins and archives are exempt, and
+            // scheduled/aux/headless records live outside this budget.
+            if pinned.contains(&metadata.id)
+                || hidden.contains(&metadata.id)
+                || super::validators::is_sched_session_id(&metadata.id)
+                || super::validators::is_aux_session_id(&metadata.id)
+                || metadata.id.starts_with(HEADLESS_SESSION_PREFIX)
+            {
+                continue;
+            }
+            counted += 1;
+            counted_oldest = Some(match counted_oldest {
+                Some(oldest) => oldest.min(metadata.updated_at),
+                None => metadata.updated_at,
+            });
+        }
+        if counted + 1 <= MAX_SESSIONS_PER_KIND {
+            return Ok(true);
+        }
+        // Over the cap after the restore: the sweep evicts the oldest counted
+        // record. Ties count against the restore (a tied age could sort either
+        // way, and the conservative arm keeps the archive).
+        match counted_oldest {
+            Some(oldest) => Ok(restored.updated_at > oldest),
+            None => Ok(false),
+        }
+    }
+
     /// Returns the sweep outcome, the ids the destructive pass committed (in
     /// eviction order), and the first reconciliation error — the ids are
     /// published INDEPENDENTLY of the error (PR #1025 review P2): a sweep that

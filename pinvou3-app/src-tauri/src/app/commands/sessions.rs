@@ -175,34 +175,15 @@ fn emit_other_retention_removals(app: &AppHandle, evicted_ids: &[String], mutate
     }
 }
 
-/// Mirror the CLI's half-landed archive fallback: `set_hidden` clears the
-/// durable pin BEFORE persisting the hidden flag, so a hidden-persist failure
-/// can still leave the pin removal committed. When the durable registry is
-/// readable and no longer holds the id, reconcile retention on fresh metadata
-/// before returning the original error; a surviving or unreadable pin stays
-/// fail-closed (no reconciliation without a verified removal). Returns whether
-/// the reconciliation evicted the session's record, plus every OTHER id the
-/// sweep committed (same notification duty as the success path).
-async fn reconcile_half_landed_archive_removal(
-    store: SessionStore,
-    id: String,
-) -> (bool, Vec<String>) {
-    tauri::async_runtime::spawn_blocking(move || {
-        let Some(pins) = store.durable_pinned_sessions() else {
-            return (false, Vec::new());
-        };
-        if pins.contains(&id) {
-            return (false, Vec::new());
-        }
-        let evicted_ids = store.reconcile_retention_with_fresh_metadata(
-            "archive (pin cleared, hidden persist failed)",
-        );
-        let removed = store.durable_session_record_is_absent(&id);
-        (removed, evicted_ids)
-    })
-    .await
-    .unwrap_or((false, Vec::new()))
-}
+/// Round-34 P1-3: the half-landed archive fallback was removed together with
+/// the ordering bug it compensated for. `set_hidden` now persists the hidden
+/// protection BEFORE clearing the pin, so a hidden-persist failure leaves the
+/// durable pin untouched: the session keeps its retention exemption, no
+/// reconciliation may run, and the refusal is a clean retryable error. The
+/// only remaining half-landed shape is "hidden on disk, still pinned on
+/// disk" (a failed pin clear), which the success path's durable pin
+/// verification below reports without ever reconciling — both exemptions
+/// hold there too.
 
 fn title_contains_attachment_marker(title: &str) -> bool {
     title.starts_with("📎 ") || title.contains("\n\n📎 ")
@@ -1695,6 +1676,15 @@ pub async fn set_session_pinned(
     // open (PR #1025 review P2).
     emit_other_retention_removals(&app, &evicted_ids, &id);
     let action = if pinned { "pinned" } else { "unpinned" };
+    // Round-34 P2-7: when the sweep committed the MUTATED session's own
+    // removal, `session:list_changed` alone leaves the UI consumers that key
+    // on `session:deleted` (the Code lane's selection cleanup, the deleted
+    // conversation's open view) holding a stale selection — an unpin of the
+    // active oldest Code chat evicts exactly that chat. Publish the exact
+    // delete payload before the list refresh lands.
+    if retention_evicted {
+        emit_session_deleted_event(&app, &id);
+    }
     emit_session_visibility_event(&app, "session:list_changed", &id, action, retention_evicted);
     Ok(SessionVisibilityOutcome {
         id,
@@ -1721,35 +1711,47 @@ pub async fn set_session_archived(
     store.load(&id).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("set_session_archived({id}): {e:#}"))
     })?;
+    // Round-34 P2-6 (restore direction only): un-archiving re-enters the
+    // counted population with the record's archived-era age; at the cap the
+    // restored record IS the oldest counted record and the next retention
+    // reconciliation (this command's successor saves, or a CLI store-open
+    // boot sweep) would delete the conversation the user just asked to
+    // restore. Gate BEFORE the hidden state changes: decline and keep the
+    // archive (the durable protection) when the sweep's victim would be the
+    // restored record itself.
+    if !archived {
+        match store.restore_from_archive_is_safe(&id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "set_session_archived({id}): 从归档恢复会使计数历史超出保留上限，且该记录是其中最老的一条，下一次对账将删除即将恢复的会话；已保持归档状态，请先清理容量（删除或归档其它会话）后再恢复"
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "set_session_archived({id}): 恢复容量检查失败，已拒绝恢复（归档保持不变）: {error:#}"
+                ));
+            }
+        }
+    }
     let set_result = store.set_hidden(&id, archived).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("set_session_archived({id}): {e:#}"))
     });
     if let Err(error) = set_result {
-        if archived {
-            let (removed, evicted_ids) =
-                reconcile_half_landed_archive_removal(store.inner().clone(), id.clone()).await;
-            emit_other_retention_removals(&app, &evicted_ids, &id);
-            if removed {
-                // Retention evicted the record: emit `session:deleted` with the exact
-                // `delete_session` payload so the frontend removes it instead of
-                // rolling the archived entry back into `state.sessions`.
-                emit_session_deleted_event(&app, &id);
-                return Err(format!(
-                    "set_session_archived({id}): hidden-sessions sidecar did not persist the change \
-                     and retention removed the session (root cause: {error}); the record no longer \
-                     exists, so there is nothing to retry"
-                ));
-            }
-        }
+        // Round-34 P1-3: a failed archive is a clean retryable refusal —
+        // `set_hidden` persists the hidden protection BEFORE clearing the
+        // pin, so this failure leaves the durable pin (the retention
+        // exemption) untouched and no reconciliation may run here.
         return Err(error);
     }
     let mut retention_evicted = false;
     if archived {
         // Mirror CLI durable pin verification after `Ok` from `set_hidden`:
-        // `set_hidden` is two durable writes (pin clear then hidden flag); a
-        // silently failed pin clear leaves the session hidden yet pinned on
-        // disk. Never claim archive success over an unverified/surviving pin.
-        // Fixed strings carry no storage paths (fold count pin stays at 2).
+        // `set_hidden` is two durable writes (hidden flag first, then the
+        // pin clear — P1-3); a silently failed pin clear leaves the session
+        // hidden yet pinned on disk. Never claim archive success over an
+        // unverified/surviving pin. Fixed strings carry no storage paths
+        // (fold count pin stays at 2).
         match store.durable_pinned_sessions() {
             Some(pins) if !pins.contains(&id) => {}
             Some(_) => {
@@ -1772,6 +1774,14 @@ pub async fn set_session_archived(
         emit_other_retention_removals(&app, &evicted_ids, &id);
     }
     let action = if archived { "archived" } else { "restored" };
+    // Round-34 P2-7: when the sweep committed the MUTATED session's own
+    // removal, `session:list_changed` alone leaves the UI consumers that key
+    // on `session:deleted` (the Code lane's selection cleanup, the deleted
+    // conversation's open view) holding a stale selection — publish the exact
+    // delete payload here, mirroring the half-landed error path below.
+    if retention_evicted {
+        emit_session_deleted_event(&app, &id);
+    }
     emit_session_visibility_event(&app, "session:list_changed", &id, action, retention_evicted);
     Ok(SessionVisibilityOutcome {
         id,
@@ -2018,8 +2028,13 @@ fn web_session_mutations_fold_storage_prefixes() {
 
 /// Source pin for the GUI unpin/archive retention parity: both commands must
 /// take the immediate fresh-metadata reconciliation when the exemption clears,
-/// report `retention_evicted`, emit it on the list-changed event, and the
-/// archive error path must mirror the CLI's half-landed fallback.
+/// report `retention_evicted`, emit it on the list-changed event, publish
+/// `session:deleted` for the mutated session when the sweep commits its own
+/// removal (P2-7: list_changed alone leaves the Code lane's selection stale),
+/// and — round-34 P1-3 — the archive error path must be a clean retryable
+/// refusal (the pre-P1-3 half-landed fallback reconciled away a session whose
+/// exemptions had all been cleared; persist-protection-first removed the
+/// shape, so the fallback must stay gone).
 #[cfg(test)]
 #[test]
 fn visibility_commands_reconcile_report_eviction_and_archive_fallback() {
@@ -2061,6 +2076,16 @@ fn visibility_commands_reconcile_report_eviction_and_archive_fallback() {
         reconcile_pin < emit_pin,
         "GUI unpin must reconcile before emitting the list-changed event"
     );
+    // Round-34 P2-7: a committed eviction of the MUTATED session must publish
+    // `session:deleted` (the Code lane's selection cleanup keys on it),
+    // between the reconciliation and the list refresh.
+    let pinned_deleted = pinned
+        .find("if retention_evicted {\n        emit_session_deleted_event(&app, &id);\n    }")
+        .expect("unpin must emit session:deleted when the sweep evicts the mutated session");
+    assert!(
+        reconcile_pin < pinned_deleted && pinned_deleted < emit_pin,
+        "the unpin's own session:deleted must fire after reconciliation and before the list-changed event"
+    );
 
     let archived = body_of(
         "pub async fn set_session_archived(",
@@ -2069,28 +2094,50 @@ fn visibility_commands_reconcile_report_eviction_and_archive_fallback() {
     let set_hidden = archived
         .find("store.set_hidden(&id, archived)")
         .expect("archive must persist hidden state");
-    let fallback = archived
-        .find("reconcile_half_landed_archive_removal(")
-        .expect("archive error path must reconcile a committed pin removal");
+    // Round-34 P1-3: the half-landed fallback must STAY GONE — a failed
+    // archive is a clean retryable refusal (protection before unpin), and no
+    // reconciliation may run on the error path.
+    assert!(
+        !archived.contains("reconcile_half_landed_archive_removal("),
+        "the half-landed archive fallback must stay removed (P1-3: a failed archive keeps the \
+         durable pin and must not reconcile)"
+    );
+    assert!(
+        archived.contains(
+            "set_hidden(&id, archived) persists the hidden protection BEFORE clearing the"
+        ) || archived.contains("P1-3: a failed archive is a clean retryable refusal"),
+        "the error path must document the clean-refusal contract"
+    );
+    // Round-34 P2-6: the restore direction must gate on the restore-capacity
+    // check BEFORE the hidden state changes — declining keeps the archive
+    // (the durable protection) instead of letting the next sweep delete the
+    // conversation the user just asked to restore.
+    let restore_gate = archived
+        .find("store.restore_from_archive_is_safe(&id)")
+        .expect("the restore direction must gate on the restore-capacity check");
+    assert!(
+        restore_gate < set_hidden,
+        "the restore-capacity gate must run before the hidden state changes (P2-6)"
+    );
     let reconcile_archive = archived
         .find("reconcile_session_visibility_retention(")
         .expect("archive success path must reconcile retention immediately");
     assert!(
-        set_hidden < fallback && fallback < reconcile_archive,
-        "archive success/fallback arms must stay wired around set_hidden"
+        set_hidden < reconcile_archive,
+        "the archive success path must reconcile after set_hidden lands"
     );
     assert!(
-        archived.contains("hidden-sessions sidecar did not persist the change")
-            && archived.contains("retention removed the session")
-            && archived.contains("retention_evicted"),
-        "archive must report the eviction outcome and failed-archive eviction truthfully"
+        archived.contains("retention_evicted"),
+        "archive must report the eviction outcome truthfully"
     );
+    // Round-34 P2-7: the archive's own committed eviction must publish
+    // `session:deleted` (mirroring the unpin path) before the list refresh.
     let deleted_emit = archived
-        .find("emit_session_deleted_event(&app, &id)")
-        .expect("confirmed half-landed eviction must emit session:deleted before returning Err");
+        .rfind("if retention_evicted {\n        emit_session_deleted_event(&app, &id);\n    }")
+        .expect("archive must emit session:deleted when the sweep evicts the mutated session");
     assert!(
-        fallback < deleted_emit,
-        "session:deleted must fire after fallback confirms eviction and before the Err return"
+        reconcile_archive < deleted_emit,
+        "the archived session's own session:deleted must fire after reconciliation"
     );
     assert!(
         archived.contains("store.durable_pinned_sessions()")
