@@ -495,8 +495,14 @@ def main():
             if type(row["passed"]) is not bool:
                 raise ValueError(f"{path}:{number}: receipt row passed must be a boolean")
             checks = row["checks"]
-            if not isinstance(checks, dict) or not all(type(value) is bool for value in checks.values()):
-                raise ValueError(f"{path}:{number}: receipt row checks must be an object of booleans")
+            # 空 checks 对象此前随 all() 的空值真值空过、按通过轮计账：
+            # 聚合用 checks 的 completed 键喂维度分母，空对象属损坏输出
+            # 而非干净通过。community 读取端对同一形状已要求非空且含
+            # completed；此处补齐非空拒绝（round-r12 评审 P3），错误信息
+            # 保持同一信息族（原有断言按子串匹配继续命中）。
+            if not isinstance(checks, dict) or not checks or not all(type(value) is bool for value in checks.values()):
+                raise ValueError(f"{path}:{number}: receipt row checks must be an "
+                                 "object of booleans and non-empty")
             if key in keys:
                 raise ValueError(f"duplicate receipt: {key}")
             keys.add(key)

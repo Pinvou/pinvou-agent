@@ -364,6 +364,31 @@ class EvalSummarizerReaderTests(unittest.TestCase):
             self.assertIn("receipt row repetition must be a non-negative "
                           "integer (got -1)", result.stderr)
 
+    def test_empty_checks_object_is_named_instead_of_passing_vacuously(self):
+        # checks = {} passed the boolean-object check vacuously (all() over
+        # no values) and summarized as a passing row, while the community
+        # reader requires a non-empty checks object carrying the essential
+        # completed check. An empty checks object is corrupt output, not a
+        # clean pass: name it at the read site like every other malformed
+        # row shape.
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_run(directory, [self._receipt_row(checks={})])
+            result = self._run_summarizer(directory)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("results.jsonl:1:", str(result.stderr))
+            self.assertIn("receipt row checks must be an object of booleans "
+                          "and non-empty", str(result.stderr))
+
+    def test_nonempty_checks_object_still_sums_and_completes(self):
+        # Guard for the shape the vacuous pass used to launder: a row with
+        # a real checks object still summarizes.
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_run(directory, [self._receipt_row()])
+            result = self._run_summarizer(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = json.loads(result.stdout)
+            self.assertEqual(summary[0]["passed_families"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
