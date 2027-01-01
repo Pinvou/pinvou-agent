@@ -1230,10 +1230,14 @@ const MANAGED_UPSTREAM_SETTLEMENT_GRACE_MS = 5_000;
 // plain count only bounds how many responses fit: long client-supplied string
 // ids make each rejection individually valid while one synchronous stretch of
 // them crosses the budget). Before enqueueing a response that would not fit,
-// the pass waits for the queued backlog to fall under one pipe high-water-mark
-// first. That makes delivery deterministic for any peer that makes drain
-// progress, however slow: the backlog never approaches the cap between
-// batches. Only a peer that stops draining entirely (no progress for
+// the pass waits for the queued backlog to leave room for that specific
+// serialized reply and rechecks before enqueueing. Waiting for the drain
+// floor (one pipe high-water mark) alone would not suffice: a backlog under
+// the floor can still leave less room than a near-cap reply needs, and one
+// event-loop yield can finish before an active write callback frees anything.
+// That makes delivery deterministic for any peer that makes drain progress,
+// however slow: the backlog never approaches the cap between batches. Only a
+// peer that stops draining entirely (no progress for
 // SHUTDOWN_REJECTION_DRAIN_QUIET_MS) is given up on: the pass abandons the
 // unvisited queued work without responding and the wrapper fails loudly with
 // exit 1 instead of hanging or silently dropping rejections for a live peer.
@@ -2696,19 +2700,19 @@ function gracefulShutdown(
       queuedIdsAtShutdownStart.add(queuedRequest.id);
       queuedRequest.rejected = true;
     }
-    const awaitRejectionDrainProgress = async () => {
+    const awaitRejectionDrainProgress = async (targetQueuedBytes) => {
       // Re-enter the event loop so the protocol write chain can drain the
       // batch before the next one.
       await new Promise((resolve) => setImmediate(resolve));
-      // Keep yielding while the peer drains the backlog towards the floor,
-      // no matter how slowly, as long as it keeps making progress. If the
-      // backlog freezes for a full quiet window the peer has stopped
-      // reading: continuing would trip the backlog cap and fail every
-      // response instead of just the abandoned tail, so give up on the
+      // Keep yielding while the backlog has not yet left the caller's
+      // required space, no matter how slowly, as long as it keeps making
+      // progress. If the backlog freezes for a full quiet window the peer
+      // has stopped reading: continuing would trip the backlog cap and fail
+      // every response instead of just the abandoned tail, so give up on the
       // remaining queued work and let the bounded exit report it.
       let lastQueuedBytes = protocolOutput.queuedBytes;
       let lastProgressAt = performance.now();
-      while (protocolOutput.queuedBytes > SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES) {
+      while (protocolOutput.queuedBytes > targetQueuedBytes) {
         await new Promise((resolve) => setImmediate(resolve));
         const nowQueuedBytes = protocolOutput.queuedBytes;
         const now = performance.now();
@@ -2735,13 +2739,25 @@ function gracefulShutdown(
         // valid responses (long client-supplied string ids) cross the budget
         // before the first yield and record a permanent queue failure that
         // would lose the rest of the batch on a peer that keeps draining.
-        // After the drain the backlog sits under the floor, so a response
-        // larger than almost the whole budget remains the queue's own
-        // oversized-item condition instead of a pacing decision.
+        // The wait targets the space THIS reply needs, not just the drain
+        // floor: a backlog under the floor can still leave less room than a
+        // near-cap reply requires, and one event-loop yield can finish
+        // before an active write callback frees anything, so waiting for the
+        // floor alone could still enqueue into a queue without room for this
+        // specific reply. Replies larger than the whole budget can never fit
+        // and remain the queue's own oversized-item condition instead of a
+        // pacing decision.
         const nextResponseBytes = serializedRejectionLineBytes(queuedRequest.id);
-        if (protocolOutput.queuedBytes + nextResponseBytes > protocolOutput.maxPendingBytes) {
-          const drained = await awaitRejectionDrainProgress();
-          if (!drained) {
+        if (nextResponseBytes <= protocolOutput.maxPendingBytes) {
+          const spaceForNextResponse = protocolOutput.maxPendingBytes - nextResponseBytes;
+          const drained = protocolOutput.queuedBytes <= spaceForNextResponse
+            || await awaitRejectionDrainProgress(spaceForNextResponse);
+          // Recheck before enqueueing: the bounded wait must have left room
+          // for this specific reply. If it did not, the peer has effectively
+          // stopped making progress, so give up instead of tripping the cap
+          // and permanently failing every remaining response.
+          if (!drained
+            || protocolOutput.queuedBytes + nextResponseBytes > protocolOutput.maxPendingBytes) {
             drainGiveUp = {
               count: queuedManagedProxyRequests.size - rejectedQueuedRequests,
             };
@@ -2755,7 +2771,7 @@ function gracefulShutdown(
       visitedQueuedIds.push(queuedRequest.id);
       rejectedQueuedRequests += 1;
       if (rejectedQueuedRequests % SHUTDOWN_REJECTION_YIELD_INTERVAL === 0) {
-        const drained = await awaitRejectionDrainProgress();
+        const drained = await awaitRejectionDrainProgress(SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES);
         if (!drained) {
           drainGiveUp = {
             count: queuedManagedProxyRequests.size - rejectedQueuedRequests,

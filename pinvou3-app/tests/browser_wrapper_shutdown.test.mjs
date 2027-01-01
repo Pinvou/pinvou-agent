@@ -2065,6 +2065,190 @@ test('long-id rejection batch stays under the pending byte budget on a draining 
   }
 });
 
+test('mixed-size rejection batch delivers every reply once when an active write delays the drain yield', async () => {
+  // Pacing against the remaining byte budget before waiting is not enough on
+  // its own: the budget check runs before the wait, and the bounded drain only
+  // pulls the queued backlog under one pipe high-water mark. That floor does
+  // not guarantee room for the *next* reply: a near-cap reply fits an empty
+  // queue yet exceeds the space left below the floor, and one event-loop
+  // yield can finish before an active write callback frees anything (queued
+  // bytes only move when a queued write becomes active, and an active write
+  // larger than the pipe cannot flush within one yield because the draining
+  // peer paces its reads). The pass must therefore wait for the space the
+  // specific serialized reply needs and recheck before enqueueing; otherwise
+  // the unconditional enqueue trips the queue's permanent-failure condition
+  // and silently loses the rest of the batch on a peer that keeps draining.
+  const QUEUE_CAP_BYTES = 1024 * 1024;
+  // Mirrors the wrapper's serializedRejectionLineBytes for the same payload
+  // shape and key order, so every size below is the exact on-wire byte count.
+  const rejectionLineBytes = (id) => Buffer.byteLength(JSON.stringify(
+    { jsonrpc: '2.0', id, error: { code: -32000, message: SHUTTING_DOWN_ERROR } },
+  )) + 1;
+  const padId = (prefix, targetBytes) => {
+    assert.ok(
+      rejectionLineBytes(prefix) < targetBytes,
+      `${prefix} base rejection line must be smaller than its ${targetBytes}-byte target`,
+    );
+    const id = `${prefix}${'p'.repeat(targetBytes - rejectionLineBytes(prefix))}`;
+    assert.equal(
+      rejectionLineBytes(id),
+      targetBytes,
+      `${prefix} rejection line must serialize to exactly ${targetBytes} bytes`,
+    );
+    return id;
+  };
+  // First reply: becomes the queue's ACTIVE write. Its callback cannot
+  // complete within one event-loop yield: a 64KB pipe cannot absorb it, and
+  // the slow peer reads at most 16KB per 5ms tick.
+  const wideId = padId('wide-0001', 100_000);
+  // Second reply: sits QUEUED (~50KB) behind the active write, frozen in the
+  // byte counter until the active write completes.
+  const midId = padId('mid-0001', 50_000);
+  // Third reply: fits an empty queue but not the queue while the mid reply is
+  // still queued. This is the reply a floor-targeted drain loses.
+  const hugeId = padId('huge-0001', 1_048_000);
+  const tailIds = ['tail-0001', 'tail-0002'];
+  const expectedIds = [wideId, midId, hugeId, ...tailIds];
+  const batch = [wideId, midId, hugeId, ...tailIds].map((id) => ({
+    jsonrpc: '2.0',
+    id,
+    method: 'tools/call',
+    params: { name: 'click', arguments: { uid: `mixed-${id.slice(0, 9)}` } },
+  }));
+  // Size-model preconditions for the race this test pins: the huge reply fits
+  // the cap only in an empty queue, and the queued mid reply pushes the
+  // pre-check over the cap while the huge reply still fits individually.
+  assert.ok(
+    rejectionLineBytes(hugeId) <= QUEUE_CAP_BYTES,
+    'the huge reply must fit an empty queue individually',
+  );
+  assert.ok(
+    rejectionLineBytes(midId) + rejectionLineBytes(hugeId) > QUEUE_CAP_BYTES,
+    'the queued mid reply plus the huge reply must exceed the cap before any drain',
+  );
+  assert.ok(
+    rejectionLineBytes(midId) > QUEUE_CAP_BYTES - rejectionLineBytes(hugeId),
+    'the mid reply alone must occupy more than the space the huge reply leaves below the cap',
+  );
+
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+  let slowPeer = null;
+  let bodyError = null;
+
+  try {
+    wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+    await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'mixed-size-drain-test', version: '0' },
+    });
+    wrapper.notify('notifications/initialized');
+    const warmUp = await wrapper.requestOnce('warmup-pages', 'tools/call', {
+      name: 'list_pages',
+      arguments: {},
+    });
+    assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
+
+    host.state.deferBeginOperation = true;
+    wrapper.request('mixed-blocker', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'mixed-blocker' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `active click did not block in begin_agent_operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    wrapper.sendBatch(batch);
+    await wrapper.requestOnce('mixed-sentinel', 'tools/list', {});
+
+    slowPeer = startSlowPeerReader(wrapper);
+
+    triggerUpstreamExit(fixture, 7);
+    await waitUntil(
+      () => wrapper.stderrText().includes('"phase":"queued-work-rejected"'),
+      () => `shutdown pass never finished rejecting queued work; stderr: ${wrapper.stderrText().slice(-1000)}`,
+      30_000,
+    );
+    host.releaseDeferredBegins();
+
+    const outcome = await wrapper.waitForClose(30_000);
+    assert.equal(
+      outcome.code,
+      7,
+      `a draining peer must keep exit code 7 for a mixed-size batch; stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+    );
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(wrapper.stderrText(), /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i);
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /queued backlog limit|protocol stdout failed|stopped draining during shutdown rejection pass/,
+      'individually valid mixed-size rejections must never trip the byte budget while the peer keeps draining',
+    );
+
+    // Let the slow peer finish receiving whatever the wrapper flushed before
+    // exit, then parse its byte stream exactly once per expected id.
+    await waitUntil(
+      () => slowPeer.chunks.length > 0 && wrapper.closeInfo() !== null,
+      'slow peer produced no bytes',
+      5_000,
+    );
+    await Promise.race([slowPeer.closed, sleep(2_000)]);
+    slowPeer.stop();
+
+    const deliveredText = Buffer.concat(slowPeer.chunks.map((chunk) => Buffer.from(chunk))).toString('utf8');
+    const deliveredLines = deliveredText.split('\n');
+    const trailingPartial = deliveredLines.pop();
+    assert.equal(
+      trailingPartial,
+      '',
+      `slow peer received a partial trailing line (${trailingPartial?.length} bytes): the final flush must deliver whole lines`,
+    );
+    const deliveredIds = new Map();
+    for (const line of deliveredLines) {
+      if (!line) continue;
+      const message = JSON.parse(line);
+      if (typeof message?.id === 'string' && expectedIds.includes(message.id)) {
+        deliveredIds.set(message.id, (deliveredIds.get(message.id) ?? 0) + 1);
+        assert.deepEqual(
+          message.error,
+          { code: -32000, message: SHUTTING_DOWN_ERROR },
+          `rejection for ${message.id.slice(0, 24)}... must carry the shutdown error`,
+        );
+      }
+    }
+    assert.equal(
+      deliveredIds.size,
+      expectedIds.length,
+      `every mixed-size request id must receive its rejection; got ${deliveredIds.size}/${expectedIds.length}`,
+    );
+    for (const [id, count] of deliveredIds) {
+      assert.equal(count, 1, `id ${id.slice(0, 24)}... must be delivered exactly once`);
+    }
+
+    const passStartedLines = wrapper.stderrText().split(/\r?\n/).filter((line) =>
+      line.includes('"phase":"shutdown-pass-started"')
+    );
+    assert.equal(
+      passStartedLines.length,
+      1,
+      `mixed-size drain shutdown must run exactly one pass; got ${passStartedLines.length}`,
+    );
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    await safeCleanup(() => {
+      slowPeer?.stop();
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
+  }
+});
+
 test('duplicate queued ids are answered exactly once or abandoned zero times', async () => {
   // Part 1: upstream-exit (non-cancel) flavor — two queued lines sharing one
   // id must receive exactly one shutdown rejection in total.
