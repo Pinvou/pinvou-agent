@@ -2692,6 +2692,10 @@ mod tests {
                 "settings_read_quarantined",
             ),
             (
+                SettingsRefusal::SettingsReadSourceReplaced,
+                "settings_read_source_replaced",
+            ),
+            (
                 SettingsRefusal::DuplicateModelIdentity,
                 "duplicate_identity",
             ),

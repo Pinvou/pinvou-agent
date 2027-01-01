@@ -66,7 +66,9 @@ pub enum SettingsRefusal {
     /// move-aside/inode-promotion primitive (`quarantine_secret_file`: the
     /// destination copy is created owner-only and the source is unlinked
     /// only after re-verifying it still holds the copied bytes) and THIS
-    /// save gets [`SettingsRefusal::SettingsReadQuarantined`] instead.
+    /// save gets [`SettingsRefusal::SettingsReadQuarantined`] instead — or
+    /// [`SettingsRefusal::SettingsReadSourceReplaced`] when the live file
+    /// was replaced by a concurrent writer inside the divergence window.
     SettingsReadDegraded,
     /// The settings file could not be parsed and THIS load's quarantine
     /// already moved it aside, so the whole-document overwrite was refused.
@@ -80,6 +82,19 @@ pub enum SettingsRefusal {
     /// [`SettingsRefusal::RecordRemovedDuringEdit`] (the stock rebuilt
     /// `default` row is re-synthesized and editable).
     SettingsReadQuarantined,
+    /// The settings file could not be parsed and THIS load's quarantine did
+    /// NOT displace it because a concurrent writer had already replaced the
+    /// live file with DIFFERENT bytes (an editor or sync client won the
+    /// quarantine's divergence window). Distinct from
+    /// [`SettingsRefusal::SettingsReadDegraded`] and
+    /// [`SettingsRefusal::SettingsReadQuarantined`] because the remediation
+    /// differs again (round-38 review P2): the live file may be VALID now,
+    /// and the preserved quarantine copy holds only the older unparseable
+    /// bytes — the generic degraded code's localized copy says "fix or
+    /// remove settings.json", and following it here would discard the user's
+    /// real settings — so the copy must send the user to reload and inspect
+    /// the current file before deciding on any repair.
+    SettingsReadSourceReplaced,
     /// A record with the same canonical identity already exists.
     DuplicateModelIdentity,
     /// The previous credential could not be read from the credential store
@@ -183,6 +198,7 @@ impl SettingsRefusal {
         match self {
             Self::SettingsReadDegraded => "settings_read_degraded",
             Self::SettingsReadQuarantined => "settings_read_quarantined",
+            Self::SettingsReadSourceReplaced => "settings_read_source_replaced",
             Self::DuplicateModelIdentity => "duplicate_identity",
             Self::CredentialReadFailed => "credential_read_failed",
             Self::KeyringUnreachable => "keyring_unreachable",
@@ -201,7 +217,8 @@ impl SettingsRefusal {
 /// A failed settings transaction: `message` is byte-identical to the string
 /// the unclassified entry points return (CLI and logs keep printing it),
 /// `refusal` names the wrapper's own classification when present: the read-gate
-/// codes (`SettingsReadDegraded` / `SettingsReadQuarantined`), plaintext
+/// codes (`SettingsReadDegraded` / `SettingsReadQuarantined` /
+/// `SettingsReadSourceReplaced`), plaintext
 /// migration failure codes (by `CredentialErrorKind` through
 /// `From<CredentialErrorKind>`: keyring-unreachable, store-unavailable, or
 /// write-failed), settings lock acquisition failure, `save_unlocked` commit
@@ -1937,10 +1954,33 @@ pub(crate) fn degraded_save_refusal(quarantined: &QuarantineDisposition) -> Stri
             target.display()
         ),
         QuarantineDisposition::SourceReplaced(target) => format!(
-            "settings read degraded: settings.json could not be parsed; a quarantine copy of the observed bytes is preserved at {}, but the file was not displaced and different live bytes now answer at settings.json — this read was not authoritative, so the save was refused (the next load parses whatever is live now)",
+            "settings read degraded: settings.json could not be parsed; a quarantine copy of the observed bytes is preserved at {}, but the file was not displaced and different live bytes now answer at settings.json — this read was not authoritative, so the save was refused; reload the app and inspect the current settings.json before deciding on any repair (it may already be valid: removing it would discard those live bytes, and the preserved copy holds only the older unparseable ones; the next load parses whatever is live now)",
             target.display()
         ),
         QuarantineDisposition::None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
+    }
+}
+
+/// The refusal CODE the degraded-read gate attaches per quarantine
+/// disposition. The arms carry different codes because their remediations
+/// differ and the localized copy must match the one each arm actually needs
+/// (round-38 review P2): the displaced arm promises that a fresh-write retry
+/// applies ([`SettingsRefusal::SettingsReadQuarantined`]); the
+/// replaced-source arm may face a VALID replacement file, so it carries its
+/// own [`SettingsRefusal::SettingsReadSourceReplaced`] — the generic
+/// [`SettingsRefusal::SettingsReadDegraded`] code's localized copy says
+/// "fix or remove settings.json", and following it on a replaced source
+/// would discard the user's valid new settings; the still-live unreadable
+/// arm and the no-quarantine arm keep the generic degraded code (the same
+/// unreadable file really is still in the way, or no preserved copy exists
+/// to account for).
+pub(crate) fn degraded_save_refusal_code(quarantined: &QuarantineDisposition) -> SettingsRefusal {
+    match quarantined {
+        QuarantineDisposition::Displaced(_) => SettingsRefusal::SettingsReadQuarantined,
+        QuarantineDisposition::SourceReplaced(_) => SettingsRefusal::SettingsReadSourceReplaced,
+        QuarantineDisposition::SourceStillLive(_) | QuarantineDisposition::None => {
+            SettingsRefusal::SettingsReadDegraded
+        }
     }
 }
 
@@ -2888,18 +2928,18 @@ impl UserPrefs {
             // for a foreign-owned file) keeps the same unreadable file live at
             // the path — every retry re-reads it, so the refusal must give
             // repair instructions instead of promising that a retry applies.
-            // The two arms carry DIFFERENT refusal codes so the localized copy
-            // can match the remediation each arm actually needs. The wire
-            // sentence must NOT promise "retry and it will apply": an
-            // edit-intent retry is refused again (the rebuilt table no longer
-            // holds the edited record) — the round-1014 review fixed the UI
-            // copy but this CLI/log-facing sentence kept the overpromise.
+            // The arms carry DIFFERENT refusal codes so the localized copy can
+            // match the remediation each arm actually needs; round-38 review
+            // P2 splits the replaced-source arm out of the generic degraded
+            // code, whose localized fix-or-remove copy would talk a user into
+            // discarding a valid replacement file. The wire sentence must NOT
+            // promise "retry and it will apply": an edit-intent retry is
+            // refused again (the rebuilt table no longer holds the edited
+            // record) — the round-1014 review fixed the UI copy but this
+            // CLI/log-facing sentence kept the overpromise.
             return Err(TransactionError {
                 message: degraded_save_refusal(&quarantined),
-                refusal: Some(match quarantined {
-                    QuarantineDisposition::Displaced(_) => SettingsRefusal::SettingsReadQuarantined,
-                    _ => SettingsRefusal::SettingsReadDegraded,
-                }),
+                refusal: Some(degraded_save_refusal_code(&quarantined)),
                 secondary_refusal: None,
             });
         }
@@ -6233,9 +6273,6 @@ mod tests {
             );
 
             // A live path holding DIFFERENT bytes (a concurrent writer won
-            // the race) is still not displaced: the refusal keeps the
-            // repair shape instead of promising a retry.
-            // A live path holding DIFFERENT bytes (a concurrent writer won
             // the divergence window) is still not displaced — but it is not
             // the same unreadable file either, so it reports its own shape
             // and never claims a repair or a retry promise.
@@ -6252,8 +6289,47 @@ mod tests {
                 "the replaced-source refusal must never promise a retry applies: {diverged_refusal}"
             );
             assert!(
-                !diverged_refusal.contains("repair"),
-                "the replaced-source refusal must not claim the same unreadable file blocks every retry"
+                !diverged_refusal.contains("blocking every retry")
+                    && !diverged_refusal.contains("fix or remove"),
+                "the replaced-source refusal must not claim the same unreadable file blocks \
+                 every retry and must not inherit the generic fix-or-remove advice: \
+                 {diverged_refusal}"
+            );
+            // Round-38 review P2: the fresh live bytes may be a VALID
+            // replacement (an editor or sync client wrote real settings), so
+            // the replaced-source arm must carry its OWN refusal code — the
+            // generic degraded code's localized copy tells the user to fix or
+            // remove settings.json, and following it would discard the valid
+            // new settings (the preserved copy holds only the older malformed
+            // bytes). The wire sentence must send the user to reload and
+            // inspect the CURRENT file before deciding on any repair instead.
+            assert_eq!(
+                degraded_save_refusal_code(&diverged),
+                SettingsRefusal::SettingsReadSourceReplaced,
+                "a replaced source must not ride the generic degraded code whose localized \
+                 copy says fix-or-remove: {diverged:?}"
+            );
+            assert_eq!(
+                degraded_save_refusal_code(&diverged).as_str(),
+                "settings_read_source_replaced",
+                "the replaced-source wire spelling must be its own token"
+            );
+            assert!(
+                diverged_refusal.contains("reload") && diverged_refusal.contains("different"),
+                "the replaced-source sentence must tell the user to reload and check the \
+                 current file before deciding on repairs: {diverged_refusal}"
+            );
+            assert_ne!(
+                degraded_save_refusal_code(&QuarantineDisposition::None),
+                SettingsRefusal::SettingsReadSourceReplaced,
+                "the no-quarantine arm keeps the generic degraded code"
+            );
+            assert_ne!(
+                degraded_save_refusal_code(&QuarantineDisposition::SourceStillLive(
+                    std::path::PathBuf::new()
+                )),
+                SettingsRefusal::SettingsReadSourceReplaced,
+                "the still-live unreadable arm keeps the generic degraded code"
             );
 
             // And the none-arm keeps the generic fix-or-remove copy.

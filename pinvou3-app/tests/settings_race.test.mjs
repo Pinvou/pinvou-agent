@@ -897,7 +897,14 @@ const settingsCopy = {
   addedCountReloadFailed: (n, reason) => 'reloadfailed-' + n + ':' + reason,
   modelsListRefreshDegraded: 'list-degraded',
   saveModelUnknownError: 'save-unknown',
-  modelSaveRefusals: { duplicate_identity: '该身份已存在' },
+  modelSaveRefusals: {
+    duplicate_identity: '该身份已存在',
+    // Round-38 review P2: the replaced-source refusal rides its OWN code, and
+    // the batch join must render THAT copy — never the generic degraded
+    // fix-or-remove advice carried next to it in the stub.
+    settings_read_source_replaced: '文件已被替换',
+    settings_read_degraded: '请修复或移除',
+  },
 };
 const normalizeSaveError = new Function(${JSON.stringify(normalizeSaveErrorSrc)} + '; return normalizeSaveError;')();
 const saveBatchRowsSrc = ${JSON.stringify(rowsSrc)};
@@ -936,13 +943,19 @@ function runBatch(mode) {
         // localized copy twice. This pins the localize-then-dedupe order.
         if (payload.model === 'delta') throw new Error('[refusal:duplicate_identity] identity occupied by another record at this endpoint');
       }
+      if (mode === 'failSourceReplaced' && payload.model === 'beta') {
+        // Round-38 review P2: the replaced-source quarantine arm in the exact
+        // command-layer wire shape (prefix + its own token + the English
+        // sentence). The batch join must localize THIS code to its own copy.
+        throw new Error('save_model: [refusal:settings_read_source_replaced] settings read degraded: settings.json could not be parsed; different live bytes now answer at settings.json');
+      }
       if (mode === 'failNull' && payload.model === 'beta') {
         throw null; // a bridge rejection carrying no error object at all
       }
       return { refresh: 'deferred' };
     },
     buildEndpointModelPayload: (row) => ({ id: row.id, model: row.model, base_url: row.base_url, preset: row.preset }),
-    batchReloadAvailable: !['failBeta', 'failBetaAndGamma', 'failNull', 'allOk'].includes(mode),
+    batchReloadAvailable: !['failBeta', 'failBetaAndGamma', 'failNull', 'allOk', 'failSourceReplaced'].includes(mode),
     bridge: {
       models: {
         reloadSavedModels: async () => {
@@ -1005,6 +1018,7 @@ function runBatch(mode) {
 this.result = {
   partial: runBatch('failBeta'),
   dual: runBatch('failBetaAndGamma'),
+  sourceReplaced: runBatch('failSourceReplaced'),
   nullRejection: runBatch('failNull'),
   allOk: runBatch('allOk'),
   reloadOnlyFailure: runBatch('reloadOnlyFailure'),
@@ -1047,6 +1061,21 @@ this.result = {
     'EVERY distinct refusal reason must be surfaced ONCE: a classified one localized and the token stripped, and two same-code refusals with different raw details collapse into one localized entry (localize-then-dedupe; raw-dedupe-first would print the copy twice)',
   );
   assert.equal(dual.pickerCloses, 0, 'the picker stays open with two refusals too');
+  // Round-38 review P2: a replaced-source refusal (its OWN wire code) in the
+  // batch must localize to its own reload-and-check copy — never to the
+  // generic degraded fix-or-remove advice — and must not abort the batch.
+  const sourceReplaced = await result.sourceReplaced;
+  assert.deepEqual(
+    [...sourceReplaced.saves],
+    ['alpha', 'beta', 'gamma', 'delta'],
+    'the replaced-source refusal must not abort the batch either',
+  );
+  assert.equal(
+    sourceReplaced.addResults[0].text,
+    'partial-3:文件已被替换',
+    'the batch join must render the replaced-source copy for its own token, never the generic fix-or-remove degraded copy',
+  );
+  assert.equal(sourceReplaced.pickerCloses, 0, 'the picker stays open on the replaced-source partial path');
   // Round-6 review (updated in round-11): a null rejection has no usable
   // message, so it falls back to the localized generic reason instead of
   // rendering "null"/"undefined"/"[object Object]" — and must not throw
@@ -2114,6 +2143,43 @@ this.result = {
   assert.equal(result.bodyFallbackEmpty, 'refresh-degraded', 'the body twin accepts a context-specific fallback for empty rejections');
   assert.equal(result.bodyFallbackClassified, '已存在副本', 'a classified refusal outranks the body fallback');
   assert.equal(result.bodyFallbackRaw, 'raw detail', 'raw detail still renders (prefix-stripped) ahead of the fallback');
+});
+
+test('a replaced-source refusal renders its own reload-and-check copy — never the generic fix-or-remove degraded advice (round-38 P2)', () => {
+  // The replaced-source quarantine arm (SourceReplaced) carries its own wire
+  // code `settings_read_source_replaced` (round-38 review P2): the live file
+  // may be a VALID replacement written by an editor or sync client while the
+  // preserved quarantine copy holds only the older malformed bytes, so the
+  // localized copy must send the user to reload and check the CURRENT file
+  // before deciding on repairs. Riding the generic degraded code instead
+  // would render its "fix or remove settings.json" advice and talk the user
+  // into discarding the valid new settings. This pins the REAL shipped
+  // dictionaries (all three languages) against a hand-written token in the
+  // exact wire shape the command layer emits.
+  const raw = 'save_model: [refusal:settings_read_source_replaced] settings read degraded: settings.json could not be parsed; a quarantine copy of the observed bytes is preserved at /x/settings.json.corrupt-1, but the file was not displaced and different live bytes now answer at settings.json';
+  const anchors = {
+    en: { repair: 'Fix or remove', reload: 'reload the app', keep: 'Do not remove' },
+    zh: { repair: '修复或移除', reload: '重启应用', keep: '删除或覆盖' },
+    ja: { repair: '修復または削除', reload: 'アプリを再起動', keep: '削除したり上書きしたりしない' },
+  };
+  for (const lang of ['en', 'zh', 'ja']) {
+    const ui = dict[lang].uiSettingsDetail;
+    const copy = ui.modelSaveRefusals.settings_read_source_replaced;
+    assert.ok(typeof copy === 'string' && copy.length > 40, `${lang}: the replaced-source refusal must carry its own localized copy`);
+    assert.equal(
+      saveFailureText(ui, raw),
+      copy,
+      `${lang}: the banner twin must classify the replaced-source token to its own copy`,
+    );
+    assert.equal(
+      saveFailureBody(ui, raw),
+      copy,
+      `${lang}: the batch reason twin must classify the replaced-source token to its own copy`,
+    );
+    assert.ok(!copy.includes(anchors[lang].repair), `${lang}: the replaced-source copy must never inherit the generic fix-or-remove advice`);
+    assert.ok(copy.includes(anchors[lang].reload), `${lang}: the replaced-source copy must tell the user to reload and check the current file first`);
+    assert.ok(copy.includes(anchors[lang].keep), `${lang}: the replaced-source copy must warn against removing/overwriting the current file`);
+  }
 });
 
 test('save refusal helpers: consecutive leading tokens compose BOTH localized recovery steps (round-33 P2)', () => {
