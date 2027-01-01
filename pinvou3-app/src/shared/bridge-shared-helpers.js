@@ -5402,10 +5402,23 @@
   // record, nothing here rewrites stored paths). Parent-directory segments
   // ("..") are NOT resolved: they change which file a path names and belong
   // to the fail-closed unknown-geometry bucket.
+  //
+  // 2027-01-01 review P2 (round 42): repeated separators are the same kind
+  // of spelling noise — "sub//notes.md" names the same workspace file as
+  // "sub/notes.md", but the verbatim tail comparison against the watcher's
+  // absolute report kept the extra separator and the draft stayed stranded
+  // under the doubled key while the tracker swapped the entry. Empty
+  // segments are therefore dropped here too, so both sides are compared in
+  // the collapsed-separator domain. A leading empty segment is kept as the
+  // absolute marker (dropping it would reclassify an absolute path as
+  // relative and break the direction gate below), and "." plus empty
+  // segments are stripped even for dot-free paths so "sub//notes.md" and
+  // "sub/notes.md" collapse identically.
   function stripCurrentDirSegments(p) {
     const parts = p.split("/");
-    if (!parts.includes(".")) return p;
-    return parts.filter(function (part) { return part !== "."; }).join("/");
+    const hadRootSlash = parts.length > 0 && parts[0] === "";
+    const kept = parts.filter(function (part) { return part !== "." && part !== ""; });
+    return (hadRootSlash ? "/" : "") + kept.join("/");
   }
 
   function sameResolvedWorkspaceFile(fromPath, toPath, sid) {

@@ -302,6 +302,68 @@ test('round-36 finding 2: dot stripping must not move a draft across different d
   cache.discardMarkdownDraft('./sub/notes.md', SESSION);
 });
 
+// ── Round-42 finding: the repeated-separator relative form ──────────────────
+// The tracker can hold "sub//notes.md" (a tool arg spelled with a doubled
+// interior separator). It names the SAME workspace file as "sub/notes.md",
+// but the tail comparison against the watcher's absolute report kept the
+// extra separator, so the rekey never fired: the tracker swapped the entry
+// to the absolute path while the draft stayed under the doubled key —
+// reopening by the absolute path (verbatim cache contract) found nothing and
+// showed the disk version, stranding the failed-save draft.
+
+test('round-42: web trackArtifact rekeys the repeated-separator form of the same file', () => {
+  const cache = freshCache();
+  const state = {
+    activeSessionId: SESSION,
+    artifacts: [{ path: 'sub//notes.md', basename: 'notes.md' }],
+  };
+  const sameFile = `${WORKSPACE_ROOT}/sub/notes.md`;
+  const { run, rekeyCalls } = loadWebTrackArtifact(state, cache);
+  cache.rememberMarkdownDraft('sub//notes.md', SUB_DRAFT, BASELINE, { id: 7 }, SESSION);
+
+  run(sameFile); // the watcher reports the same file by its absolute path
+
+  assert.ok(
+    rekeyCalls.some(([from, to]) => from === 'sub//notes.md' && to === sameFile),
+    'the repeated-separator relative form of the SAME file must move the draft key',
+  );
+  assert.equal(
+    cache.peekRestorableMarkdownDraft(sameFile, BASELINE),
+    SUB_DRAFT,
+    'reopening by the absolute path must find the draft (same disk contents)',
+  );
+  cache.discardMarkdownDraft(sameFile);
+});
+
+test('round-42: separator collapsing must not move a draft across different directories', () => {
+  const cache = freshCache();
+  const state = {
+    activeSessionId: SESSION,
+    artifacts: [{ path: 'sub//notes.md', basename: 'notes.md' }],
+  };
+  const otherDir = `${WORKSPACE_ROOT}/other/notes.md`;
+  const { run, rekeyCalls } = loadWebTrackArtifact(state, cache);
+  cache.rememberMarkdownDraft('sub//notes.md', SUB_DRAFT, BASELINE, { id: 7 }, SESSION);
+
+  run(otherDir); // a same-named file in a DIFFERENT directory
+
+  assert.ok(
+    !rekeyCalls.some(([from, to]) => from === 'sub//notes.md' && to === otherDir),
+    'the doubled-separator form must not match a different directory’s file',
+  );
+  assert.equal(
+    cache.peekRestorableMarkdownDraft(otherDir, BASELINE),
+    undefined,
+    'the other file must not adopt the draft',
+  );
+  assert.equal(
+    cache.peekRestorableMarkdownDraft('sub//notes.md', BASELINE, SESSION),
+    SUB_DRAFT,
+    'the draft stays rescuable under its own key',
+  );
+  cache.discardMarkdownDraft('sub//notes.md', SESSION);
+});
+
 // ── Site 3: desktop artifact-tracker trackArtifact (same root cause) ────────
 
 function loadTauriTracker(state, cache) {
