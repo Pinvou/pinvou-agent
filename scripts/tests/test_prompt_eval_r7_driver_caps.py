@@ -1007,3 +1007,136 @@ class SuitePostSpendContainedRowPins(unittest.TestCase):
                 self.assertIn("file_correct", row["checks"],
                               "the honest artifact row keeps its scenario "
                               "grader keys")
+
+
+class CommunityPostSpendContainedRowPins(unittest.TestCase):
+    """P2-3 (r13 seal, community half): the community driver's grade
+    containment only spanned cases.grade; the stdout/stderr log writes, the
+    response write and the artifacts-{turn}.json snapshot sat OUTSIDE it,
+    so one OSError in that window escaped run() with NO receipt row and
+    resume re-sent the paid turn. The containment try now spans the whole
+    post-spend window (grade + artifact snapshot + response + logs) with
+    the SAME contained-row shape, and the receipt append itself stays
+    outside it.
+
+    Cross-lane contract (lane R2's audit floor; quoted verbatim): a
+    contained receipt row is one whose `checks` dict CONTAINS the key
+    `grade_contained` (value False) alongside `completed: False` and
+    `turn_trace_available` (bool); it may lack every scenario-specific
+    grader key. The audit floors such rows to {completed,
+    turn_trace_available} and skips scenario recompute."""
+
+    def _faulted_community_run(self, root, calls):
+        args = community_args(root, cases="consult", repetitions=1)
+
+        def counting_model(argv, **kwargs):
+            calls.append(argv)
+            return SimpleNamespace(stdout=json.dumps(scripted_report()),
+                                   stderr="", returncode=0)
+
+        real_write = community_driver.legacy.write
+
+        def faulting_write(path, text):
+            if Path(path).name == "artifacts-0.json":
+                raise OSError("injected artifacts-0.json write fault")
+            return real_write(path, text)
+
+        with community_runtime(community_driver) as _proxy, \
+                patch.object(community_driver.sandbox, "command",
+                             return_value=[str(root / "synthetic-binary")]), \
+                patch.object(sandbox_module, "bounded_run",
+                             side_effect=counting_model, create=True), \
+                patch.object(community_driver.legacy, "write", faulting_write), \
+                contextlib.redirect_stderr(io.StringIO()):
+            community_driver.run(args)
+        return args
+
+    def test_artifacts_write_fault_lands_contained_row_without_repay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls = []
+            args = self._faulted_community_run(root, calls)
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual(len(rows), 2,
+                             "both paired trials must land receipt rows "
+                             "(RED pre-fix: OSError escaped and no row was "
+                             "appended)")
+            self.assertEqual({row["variant"] for row in rows},
+                             {"baseline", "candidate"})
+            self.assertEqual(len(calls), 2,
+                             "each trial is paid exactly once in this run")
+            for row in rows:
+                checks = row["checks"]
+                # Cross-lane contract (lane R2's audit floor; quoted
+                # verbatim): a contained receipt row is one whose `checks`
+                # dict CONTAINS the key `grade_contained` (value False)
+                # alongside `completed: False` and `turn_trace_available`
+                # (bool); it may lack every scenario-specific grader key.
+                # The audit floors such rows to {completed,
+                # turn_trace_available} and skips scenario recompute.
+                self.assertIs(checks.get("grade_contained"), False)
+                self.assertIs(checks.get("completed"), False)
+                self.assertIs(checks.get("turn_trace_available"), False)
+                self.assertNotIn("no_tools", checks,
+                                 "the contained row must not fabricate "
+                                 "scenario verdicts")
+                self.assertIs(row["passed"], False)
+            for trial in (args.output / "trials").iterdir():
+                self.assertTrue((trial / "response-0.json").exists(),
+                                "the paid turn's response evidence must "
+                                "survive (saved before the fault)")
+
+    def test_resume_after_contained_row_skips_the_paid_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls = []
+            args = self._faulted_community_run(root, calls)
+            self.assertEqual(len(calls), 2)
+            resume_calls = []
+
+            def counting_resume(argv, **kwargs):
+                resume_calls.append(argv)
+                return SimpleNamespace(stdout=json.dumps(scripted_report()),
+                                       stderr="", returncode=0)
+
+            with community_runtime(community_driver), \
+                    patch.object(community_driver.sandbox, "command",
+                                 return_value=[str(root / "synthetic-binary")]), \
+                    patch.object(sandbox_module, "bounded_run",
+                                 side_effect=counting_resume, create=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                community_driver.run(args)
+            self.assertEqual(resume_calls, [],
+                             "resume must skip the contained turns (no "
+                             "second model call; RED pre-fix: the missing "
+                             "rows re-sent both paid turns)")
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual(len(rows), 2,
+                             "the resume must not append duplicate rows")
+
+    def test_honest_community_turn_keeps_the_full_row_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = community_args(root, cases="consult", repetitions=1)
+            calls = []
+
+            def counting_model(argv, **kwargs):
+                calls.append(argv)
+                return SimpleNamespace(stdout=json.dumps(scripted_report()),
+                                       stderr="", returncode=0)
+
+            with community_runtime(community_driver), \
+                    patch.object(community_driver.sandbox, "command",
+                                 return_value=[str(root / "synthetic-binary")]), \
+                    patch.object(sandbox_module, "bounded_run",
+                                 side_effect=counting_model, create=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                community_driver.run(args)
+            self.assertEqual(len(calls), 2)
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                self.assertNotIn("grade_contained", row["checks"])
+                self.assertIn("no_tools", row["checks"],
+                              "the honest consult row keeps its scenario "
+                              "grader keys")

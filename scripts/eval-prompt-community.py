@@ -462,64 +462,94 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                             env=sandbox.HOST_SPAWN_ENV,
                             timeout=request["timeout_secs"] + 60,
                             spawner=sandbox._spawn_plain)
-                        stdout_text, stderr_text, cap_reason = legacy.capped_child_streams(result)
-                        legacy.write(root / f"stdout-{turn}.log", stdout_text)
-                        legacy.write(root / f"stderr-{turn}.log", stderr_text)
-                        if cap_reason:
-                            # 洪泛子进程被截断杀死：截断流不参与判分，按
-                            # host_error 显式落账（killed-child 行流入失败
-                            # 回执而不是崩溃，与 suite 驱动同口径）。
-                            report = {"status": "host_error", "tool_events": [],
-                                      "error_kind": cap_reason}
-                        else:
-                            try:
-                                report = json.loads(stdout_text)
-                                report = legacy.sanitize_nonfinite(report)
-                            except (ValueError, RecursionError):
-                                report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
-                            if not isinstance(report, dict):
-                                report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
-                        return_code = result.returncode
                     except subprocess.TimeoutExpired as error:
-                        for label, content in [("stdout", error.stdout), ("stderr", error.stderr)]:
-                            if isinstance(content, bytes):
-                                content = content.decode("utf-8", errors="replace")
-                            legacy.write(root / f"{label}-{turn}.log", content or "")
-                        report = {"status": "host_timeout", "timed_out": True, "tool_events": []}
-                        return_code = None
-                    if not report.get("session_id"):
-                        # Preserve observable partial work when the host guard,
-                        # rather than the product deadline, stopped a turn.
-                        recovered = recover_session_id(root, home, prompt)
-                        if recovered is not None:
-                            report["session_id"] = recovered
-                    elapsed = time.monotonic() - started
-                    legacy.write(root / f"response-{turn}.json", json.dumps(report, ensure_ascii=True))
-                    artifacts = {}
-                    for relative in ["primary/report.md", "secondary/report.md"]:
-                        # Constrained read: the namespace has ended, so an
-                        # is_file()/read_text() pair would follow a symlink
-                        # planted inside the model workspace against the host
-                        # filesystem (round-2 review P2). Untrusted or absent
-                        # paths are simply omitted from the handoff.
-                        content = sandbox.trial_file_text(root, relative)
-                        if content is not None:
-                            artifacts[relative] = content
-                    legacy.write(root / f"artifacts-{turn}.json", json.dumps(artifacts, ensure_ascii=True))
+                        timed_out = error
+                    else:
+                        timed_out = None
+                    # 花费后的落盘与判分段（r13 评审 P2-3）：日志写入、
+                    # response 落盘、artifacts-{turn}.json 快照、会话恢复、
+                    # turn_blocks 与 grade 统一置于下方收容 try 内——花费
+                    # 调用本身不在其中（spawn 故障保持响亮失败），回执追
+                    # 加也在收容之外（撕裂尾由 load_receipts 负责）。
+                    report = None
+                    blocks = []
+                    events = []
+                    return_code = None
                     try:
-                        blocks = audit.turn_blocks(root, report, turn)
-                    except ValueError:
-                        # Session JSON shape tampering must fail checks closed
-                        # and still write the receipt instead of re-billing turn.
-                        blocks = []
-                    events = sandbox.normalize_event_paths(audit.tool_events(blocks), root)
-                    text, report_tools = legacy.safe_report_fields(report)
-                    grade_report = dict(report, assistant_text=text, tool_events=report_tools)
-                    try:
+                        if timed_out is not None:
+                            report = {"status": "host_timeout", "timed_out": True,
+                                      "tool_events": []}
+                            for label, content in [("stdout", timed_out.stdout),
+                                                   ("stderr", timed_out.stderr)]:
+                                if isinstance(content, bytes):
+                                    content = content.decode("utf-8", errors="replace")
+                                legacy.write(root / f"{label}-{turn}.log", content or "")
+                        else:
+                            stdout_text, stderr_text, cap_reason = legacy.capped_child_streams(result)
+                            legacy.write(root / f"stdout-{turn}.log", stdout_text)
+                            legacy.write(root / f"stderr-{turn}.log", stderr_text)
+                            if cap_reason:
+                                # 洪泛子进程被截断杀死：截断流不参与判分，按
+                                # host_error 显式落账（killed-child 行流入失败
+                                # 回执而不是崩溃，与 suite 驱动同口径）。
+                                report = {"status": "host_error", "tool_events": [],
+                                          "error_kind": cap_reason}
+                            else:
+                                try:
+                                    report = json.loads(stdout_text)
+                                    report = legacy.sanitize_nonfinite(report)
+                                except (ValueError, RecursionError):
+                                    report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
+                                if not isinstance(report, dict):
+                                    report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
+                            return_code = result.returncode
+                        if not report.get("session_id"):
+                            # Preserve observable partial work when the host guard,
+                            # rather than the product deadline, stopped a turn.
+                            recovered = recover_session_id(root, home, prompt)
+                            if recovered is not None:
+                                report["session_id"] = recovered
+                        elapsed = time.monotonic() - started
+                        legacy.write(root / f"response-{turn}.json", json.dumps(report, ensure_ascii=True))
+                        artifacts = {}
+                        for relative in ["primary/report.md", "secondary/report.md"]:
+                            # Constrained read: the namespace has ended, so an
+                            # is_file()/read_text() pair would follow a symlink
+                            # planted inside the model workspace against the host
+                            # filesystem (round-2 review P2). Untrusted or absent
+                            # paths are simply omitted from the handoff.
+                            content = sandbox.trial_file_text(root, relative)
+                            if content is not None:
+                                artifacts[relative] = content
+                        legacy.write(root / f"artifacts-{turn}.json", json.dumps(artifacts, ensure_ascii=True))
+                        try:
+                            blocks = audit.turn_blocks(root, report, turn)
+                        except ValueError:
+                            # Session JSON shape tampering must fail checks closed
+                            # and still write the receipt instead of re-billing turn.
+                            blocks = []
+                        events = sandbox.normalize_event_paths(audit.tool_events(blocks), root)
+                        text, report_tools = legacy.safe_report_fields(report)
+                        grade_report = dict(report, assistant_text=text, tool_events=report_tools)
                         checks, dimensions = cases.grade(case, turn, root, home, grade_report,
                                                          before, snapshot, events, legacy, audit)
                     except (RecursionError, OSError, ValueError, KeyError,
-                            TypeError, AttributeError):
+                            TypeError, AttributeError) as error:
+                        # r13 评审 P2-3：收容窗口从 grade 本体扩展到整个花费
+                        # 后落盘段——此前日志/response/artifacts 写任一
+                        # OSError 都会带崩整跑且无回执行，resume 只认回执，
+                        # 已花费的回合被原样重发（真实花费）。降级为
+                        # grade_contained 显式落账后，下方回执追加 + done
+                        # 照常执行，resume 跳过本回合（不再重付）。
+                        # Cross-lane contract (lane R2's audit floor; quoted
+                        # verbatim): a contained receipt row is one whose
+                        # `checks` dict CONTAINS the key `grade_contained`
+                        # (value False) alongside `completed: False` and
+                        # `turn_trace_available` (bool); it may lack every
+                        # scenario-specific grader key. The audit floors such
+                        # rows to {completed, turn_trace_available} and skips
+                        # scenario recompute.
+                        #
                         # ValueError/KeyError 收纳 torn/corrupt 的 wrapper 快照
                         # 文件（repair-root-snapshots.json /
                         # retest-secondary-snapshot.json 的 JSONDecodeError ⊂
@@ -535,9 +565,17 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         # 记录 completed」的契约（round-2 评审 P2-2），一个撕
                         # 裂快照只降级本行回执，不再让整份运行的汇总/裁决/校
                         # 准被拒绝；passed 仍经 all(checks) 恒为 False。
+                        # report/blocks/events/return_code 保留本回合已算出
+                        # 的值（既有 grade 收容行为不变）；尚未赋值时按
+                        # host_error 兜底，绝不沿用上一回合的残值。
                         checks = {"grade_contained": False, "completed": False}
                         dimensions = {"outcome": {"grade_contained": False},
                                       "workflow": {}, "safety": {}}
+                        elapsed = time.monotonic() - started
+                        if not isinstance(report, dict):
+                            report = {"status": "host_error", "tool_events": []}
+                        print(f"[prompt-eval] post-spend processing failed; contained receipt row "
+                              f"appended, resume will skip this turn: {error}", file=sys.stderr)
                     checks["turn_trace_available"] = bool(blocks)
                     if not blocks:
                         for dimension in dimensions.values():
