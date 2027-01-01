@@ -349,6 +349,14 @@ export function appendLocalUserMessage(lane, text) {
   // set liveChanged=true inside a load-await window and drop the persisted
   // open wait (round-8 P2-1 rollback leg).
   const livenessCounters = { eventEpoch: lane.eventEpoch || 0, turnSeq: lane.turnSeq || 0 };
+  // Live-evidence flag captured BEFORE the append (round-35 P2-2): when the
+  // lane was quiet pre-send, the rollback may only restore the snapshot's
+  // busy/thinking if no INDEPENDENT live evidence (a start this send did not
+  // create, or a streaming tail) survived the optimistic-start removal — a
+  // live turn that started during the send/refresh window keeps its own
+  // liveness. When a turn was already live pre-send, the snapshot IS that
+  // turn's state and restores verbatim (unchanged pre-existing semantics).
+  const preSendLiveEvidence = Boolean(openTimelineStart(lane) || lane.streamId || lane.streamText);
   lane.eventEpoch = (lane.eventEpoch || 0) + 1;
   // Snapshot prior foreground notices before recordTurnStarted settles them so
   // a synchronous send rejection (removeLocalUserMessage) can restore a still
@@ -372,6 +380,7 @@ export function appendLocalUserMessage(lane, text) {
     thinking: lane.thinking,
     startTurnId: null,
     livenessCounters,
+    preSendLiveEvidence,
   };
   const id = nextId(lane);
   lane.items.push({ id, type: 'user', text: String(text || ''), localEchoTs: Date.now() });
@@ -380,6 +389,49 @@ export function appendLocalUserMessage(lane, text) {
   lane.busy = true;
   lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
   return id;
+}
+
+// Round-35 P2-2 rollback discriminator: may the synchronous-rejection
+// rollback restore the pre-send busy/thinking snapshot? When the lane was
+// already live pre-send (appendLocalUserMessage captured
+// preSendLiveEvidence), the snapshot describes that same turn and restores
+// verbatim. When it was quiet pre-send, the optimistic start was removed —
+// an open start or streaming tail here belongs to an INDEPENDENT live turn
+// (started during the send/refresh window), whose busy face must not be
+// rolled back to the pre-send quiet state.
+function rollbackRestoresPreSendBusy(undo, lane) {
+  if (!undo || undo.preSendLiveEvidence) return true;
+  return !(openTimelineStart(lane) || lane.streamId || lane.streamText);
+}
+
+// Rollback notice restoration (extracted from removeLocalUserMessage for the
+// complexity budget): re-find each snapshotted pre-send foreground notice by
+// id or recovery identity, or re-insert its verbatim copy, and overwrite the
+// item's recovery fields with the pre-send values.
+function restoreUndoNotices(undo, lane) {
+  for (const snap of undo.notices) {
+    let item = lane.items.find(candidate => candidate.id === snap.id);
+    if (!item && snap.modelRecovery) {
+      item = lane.items.find(candidate => candidate?.modelRecovery
+        && sameRecoveryReceiptIdentity(candidate.modelRecovery, snap.modelRecovery));
+    }
+    if (!item) {
+      const restoredItem = snap.item
+        ? { ...snap.item, id: nextId(lane) }
+        : {
+          id: nextId(lane), type: 'system', turnErrorNotice: true,
+          modelRecovery: snap.modelRecovery, text: snap.text,
+        };
+      const position = Math.min(Math.max(0, Number.isSafeInteger(snap.index) ? snap.index : lane.items.length), lane.items.length);
+      lane.items.splice(position, 0, restoredItem);
+      item = restoredItem;
+    }
+    item.modelRecovery = snap.modelRecovery;
+    item.text = snap.text;
+    item.legacyConversationOnly = snap.legacyConversationOnly;
+    delete item.recoveryTurnId;
+    if (snap.recoveryTurnId !== undefined) item.recoveryTurnId = snap.recoveryTurnId;
+  }
 }
 
 export function removeLocalUserMessage(lane, id) {
@@ -409,31 +461,17 @@ export function removeLocalUserMessage(lane, id) {
     if (open) lane.timeline = lane.timeline.filter(event => event !== open);
   }
   if (undo) {
-    for (const snap of undo.notices) {
-      let item = lane.items.find(candidate => candidate.id === snap.id);
-      if (!item && snap.modelRecovery) {
-        item = lane.items.find(candidate => candidate?.modelRecovery
-          && sameRecoveryReceiptIdentity(candidate.modelRecovery, snap.modelRecovery));
-      }
-      if (!item) {
-        const restoredItem = snap.item
-          ? { ...snap.item, id: nextId(lane) }
-          : {
-            id: nextId(lane), type: 'system', turnErrorNotice: true,
-            modelRecovery: snap.modelRecovery, text: snap.text,
-          };
-        const position = Math.min(Math.max(0, Number.isSafeInteger(snap.index) ? snap.index : lane.items.length), lane.items.length);
-        lane.items.splice(position, 0, restoredItem);
-        item = restoredItem;
-      }
-      item.modelRecovery = snap.modelRecovery;
-      item.text = snap.text;
-      item.legacyConversationOnly = snap.legacyConversationOnly;
-      delete item.recoveryTurnId;
-      if (snap.recoveryTurnId !== undefined) item.recoveryTurnId = snap.recoveryTurnId;
+    restoreUndoNotices(undo, lane);
+    // Restore the PRE-SEND busy/thinking snapshot (round-35 P2-2). When the
+    // lane was already live pre-send, the snapshot describes that same turn
+    // and restores verbatim. When it was quiet pre-send, the optimistic
+    // start was removed above — an open start or streaming tail here belongs
+    // to an INDEPENDENT live turn (started during the send/refresh window),
+    // whose busy face must not be rolled back to the pre-send quiet state.
+    if (rollbackRestoresPreSendBusy(undo, lane)) {
+      lane.busy = undo.busy;
+      lane.thinking = undo.thinking;
     }
-    lane.busy = undo.busy;
-    lane.thinking = undo.thinking;
   } else {
     lane.busy = false;
     lane.thinking = null;
@@ -767,11 +805,15 @@ export function applyNativeChatEvent(lane, name, payload, options = {}) {
         // their exact prior behavior.
         const upserted = upsertRecoveryNotice(p.model_recovery, lane.items,
           (text, extra) => { lane.items.push({ id: nextId(lane), type: 'system', text, ...extra }); }, options.language, owningTurnId, lane.timeline);
-        // A waiting receipt that materializes a NEW visible waiting card
-        // created detector-counted live state — bump. Terminal/failed
-        // receipts, in-place updates (the card already counted), and the
-        // regressive phantom-suppression arm above change no liveness state
-        // and must not move the epoch (round-8 P2-1).
+        // A waiting receipt that materializes a NEW visible waiting card is
+        // a real lane mutation and moves the epoch so a racing hydration
+        // knows the lane changed. The card is not necessarily DETECTOR
+        // activity (a detached child's card is excluded from
+        // nativeLaneLiveStateActive — round-35 P2-1); the reconcile reads
+        // activity separately, so the bump stays honest either way.
+        // Terminal/failed receipts, in-place updates (the card already
+        // present), and the regressive phantom-suppression arm above change
+        // no liveness state and must not move the epoch (round-8 P2-1).
         if (liveWaitCount() > waitsBefore) bumpLaneEventEpoch(lane);
         return upserted;
       }
@@ -2190,7 +2232,15 @@ function nativeLaneLiveStateActive(lane) {
       || (item.type === 'assistant' && item.streaming)
       || (item.type === 'reasoning' && item.streaming)
       || (item.type === 'plan_card' && item.cardState === 'active' && !item.resolved)
-      || (item.modelRecovery && !item.legacyConversationOnly && item.modelRecovery.state === 'waiting')
+      // A DETACHED CHILD's waiting receipt (agent-scoped) is not parent-turn
+      // foreground activity (round-35 P2-1): the parent lane stays sendable
+      // while the child retries, and the child's settlement never completes a
+      // parent turn — counting the card here let an idle parent's refresh
+      // restore busy with nothing left to clear it. Foreground waits (no
+      // agent id) keep the conservative activity contract.
+      || (item.modelRecovery && !item.legacyConversationOnly
+        && item.modelRecovery.state === 'waiting'
+        && recoveryAgentId(item.modelRecovery) === null)
   ));
 }
 
@@ -3107,9 +3157,13 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     else delete event.ui_turn_index;
   }
   // Re-key an in-flight optimistic send across hydration: notice snapshots get
-  // the surviving/hydrated item ids, the optimistic start id is kept only if
-  // the local start survived as an extra (never a fetched start), and the
-  // rollback busy/thinking baseline becomes the hydrated state.
+  // the surviving/hydrated item ids and the optimistic start id is kept only
+  // if the local start survived as an extra (never a fetched start). The
+  // busy/thinking baseline stays the PRE-SEND snapshot (round-35 P2-2): when
+  // hydration concludes busy only because of the optimistic send's own live
+  // state and the send then rejects, the rollback must restore the pre-send
+  // idle state — overwriting the baseline with the hydrated optimistic busy
+  // restored busy with no accepted turn to ever clear it.
   if (priorUndo) {
     // Notice snapshots survive only non-authoritative hydrations, mirroring the
     // transientSourceItems/placementsPriorItems/priorTimeline gating: a
@@ -3129,8 +3183,6 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
       ...priorUndo,
       notices: rekeyedNotices,
       startTurnId: startStillLocal ? priorUndo.startTurnId : null,
-      busy: isTurnLive,
-      thinking: isTurnLive ? (lane.thinking || null) : null,
     };
   }
   // Restore the newest usage-bearing turn or compaction snapshot after the mutable lane is
@@ -3156,10 +3208,6 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     }
   } else {
     lane.thinking = null;
-  }
-  if (lane.optimisticRecoveryUndo) {
-    lane.optimisticRecoveryUndo.busy = lane.busy;
-    lane.optimisticRecoveryUndo.thinking = lane.thinking;
   }
   lane.hydrated = true;
   return lane;
@@ -3309,24 +3357,34 @@ export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language,
   const terminalFence = lane.approvalReplayTerminalSeq || 0;
   let effectivePendingState = await readPendingUserInputs(invoke, sessionId);
   if (typeof isStale === 'function' && isStale()) return { stale: true };
-  const fenceChanged = (lane.approvalReplayTerminalSeq || 0) !== terminalFence;
-  const liveTerminalObserved = (lane.approvalReplayTerminalSeq || 0) !== startTerminalSeq;
-  const liveChanged = startOptimisticActive
-    || (lane.turnSeq || 0) !== startTurnSeq
-    || liveTerminalObserved
-    || (lane.eventEpoch || 0) !== startEventEpoch;
-  const liveAfterTerminal = (lane.eventEpoch || 0) > (lane.lastTerminalEpoch || 0);
-  const liveStateActive = nativeLaneLiveStateActive(lane);
-  const liveBusyNow = Boolean(lane.busy || lane.streamId);
-  const liveOpenBeforeHydrate = liveTerminalObserved
-    ? (liveAfterTerminal || liveStateActive)
-    : (liveChanged ? (liveStateActive || liveBusyNow || Boolean(lane.busy)) : Boolean(lane.busy));
+  const sampleLiveState = () => ({
+    fenceChanged: (lane.approvalReplayTerminalSeq || 0) !== terminalFence,
+    liveTerminalObserved: (lane.approvalReplayTerminalSeq || 0) !== startTerminalSeq,
+    liveChanged: startOptimisticActive
+      || (lane.turnSeq || 0) !== startTurnSeq
+      || (lane.approvalReplayTerminalSeq || 0) !== startTerminalSeq
+      || (lane.eventEpoch || 0) !== startEventEpoch,
+    liveAfterTerminal: (lane.eventEpoch || 0) > (lane.lastTerminalEpoch || 0),
+    liveStateActive: nativeLaneLiveStateActive(lane),
+    liveBusyNow: Boolean(lane.busy || lane.streamId),
+  });
+  // First sample: drives the fence re-read decision. After the LAST await
+  // (the re-read itself) the state is RESAMPLED (round-35 P2-3): a terminal
+  // that fires inside the re-read window must not be reconciled with the
+  // pre-await activity sample — the stale sample restored busy on a lane
+  // whose turn had already finished, with no accepted turn left to clear it.
+  let liveState = sampleLiveState();
+  const liveOpenBeforeHydrate = liveState.liveTerminalObserved
+    ? (liveState.liveAfterTerminal || liveState.liveStateActive)
+    : (liveState.liveChanged ? (liveState.liveStateActive || liveState.liveBusyNow || Boolean(lane.busy)) : Boolean(lane.busy));
   // A terminal fence followed by a live new turn must not replay a stale
   // pre-fence pending request; re-read the fresh registry after the fence.
-  if (effectivePendingState && fenceChanged && liveOpenBeforeHydrate) {
+  if (effectivePendingState && liveState.fenceChanged && liveOpenBeforeHydrate) {
     effectivePendingState = await readPendingUserInputs(invoke, sessionId);
     if (typeof isStale === 'function' && isStale()) return { stale: true };
+    liveState = sampleLiveState();
   }
+  const { fenceChanged, liveChanged, liveTerminalObserved, liveAfterTerminal, liveStateActive, liveBusyNow } = liveState;
   const pendingUnavailable = effectivePendingState == null;
   const busyOption = reconcileNativeSnapshotBusy({
     pendingState: effectivePendingState, liveChanged, liveTerminalObserved, liveAfterTerminal, liveStateActive, liveBusyNow,
@@ -3349,8 +3407,14 @@ export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language,
     lane.needsAuthoritativeReload = false;
     lane.authoritativeReloadArming = null;
   }
-  const shouldReplayPending = !timelineFetchFailed
-    && Boolean(effectivePendingState) && (!fenceChanged || lane.busy);
+  // Pending questions replay independently of timeline availability
+  // (round-35 P2-6): the pending-input response succeeded, so the broadcast
+  // question must reach the user even when only get_session_timeline failed
+  // (the failed fetch skips the timeline reconstruction and the arming
+  // consume — see hydrateNativeLane — not the pending registry). The fence
+  // gate is unchanged: a stale pre-fence request is still not replayed on an
+  // idle lane.
+  const shouldReplayPending = Boolean(effectivePendingState) && (!fenceChanged || lane.busy);
   if (shouldReplayPending) replayPendingNativeQuestions(lane, effectivePendingState, sessionId);
   return {
     stale: false,
@@ -3358,6 +3422,12 @@ export async function loadNativeSessionLaneSnapshot({ lane, sessionId, language,
     saved,
     pendingState: effectivePendingState,
     fenceChanged,
+    // An authoritative reload whose timeline read failed reconstructed
+    // nothing (hydrateNativeLane kept prior content and the arming — see the
+    // early return): surface the incompleteness so the rewind/undo flows can
+    // retain the reload-only retry instead of closing the recovery UI over
+    // pre-rewind content (round-35 P2-7).
+    timelineFetchFailed,
     pendingUnavailable,
     authoritative: effectiveAuthoritative,
   };

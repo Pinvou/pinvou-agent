@@ -193,6 +193,7 @@ function touchSessionBuffer(id, buf, scheduled) { return pinvouSharedtauriSessio
     delete evictedSessionDrafts[id];
     if (onSessionBufferPurged) onSessionBufferPurged(id, "delete");
     delete turnUsageDirty[id];
+    if (state.sessionTerminalFenceSeq) state.sessionTerminalFenceSeq.delete(String(id));
     delete state.compactingSessions[id];
     delete state.compactionStarts[id];
     delete personaPlaceholderTitles[id];
@@ -929,6 +930,18 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     const map = state.approvalReplayTerminalSeq;
     return (map && map.get(String(sid))) || 0;
   }
+  // Session-terminal fence (round-35 P2-5, web bridge twin): chat-events.js's
+  // chat:done handler bumps it — the one event that settles every foreground
+  // recovery wait in the live sweep and (for scheduled runs) skips the
+  // ordinary transcript reconciliation. The session switch captures it before
+  // fetching the timing log and compares it before publishing the snapshot:
+  // a bump in between means a terminal newer than the fetched log already
+  // arrived, so any open foreground wait that stale log still shows was
+  // actually settled and its reconstruction must not be published.
+  function sessionTerminalFence(sid) {
+    const map = state.sessionTerminalFenceSeq;
+    return (map && map.get(String(sid))) || 0;
+  }
   // In-flight replay window counter (reviewer P3): a resolved-tombstone
   // created between snapshot issue and return may be the only evidence the
   // return needs, so the 512-eviction must not drop it. Inside the window
@@ -1082,6 +1095,9 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       return true;
     }
     let saved;
+    // Round-35 P2-5: captured before the timing-log fetch; compared before
+    // publishing the snapshot below.
+    const startSessionTerminalFence = sessionTerminalFence(id);
     try {
       saved = await invoke("load_session", { id });
     } catch (e) {
@@ -1101,6 +1117,12 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     let turnTimeline = [];
     try { turnTimeline = await invoke("get_session_timeline", { sessionId: id }) || []; } catch { /* optional data; default to empty */ }
     if (requestToken !== sessionSwitchRequestToken) return false;
+    // A chat:done for this session that landed while the fetches were in
+    // flight is newer than the fetched timing log (round-35 P2-5): it already
+    // settled every foreground wait in the live sweep, and scheduled runs
+    // skip the ordinary post-done reconciliation — reconstructing a wait from
+    // the stale log would publish a settled wait that nothing converges away.
+    const terminalArrivedDuringLoad = sessionTerminalFence(id) !== startSessionTerminalFence;
     raisePinvouSummonHighwater(pinvouReviews); // 验收后才抬底:被拒导航不得抬账目底(JensenChen28 审 P2)
 
     // load_session 与必要的直接会话数据均成功后，才一次性提交 active/context。
@@ -1135,8 +1157,10 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
         // reconstruction of the same op-less wait dedupe to the newer copy
         // (cached or persisted, whichever attempt is higher). Shared with the
         // web lane via PinvouBridgeShared (keep in sync there is automatic —
-        // one body, no twin to drift).
-        const persistedNotices = helper?.persistedForegroundRecoveryItems?.(
+        // one body, no twin to drift). Suppressed entirely when a chat:done
+        // arrived during the load (round-35 P2-5): the stale log's open
+        // foreground waits were already settled by that terminal.
+        const persistedNotices = terminalArrivedDuringLoad ? [] : helper?.persistedForegroundRecoveryItems?.(
           recoveryAnalysis,
           state.settings && state.settings.language,
         ) || [];
@@ -1190,16 +1214,30 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       rerenderFromMessages({ keepLiveToolMeta: true });
       if (hasLivePresentation) {
         const recoveryHelper = globalThis.PinvouModelRecovery;
-        // The closure consult below only matters for items that carry a
-        // recovery notice, so skip the O(timeline) analysis entirely when the
-        // live buffer has none (the filter is then an identity pass).
-        const recoveryTimeline = liveChatItems.some(item => item?.modelRecovery)
-          ? recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || [])
-          : null;
+        // The analysis feeds BOTH the live-closure filter and the persisted
+        // reconstruction below, so it runs unconditionally now (round-35
+        // P2-4: the reconstruction is consulted on every live hydrate too).
+        const recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || []) || null;
         const unclosedLiveChatItems = liveChatItems.filter(function (item) {
           return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline, item.recoveryTurnId || item.turnId || null));
         });
-        context.currentStreamId = mergeHydratedChatItems(unclosedLiveChatItems, liveCurrentStreamId);
+        // Round-35 P2-4: activation can make an EMPTY buffer busy (a remote
+        // turn marked the fresh buffer before its durable history loaded), so
+        // the live branch used to merge zero cards and skip the persisted
+        // foreground wait the timing log still shows. Merge the unclosed
+        // persisted notices by identity (same dedupe as the idle branch);
+        // suppressed when a chat:done arrived during the load (round-35
+        // P2-5) — that terminal settled every foreground wait.
+        const persistedNotices = terminalArrivedDuringLoad ? [] : recoveryHelper?.persistedForegroundRecoveryItems?.(
+          recoveryTimeline,
+          state.settings && state.settings.language,
+        ) || [];
+        const mergedNotices = window.PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices(
+          unclosedLiveChatItems,
+          persistedNotices,
+          recoveryHelper,
+        );
+        context.currentStreamId = mergeHydratedChatItems(mergedNotices, liveCurrentStreamId);
       } else {
         resetPendingAssistant();
         const cachedRecoveryNotices = getCachedRecoveryNotices();

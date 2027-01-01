@@ -2202,7 +2202,12 @@ export function CodexAcpView({
         await refreshNativeControls(id);
         if (sessionLoadRequestRef.current !== requestId) return null;
         setNativeLaneTick(tick => tick + 1);
-        return null;
+        // Surface an incomplete authoritative reload (timeline read failed —
+        // the lane kept prior content and the retry arming): reloadSession-
+        // AfterRewind maps this to its incomplete arm so the rewind/undo
+        // flows retain the reload-only retry instead of closing the recovery
+        // UI over pre-rewind content (round-35 P2-7).
+        return { reloadIncomplete: loaded.timelineFetchFailed === true };
       }
       const [timeline, permissions, elicitations] = await Promise.all([
         loadAcpTimeline(id),
@@ -2337,7 +2342,7 @@ export function CodexAcpView({
           throw invokeError;
         }
       }
-      const { error: reloadError } = await reloadSessionAfterRewind({
+      const { error: reloadError, incomplete: reloadIncomplete } = await reloadSessionAfterRewind({
         // Rewind/undo truncate the transcript: reload is authoritative and
         // must drop prior timeline extras instead of merging them back.
         reload: () => guardedReload(sessionId, { authoritative: true }),
@@ -2352,6 +2357,22 @@ export function CodexAcpView({
       // 取消重试」路径不补发是有意的：彼时屏上仍是截断前的陈旧时间线，补发
       // 「已回退」反而误导。
       if (activeIdRef.current !== sessionId) return;
+      // 重载不完整（权威重载的时间线读取失败：lane 保留旧内容、重试武装保留
+      // —— round-35 P2-7）：与 reloadError 同语义收口，弹窗留存「仅重载」
+      // 重试并如实上屏不完整原因；成功路径的关窗与 notice 补发不得执行，
+      // 否则恢复 UI 关闭而屏上仍是回退前内容。
+      if (reloadIncomplete) {
+        setRewindTarget({
+          ...target,
+          reloadFailed: true,
+          pendingNotice: result
+            ? rewindNoticeText(codexCopy, result, target.keepTurns)
+            : (target.pendingNotice ?? null),
+        });
+        setRewindError(codexCopy.rewindReloadIncomplete);
+        rewindCheckpoints.refresh();
+        return;
+      }
       if (reloadError) {
         // 回退已在后端生效：把成功结果随目标暂存（pendingNotice），重试只补
         // 重载、成功后补发提示——避免整条流走完时间线却没有「已回退」确认项。
@@ -2424,7 +2445,7 @@ export function CodexAcpView({
           throw invokeError;
         }
       }
-      const { error: reloadError } = await reloadSessionAfterRewind({
+      const { error: reloadError, incomplete: reloadIncomplete } = await reloadSessionAfterRewind({
         // Rewind/undo truncate the transcript: reload is authoritative and
         // must drop prior timeline extras instead of merging them back.
         reload: () => guardedReload(sessionId, { authoritative: true }),
@@ -2432,6 +2453,15 @@ export function CodexAcpView({
       });
       // 跨会话竞态：await 期间会话被程序化切换时不再写原会话的 UI 状态。
       if (activeIdRef.current !== sessionId) return;
+      // 重载不完整（权威重载的时间线读取失败——round-35 P2-7）：与
+      // reloadError 同语义收口，entry 标记 reloadFailed 留在屏上（重试仅补
+      // 重载），并如实上屏不完整原因；不得关闭弹窗或补发「已撤销」提示。
+      if (reloadIncomplete) {
+        setRewindUndoEntry({ ...entry, reloadFailed: true });
+        setRewindUndoError(codexCopy.rewindReloadIncomplete);
+        rewindCheckpoints.refresh();
+        return;
+      }
       if (reloadError) {
         setRewindUndoEntry({ ...entry, reloadFailed: true });
         setRewindUndoError(reloadError);

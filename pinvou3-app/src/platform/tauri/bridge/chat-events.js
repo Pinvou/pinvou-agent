@@ -1060,6 +1060,17 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
     notify();
   }); });
 
+  // Session-terminal fence bump (round-35 P2-5, consumed by tauri
+  // sessions.js's switch publish check — web bridge twin): a terminal newer
+  // than a session switch's in-flight timing-log fetch suppresses the stale
+  // foreground-wait reconstruction. chat:done is the only bumper: it is the
+  // one event that settles every foreground wait in the live sweep and (for
+  // scheduled runs) skips the ordinary transcript reconciliation.
+  function bumpSessionTerminalFence(sid) {
+    if (!sid) return;
+    if (!state.sessionTerminalFenceSeq) state.sessionTerminalFenceSeq = new Map();
+    state.sessionTerminalFenceSeq.set(String(sid), (state.sessionTerminalFenceSeq.get(String(sid)) || 0) + 1);
+  }
   // chat:done 特殊:同步收尾(flush/busy=false/mode 复位)走 runSyncOnSession
   // 路由到对应 session;异步收尾(discard_plan/落盘/刷新列表)按显式 sid 路由,
   // 不依赖工作集 —— 这样后台 session 跑完也能正确落盘。
@@ -1071,6 +1082,7 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
         !knownDoneSession && !scheduledDoneSession) {
       return;
     }
+    bumpSessionTerminalFence(sid);
     safeConsoleInfo("[pinvou3][chat-ui] chat done event", {
       sid,
       error: e.payload && e.payload.error || null,

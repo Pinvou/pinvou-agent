@@ -145,17 +145,22 @@ export function rewindUndoAvailable(undoState) {
  * hydrate 可能已完成而重载尾部步骤失败/被并发守卫提前返回，lane 已是新内容
  * 时必须兜底触发重投影；reload 本身失败时错误返回给调用方如实上屏，不静默。
  * 「撤销回退」成功后复用同一编排（undo_last_rewind 同样重建 engine + 还原对话）。
+ * reload 正常返回但携带 reloadIncomplete（如权威重载的时间线读取失败，
+ * round-35 P2-7）时，编排把 incomplete=true 返回给调用方——重载并未完成
+ * （屏上仍是旧内容），调用方按 reloadFailed 语义保留「仅重载」重试，不得
+ * 直接关闭恢复弹窗。
  */
 export async function reloadSessionAfterRewind({ reload, bumpTick }) {
   let error = null;
+  let reloadResult = null;
   try {
-    await reload();
+    reloadResult = await reload();
   } catch (err) {
     error = String(err && err.message ? err.message : err);
   } finally {
     bumpTick();
   }
-  return { error };
+  return { error, incomplete: Boolean(reloadResult && reloadResult.reloadIncomplete) };
 }
 
 /**

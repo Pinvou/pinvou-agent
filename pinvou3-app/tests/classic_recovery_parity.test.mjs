@@ -438,6 +438,111 @@ test('the classic regressive-wait port stays byte-faithful to the native twin', 
   }
 });
 
+test('round-35 P2-8 classic parity: a strictly newer attempt consult reopens a cancelled/stopped child lineage', () => {
+  // Classic twin of the round-35 native P2-8 fix: the shared closure consult
+  // (bridge-messages.js 6-arg upsert → model-recovery.js isReceiptClosed)
+  // used to treat the saved cancelled/stopped closure as final, suppressing
+  // the forwarder's legitimate attempt-3 rewait of the same operation after a
+  // reload. The child receipt is never recorded by the frontend recorder
+  // (foreground rows only), so the consult analyzes the saved closure without
+  // the new row — exactly the query-path shape. Stale replays (same/lower
+  // attempt) and episode-final lineages (recovered/interrupted) stay
+  // rejected, and the agent_terminal query rule keeps its pinned stricter
+  // behavior (recovery_review_gaps Finding 7).
+  const tReopen35 = Date.now() - 90_000;
+  const childReceipt = (attempt, state) => ({
+    agent_id: 'child-parity-35', operation_id: 'op-parity-35', state,
+    attempt, max_attempts: 10,
+    next_retry_at_ms: state === 'waiting' ? tReopen35 + 120_000 : null,
+  });
+  const childRows = terminalState => [
+    { turn_id: 'agent:child-parity-35', event: 'model_recovery', timestamp: tReopen35, model_recovery: childReceipt(2, 'waiting') },
+    { turn_id: 'agent:child-parity-35', event: 'model_recovery', timestamp: tReopen35 + 1, model_recovery: childReceipt(2, terminalState) },
+  ];
+  for (const terminalState of ['stopped', 'cancelled']) {
+    const listenerState = {
+      settings: { language: 'en' },
+      chatItems: [],
+      messages: [],
+      modeState: { mode: 'auto', multiAgent: false, askOnGuardrail: true },
+      sessions: [{ id: 's1' }],
+      activeSessionId: 's1',
+      activeTurnTimelineId: 'agent:child-parity-35',
+      turnTimeline: childRows(terminalState),
+      artifacts: [],
+      turnUsageDirty: {},
+      tokens: { input: 0, max: 0 },
+    };
+    const listeners = bootTauriChatEventsListener(listenerState);
+    listeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: {
+        session_id: 's1',
+        error: 'Provider timeout: reopen',
+        model_recovery: childReceipt(3, 'waiting'),
+      },
+    });
+    assert.equal(recoveryCards(listenerState.chatItems).length, 1,
+      `${terminalState}: the forwarder's attempt-3 rewait shows its card through the classic listener`);
+    assert.equal(recoveryCards(listenerState.chatItems)[0].modelRecovery.attempt, 3,
+      `${terminalState}: the card carries the newer attempt`);
+
+    // Stale control: the same-attempt replay stays suppressed on the classic
+    // lane (no card; the consult consumes the replay silently like the
+    // native lane).
+    const staleState = {
+      settings: { language: 'en' },
+      chatItems: [],
+      messages: [],
+      modeState: { mode: 'auto', multiAgent: false, askOnGuardrail: true },
+      sessions: [{ id: 's1' }],
+      activeSessionId: 's1',
+      activeTurnTimelineId: 'agent:child-parity-35',
+      turnTimeline: childRows(terminalState),
+      artifacts: [],
+      turnUsageDirty: {},
+      tokens: { input: 0, max: 0 },
+    };
+    const staleListeners = bootTauriChatEventsListener(staleState);
+    staleListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: {
+        session_id: 's1',
+        error: 'Provider timeout: stale replay',
+        model_recovery: childReceipt(2, 'waiting'),
+      },
+    });
+    assert.equal(recoveryCards(staleState.chatItems).length, 0,
+      `${terminalState}: the same-attempt replay stays rejected on the classic lane`);
+  }
+  for (const finalState of ['recovered', 'interrupted']) {
+    const finalListenerState = {
+      settings: { language: 'en' },
+      chatItems: [],
+      messages: [],
+      modeState: { mode: 'auto', multiAgent: false, askOnGuardrail: true },
+      sessions: [{ id: 's1' }],
+      activeSessionId: 's1',
+      activeTurnTimelineId: 'agent:child-parity-35',
+      turnTimeline: childRows(finalState),
+      artifacts: [],
+      turnUsageDirty: {},
+      tokens: { input: 0, max: 0 },
+    };
+    const finalListeners = bootTauriChatEventsListener(finalListenerState);
+    finalListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: {
+        session_id: 's1',
+        error: 'Provider timeout: final lineage',
+        model_recovery: childReceipt(3, 'waiting'),
+      },
+    });
+    assert.equal(recoveryCards(finalListenerState.chatItems).length, 0,
+      `${finalState}: an episode-final lineage stays closed on the classic lane`);
+  }
+});
+
 test('rejected rewind/undo invoke disarms the authoritative-reload mark (source tripwire)', () => {
   // A16 P3-5 structural pin (same disclosed source-text tripwire class as the
   // CodexAcpView pin in recovery_review_gaps.test.mjs — the React component

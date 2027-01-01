@@ -2284,6 +2284,9 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     let personaEvents;
     let pinvouReviews;
     const pinvouSceneEvents = await syncPinvouSceneEventsForSession(id);
+    // Round-35 P2-5: captured before the timing-log fetch; compared before
+    // publishing the snapshot below.
+    const startSessionTerminalFence = webSessionTerminalFence(id);
     let turnTimeline;
     try {
       const primary = await Promise.all([
@@ -2340,6 +2343,12 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       reportSessionSwitchFailure(new Error(bt("sessionDataInvalid")), errorScope);
       return false;
     }
+    // A chat:done for this session that landed while the fetches were in
+    // flight is newer than the fetched timing log (round-35 P2-5): it already
+    // settled every foreground wait in the live sweep, and scheduled runs
+    // skip the ordinary post-done reconciliation — reconstructing a wait from
+    // the stale log would publish a settled wait that nothing converges away.
+    const terminalArrivedDuringLoad = webSessionTerminalFence(id) !== startSessionTerminalFence;
     raisePinvouSummonHighwater(pinvouReviews); // 验收后才抬底:被拒导航不得抬账目底(JensenChen28 审 P2)
 
     // load_session 与必要的直接会话数据均成功后，才一次性提交 active/context。
@@ -2374,8 +2383,10 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
         // reconstruction of the same op-less wait dedupe to the newer copy
         // (cached or persisted, whichever attempt is higher). Shared with the
         // tauri sessions lane via PinvouBridgeShared (keep in sync there is
-        // automatic — one body, no twin to drift).
-        const persistedNotices = helper?.persistedForegroundRecoveryItems?.(
+        // automatic — one body, no twin to drift). Suppressed entirely when a
+        // chat:done arrived during the load (round-35 P2-5): the stale log's
+        // open foreground waits were already settled by that terminal.
+        const persistedNotices = terminalArrivedDuringLoad ? [] : helper?.persistedForegroundRecoveryItems?.(
           recoveryAnalysis,
           state.settings && state.settings.language,
         ) || [];
@@ -2428,16 +2439,30 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       rerenderFromMessages({ keepLiveToolMeta: true });
       if (hasLivePresentation) {
         const recoveryHelper = globalThis.PinvouModelRecovery;
-        // The closure consult below only matters for items that carry a
-        // recovery notice, so skip the O(timeline) analysis entirely when the
-        // live buffer has none (the filter is then an identity pass).
-        const recoveryTimeline = liveChatItems.some(item => item?.modelRecovery)
-          ? recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || [])
-          : null;
+        // The analysis feeds BOTH the live-closure filter and the persisted
+        // reconstruction below, so it runs unconditionally now (round-35
+        // P2-4: the reconstruction is consulted on every live hydrate too).
+        const recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(state.turnTimeline || []) || null;
         const unclosedLiveChatItems = liveChatItems.filter(function (item) {
           return !(item?.modelRecovery && recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(item.modelRecovery, recoveryTimeline, item.recoveryTurnId || item.turnId || null));
         });
-        currentStreamId = mergeHydratedChatItems(unclosedLiveChatItems, liveCurrentStreamId);
+        // Round-35 P2-4: activation can make an EMPTY buffer busy (a remote
+        // turn marked the fresh buffer before its durable history loaded), so
+        // the live branch used to merge zero cards and skip the persisted
+        // foreground wait the timing log still shows. Merge the unclosed
+        // persisted notices by identity (same dedupe as the idle branch);
+        // suppressed when a chat:done arrived during the load (round-35
+        // P2-5) — that terminal settled every foreground wait.
+        const persistedNotices = terminalArrivedDuringLoad ? [] : recoveryHelper?.persistedForegroundRecoveryItems?.(
+          recoveryTimeline,
+          state.settings && state.settings.language,
+        ) || [];
+        const mergedNotices = window.PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices(
+          unclosedLiveChatItems,
+          persistedNotices,
+          recoveryHelper,
+        );
+        currentStreamId = mergeHydratedChatItems(mergedNotices, liveCurrentStreamId);
       } else {
         resetPendingAssistant();
         const cachedRecoveryNotices = getCachedRecoveryNotices();
@@ -4869,6 +4894,29 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
   function webApprovalReplayTerminalFence(sid) {
     return webApprovalReplayTerminalSeq.get(String(sid)) || 0;
   }
+  // Session-terminal fence (round-35 P2-5): bumped ONLY by chat:done — the
+  // one event that settles every foreground recovery wait in the live sweep
+  // and (for scheduled runs) skips the ordinary transcript reconciliation.
+  // A session switch captures the fence before fetching the timing log and
+  // compares it before publishing the snapshot: a bump in between means a
+  // terminal newer than the fetched log already arrived, so any open
+  // foreground wait that stale log still shows was actually settled and its
+  // reconstruction must not be published (the stale card would otherwise
+  // stick — scheduled runs have no later reconciliation to converge it).
+  const webSessionTerminalFenceSeq = new Map();
+  function bumpWebSessionTerminalFence(sid) {
+    if (!sid) return;
+    const key = String(sid);
+    webSessionTerminalFenceSeq.set(key, (webSessionTerminalFenceSeq.get(key) || 0) + 1);
+    if (webSessionTerminalFenceSeq.size > WEB_APPROVAL_REPLAY_SEQ_CAP) {
+      // Unconditional single eviction: the oldest entry (insertion order).
+      const oldest = webSessionTerminalFenceSeq.keys().next();
+      if (!oldest.done) webSessionTerminalFenceSeq.delete(oldest.value);
+    }
+  }
+  function webSessionTerminalFence(sid) {
+    return webSessionTerminalFenceSeq.get(String(sid)) || 0;
+  }
   // Round-32 review m: the web-local per-sid maps above (plus
   // webAutoSendNoticeSids / webApprovalNoticeIds / the guardrail key tables)
   // are closure state the shared applyDeletedSession cannot reach — without a
@@ -4885,6 +4933,7 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
     webAutoSendNoticeSids.delete(key);
     clearWebGuardrailNoticeKeysForSession(key);
     webApprovalReplayTerminalSeq.delete(key);
+    webSessionTerminalFenceSeq.delete(key);
     const approvalPrefix = key + "\u0000";
     for (const dedupKey of [...webApprovalNoticeIds.keys()]) {
       if (dedupKey.startsWith(approvalPrefix)) webApprovalNoticeIds.delete(dedupKey);
@@ -5174,6 +5223,10 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
     // terminal advances this session's terminal sequence — if the catch-up snapshot is still in flight
     // across it, the sequence mismatch on return invalidates the whole batch; the waiting notice/busy face must not be re-inserted into a finished session.
     bumpWebApprovalReplayTerminalSeq(sid);
+    // Session-terminal fence bump (round-35 P2-5): consumed by the session
+    // switch's publish check — a terminal newer than the fetched timing log
+    // suppresses the stale foreground-wait reconstruction.
+    bumpWebSessionTerminalFence(sid);
     // Guardrail notice dedup keys are scoped to the turn (round-32 review m):
     // clearing here lets a later turn's same session+tool+reason denial notify
     // again, while reconnect replays of the just-finished turn still dedup.

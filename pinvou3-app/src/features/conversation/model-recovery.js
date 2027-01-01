@@ -557,7 +557,36 @@ export function analyzeRecoveryTimeline(events = []) {
         ));
       }
       if (entry) {
-        if (entry.closed || entry.receipt.state !== 'waiting') return true;
+        if (entry.closed) {
+          // Query/apply parity for the closure consult (round-35 P2-8): the
+          // analyzer's APPLY path reopens a cancelled/stopped entry on a
+          // strictly newer attempt (the forwarder admits that rewait — see
+          // forwarder.rs cancelled_and_stopped_receipts_allow_same_operation_
+          // reopen), but the frontend never records child receipts, so the
+          // consult analyzes the saved closure WITHOUT the new row and used
+          // to report the saved closure as final, suppressing the legitimate
+          // attempt-N+1 card. Mirror the closed-entry reopen rule by attempt
+          // and closure kind: cancelled/stopped reopen on a strictly newer
+          // attempt, recovered/interrupted stay episode final, and any
+          // non-waiting query stays closure evidence. Stale replays (same or
+          // lower attempt) stay rejected, and a turn-blocked entry cannot
+          // reopen. The agent_terminal query rule keeps its pinned stricter
+          // behavior (an equal-attempt replay of the consumed receipt stays
+          // closed — recovery_review_gaps Finding 7).
+          if (receipt.state === 'waiting'
+            && isReopenableTerminalState(entry.closedState)
+            && !entry.turnClosed) {
+            const closedAttempt = entry.closedAttempt;
+            const nextAttempt = numericAttempt(receipt);
+            const turnBlocked = Boolean(turnFilter && isTurnTerminated(turnFilter));
+            if (!turnBlocked
+              && closedAttempt != null && nextAttempt != null && nextAttempt > closedAttempt) {
+              return false;
+            }
+          }
+          return true;
+        }
+        if (entry.receipt.state !== 'waiting') return true;
         if (!agentId && isTurnTerminated(entry.turnId || turnFilter)) return true;
         return false;
       }

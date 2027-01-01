@@ -27,6 +27,7 @@ import {
   markNativeLaneAuthoritativeReload,
 } from '../src/features/codex/code-native-lane.js';
 import { pairDeepSeekTimeline, projectDeepSeekConversation } from '../src/features/conversation/deepseek-conversation.js';
+import { reloadSessionAfterRewind } from '../src/features/codex/checkpoints.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.join(here, '..');
@@ -3421,13 +3422,17 @@ test('P3 placements Set-dedupe keeps a duplicate prior local start from shifting
     'the child card stays in the second turn slice — the duplicate prior start row must not shift priorUserSlices');
 });
 
-test('P3-4 non-authoritative failed timeline fetch consciously skips the pending replay', async () => {
+test('P3-4 round-35: pending questions replay even when only the timeline read fails', async () => {
   // 159eb62a4 prefixed shouldReplayPending with !timelineFetchFailed; the
   // commit message documents only the authoritative arm, but the skip also
-  // applies to non-authoritative loads: a switch-back whose
-  // get_session_timeline failed loses the question-card restoration until the
-  // next successful load, while busy resynthesis is unaffected. Pin the
-  // conscious conservative behavior (review round-6 lane A3 A3-2).
+  // applied to non-authoritative loads: a switch-back whose
+  // get_session_timeline failed lost the question-card restoration until the
+  // next successful load, while busy resynthesis stayed unaffected. The
+  // question was broadcast exactly once and the user could not answer it
+  // (round-35 P2-6): the pending-input response succeeded, so the current
+  // questions must replay independently of timeline availability. The failed
+  // fetch still skips only the timeline reconstruction and the authoritative
+  // arming consume (see hydrateNativeLane's early return).
   const loadOnce = async timelineOk => {
     const lane = createNativeLane();
     const invoke = cmd => {
@@ -3445,6 +3450,7 @@ test('P3-4 non-authoritative failed timeline fetch consciously skips the pending
     const result = await loadNativeSessionLaneSnapshot({ lane, sessionId: 'replay-skip-pin', language: 'en', invoke });
     return {
       busy: result.lane.busy,
+      timelineFetchFailed: result.timelineFetchFailed === true,
       cards: result.lane.items.filter(item => item.type === 'user_input' && item.toolCallId === 'req-replay-skip').length,
     };
   };
@@ -3453,7 +3459,8 @@ test('P3-4 non-authoritative failed timeline fetch consciously skips the pending
   assert.equal(control.cards, 1, 'control: a healthy timeline load replays the pending question card');
   const skipped = await loadOnce(false);
   assert.equal(skipped.busy, true, 'busy resynthesis still runs on the failed-timeline load');
-  assert.equal(skipped.cards, 0, 'conscious: the pending replay is skipped with the failed timeline fetch');
+  assert.equal(skipped.timelineFetchFailed, true, 'the failed timeline fetch is surfaced on the result');
+  assert.equal(skipped.cards, 1, 'the successful pending-input response replays the question card despite the timeline failure');
 });
 
 test('P4-2b control: the unaligned deficit branch consciously keeps the ghost-landed Interrupted card', () => {
@@ -3478,4 +3485,318 @@ test('P4-2b control: the unaligned deficit branch consciously keeps the ghost-la
   assert.deepEqual(projection.turns.map(turn => turn.status), ['Completed', 'Interrupted'],
     'conscious residual: the recordless T3 Interrupted record lands on the ghost bubble (A11 F3)');
   assert.equal(projection.turns[0].error, null, 'turn A keeps its clean Completed record');
+});
+
+// ── Round-35 P2 wave (zhuowp 2027-01-01): native send state, scheduled
+// conversations, reload and retry. Each test pins the reviewer's event-order
+// model against the exact await windows of loadNativeSessionLaneSnapshot and
+// the classic hydrate branches. ─────────────────────────────────────────────
+
+test('round-35 P2-1: a detached child wait during an idle refresh keeps the lane sendable', async () => {
+  // Event-order model: the parent lane is idle (a finished turn, no open
+  // turn); a refresh load is in flight; the child agent's waiting receipt
+  // arrives mid-load and materializes its card. The card must stay visible
+  // WITHOUT flipping the lane busy: the child's settlement never completes a
+  // parent turn, so a busy flip here disabled sending permanently (the pre-fix
+  // reconcile counted the child card as foreground activity and overrode the
+  // idle pending result). A foreground (agent-less) wait keeps the existing
+  // conservative activity contract — that arm is the discriminator.
+  const loadWithMidAwaitReceipt = async receipt => {
+    const lane = createNativeLane();
+    const timelineReached = deferred();
+    const timelineReply = deferred();
+    const pendingReached = deferred();
+    const pendingReply = deferred();
+    const invoke = cmd => {
+      if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('settled parent turn')] });
+      if (cmd === 'get_session_timeline') {
+        timelineReached.resolve();
+        return timelineReply.promise.then(() => [
+          { turn_id: 'T1', event: 'user_start', timestamp: Date.now() - 8000 },
+          { turn_id: 'T1', event: 'assistant_done', timestamp: Date.now() - 7000, status: 'Completed' },
+        ]);
+      }
+      if (cmd === 'get_pending_user_inputs') {
+        pendingReached.resolve();
+        return pendingReply.promise;
+      }
+      return Promise.resolve([]);
+    };
+    const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 'r35-child-idle', language: 'en', invoke });
+    await timelineReached.promise;
+    applyNativeChatEvent(lane, 'chat:transient_error', { session_id: 'r35-child-idle', model_recovery: receipt }, { language: 'en' });
+    timelineReply.resolve();
+    await pendingReached.promise;
+    pendingReply.resolve({ busy: false, pending: [] });
+    const result = await run;
+    return {
+      busy: result.lane.busy,
+      thinkingActive: Boolean(result.lane.thinking && result.lane.thinking.active),
+      cards: visibleWaits(result.lane.items).length,
+    };
+  };
+  const child = await loadWithMidAwaitReceipt({
+    agent_id: 'child-r35', operation_id: 'op-child-r35', state: 'waiting',
+    attempt: 1, max_attempts: 10, next_retry_at_ms: deadline,
+  });
+  assert.equal(child.cards, 1, 'the detached child wait still materializes its card');
+  assert.equal(child.busy, false, 'the child wait must not flip the idle parent lane busy');
+  assert.equal(child.thinkingActive, false, 'no thinking face without a parent turn');
+
+  const foreground = await loadWithMidAwaitReceipt({
+    operation_id: 'op-fg-r35', state: 'waiting', attempt: 1, max_attempts: 10, next_retry_at_ms: deadline,
+  });
+  assert.equal(foreground.cards, 1, 'a foreground wait still materializes its card');
+  assert.equal(foreground.busy, true, 'control: a foreground wait keeps the conservative activity contract');
+});
+
+test('round-35 P2-2: a send rejected after a racing refresh restores the pre-send idle state', async () => {
+  // Event-order model: a loaded idle lane starts a refresh; the user sends
+  // during the timeline await (optimistic busy + pre-send snapshot busy=false);
+  // hydration finishes (the live reconcile legitimately sees the optimistic
+  // open start and restores busy); then the send rejects. The rollback must
+  // restore the PRE-SEND snapshot, not the hydrated optimistic busy: nothing
+  // accepted the turn, so no later event would ever clear the restored busy.
+  const lane = createNativeLane();
+  const timelineReached = deferred();
+  const timelineReply = deferred();
+  const pendingReached = deferred();
+  const pendingReply = deferred();
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('settled turn')] });
+    if (cmd === 'get_session_timeline') {
+      timelineReached.resolve();
+      return timelineReply.promise.then(() => []);
+    }
+    if (cmd === 'get_pending_user_inputs') {
+      pendingReached.resolve();
+      return pendingReply.promise;
+    }
+    return Promise.resolve([]);
+  };
+  const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 'r35-send-refresh', language: 'en', invoke });
+  await timelineReached.promise;
+  const bubbleId = appendLocalUserMessage(lane, 'queued send');
+  assert.equal(lane.busy, true, 'the optimistic send is busy in flight');
+  timelineReply.resolve();
+  await pendingReached.promise;
+  pendingReply.resolve({ busy: false, pending: [] });
+  await run;
+  assert.equal(lane.busy, true, 'hydration keeps the optimistic send busy (live reconcile)');
+  assert.equal(lane.optimisticRecoveryUndo.busy, false,
+    'hydration re-keys the rollback baseline without overwriting the pre-send busy (round-35 P2-2)');
+  removeLocalUserMessage(lane, bubbleId);
+  assert.equal(lane.busy, false, 'the rejected send restores the pre-send idle state');
+  assert.ok(!lane.thinking || !lane.thinking.active, 'no thinking face survives the rollback');
+  assert.equal(lane.timeline.some(event => event && event.event === 'user_start'), false,
+    'the optimistic start is rolled back with no accepted turn');
+});
+
+test('round-35 P2-3: terminal state is resampled after the fence re-read await', async () => {
+  // Event-order model: turn 1 is open when the load starts; turn 1 finishes
+  // and turn 2 starts during the first pending query (fence change + live open
+  // turn trigger the fresh re-read); turn 2 finishes DURING the second
+  // pending query and the registry returns an idle result. The pre-await
+  // activity sample (turn 2 open) must not survive the last await: the lane
+  // would be restored busy with no turn left to clear it.
+  const lane = createNativeLane();
+  applyNativeChatEvent(lane, 'chat:user_message', { session_id: 'r35-resample', content: 'turn one' }, { language: 'en' });
+  const firstPendingReached = deferred();
+  const firstPendingReply = deferred();
+  const secondPendingReached = deferred();
+  const secondPendingReply = deferred();
+  let pendingReads = 0;
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('turn one')] });
+    if (cmd === 'get_session_timeline') return Promise.resolve([]);
+    if (cmd === 'get_pending_user_inputs') {
+      pendingReads += 1;
+      if (pendingReads === 1) {
+        firstPendingReached.resolve();
+        return firstPendingReply.promise;
+      }
+      secondPendingReached.resolve();
+      return secondPendingReply.promise;
+    }
+    return Promise.resolve([]);
+  };
+  const run = loadNativeSessionLaneSnapshot({ lane, sessionId: 'r35-resample', language: 'en', invoke });
+  await firstPendingReached.promise;
+  applyNativeChatEvent(lane, 'chat:done', { session_id: 'r35-resample', status: 'Completed' }, { language: 'en' });
+  applyNativeChatEvent(lane, 'chat:user_message', { session_id: 'r35-resample', content: 'turn two' }, { language: 'en' });
+  firstPendingReply.resolve({ busy: true, pending: [] });
+  await secondPendingReached.promise;
+  applyNativeChatEvent(lane, 'chat:done', { session_id: 'r35-resample', status: 'Completed' }, { language: 'en' });
+  secondPendingReply.resolve({ busy: false, pending: [] });
+  const result = await run;
+  assert.equal(pendingReads, 2, 'the fence change + live open turn triggered the fresh re-read');
+  assert.equal(result.lane.busy, false, 'the lane resamples idle after the turn finished inside the re-read window');
+  assert.ok(!result.lane.thinking || !result.lane.thinking.active, 'no thinking face on the resampled idle lane');
+});
+
+test('round-35 P2-8: the closure consult respects attempt and closure kind for reopens', () => {
+  // Forwarder contract (forwarder.rs cancelled_and_stopped_receipts_allow_
+  // same_operation_reopen): a cancelled/stopped settle does NOT tombstone the
+  // operation — the forwarder admits a new wait at a strictly newer attempt.
+  // The analyzer's APPLY path already reopens such lineages; the QUERY path
+  // (isReceiptClosed, consumed by the hydration/upsert closure consult) used
+  // to report the saved closure as final, so a reload suppressed the new
+  // attempt-3 card. The query must mirror the apply rule: cancelled/stopped
+  // reopen on a strictly newer attempt, recovered/interrupted stay episode
+  // final, stale replays stay rejected. agent_terminal keeps its pinned
+  // stricter query rule (an equal-attempt replay of the consumed receipt
+  // stays closed — gaps Finding 7).
+  for (const terminalState of ['stopped', 'cancelled']) {
+    const rows = () => [
+      { turn_id: 'agent:c8', event: 'model_recovery', timestamp: 1, model_recovery: { agent_id: 'c8', operation_id: 'op-r35', state: 'waiting', attempt: 2, max_attempts: 10, next_retry_at_ms: deadline } },
+      { turn_id: 'agent:c8', event: 'model_recovery', timestamp: 2, model_recovery: { agent_id: 'c8', operation_id: 'op-r35', state: terminalState, attempt: 2, max_attempts: 10, next_retry_at_ms: null } },
+    ];
+    const analysis = analyzeRecoveryTimeline(rows());
+    const attempt3 = { agent_id: 'c8', operation_id: 'op-r35', state: 'waiting', attempt: 3, max_attempts: 10, next_retry_at_ms: deadline };
+    const attempt2Replay = { agent_id: 'c8', operation_id: 'op-r35', state: 'waiting', attempt: 2, max_attempts: 10, next_retry_at_ms: deadline };
+    assert.equal(analysis.isReceiptClosed(attempt3, null), false,
+      `${terminalState}: the strictly newer attempt is not closed for the closure consult`);
+    assert.equal(isRecoveryNoticeClosedInTimeline(attempt3, rows(), 'agent:c8'), false,
+      `${terminalState}: the timeline-array consult agrees`);
+    assert.equal(analysis.isReceiptClosed(attempt2Replay, null), true,
+      `${terminalState}: the same-attempt replay stays rejected`);
+    assert.equal(analysis.isReceiptClosed({ ...attempt2Replay, attempt: 1 }, null), true,
+      `${terminalState}: a lower attempt stays rejected`);
+
+    // Live native lane: the child receipt is never pushed to the lane
+    // timeline by the transient_error handler, so the consult analyzes the
+    // saved closure without the new row — the new attempt-3 wait must still
+    // materialize its card.
+    const lane = createNativeLane();
+    hydrateNativeLane(lane, { messages: [] }, rows(), { language: 'en', busy: false });
+    applyNativeChatEvent(lane, 'chat:transient_error', { session_id: 'r35-reopen', model_recovery: attempt3 }, { language: 'en' });
+    assert.equal(visibleWaits(lane.items).filter(item => item.modelRecovery.operation_id === 'op-r35').length, 1,
+      `${terminalState}: the reopened attempt-3 wait shows its card after reload`);
+  }
+  for (const finalState of ['recovered', 'interrupted']) {
+    const rows = () => [
+      { turn_id: 'agent:c8', event: 'model_recovery', timestamp: 1, model_recovery: { agent_id: 'c8', operation_id: 'op-r35-final', state: 'waiting', attempt: 2, max_attempts: 10, next_retry_at_ms: deadline } },
+      { turn_id: 'agent:c8', event: 'model_recovery', timestamp: 2, model_recovery: { agent_id: 'c8', operation_id: 'op-r35-final', state: finalState, attempt: 2, max_attempts: 10, next_retry_at_ms: null } },
+    ];
+    const analysis = analyzeRecoveryTimeline(rows());
+    assert.equal(analysis.isReceiptClosed({ agent_id: 'c8', operation_id: 'op-r35-final', state: 'waiting', attempt: 3, max_attempts: 10, next_retry_at_ms: deadline }, null), true,
+      `${finalState}: an episode-final lineage stays closed even for a newer attempt`);
+    const lane = createNativeLane();
+    hydrateNativeLane(lane, { messages: [] }, rows(), { language: 'en', busy: false });
+    applyNativeChatEvent(lane, 'chat:transient_error', { session_id: 'r35-final', model_recovery: { agent_id: 'c8', operation_id: 'op-r35-final', state: 'waiting', attempt: 3, max_attempts: 10, next_retry_at_ms: deadline } }, { language: 'en' });
+    assert.equal(visibleWaits(lane.items).length, 0,
+      `${finalState}: the suppressed stale replay does not create a card`);
+  }
+});
+
+test('round-35 P2-7: the loader surfaces an incomplete authoritative reload', async () => {
+  // After a committed rewind/undo, a failed timeline read keeps the prior
+  // content and the retry arming (hydrateNativeLane's early return) but the
+  // loader used to return normally, so CodexAcpView closed the recovery UI
+  // while the screen still displayed pre-rewind content. The result must
+  // carry the failure so the reload-only retry is retained.
+  const lane = createNativeLane();
+  lane.items.push({ id: 1, type: 'user', text: 'pre-rewind content' });
+  markNativeLaneAuthoritativeReload(lane);
+  const invoke = cmd => {
+    if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('rewound transcript')] });
+    if (cmd === 'get_session_timeline') return Promise.reject(new Error('timeline down'));
+    if (cmd === 'get_pending_user_inputs') return Promise.resolve({ busy: false, pending: [] });
+    return Promise.resolve([]);
+  };
+  const result = await loadNativeSessionLaneSnapshot({
+    lane, sessionId: 'r35-incomplete', language: 'en', invoke, authoritative: true,
+  });
+  assert.equal(result.timelineFetchFailed, true, 'the failed timeline read is surfaced on the result');
+  assert.equal(lane.needsAuthoritativeReload, true, 'the authoritative retry stays armed');
+  assert.equal(lane.items.some(item => item.type === 'user' && item.text === 'pre-rewind content'), true,
+    'prior content stays untouched (no reconstruction)');
+
+  // reloadSessionAfterRewind maps the loader result to the incomplete flag
+  // next to its error surface (same dependency-injected orchestration).
+  const bump = () => {};
+  const incomplete = await reloadSessionAfterRewind({ reload: async () => ({ reloadIncomplete: true }), bumpTick: bump });
+  assert.deepEqual(incomplete, { error: null, incomplete: true }, 'an incomplete reload surfaces without an error');
+  const healthy = await reloadSessionAfterRewind({ reload: async () => ({}), bumpTick: bump });
+  assert.deepEqual(healthy, { error: null, incomplete: false }, 'a complete reload reports not-incomplete');
+  const failed = await reloadSessionAfterRewind({ reload: async () => { throw new Error('boom'); }, bumpTick: bump });
+  assert.equal(failed.error, 'boom', 'a thrown reload keeps its error surface');
+  assert.equal(failed.incomplete, false, 'a thrown reload is not the incomplete arm');
+});
+
+test('round-35 P2-4: a busy activation with an empty buffer rebuilds the persisted foreground wait (web)', async () => {
+  // Event-order model: a fresh client's background activation (a remote user
+  // message for the running task) marks the buffer busy before the durable
+  // history loads; opening the session then takes the live-presentation
+  // branch with ZERO cached cards, and the persisted foreground wait in the
+  // timing log was never rebuilt. The live branch must merge the unclosed
+  // persisted notices by identity, deduped against live counterparts.
+  const rt = bootWebBridge();
+  const t0 = Date.now() - 60_000;
+  const waitReceipt = { state: 'waiting', attempt: 2, max_attempts: 10, operation_id: 'op-r35-persist', next_retry_at_ms: t0 + 120_000 };
+  const timelineRows = () => [
+    { turn_id: 'T-persist', event: 'user_start', timestamp: t0 },
+    { turn_id: 'T-persist', event: 'model_recovery', timestamp: t0 + 10, model_recovery: waitReceipt },
+  ];
+  rt.setHandler('get_session_timeline', async () => timelineRows());
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedChunk(id));
+  // Background activation: the running task's remote user message marks the
+  // fresh buffer busy with no cards.
+  rt.emit('chat:user_message', { session_id: 'S-persist', content: 'run turn' });
+  assert.equal(await rt.sessions.switchToSession('S-persist'), true);
+  assert.equal(rt.view().busy, true, 'the activated run keeps the busy face');
+  assert.equal(visibleWaits(rt.view().chatItems).length, 1,
+    'the persisted foreground wait is rebuilt on the live-branch hydrate');
+
+  // Identity dedupe: when the live buffer already carries the same lineage's
+  // card, the reconstruction must not duplicate it.
+  const rt2 = bootWebBridge();
+  rt2.setHandler('get_session_timeline', async () => timelineRows());
+  rt2.setHandler('web_access_load_session_chunk', ({ id }) => savedChunk(id, 'rev-persist-2'));
+  rt2.emit('chat:user_message', { session_id: 'S-persist-2', content: 'run turn' });
+  rt2.emit('chat:transient_error', { session_id: 'S-persist-2', error: 'Rate limit exceeded: dedupe', model_recovery: waitReceipt });
+  assert.equal(await rt2.sessions.switchToSession('S-persist-2'), true);
+  assert.equal(visibleWaits(rt2.view().chatItems).length, 1,
+    'the live card and the persisted reconstruction dedupe to one card');
+});
+
+test('round-35 P2-5: a chat:done racing the timeline fetch stops the stale wait from being published (web)', async () => {
+  // Event-order model (scheduled run): the timeline read returns the wait
+  // row; completion (chat:done) arrives while the transcript load is still in
+  // flight; the switch then installs the OLDER timeline and reconstructs the
+  // wait. Scheduled runs skip the ordinary post-done reconciliation, so the
+  // stale card would stick. The publish path must check for a newer terminal
+  // event before reconstructing foreground waits from the stale log.
+  const buildBridge = () => {
+    const instance = bootWebBridge();
+    const t0 = Date.now() - 60_000;
+    instance.setHandler('get_session_timeline', async () => [
+      { turn_id: 'T-sched', event: 'user_start', timestamp: t0 },
+      { turn_id: 'T-sched', event: 'model_recovery', timestamp: t0 + 10, model_recovery: { state: 'waiting', attempt: 1, max_attempts: 10, operation_id: 'op-r35-sched', next_retry_at_ms: t0 + 120_000 } },
+    ]);
+    return instance;
+  };
+  const saved = savedChunk('sched-r35', 'rev-sched-1');
+
+  // Control: without the racing terminal, the persisted wait is reconstructed
+  // (cold open of the same scheduled session — no activation, no terminal).
+  const control = buildBridge();
+  control.setHandler('web_access_load_session_chunk', async () => saved);
+  assert.equal(await control.sessions.switchToSession('sched-r35'), true);
+  assert.equal(visibleWaits(control.view().chatItems).length, 1,
+    'control: an unclosed persisted wait is reconstructed on a scheduled session open');
+
+  // Race: chat:done lands while the transcript load is in flight.
+  const rt = buildBridge();
+  let releaseLoad;
+  rt.setHandler('web_access_load_session_chunk', () => new Promise(resolve => { releaseLoad = () => { resolve(saved); }; }));
+  rt.emit('chat:user_message', { session_id: 'sched-r35', content: 'run turn' });
+  const switchPromise = rt.sessions.switchToSession('sched-r35');
+  await new Promise(resolve => { setTimeout(resolve, 0); });
+  rt.emit('chat:done', { session_id: 'sched-r35', status: 'Completed' });
+  releaseLoad();
+  assert.equal(await switchPromise, true);
+  assert.equal(rt.view().busy, false, 'the racing terminal released the busy face');
+  assert.equal(visibleWaits(rt.view().chatItems).length, 0,
+    'the stale wait reconstruction is not published after the newer terminal');
 });

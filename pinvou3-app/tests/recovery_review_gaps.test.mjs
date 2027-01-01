@@ -1036,3 +1036,72 @@ test('A16 fix: a numeric turn_id settled prior row still fires the regressive gu
     event.event === 'model_recovery' && event.model_recovery?.state === 'waiting'
   )).length, 0, 'the string-typed control keeps refusing the regressive replay');
 });
+
+// ── Round-35 P2-7: an incomplete authoritative reload keeps the recovery UI ──
+
+test('round-35 P2-7: rewind/undo retain the reload-only retry when the reload is incomplete (source tripwire)', () => {
+  // After a committed rewind or undo, a failed get_session_timeline read
+  // hydrates nothing (hydrateNativeLane's authoritative early return keeps
+  // the prior content and the arming) but used to resolve normally, so both
+  // confirmRewind and confirmRewindUndo closed the recovery UI while the
+  // screen still displayed pre-rewind content. The React component closure is
+  // not reachable from this vm harness, so the consumption contract is pinned
+  // structurally: the loader surfaces `timelineFetchFailed`, the shared
+  // reload orchestration maps it to `incomplete`, and both flows take the
+  // reloadFailed (reload-only retry) path on `incomplete` BEFORE the
+  // success-path close, surfacing the dedicated incomplete copy.
+  const viewSource = readSrc('src/features/codex/CodexAcpView.jsx');
+  const checkpointsSource = readSrc('src/features/codex/checkpoints.js');
+  const laneSource = readSrc('src/features/codex/code-native-lane.js');
+
+  // Loader surface: the snapshot loader result carries the failed fetch.
+  assert.match(laneSource, /timelineFetchFailed,\s*\n\s*pendingUnavailable,/,
+    'loadNativeSessionLaneSnapshot returns timelineFetchFailed next to pendingUnavailable');
+
+  // Orchestration: reloadSessionAfterRewind maps reloadIncomplete to incomplete.
+  const orchestrateStart = checkpointsSource.indexOf('export async function reloadSessionAfterRewind');
+  const orchestrateBody = checkpointsSource.slice(orchestrateStart, checkpointsSource.indexOf('\n}', orchestrateStart));
+  assert.match(orchestrateBody, /reloadIncomplete/,
+    'reloadSessionAfterRewind reads the reload result reloadIncomplete flag');
+  assert.match(orchestrateBody, /incomplete/,
+    'reloadSessionAfterRewind returns the incomplete flag');
+
+  const rewindStart = viewSource.indexOf('async function confirmRewind()');
+  const undoStart = viewSource.indexOf('async function confirmRewindUndo()');
+  const nextFn = viewSource.indexOf('async function resyncAcpSessionAfterGap(');
+  assert.ok(rewindStart >= 0 && undoStart > rewindStart && nextFn > undoStart,
+    'both mutation functions stay sliceable for this tripwire');
+  const rewindBody = viewSource.slice(rewindStart, undoStart);
+  const undoBody = viewSource.slice(undoStart, nextFn);
+  for (const [name, body, closeMarker] of [
+    ['confirmRewind', rewindBody, 'setRewindTarget(null)'],
+    ['confirmRewindUndo', undoBody, 'setRewindUndoEntry(null)'],
+  ]) {
+    const reloadAwaitAt = body.indexOf('await reloadSessionAfterRewind({');
+    const incompleteAt = body.indexOf('if (reloadIncomplete) {');
+    const closeAt = body.indexOf(closeMarker);
+    assert.ok(reloadAwaitAt >= 0, name + ' awaits the shared reload orchestration');
+    assert.ok(incompleteAt > reloadAwaitAt, name + ' handles the incomplete arm after the reload await');
+    assert.ok(closeAt > incompleteAt, name + ' closes the recovery UI only after the incomplete arm');
+    assert.match(body, /incomplete: reloadIncomplete\s*} = await reloadSessionAfterRewind/,
+      name + ' destructures the incomplete flag from the orchestration');
+    // Brace-count the if-arm so the slice covers the whole block (a naive
+    // first-'}' search stops at the setRewindTarget object literal).
+    let armDepth = 0;
+    let armEnd = incompleteAt;
+    for (let i = incompleteAt; i < body.length; i += 1) {
+      if (body[i] === '{') armDepth += 1;
+      else if (body[i] === '}') {
+        armDepth -= 1;
+        if (armDepth === 0) { armEnd = i; break; }
+      }
+    }
+    const incompleteArm = body.slice(incompleteAt, armEnd + 1);
+    assert.match(incompleteArm, /reloadFailed: true/,
+      name + ' retains the reload-only retry on the incomplete arm');
+    assert.match(incompleteArm, /rewindReloadIncomplete/,
+      name + ' surfaces the dedicated incomplete copy');
+    assert.equal(body.split('if (reloadIncomplete) {').length - 1, 1,
+      name + ' has exactly one incomplete arm');
+  }
+});

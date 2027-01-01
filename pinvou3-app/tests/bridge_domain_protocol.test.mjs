@@ -297,7 +297,12 @@ const expectedProtocolHashes = {
   // listener now calls the shared recoveryAgentId predicate directly instead
   // of an inline agent_id fallback (same foreground/child routing, no new
   // event or payload surface — only the captured listener body text moves).
-  chat: '6c65dec6ce750f3cd5d432429cfc248c3e87a35383f525420a57a6dbab7a946b',
+  // Recomputed for the PR #1037 round-35 wave: the chat:done listener now
+  // bumps the session-terminal fence (bumpSessionTerminalFence(sid)) inside
+  // the captured listen(...) body — the switch-publish staleness gate for
+  // persisted foreground-wait reconstruction. No new invoke or listen
+  // entries, no event or payload surface change.
+  chat: '2824f5edb9847615e7d8b11da7b5fa8d6a244a5713a08e2b359d62e03a5e5a22',
 
   // Recomputed for the shared-helper dedup (see batch note above).
   dependencies: 'bcc3fb2ec60c5e80df5ac86bc8b4e14c810aa449d5ee5f4e3bc8ab1f32ffdff3',
@@ -524,7 +529,12 @@ const expectedProtocolHashes = {
   // cached-restore dedupe moved to the shared
   // PinvouBridgeShared.dedupeCachedAndPersistedRecoveryNotices body outside
   // the hashed spans. No new command or event surface.
-  webWireSurface: '92d0776f6502042c16d14534e42f64625c473a18ca45d0078eea363425c44654',
+  // Recomputed for the PR #1037 round-35 wave: the web chat:done listener now
+  // bumps the session-terminal fence (bumpWebSessionTerminalFence(sid))
+  // inside the captured listen(...) body — the switch-publish staleness gate
+  // for persisted foreground-wait reconstruction. No new invoke or listen
+  // entries, no event or payload surface change.
+  webWireSurface: '2c96bd8bfa071ab1150946c636d259b269c99c63764ef18b6ecb446108ca8ac7',
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {
