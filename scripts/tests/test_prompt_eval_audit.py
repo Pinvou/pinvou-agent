@@ -892,6 +892,41 @@ class Round2RunBindingAndLaunderingTests(unittest.TestCase):
                                     rf"\(status={status_shown}\)"):
                     audit.audit(root)
 
+    def test_completed_after_deadline_conjunct_contradicts_a_completed_claim(self):
+        # Coverage pin (born green; the conjunct was unpinned suite-wide): a
+        # receipt claiming completed=True over a report the completion
+        # predicate itself marks completed_after_deadline contradicts
+        # exactly like the timed_out conjunct — the deadline-overrun report
+        # recomputes expected_completed False.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-consult"
+            trial.mkdir(parents=True)
+            (trial / "response-0.json").write_text(json.dumps(
+                {"status": "completed", "completed_after_deadline": True}))
+            self._write_run(root, [self._receipt_row(
+                checks={"completed": True, "turn_trace_available": False,
+                        "no_tools": True, "answered": False, "no_files": True})])
+            with self.assertRaisesRegex(
+                    ValueError, r"checks\.completed contradicts response report "
+                                r"\(status='completed'\)"):
+                audit.audit(root)
+        # Honest control: the conjunct fires only on the declared overrun —
+        # a plain completed report keeps admitting the matching receipt.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-consult"
+            trial.mkdir(parents=True)
+            (trial / "response-0.json").write_text(json.dumps(
+                {"status": "completed", "completed_after_deadline": False}))
+            self._write_run(root, [self._receipt_row(
+                checks={"completed": True, "turn_trace_available": False,
+                        "no_tools": True, "answered": False, "no_files": True})])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            self.assertTrue(json.loads(out.getvalue().strip())["checks"]["completed"])
+
 
 class ToolEventPairingTests(unittest.TestCase):
     """The pairing loop previously rescanned the whole event list per block
@@ -1631,6 +1666,32 @@ class AuditReentryMarkerGuardTests(unittest.TestCase):
                     r"audit applies to raw automatic receipts only "
                     r"\(re-auditing would silently re-baseline the automatic record\)"):
                 audit.audit(root)
+
+    def test_adjudication_output_rows_are_not_audit_marker_rejections(self):
+        # Chain invariant (verdict r8 coverage pin, born green): the linear
+        # chain is audit -> apply-prompt-adjudication; adjudication's output
+        # markers (adjudication / adjudication_version / automatic_passed —
+        # the REAL apply output shape) are not audit markers, so an
+        # adjudicated row reaching audit() is processed as a normal receipt
+        # row rather than rejected by the re-entry guard. The reverse
+        # direction (adjudication rejecting audit output) is guarded on the
+        # apply side; the guard here names audit markers only.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_raw_run(root)
+            row = json.loads((root / "results.jsonl").read_text(encoding="utf-8"))
+            row["automatic_passed"] = row["passed"]
+            row["adjudication"] = {"packet_id": "p1", "note": "keep",
+                                   "reviewer": "r1", "run_id": None}
+            row["adjudication_version"] = "uniform-corrections-v1"
+            (root / "results.jsonl").write_text(json.dumps(row) + "\n",
+                                                encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            emitted = json.loads(out.getvalue().strip())
+            self.assertEqual(emitted["adjudication_version"], "uniform-corrections-v1")
+            self.assertEqual(emitted["automatic_passed"], row["passed"])
 
     def test_each_audit_marker_alone_rejects_the_row(self):
         # Live-bound to AUDIT_OUTPUT_MARKERS: a marker added to (or removed
