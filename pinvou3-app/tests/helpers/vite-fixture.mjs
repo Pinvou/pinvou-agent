@@ -108,6 +108,17 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
   let server;
   let nativeClose;
   let setupFailed = false;
+  // True once the caller-side deadline rejected the race while
+  // createViteServer was still pending. A timeout is not a definitive setup
+  // rejection: the native server may still be starting (a configureServer
+  // hook can even already be listening), so a timed-out setup never confirms
+  // a release by itself.
+  let setupTimedOut = false;
+  // True only after a late-materialised native server's close() resolved.
+  // Until then no shutdown is confirmable, so the receipt stays non-released
+  // and the owned cacheDir is retained — a late close failure must not
+  // promote either.
+  let lateClosedConfirmed = false;
   // Teardown can begin while createViteServer is still unsettled. Until it
   // settles there is no way to know whether a native server exists, so no
   // shutdown may be confirmed and the owned cacheDir must survive.
@@ -131,12 +142,16 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
     verify: async () => {
       // An unsettled setup can still start a server, so it is never confirmable.
       if (!settled) return false;
-      // A failed setup never started a server: there is nothing whose
-      // shutdown needs confirming, so verification passes and the owned
-      // directory is retired. Retention is for unconfirmed LIVE servers,
-      // not for never-started ones (a poisoned verify here leaked the
-      // cacheDir and filed a misleading unconfirmed receipt per failure).
+      // A definitively failed setup never started a server: there is nothing
+      // whose shutdown needs confirming, so verification passes and the
+      // owned directory is retired. Retention is for unconfirmed LIVE
+      // servers, not for never-started ones (a poisoned verify here leaked
+      // the cacheDir and filed a misleading unconfirmed receipt per failure).
       if (setupFailed) return true;
+      // A timed-out setup is not a definitive rejection (see setupTimedOut):
+      // it is confirmable only through the late server's actual shutdown,
+      // never through `server`, which the race never populated.
+      if (setupTimedOut) return lateClosedConfirmed;
       return !server?.httpServer?.listening;
     },
     remove: () => directory.remove(),
@@ -147,22 +162,27 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
     throw primary;
   }
   try {
-    let setupTimedOut = false;
     const vitePromise = Promise.resolve().then(() => createViteServer({
       ...config,
       cacheDir: directory.path,
       server: { ...config.server, host: '127.0.0.1', port: 0, strictPort: true, hmr: false, ws: config.server?.middlewareMode ? false : {}, watch: null },
     }));
     // If setup times out while Vite is still starting, the late server (if one
-    // ever materialises) must close itself instead of holding a bound port or
-    // keeping the event loop alive after the cacheDir is retired. Handlers are
-    // attached up front so neither late fulfilment nor late rejection can
-    // surface as an unhandled rejection.
+    // ever materialises) must still be closed, and only its actual confirmed
+    // shutdown may confirm the release. Route the late close through the same
+    // memoised closeNative the scope close uses: a close that already ran as
+    // a no-op is re-armed here once a real server exists, while a scope close
+    // that is still pending joins the same close instead of closing twice.
+    // Handlers are attached up front so neither late fulfilment nor late
+    // rejection can surface as an unhandled rejection.
     vitePromise.then((lateServer) => {
-      if (setupTimedOut) {
-        return Promise.resolve(lateServer.close()).catch(error => console.error('Vite fixture timed-out server close failed', error));
-      }
-    }, () => {});
+      if (!setupTimedOut) return;
+      nativeClose = lateServer.close.bind(lateServer);
+      nativeClosing = undefined;
+      return closeNative().then(() => {
+        lateClosedConfirmed = true;
+      }, error => console.error('Vite fixture timed-out server close failed', error));
+    }, () => { setupFailed = true; });
     let timer;
     try {
       server = await Promise.race([
@@ -187,9 +207,19 @@ export async function createServer({ setupTimeoutMs, ...config } = {}) {
     }
     return server;
   } catch (primary) {
-    setupFailed = !server;
     settle();
-    try { await release(); } catch (cleanup) { console.error('Vite fixture cleanup failed', cleanup); }
+    if (!setupTimedOut) {
+      // A definitive setup rejection never started a server: confirm the
+      // never-started release right here (review round 6). A timeout is
+      // different: the setup is still pending, so the resource stays
+      // registered with its cacheDir intact and the late-settlement handler
+      // above closes any late server; the next scope close then files either
+      // a confirmed release (shutdown confirmed) or an unconfirmed receipt
+      // (late close failed, or the setup never settled so no shutdown could
+      // be confirmed).
+      setupFailed = true;
+      try { await release(); } catch (cleanup) { console.error('Vite fixture cleanup failed', cleanup); }
+    }
     throw primary;
   }
 }

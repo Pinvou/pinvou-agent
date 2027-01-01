@@ -444,20 +444,37 @@ function privateTimeoutProbeEnv(tmpParent, extra = {}) {
 
 const OBSERVE_FIXTURE_ROOT = "const seen = fs.readdirSync(process.env.PINVOU_CI_FIXTURE_ROOT).filter(name => name.startsWith('pinvou-vite-')); console.log('OBSERVED_VITE_FIXTURES:' + JSON.stringify(seen));";
 
-function assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result) {
+// `expectedState` distinguishes the two legitimate endings of a caller-side
+// setup timeout: 'released' (the late server actually settled and its
+// confirmed shutdown let the scope release) versus a non-released retention
+// ('registered' for a child that died before any close could run, or
+// 'unconfirmed' for a close that ran without a confirmed shutdown). In both
+// non-released endings the owned cacheDir must survive: a timeout is not a
+// definitive setup rejection, so the receipt must never masquerade as
+// released and the cache must stay until an actual shutdown is confirmed.
+function assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result, expectedState) {
   const match = /OBSERVED_VITE_FIXTURES:(\[[^\n]*\])/u.exec(result.stdout);
   assert.ok(match, `probe must observe its fixture dir under PINVOU_CI_FIXTURE_ROOT; stdout=${result.stdout} stderr=${result.stderr}`);
   assert.ok(JSON.parse(match[1]).length > 0,
     `probe must create a pinvou-vite-* dir inside private PINVOU_CI_FIXTURE_ROOT before timing out, saw ${match[1]}`);
-  assert.deepEqual(fs.readdirSync(fixtureRoot), [],
-    'timed-out probe must leave its private PINVOU_CI_FIXTURE_ROOT empty');
-  assert.deepEqual(fs.readdirSync(tmpParent).filter(name => name.startsWith('pinvou-vite-')), [],
-    'timed-out probe must leave no pinvou-vite-* directories in its private TMPDIR');
   const receipts = fs.readdirSync(ledger).filter(name => name.endsWith('.json'))
     .map(name => JSON.parse(fs.readFileSync(path.join(ledger, name), 'utf8')));
   assert.ok(receipts.length > 0, 'timeout probe must file receipts into its private ledger');
-  assert.ok(receipts.every(receipt => receipt.schema === 1 && receipt.state === 'released'),
-    `timeout probe receipts in private ledger must all be released: ${JSON.stringify(receipts)}`);
+  if (expectedState === 'released') {
+    assert.deepEqual(fs.readdirSync(fixtureRoot), [],
+      'a timed-out probe whose late server closed cleanly must leave its private PINVOU_CI_FIXTURE_ROOT empty');
+    assert.deepEqual(fs.readdirSync(tmpParent).filter(name => name.startsWith('pinvou-vite-')), [],
+      'a released timeout probe must leave no pinvou-vite-* directories in its private TMPDIR');
+    assert.ok(receipts.every(receipt => receipt.schema === 1 && receipt.state === 'released'),
+      `timeout probe receipts in private ledger must all be released: ${JSON.stringify(receipts)}`);
+  } else {
+    // The cacheDir lives under the private PINVOU_CI_FIXTURE_ROOT (TMPDIR
+    // only hosts that root and the ledger), so retention is observable there.
+    assert.deepEqual(fs.readdirSync(fixtureRoot).filter(name => name.startsWith('pinvou-vite-')).length, 1,
+      `an unconfirmed timeout probe must retain exactly its pinvou-vite-* cacheDir, saw ${JSON.stringify(fs.readdirSync(fixtureRoot))}`);
+    assert.ok(receipts.every(receipt => receipt.schema === 1 && receipt.state === expectedState),
+      `timeout probe receipts must all stay ${expectedState}, never released: ${JSON.stringify(receipts)}`);
+  }
 }
 
 test('Vite setup timeout option and env override are validated and bounded', async t => {
@@ -480,7 +497,10 @@ test('Vite setup timeout option and env override are validated and bounded', asy
   });
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stderr, /Vite fixture setup timeout exceeded after 400ms/u);
-  assertTimeoutProbeCleanup({ tmpParent: envDir, ledger, fixtureRoot }, result);
+  // A hung setup never confirms a shutdown, so the receipt stays unfiled as
+  // released and the cacheDir is retained. The top-level rejection kills this
+  // child before any close runs, hence 'registered' (round-31 review P2).
+  assertTimeoutProbeCleanup({ tmpParent: envDir, ledger, fixtureRoot }, result, 'registered');
 });
 
 test('hung Vite setup in a plain Node child rejects with a timeout marker, exits non-zero and removes its cache dir', () => {
@@ -506,7 +526,9 @@ test('hung Vite setup in a plain Node child rejects with a timeout marker, exits
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /Vite fixture setup timeout exceeded after 500ms/u);
     assert.doesNotMatch(result.stdout, /UNEXPECTED_SETUP_SUCCESS/u);
-    assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result);
+    // Same unconfirmed-retention contract as the env probe above: the hung
+    // setup is never a definitive rejection, so released is never filed.
+    assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result, 'registered');
   } finally { fs.rmSync(tmpParent, OWNED_DIRECTORY_REMOVAL); }
 });
 
@@ -536,31 +558,68 @@ test('hung Vite setup before test registration under node --test fails the file 
     assert.match(result.stdout + result.stderr, /Vite fixture setup timeout exceeded after 500ms/u);
     assert.match(result.stdout, /pass 0\b/u, result.stdout);
     assert.doesNotMatch(result.stdout, /pass 1\b/u, result.stdout);
-    assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result);
+    // The runner child never confirms a shutdown for the hung setup, so its
+    // receipt must stay non-released and its cacheDir retained.
+    assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result, 'registered');
   } finally { fs.rmSync(tmpParent, OWNED_DIRECTORY_REMOVAL); }
 });
 
-test('a createViteServer that settles after the timeout is closed and leaves no live handle or cache dir', () => {
+test('a createViteServer that settles after the timeout is closed and releases only after the confirmed shutdown', () => {
+  // Round-31 review P2: the old timeout path treated the caller deadline as a
+  // definitive setup rejection, released the receipt and removed the cacheDir
+  // while createViteServer was still pending — and this hook is already
+  // listening on a real port during that interval. The interim state must
+  // keep the resource registered with its cache intact, and only the late
+  // server's confirmed shutdown may file released.
   const tmpParent = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-late-settle-'));
   try {
     const viteModule = new URL('./helpers/vite-fixture.mjs', import.meta.url).href;
-    // No explicit process.exit and no manual fixtureScope.close(): the child can
-    // only reach exit code 0 on its own if the late-resolving server was closed
-    // by the timeout path and beforeExit cleanup drains cleanly.
+    const scopeModule = new URL('./helpers/fixture-scope.mjs', import.meta.url).href;
+    // The child drives its own scope close after observing the late server's
+    // listener actually stop accepting connections: the shared memoised
+    // native close guarantees that close() joins the late shutdown (and its
+    // confirmation) rather than racing it, in every interleaving.
     const source = [
       "import fs from 'node:fs';",
+      "import net from 'node:net';",
+      "import path from 'node:path';",
       `import { createServer } from ${JSON.stringify(viteModule)};`,
+      `import { fixtureScope } from ${JSON.stringify(scopeModule)};`,
+      'const ledger = process.env.PINVOU_CI_RESOURCE_LEDGER;',
+      'const fixtureRoot = process.env.PINVOU_CI_FIXTURE_ROOT;',
+      "const receiptStates = () => fs.readdirSync(ledger).filter(name => name.endsWith('.json'))",
+      "  .map(name => JSON.parse(fs.readFileSync(path.join(ledger, name), 'utf8')).state);",
+      "const fixtureDirs = () => fs.readdirSync(fixtureRoot).filter(name => name.startsWith('pinvou-vite-'));",
+      'let latePort;',
       'try {',
       `  await createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'silent',`,
-      "    optimizeDeps: { noDiscovery: true }, setupTimeoutMs: 200, server: { middlewareMode: true },",
-      "    plugins: [{ name: 'slow-settling-configure-server', async configureServer(server) {",
+      "    optimizeDeps: { noDiscovery: true }, setupTimeoutMs: 200,",
+      "    plugins: [{ name: 'slow-listening-configure-server', async configureServer(server) {",
       `      ${OBSERVE_FIXTURE_ROOT}`,
-      "      await new Promise(resolve => setTimeout(resolve, 900));",
+      '      await server.listen();',
+      '      latePort = server.httpServer.address().port;',
+      '      await new Promise(resolve => setTimeout(resolve, 900));',
       "    } }] });",
       "  console.log('UNEXPECTED_SETUP_SUCCESS');",
       '} catch (error) {',
       "  console.log('CAUGHT_TIMEOUT:' + error.message);",
       '}',
+      "console.log('INTERIM_RECEIPTS:' + JSON.stringify(receiptStates()));",
+      "console.log('INTERIM_FIXTURE_DIRS:' + JSON.stringify(fixtureDirs()));",
+      'const lateShutdownDeadline = Date.now() + 8000;',
+      'while (Date.now() < lateShutdownDeadline) {',
+      '  const stillOpen = await new Promise(resolve => {',
+      '    const socket = net.connect({ port: latePort, host: "127.0.0.1" });',
+      '    socket.once("connect", () => { socket.destroy(); resolve(true); });',
+      '    socket.once("error", () => resolve(false));',
+      '  });',
+      '  if (!stillOpen) break;',
+      '  await new Promise(resolve => setTimeout(resolve, 20));',
+      '}',
+      'if (Date.now() >= lateShutdownDeadline) throw new Error("late server listener never closed");',
+      'await fixtureScope.close();',
+      "console.log('FINAL_RECEIPTS:' + JSON.stringify(receiptStates()));",
+      "console.log('FINAL_FIXTURE_DIRS:' + JSON.stringify(fixtureDirs()));",
     ].join('\n');
     const { env, ledger, fixtureRoot } = privateTimeoutProbeEnv(tmpParent);
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
@@ -570,6 +629,91 @@ test('a createViteServer that settles after the timeout is closed and leaves no 
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stdout, /CAUGHT_TIMEOUT:Vite fixture setup timeout exceeded after 200ms/u);
     assert.doesNotMatch(result.stdout, /UNEXPECTED_SETUP_SUCCESS/u);
-    assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result);
+    assert.match(result.stdout, /INTERIM_RECEIPTS:\["registered"\]/u,
+      'during the timeout interval the receipt must never be filed as released');
+    assert.match(result.stdout, /INTERIM_FIXTURE_DIRS:\["pinvou-vite-/u,
+      'during the timeout interval the owned cacheDir must survive for the still-settling server');
+    assert.match(result.stdout, /FINAL_RECEIPTS:\["released"\]/u,
+      'only the late server\u2019s confirmed shutdown may file released');
+    assert.match(result.stdout, /FINAL_FIXTURE_DIRS:\[\]/u);
+    assert.doesNotMatch(result.stderr, /timed-out server close failed/u);
+    assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result, 'released');
+  } finally { fs.rmSync(tmpParent, OWNED_DIRECTORY_REMOVAL); }
+});
+
+test('a failed late close files an unconfirmed receipt and retains the owned cacheDir', () => {
+  // Round-31 review P2: even when the late-materialised server is closed
+  // through the timeout path, a close that fails must not leave a released
+  // receipt behind: verification stays unconfirmed and the cacheDir is
+  // retained. The httpServer itself is still torn down by Vite's allSettled
+  // teardown before the controlled closeServer hook throws, so the failure
+  // is observable exactly as an unconfirmed shutdown, not a live listener.
+  const tmpParent = fs.mkdtempSync(path.join(os.tmpdir(), 'pinvou-vite-late-close-fail-'));
+  try {
+    const viteModule = new URL('./helpers/vite-fixture.mjs', import.meta.url).href;
+    const scopeModule = new URL('./helpers/fixture-scope.mjs', import.meta.url).href;
+    // Same deterministic child structure as the late-settle test above: the
+    // child waits for the listener to stop accepting, then drives the scope
+    // close so the FINAL markers observe the settled lifecycle state.
+    const source = [
+      "import fs from 'node:fs';",
+      "import net from 'node:net';",
+      "import path from 'node:path';",
+      `import { createServer } from ${JSON.stringify(viteModule)};`,
+      `import { fixtureScope } from ${JSON.stringify(scopeModule)};`,
+      'const ledger = process.env.PINVOU_CI_RESOURCE_LEDGER;',
+      'const fixtureRoot = process.env.PINVOU_CI_FIXTURE_ROOT;',
+      "const receiptStates = () => fs.readdirSync(ledger).filter(name => name.endsWith('.json'))",
+      "  .map(name => JSON.parse(fs.readFileSync(path.join(ledger, name), 'utf8')).state);",
+      "const fixtureDirs = () => fs.readdirSync(fixtureRoot).filter(name => name.startsWith('pinvou-vite-'));",
+      'let latePort;',
+      'try {',
+      `  await createServer({ root: ${JSON.stringify(root)}, configFile: false, logLevel: 'silent',`,
+      "    optimizeDeps: { noDiscovery: true }, setupTimeoutMs: 200,",
+      "    plugins: [{ name: 'controlled-late-close-failure', async configureServer(server) {",
+      `      ${OBSERVE_FIXTURE_ROOT}`,
+      '      await server.listen();',
+      '      latePort = server.httpServer.address().port;',
+      "      console.log('LATE_LISTEN_PORT:' + latePort);",
+      '      await new Promise(resolve => setTimeout(resolve, 900));',
+      '    }, closeServer() { throw new Error(\'controlled late close failure\'); } }] });',
+      "  console.log('UNEXPECTED_SETUP_SUCCESS');",
+      '} catch (error) {',
+      "  console.log('CAUGHT_TIMEOUT:' + error.message);",
+      '}',
+      'const lateShutdownDeadline = Date.now() + 8000;',
+      'while (Date.now() < lateShutdownDeadline) {',
+      '  const stillOpen = await new Promise(resolve => {',
+      '    const socket = net.connect({ port: latePort, host: "127.0.0.1" });',
+      '    socket.once("connect", () => { socket.destroy(); resolve(true); });',
+      '    socket.once("error", () => resolve(false));',
+      '  });',
+      '  if (!stillOpen) break;',
+      '  await new Promise(resolve => setTimeout(resolve, 20));',
+      '}',
+      'if (Date.now() >= lateShutdownDeadline) throw new Error("late server listener never closed");',
+      'try { await fixtureScope.close(); } catch (error) { console.log(\'SCOPE_CLOSE_FAILED:\' + error.message); }',
+      "console.log('FINAL_RECEIPTS:' + JSON.stringify(receiptStates()));",
+      "console.log('FINAL_FIXTURE_DIRS:' + JSON.stringify(fixtureDirs()));",
+    ].join('\n');
+    const { env, ledger, fixtureRoot } = privateTimeoutProbeEnv(tmpParent);
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
+      env, encoding: 'utf8', timeout: 15_000,
+    });
+    assert.equal(result.error, undefined, `child must exit on its own without leaked handles: ${result.stderr}`);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /LATE_LISTEN_PORT:\d+/u,
+      'the hook must have bound a real port while setup was still unsettled');
+    assert.match(result.stdout, /CAUGHT_TIMEOUT:Vite fixture setup timeout exceeded after 200ms/u);
+    assert.doesNotMatch(result.stdout, /UNEXPECTED_SETUP_SUCCESS/u);
+    assert.match(result.stderr, /Vite fixture timed-out server close failed/u);
+    assert.match(result.stderr, /controlled late close failure/u);
+    assert.match(result.stdout, /SCOPE_CLOSE_FAILED:fixture scope did not become clean/u,
+      'the scope close must refuse to confirm a shutdown whose late close failed');
+    assert.match(result.stdout, /FINAL_RECEIPTS:\["unconfirmed"\]/u,
+      'a failed late close must never leave a released receipt behind');
+    assert.match(result.stdout, /FINAL_FIXTURE_DIRS:\["pinvou-vite-/u,
+      'a failed late close must retain the owned cacheDir instead of deleting it under the close attempt');
+    assertTimeoutProbeCleanup({ tmpParent, ledger, fixtureRoot }, result, 'unconfirmed');
   } finally { fs.rmSync(tmpParent, OWNED_DIRECTORY_REMOVAL); }
 });
