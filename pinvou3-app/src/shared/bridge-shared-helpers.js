@@ -4672,11 +4672,12 @@
           // 同一语义)——hydration 合并把相对形换成绝对形时,旧形键下的
           // 未保存 Markdown 草稿必须搬到新形键(钩子由 features 层的
           // markdown-draft-cache 自注册;缺位 = 面板从未装载 = 无草稿)。
-          // Round-31 review P1:仅凭 basename 不构成归属——两个形态必须
-          // 解析到同一工作区文件才迁移草稿键（finding 2）。
+          // Round-31 review P1: a basename match alone does not establish
+          // ownership — both forms must resolve to the same workspace file
+          // before the draft key migrates (finding 2).
           if (typeof window !== "undefined" && typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__ === "function" && sameResolvedWorkspaceFile(merged[existingIndex].path, path, sid)) {
             try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(merged[existingIndex].path, path); } catch { /* 草稿迁移失败不阻塞合并 */ }
-            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(merged[existingIndex].path, path, sid); } catch { /* 草稿迁移失败不阻塞合并 */ }
+            try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(merged[existingIndex].path, path, sid); } catch { /* draft rekey failure must not block the merge */ }
           }
           merged[existingIndex] = { path, basename: identity };
         }

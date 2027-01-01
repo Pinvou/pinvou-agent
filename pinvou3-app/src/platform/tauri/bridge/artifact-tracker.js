@@ -47,12 +47,15 @@ function isDeliverable(path) { return pinvouSharedtauriArtifactTracker().isDeliv
           // 必须随换形搬到新形键(features 层的 markdown-draft-cache 经此
           // 钩子自注册;钩子缺位说明面板从未装载过、无草稿可迁),否则
           // 重挂后逐字查找漏掉旧形键——恰在草稿救援的目标场景丢草稿。
-          // 归属判定 (PR #940 round-31 review P1):「同名」不等于「同一文件」
-          // ——仅当两个形态解析到同一工作区文件才迁移草稿键;根级 notes.md
-          // 与已跟踪的 sub/notes.md 同名不同文件,迁移会把一个文件的草稿
-          // 挂到另一个文件上,下次自动保存写坏磁盘。判定失败按 fail-closed
-          // 保留旧键（可能错过救援但不写坏文件）。跟踪条目本身保持既有
-          // 同名去重行为不变。
+          // Ownership decision (PR #940 round-31 review P1): "same basename"
+          // does not mean "same file" — the draft key migrates only when both
+          // forms resolve to the same workspace file. A root-level notes.md
+          // and the tracked sub/notes.md share the basename but are different
+          // files; migrating would hang one file's draft on the other, and the
+          // next autosave would then write wrong bytes over that file. When
+          // the decision fails, fail-closed keeps the old key (a possibly
+          // missed rescue, but no corrupted file). The tracking entry itself
+          // keeps the existing same-basename dedupe behavior unchanged.
           if (sameResolvedWorkspaceFile(state.artifacts[i].path, path, state.activeSessionId)
             && typeof window !== "undefined" && typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__ === "function") {
             try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(state.artifacts[i].path, path); } catch { /* 草稿迁移失败不阻塞跟踪 */ }
