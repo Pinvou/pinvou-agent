@@ -3004,6 +3004,7 @@ function makeQueuedMessage(id, userText, payloadText, displayText, attachments, 
 function queuedPayloadEnvelope(userText, payloadText, meta) { return pinvouSharedweb().queuedPayloadEnvelope(userText, payloadText, meta); }
 function rebuiltQueuedPayload(item, userText) { return pinvouSharedweb().rebuiltQueuedPayload(item, userText); }
 function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedweb().rebuiltQueuedMetaPayload(item, userText); }
+function queuedBodyIsEmpty(text) { return pinvouSharedweb().queuedBodyIsEmpty(text); }
   // 桌宠窗口靠全局事件感知回合起止,但 Web 端没有宠物窗口(capabilities.pet=false),
   // 且 bootstrap 的事件 emit 本身就是 no-op:这里保留调用点形状,不做广播。
   function emitPetEvent() {
@@ -4301,7 +4302,12 @@ function prefillComposer(text, append) { return pinvouSharedweb().prefillCompose
     // the new shape (the stale whole-payload automatic envelope would keep
     // appending after the auto-attachment-prompt mark and replay would hide
     // the typed text).
-    const switchedFromAutomatic = !String(item.text || "") && !!text;
+    // PR #940 round-31 review P2: classify the BODY, not the whole stored
+    // text — a refs-only queue stores a nonempty mention block, so the
+    // whole-text emptiness check skipped the envelope refresh and the second
+    // edit rebuilt from the stale queue-time envelope (original prompt +
+    // duplicate reference rode along).
+    const switchedFromAutomatic = queuedBodyIsEmpty(item.text) && !!text;
     const payloadText = rebuiltQueuedPayload(item, text);
     if (payloadText === null) return false;
     let metaPayloadText = null;

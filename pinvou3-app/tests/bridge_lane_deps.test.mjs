@@ -279,14 +279,17 @@ const EXPECTED_SURFACE = {
   // rebuiltQueuedFromEnvelopeWithAutoPromptSwitch (the same classic global as
   // before). All five are base-local helpers behind existing exported keys,
   // so no cluster literal gains a dep — count only.
-  // PR #940 round-31 review (+2 vs 352): sameResolvedWorkspaceFile /
+  // PR #940 round-31 review (+3 vs 352): sameResolvedWorkspaceFile /
   // rekeyMarkdownDraftOnPathSwap back the exported reconcileArtifacts and
   // the artifact-tracker rel→abs rekey (both walk only base-local helpers
   // and the classic `window` globals — isAbsPath, normalizedPath,
-  // artifactBelongsToSession, trimTrailingSlashes, the rekey hook). Both are
-  // base-local helpers behind existing exported keys, so no cluster literal
-  // gains a dep — count only.
-  sharedFnCount: 354,
+  // artifactBelongsToSession, trimTrailingSlashes, the rekey hook);
+  // queuedBodyIsEmpty backs the exported queuedPayloadEnvelope consumers in
+  // both lanes' edit paths (sessionMentionSplitter via
+  // splitQueuedMentionParts — already bound). All three are base-local
+  // helpers behind existing exported keys, so no cluster literal gains a
+  // dep — count only.
+  sharedFnCount: 355,
   // Rebase reconciliation (+9 vs the pre-rebase pin): main moved
   // discardPlan / exitPlanToYolo into the shared base (lane shells), and
   // the shared exitPlanToYolo now carries the tri-mode settlement

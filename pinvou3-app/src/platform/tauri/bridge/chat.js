@@ -298,6 +298,7 @@ function timeStr() { return pinvouSharedtauriChat().timeStr(); }
   // prefixed payload, ambiguous body anchor).
   function makeQueuedMessage(id, userText, payloadText, displayText, attachments, meta, restrictTools) { return pinvouSharedtauriChat().makeQueuedMessage(id, userText, payloadText, displayText, attachments, meta, restrictTools); }
   function queuedPayloadEnvelope(userText, payloadText, meta) { return pinvouSharedtauriChat().queuedPayloadEnvelope(userText, payloadText, meta); }
+  function queuedBodyIsEmpty(text) { return pinvouSharedtauriChat().queuedBodyIsEmpty(text); }
   function rebuiltQueuedPayload(item, userText) { return pinvouSharedtauriChat().rebuiltQueuedPayload(item, userText); }
   function rebuiltQueuedMetaPayload(item, userText) { return pinvouSharedtauriChat().rebuiltQueuedMetaPayload(item, userText); }
   function queuedMetaNeedsAdmission(meta) {
@@ -1505,7 +1506,12 @@ function restoreUiTurnState(consumed) { return pinvouSharedtauriChatN31666().res
         // be rebuilt around the new shape (the stale whole-payload automatic
         // envelope would keep appending after the auto-attachment-prompt mark
         // and replay would hide the typed text).
-        const switchedFromAutomatic = !String(detached.item.text || "") && !!text;
+        // PR #940 round-31 review P2: classify the BODY, not the whole stored
+        // text — a refs-only queue stores a nonempty mention block, so the
+        // whole-text emptiness check skipped the envelope refresh and the
+        // second edit rebuilt from the stale queue-time envelope (original
+        // prompt + duplicate reference rode along).
+        const switchedFromAutomatic = queuedBodyIsEmpty(detached.item.text) && !!text;
         const payloadText = rebuiltQueuedPayload(detached.item, text);
         if (payloadText === null) {
           queue.splice(Math.min(detached.index, queue.length), 0, detached.item);
