@@ -88,7 +88,9 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
     VerifierSubprocess.run by default (``spawner`` overrides it —
     run_isolated passes the plain host spawn so bwrap itself is the final
     process), the wall-clock ``timeout`` (subprocess.TimeoutExpired still
-    raises), the returncode, and every spawn fault (OSError, RuntimeError,
+    raises, now carrying the drained capped bytes as its stdout/stderr
+    payload so the drivers' host-timeout logs keep the child's real
+    partial evidence — round-r8 P3), the returncode, and every spawn fault (OSError, RuntimeError,
     subprocess.SubprocessError) propagates unchanged. ``input_text`` rides
     the child's stdin FIRST LINE (the salt protocol's only secret
     channel). The drained bytes decode with the same
@@ -137,6 +139,7 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
 
     threads = []
     writes_open = True
+    timeout_error = None
     try:
         for read_fd, stream in ((stdout_read, "stdout"), (stderr_read, "stderr")):
             try:
@@ -154,6 +157,15 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
             spawn_kwargs["env"] = env
         try:
             result = spawner(argv, **spawn_kwargs)
+        except subprocess.TimeoutExpired as error:
+            # Hold the timeout until the finally below has closed the write
+            # ends and joined the readers: only then are the drained bytes
+            # complete. The re-raise after the finally attaches them to the
+            # exception (round-r8 P3: discarding them left the drivers'
+            # host-timeout logs always empty — base attached partial
+            # output; the drained bytes restore that evidence, capped).
+            timeout_error = error
+            result = None
         finally:
             writes_open = False
             # Close the parent's copies of the write ends so the readers see
@@ -172,6 +184,10 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
                 except OSError:
                     pass
         raise
+    if timeout_error is not None:
+        timeout_error.stdout = captured.get("stdout", b"")
+        timeout_error.stderr = captured.get("stderr", b"")
+        raise timeout_error
     encoding = locale.getpreferredencoding(False)
     stdout_text = captured.get("stdout", b"").decode(encoding, "replace")
     if getattr(result, "stdout", None) is not None:
