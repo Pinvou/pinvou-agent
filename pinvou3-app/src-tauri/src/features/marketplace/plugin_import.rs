@@ -2074,7 +2074,14 @@ mod tests {
             ("C:/x", Some("x")),
             ("ok.txt", Some("ok.txt")),
         ];
-        let verdicts: Vec<Option<String>> = {
+        // The sanitizer's raw output is a `PathBuf` assembled via
+        // `PathBuf::push`, so its string form uses the platform separator
+        // (`\` on Windows) regardless of the zip entry's own separators — the
+        // verdict comparison is therefore component-based, never a
+        // slash-only string equality. The production-gate comparison below
+        // stays slash-specific: `checked_zip_entry_path` normalizes its
+        // application result to `/` before anything downstream sees it.
+        let verdicts: Vec<Option<Vec<String>>> = {
             let f = std::fs::File::create(&zip_path).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             let opts = zip::write::SimpleFileOptions::default();
@@ -2090,11 +2097,11 @@ mod tests {
                 zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
             (0..archive.len())
                 .map(|i| {
-                    archive
-                        .by_index(i)
-                        .unwrap()
-                        .enclosed_name()
-                        .map(|p| p.to_string_lossy().into_owned())
+                    archive.by_index(i).unwrap().enclosed_name().map(|p| {
+                        p.components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect()
+                    })
                 })
                 .collect()
         };
@@ -2103,7 +2110,7 @@ mod tests {
             .chain(std::iter::once(&("link.txt", Some("link.txt"))))
             .zip(verdicts.iter())
         {
-            let expected = expected.map(|e| e.to_string());
+            let expected = expected.map(|e| e.split('/').map(str::to_string).collect::<Vec<_>>());
             assert_eq!(
                 actual, &expected,
                 "enclosed_name verdict for {name:?} does not match the registered \
