@@ -547,6 +547,36 @@ test('loadNativeSessionLaneSnapshot fenceChanged preserves newer turn 2 turn sta
   assert.ok(result.lane.thinking && result.lane.thinking.active, 'newer live turn keeps thinking');
   assert.equal(visibleWaits(result.lane.items).filter(item => item.modelRecovery.operation_id === 'op-t2-live').length, 1,
     'newer live turn waiting notice survives hydration');
+
+  // Contrast leg for the name's "only when no newer turn" clause: the same
+  // completed turn-1 timeline with the terminal fence firing during the load
+  // but NO newer live turn. The stale done is now honored: the observed
+  // terminal with no later live activity forces the lane idle despite the
+  // stale pending busy=true, and the stale pre-fence pending question is
+  // not replayed.
+  {
+    const idleLane = createNativeLane();
+    const idleReached = deferred();
+    const idleReply = deferred();
+    const idleInvoke = cmd => {
+      if (cmd === 'load_session') return Promise.resolve({ messages: [userMsg('q1')] });
+      if (cmd === 'get_session_timeline') return Promise.resolve([
+        { turn_id: 'T1_backend', event: 'user_start', timestamp: Date.now() - 10_000 },
+        { turn_id: 'T1_backend', event: 'assistant_done', timestamp: Date.now() - 9000, status: 'Completed' },
+      ]);
+      if (cmd === 'get_pending_user_inputs') { idleReached.resolve(); return idleReply.promise; }
+      return Promise.resolve([]);
+    };
+    const idleRun = loadNativeSessionLaneSnapshot({ lane: idleLane, sessionId: 'S1-idle', language: 'en', invoke: idleInvoke });
+    await idleReached.promise;
+    applyNativeChatEvent(idleLane, 'chat:done', { session_id: 'S1-idle', status: 'Completed' }, { language: 'en' });
+    idleReply.resolve({ busy: true, pending: [{ id: 'req-stale', questions: [{ id: 'x', question: 'Pick?' }] }] });
+    const idleResult = await idleRun;
+    assert.equal(idleResult.fenceChanged, true, 'contrast: the same fence fired with no newer turn');
+    assert.equal(idleResult.lane.busy, false, 'no newer turn: the stale turn-1 done is honored and the lane goes idle');
+    assert.equal(idleResult.lane.items.filter(item => item.type === 'user_input' && item.toolCallId === 'req-stale').length, 0,
+      'no newer turn: the stale pre-fence pending question is not replayed');
+  }
 });
 
 test('late regressive waiting after interrupted yields one 3/20 rate_limit card live and after hydration', () => {
