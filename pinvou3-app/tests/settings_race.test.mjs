@@ -137,6 +137,94 @@ test('saveModel refreshes models and settings after a removed-record refusal, th
   );
 });
 
+// Replaced-source recovery (PR #1014 round-7 review P2): the
+// settings_read_source_replaced copy tells the user to "reload the app (or
+// close and reopen Settings) and check the current settings.json and the
+// model list" — but no read ever FAILED here (the stale in-memory list was
+// loaded successfully before another writer replaced the file), so the
+// degraded banner/retry path never arms and reopening Settings remounts the
+// SAME cached list. The stale row also keeps the editor's seeds stale: with
+// the file's record now carrying a different output limit, a name-only edit
+// would write the cached value back. The bridge must refresh models +
+// settings on that token too, so the authoritative list backs the copy's
+// check-the-list instruction and the reopen actually shows fresh records.
+test('saveModel refreshes models and settings after a replaced-source refusal, then rethrows', async () => {
+  const rt = loadSettingsFeature();
+  const rejection = new Error('save_model: [refusal:settings_read_source_replaced] settings read degraded: settings.json could not be parsed; different live bytes now answer at settings.json');
+  // The stale pre-replacement world: the cached display list still shows the
+  // record as the editor seeded it (max_output_tokens 2048), while the file
+  // that replaced the unparseable bytes carries the same identity with a
+  // different limit.
+  const staleRow = { id: 'm1', model: 'm1', base_url: 'http://127.0.0.1:8000/v1', max_output_tokens: 2048 };
+  const freshRow = { id: 'm1', model: 'm1', base_url: 'http://127.0.0.1:8000/v1', max_output_tokens: 4096 };
+  rt.state.savedModels = [staleRow];
+  rt.state.lastConfirmedModels = [staleRow];
+  const dSave = rt.defer('save_model');
+  const dList = rt.defer('list_models');
+  const dSettings = rt.defer('get_settings');
+  const pending = rt.api.saveModel({ id: 'm1', model: 'm1', base_url: 'http://127.0.0.1:8000/v1' }, { editIntent: true });
+  dSave.reject(rejection);
+  // The authoritative read (started by the refusal-triggered refresh) sees
+  // the replaced file's record.
+  dList.resolve({ models: [freshRow], active_model_id: 'm1' });
+  dSettings.resolve({ settings: {} });
+  await assert.rejects(pending, (error) => {
+    assert.equal(error, rejection, 'the original refusal must be rethrown unchanged');
+    return true;
+  });
+  assert.deepEqual(
+    [...rt.calls.invoke],
+    ['save_model', 'list_models', 'get_settings'],
+    'a settings_read_source_replaced refusal must refresh the model list and settings before rethrowing — the copy sends the user to check a list that reopening alone would render from the stale cache',
+  );
+  assert.deepEqual(
+    rt.state.savedModels,
+    [freshRow],
+    'the refresh must publish the replaced file\'s record — a later reopen renders it and a name-only edit can no longer write the cached 2048 output limit back',
+  );
+  assert.deepEqual(
+    [...rt.state.lastConfirmedModels],
+    [freshRow],
+    'the confirmed mirror must be replaced by the authoritative list so the duplicate guard judges against the file\'s truth',
+  );
+});
+
+// The refresh must handle a failed read explicitly without masking the
+// refusal: the shared loader degrades (clears the displayed list, sets the
+// failed marker that arms the degraded banner + retry button) and the
+// original refusal still reaches the editor.
+test('a failed refresh after a replaced-source refusal arms the degraded state, the refusal still surfaces', async () => {
+  const rt = loadSettingsFeature();
+  const rejection = new Error('save_model: [refusal:settings_read_source_replaced] settings read degraded: settings.json could not be parsed; different live bytes now answer at settings.json');
+  rt.state.savedModels = [{ id: 'm1', model: 'm1', base_url: 'http://127.0.0.1:8000/v1' }];
+  const dSave = rt.defer('save_model');
+  const dList = rt.defer('list_models');
+  const dSettings = rt.defer('get_settings');
+  const pending = rt.api.saveModel({ id: 'm1', model: 'm1', base_url: 'http://127.0.0.1:8000/v1' }, { editIntent: true });
+  dSave.reject(rejection);
+  dList.reject(new Error('refresh read failure'));
+  dSettings.resolve({ settings: {} });
+  await assert.rejects(pending, (error) => {
+    assert.equal(error, rejection, 'the original refusal must surface even when the refresh read fails');
+    return true;
+  });
+  assert.equal(
+    rt.state.modelsListLoadFailed,
+    true,
+    'the failed refresh read must arm the explicit degraded marker (banner + retry) instead of leaving a stale list silently',
+  );
+  assert.equal(
+    rt.state.savedModels.length,
+    0,
+    'the failed read clears the displayed list per the shared loader contract',
+  );
+  assert.deepEqual(
+    [...rt.calls.invoke],
+    ['save_model', 'list_models', 'get_settings'],
+    'the settings refresh still runs after the failed list read',
+  );
+});
+
 test('saveModel does not refresh the model list on a non-quarantine refusal', async () => {
   const rt = loadSettingsFeature();
   const rejection = new Error('[refusal:duplicate_identity] duplicate model identity');
@@ -150,7 +238,7 @@ test('saveModel does not refresh the model list on a non-quarantine refusal', as
   assert.deepEqual(
     [...rt.calls.invoke],
     ['save_model'],
-    'only the quarantine and removed-record refusals trigger the recovery refresh; other refusals leave the list alone',
+    'only the quarantine, removed-record and replaced-source refusals trigger the recovery refresh; other refusals leave the list alone',
   );
 });
 

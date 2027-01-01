@@ -132,15 +132,31 @@ function readModelsReadGeneration() { return pinvouSharedtauriSettings().readMod
      // settings on that token too, so the authoritative list (which no
      // longer contains the removed record) backs the copy's edit/re-add
      // instructions; duplicate protection itself stays untouched.
+     // Replaced-source recovery (PR #1014 round-7 review): the
+     // settings_read_source_replaced copy sends the user to "reload the app
+     // (or close and reopen Settings) and check the current settings.json
+     // and the model list" — but no read ever failed on this path (the stale
+     // in-memory list was loaded successfully before another writer replaced
+     // the file), so no degraded banner arms and reopening remounts the SAME
+     // cached list. The stale row also keeps the editor's seeds stale: with
+     // the file's record now carrying a different output limit, a name-only
+     // edit would write the cached value back. Refresh models + settings on
+     // that token too, so the authoritative list backs the copy's
+     // instruction. A FAILED refresh read is handled explicitly by the shared
+     // loader: it clears the displayed list and sets the failed marker that
+     // arms the degraded banner + retry button, while the original refusal
+     // still surfaces to the editor.
+     const saveErrorMessage = String((saveError && saveError.message) || saveError);
      if (
-       String((saveError && saveError.message) || saveError).includes("[refusal:settings_read_quarantined]")
-       || String((saveError && saveError.message) || saveError).includes("[refusal:record_removed_during_edit]")
+       saveErrorMessage.includes("[refusal:settings_read_quarantined]")
+       || saveErrorMessage.includes("[refusal:record_removed_during_edit]")
+       || saveErrorMessage.includes("[refusal:settings_read_source_replaced]")
      ) {
        try {
          await loadModels();
          await loadSettings();
        } catch (reloadError) {
-         console.warn("[settings] model list refresh after a quarantine or removed-record refusal failed", reloadError);
+         console.warn("[settings] model list refresh after a quarantine, removed-record or replaced-source refusal failed", reloadError);
        }
      }
      throw saveError;
