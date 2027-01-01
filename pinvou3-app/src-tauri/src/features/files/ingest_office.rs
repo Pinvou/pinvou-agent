@@ -145,8 +145,10 @@ pub(super) fn ingest_spreadsheet(
 ) -> IngestResult {
     // Verdict contract over `(body, has_content, unavailable_sheet_count)`:
     // the calamine extraction is a success when its body holds real content —
-    // sheet values OR uncached-formula notes. Formula notes count as
-    // extracted content, not diagnostic residue. The CSV fallback runs only
+    // RENDERED stored cell values OR EMITTED formula notes (round-35 review
+    // P2: a sheet that merely owns a non-empty value range renders no
+    // evidence and must not count). Formula notes count as extracted
+    // content, not diagnostic residue. The CSV fallback runs only
     // when there are neither values nor formula content: a body of pure
     // diagnostic annotations must keep fallback eligibility, otherwise no
     // fallback would ever happen and attachment consumers would render it as
@@ -263,10 +265,15 @@ fn spreadsheet_text_from_bytes_with_budget(
 /// Extraction core (takes bytes so unit tests can feed fixtures). Returns
 /// `(body, whether at least one sheet has content, count of sheets with
 /// unavailable-value annotations, producer scope attestation)`: bool =
-/// fallback eligibility (diagnostic annotations alone do not count as
-/// "content"; but for sheets containing only uncached formulas, their formula
-/// annotations are the actual extracted content and count as returnable
-/// content); usize = the mixed-workbook "has values but incomplete" signal
+/// fallback eligibility. The evidence is what actually reached the body — a
+/// rendered stored-cell value row or an emitted formula note — never a sheet
+/// merely owning a non-empty value range (round-35 review P2: a preserved
+/// space owns a range, renders nothing, and must keep fallback eligibility
+/// when the guarded scan skips the formula notes). Diagnostic annotations
+/// alone do not count as "content"; but for sheets containing only uncached
+/// formulas, their emitted formula notes are the actual extracted content
+/// and count as returnable content, including entries emitted before a
+/// truncation; usize = the mixed-workbook "has values but incomplete" signal
 /// (the workbook-completeness P2 re-review required carrying it separately
 /// from "has values", so attachment consumers cannot treat partial evidence
 /// as complete content); scope = the content-scope attestation (round-6
@@ -303,13 +310,17 @@ fn spreadsheet_text_from_bytes_impl(
     };
 
     let mut out = String::new();
-    let mut values_sheets = 0usize;
     // Whether any stored cell value actually rendered into the body (a row
     // with at least one non-blank cell after trimming). This — not "a sheet
-    // owned a non-empty value range" — is the evidence the scope attestation
-    // needs (round-16 P2): a whitespace-only cell owns a range and renders
-    // nothing, while formula-only sheets own empty ranges.
+    // owned a non-empty value range" — is both the scope attestation's
+    // evidence (round-16 P2) and half of the content verdict (round-35 P2):
+    // a whitespace-only cell owns a range and renders nothing, while
+    // formula-only sheets own empty ranges.
     let mut stored_values_rendered = false;
+    // Sheets whose formula notes were actually EMITTED into the body, from
+    // either the empty-range branch or the value-range branch. Together with
+    // `stored_values_rendered` this decides the content verdict (round-35
+    // review P2): a non-empty value range alone renders no evidence.
     let mut formula_content_sheets = 0usize;
     let mut unavailable_sheets = 0usize;
     let mut annotations_incomplete = false;
@@ -370,10 +381,12 @@ fn spreadsheet_text_from_bytes_impl(
                     .copied();
                 if seen_cells.unwrap_or(true) {
                     let mut formula_notes = String::new();
-                    if !append_guarded_formulas(&mut wb, &name, &mut formula_notes, scan_budget) {
+                    let (complete, written) =
+                        append_guarded_formulas(&mut wb, &name, &mut formula_notes, scan_budget);
+                    if !complete {
                         annotations_incomplete = true;
                     }
-                    if !formula_notes.is_empty() {
+                    if written > 0 {
                         out.push_str("## 工作表：");
                         out.push_str(&super::spreadsheet_structure::flatten_text(&name));
                         out.push_str("\n\n");
@@ -384,8 +397,10 @@ fn spreadsheet_text_from_bytes_impl(
             }
             continue;
         }
-        // 空表（零行）不算「读出值」——它与全表失败一样只该保留回退资格。
-        values_sheets += 1;
+        // A non-empty value range is not itself evidence of content: only a
+        // rendered row below (or an emitted formula note) decides the
+        // verdict, so this branch no longer bumps a "values sheet" counter
+        // (round-35 review P2).
         out.push_str("## 工作表：");
         out.push_str(&super::spreadsheet_structure::flatten_text(&name));
         out.push('\n');
@@ -402,8 +417,15 @@ fn spreadsheet_text_from_bytes_impl(
             out.push('\n');
         }
         out.push('\n');
-        if !append_guarded_formulas(&mut wb, &name, &mut out, scan_budget) {
+        // Formula notes join the value rows directly; count the sheet as
+        // formula-content only when at least one entry was emitted, so an
+        // over-cap skip here cannot mask a value-less diagnostic body.
+        let (complete, written) = append_guarded_formulas(&mut wb, &name, &mut out, scan_budget);
+        if !complete {
             annotations_incomplete = true;
+        }
+        if written > 0 {
+            formula_content_sheets += 1;
         }
     }
     if let Some(annotations) = &structure {
@@ -441,7 +463,7 @@ fn spreadsheet_text_from_bytes_impl(
     };
     Ok((
         out,
-        values_sheets > 0 || formula_content_sheets > 0,
+        stored_values_rendered || formula_content_sheets > 0,
         unavailable_sheets,
         scope,
     ))
@@ -711,15 +733,18 @@ fn scan_xlsb_formulas<RS: std::io::Read + std::io::Seek>(
     }
 }
 
-/// Returns `false` when formulas were skipped/truncated by guard or failed
-/// extraction, so callers record truthful omission disclosure while keeping
-/// values.
+/// Returns `(complete, written)`: `complete` is `false` when formulas were
+/// skipped/truncated by guard or failed extraction, so callers record
+/// truthful omission disclosure while keeping values; `written` is the
+/// number of formula entries actually emitted into `out` (round-35 review
+/// P2: emission evidence drives the content verdict, so entries written
+/// before a truncation still count as content while a full skip does not).
 fn append_guarded_formulas<RS: std::io::Read + std::io::Seek>(
     wb: &mut calamine::Sheets<RS>,
     name: &str,
     out: &mut String,
     scan_budget: &FormulaScanBudget,
-) -> bool {
+) -> (bool, usize) {
     use calamine::{Reader, Sheets};
     match wb {
         Sheets::Xlsx(xlsx) => match scan_xlsx_formulas(xlsx, name, scan_budget) {
@@ -728,7 +753,7 @@ fn append_guarded_formulas<RS: std::io::Read + std::io::Seek>(
                 log::warn!(
                     "spreadsheet formula extraction skipped for sheet {name}: formula span/time budget exceeded or scan failed"
                 );
-                false
+                (false, 0)
             }
         },
         Sheets::Xlsb(xlsb) => match scan_xlsb_formulas(xlsb, name, scan_budget) {
@@ -737,7 +762,7 @@ fn append_guarded_formulas<RS: std::io::Read + std::io::Seek>(
                 log::warn!(
                     "spreadsheet formula extraction skipped for sheet {name}: formula span/time budget exceeded or scan failed"
                 );
-                false
+                (false, 0)
             }
         },
         // XLS/ODS formula ranges are built at open time; keep their range path.
@@ -745,7 +770,7 @@ fn append_guarded_formulas<RS: std::io::Read + std::io::Seek>(
             Ok(formulas) => append_formula_annotations(out, name, &formulas),
             Err(error) => {
                 log::warn!("spreadsheet formula extraction failed: {error}");
-                false
+                (false, 0)
             }
         },
     }
@@ -755,7 +780,7 @@ fn append_formula_cells(
     out: &mut String,
     sheet_name: &str,
     cells: &[calamine::Cell<String>],
-) -> bool {
+) -> (bool, usize) {
     let mut ordered: Vec<(u32, u32, &str)> = cells
         .iter()
         .filter_map(|cell| {
@@ -775,9 +800,9 @@ fn append_formula_annotations(
     out: &mut String,
     sheet_name: &str,
     formulas: &calamine::Range<String>,
-) -> bool {
+) -> (bool, usize) {
     let Some((start_row, start_column)) = formulas.start() else {
-        return true;
+        return (true, 0);
     };
     append_formula_entries(
         out,
@@ -794,7 +819,7 @@ fn append_formula_annotations(
     )
 }
 
-fn append_formula_entries<'a, I>(out: &mut String, sheet_name: &str, entries: I) -> bool
+fn append_formula_entries<'a, I>(out: &mut String, sheet_name: &str, entries: I) -> (bool, usize)
 where
     I: Iterator<Item = (u32, u32, &'a str)>,
 {
@@ -828,7 +853,7 @@ where
     if written > 0 {
         out.push('\n');
     }
-    !truncated
+    (!truncated, written)
 }
 
 fn a1_cell(row: u32, column: u32) -> String {
@@ -941,9 +966,9 @@ mod tests {
     #[test]
     fn distant_formula_span_keeps_values_without_formulas_and_notes_inline() {
         let bytes = super::super::spreadsheet_structure::distant_formula_fixture();
-        let (txt, values_sheets, _unavailable) =
+        let (txt, has_content, _unavailable) =
             spreadsheet_text_from_bytes(&bytes).expect("ingest 应安全完成");
-        assert!(values_sheets, "{txt}");
+        assert!(has_content, "{txt}");
         assert!(txt.contains("## 工作表：Map"), "{txt}");
         assert!(!txt.contains("### 工作表公式"), "{txt}");
         assert!(txt.contains("公式或结构注记未全部提取"), "{txt}");
@@ -960,10 +985,10 @@ mod tests {
     #[test]
     fn overspec_row_sheet_is_skipped_not_crashing() {
         let bytes = super::super::spreadsheet_structure::overspec_row_fixture();
-        let (txt, values_sheets, unavailable) =
+        let (txt, has_content, unavailable) =
             spreadsheet_text_from_bytes(&bytes).expect("ingest 应安全完成");
         assert_eq!(unavailable, 1, "{txt}");
-        assert!(!values_sheets, "{txt}");
+        assert!(!has_content, "{txt}");
         assert!(txt.contains("## 工作表：Map"), "{txt}");
         assert!(txt.contains("(values unavailable: "), "{txt}");
         assert!(!txt.contains("SUM(1)"), "{txt}");
@@ -972,9 +997,9 @@ mod tests {
     #[test]
     fn mixed_values_and_overflow_sheet_is_flagged_incomplete() {
         let bytes = super::super::spreadsheet_structure::mixed_values_and_overflow_fixture();
-        let (txt, values_sheets, unavailable) =
+        let (txt, has_content, unavailable) =
             spreadsheet_text_from_bytes(&bytes).expect("ingest 应安全完成");
-        assert!(values_sheets, "{txt}");
+        assert!(has_content, "{txt}");
         assert_eq!(unavailable, 1, "{txt}");
         assert!(txt.contains("cpu-a | 83.6"), "{txt}");
         let (markdown, warning, _scope) = super::spreadsheet_ingest_result(
@@ -1091,9 +1116,9 @@ mod tests {
     #[test]
     fn broken_sibling_xml_preserves_healthy_sheet_formulas() {
         let bytes = super::super::spreadsheet_structure::healthy_and_broken_sheet_formula_fixture();
-        let (txt, values_sheets, _unavailable) =
+        let (txt, has_content, _unavailable) =
             spreadsheet_text_from_bytes(&bytes).expect("单表 XML 失败不应使整簿报错");
-        assert!(values_sheets, "{txt}");
+        assert!(has_content, "{txt}");
         assert!(
             txt.contains("### 工作表公式：Good") && txt.contains("B2: =SUM(1)"),
             "{txt}"
@@ -1758,6 +1783,134 @@ mod tests {
             AnnotationOmissionScope::CompleteWithoutStoredValues,
             "{scope:?}"
         );
+    }
+
+    /// Round-35 review P2 fixtures (the reviewer's isolated workbooks): B1
+    /// holds a preserved space, A1 an uncached SUM(1), and a second uncached
+    /// SUM(2) sits 50,000 rows down. With `CI` the formula bounding box spans
+    /// 50,000 × 87 = 4,350,000 cells (over the 4 MiB span cap, so the guarded
+    /// scan skips both notes); with `CA` it spans 50,000 × 79 = 3,950,000 and
+    /// both notes are emitted (the control).
+    fn space_plus_distant_formulas_workbook_bytes(distant_column: &str) -> Vec<u8> {
+        single_sheet_body(&format!(
+            r#"<row r="1"><c r="A1"><f>SUM(1)</f></c><c r="B1" t="inlineStr"><is><t> </t></is></c></row><row r="50000"><c r="{distant_column}50000"><f>SUM(2)</f></c></row>"#
+        ))
+    }
+
+    #[test]
+    fn diagnostic_only_nonempty_range_sheet_runs_the_csv_fallback() {
+        // Round-35 review P2: the preserved space at B1 makes the sheet's
+        // value range non-empty, but every cell renders empty and the CI50000
+        // span (4,350,000 cells) exceeds the cap, so the scan skips both
+        // formula notes. The body is a pure diagnostic — the sheet heading
+        // and the omission note — and must NOT count as a successful
+        // extraction: the CSV fallback has to run.
+        let bytes = space_plus_distant_formulas_workbook_bytes("CI");
+        let (txt, has_content, unavailable, scope) =
+            spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
+                .expect("ingest must not fail");
+        assert_eq!(unavailable, 0);
+        assert!(
+            !txt.contains("### 工作表公式"),
+            "over-cap notes must be skipped: {txt}"
+        );
+        assert!(
+            txt.contains("公式或结构注记未全部提取"),
+            "the skip must disclose the omission note: {txt}"
+        );
+        assert!(
+            txt.lines().all(|line| !line.contains(" | ")),
+            "whitespace B1 must not render a value row: {txt}"
+        );
+        assert_eq!(
+            scope,
+            AnnotationOmissionScope::AnnotationsOnly,
+            "diagnostics without values attest the annotation-only scope: {scope:?}"
+        );
+        assert!(
+            !has_content,
+            "no rendered value and no emitted formula entry — the body keeps fallback eligibility: {txt}"
+        );
+
+        // Through the result classification: the fallback closure must run
+        // and its product must be returned, so the assistant never sees a
+        // "successful" formula-note block that contains no formulas.
+        let fell_back = std::cell::Cell::new(false);
+        let (markdown, warning, fallback_scope) =
+            super::spreadsheet_ingest_result(Ok((txt, has_content, unavailable, scope)), || {
+                fell_back.set(true);
+                Ok("host,temp\ncpu-a,83.6".into())
+            });
+        assert!(
+            fell_back.get(),
+            "a diagnostic-only body must run the CSV fallback"
+        );
+        assert!(
+            markdown.unwrap().contains("表格解析回退到 CSV"),
+            "the fallback product must be the returned body"
+        );
+        assert!(warning.unwrap().contains("仅含首个工作表"));
+        assert_eq!(
+            fallback_scope,
+            AnnotationOmissionScope::None,
+            "the rebuilt CSV body resets the scope: {fallback_scope:?}"
+        );
+    }
+
+    #[test]
+    fn under_cap_distant_formulas_over_whitespace_range_stay_a_success() {
+        // The CA50000 control keeps the bounding box at 50,000 × 79 =
+        // 3,950,000 cells (under the cap): both formula notes are emitted,
+        // and that emission — not the whitespace-only value range — is what
+        // keeps the extraction a fallback-free success.
+        let bytes = space_plus_distant_formulas_workbook_bytes("CA");
+        let (txt, has_content, _unavailable, scope) =
+            spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
+                .expect("ingest must not fail");
+        assert!(has_content, "{txt}");
+        assert!(
+            txt.contains("A1: =SUM(1)") && txt.contains("CA50000: =SUM(2)"),
+            "under-cap notes must be emitted: {txt}"
+        );
+        assert!(!txt.contains("公式或结构注记未全部提取"), "{txt}");
+        assert_eq!(
+            scope,
+            AnnotationOmissionScope::CompleteWithoutStoredValues,
+            "{scope:?}"
+        );
+        let (markdown, warning, _scope) =
+            super::spreadsheet_ingest_result(Ok((txt.clone(), has_content, 0, scope)), || {
+                panic!("emitted formula notes must keep the success path fallback-free")
+            });
+        assert_eq!(markdown.as_deref(), Some(txt.as_str()));
+        assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn formulas_emitted_before_truncation_still_skip_the_fallback() {
+        // Round-35 review P2 boundary: when SOME formula entries were emitted
+        // before MAX_FORMULAS_PER_SHEET truncated the list, the body stays
+        // real content — success without a fallback — even though zero stored
+        // values rendered (the preserved space at B1 trims away).
+        let bytes = uncached_formulas_plus_whitespace_value_workbook_bytes(2049);
+        let (txt, has_content, _unavailable, scope) =
+            spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
+                .expect("ingest must not fail");
+        assert!(has_content, "{txt}");
+        assert!(
+            txt.contains("### 工作表公式") && txt.contains("A1: =SUM(1)"),
+            "{txt}"
+        );
+        assert!(txt.contains("公式或结构注记未全部提取"), "{txt}");
+        assert_eq!(scope, AnnotationOmissionScope::AnnotationsOnly, "{scope:?}");
+        let (markdown, warning, _scope) =
+            super::spreadsheet_ingest_result(Ok((txt.clone(), has_content, 0, scope)), || {
+                panic!(
+                    "emitted-before-truncation formulas must keep the success path fallback-free"
+                )
+            });
+        assert_eq!(markdown.as_deref(), Some(txt.as_str()));
+        assert_eq!(warning, None);
     }
 
     #[test]
