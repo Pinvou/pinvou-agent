@@ -235,7 +235,7 @@ encoding_rs = "0.8"
 # 0.14 held: codewhale-tui in the submodule still requires 0.14, so taking
 # 0.15 here would carry a second copy of the crate in every lock. The svg
 # renderer surface used for the connector auth QR is unchanged between them.
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 # 0.30:Message::Text 的 String→Utf8Bytes、Ping/Pong 的 Vec→Bytes,relay_client.rs 已适配。
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = "0.3"
