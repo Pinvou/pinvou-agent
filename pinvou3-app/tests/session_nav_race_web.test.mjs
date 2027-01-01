@@ -571,6 +571,99 @@ test('Web cold reopen renders a deadline-inverted stale ceiling beside the new w
   assert.equal(staleWaits[0].recoveryTurnId, 'ui_local_stale_ceiling', 'stale ceiling card stays un-grafted');
   assert.equal(staleWaits[1].recoveryTurnId, 'turn-web-new-wait', 'the new wait keeps its own card');
 });
+
+// ── ui_*/turn_* namespace-closure family mirrors (session_nav_race.test.mjs)
+// The closure family (local ui_* recoveryTurnId resolving against a backend
+// turn_* timeline) is pinned on the desktop lane only; one-sided web wiring
+// drift in the args handed to the shared helpers would pass every web test.
+// These mirrors exercise the same fixtures through the real web cold-reopen
+// call path (chunk transcript + async timeline handler).
+
+test('web recovery slow disk hydration resolves cached local ui_* recoveryTurnId against backend turn_* timeline', async () => {
+  // Closure mirror of the desktop pin: the cached op-less card carries a
+  // local ui_* recoveryTurnId while the fetched turn_* timeline already
+  // closed that lineage (interrupted + assistant_done). Namespace resolution
+  // must bind the local id to the backend turn so the closure consult sees
+  // the settled episode and drops the stale cached card.
+  const rt = bootWebBridge();
+  const t0 = Date.now() - 60_000;
+  const receipt = { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 };
+  rt.sessionStates['scheduled-web-local-ns'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{ id: 222, type: 'system', text: 'Waiting foreground', turnErrorNotice: true,
+      recoveryTurnId: 'ui_scheduled_web_1_0', modelRecovery: receipt }],
+  };
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'turn_be_namespace_web', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_be_namespace_web', event: 'model_recovery', timestamp: t0 + 10, model_recovery: receipt },
+    { turn_id: 'turn_be_namespace_web', event: 'model_recovery', timestamp: t0 + 20,
+      model_recovery: { ...receipt, state: 'interrupted', next_retry_at_ms: null } },
+    { turn_id: 'turn_be_namespace_web', event: 'assistant_done', timestamp: t0 + 30, status: 'Interrupted' },
+  ]);
+  assert.equal(await rt.flat.openScheduledRunChat({
+    sessionId: 'scheduled-web-local-ns', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  assert.equal(rt.view().chatItems.filter(item => item.modelRecovery?.state === 'waiting').length, 0,
+    'web cached restore closure matches backend turn id despite local ui_* recoveryTurnId');
+});
+
+test('web recovery slow disk hydration keeps a cached ui_* wait while its backend turn_* lineage stays open', async () => {
+  // Keep-side mirror of the desktop pin: the same namespace resolution must
+  // NOT close a cached ui_* card whose backend turn_* lineage is still open
+  // (a waiting receipt, no terminal) — a false closure here silently drops an
+  // open wait (fail-dangerous direction). The persisted attempt-1 row dedupes
+  // into the cached attempt-2 card (same op-less wait), so the survivor's
+  // attempt proves the cached ui_* card itself survived, and the grafted
+  // recoveryTurnId proves the binding onto the backend turn id.
+  const rt = bootWebBridge();
+  const t0 = Date.now() - 60_000;
+  rt.sessionStates['scheduled-web-local-ns-open'] = {
+    loadedFromDisk: true, messages: [], artifacts: [], queued: [], busy: false,
+    thinking: { active: false },
+    chatItems: [{
+      id: 223, type: 'system', text: 'Model service rate limited, 2/5 attempts.', turnErrorNotice: true,
+      modelRecovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 },
+      recoveryTurnId: 'ui_scheduled_web_2_0',
+    }],
+  };
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'turn_be_keep_open_web', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_be_keep_open_web', event: 'model_recovery', timestamp: t0 + 10,
+      model_recovery: { state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: t0 + 60_000 } },
+  ]);
+  assert.equal(await rt.flat.openScheduledRunChat({
+    sessionId: 'scheduled-web-local-ns-open', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const waits = rt.view().chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(waits.length, 1, 'web cached restore keeps the op-less ui_* wait left open by the timeline');
+  assert.equal(waits[0].modelRecovery.attempt, 2, 'the cached ui_* card itself survives (not just the persisted copy)');
+  assert.ok(String(waits[0].text || '').includes('2/5'), 'cached attempt-2 text rendered');
+  assert.equal(waits[0].recoveryTurnId, 'turn_be_keep_open_web', 'survivor resolves onto the backend turn id');
+});
+
+test('web cold reopen materializes unclosed persisted foreground waiting row', async () => {
+  // Cold-materialization mirror of the desktop pin: a persisted row with NO
+  // cached card at all must be rebuilt by the classic-restore branch, with
+  // the backend turn id as the owning recoveryTurnId for later closure checks.
+  const rt = bootWebBridge();
+  const t0 = Date.now() - 60_000;
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  rt.setHandler('get_session_timeline', async () => [
+    { turn_id: 'turn_web_cold', event: 'user_start', timestamp: t0 },
+    { turn_id: 'turn_web_cold', event: 'model_recovery', timestamp: t0 + 10,
+      model_recovery: { state: 'waiting', attempt: 2, max_attempts: 5, next_retry_at_ms: t0 + 120_000 } },
+  ]);
+  assert.equal(await rt.flat.openScheduledRunChat({
+    sessionId: 'cold-web-foreground', status: 'completed', automationId: 'task', runId: 'run',
+  }, { id: 'task' }), true);
+  const waits = rt.view().chatItems.filter(item => item.modelRecovery?.state === 'waiting');
+  assert.equal(waits.length, 1, 'web cold reopen reconstructs persisted foreground waiting');
+  assert.equal(waits[0].recoveryTurnId, 'turn_web_cold');
+});
+
 // ── Round-10 orphan activeTurnTimelineId window (fetch-wins switch-back) ──
 
 test('web fetch-wins switch-back clears an orphan activeTurnTimelineId before the recovery consult', async () => {
