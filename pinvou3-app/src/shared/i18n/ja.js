@@ -74,6 +74,7 @@ const codexJa = {
   rewindStatus:{added:'追加',modified:'変更',deleted:'削除',renamed:'名前変更',copied:'コピー',gitlink:'ネストされたリポジトリ（巻き戻し対象外）',other:'その他'},
   rewindMoreFiles:count=>`ほか ${count} 件のファイル`,
   rewindLoading:'変更を読み込み中…', rewindPreviewFailed:'変更プレビューの読み込みに失敗しました',
+  rewindPreviewRequired:'変更プレビューが未準備です。コードを巻き戻す前に、プレビューを更新（またはキャンセルして開き直）してください。',
   rewindConfirm:'巻き戻す', rewindCancel:'キャンセル', rewindBusy:'巻き戻し中…',
   rewindInFlightBusy:'別のセッションで巻き戻し/取り消しが進行中です。完了を待ってから操作してください。',
   rewindRetryReload:'再読み込みを再試行', rewindReloadRetryNote:'操作は適用されましたが、セッションの再読み込みに失敗しました。再試行はセッションの再読み込みのみを行い、操作を繰り返しません。',

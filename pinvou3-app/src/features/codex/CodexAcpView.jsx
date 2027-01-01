@@ -2283,6 +2283,28 @@ export function CodexAcpView({
       setRewindError(codexCopy.rewindInFlightBusy);
       return;
     }
+    // Round-34 P2-4: a workspace-restoring confirm requires a VALID preview.
+    // The dialog disables its confirm button until the preview carries a
+    // finite rootGeneration, but that state can go stale between render and
+    // click (the preview can fail meanwhile) — and a missing generation would
+    // skip the backend's preview-freshness check entirely, hiding a peer turn
+    // that wrote files during admission. Refuse here before anything is sent;
+    // transcript-only rewinds and the retry-after-reload-failure path restore
+    // no code and stay available.
+    const needsPreviewCredential = Boolean(target.checkpoint) && !target.conversationOnly && !target.reloadFailed;
+    if (needsPreviewCredential) {
+      const previewState = rewindCheckpoints.previews[target.checkpoint.id];
+      const previewReady = Boolean(
+        previewState?.diff
+        && !previewState.loading
+        && !previewState.error
+        && Number.isFinite(previewState?.diff?.rootGeneration),
+      );
+      if (!previewReady) {
+        setRewindError(codexCopy.rewindPreviewRequired);
+        return;
+      }
+    }
     const sessionId = activeId;
     rewindInFlightRef.current = sessionId;
     setRewinding(true);

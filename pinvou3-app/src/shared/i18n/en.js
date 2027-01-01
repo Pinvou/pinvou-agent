@@ -74,6 +74,7 @@ const codexEn = {
   rewindStatus:{added:'Added',modified:'Modified',deleted:'Deleted',renamed:'Renamed',copied:'Copied',gitlink:'Nested repo (not rewound)',other:'Other'},
   rewindMoreFiles:count=>`${count} more file(s)`,
   rewindLoading:'Loading changes…', rewindPreviewFailed:'Failed to load the change preview',
+  rewindPreviewRequired:'The change preview is not ready; refresh it (or cancel and reopen the dialog) before rewinding the code.',
   rewindConfirm:'Rewind', rewindCancel:'Cancel', rewindBusy:'Rewinding…',
   rewindInFlightBusy:'Another session still has a rewind or undo in progress; please wait for it to finish.',
   rewindRetryReload:'Retry reload', rewindReloadRetryNote:'The operation took effect, but reloading the session failed. Retrying only reloads the session; it does not repeat the operation.',

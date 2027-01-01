@@ -75,6 +75,7 @@ const codexZh = {
   rewindStatus:{added:'新增',modified:'修改',deleted:'删除',renamed:'重命名',copied:'复制',gitlink:'嵌套仓库(不回退)',other:'其他'},
   rewindMoreFiles:count=>`另有 ${count} 个文件`,
   rewindLoading:'正在读取变更…', rewindPreviewFailed:'变更预览读取失败',
+  rewindPreviewRequired:'变更预览尚未就绪；请先刷新预览（或取消后重新打开弹窗）再回退代码。',
   rewindConfirm:'确认回退', rewindCancel:'取消', rewindBusy:'正在回退…',
   rewindInFlightBusy:'另一会话的回退/撤销仍在进行中，请等待其完成后再操作。',
   rewindRetryReload:'重试加载', rewindReloadRetryNote:'操作已生效，但重新加载会话失败。重试仅重新加载会话内容，不会重复执行该操作。',

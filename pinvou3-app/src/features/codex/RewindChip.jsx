@@ -146,7 +146,7 @@ export function RewindUndoChip({ state, disabled, copy, onOpen }) {
 // testids derive from `testid` (…-title / …-cancel / …-ok) so both dialogs
 // keep their existing hooks.
 function RewindDialogShell({
-  testid, isDark, busy, title, error, okLabel, copy, onCancel, onConfirm, children,
+  testid, isDark, busy, okDisabled, title, error, okLabel, copy, onCancel, onConfirm, children,
 }) {
   return (
     <ModalShell
@@ -178,7 +178,7 @@ function RewindDialogShell({
             type="button"
             data-testid={`${testid}-ok`}
             className="rounded-xl px-3 py-1.5 text-[12px] font-medium text-white transition-colors bg-blue-600 hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-45"
-            disabled={busy}
+            disabled={busy || okDisabled}
             onClick={onConfirm}
           >{okLabel}</button>
         </div>
@@ -206,12 +206,29 @@ export function RewindConfirmDialog({ entry, previewState, error, busy, theme, c
   // reloadFailed = 回退已生效、仅重载失败：预览与截断说明已执行完毕，不再展示，
   // 只保留「重试仅重新加载」的说明，确认键变为「重试加载」。
   const reloadFailed = Boolean(entry.reloadFailed);
+  // Round-34 P2-4: a workspace-restoring rewind confirms over a VALID
+  // preview. The preview carries the rootGeneration credential the backend's
+  // freshness check compares against; while the diff is still loading or has
+  // failed (or its generation never arrived), confirmation must stay
+  // disabled — a missing generation would skip the backend check entirely
+  // and a peer turn that wrote files during admission would be invisible.
+  // Transcript-only rewinds (conversationOnly, no checkpoint) and the
+  // retry-after-reload-failure path restore no code and stay available.
+  const previewRequired = !entry.conversationOnly && !reloadFailed && Boolean(entry.checkpoint);
+  const previewReady = Boolean(
+    previewState?.diff
+    && !previewState.loading
+    && !previewState.error
+    && Number.isFinite(previewState?.diff?.rootGeneration),
+  );
+  const okDisabled = previewRequired && !previewReady;
 
   return (
     <RewindDialogShell
       testid="rewind-confirm"
       isDark={isDark}
       busy={busy}
+      okDisabled={okDisabled}
       title={copy.rewindDialogTitle}
       error={error}
       okLabel={busy ? copy.rewindBusy : reloadFailed ? copy.rewindRetryReload : copy.rewindConfirm}
