@@ -477,6 +477,28 @@ class JsonlReaderShapeTests(unittest.TestCase):
                             rf"{path.name}:1: receipt row {field} must be an integer"):
                         read_rows(path)
 
+    def test_negative_turn_or_repetition_names_path_and_line(self):
+        # round-13 评审 P3：校准读取器此前只拒绝 bool/非整数——turn=-1、
+        # repetition=-1 的行通过读取与校验、一路进入 calibrate。两个
+        # summarizer 读取端（summarize-prompt-community.py /
+        # summarize-prompt-eval.py）已用同一措辞拒绝负数，镜像同一条
+        # 命名口径（路径:行号 + non-negative integer）。
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "rows.jsonl"
+            base = {"model_id": "m", "variant": "v", "repetition": 0,
+                    "scenario": "s", "turn": 0, "run_id": "r1",
+                    "passed": False, "checks": {"completed": True},
+                    "dimensions": {"outcome": {}}}
+            for field in ("turn", "repetition"):
+                with self.subTest(field=field):
+                    path.write_text(json.dumps(dict(base, **{field: -1})) + "\n",
+                                    encoding="utf-8")
+                    with self.assertRaisesRegex(
+                            ValueError,
+                            rf"{path.name}:1: receipt row {field} must be a "
+                            rf"non-negative integer \(got -1\)"):
+                        read_rows(path)
+
     def test_valid_calibration_row_passes_key_precheck(self):
         row = ProgressCalibrationTests().row()
         with tempfile.TemporaryDirectory() as temporary:

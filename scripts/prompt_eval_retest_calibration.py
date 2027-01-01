@@ -334,6 +334,15 @@ def read_rows(path, kind="receipt"):
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise ValueError(
                         f"{location}: receipt row {field} must be an integer (got {value!r})")
+                # 负 turn/repetition 此前通过读取与校验、一路进入
+                # calibrate（round-13 评审 P3）：合法写端从不产出负数，
+                # 放行只会让损坏行在下游以路径不清的形状出局。镜像两个
+                # summarizer 读取端（summarize-prompt-community.py /
+                # summarize-prompt-eval.py）的同一条命名口径。
+                if value < 0:
+                    raise ValueError(
+                        f"{location}: receipt row {field} must be a "
+                        f"non-negative integer (got {value!r})")
         if kind == "receipt":
             validate_receipt_payload(row, location)
         elif row.get("scenario") in CALIBRATED_SCENARIOS:
