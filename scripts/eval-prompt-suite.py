@@ -896,6 +896,16 @@ def _run_locked(args, output):
         # 目录根本没有 run_id 位：下面的逐字段 resume 契约会先拒绝，fail-
         # closed 于任何模型花费之前——不存在「延用旧哈希」的兼容路径。）
         run_id = old.get("run_id")
+        # 采用前先做类型校验（round-r8 评审 P3，与回执行 run_id 读取端
+        # 同一谓词）：手改 manifest 里的 truthy 非 run_id（如 42）原先被
+        # `run_id or 新铸` 原样采纳——回执缺席时外来行守卫拦不住，整个
+        # 计划按 42 身份重烧真实模型花费，落账行的 int run_id 又让下一次
+        # load_receipts 以「回执行坏」楔死（先花费后楔死）。凡非「非空字
+        # 符串或 null」的形状一律在花费前点名拒绝。
+        if run_id is not None and (not isinstance(run_id, str) or not run_id):
+            raise ValueError(
+                f"{manifest_file}: run manifest run_id must be a non-empty string "
+                f"or null (got {run_id!r})")
     manifest = {"variant": args.variant, "binary_sha256": binary_hash,
                 "suite_sha256": suite_hash, "model_ids": args.model_id,
                 "grader_revision": grader_revision, "grader_sources": grader_sources,
