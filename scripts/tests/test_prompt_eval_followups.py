@@ -160,6 +160,43 @@ class UnitTestBoundedProtocolNegativeTests(unittest.TestCase):
                 lambda args: args[0] * 2, timeout=10, count=4))
 
 
+class GrandchildHeldPipeTimeoutPayloadPins(unittest.TestCase):
+    """Round-r13 P3: on TimeoutExpired the direct child is killed, but a
+    grandchild that inherited the pipe write ends keeps them open — the
+    readers never see EOF, ``thread.join(timeout=5)`` gives up, and the
+    re-raised TimeoutExpired attached b"" for that stream while the
+    already-drained bytes sat in the still-blocked reader (its read fd and
+    daemon thread stay parked until the grandchild exits). The payload must
+    carry the bytes drained before the join deadline and note the held
+    streams, so the drivers' host-timeout logs show the evidence is
+    partial. The normal EOF paths stay byte-identical (pinned in
+    test_prompt_eval_r7_sandbox_bounded)."""
+
+    def test_grandchild_held_stderr_payload_keeps_the_drained_bytes(self):
+        run = sandbox.bounded_run
+        code = ("import subprocess, sys, time\n"
+                "sys.stderr.write('PARTIAL GRANDCHILD EVIDENCE\\n')\n"
+                "sys.stderr.flush()\n"
+                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'],\n"
+                "                 stdout=subprocess.DEVNULL)\n"
+                "time.sleep(20)\n")
+        with self.assertRaises(subprocess.TimeoutExpired) as captured:
+            run([sys.executable, "-c", code], timeout=1, spawner=subprocess.run)
+        error = captured.exception
+        self.assertIn(b"PARTIAL GRANDCHILD EVIDENCE", error.stderr,
+                      "RED at base: the grandchild holds the stderr write "
+                      "end so the reader never sees EOF and the payload "
+                      "attaches b\"\" — the bytes drained before the join "
+                      "deadline must ride the payload instead")
+        self.assertIn(b"grandchild_held_pipe", error.stderr,
+                      "the payload must note the evidence is partial "
+                      "because a grandchild still holds the write end")
+        # The note rides only the held stream: the stdout reader saw EOF
+        # (the grandchild's stdout was redirected) and keeps its exact
+        # empty payload.
+        self.assertEqual(error.stdout, b"")
+
+
 class OracleSaltProtocolPins(unittest.TestCase):
     """Round-2 P2-4 (1053-F3 F3-1): the randomized-oracle child carried no
     capability secret, so a module that defines no graded callable at all —
