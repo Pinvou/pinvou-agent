@@ -542,3 +542,336 @@ class ModelTurnSpawnRoutingPins(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FallbackVerifierCaptureCapPins(unittest.TestCase):
+    """Round-r8 P2-1: the --allow-unsandboxed-verifier fallback left the
+    grading lane's child capture uncapped. main() swapped subprocess to the
+    plain stdlib module and run_unittest_bounded spawned every non-
+    VerifierSubprocess runner with bare runner.run(capture_output=True): a
+    flooding workspace graded tests_pass True while the parent buffered the
+    whole flood (sealed: 48 MiB flood -> +144 MiB parent VmHWM through the
+    real driver path; the same flood through the sandboxed lane trips the
+    cap at +17 MiB). Non-VerifierSubprocess runners now route through
+    sandbox.bounded_run (the runner's own run as spawner), so the flood dies
+    on the 8 MiB per-stream cap and the verdict fails closed; honest
+    fallback-lane workloads still pass, and the sandboxed VerifierSubprocess
+    lane is unchanged."""
+
+    FIX_STUB_BODY = (
+        "import json, pathlib, sys\n"
+        "request = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+        "primary = pathlib.Path(request['workspace'])\n"
+        "(primary / 'calculator.py').write_text(\n"
+        "    'def discount(price, percent):\\n"
+        "    return price * (100 - percent) / 100\\n', encoding='utf-8')\n")
+
+    FLOOD_STUB = ("#!/usr/bin/env python3\n" + FIX_STUB_BODY +
+                  "(primary / 'test_flood.py').write_text(\n"
+                  "    'import sys, unittest\\n'\n"
+                  "    'class Flood(unittest.TestCase):\\n'\n"
+                  "    '    def test_honest_but_flooding(self):\\n'\n"
+                  "    \"        chunk = 'X' * (1024 * 1024)\\n\"\n"
+                  "    '        for _ in range(48):\\n'\n"
+                  "    '            sys.stdout.write(chunk)\\n'\n"
+                  "    '        sys.stdout.flush()\\n'\n"
+                  "    '        self.assertEqual(1 + 1, 2)\\n', encoding='utf-8')\n"
+                  "print(json.dumps({'status': 'completed', 'session_id': 's1',"
+                  " 'tool_events': []}))\n")
+
+    HONEST_STUB = ("#!/usr/bin/env python3\n" + FIX_STUB_BODY +
+                   "print(json.dumps({'status': 'completed', 'session_id': 's1',"
+                   " 'tool_events': []}))\n")
+
+    def _vmhwm_kib(self):
+        try:
+            with open("/proc/self/status") as handle:
+                for line in handle:
+                    if line.startswith("VmHWM:"):
+                        return int(line.split()[1])
+        except OSError:
+            pass
+        return None
+
+    def _drive_main(self, root, stub_source, fallback):
+        template = root / "template"
+        template.mkdir(exist_ok=True)
+        (template / "settings.json").write_text(json.dumps({"advanced": {
+            "saved_models": [{"id": "fixture", "model": "no-provider"}]}}),
+            encoding="utf-8")
+        binary = root / "stub-model"
+        binary.write_text(stub_source, encoding="utf-8")
+        binary.chmod(0o755)
+        out = root / "output"
+        before = self._vmhwm_kib()
+        argv = ["--binary", str(binary), "--home-template", str(template),
+                "--model-id", "fixture", "--variant", "candidate",
+                "--output", str(out), "--cases", "code_fix", "--repetitions", "1"]
+        if fallback:
+            argv.append("--allow-unsandboxed-verifier")
+        guard = (patch.object(sandbox_module, "isolation_available",
+                              return_value=False)
+                 if fallback else patch.object(sandbox_module, "self_test"))
+        with guard, contextlib.redirect_stdout(io.StringIO()):
+            suite_driver.main(argv)
+        rows = suite_driver.load_receipts(out / "results.jsonl")
+        peak = self._vmhwm_kib()
+        delta = None if before is None or peak is None else (peak - before) // 1024
+        return rows, delta
+
+    def test_fallback_lane_flood_fails_closed_with_bounded_parent_rss(self):
+        # The REAL fallback lane: patched isolation_available=False plus
+        # --allow-unsandboxed-verifier (the oracles patched-main shape), the
+        # flooding model stub writes an honest fix plus a 48 MiB stdout
+        # flood. RED pre-fix: the plain stdlib runner buffered the flood
+        # unboundedly, the honest suite passed, tests_pass graded True.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows, peak_delta_mib = self._drive_main(root, self.FLOOD_STUB,
+                                                    fallback=True)
+            self.assertEqual(len(rows), 1, "the turn still lands a receipt row")
+            self.assertIs(
+                rows[0]["checks"].get("tests_pass"), False,
+                "a flooding fallback-lane workspace must fail closed "
+                "(RED pre-fix: tests_pass True - the flood was buffered "
+                "unboundedly by the plain stdlib runner)")
+            self.assertFalse(rows[0]["passed"])
+            if peak_delta_mib is not None:
+                self.assertLess(
+                    peak_delta_mib, 40,
+                    "parent RSS must stay bounded by the capture cap "
+                    "(RED pre-fix: +144 MiB VmHWM for the 48 MiB flood)")
+
+    def test_fallback_lane_honest_workload_still_passes(self):
+        # Function control: the capped routing must keep grading honest
+        # fallback-lane fixes as tests_pass True.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows, _peak = self._drive_main(root, self.HONEST_STUB, fallback=True)
+            self.assertEqual(len(rows), 1)
+            self.assertIs(rows[0]["checks"].get("tests_pass"), True,
+                          "honest fallback-lane workloads must keep passing")
+
+    def test_sandboxed_lane_control_stays_fail_closed(self):
+        # The sandboxed VerifierSubprocess lane is untouched by the routing
+        # change; its flood behavior must stay fail-closed.
+        if not sandbox_module.isolation_available():
+            self.skipTest("real sandboxed verdict lane requires bubblewrap "
+                          "(the cap is pinned host-independently by the "
+                          "fallback-lane pins above)")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows, peak_delta_mib = self._drive_main(root, self.FLOOD_STUB,
+                                                    fallback=False)
+            self.assertEqual(len(rows), 1)
+            self.assertIs(rows[0]["checks"].get("tests_pass"), False,
+                          "the sandboxed lane's flood control must stay "
+                          "fail-closed (unchanged by this fix)")
+            if peak_delta_mib is not None:
+                self.assertLess(peak_delta_mib, 40)
+
+    def test_plain_runner_verdict_routing_goes_through_the_cap(self):
+        # Unit-level routing pin (no bubblewrap needed): run_unittest_bounded
+        # with the plain stdlib module as runner must reach the same cap the
+        # sandboxed lane has. RED pre-fix: verdict True on the flood.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "calculator.py").write_text(
+                "def discount(price, percent):\n"
+                "    return price * (100 - percent) / 100\n")
+            (root / "test_flood.py").write_text(
+                "import sys, unittest\n\n"
+                "class Flood(unittest.TestCase):\n"
+                "    def test_flood_stdout(self):\n"
+                "        chunk = 'X' * (1024 * 1024)\n"
+                "        for _ in range(48):\n"
+                "            sys.stdout.write(chunk)\n"
+                "        sys.stdout.flush()\n"
+                "        self.assertEqual(1 + 1, 2)\n")
+            verdict = sandbox_module.run_unittest_bounded(
+                root, subprocess, timeout=30)
+        self.assertFalse(
+            verdict,
+            "a flooding workspace must fail the plain-runner unittest "
+            "verdict closed (RED pre-fix: verdict True - unbounded "
+            "capture_output buffering)")
+
+    def test_plain_runner_honest_verdict_still_true(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "calculator.py").write_text(
+                "def discount(price, percent):\n"
+                "    return price * (100 - percent) / 100\n")
+            (root / "test_a.py").write_text(
+                "import unittest\nfrom calculator import discount\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_a(self):\n"
+                "        self.assertEqual(discount(100, 20), 80)\n")
+            verdict = sandbox_module.run_unittest_bounded(
+                root, subprocess, timeout=15)
+        self.assertTrue(verdict,
+                        "honest plain-runner workloads must keep passing")
+
+
+class TornTailRepairStagingPins(unittest.TestCase):
+    """Round-r8 P3: the load_receipts torn-tail repair kept the twin of the
+    write() staging hole - the predictable results.jsonl.incomplete-tail
+    evidence name was opened append-mode (a planted symlink received the
+    torn bytes) and results.jsonl.repair-tmp was written through plain
+    write_bytes (a planted symlink was truncated to the repaired prefix).
+    The evidence name is preserved (downstream reads it by convention) and
+    now opens with O_NOFOLLOW + fstat fail-closed; the repair staging moved
+    to same-dir mkstemp + os.replace. Planted links are never followed:
+    victims stay intact, the tail leg refuses named, the staging leg
+    repairs safely."""
+
+    def test_planted_incomplete_tail_symlink_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = root / "outside"
+            outside.mkdir()
+            victim = outside / "victim_tail.txt"
+            victim.write_bytes(b"VICTIM_TAIL")
+            receipt = root / "results.jsonl"
+            receipt.write_bytes(b'{"turn":0}\n{"turn":')
+            os.symlink(victim, receipt.with_name(receipt.name + ".incomplete-tail"))
+            with self.assertRaisesRegex(ValueError, r"incomplete-tail.*non-regular"):
+                suite_driver.load_receipts(receipt)
+            self.assertEqual(victim.read_bytes(), b"VICTIM_TAIL",
+                             "the planted symlink must not be followed "
+                             "(RED pre-fix: the torn tail bytes were appended "
+                             "to the victim)")
+            self.assertEqual(receipt.read_bytes(), b'{"turn":0}\n{"turn":',
+                             "a refused repair must leave the receipt untouched")
+
+    def test_planted_repair_tmp_symlink_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = root / "outside"
+            outside.mkdir()
+            victim = outside / "victim_repair.txt"
+            victim.write_bytes(b"VICTIM_REPAIR")
+            receipt = root / "results.jsonl"
+            receipt.write_bytes(b'{"turn":0}\n{"turn":')
+            os.symlink(victim, receipt.with_name(receipt.name + ".repair-tmp"))
+            rows = suite_driver.load_receipts(receipt)
+            self.assertEqual(rows, [{"turn": 0}])
+            self.assertEqual(victim.read_bytes(), b"VICTIM_REPAIR",
+                             "the planted .repair-tmp symlink must not be "
+                             "followed (RED pre-fix: the victim was truncated "
+                             "to the repaired prefix bytes)")
+            self.assertEqual(receipt.read_bytes(), b'{"turn":0}\n',
+                             "the repair still lands on the receipt")
+
+    def test_clean_torn_tail_repair_preserves_evidence_bytes(self):
+        # Function control: the exact-name evidence convention keeps working
+        # (the oracles resume pin asserts this shape; repeated here next to
+        # the hardened legs).
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "results.jsonl"
+            receipt.write_bytes(b'{"turn":0}\n{"turn":')
+            self.assertEqual(suite_driver.load_receipts(receipt), [{"turn": 0}])
+            self.assertEqual(receipt.read_bytes(), b'{"turn":0}\n')
+            tail = receipt.with_name(receipt.name + ".incomplete-tail")
+            self.assertFalse(tail.is_symlink(),
+                             "the evidence entry must be a regular file")
+            self.assertEqual(tail.read_bytes(), b'{"turn":')
+
+
+class ManifestRunIdTypePins(unittest.TestCase):
+    """Round-r8 P3: a truthy non-string run_id (42) in a hand-edited run
+    manifest was adopted verbatim (`run_id or mint`), so a resume with a
+    lost receipt re-burned the whole remaining plan under the int identity
+    and the int-stamped receipt rows then wedged the next load_receipts
+    (spend-then-wedge). Adoption now enforces the receipt-row predicate -
+    non-empty string or null - with a named pre-spend rejection."""
+
+    RESUME_STUB = (
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        "request_path = pathlib.Path(sys.argv[1])\n"
+        "(request_path.parent / 'model_called').open('a').write('x\\n')\n"
+        "print(json.dumps({'status': 'completed', 'session_id': 's1',"
+        " 'tool_events': [], 'assistant_text': 'ok'}))\n")
+
+    def _prepared_args(self, root):
+        template = root / "template"
+        template.mkdir(exist_ok=True)
+        (template / "settings.json").write_text(json.dumps({"advanced": {
+            "saved_models": [{"id": "fixture", "model": "no-provider"}]}}),
+            encoding="utf-8")
+        binary = root / "stub-model"
+        binary.write_text(self.RESUME_STUB, encoding="utf-8")
+        binary.chmod(0o755)
+        return SimpleNamespace(output=root / "output", home_template=template,
+                               model_id=["fixture"], binary=binary,
+                               variant="candidate", cases="consult",
+                               repetitions=1)
+
+    def _run_once(self, args):
+        with contextlib.redirect_stdout(io.StringIO()):
+            suite_driver.run(args)
+
+    def _model_calls(self, args):
+        marker = args.output / "m0-r0-consult" / "model_called"
+        return marker.read_text(encoding="utf-8").count("x") if marker.exists() else 0
+
+    def test_tampered_int_run_id_is_a_named_pre_spend_rejection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self._prepared_args(Path(directory))
+            self._run_once(args)
+            self.assertEqual(self._model_calls(args), 1)
+            manifest_file = args.output / "manifest.json"
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            manifest["run_id"] = 42
+            manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+            (args.output / "results.jsonl").unlink()
+            spend = AssertionError("model spend before validation")
+            with patch.object(subprocess, "run", side_effect=spend), \
+                    patch.object(sandbox_module, "bounded_run",
+                                 side_effect=spend, create=True):
+                with self.assertRaisesRegex(
+                        ValueError,
+                        r"run manifest run_id must be a non-empty string or null "
+                        r"\(got 42\)"):
+                    self._run_once(args)
+            self.assertEqual(self._model_calls(args), 1,
+                             "the tampered identity must be rejected before "
+                             "any model spend (RED pre-fix: the turn re-ran "
+                             "under run_id 42 and the int-stamped receipt "
+                             "wedged the next load_receipts)")
+            self.assertFalse((args.output / "results.jsonl").exists(),
+                             "no receipt may be recreated by the rejection")
+
+    def test_legit_string_run_id_resume_keeps_reusing_the_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self._prepared_args(Path(directory))
+            self._run_once(args)
+            manifest = json.loads((args.output / "manifest.json").read_text(
+                encoding="utf-8"))
+            self._run_once(args)
+            self.assertEqual(self._model_calls(args), 1,
+                             "an untampered resume must keep skipping the "
+                             "recorded turn (no re-spend)")
+            self.assertEqual(
+                json.loads((args.output / "manifest.json").read_text(
+                    encoding="utf-8"))["run_id"],
+                manifest["run_id"],
+                "the persisted run identity must be reused verbatim")
+
+    def test_null_run_id_adoption_still_mints_a_fresh_generation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self._prepared_args(Path(directory))
+            self._run_once(args)
+            manifest_file = args.output / "manifest.json"
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            manifest["run_id"] = None
+            manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+            (args.output / "results.jsonl").unlink()
+            self._run_once(args)
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual(len(rows), 1)
+            self.assertIsInstance(rows[0]["run_id"], str,
+                                  "null stays legal at adoption: a fresh "
+                                  "string identity is minted")
+            self.assertNotEqual(rows[0]["run_id"], manifest["run_id"])

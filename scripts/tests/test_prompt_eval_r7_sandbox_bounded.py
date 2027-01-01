@@ -620,3 +620,74 @@ class HostileEnvProbePins(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BoundedRunTimeoutEvidencePins(unittest.TestCase):
+    """Round-r8 P3: bounded_run discarded the drained bytes on the
+    TimeoutExpired re-raise path, so the drivers' host-timeout except
+    branches wrote empty stdout/stderr logs even when the child had
+    produced real partial evidence (base attached its partial output).
+    TimeoutExpired must keep raising, now carrying the drained (capped)
+    bytes as the exception's stdout/stderr payload - the canonical bytes
+    form the drivers already decode (utf-8/replace) into the per-turn
+    logs."""
+
+    def _bounded_run_api(self):
+        run = getattr(sandbox, "bounded_run", None)
+        if run is None:
+            self.fail("sandbox.bounded_run is missing")
+        return run
+
+    def test_timeout_carries_the_drained_partial_output(self):
+        run = self._bounded_run_api()
+        code = ("import sys, time\n"
+                "sys.stdout.write('PARTIAL EVIDENCE\\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.stderr.write('PARTIAL STDERR\\n')\n"
+                "sys.stderr.flush()\n"
+                "time.sleep(30)\n")
+        with self.assertRaises(subprocess.TimeoutExpired) as captured:
+            run([sys.executable, "-c", code], timeout=2, spawner=subprocess.run)
+        error = captured.exception
+        self.assertIsInstance(error.stdout, bytes,
+                              "the drained partial stdout must ride the "
+                              "TimeoutExpired payload (RED pre-fix: None)")
+        self.assertIn(b"PARTIAL EVIDENCE", error.stdout)
+        self.assertIsInstance(error.stderr, bytes,
+                              "the drained partial stderr must ride the "
+                              "TimeoutExpired payload (RED pre-fix: None)")
+        self.assertIn(b"PARTIAL STDERR", error.stderr)
+
+    def test_timeout_payload_is_the_capped_prefix_of_a_flood(self):
+        # A child that floods past the cap and then hangs: the attached
+        # stdout is the capped prefix, never an unbounded buffer.
+        # The child traps BrokenPipeError so it survives the cap-trip EPIPE
+        # kill and genuinely reaches the wall-clock timeout: the attached
+        # stdout is then the capped prefix, never an unbounded buffer.
+        run = self._bounded_run_api()
+        code = ("import sys, time\n"
+                "chunk = 'F' * (1024 * 1024)\n"
+                "for _ in range(64):\n"
+                "    try:\n"
+                "        sys.stdout.write(chunk)\n"
+                "        sys.stdout.flush()\n"
+                "    except (BrokenPipeError, OSError):\n"
+                "        pass\n"
+                "time.sleep(30)\n")
+        with self.assertRaises(subprocess.TimeoutExpired) as captured:
+            run([sys.executable, "-c", code], timeout=2, spawner=subprocess.run)
+        error = captured.exception
+        self.assertIsInstance(error.stdout, bytes)
+        self.assertLessEqual(len(error.stdout), sandbox.MAX_CHILD_CAPTURE_BYTES,
+                             "the timeout payload must stay within the cap")
+        self.assertTrue(error.stdout.startswith(b"F"))
+
+    def test_silent_timeout_still_raises_with_empty_payload(self):
+        # Contract: TimeoutExpired still raises; a child that produced
+        # nothing carries the drained empty bytes (the drivers write "").
+        run = self._bounded_run_api()
+        with self.assertRaises(subprocess.TimeoutExpired) as captured:
+            run([sys.executable, "-c", "import time; time.sleep(30)"],
+                timeout=0.5, spawner=subprocess.run)
+        self.assertEqual(captured.exception.stdout, b"")
+        self.assertEqual(captured.exception.stderr, b"")
