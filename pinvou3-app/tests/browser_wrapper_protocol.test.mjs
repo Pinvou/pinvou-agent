@@ -229,8 +229,13 @@ test('ordered writable queue permits one oversized active response', async () =>
   await queue.write(oversized);
   await queue.flush();
 
-  assert.equal(stream.chunks.length, 1);
-  assert.equal(stream.chunks[0].length, oversized.length);
+  // The oversized frame is exempt from the queued-backlog budget while it is
+  // the active write. It is delivered as bounded sequential chunks (so
+  // progress stays observable while it drains), concatenated here to prove
+  // the full payload reached the stream exactly once.
+  assert.ok(stream.chunks.length > 1, 'a large active frame must be written in bounded chunks');
+  const delivered = Buffer.concat(stream.chunks.map((chunk) => Buffer.from(chunk))).toString('utf8');
+  assert.equal(delivered, oversized);
   assert.equal(queue.pendingBytes, 0);
   assert.equal(queue.queuedBytes, 0);
 });
@@ -266,6 +271,92 @@ test('ordered writable queue bounds follow-up backlog behind an oversized stalle
   assert.equal(queue.queuedBytes, 0);
   await assert.rejects(queue.flush(), /8-byte queued backlog limit/);
   assert.deepEqual(failures, ['Writable queue exceeded its 8-byte queued backlog limit']);
+});
+
+test('ordered writable queue decrements remaining bytes while a large active frame drains', async () => {
+  // Shutdown pacing watches the queue's remaining bytes for progress. A frame
+  // larger than the pipe cannot complete its callback within one quiet window
+  // (the peer reads it incrementally), so a monolithic active write would keep
+  // every byte counter pinned until the whole frame finished and make a
+  // steadily draining peer look stalled. Active frames are therefore written
+  // in bounded chunks and the remaining counter must drop as each chunk is
+  // accepted — while a peer that accepts nothing leaves the counter frozen,
+  // preserving the bounded exit for a stopped reader.
+  class GatedWritable extends EventEmitter {
+    chunks = [];
+    callbacks = [];
+
+    write(chunk, callback) {
+      this.chunks.push(chunk);
+      this.callbacks.push(callback);
+      return false;
+    }
+  }
+
+  const stream = new GatedWritable();
+  const queue = createOrderedWritableQueue(stream);
+  const frame = `${'x'.repeat(16 * 1024)}${'y'.repeat(16 * 1024)}${'z'.repeat(16 * 1024)}${'w'.repeat(16 * 1024)}`;
+  const pending = queue.write(frame);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(queue.pendingBytes, frame.length, 'the whole frame is outstanding before any chunk completes');
+  assert.equal(queue.queuedBytes, 0, 'an active frame never counts against the queued backlog');
+
+  stream.callbacks[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(
+    queue.pendingBytes,
+    frame.length - 16 * 1024,
+    'accepting the first chunk must free its bytes while the frame is still active',
+  );
+  assert.equal(stream.chunks.length, 2, 'the next chunk is written as soon as the previous one completes');
+
+  stream.callbacks[1]();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(queue.pendingBytes, frame.length - 2 * 16 * 1024);
+  assert.equal(stream.chunks.length, 3, 'exactly one chunk is in flight at a time');
+
+  // A stopped peer accepts nothing further: the counter stays frozen, which is
+  // exactly the signal the quiet-window abandonment relies on.
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(queue.pendingBytes, frame.length - 2 * 16 * 1024);
+
+  stream.callbacks[2]();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stream.chunks.length, 4, 'the final chunk is written only after the third completes');
+  stream.callbacks[3]();
+  await pending;
+  assert.equal(queue.pendingBytes, 0);
+  assert.equal(
+    Buffer.concat(stream.chunks.map((chunk) => Buffer.from(chunk))).toString('utf8'),
+    frame,
+    'chunked writes must preserve the frame byte-for-byte',
+  );
+});
+
+test('ordered writable queue keeps multibyte frames intact across chunk boundaries', async () => {
+  // Chunk splits land on arbitrary byte offsets, so chunked frames must be
+  // written as raw bytes: re-encoding a split surrogate pair or multibyte
+  // character per chunk would corrupt the stream with replacement characters.
+  class AcceptingWritable extends EventEmitter {
+    chunks = [];
+
+    write(chunk, callback) {
+      this.chunks.push(Buffer.from(chunk));
+      callback?.();
+      return true;
+    }
+  }
+
+  const stream = new AcceptingWritable();
+  const queue = createOrderedWritableQueue(stream);
+  const unit = '中🎉文';
+  const frame = unit.repeat(8 * 1024);
+  assert.ok(Buffer.byteLength(frame) > 16 * 1024, 'the frame must span several chunks');
+  await queue.write(frame);
+  await queue.flush();
+  assert.equal(Buffer.concat(stream.chunks).toString('utf8'), frame);
+  assert.equal(queue.pendingBytes, 0);
 });
 
 test('bounded NDJSON decoder rejects a no-newline frame as soon as it crosses the cap', () => {

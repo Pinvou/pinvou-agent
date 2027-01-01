@@ -2078,6 +2078,16 @@ test('mixed-size rejection batch delivers every reply once when an active write 
   // specific serialized reply needs and recheck before enqueueing; otherwise
   // the unconditional enqueue trips the queue's permanent-failure condition
   // and silently loses the rest of the batch on a peer that keeps draining.
+  //
+  // The drain wait must also observe progress WITHIN the active frame, not
+  // only in the queued backlog: a near-cap first reply becomes the active
+  // write, and queuedBytes stays pinned behind it until its callback fires
+  // (roughly a pipe high-water mark per peer read, hundreds of milliseconds)
+  // even though the peer keeps reading steadily the whole time. A wait that
+  // only watches queuedBytes would call that peer stalled after one quiet
+  // window and abandon the third reply. The remaining-byte counter must drop
+  // as chunks of the active frame are accepted, so a steadily draining peer
+  // survives the wait while a fully stopped one still times out.
   const QUEUE_CAP_BYTES = 1024 * 1024;
   // Mirrors the wrapper's serializedRejectionLineBytes for the same payload
   // shape and key order, so every size below is the exact on-wire byte count.
@@ -2097,15 +2107,21 @@ test('mixed-size rejection batch delivers every reply once when an active write 
     );
     return id;
   };
-  // First reply: becomes the queue's ACTIVE write. Its callback cannot
-  // complete within one event-loop yield: a 64KB pipe cannot absorb it, and
-  // the slow peer reads at most 16KB per 5ms tick.
-  const wideId = padId('wide-0001', 100_000);
+  // First reply: becomes the queue's ACTIVE write near the whole budget. Its
+  // callback cannot complete until the slow steady peer has drained the whole
+  // frame (hundreds of milliseconds), and partial reads of that frame do not
+  // move queuedBytes at all: a wait that only watches the queued backlog
+  // would call this peer stalled after one quiet window despite continuous
+  // reads.
+  const wideId = padId('wide-0001', 1_048_000);
   // Second reply: sits QUEUED (~50KB) behind the active write, frozen in the
   // byte counter until the active write completes.
   const midId = padId('mid-0001', 50_000);
   // Third reply: fits an empty queue but not the queue while the mid reply is
-  // still queued. This is the reply a floor-targeted drain loses.
+  // still queued: it needs queuedBytes to drop below
+  // QUEUE_CAP_BYTES - rejectionLineBytes(hugeId) (~576 bytes), which happens
+  // only when the mid reply becomes the active write after the wide frame
+  // finishes. This is the reply a queued-bytes-only wait loses.
   const hugeId = padId('huge-0001', 1_048_000);
   const tailIds = ['tail-0001', 'tail-0002'];
   const expectedIds = [wideId, midId, hugeId, ...tailIds];
@@ -2115,9 +2131,14 @@ test('mixed-size rejection batch delivers every reply once when an active write 
     method: 'tools/call',
     params: { name: 'click', arguments: { uid: `mixed-${id.slice(0, 9)}` } },
   }));
-  // Size-model preconditions for the race this test pins: the huge reply fits
-  // the cap only in an empty queue, and the queued mid reply pushes the
-  // pre-check over the cap while the huge reply still fits individually.
+  // Size-model preconditions for the race this test pins: the wide and huge
+  // replies fit the cap only in an empty queue, and the queued mid reply
+  // pushes the huge pre-check over the cap while the huge reply still fits
+  // individually.
+  assert.ok(
+    rejectionLineBytes(wideId) <= QUEUE_CAP_BYTES,
+    'the wide reply must fit an empty queue individually',
+  );
   assert.ok(
     rejectionLineBytes(hugeId) <= QUEUE_CAP_BYTES,
     'the huge reply must fit an empty queue individually',
@@ -2236,6 +2257,203 @@ test('mixed-size rejection batch delivers every reply once when an active write 
       passStartedLines.length,
       1,
       `mixed-size drain shutdown must run exactly one pass; got ${passStartedLines.length}`,
+    );
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    await safeCleanup(() => {
+      slowPeer?.stop();
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
+  }
+});
+
+test('deferred operation completing while the rejection queue is full waits for capacity and keeps the exit code', async () => {
+  // The rejection pass can finish scheduling while an active write and a
+  // nearly full pending queue still exist. A managed operation completing at
+  // that moment (its begin barrier settles while the paced batch is still
+  // draining) must share the pass's capacity accounting: an unconditional
+  // write that does not fit the remaining budget trips the queue's
+  // permanent-failure condition, which skips every paced rejection already
+  // scheduled, fails the final flush, and forces exit 1 even though the peer
+  // keeps draining. The completion write must instead wait for the space its
+  // specific line needs (bounded by the same progress-aware quiet window) and
+  // the flavor's exit code must survive.
+  const QUEUE_CAP_BYTES = 1024 * 1024;
+  const rejectionLineBytes = (id) => Buffer.byteLength(JSON.stringify(
+    { jsonrpc: '2.0', id, error: { code: -32000, message: SHUTTING_DOWN_ERROR } },
+  )) + 1;
+  const padId = (prefix, targetBytes) => {
+    assert.ok(
+      rejectionLineBytes(prefix) < targetBytes,
+      `${prefix} base rejection line must be smaller than its ${targetBytes}-byte target`,
+    );
+    const id = `${prefix}${'p'.repeat(targetBytes - rejectionLineBytes(prefix))}`;
+    assert.equal(
+      rejectionLineBytes(id),
+      targetBytes,
+      `${prefix} rejection line must serialize to exactly ${targetBytes} bytes`,
+    );
+    return id;
+  };
+  // The batch fills the queue synchronously: the wide reply becomes the slow
+  // ACTIVE write (active bytes do not count against the pending budget), and
+  // the mid + full replies enqueue back-to-back because each still fits the
+  // remaining budget at its turn.
+  const wideId = padId('wide-0001', 1_048_000);
+  const midId = padId('mid-0001', 50_000);
+  const fullId = padId('full-0001', 998_000);
+  const batch = [wideId, midId, fullId].map((id) => ({
+    jsonrpc: '2.0',
+    id,
+    method: 'tools/call',
+    params: { name: 'click', arguments: { uid: `full-${id.slice(0, 9)}` } },
+  }));
+  // The deferred operation's begin settles with a host-provided failure whose
+  // message dominates the response line (the cited completion write at the
+  // managed-routing error path). It fits an empty queue individually but must
+  // NOT fit the space left while the batch keeps the queue full.
+  const BEGIN_ERROR_MESSAGE = 'E'.repeat(1_000_000);
+  const completionLineBytes = Buffer.byteLength(JSON.stringify(
+    { jsonrpc: '2.0', id: 'deferred-big', error: { code: -32000, message: BEGIN_ERROR_MESSAGE } },
+  )) + 1;
+  const queuedAfterBatch = rejectionLineBytes(midId) + rejectionLineBytes(fullId);
+  assert.ok(
+    queuedAfterBatch <= QUEUE_CAP_BYTES,
+    'the mid and full replies must fit the cap together so the pass schedules all three synchronously',
+  );
+  assert.ok(
+    rejectionLineBytes(wideId) <= QUEUE_CAP_BYTES,
+    'the wide reply must fit an empty queue individually so it becomes the active write',
+  );
+  assert.ok(
+    completionLineBytes > QUEUE_CAP_BYTES - queuedAfterBatch,
+    'the completion line must not fit the space left while the batch keeps the queue full',
+  );
+  assert.ok(
+    completionLineBytes <= QUEUE_CAP_BYTES,
+    'the completion line must fit an empty queue individually so the paced write can deliver it',
+  );
+
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+  let slowPeer = null;
+  let bodyError = null;
+
+  try {
+    wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+    await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'deferred-completion-full-queue-test', version: '0' },
+    });
+    wrapper.notify('notifications/initialized');
+    const warmUp = await wrapper.requestOnce('warmup-pages', 'tools/call', {
+      name: 'list_pages',
+      arguments: {},
+    });
+    assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
+
+    host.state.deferBeginOperation = true;
+    wrapper.request('deferred-big', 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'deferred-big' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `active click did not block in begin_agent_operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    wrapper.sendBatch(batch);
+    await wrapper.requestOnce('full-sentinel', 'tools/list', {});
+
+    slowPeer = startSlowPeerReader(wrapper);
+
+    triggerUpstreamExit(fixture, 7);
+    await waitUntil(
+      () => wrapper.stderrText().includes('"phase":"queued-work-rejected"'),
+      () => `shutdown pass never finished rejecting queued work; stderr: ${wrapper.stderrText().slice(-1000)}`,
+      30_000,
+    );
+    // The pass has finished scheduling; the wide write is still active and the
+    // pending queue is still full. Settle the deferred operation NOW: its
+    // completion response is larger than the space left in the queue.
+    host.releaseDeferredBegins({ ok: false, error: BEGIN_ERROR_MESSAGE });
+
+    const outcome = await wrapper.waitForClose(30_000);
+    assert.equal(
+      outcome.code,
+      7,
+      `a draining peer must keep exit code 7 when a deferred operation completes into a full queue; stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+    );
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(wrapper.stderrText(), /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i);
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /queued backlog limit|protocol stdout failed|stopped draining during shutdown/,
+      'the deferred completion must wait for capacity instead of tripping the queue budget',
+    );
+
+    // Let the slow peer finish receiving whatever the wrapper flushed before
+    // exit, then parse its byte stream exactly once per expected id.
+    await waitUntil(
+      () => slowPeer.chunks.length > 0 && wrapper.closeInfo() !== null,
+      'slow peer produced no bytes',
+      5_000,
+    );
+    await Promise.race([slowPeer.closed, sleep(2_000)]);
+    slowPeer.stop();
+
+    const deliveredText = Buffer.concat(slowPeer.chunks.map((chunk) => Buffer.from(chunk))).toString('utf8');
+    const deliveredLines = deliveredText.split('\n');
+    const trailingPartial = deliveredLines.pop();
+    assert.equal(
+      trailingPartial,
+      '',
+      `slow peer received a partial trailing line (${trailingPartial?.length} bytes): the final flush must deliver whole lines`,
+    );
+    const expectedIds = [wideId, midId, fullId];
+    const deliveredIds = new Map();
+    for (const line of deliveredLines) {
+      if (!line) continue;
+      const message = JSON.parse(line);
+      if (typeof message?.id === 'string' && expectedIds.includes(message.id)) {
+        deliveredIds.set(message.id, (deliveredIds.get(message.id) ?? 0) + 1);
+        assert.deepEqual(
+          message.error,
+          { code: -32000, message: SHUTTING_DOWN_ERROR },
+          `rejection for ${message.id.slice(0, 24)}... must carry the shutdown error`,
+        );
+      }
+      if (message?.id === 'deferred-big') {
+        deliveredIds.set(message.id, (deliveredIds.get(message.id) ?? 0) + 1);
+        assert.equal(
+          message.error?.message,
+          BEGIN_ERROR_MESSAGE,
+          'the deferred operation completion must deliver the host begin failure verbatim',
+        );
+      }
+    }
+    assert.equal(
+      deliveredIds.size,
+      expectedIds.length + 1,
+      `every batch id and the deferred completion must be delivered; got ${deliveredIds.size}/${expectedIds.length + 1}`,
+    );
+    for (const [id, count] of deliveredIds) {
+      assert.equal(count, 1, `id ${String(id).slice(0, 24)} must be delivered exactly once`);
+    }
+
+    const passStartedLines = wrapper.stderrText().split(/\r?\n/).filter((line) =>
+      line.includes('"phase":"shutdown-pass-started"')
+    );
+    assert.equal(
+      passStartedLines.length,
+      1,
+      `deferred-completion shutdown must run exactly one pass; got ${passStartedLines.length}`,
     );
   } catch (error) {
     bodyError = error;

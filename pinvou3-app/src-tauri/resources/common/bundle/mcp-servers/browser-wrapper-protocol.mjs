@@ -245,10 +245,25 @@ export function restoreAsyncProtocolStdout(stdout) {
  * because valid DOM/evaluate JSON-RPC results can be large; later responses are
  * bounded while that write drains. A stream error permanently closes the queue,
  * reports the failure once, and makes `flush()` reject deterministically.
+ *
+ * An active frame larger than `maxActiveWriteChunkBytes` is written to the
+ * stream as bounded sequential chunks: a monolithic huge write only completes
+ * once the peer has absorbed every byte, so no counter would move while the
+ * peer drains it incrementally and a steadily reading peer would look
+ * indistinguishable from a stopped one. Splitting the frame keeps
+ * `pendingBytes` decreasing per accepted chunk, which gives shutdown pacing a
+ * live progress signal within the active frame while a fully stopped peer
+ * still freezes it (bounded exit). Chunks are raw Buffer slices of the
+ * pre-encoded frame, so multibyte characters split across chunk boundaries
+ * stay byte-exact.
  */
 export function createOrderedWritableQueue(
   stream,
-  { onError = () => {}, maxPendingBytes = 1024 * 1024 } = {},
+  {
+    onError = () => {},
+    maxPendingBytes = 1024 * 1024,
+    maxActiveWriteChunkBytes = 16 * 1024,
+  } = {},
 ) {
   if (!stream || typeof stream.write !== 'function' || typeof stream.on !== 'function') {
     throw new TypeError('createOrderedWritableQueue requires a writable stream');
@@ -256,11 +271,17 @@ export function createOrderedWritableQueue(
   if (!Number.isSafeInteger(maxPendingBytes) || maxPendingBytes < 1) {
     throw new TypeError('maxPendingBytes must be a positive safe integer');
   }
+  if (!Number.isSafeInteger(maxActiveWriteChunkBytes) || maxActiveWriteChunkBytes < 1) {
+    throw new TypeError('maxActiveWriteChunkBytes must be a positive safe integer');
+  }
 
   let tail = Promise.resolve();
   let failure = null;
   let activeWriteFailure = null;
   let errorReported = false;
+  // Remaining unaccepted bytes of the current active frame. For a chunked
+  // frame this decrements per completed chunk rather than only when the whole
+  // frame's callback fires.
   let activeBytes = 0;
   let queuedBytes = 0;
   let scheduledWrites = 0;
@@ -316,8 +337,11 @@ export function createOrderedWritableQueue(
       // its bytes buffered in libuv, so resolving eagerly would let
       // `process.exit()` drop the tail of the output. Awaiting the callback
       // guarantees the chunk reached the underlying descriptor before the
-      // queue's next write or `flush()` resolves.
-      const accepted = stream.write(String(chunk), (error) => {
+      // queue's next write or `flush()` resolves. The chunk is passed through
+      // unchanged (String for small frames, raw Buffer slices for chunked
+      // frames): re-encoding a Buffer slice would corrupt multibyte
+      // characters split across chunk boundaries.
+      const accepted = stream.write(chunk, (error) => {
         if (error) {
           recordFailure(error);
           return;
@@ -333,6 +357,24 @@ export function createOrderedWritableQueue(
       recordFailure(error);
     }
   });
+
+  // Write one serialized frame. Frames at or under the chunk bound keep the
+  // single-write shape; larger frames are split into bounded sequential
+  // chunks and `activeBytes` tracks the remaining unaccepted bytes across
+  // those chunks.
+  const writeFrame = async (value, bytes) => {
+    if (bytes <= maxActiveWriteChunkBytes) {
+      await writeChunk(value);
+      return;
+    }
+    const encoded = Buffer.from(value, 'utf8');
+    for (let offset = 0; offset < encoded.length;) {
+      const end = Math.min(offset + maxActiveWriteChunkBytes, encoded.length);
+      activeBytes = encoded.length - offset;
+      await writeChunk(encoded.subarray(offset, end));
+      offset = end;
+    }
+  };
 
   return {
     write(chunk) {
@@ -355,7 +397,7 @@ export function createOrderedWritableQueue(
           activeBytes = bytes;
         }
         try {
-          if (!failure) await writeChunk(value);
+          if (!failure) await writeFrame(value, bytes);
         } catch (error) {
           recordFailure(error);
         } finally {
@@ -380,6 +422,9 @@ export function createOrderedWritableQueue(
     },
     get maxPendingBytes() {
       return maxPendingBytes;
+    },
+    get maxActiveWriteChunkBytes() {
+      return maxActiveWriteChunkBytes;
     },
     get pendingBytes() {
       return activeBytes + queuedBytes;

@@ -811,6 +811,105 @@ function serializedRejectionLineBytes(id) {
   )) + 1;
 }
 
+// Set when a capacity-gated shutdown response gave up because the peer
+// stopped draining, or is still waiting to be written when the bounded exit
+// runs. The exit must report either with exit 1 even though the queue itself
+// never observed a failure.
+let shutdownOutputGaveUp = false;
+// Capacity-gated shutdown responses that have been scheduled but have not
+// settled yet. The bounded final drain awaits them so a response that is
+// still WAITING for queue room is not dropped in the microtask window
+// between flush resolution and process.exit.
+const pendingShutdownResponses = new Set();
+
+// Bounded drain wait shared by the shutdown rejection pass and the
+// capacity-gated shutdown responses: yield to the event loop until the queued
+// backlog leaves the caller's required space, or give up when the peer stops
+// reading. Progress is observed on the queue's TOTAL remaining bytes (active
+// frame + queued backlog), not just the queued backlog: the active frame is
+// exempt from the queued budget, so queuedBytes cannot move until a queued
+// write becomes active, and a peer steadily draining a large active frame
+// would otherwise look stalled after one quiet window. The queue decrements
+// its remaining counter per accepted chunk of an active frame, so continuous
+// reads keep resetting this timer; only a peer that accepts no bytes for a
+// full quiet window gives up, preserving the bounded exit for a stopped
+// reader.
+async function awaitProtocolOutputDrain(targetQueuedBytes) {
+  // Re-enter the event loop so the protocol write chain can drain the
+  // batch before the next one.
+  await new Promise((resolve) => setImmediate(resolve));
+  let lastRemainingBytes = protocolOutput.pendingBytes;
+  let lastProgressAt = performance.now();
+  while (protocolOutput.queuedBytes > targetQueuedBytes) {
+    await new Promise((resolve) => setImmediate(resolve));
+    const nowRemainingBytes = protocolOutput.pendingBytes;
+    const now = performance.now();
+    if (nowRemainingBytes < lastRemainingBytes) {
+      lastRemainingBytes = nowRemainingBytes;
+      lastProgressAt = now;
+      continue;
+    }
+    if (now - lastProgressAt >= SHUTDOWN_REJECTION_DRAIN_QUIET_MS) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Shutdown-time responses that bypass the rejection pass — a managed
+// operation finishing after the pass finished scheduling, a host-core
+// completion, or a brand-new request arriving on stdin — share the pass's
+// capacity accounting: an unconditional write that does not fit the remaining
+// budget would record a permanent queue failure that skips every paced
+// response already scheduled and fails the final flush. Serialize the payload
+// to one NDJSON line, write it immediately outside shutdown pacing, and
+// during shutdown wait for the space this specific line needs before
+// enqueueing. A line larger than the whole budget can never fit and stays the
+// queue's own oversized-item condition instead of a pacing decision, exactly
+// like the rejection pass's deliberate oversized path.
+async function writeResponseLineWhenCapacity(msg, context) {
+  let line;
+  try {
+    line = `${JSON.stringify(msg)}\n`;
+  } catch (error) {
+    log('Failed to serialize protocol message:', error?.message || error);
+    return false;
+  }
+  const bytes = Buffer.byteLength(line);
+  if (!shuttingDown || bytes > protocolOutput.maxPendingBytes) {
+    writeRawOut(line);
+    return true;
+  }
+  for (;;) {
+    if (protocolOutput.queuedBytes + bytes <= protocolOutput.maxPendingBytes) {
+      writeRawOut(line);
+      return true;
+    }
+    const progressed = await awaitProtocolOutputDrain(protocolOutput.maxPendingBytes - bytes);
+    if (!progressed) {
+      shutdownOutputGaveUp = true;
+      console.error(
+        '[browser-wrapper] protocol stdout stopped draining during shutdown; '
+        + `abandoning ${context} response (${bytes} bytes)`,
+      );
+      return false;
+    }
+  }
+}
+
+// Fire-and-forget entry for synchronous call sites (late stdin requests):
+// track the pending response so the bounded final drain can await it, and
+// never let it surface as an unhandled rejection.
+function respondOutWhenCapacity(msg, context) {
+  const run = writeResponseLineWhenCapacity(msg, context);
+  pendingShutdownResponses.add(run);
+  void run.then(
+    () => { pendingShutdownResponses.delete(run); },
+    () => { pendingShutdownResponses.delete(run); },
+  );
+  return run;
+}
+
 function bufferStartupRequest(line) {
   try {
     bufferedLines.push(line);
@@ -1024,7 +1123,10 @@ function queueHostedBrowserCoreCall(message) {
       // reachable again, even when the caller cancelled before consuming it.
       clearLastError();
       if (!cancelledIds.delete(message.id)) {
-        writeOut({ jsonrpc: '2.0', id: message.id, result });
+        // A completion that began before shutdown can settle into the middle
+        // of the paced shutdown output; share its capacity accounting so a
+        // large BrowserCore result cannot trip the queue's backlog cap.
+        await respondOutWhenCapacity({ jsonrpc: '2.0', id: message.id, result }, 'host core operation result');
       }
     } catch (error) {
       const reason = error?.message || String(error);
@@ -1090,7 +1192,14 @@ function handleLine(line) {
     // once by that pass (or stays abandoned in cancel flavor); responding here
     // too would double-answer peers that reuse ids mid-shutdown.
     if (msg?.id != null && !queuedIdsAtShutdownStart.has(msg.id)) {
-      respondError(msg.id, WRAPPER_SHUTTING_DOWN_ERROR);
+      // Not awaited: handleLine stays synchronous and each late response is
+      // independent. The capacity gate keeps the write from tripping the
+      // queue's backlog cap while the paced batch still fills it, and the
+      // bounded final drain awaits the pending response before exiting.
+      respondOutWhenCapacity(
+        jsonRpcErrorPayload(msg.id, WRAPPER_SHUTTING_DOWN_ERROR),
+        'late stdin request',
+      );
     }
     return;
   }
@@ -1241,6 +1350,13 @@ const MANAGED_UPSTREAM_SETTLEMENT_GRACE_MS = 5_000;
 // SHUTDOWN_REJECTION_DRAIN_QUIET_MS) is given up on: the pass abandons the
 // unvisited queued work without responding and the wrapper fails loudly with
 // exit 1 instead of hanging or silently dropping rejections for a live peer.
+// Progress is observed on the queue's total remaining bytes so steady reads
+// of a large ACTIVE frame also count: the queue writes active frames in
+// bounded chunks, so a draining peer decrements the counter per accepted
+// chunk while queuedBytes stays pinned until the frame finishes entirely. The
+// same capacity accounting and quiet window coordinate shutdown responses
+// that bypass the pass (deferred managed/host-core completions and late
+// stdin rejections) through respondOutWhenCapacity.
 const SHUTDOWN_REJECTION_YIELD_INTERVAL = 256;
 const PIPE_HIGH_WATER_MARK_BYTES = process.stdout?.writableHighWaterMark > 0
   ? process.stdout.writableHighWaterMark
@@ -1420,12 +1536,18 @@ function queueProxyLine(line) {
         throwIfProxyRequestCancelled(msg.id);
         const result = await routeHostedToolCall(msg, line);
         if (result !== FORWARDED_TO_UPSTREAM && !cancelledProxyRequestIds.has(msg.id)) {
-          respondResult(msg.id, result);
+          // Awaited: the proxy queue's shutdown barrier settles only after
+          // this response is written (or abandoned), so the bounded final
+          // drain and exit code observe it.
+          await respondOutWhenCapacity({ jsonrpc: '2.0', id: msg.id, result }, 'managed operation result');
         }
       } catch (error) {
         if (!cancelledProxyRequestIds.has(msg.id)) {
           log('Managed tab routing failed:', error?.message || error);
-          respondError(msg.id, error?.message || String(error));
+          await respondOutWhenCapacity(
+            jsonRpcErrorPayload(msg.id, error?.message || String(error)),
+            'managed operation failure',
+          );
         }
       } finally {
         managedToolRequestIds.delete(msg.id);
@@ -1768,10 +1890,6 @@ async function syncWorkspacePagesBeforeDispatch(force = false, externalRequestId
     }
     throw retryError;
   }
-}
-
-function respondResult(id, result) {
-  writeOut({ jsonrpc: '2.0', id, result });
 }
 
 function filteredPagesResult(listResult) {
@@ -2700,33 +2818,6 @@ function gracefulShutdown(
       queuedIdsAtShutdownStart.add(queuedRequest.id);
       queuedRequest.rejected = true;
     }
-    const awaitRejectionDrainProgress = async (targetQueuedBytes) => {
-      // Re-enter the event loop so the protocol write chain can drain the
-      // batch before the next one.
-      await new Promise((resolve) => setImmediate(resolve));
-      // Keep yielding while the backlog has not yet left the caller's
-      // required space, no matter how slowly, as long as it keeps making
-      // progress. If the backlog freezes for a full quiet window the peer
-      // has stopped reading: continuing would trip the backlog cap and fail
-      // every response instead of just the abandoned tail, so give up on the
-      // remaining queued work and let the bounded exit report it.
-      let lastQueuedBytes = protocolOutput.queuedBytes;
-      let lastProgressAt = performance.now();
-      while (protocolOutput.queuedBytes > targetQueuedBytes) {
-        await new Promise((resolve) => setImmediate(resolve));
-        const nowQueuedBytes = protocolOutput.queuedBytes;
-        const now = performance.now();
-        if (nowQueuedBytes < lastQueuedBytes) {
-          lastQueuedBytes = nowQueuedBytes;
-          lastProgressAt = now;
-          continue;
-        }
-        if (now - lastProgressAt >= SHUTDOWN_REJECTION_DRAIN_QUIET_MS) {
-          return false;
-        }
-      }
-      return true;
-    };
     rejectionLoop:
     for (const queuedRequest of queuedManagedProxyRequests) {
       if (
@@ -2751,7 +2842,7 @@ function gracefulShutdown(
         if (nextResponseBytes <= protocolOutput.maxPendingBytes) {
           const spaceForNextResponse = protocolOutput.maxPendingBytes - nextResponseBytes;
           const drained = protocolOutput.queuedBytes <= spaceForNextResponse
-            || await awaitRejectionDrainProgress(spaceForNextResponse);
+            || await awaitProtocolOutputDrain(spaceForNextResponse);
           // Recheck before enqueueing: the bounded wait must have left room
           // for this specific reply. If it did not, the peer has effectively
           // stopped making progress, so give up instead of tripping the cap
@@ -2771,7 +2862,7 @@ function gracefulShutdown(
       visitedQueuedIds.push(queuedRequest.id);
       rejectedQueuedRequests += 1;
       if (rejectedQueuedRequests % SHUTDOWN_REJECTION_YIELD_INTERVAL === 0) {
-        const drained = await awaitRejectionDrainProgress(SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES);
+        const drained = await awaitProtocolOutputDrain(SHUTDOWN_REJECTION_DRAIN_FLOOR_BYTES);
         if (!drained) {
           drainGiveUp = {
             count: queuedManagedProxyRequests.size - rejectedQueuedRequests,
@@ -2825,9 +2916,23 @@ function gracefulShutdown(
     // PROTOCOL_FLUSH_BOUND_MS and discards pending output instead of hanging
     // the wrapper and its MCP child. A flush that resolves still proves every
     // queued response reached the stream and keeps the flavor's exit code.
+    // Capacity-gated shutdown responses that are still WAITING for queue room
+    // are drained here too: without this, a late stdin rejection could be
+    // dropped in the microtask window between flush resolution and exit even
+    // though the drained queue now has room for it.
     try {
       await Promise.race([
-        protocolOutput.flush(),
+        (async () => {
+          while (true) {
+            const observedResponses = [...pendingShutdownResponses];
+            await Promise.all(observedResponses);
+            await protocolOutput.flush();
+            // Responses gated while this cycle drained (or writes enqueued by
+            // a settled response) need one more cycle; stop once a full
+            // cycle drains no new waiters.
+            if (pendingShutdownResponses.size === 0) return;
+          }
+        })(),
         new Promise((_, rejectFlushBound) => {
           // Not unref'd: the process always exits right after this race.
           setTimeout(() => {
@@ -2840,8 +2945,10 @@ function gracefulShutdown(
       process.exit(1);
     }
     // An abandoned rejection pass proves the peer is not draining, so exit 1
-    // even when the queue itself never observed a failure.
-    process.exit(drainGiveUp || protocolOutput.failure ? 1 : exitCode);
+    // even when the queue itself never observed a failure. A capacity-gated
+    // shutdown response (deferred operation completion, late stdin request)
+    // that gave up on the same quiet window proves the same.
+    process.exit(drainGiveUp || shutdownOutputGaveUp || protocolOutput.failure ? 1 : exitCode);
   })().then(finishShutdown, (error) => {
     // Never strand the wrapper (and its MCP child) if the shutdown body throws.
     console.error('[browser-wrapper] shutdown pass failed:', error);
