@@ -571,7 +571,6 @@ test('Web cold reopen renders a deadline-inverted stale ceiling beside the new w
   assert.equal(staleWaits[0].recoveryTurnId, 'ui_local_stale_ceiling', 'stale ceiling card stays un-grafted');
   assert.equal(staleWaits[1].recoveryTurnId, 'turn-web-new-wait', 'the new wait keeps its own card');
 });
-
 // ── Round-10 orphan activeTurnTimelineId window (fetch-wins switch-back) ──
 
 test('web fetch-wins switch-back clears an orphan activeTurnTimelineId before the recovery consult', async () => {
@@ -676,8 +675,18 @@ test('Web editLastTurn accepted edit drops old foreground waiting and rejected e
     next_retry_at_ms: Date.now() + 60_000,
   };
   const fgItem = () => ({ id: 9001, type: 'system', turnErrorNotice: true, modelRecovery: { ...fgReceipt }, text: 'foreground waiting' });
-  const activeFg = items => items.filter(item => item.modelRecovery && !item.modelRecovery.agent_id
+  // agent_id 0 is a real child (String(0)) — the exact truthiness trap the
+  // tauri twin documents in interaction_write_routing.test.mjs; it must stay
+  // routed as a child through accepted edits, optimistic drops, and rollback.
+  const childZeroItem = () => ({ id: 9002, type: 'system', turnErrorNotice: true,
+    modelRecovery: { ...fgReceipt, agent_id: 0, operation_id: 'web-child-zero-op' },
+    text: 'child zero waiting' });
+  const activeFg = items => items.filter(item => item.modelRecovery
+    && modelRecovery.recoveryAgentId(item.modelRecovery) === null
     && item.modelRecovery.state === 'waiting' && !item.legacyConversationOnly);
+  const childZeroWaiting = view => view.chatItems.some(item => item.modelRecovery
+    && item.modelRecovery.operation_id === 'web-child-zero-op'
+    && item.modelRecovery.state === 'waiting');
 
   // Accepted edit: superseded foreground wait is not carried into the new turn.
   const accepted = bootWebBridge();
@@ -686,29 +695,37 @@ test('Web editLastTurn accepted edit drops old foreground waiting and rejected e
   accepted.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
   accepted.setHandler('edit_last_turn', async () => { editCalls += 1; return { ok: true }; });
   await accepted.sessions.switchToSession('parent');
-  accepted.testState.chatItems.push(fgItem());
-  assert.equal(activeFg(accepted.view().chatItems).length, 1);
+  accepted.testState.chatItems.push(fgItem(), childZeroItem());
+  assert.equal(activeFg(accepted.view().chatItems).length, 1,
+    'precondition: only the foreground wait counts — agent_id 0 is a child');
+  assert.ok(childZeroWaiting(accepted.view()), 'precondition: agent_id 0 child receipt present');
   await accepted.interaction.editLastTurn('Accepted replacement');
   assert.equal(editCalls, 1, 'accepted edit really invokes edit_last_turn');
   assert.equal(activeFg(accepted.view().chatItems).length, 0,
     'accepted Web editLastTurn must not carry old foreground waiting into new turn');
+  assert.ok(childZeroWaiting(accepted.view()),
+    'accepted edit keeps the agent_id 0 child waiting (child routing, not foreground)');
 
   // Rejected edit: optimistic filter drops it, rollback restores prior foreground wait.
   const rejected = bootWebBridge();
   rejected.setHandler('get_mode_state', async () => ({ mode: 'plan' }));
   rejected.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
   await rejected.sessions.switchToSession('parent');
-  rejected.testState.chatItems.push(fgItem());
+  rejected.testState.chatItems.push(fgItem(), childZeroItem());
   const edit = rejected.defer('edit_last_turn');
   const pending = rejected.interaction.editLastTurn('Rejected replacement');
   await new Promise(resolve => { setImmediate(resolve); });
   assert.equal(activeFg(rejected.view().chatItems).length, 0,
     'optimistic Web edit drops foreground wait like regular sends');
+  assert.ok(childZeroWaiting(rejected.view()),
+    'the optimistic drop must not eat the agent_id 0 child receipt');
   edit.reject(new Error('edit rejected'));
   await pending;
   const restored = activeFg(rejected.view().chatItems);
   assert.equal(restored.length, 1, 'rejected Web edit rollback restores prior foreground waiting');
   assert.equal(restored[0].modelRecovery.operation_id, 'web-fg-edit-op');
+  assert.ok(childZeroWaiting(rejected.view()),
+    'rollback keeps the agent_id 0 child waiting beside the restored foreground notice');
 });
 
 test('web cold replay preserves first duplicate tool matching and cached session navigation', async () => {
