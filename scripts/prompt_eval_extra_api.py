@@ -382,7 +382,21 @@ def _ast_signature_ok(source, function, parameters, root=None):
                 bound = current.asname or current.name.split(".")[0]
                 return bound == function and not deferred
             if isinstance(current, ast.ExceptHandler):
-                return current.name == function and not deferred
+                # `except E as name:` transiently binds the name in the
+                # enclosing namespace, and the handler body executes in
+                # that same namespace whenever the exception fires.
+                # ExceptHandler is not a scope, so mentions nested in the
+                # body are import-time-executable the moment the handler
+                # runs and stay mentions here (round-r13 P3 — the previous
+                # arm returned at the node without recursing, and a graded
+                # name called in an except body passed the tail scan; the
+                # binding arm has recursed handler bodies since
+                # round-r8 review P2-3). Inside a deferred scope the whole
+                # handler stays deferred.
+                if current.name == function and not deferred:
+                    return True
+                return any(walk(child, deferred)
+                           for child in current.body)
             if isinstance(current, (ast.MatchAs, ast.MatchStar)) \
                     and current.name == function:
                 return not deferred

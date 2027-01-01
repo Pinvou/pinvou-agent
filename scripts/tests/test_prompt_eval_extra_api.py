@@ -1115,6 +1115,31 @@ class BindingScopeTests(unittest.TestCase):
                     "    return None\n")
         self.assertTrue(self.ast_ok(source))
 
+    def test_handler_body_calls_stay_import_time_mentions(self):
+        # Round-r13 P3 (mention/binding asymmetry): the binding arm recurses
+        # ExceptHandler bodies, but the mention arm returned at the node, so
+        # a graded-name CALL nested in an except body passed the tail scan
+        # even though the handler executes at import exactly like the
+        # try/finally bodies pinned below (RED pre-fix on except_body_call
+        # only). Conditional execution at import stays a conservative
+        # mention, mirroring the binding arm's handler recursion.
+        mention_shapes = {
+            "except_body_call": (self.PLAIN
+                + "try:\n    {}['missing']\nexcept KeyError:\n"
+                  "    print(discount(100, 20))\n"),
+            "try_body_call": (self.PLAIN
+                + "try:\n    print(discount(100, 20))\n"
+                  "except KeyError:\n    pass\n"),
+            "finally_body_call": (self.PLAIN
+                + "try:\n    pass\nexcept KeyError:\n    pass\n"
+                  "finally:\n    print(discount(100, 20))\n"),
+        }
+        for label, source in mention_shapes.items():
+            with self.subTest(shape=label):
+                self.assertFalse(self.ast_ok(source),
+                                 f"{label}: an import-time-executable call "
+                                 "of the graded name stays a mention")
+
 
 class BoundedCapturePins(unittest.TestCase):
     """Round-r9 P2-4 (B5 probe5, sealed): the graded child's stdout/stderr
