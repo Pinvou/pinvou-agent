@@ -93,13 +93,97 @@ pub(super) fn ensure_chat_session(
 }
 
 pub(super) fn emit_session_event(app: &AppHandle, event: &str, id: &str, action: &str) {
-    let payload = serde_json::json!({
+    emit_session_visibility_event(app, event, id, action, false);
+}
+
+/// Emit `session:deleted` with the exact payload shape `delete_session` uses
+/// (`{ "id": ... }`) to both desktop listeners and remote-control forwarders.
+fn emit_session_deleted_event(app: &AppHandle, id: &str) {
+    let payload = serde_json::json!({ "id": id });
+    let _ = app.emit("session:deleted", payload.clone());
+    crate::features::remote_control::forward_app_event(app, "session:deleted", payload);
+}
+
+fn emit_session_visibility_event(
+    app: &AppHandle,
+    event: &str,
+    id: &str,
+    action: &str,
+    retention_evicted: bool,
+) {
+    let mut payload = serde_json::json!({
         "id": id,
         "action": action,
     });
+    if retention_evicted {
+        payload["retention_evicted"] = serde_json::json!(true);
+    }
     let _ = app.emit(event, payload.clone());
     crate::features::remote_control::forward_app_event(app, event, payload);
 }
+
+/// Outcome of a pin/archive visibility mutation, mirroring the CLI's
+/// `sessions pin/unpin/archive/restore` JSON envelope: `retention_evicted` is
+/// set when the reconciliation sweep removed the just-mutated session itself
+/// (at the cap it becomes the oldest counted record the moment its exemption
+/// clears), so the frontend is not told a deleted session still exists.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionVisibilityOutcome {
+    pub id: String,
+    pub action: &'static str,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retention_evicted: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Reconcile retention after a visibility mutation cleared an exemption
+/// (unpin/archive). Returns whether the MUTATED session's own record is gone
+/// (reported as `retention_evicted` on the outcome) plus every id the sweep
+/// committed, in eviction order, so the caller can notify the frontend of
+/// removals that hit OTHER conversations (PR #1025 review P2: the
+/// list-changed event names only the mutated id, so an unnotified eviction
+/// left the evicted conversation's active view and buffer open).
+async fn reconcile_session_visibility_retention(
+    store: SessionStore,
+    id: String,
+    event: &'static str,
+) -> Result<(bool, Vec<String>), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let evicted_ids = store.reconcile_retention_with_fresh_metadata(event);
+        let mutated_evicted = store.durable_session_record_is_absent(&id);
+        (mutated_evicted, evicted_ids)
+    })
+    .await
+    .map_err(|error| format!("retention reconciliation task failed: {error}"))
+}
+
+/// Emit the exact `delete_session` payload (`{ "id": ... }`) for every
+/// committed removal that hit a session OTHER than the one the command
+/// mutated. Desktop and Web both consume `session:deleted` through
+/// `applyDeletedSession`, which clears the correct conversation's lists,
+/// buffer, and active view. The mutated id is deliberately excluded: it is
+/// already reported through `retention_evicted` on the list-changed event /
+/// outcome, and duplicating it would double-fire the frontend cleanup for it.
+fn emit_other_retention_removals(app: &AppHandle, evicted_ids: &[String], mutated_id: &str) {
+    for evicted_id in evicted_ids {
+        if evicted_id != mutated_id {
+            emit_session_deleted_event(app, evicted_id);
+        }
+    }
+}
+
+/// Round-34 P1-3: the half-landed archive fallback was removed together with
+/// the ordering bug it compensated for. `set_hidden` now persists the hidden
+/// protection BEFORE clearing the pin, so a hidden-persist failure leaves the
+/// durable pin untouched: the session keeps its retention exemption, no
+/// reconciliation may run, and the refusal is a clean retryable error. The
+/// only remaining half-landed shape is "hidden on disk, still pinned on
+/// disk" (a failed pin clear), which the success path's durable pin
+/// verification below reports without ever reconciling — both exemptions
+/// hold there too.
 
 fn title_contains_attachment_marker(title: &str) -> bool {
     title.starts_with("📎 ") || title.contains("\n\n📎 ")
@@ -1559,7 +1643,7 @@ pub async fn set_session_pinned(
     pinned: bool,
     app: AppHandle,
     store: State<'_, SessionStore>,
-) -> Result<(), String> {
+) -> Result<SessionVisibilityOutcome, String> {
     // Aux ids would land in the pinned table as ghost entries: aux sessions
     // are invisible in every list, so the entry could never be cleared from
     // the UI.
@@ -1578,9 +1662,35 @@ pub async fn set_session_pinned(
     store.set_pinned(&id, pinned).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("set_session_pinned({id}): {e:#}"))
     })?;
+    let mut retention_evicted = false;
+    let mut evicted_ids = Vec::new();
+    if !pinned {
+        let (mutated_evicted, ids) =
+            reconcile_session_visibility_retention(store.inner().clone(), id.clone(), "unpin")
+                .await?;
+        retention_evicted = mutated_evicted;
+        evicted_ids = ids;
+    }
+    // The sweep may have committed removals beyond this command's own id;
+    // every one of them must reach the frontend or its conversation stays
+    // open (PR #1025 review P2).
+    emit_other_retention_removals(&app, &evicted_ids, &id);
     let action = if pinned { "pinned" } else { "unpinned" };
-    emit_session_event(&app, "session:list_changed", &id, action);
-    Ok(())
+    // Round-34 P2-7: when the sweep committed the MUTATED session's own
+    // removal, `session:list_changed` alone leaves the UI consumers that key
+    // on `session:deleted` (the Code lane's selection cleanup, the deleted
+    // conversation's open view) holding a stale selection — an unpin of the
+    // active oldest Code chat evicts exactly that chat. Publish the exact
+    // delete payload before the list refresh lands.
+    if retention_evicted {
+        emit_session_deleted_event(&app, &id);
+    }
+    emit_session_visibility_event(&app, "session:list_changed", &id, action, retention_evicted);
+    Ok(SessionVisibilityOutcome {
+        id,
+        action,
+        retention_evicted,
+    })
 }
 
 /// Sets whether a session is hidden from the left task list. Ordinary and scheduled-run sessions share the hidden table.
@@ -1590,7 +1700,7 @@ pub async fn set_session_archived(
     archived: bool,
     app: AppHandle,
     store: State<'_, SessionStore>,
-) -> Result<(), String> {
+) -> Result<SessionVisibilityOutcome, String> {
     // Same ghost-entry argument as set_session_pinned.
     if crate::features::sessions::is_aux_session_id(&id) {
         return Err(format!(
@@ -1601,12 +1711,99 @@ pub async fn set_session_archived(
     store.load(&id).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("set_session_archived({id}): {e:#}"))
     })?;
-    store.set_hidden(&id, archived).map_err(|e| {
+    // Round-34 P2-6 (restore direction only): un-archiving re-enters the
+    // counted population with the record's archived-era age. The gate uses the
+    // sweep's category budgets and refuses ANY restore that pushes the
+    // record's own budget over its cap (PR #1025 review 6585027595 P1-1): the
+    // pre-fix "not the oldest by main timestamp" exception ignored the sweep's
+    // aux-pair freshness ranking and its separate headless quota, and broke
+    // down across two restores (the second at-cap restore's sweep victim was
+    // the first restored chat). Gate BEFORE the hidden state changes: decline
+    // and keep the archive (the durable protection) so the user resolves the
+    // capacity explicitly.
+    if !archived {
+        match store.restore_from_archive_is_safe(&id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "set_session_archived({id}): 从归档恢复会使该记录的保留预算超出上限，下一次对账将按保留策略删除计数历史以腾出空间；已保持归档状态，请先清理容量（删除或归档其它会话）后再恢复"
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "set_session_archived({id}): 恢复容量检查失败，已拒绝恢复（归档保持不变）: {error:#}"
+                ));
+            }
+        }
+    }
+    let set_result = store.set_hidden(&id, archived).map_err(|e| {
         crate::platform::paths::redact_storage_prefix(&format!("set_session_archived({id}): {e:#}"))
-    })?;
+    });
+    if let Err(error) = set_result {
+        // Round-34 P1-3: a failed archive is a clean retryable refusal —
+        // `set_hidden` persists the hidden protection BEFORE clearing the
+        // pin, so this failure leaves the durable pin (the retention
+        // exemption) untouched and no reconciliation may run here.
+        return Err(error);
+    }
+    let mut retention_evicted = false;
+    if archived {
+        // Mirror CLI durable pin verification after `Ok` from `set_hidden`:
+        // `set_hidden` is two durable writes (hidden flag first, then the
+        // pin clear — P1-3); a silently failed pin clear leaves the session
+        // hidden yet pinned on disk. Never claim archive success over an
+        // unverified/surviving pin. Fixed strings carry no storage paths
+        // (fold count pin stays at 2).
+        match store.durable_pinned_sessions() {
+            Some(pins) if !pins.contains(&id) => {}
+            Some(_) => {
+                return Err(format!(
+                    "set_session_archived({id}): pinned-sessions sidecar did not persist the pin removal; archive is half-landed (hidden on disk, still pinned on disk)"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "set_session_archived({id}): the pinned-sessions registry could not be read, so the pin removal of archive cannot be verified"
+                ));
+            }
+        }
+        let (mutated_evicted, evicted_ids) =
+            reconcile_session_visibility_retention(store.inner().clone(), id.clone(), "archive")
+                .await?;
+        retention_evicted = mutated_evicted;
+        // Same notification duty as unpin: the sweep's committed removals may
+        // hit conversations other than the archived one.
+        emit_other_retention_removals(&app, &evicted_ids, &id);
+    }
+    if !archived {
+        // PR #1025 review 6585027595 P1 (restore direction): the restore
+        // reconciles immediately too — the same duty as unpin/archive and the
+        // CLI restore. The restore-capacity gate above keeps the population
+        // within the restored record's budget, so this sweep evicts nothing
+        // on the restore's own account; it only surfaces pre-existing drift
+        // over the shared on-disk budget instead of silently waiting for the
+        // next command's boot sweep, and reports every committed removal.
+        let (mutated_evicted, evicted_ids) =
+            reconcile_session_visibility_retention(store.inner().clone(), id.clone(), "restore")
+                .await?;
+        retention_evicted = mutated_evicted;
+        emit_other_retention_removals(&app, &evicted_ids, &id);
+    }
     let action = if archived { "archived" } else { "restored" };
-    emit_session_event(&app, "session:list_changed", &id, action);
-    Ok(())
+    // Round-34 P2-7: when the sweep committed the MUTATED session's own
+    // removal, `session:list_changed` alone leaves the UI consumers that key
+    // on `session:deleted` (the Code lane's selection cleanup, the deleted
+    // conversation's open view) holding a stale selection — publish the exact
+    // delete payload here, mirroring the half-landed error path below.
+    if retention_evicted {
+        emit_session_deleted_event(&app, &id);
+    }
+    emit_session_visibility_event(&app, "session:list_changed", &id, action, retention_evicted);
+    Ok(SessionVisibilityOutcome {
+        id,
+        action,
+        retention_evicted,
+    })
 }
 
 // ===================== Auxiliary conversation (aux session) =====================
@@ -1843,6 +2040,155 @@ fn web_session_mutations_fold_storage_prefixes() {
             );
         }
     }
+}
+
+/// Source pin for the GUI unpin/archive retention parity: both commands must
+/// take the immediate fresh-metadata reconciliation when the exemption clears,
+/// report `retention_evicted`, emit it on the list-changed event, publish
+/// `session:deleted` for the mutated session when the sweep commits its own
+/// removal (P2-7: list_changed alone leaves the Code lane's selection stale),
+/// and — round-34 P1-3 — the archive error path must be a clean retryable
+/// refusal (the pre-P1-3 half-landed fallback reconciled away a session whose
+/// exemptions had all been cleared; persist-protection-first removed the
+/// shape, so the fallback must stay gone).
+#[cfg(test)]
+#[test]
+fn visibility_commands_reconcile_report_eviction_and_archive_fallback() {
+    // CRLF-safe source pin: Windows CI checks the tree out with
+    // core.autocrlf=true, so include_str! embeds \r\n and the byte-exact
+    // multi-line needles below (the pinned `if retention_evicted {` blocks)
+    // never match. These pins assert source structure, not the checkout's
+    // line terminator, so normalize to \n before scanning — the same
+    // normalization the sibling fold pins get from comment_filtered's
+    // .lines() re-join.
+    let source = include_str!("sessions.rs").replace("\r\n", "\n");
+    let body_of = |fn_name: &str, end_marker: &str| {
+        let start = source
+            .find(fn_name)
+            .unwrap_or_else(|| panic!("{fn_name} must exist"));
+        let end = source[start..]
+            .find(end_marker)
+            .map(|offset| start + offset)
+            .unwrap_or_else(|| panic!("{end_marker} must terminate {fn_name}"));
+        &source[start..end]
+    };
+    let pinned = body_of(
+        "pub async fn set_session_pinned(",
+        "/// Sets whether a session is hidden",
+    );
+    let pinned_squeezed: String = pinned.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        pinned_squeezed.contains(
+            "reconcile_session_visibility_retention(store.inner().clone(),id.clone(),\"unpin\")"
+        ),
+        "unpin must reconcile retention immediately on fresh metadata"
+    );
+    assert!(
+        pinned.contains("retention_evicted")
+            && pinned.contains("SessionVisibilityOutcome")
+            && pinned.contains("emit_session_visibility_event("),
+        "GUI unpin must emit and return the visibility/eviction outcome"
+    );
+    let reconcile_pin = pinned
+        .find("reconcile_session_visibility_retention(")
+        .expect("unpin reconcile stays wired");
+    let emit_pin = pinned
+        .find("emit_session_visibility_event(")
+        .expect("unpin must emit the visibility outcome");
+    assert!(
+        reconcile_pin < emit_pin,
+        "GUI unpin must reconcile before emitting the list-changed event"
+    );
+    // Round-34 P2-7: a committed eviction of the MUTATED session must publish
+    // `session:deleted` (the Code lane's selection cleanup keys on it),
+    // between the reconciliation and the list refresh.
+    let pinned_deleted = pinned
+        .find("if retention_evicted {\n        emit_session_deleted_event(&app, &id);\n    }")
+        .expect("unpin must emit session:deleted when the sweep evicts the mutated session");
+    assert!(
+        reconcile_pin < pinned_deleted && pinned_deleted < emit_pin,
+        "the unpin's own session:deleted must fire after reconciliation and before the list-changed event"
+    );
+
+    let archived = body_of(
+        "pub async fn set_session_archived(",
+        "// ===================== Auxiliary conversation",
+    );
+    let set_hidden = archived
+        .find("store.set_hidden(&id, archived)")
+        .expect("archive must persist hidden state");
+    // Round-34 P1-3: the half-landed fallback must STAY GONE — a failed
+    // archive is a clean retryable refusal (protection before unpin), and no
+    // reconciliation may run on the error path.
+    assert!(
+        !archived.contains("reconcile_half_landed_archive_removal("),
+        "the half-landed archive fallback must stay removed (P1-3: a failed archive keeps the \
+         durable pin and must not reconcile)"
+    );
+    assert!(
+        archived.contains(
+            "set_hidden(&id, archived) persists the hidden protection BEFORE clearing the"
+        ) || archived.contains("P1-3: a failed archive is a clean retryable refusal"),
+        "the error path must document the clean-refusal contract"
+    );
+    // Round-34 P2-6: the restore direction must gate on the restore-capacity
+    // check BEFORE the hidden state changes — declining keeps the archive
+    // (the durable protection) instead of letting the next sweep delete the
+    // conversation the user just asked to restore.
+    let restore_gate = archived
+        .find("store.restore_from_archive_is_safe(&id)")
+        .expect("the restore direction must gate on the restore-capacity check");
+    assert!(
+        restore_gate < set_hidden,
+        "the restore-capacity gate must run before the hidden state changes (P2-6)"
+    );
+    let reconcile_archive = archived
+        .find("reconcile_session_visibility_retention(")
+        .expect("archive success path must reconcile retention immediately");
+    assert!(
+        set_hidden < reconcile_archive,
+        "the archive success path must reconcile after set_hidden lands"
+    );
+    assert!(
+        archived.contains("retention_evicted"),
+        "archive must report the eviction outcome truthfully"
+    );
+    // Round-34 P2-7: the archive's own committed eviction must publish
+    // `session:deleted` (mirroring the unpin path) before the list refresh.
+    let deleted_emit = archived
+        .rfind("if retention_evicted {\n        emit_session_deleted_event(&app, &id);\n    }")
+        .expect("archive must emit session:deleted when the sweep evicts the mutated session");
+    assert!(
+        reconcile_archive < deleted_emit,
+        "the archived session's own session:deleted must fire after reconciliation"
+    );
+    assert!(
+        archived.contains("store.durable_pinned_sessions()")
+            && archived
+                .find("store.durable_pinned_sessions()")
+                .expect("present")
+                < reconcile_archive,
+        "post-Ok archive must verify durable pin removal before reconciling/claiming success"
+    );
+
+    let retention = include_str!("../../features/sessions/retention.rs").replace("\r\n", "\n");
+    let fresh_reconcile = retention
+        .find("pub fn reconcile_retention_with_fresh_metadata")
+        .expect("fresh-metadata reconcile must exist");
+    let body = &retention[fresh_reconcile..];
+    let lock = body
+        .find("self.scheduled_mutation.lock()")
+        .expect("fresh-metadata reconciliation must take scheduled_mutation");
+    let invalidate = body
+        .find("self.invalidate_list_cache()")
+        .expect("fresh-metadata reconciliation must drop the stale list cache");
+    let enforce = body
+        .find("self.reconcile_retention(event)")
+        .expect("fresh-metadata reconciliation must run the sweep");
+    assert!(
+        lock < invalidate && invalidate < enforce,
+        "scheduled_mutation must wrap invalidate + enforce (serializing the destructive sweep with save/delete)"
+    );
 }
 
 /// Shared skeleton for the two position-keyed sidecar normalizers

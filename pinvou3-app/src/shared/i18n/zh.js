@@ -75,6 +75,7 @@ const codexZh = {
   rewindStatus:{added:'新增',modified:'修改',deleted:'删除',renamed:'重命名',copied:'复制',gitlink:'嵌套仓库(不回退)',other:'其他'},
   rewindMoreFiles:count=>`另有 ${count} 个文件`,
   rewindLoading:'正在读取变更…', rewindPreviewFailed:'变更预览读取失败',
+  rewindPreviewRequired:'变更预览尚未就绪；请先刷新预览（或取消后重新打开弹窗）再回退代码。',
   rewindConfirm:'确认回退', rewindCancel:'取消', rewindBusy:'正在回退…',
   rewindInFlightBusy:'另一会话的回退/撤销仍在进行中，请等待其完成后再操作。',
   rewindRetryReload:'重试加载', rewindReloadRetryNote:'操作已生效，但重新加载会话失败。重试仅重新加载会话内容，不会重复执行该操作。',
@@ -199,7 +200,7 @@ export const dictZh = {
         acpAgent: 'ACP Agent',
         newChat: '新对话', currentChat: '当前对话', searchChats: '搜索对话', scheduledPlans: '定时任务', monitor: '运行状态', multiAgentDesktopOnly: '此蜂群对话当前仅在桌面端可用。', toolStore: '插件中心', cardPool: '专家池', recent: '历史对话',   sidebarTaskList: '任务列表', sidebarTaskFilter: '筛选', sidebarTaskFilterAll: '全部', sidebarTaskFilterPinned: '置顶', sidebarTaskFilterCode: '项目', sidebarTaskFilterCodeSessions: '代码会话', sidebarTaskFilterScheduled: '定时任务', sidebarTaskSort: '排序', sidebarTaskSortPinnedFirst: '置顶优先', sidebarTaskSortRecent: '最近更新', sidebarTaskEmpty: '暂无任务', sidebarViewAll: '查看全部', sidebarSection: '任务列表', sidebarDateGrouping: '按日期折叠', sidebarDateGroupingDesc: '任务列表按日期分组，今天默认展开', chatSection: '对话', chatStreamingAnimation: '流式回复淡入', chatStreamingAnimationDesc: 'AI 回复流式输出时，新内容淡入显示', sidebarNavExpand: '展开导航', sidebarNavCollapse: '收起导航', sidebarCollapseAll: '折叠', sidebarExpandAll: '展开', sidebarTaskStyle: '样式', sidebarResize: '拖拽调整边栏宽度，双击复位', settings: '设置', tearoffTitle: '撕离窗口',  mobileMore: '更多',
         archiveSession: '收纳', archiveConfirmTitle: '确认收纳任务', archiveConfirmMessage: '将该任务移出任务列表，存入【对话管理-已收纳】，需要时可找回。', archiveConfirmDetail: '对话与产物会保留，可在对话管理页面找回。', archiveConfirmAction: '确认收纳',
-        archiveSuccess: '已收纳到【对话管理-已收纳】', archiveSuccessView: '前往查看',
+        archiveSuccess: '已收纳到【对话管理-已收纳】', archiveSuccessView: '前往查看', archiveRetentionRemoved: '该会话已被保留策略清理，不在【已收纳】列表', archiveRetentionBatchRemoved: n => `${n} 个会话已被保留策略清理，不在【已收纳】列表`, archiveBatchEvictedAndFailed: (evicted, failed) => `${evicted} 个会话已被保留策略清理，${failed} 个任务操作失败，请重试`,
         exportSessionArchive: '导出会话日志', exportSessionDone: path => `会话日志已导出：${path}`, exportSessionFailed: '会话日志导出失败', unknownError: '未知错误',
         sessionBatchFailed: n => `${n} 个任务操作失败，请重试`,
    

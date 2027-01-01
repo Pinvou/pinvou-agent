@@ -69,6 +69,17 @@ use std::path::PathBuf;
 pub(crate) const RETENTION_SWEEP_MIN_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(60);
 
+/// Outcome of one [`SessionStore::enforce_session_retention_locked`] pass.
+/// `SkippedAdmission` means the destructive deletion pass was skipped because
+/// the non-blocking rewind admission flock was held (peer or self under an
+/// in-flight rewind); scheduled-profile reconciliation still ran, and the
+/// save-path throttle caller restores its stamp so a later persist retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetentionSweepOutcome {
+    Ran,
+    SkippedAdmission,
+}
+
 /// Absolute lifetime total from the spawn-time durable base plus the
 /// engine-cumulative usage accumulated since that spawn. The single encoding
 /// shared by `persist_scheduled_engine_state` and
@@ -78,8 +89,9 @@ fn scheduled_lifetime_total(base_total_tokens: u64, engine_total_tokens: u64) ->
 }
 
 #[cfg(test)]
-static SCHEDULED_RUNTIME_DELETE_FAULTS: LazyLock<parking_lot::Mutex<HashMap<String, ErrorKind>>> =
-    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+pub(super) static SCHEDULED_RUNTIME_DELETE_FAULTS: LazyLock<
+    parking_lot::Mutex<HashMap<String, ErrorKind>>,
+> = LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
 /// Eviction record the store hands the headless retention observer: the
 /// newest window of evicted session ids plus the total eviction count. The
@@ -317,9 +329,13 @@ impl SessionStore {
     /// cost; an `is_some_and`-style "allow when unknown" would be the wrong
     /// fix for a future reader.)
     pub(crate) fn plain_chat_budget_full(&self) -> Result<bool> {
-        // Unknown keep-forever state: the sweep's own fail-safe direction is
-        // no evictions at all, so the create cannot be the evictor.
+        // Unknown keep-forever / archive state: the sweep's own fail-safe
+        // direction is no evictions at all, so the create cannot be the
+        // evictor. Archived sessions mirror the sweep's exemption exactly
+        // (PR #1025 review P1): they count against neither the cap nor
+        // eviction, so the gate must exclude them the same way.
         let pinned = self.durable_pinned_sessions().unwrap_or_default();
+        let hidden = self.durable_hidden_sessions().unwrap_or_default();
         let plain = self
             .list_sessions_cached()
             .map(|sessions| {
@@ -327,6 +343,7 @@ impl SessionStore {
                     .iter()
                     .filter(|metadata| {
                         !pinned.contains(&metadata.id)
+                            && !hidden.contains(&metadata.id)
                             && !super::validators::is_sched_session_id(&metadata.id)
                             && !super::validators::is_aux_session_id(&metadata.id)
                             && !metadata.id.starts_with(HEADLESS_SESSION_PREFIX)
@@ -337,26 +354,248 @@ impl SessionStore {
         Ok(plain >= MAX_SESSIONS_PER_KIND)
     }
 
-    pub(crate) fn enforce_session_retention_locked(&self) -> Result<()> {
+    /// Round-34 P2-6 (PR #1025 review): whether un-archiving `id` is safe
+    /// against the retention cap. The restored record re-enters the counted
+    /// population carrying its archived-era activity age — restoring is not a
+    /// transcript write, so nothing refreshes its `updated_at` — and the next
+    /// store-open boot sweep (every CLI command opens one) or the next desktop
+    /// reconciliation resolves capacity on the OLDEST effectively-ranked
+    /// records of the record's own category.
+    ///
+    /// PR #1025 review 6585027595 P1-1: the gate must use the sweep's CATEGORY
+    /// budgets and refuse when the restore cannot be promised safe. Three
+    /// pre-fix holes shared one admission shape — comparing the restored
+    /// record's MAIN timestamp against the oldest counted record:
+    /// - the sweep ranks candidates by the NEWER of the main record and its
+    ///   auxiliary pair, so a record "younger than the oldest" by main
+    ///   timestamp could still rank LAST in the effective ordering and be
+    ///   evicted (the CLI restore even reconciles immediately and returns
+    ///   success with `retention_evicted`);
+    /// - the counted population ignored the headless budget entirely, so an
+    ///   `agentic_` record was admitted against an empty chat budget while
+    ///   its own budget was full;
+    /// - the "not the oldest" exception cannot be honored statelessly across
+    ///   TWO restores: each at-cap restore drifts the population over the cap
+    ///   without refreshing any age, so the second restore's sweep victim is
+    ///   the FIRST restored chat.
+    /// Within the category cap no eviction can occur at all, so the restore
+    /// is safe; over the cap the gate declines and the caller keeps the
+    /// archive (the durable protection) while the user resolves the capacity
+    /// explicitly. Unsafe or undecidable → callers must decline.
+    ///
+    /// Caller contract: `id` is still hidden (the gate runs BEFORE
+    /// `set_hidden(id, false)`), so `id` itself is not part of the counted
+    /// population below.
+    pub fn restore_from_archive_is_safe(&self, id: &str) -> Result<bool> {
+        let (pinned, hidden) = match (
+            self.durable_pinned_sessions(),
+            self.durable_hidden_sessions(),
+        ) {
+            (Some(pinned), Some(hidden)) => (pinned, hidden),
+            // Unknown exemption sets: the sweep itself refuses to evict, but
+            // the RESTORE decision must fail closed too — declining keeps the
+            // archive, which is never the destructive direction.
+            _ => return Ok(false),
+        };
+        // A pinned record keeps its exemption through the restore (archiving
+        // clears the pin, and a restored half-landed archive stays pinned):
+        // the sweep skips it before any budget, so the restore is safe
+        // whatever the counted population looks like.
+        if pinned.contains(id) {
+            return Ok(true);
+        }
         let sessions = self
             .list_sessions_cached()
-            .context("list sessions for retention")?
-            .as_ref()
-            .clone();
-        // Keep-forever fail-safe (#504): consulted before anything destructive
-        // below — the orphan-aux reclaim included, which is a destructive
-        // delete in its own right. Unknown pin state ⇒ no evictions at all.
-        let Some(mut pinned) = self.durable_pinned_sessions() else {
-            // stderr, not `log::warn!`: the sweep's operator is the headless
-            // CLI process, which installs no logger — a log-framework line
-            // would never reach it, defeating the fail-safe's own notice.
-            eprintln!(
-                "[sessions] retention sweep skipped: the keep-forever set is unknown \
-                 (the pin file is unusable, or absent after an earlier fault such as a \
-                 quarantine), so evicting could delete pinned sessions"
-            );
-            return Ok(());
+            .context("list sessions for the restore-capacity gate")?;
+        let Some(_restored) = sessions.iter().find(|metadata| metadata.id == id) else {
+            // Listing blind spot (round-33 MAJOR-7): a record the cache cannot
+            // see must not be waved through.
+            return Ok(false);
         };
+        // Scheduled and auxiliary records are excluded from the sweep's
+        // candidates entirely — they consume no budget, so restoring one can
+        // never cause an eviction.
+        if super::validators::is_sched_session_id(id) || super::validators::is_aux_session_id(id) {
+            return Ok(true);
+        }
+        // The record's own category decides its fate (the sweep's budget
+        // split): an `agentic_` record competes for the headless quota, any
+        // other record for the chat budget.
+        let restored_is_headless = id.starts_with(HEADLESS_SESSION_PREFIX);
+        let mut chat_count = 0usize;
+        let mut headless_count = 0usize;
+        for metadata in sessions.iter() {
+            // The restored record is still hidden here and not yet part of
+            // the counted population.
+            if metadata.id == id {
+                continue;
+            }
+            // Same population the sweep counts (mirrors
+            // `plain_chat_budget_full`): pins and archives are exempt, and
+            // scheduled/aux records live outside both budgets.
+            if pinned.contains(&metadata.id)
+                || hidden.contains(&metadata.id)
+                || super::validators::is_sched_session_id(&metadata.id)
+                || super::validators::is_aux_session_id(&metadata.id)
+            {
+                continue;
+            }
+            if metadata.id.starts_with(HEADLESS_SESSION_PREFIX) {
+                headless_count += 1;
+            } else {
+                chat_count += 1;
+            }
+        }
+        let (counted, cap) = if restored_is_headless {
+            (headless_count, MAX_HEADLESS_SESSIONS)
+        } else {
+            (chat_count, MAX_SESSIONS_PER_KIND)
+        };
+        // Strict budget check: within the cap the sweep evicts nothing, so
+        // the restored record can never become a victim — now or after any
+        // number of later restores. Over the cap the gate declines instead of
+        // trying to prove some OTHER record is the sweep's victim: the
+        // effective ranking (aux-pair freshness, quota split, and the drift a
+        // second restore introduces) is not decidable from a main-timestamp
+        // comparison, and the conservative arm keeps the archive.
+        Ok(counted + 1 <= cap)
+    }
+
+    /// Returns the sweep outcome, the ids the destructive pass committed (in
+    /// eviction order), and the first reconciliation error — the ids are
+    /// published INDEPENDENTLY of the error (PR #1025 review P2): a sweep that
+    /// evicts B and then hits a cleanup fault must still let the caller
+    /// notify B's open view, and `Err` variants cannot carry payloads. Callers
+    /// that own a user-visible surface must relay every committed removal (not
+    /// just their own mutated id) to their consumers; see
+    /// [`Self::reconcile_retention`].
+    pub(crate) fn enforce_session_retention_locked(
+        &self,
+    ) -> (RetentionSweepOutcome, Vec<String>, Option<anyhow::Error>) {
+        let sessions = match self.list_sessions_cached() {
+            Ok(sessions) => sessions.as_ref().clone(),
+            Err(error) => {
+                return (
+                    RetentionSweepOutcome::Ran,
+                    Vec::new(),
+                    Some(anyhow::Error::new(error).context("list sessions for retention")),
+                );
+            }
+        };
+        let (mut pinned, mut hidden) = {
+            // Keep-forever fail-safe (#504): consulted before anything destructive
+            // below — the orphan-aux reclaim included, which is a destructive
+            // delete in its own right. Unknown pin state ⇒ no evictions at all.
+            let Some(pinned) = self.durable_pinned_sessions() else {
+                // stderr, not `log::warn!`: the sweep's operator is the headless
+                // CLI process, which installs no logger — a log-framework line
+                // would never reach it, defeating the fail-safe's own notice.
+                eprintln!(
+                    "[sessions] retention sweep skipped: the keep-forever set is unknown \
+                     (the pin file is unusable, or absent after an earlier fault such as a \
+                     quarantine), so evicting could delete pinned sessions"
+                );
+                return (RetentionSweepOutcome::Ran, Vec::new(), None);
+            };
+            // Archive-keeps fail-safe (PR #1025 review P1): the archive surfaces
+            // promise the conversation stays restorable, so an archived session
+            // must be exempt from eviction exactly like a pinned one. Unknown
+            // hidden state ⇒ no evictions at all (the same fail-closed arm:
+            // evicting on an unknown exemption set could delete an archive the
+            // user was promised is restorable).
+            let Some(hidden) = self.durable_hidden_sessions() else {
+                eprintln!(
+                    "[sessions] retention sweep skipped: the archived (hidden) set is unknown \
+                     (the hidden file is unusable, or absent after an earlier fault such as a \
+                     quarantine), so evicting could delete archived sessions"
+                );
+                return (RetentionSweepOutcome::Ran, Vec::new(), None);
+            };
+            (pinned, hidden)
+        };
+        // Rewind admission exclusion for destructive deletions: deleting a
+        // session removes its checkpoint shadow repo and unlinks the held
+        // per-ledger `index.json.lock`. Never BLOCK on this flock here — this
+        // sweep also runs inside `persist_then_reconcile` while rewind itself
+        // holds admission (a blocking acquire would self-timeout). Contention
+        // (a peer holds admission, or this process already holds it under an
+        // in-flight rewind) skips ONLY the deletion pass; scheduled-profile
+        // reconciliation still runs and the caller can retry deletions on a
+        // later sweep. A lock-open/lock error is distinct from contention: it
+        // still skips deletions (fail-safe) and reconciles profiles, but is
+        // returned as an error instead of being silently folded into "ok".
+        let (rewind_admission_guard, admission_error) =
+            match super::rewind::try_lock_rewound_turns_file_tri_state() {
+                super::rewind::TryLockRewind::Acquired(guard) => (Some(guard), None),
+                super::rewind::TryLockRewind::Contended => (None, None),
+                super::rewind::TryLockRewind::Error(error) => {
+                    eprintln!(
+                        "[sessions] retention deletions skipped: rewind admission lock is unusable: {error:#}"
+                    );
+                    (
+                        None,
+                        Some(anyhow::Error::new(error).context(
+                            "acquire rewind admission lock for retention; deletions skipped",
+                        )),
+                    )
+                }
+            };
+        let admission_skipped = rewind_admission_guard.is_none();
+        let (deleted_ids, delete_error) = match rewind_admission_guard {
+            Some(rewind_admission_guard) => self.delete_retention_victims_locked(
+                &sessions,
+                &mut pinned,
+                &mut hidden,
+                rewind_admission_guard,
+            ),
+            None => (Vec::new(), None),
+        };
+        if !deleted_ids.is_empty() {
+            // Sessions deleted by the retention policy stale the list snapshot;
+            // partial failures (JSON already removed, Err bubbling early)
+            // stale it just the same — we must not honor only the Ok branch,
+            // otherwise a ghost entry lingers until the next arbitrary write.
+            self.invalidate_list_cache();
+        }
+        #[cfg(feature = "benchmark-hooks")]
+        self.record_retention_evictions(&deleted_ids);
+        self.purge_session_side_maps(&deleted_ids);
+        let reconcile_error = self.reconcile_scheduled_profiles_locked().err();
+        let outcome = if admission_skipped {
+            RetentionSweepOutcome::SkippedAdmission
+        } else {
+            RetentionSweepOutcome::Ran
+        };
+        let mut errors = [delete_error, reconcile_error, admission_error]
+            .into_iter()
+            .flatten();
+        let error = match (errors.next(), errors.next()) {
+            (None, _) => None,
+            (Some(single), None) => Some(single),
+            (Some(first), Some(second)) => {
+                let mut message = format!(
+                    "{first:#}; scheduled profile reconciliation / admission also failed: {second:#}"
+                );
+                for rest in errors {
+                    message.push_str(&format!("; {rest:#}"));
+                }
+                Some(anyhow::anyhow!(message))
+            }
+        };
+        (outcome, deleted_ids, error)
+    }
+
+    /// Destructive half of [`Self::enforce_session_retention_locked`], run only
+    /// while the caller holds the rewind admission guard. Returns the deleted
+    /// ids and the first delete error. The guard is dropped when this helper
+    /// returns, so the caller's side-map purges never self-contend on it.
+    fn delete_retention_victims_locked(
+        &self,
+        sessions: &[SessionMetadata],
+        pinned: &mut std::collections::HashSet<String>,
+        hidden: &mut std::collections::HashSet<String>,
+        rewind_admission_guard: std::fs::File,
+    ) -> (Vec<String>, Option<anyhow::Error>) {
         // Aux records ride the same snapshot for the pair-liveness ordering
         // below — the one derived-id (round-30 B8) consumer that needs
         // `updated_at`; the orphan reclaim reads the raw directory instead
@@ -386,18 +625,22 @@ impl SessionStore {
         // still holding the user's side-chat text. NotFound-only: a
         // transient stat fault on the main record counts as "unknown", and
         // unknown is never "absent" in a destructive path.
-        let aux_record_ids: Vec<String> = std::fs::read_dir(self.manager.sessions_dir())
-            .context("scan session records for orphan aux reclaim")?
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let id = name.to_str()?.strip_suffix(".json")?;
-                // Only the exact lowercase prefix a derived id carries is
-                // classified; a case-variant alias file is not a record this
-                // pass can classify, so it is left alone.
-                id.starts_with("aux-").then(|| id.to_string())
-            })
-            .collect();
+        let aux_record_ids: Vec<String> = (match std::fs::read_dir(self.manager.sessions_dir())
+            .context("scan session records for orphan aux reclaim")
+        {
+            Ok(entries) => entries,
+            Err(error) => return (Vec::new(), Some(error)),
+        })
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let id = name.to_str()?.strip_suffix(".json")?;
+            // Only the exact lowercase prefix a derived id carries is
+            // classified; a case-variant alias file is not a record this
+            // pass can classify, so it is left alone.
+            id.starts_with("aux-").then(|| id.to_string())
+        })
+        .collect();
         for aux_id in aux_record_ids {
             // `get(4..)` instead of slicing: ids reach here from filenames,
             // and a multibyte char at the boundary must not panic (the
@@ -509,6 +752,20 @@ impl SessionStore {
             if pinned.contains(&metadata.id) {
                 continue;
             }
+            // Archived sessions carry the same keep promise (PR #1025 review
+            // P1): every archive surface — the confirm dialog, the success
+            // toast's View action, all three locales — promises the
+            // conversation "stays saved and can be restored", and the archived
+            // list's only removal is its own explicit destructive-confirm
+            // delete. Retention must therefore exempt them from both the cap
+            // and eviction, exactly like pins; otherwise archiving an
+            // over-cap conversation silently destroys the record the
+            // confirmation just promised to keep (including bulk archive,
+            // where the evictions happen behind a generic success toast).
+            // Skipped before counting, same slot-shape as the pin carve-out.
+            if hidden.contains(&metadata.id) {
+                continue;
+            }
             // Headless `agent run` sessions get their own budget instead of
             // competing for the GUI chat budget.
             //
@@ -573,6 +830,26 @@ impl SessionStore {
                         break;
                     }
                 }
+                // Same fresh re-consult for the archive exemption (PR #1025
+                // review P1): an archive landing mid-sweep must exempt its
+                // session from this sweep's over-cap delete, with the same
+                // union-only-grows and unknown-stops-sweep discipline.
+                match self.durable_hidden_sessions() {
+                    Some(fresh) => {
+                        hidden.extend(fresh);
+                        if hidden.contains(&metadata.id) {
+                            continue;
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "[sessions] retention sweep stopped early: the hidden file's state \
+                             became unknown mid-sweep, so the archived set is unknown and \
+                             no further sessions were evicted"
+                        );
+                        break;
+                    }
+                }
                 let id = metadata.id.clone();
                 // Evicting a main session cascade-evicts its aux session,
                 // all-or-nothing (round-30 D7): the aux record is deleted
@@ -632,25 +909,12 @@ impl SessionStore {
                 }
             }
         }
-        if !deleted_ids.is_empty() {
-            // Sessions deleted by the retention policy stale the list snapshot;
-            // partial failures (JSON already removed, Err bubbling early)
-            // stale it just the same — we must not honor only the Ok branch,
-            // otherwise a ghost entry lingers until the next arbitrary write.
-            self.invalidate_list_cache();
-        }
-        #[cfg(feature = "benchmark-hooks")]
-        self.record_retention_evictions(&deleted_ids);
-        self.purge_session_side_maps(&deleted_ids);
-        let reconcile_error = self.reconcile_scheduled_profiles_locked().err();
-        match (delete_error, reconcile_error) {
-            (Some(delete), Some(reconcile)) => Err(anyhow::anyhow!(
-                "{delete:#}; scheduled profile reconciliation also failed: {reconcile:#}"
-            )),
-            (Some(delete), None) => Err(delete),
-            (None, Some(reconcile)) => Err(reconcile),
-            (None, None) => Ok(()),
-        }
+        // All `delete_session_record` calls above are done under the admission
+        // guard. Drop the guard BEFORE side-map purges (and hooks) so their own
+        // non-blocking `try_lock` on the sidecar flock is not self-contended by
+        // this held guard on a second file description.
+        drop(rewind_admission_guard);
+        (deleted_ids, delete_error)
     }
 
     pub(crate) fn persist_then_reconcile(
@@ -706,8 +970,27 @@ impl SessionStore {
             .save_session_atomic(session)
             .with_context(save_context)?;
         if reconcile_retention && self.claim_save_path_retention_sweep(record_is_new) {
-            if let Err(error) = self.enforce_session_retention_locked() {
+            let (outcome, evicted_ids, error) = self.enforce_session_retention_locked();
+            if outcome == RetentionSweepOutcome::SkippedAdmission {
+                // The throttle was claimed (stamp taken) but admission
+                // contention skipped every deletion; restore the "due"
+                // state so the next persist retries instead of waiting a
+                // full interval with deletion disabled.
+                self.mark_retention_reconciliation_due();
+            }
+            if let Some(error) = error {
                 eprintln!("[sessions] retention reconciliation failed after {event}: {error:#}");
+            }
+            if !evicted_ids.is_empty() {
+                // The save path owns no event surface, but committed removals
+                // must stay observable somewhere (PR #1025 review P2): count
+                // them even when the sweep then failed on a later victim.
+                // Count only — the cleartext-logging stance keeps raw session
+                // ids out of stderr-reachable chains.
+                eprintln!(
+                    "[sessions] retention evicted {} session(s) after {event}",
+                    evicted_ids.len(),
+                );
             }
         }
         Ok(path)
@@ -722,8 +1005,10 @@ impl SessionStore {
     /// added. The save-path gate's fast path only knows about record
     /// additions, so it would otherwise skip the sweep inside
     /// [`RETENTION_SWEEP_MIN_INTERVAL`]. Called after a durable, successful
-    /// unpin; a failed pin persist rolls back and must not touch the
-    /// throttle.
+    /// unpin (a failed pin persist rolls back and must not touch the
+    /// throttle), and by the save path when a claimed sweep was skipped
+    /// because the rewind admission flock was contended
+    /// ([`RetentionSweepOutcome::SkippedAdmission`]) so a later persist retries.
     pub(crate) fn mark_retention_reconciliation_due(&self) {
         *self.last_retention_sweep_at.lock() = None;
     }
@@ -740,7 +1025,9 @@ impl SessionStore {
     /// The stamp is taken whether or not the sweep itself then succeeds, so a
     /// sweep that fails on a listing or delete fault cannot turn every persist
     /// into a full-directory rescan (a broken/unknown pin file is a no-op
-    /// `Ok`, not a sweep failure).
+    /// `Ok`, not a sweep failure). The sole exception is admission contention,
+    /// where the sweep deleted nothing and the caller resets the stamp so the
+    /// next persist retries.
     fn claim_save_path_retention_sweep(&self, record_is_new: bool) -> bool {
         let mut last = self.last_retention_sweep_at.lock();
         let now = std::time::Instant::now();
@@ -779,24 +1066,37 @@ impl SessionStore {
 
     /// Reconcile retention immediately, bypassing the save-path throttle.
     ///
-    /// Public for the CLI's `sessions unpin`: the CLI process boots its own
-    /// [`SessionStore`], so the store-local throttle stamp it clears on an
-    /// unpin (`mark_retention_reconciliation_due`) cannot inform a
-    /// concurrently running desktop store. Reconciling before the command
-    /// returns is what keeps the shared on-disk budget correct for every
-    /// other store; the GUI host instead relies on the cleared stamp so its
-    /// next ordinary save sweeps (the same-store path, still throttled).
-    /// Failures are reported to stderr and do not fail the caller: the
-    /// caller's own mutation is already durable at this point.
-    pub fn reconcile_retention(&self, event: &'static str) {
-        if let Err(error) = self.enforce_session_retention_locked() {
+    /// Callers must hold `scheduled_mutation` when they are not already inside
+    /// a store mutation (the public entry points that run a sweep after their
+    /// own mutation do); this helper itself is lock-free and is called from
+    /// both locked and unlocked paths (`create_scheduled_run` already holds
+    /// the guard). Failures are reported to stderr and do not fail the caller:
+    /// the caller's own mutation is already durable at this point.
+    ///
+    /// Returns the ids the destructive pass committed, in eviction order
+    /// (empty on a skipped or failed pass): a sweep triggered by one session's
+    /// mutation can evict a DIFFERENT session, and callers that own a
+    /// user-visible surface must notify their consumers of every committed
+    /// removal, not just the mutated id (PR #1025 review P2: the GUI's
+    /// list-changed event names only the changed conversation, so the
+    /// unnotified removal kept the evicted conversation's view and buffer
+    /// alive in the mounted UI).
+    pub fn reconcile_retention(&self, event: &'static str) -> Vec<String> {
+        let (_outcome, evicted_ids, error) = self.enforce_session_retention_locked();
+        if let Some(error) = error {
+            // The sweep's committed removals are published above regardless:
+            // an error after a committed eviction must not un-notify the
+            // evicted conversations' open views (PR #1025 review P2).
             eprintln!("[sessions] retention reconciliation failed after {event}: {error:#}");
         }
+        evicted_ids
     }
 
-    /// Reconcile retention immediately on freshly read metadata, for
-    /// external-process callers (the CLI's `sessions unpin` and `sessions
-    /// archive`).
+    /// Reconcile retention immediately on freshly read metadata, for callers
+    /// whose own mutation only changed an exemption (`set_pinned` unpin,
+    /// `set_hidden` archive) rather than adding/removing a record: both the
+    /// GUI command layer and the CLI's `sessions unpin` / `sessions archive`
+    /// call this before returning.
     ///
     /// The eviction order sorts by `updated_at`, and this store's list cache
     /// can hold its boot-time snapshot: a desktop activity save for an
@@ -807,9 +1107,22 @@ impl SessionStore {
     /// stale snapshot would evict a recently active record instead of the
     /// actual oldest one. Dropping the cache here forces one fresh scan for
     /// this destructive pass; the save-path throttle is untouched.
-    pub fn reconcile_retention_with_fresh_metadata(&self, event: &'static str) {
+    ///
+    /// The destructive sweep is serialized through `scheduled_mutation` with
+    /// every other in-process persist/delete: without it a concurrent save
+    /// that loaded its snapshot before the sweep's delete could rename a stale
+    /// transcript back over the deletion and resurrect a session the sweep
+    /// just evicted. Callers must not already hold `scheduled_mutation`
+    /// (non-reentrant); no current caller does.
+    ///
+    /// Returns the ids the sweep committed, in eviction order (see
+    /// [`Self::reconcile_retention`]): a caller that changed one session's
+    /// exemption must still notify its surface of a DIFFERENT session's
+    /// removal committed by the same sweep.
+    pub fn reconcile_retention_with_fresh_metadata(&self, event: &'static str) -> Vec<String> {
+        let _mutation = self.scheduled_mutation.lock();
         self.invalidate_list_cache();
-        self.reconcile_retention(event);
+        self.reconcile_retention(event)
     }
 
     pub fn reconcile_scheduled_profiles(&self) -> Result<()> {
@@ -854,6 +1167,16 @@ impl SessionStore {
     }
 
     pub(crate) fn purge_session_side_maps(&self, ids: &[String]) {
+        self.purge_session_side_maps_inner(ids, true);
+    }
+
+    /// Side-map purge for a caller (`delete_locked`) that already runs the
+    /// caller-holds-flock rewind sidecar purge itself right afterwards.
+    pub(crate) fn purge_session_side_maps_without_rewind(&self, ids: &[String]) {
+        self.purge_session_side_maps_inner(ids, false);
+    }
+
+    fn purge_session_side_maps_inner(&self, ids: &[String], purge_rewind_sidecar: bool) {
         if ids.is_empty() {
             return;
         }
@@ -1017,7 +1340,9 @@ impl SessionStore {
         }
         // Rewind-backup sidecars are cleaned up with the session as well
         // (best-effort; see the implementation comment there).
-        Self::purge_rewound_turns_backups(ids);
+        if purge_rewind_sidecar {
+            Self::purge_rewound_turns_backups(ids);
+        }
     }
 
     pub(crate) fn purge_all_scheduled_side_maps(&self) {

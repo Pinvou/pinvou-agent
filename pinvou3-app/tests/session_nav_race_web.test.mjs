@@ -516,7 +516,7 @@ test('web archiveSession（普通会话）：归档失败但等待期间再进�
   assert.equal(rt.view().activeSessionId, null);
   rt.leave(); // 归档等待期间用户再进草稿：token 前移、active 仍为 null
   set.reject(new Error('backend down'));
-  list2.resolve([]);
+  list2.resolve([{ id: 'chat-a', title: 'A', updated_at: 1 }]);
   assert.equal(await p, false);
   assert.equal(rt.view().activeSessionId, null, '失败回滚不得把用户拽回归档会话（劫持新草稿）');
   assert.equal(rt.view().sessions.length, 1, '会话列表仍按失败语义回滚恢复');
@@ -541,7 +541,7 @@ test('web archiveSession（普通会话）：归档失败且无导航 → 回滚
   const p = rt.sessions.archiveSession('chat-a');
   await new Promise(r => { setTimeout(r, 0); });
   set.reject(new Error('backend down'));
-  list2.resolve([]);
+  list2.resolve([{ id: 'chat-a', title: 'A', updated_at: 1 }]);
   assert.equal(await p, false);
   assert.equal(rt.view().activeSessionId, 'chat-a', '无新导航时仍应回滚恢复 active');
 });
@@ -567,11 +567,15 @@ test('web archiveSession（scheduled run）：归档失败且无导航 → activ
   await primeScheduledRun(rt, 'sched-run-1');
 
   const list = rt.defer('list_sessions');
+  // 失败回滚分支现在回读 runs（定时运行会话的磁盘真值）；「backend down」
+  // 场景磁盘未变，runs 真值仍含该 id → 非 ghost → 成对回滚保持。
+  const runs = rt.defer('list_scheduled_runs');
   const set = rt.defer('set_session_archived');
   const p = rt.sessions.archiveSession('sched-run-1');
   await new Promise(r => { setTimeout(r, 0); });
   set.reject(new Error('backend down'));
   list.resolve([]);
+  runs.resolve([{ id: 'run-1', automationId: 'task-1', sessionId: 'sched-run-1', status: 'completed', archived: false }]);
   assert.equal(await p, false);
   assert.equal(rt.view().activeSessionId, 'sched-run-1', '无新导航时成对回滚');
 });
@@ -979,4 +983,109 @@ test('web approval replay：正常顺序（无终态介入）保持既有补读�
     '正常顺序的补读必须落等待通告（栅栏只拦终态后的迟到快照）');
   assert.equal(rt.view().busy, true,
     '在途审批补读必须复原 busy/remoteTurnActive 面（停止键可见）');
+});
+
+// ── session:list_changed retention_evicted（web 桥镜像）──────────────
+test('web session:list_changed retention_evicted → 清理已淘汰 active 会话的列表与缓冲', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  rt.setHandler('web_access_list_sessions', () => [{ id: 'chat-a', title: 'A' }]);
+  rt.setHandler('web_access_list_archived_sessions', () => [{ id: 'chat-a', title: 'A' }]);
+  assert.equal(await rt.sessions.switchToSession('chat-a'), true);
+  await rt.sessions.toggleSessionPinned('chat-a', false);
+  assert.equal(rt.view().activeSessionId, 'chat-a', 'precondition: chat-a active');
+  assert.equal(rt.view().sessions.length, 1, 'precondition: stale row listed');
+
+  rt.setHandler('web_access_list_sessions', () => []);
+  rt.setHandler('web_access_list_archived_sessions', () => []);
+  rt.emit('session:list_changed', { id: 'chat-a', action: 'archived', retention_evicted: true });
+  assert.equal(rt.view().activeSessionId, null, 'evicted active session must be cleared');
+  assert.equal(rt.view().sessions.length, 0, 'evicted row removed from sessions');
+  assert.equal(rt.view().archivedSessions.length, 0, 'evicted row removed from archived sessions');
+  assert.equal(rt.view().sessionBusy['chat-a'], undefined, 'eviction purges the session buffer');
+
+  // Non-eviction list_changed must not delete the active session's buffer.
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  rt.setHandler('web_access_list_sessions', () => [{ id: 'chat-b', title: 'B' }]);
+  rt.setHandler('web_access_list_archived_sessions', () => []);
+  assert.equal(await rt.sessions.switchToSession('chat-b'), true);
+  await rt.sessions.toggleSessionPinned('chat-b', false);
+  rt.setHandler('web_access_list_sessions', () => [{ id: 'chat-b', title: 'B2' }]);
+  rt.emit('session:list_changed', { id: 'chat-b', action: 'renamed' });
+  assert.equal(rt.view().activeSessionId, 'chat-b', 'non-eviction event must not clear active session');
+});
+
+// ── 删除后的在途导航（PR #1025 评审 P2：pending selection 失效，web 桥镜像）──
+
+test('web switchToSession：目标会话在导航期间被删除 → 提交前拦截，不复活已删会话', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
+  assert.equal(await rt.sessions.switchToSession('chat-other'), true);
+  // setHandler 优先于 defer：用受控 promise 挂住目标会话的分块下载。
+  let releaseChunk;
+  const chunkGate = new Promise(resolve => { releaseChunk = resolve; });
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => (
+    id === 'chat-doomed' ? chunkGate : Promise.resolve(savedWithParentTurn(id))
+  ));
+  const pending = rt.sessions.switchToSession('chat-doomed');
+  await new Promise(r => { setTimeout(r, 0); });
+  // session:deleted / 保留策略淘汰在分块下载返回前到达：列表与缓冲已清。
+  rt.emit('session:deleted', { id: 'chat-doomed' });
+  releaseChunk(chunkResponse({ metadata: { id: 'chat-doomed', title: 'D' }, artifacts: [], messages: [] }));
+  assert.equal(await pending, false, '删除后的在途导航必须在提交 active 前中止');
+  assert.equal(rt.view().activeSessionId, 'chat-other', 'pending 响应不得把已删除会话恢复为 active');
+  assert.equal(rt.view().sessionBusy['chat-doomed'], undefined, '中止的导航不得为已删会话重建缓冲');
+});
+
+test('web switchToSession：删除的是别的会话 → 无关在途选会话照常完成（逐 id 失效）', async () => {
+  const rt = bootWebBridge();
+  const chunk = rt.defer('web_access_load_session_chunk');
+  const pending = rt.sessions.switchToSession('chat-incoming');
+  await new Promise(r => { setTimeout(r, 0); });
+  rt.emit('session:deleted', { id: 'chat-doomed' });
+  chunk.resolve(chunkResponse({ metadata: { id: 'chat-incoming', title: 'I' }, artifacts: [], messages: [] }));
+  assert.equal(await pending, true, '无关在途选会话不得被别的删除作废');
+  assert.equal(rt.view().activeSessionId, 'chat-incoming');
+});
+
+test('web archiveSession（非列表会话）：confirmed eviction 事件先于 Err → 返回 true 并清理缓冲', async () => {
+  const rt = bootWebBridge();
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => emptyTranscript(id));
+  rt.setHandler('web_access_list_sessions', () => [{ id: 'codex-1', title: 'C' }]);
+  rt.setHandler('web_access_list_archived_sessions', () => []);
+  assert.equal(await rt.sessions.switchToSession('codex-1'), true);
+  assert.equal(rt.view().activeSessionId, 'codex-1', 'precondition: non-list session active');
+  // Empty presentation list → archiveSession takes the non-list path.
+  rt.setHandler('web_access_list_sessions', () => []);
+  const set = rt.defer('set_session_archived');
+  const pending = rt.sessions.archiveSession('codex-1');
+  await new Promise(r => { setTimeout(r, 0); });
+  rt.emit('session:deleted', { id: 'codex-1' });
+  set.reject(new Error('hidden persist failed; retention evicted'));
+  assert.equal(await pending, 'evicted', 'confirmed eviction archive outcome is already landed on disk and is reported typed');
+  assert.equal(rt.view().activeSessionId, null, '已删除会话不得留下幽灵 activeSessionId');
+  assert.equal(rt.view().sessions.length, 0);
+});
+
+// ── PR #1025 review P2 (round 16): in-flight navigation delete evidence ────
+// survives FIFO eviction. Same shared registry as the tauri bridge
+// (session_nav_race.test.mjs); this pins the web bridge wiring:
+// switchToSessionInternal register/release + session:deleted mirrored into
+// the pending registry, so settlement still intercepts after the target is
+// evicted from the FIFO by 128 unrelated deletes.
+test('Web: 在途导航目标被删且标记被 128 个后续删除挤出 FIFO → 结算仍拦截', { timeout: 3000 }, async () => {
+  const rt = bootWebBridge();
+  let releaseLoad;
+  const hang = new Promise(resolve => { releaseLoad = resolve; });
+  rt.setHandler('web_access_load_session_chunk', ({ id }) => (
+    id === 'chat-doomed' ? hang : savedWithParentTurn(id)
+  ));
+  const pending = rt.sessions.switchToSession('chat-doomed');
+  await Promise.resolve();
+  rt.emit('session:deleted', { id: 'chat-doomed' });
+  for (let index = 0; index < 128; index++) {
+    rt.emit('session:deleted', { id: `chat-bulk-${index}` });
+  }
+  releaseLoad(savedWithParentTurn('chat-doomed'));
+  assert.equal(await pending, false, 'FIFO 淘汰不得让已删目标在结算时被重新接受');
 });

@@ -2283,17 +2283,70 @@ export function CodexAcpView({
       setRewindError(codexCopy.rewindInFlightBusy);
       return;
     }
+    // Round-34 P2-4: a workspace-restoring confirm requires a VALID preview.
+    // The dialog disables its confirm button until the preview carries a
+    // finite rootGeneration, but that state can go stale between render and
+    // click (the preview can fail meanwhile) — and a missing generation would
+    // skip the backend's preview-freshness check entirely, hiding a peer turn
+    // that wrote files during admission. Refuse here before anything is sent;
+    // transcript-only rewinds and the retry-after-reload-failure path restore
+    // no code and stay available.
+    const needsPreviewCredential = Boolean(target.checkpoint) && !target.conversationOnly && !target.reloadFailed;
+    if (needsPreviewCredential) {
+      const previewState = rewindCheckpoints.previews[target.checkpoint.id];
+      const previewReady = Boolean(
+        previewState?.diff
+        && !previewState.loading
+        && !previewState.error
+        && Number.isFinite(previewState?.diff?.rootGeneration),
+      );
+      if (!previewReady) {
+        setRewindError(codexCopy.rewindPreviewRequired);
+        return;
+      }
+    }
     const sessionId = activeId;
     rewindInFlightRef.current = sessionId;
     setRewinding(true);
     setRewindError('');
     try {
+      // PR #1025 review P2: preview-freshness credential — confirm sends the
+      // root generation of the preview the user saw, and the backend re-checks
+      // it before restoring. Any same-root turn after the preview (including
+      // a peer turn that started and finished entirely inside the rewind
+      // admission-wait window, invisible to the in-flight busy gate) advancing
+      // the generation means refusal: the frontend re-fetches the preview for
+      // the user to confirm again and nothing restores over changes the user
+      // never saw. Omitted for conversation-only / no preview.
+      const confirmedPreview = target.checkpoint
+        ? rewindCheckpoints.previews[target.checkpoint.id]
+        : null;
+      const confirmedGeneration = confirmedPreview && confirmedPreview.diff
+        && Number.isFinite(confirmedPreview.diff.rootGeneration)
+        ? confirmedPreview.diff.rootGeneration
+        : null;
+      // PR #1025 review P1 (preview identity): the credential also names the
+      // checkpoint the user previewed. The backend's stale-snapshot
+      // reconciliation runs before the plan resolution and can invalidate
+      // exactly this snapshot — the plan then resolves a DIFFERENT same-turn
+      // snapshot with an unchanged generation, and restoring it would apply
+      // content the user never saw. The backend refuses on any mismatch (or
+      // on a missing id for a code-restoring rewind) so the user re-confirms
+      // a fresh preview.
+      const previewCheckpointArgs = target.checkpoint
+        ? { previewCheckpointId: target.checkpoint.id }
+        : {};
+      const previewGenerationArgs = confirmedGeneration === null
+        ? {}
+        : { previewRootGeneration: confirmedGeneration };
       const result = target.reloadFailed
         ? null
         : await invoke('rewind_to_turn', {
           sessionId,
           keepTurns: target.keepTurns,
           conversationOnly: target.conversationOnly,
+          ...previewCheckpointArgs,
+          ...previewGenerationArgs,
         });
       const { error: reloadError } = await reloadSessionAfterRewind({
         reload: () => guardedReload(sessionId),

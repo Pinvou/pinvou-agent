@@ -206,6 +206,14 @@ function touchSessionBuffer(id, buf, scheduled) { return pinvouSharedtauriSessio
     if (state.activeSessionId === id) {
       state.activeSessionId = null;
       loadWorkingSetFrom(freshBuffer());
+      // PR #1025 review P2: freshBuffer's modeState is the generic default
+      // (auto); the draft display must be overridden with this lane's
+      // resolved global default — deleting the open session lands here, and
+      // with a non-Auto default the chip used to read Auto while the backend
+      // resolved the unbound draft to the lane default. Same override the
+      // web lane applies (platform/web/bridge.js purgeSessionBuffer) and the
+      // shared leaveSessionView already carries.
+      state.modeState = currentDraftModeState();
     }
   }
 function registerScheduledRunOwner(id, phase) { return pinvouSharedtauriSessions().registerScheduledRunOwner(id, phase); }
@@ -1032,6 +1040,18 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
   // eslint-disable-next-line sonarjs/cognitive-complexity -- legacy bridge; refactor tracked separately
   async function switchToSessionInternal(id, preserveScheduledRunContext, errorScope, options) {
     const requestToken = ++sessionSwitchRequestToken;
+    // PR #1025 review P2: removed-session registry stamp taken when the
+    // navigation starts; before committing, decide whether the target was
+    // removed mid-navigation (see the pre-commit gate below).
+    const removalStamp = sessionRemovedStamp();
+    // PR #1025 review P2 (round 16): register this navigation as pending so
+    // applyDeletedSession preserves the target's removal evidence in the
+    // non-FIFO pending map even when the bounded FIFO evicts it (a bulk
+    // delete issuing 128+ removals while this navigation is in flight).
+    // The finally below releases the registration on every exit — the
+    // evidence must survive exactly through settlement, no longer.
+    markPendingNavigation(id);
+    try {
     const forceDurableLoad = !!(options && options.forceDurableLoad);
     const hydrateLiveSession = !!(options && options.hydrateLiveSession);
     if (!id) {
@@ -1101,6 +1121,18 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     let turnTimeline = [];
     try { turnTimeline = await invoke("get_session_timeline", { sessionId: id }) || []; } catch { /* optional data; default to empty */ }
     if (requestToken !== sessionSwitchRequestToken) return false;
+    // PR #1025 review P2: a session may be deleted or retention-evicted
+    // mid-navigation (session:deleted already cleared the list and
+    // buffer). The in-flight load_session return can still come back
+    // carrying data for the removed session, and this is the last await
+    // boundary before committing active — check the removed-session
+    // registry per id to intercept deletions that happened during this
+    // navigation. Do not report a switch failure (a deletion is not a
+    // user error) and do not advance the global token, so unrelated
+    // in-flight selections complete normally; entries recorded before
+    // the navigation started do not block it, and a session re-created
+    // with the same id after deletion still opens normally.
+    if (isSessionRemovedSince(id, removalStamp)) return false;
     raisePinvouSummonHighwater(pinvouReviews); // 验收后才抬底:被拒导航不得抬账目底(JensenChen28 审 P2)
 
     // load_session 与必要的直接会话数据均成功后，才一次性提交 active/context。
@@ -1174,6 +1206,9 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     notify();
     reconcileArtifacts(id); // 对账磁盘产物(修重启/跟踪遗漏导致的面板缺文件)
     return true;
+  } finally {
+    releasePendingNavigation(id);
+  }
   }
 
 async function switchToSession(id) { return pinvouSharedtauriSessions().switchToSession(id); }
@@ -1262,6 +1297,18 @@ function leaveSessionView(id) { return pinvouSharedtauriSessions().leaveSessionV
 
 function applyDeletedSession(id) { return pinvouSharedtauriSessions().applyDeletedSession(id); }
 
+// Removed-session registry queries: the in-flight switchToSession
+// navigation uses them to intercept, per id, targets removed after the
+// navigation started (PR #1025 review P2), without advancing the global
+// navigation token, so unrelated in-flight selections are unaffected;
+// entries already recorded before the navigation started do not block
+// a new navigation (a session with the same id can be re-created after
+// deletion).
+function sessionRemovedStamp() { return pinvouSharedtauriSessions().sessionRemovedStamp(); }
+function isSessionRemovedSince(id, stamp) { return pinvouSharedtauriSessions().isSessionRemovedSince(id, stamp); }
+function markPendingNavigation(id) { return pinvouSharedtauriSessions().markPendingNavigation(id); }
+function releasePendingNavigation(id) { return pinvouSharedtauriSessions().releasePendingNavigation(id); }
+
 function applyWorkspaceReboundMark(payload) { return pinvouSharedtauriSessions().applyWorkspaceReboundMark(payload); }
 
 function onSessionDeleted(listener) { return pinvouSharedtauriSessions().onSessionDeleted(listener); }
@@ -1293,6 +1340,9 @@ function onSessionDeleted(listener) { return pinvouSharedtauriSessions().onSessi
       // the shared applyWorkspaceReboundMark (round-13 — previously
       // byte-duplicated with the web lane).
       applyWorkspaceReboundMark(payload);
+      if (payload.retention_evicted === true && payload.id) {
+        applyDeletedSession(payload.id);
+      }
       scheduleHistoryRefresh();
     }).catch(function (error) {
       console.error("[sessions] session:list_changed listener failed", error);
@@ -1399,6 +1449,10 @@ async function restoreArchivedSession(id) { return pinvouSharedtauriSessions().r
       recentScheduledRunForSession,
       leaveSessionView,
       applyDeletedSession,
+      sessionRemovedStamp,
+      isSessionRemovedSince,
+      markPendingNavigation,
+      releasePendingNavigation,
       onSessionDeleted,
       deleteSession,
       renameSession,

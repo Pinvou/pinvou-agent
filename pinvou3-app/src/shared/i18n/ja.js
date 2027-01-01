@@ -74,6 +74,7 @@ const codexJa = {
   rewindStatus:{added:'追加',modified:'変更',deleted:'削除',renamed:'名前変更',copied:'コピー',gitlink:'ネストされたリポジトリ（巻き戻し対象外）',other:'その他'},
   rewindMoreFiles:count=>`ほか ${count} 件のファイル`,
   rewindLoading:'変更を読み込み中…', rewindPreviewFailed:'変更プレビューの読み込みに失敗しました',
+  rewindPreviewRequired:'変更プレビューが未準備です。コードを巻き戻す前に、プレビューを更新（またはキャンセルして開き直）してください。',
   rewindConfirm:'巻き戻す', rewindCancel:'キャンセル', rewindBusy:'巻き戻し中…',
   rewindInFlightBusy:'別のセッションで巻き戻し/取り消しが進行中です。完了を待ってから操作してください。',
   rewindRetryReload:'再読み込みを再試行', rewindReloadRetryNote:'操作は適用されましたが、セッションの再読み込みに失敗しました。再試行はセッションの再読み込みのみを行い、操作を繰り返しません。',
@@ -197,7 +198,7 @@ const jaBase = {
         acpAgent: 'ACP Agent',
         newChat: '新しいチャット', currentChat: '現在のチャット', searchChats: 'チャットを検索', scheduledPlans: '定期タスク', monitor: '稼働状態', multiAgentDesktopOnly: 'このスワーム会話は現在デスクトップアプリでのみ利用できます。', toolStore: 'プラグインセンター', cardPool: 'カードプール', recent: '履歴',   sidebarTaskList: 'タスク一覧', sidebarTaskFilter: 'フィルター', sidebarTaskFilterAll: 'すべて', sidebarTaskFilterPinned: '固定', sidebarTaskFilterCode: 'プロジェクト', sidebarTaskFilterCodeSessions: 'コードセッション', sidebarTaskFilterScheduled: '定期タスク', sidebarTaskSort: '並び替え', sidebarTaskSortPinnedFirst: '固定を優先', sidebarTaskSortRecent: '最近の更新', sidebarTaskEmpty: 'タスクはありません', sidebarViewAll: 'すべて表示', sidebarSection: 'タスクリスト', sidebarDateGrouping: '日付でグループ化', sidebarDateGroupingDesc: 'タスクを日付ごとにまとめ、今日分を既定で展開', chatSection: 'チャット', chatStreamingAnimation: 'ストリーミング応答のフェードイン', chatStreamingAnimationDesc: 'AIの応答のストリーミング中に、新しい内容をフェードインで表示します', sidebarNavExpand: 'ナビゲーションを展開', sidebarNavCollapse: 'ナビゲーションを折りたたむ', sidebarCollapseAll: '折りたたむ', sidebarExpandAll: '展開', sidebarTaskStyle: 'スタイル', sidebarResize: 'ドラッグでサイドバーの幅を調整、ダブルクリックでリセット', settings: '設定', tearoffTitle: '切り離し',  mobileMore: 'その他',
         archiveSession: '隠す', archiveConfirmTitle: 'このタスクを隠しますか？', archiveConfirmMessage: 'このタスクはサイドバーから外れます。', archiveConfirmDetail: '会話と成果物は削除されず、チャット管理ページから戻せます。', archiveConfirmAction: '隠す',
-        archiveSuccess: '隠しました', archiveSuccessView: '表示',
+        archiveSuccess: '隠しました', archiveSuccessView: '表示', archiveRetentionRemoved: '保持ポリシーにより削除されたため、アーカイブにはありません', archiveRetentionBatchRemoved: n => `${n} 件のセッションが保持ポリシーにより削除されたため、アーカイブにはありません`, archiveBatchEvictedAndFailed: (evicted, failed) => `${evicted} 件のセッションが保持ポリシーにより削除されたため、アーカイブにはありません。${failed} 件のタスク操作に失敗しました。再試行してください。`,
         exportSessionArchive: 'セッションログを書き出す', exportSessionDone: path => `セッションログを ${path} に書き出しました`, exportSessionFailed: 'セッションログの書き出しに失敗しました', unknownError: '不明なエラー',
         sessionBatchFailed: n => `${n} 件のタスク操作に失敗しました。再試行してください。`,
            

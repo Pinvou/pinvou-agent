@@ -715,8 +715,8 @@ fn set_pinned(id: &str, pinned: bool, output: OutputMode) -> Result<CliOutcome, 
     // cleared (`mark_retention_reconciliation_due`) dies with it: a
     // concurrently running desktop store's stamp is untouched and its next
     // ordinary save could skip reconciliation while the counted history
-    // sits over a cap. Reconcile the shared on-disk budget before returning
-    // instead — the GUI path keeps its stamp-driven sweep, this path cannot.
+    // sits over a cap. Reconcile the shared on-disk budget before returning;
+    // the GUI command layer takes the same immediate path after unpin/archive.
     // The sweep reads fresh metadata: a desktop activity save that landed
     // between this process's boot and this reconciliation refreshes a
     // record's `updated_at` on disk without changing the filename set, so
@@ -771,44 +771,43 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
         return Err(aux_session_error(&format!("sessions {verb}"), id));
     }
     require_existing(&store, id, verb)?;
-    if let Err(error) = store.set_hidden(id, hidden) {
-        // An archive failure is not necessarily a no-op: `set_hidden` clears
-        // the durable pin BEFORE the hidden persist, and a failure confined
-        // to the hidden registry keeps that committed pin removal and
-        // surfaces only the hidden error. This process is about to exit, so
-        // the throttle stamp it cleared dies with it — before returning the
-        // error, re-consult the durable registry (the same fail-closed
-        // source the half-landed guard below uses): when it is readable and
-        // no longer holds the id, the pin removal has landed and the shared
-        // budget must be reconciled here, on fresh metadata. An unreadable
-        // registry or a surviving pin stays fail-closed: no reconciliation
-        // without a verified removal. The original archive error is returned
-        // either way; the reconciliation is best-effort (stderr on fault).
-        if hidden {
-            if let Some(pins) = store.durable_pinned_sessions() {
-                if !pins.contains(id) {
-                    store.reconcile_retention_with_fresh_metadata(
-                        "sessions archive (pin cleared, hidden persist failed)",
-                    );
-                    // That reconciliation can evict the just-archived session
-                    // itself (at the cap it is the oldest counted record the
-                    // moment its pin clears). The stock sidecar error then
-                    // lies twice: it claims the session is still visible and
-                    // tells the user to retry an operation whose record no
-                    // longer exists. When the absence is CONFIRMED (metadata
-                    // NotFound), report it truthfully instead; an unreadable
-                    // record stays with the stock error, because a read
-                    // failure is not proof of an eviction.
-                    if record_is_gone(&store, id) {
-                        return Err(CliError::failed(format!(
-                            "sessions {verb}({id}): the hidden-sessions sidecar did not persist \
-                             the change and retention removed the session (root cause: {error:#}); \
-                             the record no longer exists, so there is nothing to retry"
-                        )));
-                    }
-                }
+    // Round-34 P2-6 (restore direction only): un-archiving re-enters the
+    // counted population with the record's archived-era age. The gate uses the
+    // sweep's category budgets and refuses ANY restore that pushes the
+    // record's own budget over its cap (PR #1025 review 6585027595 P1-1): the
+    // pre-fix "not the oldest by main timestamp" exception ignored the sweep's
+    // aux-pair freshness ranking and its separate headless quota, and broke
+    // down across two restores (the second at-cap restore's sweep victim was
+    // the first restored chat). Gate BEFORE the hidden state changes;
+    // over budget → decline and keep the archive — the durable protection —
+    // so the user resolves the capacity explicitly (and reconcile immediately
+    // after, same duty as unpin).
+    if !hidden {
+        match store.restore_from_archive_is_safe(id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(CliError::failed(format!(
+                    "sessions {verb}({id}): restoring would push this record's retention budget \
+                     over the cap, so the next sweep would have to evict counted history to make \
+                     room; the archive is kept — resolve the capacity first (delete or archive \
+                     other sessions)"
+                )));
+            }
+            Err(error) => {
+                return Err(CliError::failed(format!(
+                    "sessions {verb}({id}): the restore-capacity gate failed, refusing to restore \
+                     (the archive is kept): {error:#}"
+                )));
             }
         }
+    }
+    if let Err(error) = store.set_hidden(id, hidden) {
+        // Round-34 P1-3: a failed archive is a clean retryable refusal.
+        // `set_hidden` persists the hidden protection BEFORE clearing the
+        // pin, so this failure leaves the durable pin untouched — the
+        // session keeps its retention exemption and no reconciliation may
+        // run on this path (the pre-fix "pin cleared, hidden persist failed"
+        // compensation is gone together with the ordering that required it).
         return Err(sidecar_not_persisted(
             verb,
             id,
@@ -817,13 +816,14 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
             &error,
         ));
     }
-    // `set_hidden(id, true)` is TWO durable writes: it clears the pin first
-    // (`features/sessions/sidecars.rs`, so an archived session cannot keep a
-    // pinned slot) and the pin registry is a different file with its own
-    // failure mode. Verifying only the hidden flag let a half-landed archive —
-    // hidden on disk, still pinned on disk — exit 0, and the stale pin then
-    // keeps the session exempt from retention forever. `restore` has no such
-    // side effect, so only the archive direction is re-checked.
+    // `set_hidden(id, true)` is TWO durable writes: it persists the hidden
+    // flag first, then clears the pin (`features/sessions/sidecars.rs`, so
+    // an archived session cannot keep a pinned slot), and the pin registry
+    // is a different file with its own failure mode. Verifying only the
+    // hidden flag let a half-landed archive — hidden on disk, still pinned
+    // on disk — exit 0, and the stale pin then keeps the session exempt from
+    // retention forever. `restore` has no such side effect, so only the
+    // archive direction is re-checked.
     // Round-40 review: the half-landed guard protects the DURABLE retention
     // exemption, so it consults the durable registry (file first, booted map
     // as fallback — the reader retention's sweep uses), not
@@ -863,20 +863,29 @@ fn set_hidden(id: &str, hidden: bool, output: OutputMode) -> Result<CliOutcome, 
         }
         // The verified pin-clear above is the same exemption transition an
         // unpin is: an archived session still counts toward the retention
-        // cap, so a recently swept desktop store would otherwise skip its
-        // next reconciliation while the counted history sits over a cap.
-        // Reconcile the shared on-disk budget before returning, on fresh
-        // metadata (see `set_pinned` for the cache rationale). A sweep fault
-        // is reported to stderr and must not fail the command: both durable
-        // writes above have already landed. That reconciliation can evict
+        // cap, so the shared on-disk budget is reconciled before returning,
+        // on fresh metadata (see `set_pinned` for the rationale). The GUI
+        // archive command runs the same immediate reconciliation. A sweep
+        // fault is reported to stderr and must not fail the command: both
+        // durable writes above have already landed. That reconciliation can evict
         // the just-archived session itself (at the cap it is the oldest
         // counted record the moment its pin clears), so the outcome states
         // it — an `archived` report over a record that no longer exists to
         // list or restore would be a lie by omission.
         store.reconcile_retention_with_fresh_metadata("sessions archive");
     }
+    // Round-34 P2-6: the restore direction resolves the capacity immediately
+    // too (same duty as unpin/archive): the gate above proved the counted
+    // population stays within the record's budget cap, so this reconciliation
+    // evicts nothing on the restore's own account — it only surfaces
+    // pre-existing drift over the shared on-disk budget instead of silently
+    // waiting for the next command's boot sweep. The eviction report below
+    // stays truthful for both directions.
+    if !hidden {
+        store.reconcile_retention_with_fresh_metadata("sessions restore");
+    }
     let mut value = serde_json::json!({ "id": id, "action": action });
-    let evicted = hidden && record_is_gone(&store, id);
+    let evicted = record_is_gone(&store, id);
     if evicted {
         value["retention_evicted"] = serde_json::json!(true);
     }

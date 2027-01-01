@@ -46,7 +46,7 @@ const ManageProjectFoldersDialog = lazy(() =>
 const SessionWorkspaceDialog = lazy(() =>
   import('../features/projects/SessionWorkspaceDialog.jsx').then(m => ({ default: m.SessionWorkspaceDialog })));
 import { classifyRebindError, mergeRebindCarryoverIds } from '../features/projects/rebindErrors.js';
-import { runSessionBatch } from '../shared/session-management.js';
+import { archiveBatchNotice, runSessionBatch } from '../shared/session-management.js';
 import { filterSessionsByTab, groupSessionsByLocalDate, sessionListComparator } from '../shared/session-list-pipeline.js';
 import { can, isWeb } from '../shared/platform.js';
 import { installGlobalMarkdownRenderer } from '../shared/markdown-renderer.js';
@@ -868,6 +868,16 @@ const App = () => {
       const [codexWaitingInputBySession, setCodexWaitingInputBySession] = useState({});
       // 全局事件监听器按 id 判断是否为代码会话（监听器注册一次，不能闭包旧列表）。
       const codexSessionIdsRef = useRef(new Set());
+      // PR #1025 review P2: event paths (retention evictions, remote deletes,
+      // etc. — deletes that never go through handleDeleteSession) need to know
+      // the currently active Code session to clear a stale selection.
+      // latest-ref render-time mirror (the same official escape-hatch pattern
+      // as activeChatRef): the event callback reads the latest selection and
+      // never clobbers a newer selection made while an event is in flight;
+      // the synchronous write inside updateActiveCodexSession covers
+      // same-tick immediate switches.
+      const codexActiveIdRef = useRef(activeCodexId);
+      codexActiveIdRef.current = activeCodexId;
       // 进入设置前的页面（openSettingsSection 记录），关闭设置时原路返回。
       const settingsReturnViewRef = useRef(null);
       useEffect(() => {
@@ -885,6 +895,7 @@ const App = () => {
       }, [codexAcpSupported]);
       const updateActiveCodexSession = useCallback((id) => {
         const next = id || null;
+        codexActiveIdRef.current = next;
         setActiveCodexId(next);
         try {
           if (next) localStorage.setItem('pinvou_codex_active_session', next);
@@ -922,8 +933,20 @@ const App = () => {
           if (disposed) unlisten();
           else unlisteners.push(unlisten);
         }).catch(() => {});
-        tauriEvents.listen('session:deleted', () => {
-          if (!disposed) refreshCodexSessions().catch(() => {});
+        tauriEvents.listen('session:deleted', (message) => {
+          if (disposed) return;
+          // PR #1025 review P2: a delete event must clear the Code session
+          // selection pointing at the deleted session, otherwise after a
+          // retention eviction / remote delete activeCodexId and the
+          // persisted localStorage selection still name the deleted session.
+          // Compare the current active id through the ref and clear only the
+          // deleted one, without clobbering a newer selection the user made
+          // while the event was in flight.
+          const deletedId = message && message.payload && message.payload.id;
+          if (typeof deletedId === 'string' && deletedId === codexActiveIdRef.current) {
+            updateActiveCodexSession(null);
+          }
+          refreshCodexSessions().catch(() => {});
         }).then(unlisten => {
           if (disposed) unlisten();
           else unlisteners.push(unlisten);
@@ -971,7 +994,7 @@ const App = () => {
           disposed = true;
           unlisteners.forEach(unlisten => { unlisten(); });
         };
-      }, [codexAcpSupported, refreshCodexSessions]);
+      }, [codexAcpSupported, refreshCodexSessions, updateActiveCodexSession]);
       // 供全局事件监听器读取最新视图状态（监听器只注册一次，不能闭包旧值）。
       // latest-ref render-time mirror: event callbacks (fired post-commit) read the latest value, an officially
       // sanctioned React escape hatch; writing back via an effect would introduce a brief stale-value window around commit.
@@ -2931,7 +2954,14 @@ const App = () => {
               if (activeCodexId === id) updateActiveCodexSession(null);
               await refreshCodexSessions().catch(() => {});
             }
-            setArchiveToast(true);
+            // PR #1025 review P2: when retention evicts the session itself
+            // during archiving, the archived row no longer exists — do not
+            // send the Archived toast/View (there is no Restore entry for
+            // that row there); send the neutral retention-cleanup notice
+            // instead. Only a real retained archive keeps the restorable
+            // toast semantics.
+            if (archived === 'evicted') setSettingsToast(t.archiveRetentionRemoved);
+            else setArchiveToast(true);
           } catch (error) {
             console.warn('archive session failed', error);
             setSettingsToast(t.sessionBatchFailed(1));
@@ -3267,8 +3297,18 @@ const App = () => {
         if (activeCodexId && Array.isArray(nextCodexSessions) && nextCodexSessions.every(session => session.id !== activeCodexId)) {
           updateActiveCodexSession(null);
         }
-        if (result.succeeded > 0) setArchiveToast(true);
-        reportBatchFailures(result);
+        // Archived/View stays scoped to retained archives: the batch lights
+        // it only when at least one archive survived retention.
+        // PR #1025 review P2 (round 16): eviction and failure counts are
+        // combined into ONE settings toast via archiveBatchNotice — the
+        // previous sequence let reportBatchFailures immediately replace the
+        // eviction notice it had just been set after, hiding the eviction
+        // whenever a mixed batch also carried a failure. One eviction plus
+        // one failure reports both counts together, with and without a
+        // retained archive.
+        const notice = archiveBatchNotice(result, t);
+        if (notice.archiveToast) setArchiveToast(true);
+        if (notice.settingsToast) setSettingsToast(notice.settingsToast);
         return result;
       }
 

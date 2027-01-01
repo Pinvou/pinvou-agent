@@ -152,14 +152,42 @@ pub async fn list_checkpoints(
     .map_err(|error| format!("读取检查点列表任务失败: {error}"))?
 }
 
+/// Command-layer response for `checkpoint_diff`: the feature-layer diff plus
+/// the execution root's generation at read time (PR #1025 review P2).
+/// `rewind_to_turn` uses that generation as the preview-freshness credential:
+/// any same-root turn reserved after the preview — including a peer turn that
+/// started and finished entirely inside the rewind admission-wait window,
+/// which the in-flight busy gate cannot see — advances the generation and
+/// makes this rewind refused, so the caller re-fetches a fresh preview.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointDiffView {
+    #[serde(flatten)]
+    pub diff: CheckpointDiff,
+    /// The execution root's turn-reservation generation at diff read time
+    /// (`None` when the execution root cannot be resolved — the rewind side
+    /// likewise treats an unresolvable root as carrying no credential).
+    pub root_generation: Option<u64>,
+}
+
 #[tauri::command]
 pub async fn checkpoint_diff(
     session_id: String,
     checkpoint_id: String,
     pool: State<'_, EnginePool>,
     store: State<'_, SessionStore>,
-) -> Result<CheckpointDiff, String> {
+) -> Result<CheckpointDiffView, String> {
     let (ledger, execution) = resolve_code_session_roots(&session_id, &store)?;
+    // The generation is sampled BEFORE the busy gates (PR #1025 review
+    // 6585027595 P2): the pre-fix order checked idleness first, so a peer
+    // turn reserving in that gap incremented the generation, wrote files
+    // after the diff was taken and finished before the user confirmed — the
+    // rewind then saw an idle root and the SAME generation on both sides, and
+    // a preview that never reflected the peer's writes passed the freshness
+    // credential. Sampling first puts that peer inside the bracketed interval
+    // below; a peer starting after the sample remains the rewind-time
+    // generation comparison's job (rewind_preview_is_fresh).
+    let root_generation = pool.execution_root_generation(&execution);
     // 软忙碌门：diff 会先 add -A 写影子 index，turn 进行中会与引擎写文件及
     // create_checkpoint 抢同一 index.lock（偶发失败或抓到写了一半的中间态），
     // 如实拒绝让前端稍后重试（确认弹窗只在空闲时可开，竞态窗口在点击之后）。
@@ -177,7 +205,10 @@ pub async fn checkpoint_diff(
         "请稍后再读取变更预览",
     )
     .await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    // The blocking diff owns the root paths; the interval's second sample
+    // needs the execution root after the join, so keep a clone.
+    let execution_after = execution.clone();
+    let diff = tauri::async_runtime::spawn_blocking(move || {
         // `false`: the webview renders only the `changes` list (RewindChip);
         // generating the unified diff here would cost a full `git diff` per
         // preview open for bytes nothing reads. The patch surface is the
@@ -186,7 +217,23 @@ pub async fn checkpoint_diff(
             .map_err(|error| format!("读取检查点差异失败: {error:#}"))
     })
     .await
-    .map_err(|error| format!("读取检查点差异任务失败: {error}"))?
+    .map_err(|error| format!("读取检查点差异任务失败: {error}"))??;
+    // Stable preview interval: a same-root turn reserved anywhere between the
+    // first sample and this second read (after the blocking diff) makes the
+    // diff a race snapshot rather than a settled preview. Fail the preview
+    // instead of handing out a credential over a moving tree; the caller
+    // retries and the dialog re-fetches.
+    let generation_after_diff = pool.execution_root_generation(&execution_after);
+    if !preview_interval_is_stable(root_generation, generation_after_diff) {
+        return Err(
+            "项目目录在预览期间发生了变化（例如其它会话写入了同一目录），变更预览可能不完整；请稍后重试以获取完整预览"
+                .to_string(),
+        );
+    }
+    Ok(CheckpointDiffView {
+        diff,
+        root_generation: Some(root_generation),
+    })
 }
 
 /// `rewind_to_turn` 的编排结果（设计 §4：供前端刷新与提示）。
@@ -210,12 +257,81 @@ pub struct RewindToTurnResult {
 }
 
 /// 回退计划：`conversation_only=true` 时恒为仅对话降级（绝不动代码）；否则定位
-/// turn N+1 的 Turn 快照，entries 按创建顺序升序，`find` 命中即同 turn 先创建者；
-/// 快照不存在时如实报错。
+/// turn N+1's Turn snapshot; entries are in ascending creation order; a
+/// missing snapshot errors as-is.
+///
+/// A healthy ledger holds at most one Turn entry per turn number
+/// (invalidation removes the entry and deletes its ref rather than flagging
+/// it), so two same-number entries can only come from an interrupted
+/// invalidation — the truncation was committed but entry cleanup was
+/// interrupted, and the stale-reconciliation evidence cannot distinguish
+/// "never truncated" (old and new first-turn content are identical). In that
+/// window first-wins would select the old abandoned-branch snapshot and
+/// restore a workspace unrelated to the current conversation branch, so an
+/// ambiguous match is refused outright (PR #1025 review P2): no code is
+/// touched, the error is reported as-is, and the user either rewinds the
+/// conversation only or retries (the next reconciliation resolves the
+/// resolvable duplicates).
 #[derive(Debug)]
 struct RewindPlan {
     checkpoint: Option<CheckpointMeta>,
     degraded: bool,
+}
+
+/// Round-34 P1-1 pure core of the preview-freshness gate: the confirmed
+/// preview is fresh iff the rewind carries no credential (`None` — older
+/// callers, conversation-only flows and unresolvable roots skip the check)
+/// or it matches the PRE-reservation root generation captured inside
+/// `establish_execution_root_rewind`'s critical section. That capture
+/// excludes the rewind's own reservation, so a quiet rewind passes, only
+/// genuinely intervening same-root work (any reservation granted after the
+/// preview, even a turn that already finished) mismatches, and after a
+/// refusal a refreshed preview taken at the advanced generation lets the
+/// reconfirmation succeed.
+fn rewind_preview_is_fresh(
+    preview_root_generation: Option<u64>,
+    pre_reservation_root_generation: u64,
+) -> bool {
+    preview_root_generation.is_none_or(|preview| preview == pre_reservation_root_generation)
+}
+
+/// PR #1025 review 6585027595 P2 pure core of the stable-preview-interval
+/// check: the preview credential is only trustworthy when no same-root turn
+/// was reserved anywhere between the first sample (taken before the activity
+/// checks) and the second sample (taken after the blocking diff).
+fn preview_interval_is_stable(before: u64, after: u64) -> bool {
+    before == after
+}
+
+/// PR #1025 review 6585027595 P1 pure core of the preview-identity gate: a
+/// code-restoring rewind may only apply the checkpoint the user actually
+/// previewed. The frontend previews the FIRST same-turn snapshot
+/// (checkpoints.js first-wins over the ascending list) while the rewind's
+/// stale reconciliation runs BEFORE the plan resolution and can invalidate
+/// exactly that snapshot — the plan then resolves a DIFFERENT same-turn
+/// snapshot with an UNCHANGED generation, so the generation credential alone
+/// cannot catch it and restoring would apply content the user never saw.
+/// `plan.checkpoint` is None for conversation-only and degraded rewinds —
+/// nothing is restored, so there is nothing to compare. An absent previewed
+/// id fails closed (mirroring the generation credential's stance: a missing
+/// credential must not skip the check), and any id other than the resolved
+/// restore target refuses so the caller re-opens the confirm dialog with a
+/// fresh preview.
+fn confirmed_preview_matches_plan(
+    preview_checkpoint_id: Option<&str>,
+    plan: &RewindPlan,
+) -> Result<(), String> {
+    let Some(checkpoint) = plan.checkpoint.as_ref() else {
+        return Ok(());
+    };
+    if preview_checkpoint_id != Some(checkpoint.id.as_str()) {
+        return Err(format!(
+            "确认的预览与本次回退将恢复的检查点不一致（预览: {}，将恢复: {}）：预览之后该轮的快照被重新对账，为避免恢复未预览到的内容已中止回退；请重新打开确认弹窗刷新预览后再次确认",
+            preview_checkpoint_id.unwrap_or("未提供"),
+            checkpoint.id
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_rewind_plan(
@@ -223,27 +339,89 @@ fn resolve_rewind_plan(
     keep_turns: u32,
     conversation_only: bool,
 ) -> Result<RewindPlan, String> {
-    // 「回退到第 N 轮」= 恢复第 N+1 轮写入之前的快照；N=0 = 恢复第 1 轮快照。
-    let target_turn = keep_turns + 1;
-    let checkpoint = entries
-        .into_iter()
-        .find(|entry| entry.kind == CheckpointKind::Turn && entry.turn == Some(target_turn));
     // conversation_only 优先：调用方明确仅回退对话（前端「无可用快照」变体），
     // 即便快照存在也绝不动代码——用户确认弹窗上看到的是「代码保持不变」。
+    // Conversation-only rewinds never touch code: a same-number duplicate is
+    // not a restore ambiguity and needs no refusal.
     if conversation_only {
         return Ok(RewindPlan {
             checkpoint: None,
             degraded: true,
         });
     }
-    match checkpoint {
-        Some(checkpoint) => Ok(RewindPlan {
+    // Round-34 P1-2: target selection lives in the shared feature layer
+    // (resolve_rewind_turn_snapshot) so the GUI and CLI orchestrators cannot
+    // drift — a same-number duplicate (interrupted invalidation) refuses
+    // instead of first-wins restoring the abandoned branch's snapshot.
+    match checkpoints::resolve_rewind_turn_snapshot(&entries, keep_turns) {
+        checkpoints::RewindTurnSnapshot::Exact(checkpoint) => Ok(RewindPlan {
             checkpoint: Some(checkpoint),
             degraded: false,
         }),
-        None => Err(format!(
-            "第 {target_turn} 轮的检查点不存在（可能已被淘汰或当时快照失败）；仅回退对话请使用 conversation_only"
+        checkpoints::RewindTurnSnapshot::Ambiguous => Err(format!(
+            "第 {} 轮存在多个候选快照（历史作废未完成的异常状态），为避免恢复出被遗弃分支的代码已中止回退；仅回退对话请使用 conversation_only，重试一次回退通常可完成快照和解",
+            keep_turns + 1
         )),
+        checkpoints::RewindTurnSnapshot::Missing => Err(format!(
+            "第 {} 轮的检查点不存在（可能已被淘汰或当时快照失败）；仅回退对话请使用 conversation_only",
+            keep_turns + 1
+        )),
+    }
+}
+
+/// Newest matching prior rewind record's bound PreRestore id (if any) now
+/// lives in the shared feature layer as
+/// [`checkpoints::matching_prior_retry_bound_id`] (PR #1025 review 6585027595
+/// P2): the file-local copy could not skip records binding the
+/// already-restored tree, so a repeated post-restore failure's record
+/// answered the precheck and refused the carried original binding.
+///
+/// Round-34 P2-5: persist the retry binding evidence after a post-restore
+/// failure. A rewind that restored the workspace and then failed before the
+/// truncation's own record write (the post-restore index reread, or the
+/// retry-binding resolution) used to leave no sidecar record: the restore's
+/// PreRestore (a snapshot of the ORIGINAL tree) stayed live but unbound, and
+/// the retry bound its own fresh PreRestore (a snapshot of the
+/// ALREADY-RESTORED tree), so Undo returned to the rewound tree and the
+/// original workspace was unreachable. With the restore's captured PreRestore
+/// id plus the untruncated revision and requested keep_turns, the pending
+/// record gives the retry exactly the matching keys it needs to rebind the
+/// original target. No revision evidence or no restore → nothing to bind.
+fn persist_retry_binding_evidence(
+    store: &SessionStore,
+    session_id: &str,
+    keep_turns: u32,
+    restored: Option<&checkpoints::CheckpointMeta>,
+    current_revision: Option<&str>,
+) {
+    let (Some(checkpoint), Some(revision)) = (restored, current_revision) else {
+        return;
+    };
+    if let Err(error) =
+        store.record_pending_rewind_binding(session_id, keep_turns, &checkpoint.id, revision)
+    {
+        eprintln!(
+            "[checkpoints] failed to record the retry rewind binding (rollback point {}): {error:#}",
+            checkpoint.id
+        );
+    }
+}
+
+/// Finish deferred checkpoint ref cleanups off the async worker, after the
+/// broad admission guard has been released (slow git subprocesses must not
+/// sit inside admission or on a Tokio worker).
+async fn finish_deferred_checkpoint_cleanups(cleanups: Vec<checkpoints::CheckpointRefCleanup>) {
+    if cleanups.is_empty() {
+        return;
+    }
+    let cleanup_task = tauri::async_runtime::spawn_blocking(move || {
+        for cleanup in cleanups {
+            cleanup.finish();
+        }
+    })
+    .await;
+    if let Err(error) = cleanup_task {
+        eprintln!("[checkpoints] checkpoint ref cleanup task failed (best-effort): {error}");
     }
 }
 
@@ -340,44 +518,113 @@ fn busy_peer_on_same_execution_root(
     Ok(None)
 }
 
-/// 回退成功后作废被截对话分支的 Turn checkpoint（设计审阅 P0 修复，机制见
-/// [`checkpoints::invalidate_turn_checkpoints_after`]）。
+/// Invalidates the truncated conversation branch's Turn checkpoints after a
+/// successful rewind (design-review P0 fix; mechanism in
+/// [`checkpoints::invalidate_turn_checkpoints_after_deferred`]).
 ///
-/// 时机：restore + 对话截断都成功之后。清理性质——失败只如实记日志，不让整个
-/// 回退失败（恢复与截断已生效，作废只是防止旧分支快照遮蔽新分支）。
-/// （独立的 restore_checkpoint IPC 命令已移除，此处仅 rewind/undo 编排调用。）
-fn invalidate_abandoned_turn_checkpoints(ledger: &std::path::Path, keep_turns: u32) {
-    match checkpoints::invalidate_turn_checkpoints_after(ledger, keep_turns) {
-        Ok(_) => {}
-        Err(error) => eprintln!(
-            "[checkpoints] 作废被截分支 checkpoint 失败（回退已生效，仅清理未做）: {error:#}"
-        ),
+/// Timing: after both restore and transcript truncation succeed. The index RMW
+/// completes synchronously in this function (fast, under the per-ledger lock);
+/// the slow git ref deletion + gc is returned as
+/// [`checkpoints::CheckpointRefCleanup`] and executed by the orchestrating
+/// command after the broad admission flock is released. Cleanup-only: failures
+/// are logged truthfully and never fail the whole rewind (restore and
+/// truncation already took effect; invalidation only prevents old-branch
+/// snapshots from shadowing the new branch).
+/// (The standalone restore_checkpoint IPC command was removed; only rewind/undo
+/// orchestration calls this.)
+fn invalidate_abandoned_turn_checkpoints(
+    ledger: &std::path::Path,
+    keep_turns: u32,
+) -> Option<checkpoints::CheckpointRefCleanup> {
+    match checkpoints::invalidate_turn_checkpoints_after_deferred(ledger, keep_turns) {
+        Ok((_, cleanup)) => Some(cleanup),
+        Err(error) => {
+            eprintln!(
+                "[checkpoints] 作废被截分支 checkpoint 失败（回退已生效，仅清理未做）: {error:#}"
+            );
+            None
+        }
     }
 }
 
 /// 回退到第 `keep_turns` 轮末尾：恢复第 N+1 轮 checkpoint + 对话截断到第 N 轮
 /// + 回收 engine（下次发送走既有 lazy respawn + `Op::SyncSession` 用截断后的
 /// messages 重新注水）。编排顺序按设计 §4。
+///
+/// `preview_root_generation` is the per-root generation the confirmed diff
+/// preview was taken at (`checkpoint_diff` returns it; PR #1025 review P2).
+/// The restore is refused when any same-root turn was reserved between the
+/// preview and this rewind — including a peer turn that ran entirely inside
+/// the admission-wait window, which the in-flight busy check cannot see —
+/// so the caller re-opens the confirm dialog with a fresh preview instead of
+/// restoring over changes the user never saw. `None` (older callers,
+/// conversation-only) skips the check.
+///
+/// `preview_checkpoint_id` names the checkpoint the confirmed preview was
+/// taken of (PR #1025 review 6585027595 P1): the stale reconciliation below
+/// runs BEFORE the plan resolution and can invalidate exactly the previewed
+/// snapshot, leaving a DIFFERENT same-turn snapshot with an unchanged
+/// generation. The identity gate refuses any mismatch (or a missing id for a
+/// code-restoring rewind) so the caller re-confirms a fresh preview instead
+/// of restoring content the user never saw.
 #[tauri::command]
 pub async fn rewind_to_turn(
     session_id: String,
     keep_turns: u32,
     conversation_only: bool,
+    preview_root_generation: Option<u64>,
+    preview_checkpoint_id: Option<String>,
     pool: State<'_, EnginePool>,
     store: State<'_, SessionStore>,
 ) -> Result<RewindToTurnResult, String> {
     let (ledger, execution) = resolve_code_session_roots(&session_id, &store)?;
-    // 本会话忙碌门：先快速检查给出友好文案，再原子占位；
-    // 预约持有到编排结束（未提交，Drop 自动归还 slot）。
+    // 本会话忙碌门：先做廉价只读检查给出友好文案。
     if pool.is_turn_active(&session_id) {
         return Err("会话正在执行，请先停止当前任务再回退".to_string());
     }
+
+    // Operation-level rewind admission lock: acquired BEFORE reserving the
+    // turn or flagging the execution root as rewinding, so a waiter parked on
+    // the cross-process flock holds no pool reservation and no root rewind
+    // flag (a slow rewind on an unrelated project would otherwise block sends
+    // with "project directory is rewinding" before any local mutation ran).
+    // Held until truncation + abandoned-branch index RMW complete (workspace
+    // restore is also under admission, paired with the 180 s admission wait
+    // budget; slow ref/gc cleanup is deferred until after the admission flock
+    // is released).
+    let admission = tauri::async_runtime::spawn_blocking(move || {
+        crate::features::sessions::lock_rewind_admission()
+            .map_err(|error| format!("回退准入锁获取失败，已中止回退: {error:#}"))
+    })
+    .await
+    .map_err(|error| format!("回退准入锁任务失败: {error}"))??;
+
+    // Same-session busy gate: atomic slot reservation; the reservation is
+    // held until orchestration ends (Drop auto-returns the slot on
+    // uncommitted paths; any early error is released via RAII).
+    // Round-34 P1-1: the slot is reserved WITHOUT the root gate — the
+    // rewinding refusal, this rewind's own generation bump and the flag set
+    // happen atomically in `establish_execution_root_rewind` right below.
+    // The pre-fix order (gated reserve_turn → post-reservation generation
+    // re-read → flag set) handed the freshness gate the rewind's OWN bumped
+    // generation, so a quiet previewed rewind rejected itself even with no
+    // competing activity (including the fresh-root zero case) and every
+    // refresh repeated the failure.
     let reservation = pool
-        .reserve_turn(&session_id)
+        .reserve_turn_without_root_gate(&session_id)
         .map_err(|error| format!("预约会话 turn 失败（会话忙碌？）: {error:#}"))?;
-    // 执行根互斥：check-and-set 置位后同根会话的新 turn 预约（含 scheduled）
-    // 全部被拒；另一个回退已在飞时如实拒绝（胜者优先，败者不持 Guard）。
-    let _root_guard = pool.begin_execution_root_rewind(&execution)?;
+    // Round-34 P1-1: refuse / capture / bump / set in ONE critical section
+    // on the same cell lock reserve_turn uses. The returned pre-bump
+    // generation is the preview-freshness base: any same-root peer turn
+    // reserved after the user's diff preview was taken (and even one that
+    // started AND finished entirely inside the admission-wait window above,
+    // which the in-flight busy check below cannot see) advanced the
+    // generation before our lock, so it is inside the capture and mismatches
+    // the preview at the freshness gate before any file is touched; this
+    // rewind's own reservation is excluded from it, and a peer reserving
+    // after establishment is refused by the flag inside reserve_turn.
+    let (pre_reservation_root_generation, _root_guard) =
+        pool.establish_execution_root_rewind(&execution)?;
     // 跨会话忙碌门：恢复单位是执行根，同根其它会话在跑时回退会撤销它正在写的
     // 文件，如实拒绝并告知哪个会话在忙。全量枚举（含 scheduled）是阻塞 IO，
     // 移出 async worker。
@@ -390,163 +637,440 @@ pub async fn rewind_to_turn(
     )
     .await?;
 
-    // 定位 checkpoint + 截断可行性预检。必须在 restore 之前：先恢复代码才发现
-    // 对话无可截内容，会留下「代码已回退、对话未动」的不一致状态。
+    // Locate the checkpoint + precheck truncation feasibility. Must run before
+    // restore: restoring code first and only then finding the transcript has
+    // nothing to truncate leaves the inconsistent "code rewound, chat
+    // untouched" state.
+    // Stale Turn reconciliation uses the CURRENT messages against each
+    // record's kept-prefix evidence (kept_message_count + truncated_revision),
+    // so it survives post-truncation transcript growth/edits. The closure
+    // returns `cleanups` on both precheck success and failure; their slow
+    // ref/gc work is finished outside the admission guard by the outer scope.
     let store_snapshot = store.inner().clone();
     let ledger_snapshot = ledger.clone();
     let session_id_snapshot = session_id.clone();
-    let (entries, total_turns) = tauri::async_runtime::spawn_blocking(move || {
-        // 陈旧 Turn 快照和解（评审 finding）：历史回退的作废步骤失败或进程在
-        // 截断落盘后、作废前崩溃时，被截分支的 Turn 快照会残留，并在 first-wins
-        // 下抢占新分支同号 turn 的对齐锚（再次回退静默恢复出被弃分支的代码）。
-        // sidecar 备份先于截断落盘，其记录是可靠凭据：`turn > kept_turns` 且
-        // 创建于该次回退之前的快照必属被弃分支（新分支同号快照创建于回退后）。
-        // best-effort：和解失败不阻塞回退，如实记日志（与即时作废同级语义）。
-        match store_snapshot.rewound_turns_records(&session_id_snapshot) {
-            Ok(records) => {
-                for record in records {
-                    let cutoff = match chrono::DateTime::parse_from_rfc3339(&record.rewound_at) {
-                        Ok(moment) => moment.timestamp(),
-                        Err(error) => {
-                            eprintln!(
-                                "[checkpoints] 回退备份时间戳无法解析，跳过该条和解（{}）: {error:#}",
-                                record.rewound_at
-                            );
-                            continue;
-                        }
-                    };
-                    if let Err(error) = checkpoints::invalidate_stale_turn_checkpoints(
-                        &ledger_snapshot,
-                        record.kept_turns,
-                        cutoff,
+    let pre_join = tauri::async_runtime::spawn_blocking(move || {
+        let mut cleanups = Vec::new();
+        let pre_result: Result<_, String> = (|| {
+            let session = store_snapshot
+                .load(&session_id_snapshot)
+                .map_err(|error| format!("读取会话失败: {error:#}"))?;
+            let total_turns = checkpoints::count_user_turns(&session.messages);
+            let current_revision =
+                crate::features::sessions::transcript_revision(&session.messages)
+                    .map_err(|error| {
+                        eprintln!(
+                            "[checkpoints] 计算对话 revision 失败，跳过重试回退绑定: {error:#}"
+                        );
+                        error
+                    })
+                    .ok();
+            // Admission is already held: use the caller-holds-lock reader so a
+            // corrupt/oversized sidecar is surfaced (and quarantined under the
+            // held lock) instead of self-conflicting in TryLockAndRecheck.
+            // Fail-closed on a read error (PR #1025 review P2): an unreadable
+            // backup history must not read as "empty history" — a retry after
+            // an interrupted rewind (code restored, truncation not committed)
+            // binds its Undo target through these records, and proceeding
+            // without them would bind the fresh PreRestore (the already-
+            // restored tree) and lose the original workspace target. Nothing
+            // has been mutated at this point, so refusing is free.
+            let prev_records = store_snapshot
+                .rewound_turns_records_under_admission(&session_id_snapshot)
+                .map_err(|error| {
+                    format!("读取回退备份记录失败，已中止回退（尚未改动任何文件）: {error:#}")
+                })?;
+            cleanups = checkpoints::reconcile_stale_turn_checkpoints_deferred(
+                &ledger_snapshot,
+                &prev_records,
+                &session.messages,
+                total_turns,
+            );
+            let entries = checkpoints::list_checkpoints(&ledger_snapshot)
+                .map_err(|error| format!("读取检查点列表失败: {error:#}"))?;
+            Ok((entries, total_turns, current_revision, prev_records))
+        })();
+        (pre_result, cleanups)
+    })
+    .await;
+    let (pre_result, stale_cleanups) = match pre_join {
+        Ok(pair) => pair,
+        Err(error) => (Err(format!("回退预检任务失败: {error}")), Vec::new()),
+    };
+    let mut deferred_cleanups = stale_cleanups;
+    let store_work = store.inner().clone();
+    let session_id_work = session_id.clone();
+    let ledger_work = ledger.clone();
+    let execution_work = execution.clone();
+    let (execution_result, restore_cleanups): (
+        Result<
+            (
+                RewindToTurnResult,
+                Option<checkpoints::CheckpointRefCleanup>,
+                std::fs::File,
+            ),
+            String,
+        >,
+        Vec<checkpoints::CheckpointRefCleanup>,
+    ) = {
+        let mut restore_cleanups: Vec<checkpoints::CheckpointRefCleanup> = Vec::new();
+        let inner: Result<
+            (
+                RewindToTurnResult,
+                Option<checkpoints::CheckpointRefCleanup>,
+                std::fs::File,
+            ),
+            String,
+        > = {
+            let restore_cleanups_ref = &mut restore_cleanups;
+            async move {
+                let (entries, total_turns, current_revision, prev_records) = pre_result?;
+                if keep_turns >= total_turns {
+                    return Err(format!(
+                        "会话当前只有 {total_turns} 轮，无法回退到第 {keep_turns} 轮末尾"
+                    ));
+                }
+                let plan = resolve_rewind_plan(entries.clone(), keep_turns, conversation_only)?;
+
+                // Preview identity gate (PR #1025 review 6585027595 P1): the
+                // resolved restore target must be the checkpoint the user
+                // confirmed a preview of. The stale reconciliation above may
+                // have invalidated that snapshot, leaving another same-turn
+                // snapshot with an unchanged generation — the generation
+                // credential cannot see that, this comparison can.
+                confirmed_preview_matches_plan(preview_checkpoint_id.as_deref(), &plan)?;
+                // The restore target's commit: the evidence key for the retry
+                // binding's carry filter below (records binding this tree are
+                // the already-restored state a repeated failure appended).
+                let target_commit =
+                    plan.checkpoint.as_ref().map(|checkpoint| checkpoint.commit.clone());
+
+                // Preview freshness gate (PR #1025 review P2; base capture
+                // fixed in round-34 P1-1): a code restore may only apply over
+                // the workspace the user actually saw. The comparison uses
+                // the PRE-reservation generation captured inside
+                // establish_execution_root_rewind's critical section — the
+                // rewind's own reservation is excluded (P1-1) — so any
+                // same-root turn reserved after the confirmed preview (peer
+                // turn, scheduled run — even one that finished inside the
+                // admission-wait window) mismatches; refuse before touching
+                // files and let the caller re-confirm a fresh preview.
+                // conversation_only never restores code, so there is nothing
+                // to invalidate.
+                if plan.checkpoint.is_some()
+                    && !rewind_preview_is_fresh(
+                        preview_root_generation,
+                        pre_reservation_root_generation,
+                    )
+                {
+                    return Err(
+                        "项目目录在预览之后发生了变化（例如其它会话写入了同一目录），为避免覆盖未预览到的改动已中止回退；请刷新预览后重新确认"
+                            .to_string(),
+                    );
+                }
+
+                // Backup admission precheck (review P2, orchestration order):
+                // before restoring the workspace, run the full backup admission
+                // under the same rules as the truncation landing site
+                // (per-record cap + global budget headroom). Previously
+                // "restore code first, then discover the over-limit refusal"
+                // left the workspace rewound, chat untouched, no Undo entry,
+                // and a retry that necessarily reproduced the same refusal — a
+                // deadlock shape. The precheck makes the refusal happen before
+                // any irreversible change.
+                // The precheck-to-landing window is closed by the admission
+                // flock held above (no writer can rewrite the sidecar in
+                // between), and the authoritative check at the landing site
+                // remains defense in depth (same rules, same refusal
+                // semantics).
+                let store_precheck = store_work.clone();
+                let session_id_precheck = session_id_work.clone();
+                let (precheck_result, admission) =
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let result = store_precheck.precheck_rewind_truncate_locked(
+                            &session_id_precheck,
+                            keep_turns,
+                            &admission,
+                        );
+                        (result, admission)
+                    })
+                    .await
+                    .map_err(|error| format!("回退预检任务失败: {error}"))?;
+                precheck_result
+                    .map_err(|error| format!("回退备份预检失败，已中止回退: {error:#}"))?;
+
+                // Retry PreRestore binding precheck: if a prior uncommitted
+                // rewind for the same keep_turns bound P1 and P1 is no longer
+                // live in the pre-restore index, fail BEFORE restoring the
+                // workspace (code untouched; no restored-then-refused state).
+                // A still-live P1 is pinned through the restore's automatic
+                // PreRestore eviction via `preserve_p1`. Both lookups receive
+                // the ledger and the rewind target commit so records binding
+                // the already-restored tree (repeated post-restore failures)
+                // are skipped and the original binding is carried
+                // (PR #1025 review 6585027595 P2).
+                let preserve_p1 = checkpoints::matching_retry_pre_restore_id(
+                    &prev_records,
+                    keep_turns,
+                    current_revision.as_deref(),
+                    &entries,
+                    &ledger_work,
+                    target_commit.as_deref(),
+                );
+                if let Some(checkpoint) = plan.checkpoint.as_ref() {
+                    if let Some(bound_id) = checkpoints::matching_prior_retry_bound_id(
+                        &prev_records,
+                        keep_turns,
+                        current_revision.as_deref(),
+                        &entries,
+                        &ledger_work,
+                        target_commit.as_deref(),
                     ) {
-                        eprintln!("[checkpoints] 陈旧 checkpoint 和解失败（仅清理未做）: {error:#}");
+                        if preserve_p1.as_deref() != Some(bound_id) {
+                            return Err(format!(
+                                "上一次未完成回退绑定的回滚点 {bound_id} 已不在检查点索引中，已中止回退（代码未回退）；若只需截断对话，请使用仅回退对话（conversation_only）。目标检查点: {}",
+                                checkpoint.id
+                            ));
+                        }
                     }
                 }
+
+                // 1) Restore code (forces a PreRestore internally, aborts on
+                //    failure); degraded mode skips this step. Eviction
+                //    ref/sweep/gc cleanup is returned deferred and finished
+                //    after the admission guard drops.
+                let mut restored_checkpoint = None;
+                if let Some(checkpoint) = plan.checkpoint {
+                    let ledger_restore = ledger_work.clone();
+                    let execution_restore = execution_work.clone();
+                    let checkpoint_id = checkpoint.id.clone();
+                    let preserve: Vec<String> = preserve_p1.iter().cloned().collect();
+                    let (undo, cleanup) = tauri::async_runtime::spawn_blocking(move || {
+                        let preserve_refs: Vec<&str> =
+                            preserve.iter().map(String::as_str).collect();
+                        let (undo, cleanup) =
+                            checkpoints::restore_checkpoint_preserving_deferred(
+                                &ledger_restore,
+                                &execution_restore,
+                                &checkpoint_id,
+                                &preserve_refs,
+                            )
+                            .map_err(|error| format!("回滚检查点失败: {error:#}"))?;
+                        Ok::<_, String>((undo, cleanup))
+                    })
+                    .await
+                    .map_err(|error| format!("回滚检查点任务失败: {error}"))??;
+                    restored_checkpoint = Some(undo);
+                    restore_cleanups_ref.extend(cleanup);
+                }
+                // 2) Truncate the conversation (backing up the truncated span
+                //    into `_rewound_turns.json` first, aborting if the backup
+                //    fails; the record binds the step 1 PreRestore id for
+                //    exact undo pairing). Blocking IO is moved off the async
+                //    worker (session JSON read + sidecar write + persist).
+                // Retry binding: if a previous rewind with the same keep_turns
+                // already restored code to P1 but failed before the transcript
+                // truncation (the current revision still equals its
+                // original_revision), this restore's new PreRestore P2 is the
+                // post-restore tree, so it must rebind P1 for undo to return
+                // to the original code W0 — but only when the fresh P2 tree
+                // still matches the restored target tree (positive evidence
+                // the workspace was not edited between the failed attempt and
+                // this retry); otherwise bind P2. Check against post-restore
+                // live entries.
+                let ledger_retry_entries = ledger_work.clone();
+                let undo_commit = restored_checkpoint
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.commit.clone());
+                // Partial-success disclosure (PR #1025 review P2): this index
+                // read runs AFTER `restore_checkpoint_preserving_deferred`
+                // has already rewritten the workspace. The error must keep
+                // the original recovery reference — the PreRestore id the
+                // restore just committed (it stays a live ledger entry) — and
+                // state plainly that files changed while the conversation did
+                // not, instead of returning a bare read error that reads as
+                // "nothing happened".
+                let undo_disclosure_id = restored_checkpoint
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.id.clone());
+                // A clone rides into the closure: the original `target_commit`
+                // stays alive for the binding resolvers' carry filter below
+                // (PR #1025 review 6585027595 P2).
+                let reread_target_commit = target_commit.clone();
+                let reread_join = tauri::async_runtime::spawn_blocking(move || {
+                    let live_entries = checkpoints::list_checkpoints(&ledger_retry_entries)
+                        .map_err(|error| match undo_disclosure_id.as_ref() {
+                            Some(checkpoint_id) => format!(
+                                "代码已回退（原代码保存在回滚点 {checkpoint_id}），但读取检查点索引失败: {error:#}；对话未截断。请直接重试回退以完成截断"
+                            ),
+                            None => format!("读取回滚检查点列表失败: {error:#}"),
+                        })?;
+                    let matches = match (undo_commit.as_deref(), reread_target_commit.as_deref()) {
+                        (Some(undo_commit), Some(target_commit)) => {
+                            checkpoints::checkpoint_trees_match(
+                                &ledger_retry_entries,
+                                undo_commit,
+                                target_commit,
+                            )
+                        }
+                        _ => false,
+                    };
+                    Ok::<_, String>((live_entries, matches))
+                })
+                .await
+                .map_err(|error| format!("读取回滚检查点列表任务失败: {error}"));
+                let (live_entries, workspace_matches_target) = match reread_join {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(error)) => {
+                        // Round-34 P2-5: the restore already rewrote the
+                        // workspace, so this failure must leave the retry
+                        // binding evidence — without it the retry binds its
+                        // own fresh PreRestore (the already-restored tree)
+                        // and Undo can no longer reach the original tree.
+                        let store_evidence = store_work.clone();
+                        let session_id_evidence = session_id_work.clone();
+                        persist_retry_binding_evidence(
+                            &store_evidence,
+                            &session_id_evidence,
+                            keep_turns,
+                            restored_checkpoint.as_ref(),
+                            current_revision.as_deref(),
+                        );
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let store_truncate = store_work.clone();
+                let session_id_truncate = session_id_work.clone();
+                let default_pre_restore_id = restored_checkpoint
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.id.clone());
+                let pre_restore_id = match checkpoints::resolve_retry_pre_restore_id(
+                    &prev_records,
+                    keep_turns,
+                    current_revision.as_deref(),
+                    &live_entries,
+                    default_pre_restore_id,
+                    workspace_matches_target,
+                    &ledger_work,
+                    target_commit.as_deref(),
+                ) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        // Round-34 P2-5: same binding-evidence duty as the
+                        // reread failure above — the workspace is already
+                        // restored, so the retry must be able to rebind the
+                        // original rollback target.
+                        let store_evidence = store_work.clone();
+                        let session_id_evidence = session_id_work.clone();
+                        persist_retry_binding_evidence(
+                            &store_evidence,
+                            &session_id_evidence,
+                            keep_turns,
+                            restored_checkpoint.as_ref(),
+                            current_revision.as_deref(),
+                        );
+                        return Err(match &restored_checkpoint {
+                            // Code was already restored: disclose it and the fresh
+                            // PreRestore id (mirroring the truncate-failure wording)
+                            // instead of implying nothing irreversible happened.
+                            Some(checkpoint) => format!(
+                                "代码已回退（原代码保存在回滚点 {}），但重试回退绑定失败: {error:#}。请直接重试回退以完成截断；应用内没有单独恢复代码的入口",
+                                checkpoint.id
+                            ),
+                            None => format!("重试回退回滚点绑定失败，已中止截断: {error:#}"),
+                        });
+                    }
+                };
+                // The admission lock is already held (acquired before stale
+                // reconciliation and precheck), so truncation uses the locked
+                // variant with the guard passed in — no duplicate flock inside
+                // (a second descriptor in the same process would always
+                // conflict). The guard returns to this coroutine and is held
+                // until abandoned-branch index invalidation completes (fast
+                // RMW under the per-ledger lock); slow git cleanup runs after
+                // the guard is released.
+                let (truncate_result, admission) =
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let result = store_truncate.truncate_to_user_turn_locked(
+                            &session_id_truncate,
+                            keep_turns,
+                            pre_restore_id,
+                            &admission,
+                        );
+                        (result, admission)
+                    })
+                    .await
+                    .map_err(|error| format!("截断对话任务失败: {error}"))?;
+                let outcome = truncate_result.map_err(|error| match &restored_checkpoint {
+                    // Code was rewound but the conversation was not truncated:
+                    // the backup was not written → no undo record exists, so
+                    // "undo rewind" is unavailable; the standalone restore
+                    // entry was removed. The only available self-recovery is
+                    // retrying the rewind (restore is idempotent; the retry
+                    // redoes restore and truncation); the rollback-point id is
+                    // reported truthfully only as a lead.
+                    Some(checkpoint) => format!(
+                        "代码已回退（原代码保存在回滚点 {}），但截断对话失败: {error:#}。请直接重试回退以完成截断；应用内没有单独恢复代码的入口",
+                        checkpoint.id
+                    ),
+                    None => format!("截断对话失败: {error:#}"),
+                })?;
+                // 2.5) Invalidate the truncated conversation branch's Turn
+                //    checkpoints (P0 fix: turn numbers are reused by newly
+                //    created turns; keeping an old-branch snapshot would anchor
+                //    first-wins alignment to the abandoned branch). Degraded
+                //    mode also invalidates — the conversation is already
+                //    truncated, so turn reuse is independent of whether code
+                //    was restored. The index RMW completes synchronously under
+                //    the per-ledger lock; slow git subprocesses + gc are left
+                //    to the outer scope after the broad admission flock is
+                //    released.
+                let ledger_invalidate = ledger_work.clone();
+                let invalidate_cleanup = tauri::async_runtime::spawn_blocking(move || {
+                    invalidate_abandoned_turn_checkpoints(&ledger_invalidate, keep_turns)
+                })
+                .await
+                .map_err(|error| format!("作废被截分支检查点任务失败: {error}"))?;
+                Ok((
+                    RewindToTurnResult {
+                        restored_checkpoint,
+                        rewound_turns: outcome.rewound_turns,
+                        degraded: plan.degraded,
+                        had_compaction: outcome.had_compaction,
+                    },
+                    invalidate_cleanup,
+                    admission,
+                ))
             }
-            Err(error) => {
-                eprintln!("[checkpoints] 读取回退备份记录失败（仅和解未做）: {error:#}");
-            }
+            .await
+        };
+        (inner, restore_cleanups)
+    };
+    let (result, admission) = match execution_result {
+        Ok((result, cleanup, admission)) => {
+            deferred_cleanups.extend(cleanup);
+            (Ok(result), Some(admission))
         }
-        let entries = checkpoints::list_checkpoints(&ledger_snapshot)
-            .map_err(|error| format!("读取检查点列表失败: {error:#}"))?;
-        let session = store_snapshot
-            .load(&session_id_snapshot)
-            .map_err(|error| format!("读取会话失败: {error:#}"))?;
-        Ok::<_, String>((entries, checkpoints::count_user_turns(&session.messages)))
-    })
-    .await
-    .map_err(|error| format!("回退预检任务失败: {error}"))??;
-    if keep_turns >= total_turns {
-        return Err(format!(
-            "会话当前只有 {total_turns} 轮，无法回退到第 {keep_turns} 轮末尾"
-        ));
+        Err(error) => (Err(error), None),
+    };
+    deferred_cleanups.extend(restore_cleanups);
+    if let Some(admission) = admission {
+        // The broad admission flock is released before the slow git
+        // update-ref/gc: index RMW is already serialized by the per-ledger
+        // lock, so running cleanups after release no longer drags unrelated
+        // rewinds/undos past the 180 s admission wait (on the Err branch the
+        // admission already dropped when the async block ended).
+        drop(admission);
     }
-    let plan = resolve_rewind_plan(entries, keep_turns, conversation_only)?;
-
-    // 操作级回退准入锁（limits-audit review P2，预检-落点竞态）：在预检之前
-    // 取跨进程 rewind 备份 flock，guard 持有跨 预检→恢复→截断 全程、截断返回
-    // 后释放。预检-落点窗口由此闭合——并发第二回退在预检入口被 10s 有界等待
-    // 顶回，发生在任何不可逆变更之前，「工作区已恢复却被拒 → 无绑定 Undo →
-    // 重试绑定被恢复态污染」两个形态同时消失。持有期变长使 purge 的
-    // try_lock 更易跳过，跳过留下的孤儿条目由截断/预检增长点的孤儿回收
-    // 自愈（见 sessions::rewind 的回收路径）——同一 PR 落地。
-    let admission = tauri::async_runtime::spawn_blocking(move || {
-        crate::features::sessions::lock_rewound_turns_file()
-            .map_err(|error| format!("回退准入锁获取失败，已中止回退: {error:#}"))
-    })
-    .await
-    .map_err(|error| format!("回退准入锁任务失败: {error}"))??;
-
-    // 备份准入预检（review P2，编排次序）：恢复工作区之前按截断落点的同一
-    // 口径跑全部备份准入（单条上限 + 全局预算余量）。先前「先恢复代码、
-    // 后发现超限被拒」会留下工作区已回滚、对话未动、无 Undo 条目、且重试
-    // 必然复现同一拒绝的死锁形态——预检让拒绝发生在任何不可逆变更之前。
-    // 预检-落点窗口由上方持有的准入 flock 闭合（无写方能在此期间改写
-    // sidecar），落点处的权威检查保持为纵深防御（同口径，拒绝语义一致）。
-    {
-        let store_precheck = store.inner().clone();
-        let session_id_precheck = session_id.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            store_precheck
-                .precheck_rewind_truncate(&session_id_precheck, keep_turns)
-                .map_err(|error| format!("回退备份预检失败，已中止回退: {error:#}"))
-        })
-        .await
-        .map_err(|error| format!("回退预检任务失败: {error}"))??;
-    }
-
-    // 1) 恢复代码（内部强制 PreRestore，失败则中止）；降级模式跳过本步。
-    let mut restored_checkpoint = None;
-    if let Some(checkpoint) = plan.checkpoint {
-        let ledger_restore = ledger.clone();
-        let execution_restore = execution.clone();
-        let undo = tauri::async_runtime::spawn_blocking(move || {
-            checkpoints::restore_checkpoint(&ledger_restore, &execution_restore, &checkpoint.id)
-                .map_err(|error| format!("回滚检查点失败: {error:#}"))
-        })
-        .await
-        .map_err(|error| format!("回滚检查点任务失败: {error}"))??;
-        restored_checkpoint = Some(undo);
-    }
-    // 2) 截断对话（被截段落先备份进 `_rewound_turns.json`，备份失败则中止；
-    //    记录绑定步骤 1 的 PreRestore id，供 undo 精确配对）。阻塞 IO 移出
-    //    async worker（会话 JSON 读 + sidecar 写 + 持久化）。
-    //    注：pre_restore_id 的真实接线（restored_checkpoint.id → 记录）无单元
-    //    测试锚定（State/EnginePool 无法单测构造，测试均为手工镜像编排），
-    //    改动此处时需人工核对 undo 绑定链路。
-    let store_truncate = store.inner().clone();
-    let session_id_truncate = session_id.clone();
-    let pre_restore_id = restored_checkpoint
-        .as_ref()
-        .map(|checkpoint| checkpoint.id.clone());
-    // 准入锁已持有（预检之前取得），截断走 locked 变体传入 guard——内部
-    // 不再重复取 flock（同进程第二个描述符必冲突）。guard 所有权随闭包
-    // 进出：截断返回（成功或失败）即把 guard 带回本协程释放，作废/回收
-    // 步骤不再占用跨进程写方窗口。
-    let (truncate_result, admission) = tauri::async_runtime::spawn_blocking(move || {
-        let result = store_truncate.truncate_to_user_turn_locked(
-            &session_id_truncate,
-            keep_turns,
-            pre_restore_id,
-            &admission,
-        );
-        (result, admission)
-    })
-    .await
-    .map_err(|error| format!("截断对话任务失败: {error}"))?;
-    drop(admission);
-    let outcome = truncate_result.map_err(|error| match &restored_checkpoint {
-        // 代码已回退而对话未截断：备份未写成 → undo 记录不存在，「撤销回退」
-        // 不可用；独立的 restore 入口已移除。可执行的自救只有重试回退（恢复
-        // 幂等，重试会重做恢复与截断）；回滚点 id 仅作排查线索如实给出。
-        Some(checkpoint) => format!(
-            "代码已回退（原代码保存在回滚点 {}），但截断对话失败: {error:#}。请直接重试回退以完成截断；应用内没有单独恢复代码的入口",
-            checkpoint.id
-        ),
-        None => format!("截断对话失败: {error:#}"),
-    })?;
-    // 2.5) 作废被截对话分支的 Turn checkpoint（P0 修复：turn 序号会被重新创作
-    //    复用，留着旧分支快照会让 first-wins 对齐锚到被遗弃分支）。降级模式同样
-    //    要作废——对话已截断，turn 复用问题与是否恢复代码无关。git 子进程 +
-    //    gc 是阻塞 IO，移出 async worker。
-    let ledger_invalidate = ledger.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        invalidate_abandoned_turn_checkpoints(&ledger_invalidate, keep_turns);
-    })
-    .await
-    .map_err(|error| format!("作废被截分支检查点任务失败: {error}"))?;
+    finish_deferred_checkpoint_cleanups(deferred_cleanups).await;
+    let result = result?;
     // 3) 回收 engine 实例（复用删除会话的回收路径：cancel + Shutdown + abort
     //    forwarder）；下次发送时 get_or_spawn 未命中 → lazy respawn → 用截断后
     //    的磁盘历史 SyncSession 注水（engine_pool.rs 既有链路，设计 §4.2）。
     pool.evict(&session_id).await;
     drop(reservation);
-    Ok(RewindToTurnResult {
-        restored_checkpoint,
-        rewound_turns: outcome.rewound_turns,
-        degraded: plan.degraded,
-        had_compaction: outcome.had_compaction,
-    })
+    Ok(result)
 }
 
 /// `rewind_undo_state` 的返回：可反悔所需的全部信息。
@@ -577,10 +1101,34 @@ fn resolve_rewind_undo_state(
     ledger: &std::path::Path,
     session_id: &str,
 ) -> Result<Option<RewindUndoInfo>, String> {
-    let Some(record) = store
-        .latest_rewound_turns_record(session_id)
-        .map_err(|error| format!("读取回退备份失败: {error:#}"))?
-    else {
+    resolve_rewind_undo_state_with(store, ledger, session_id, false)
+}
+
+/// [`resolve_rewind_undo_state`] for callers that already hold the rewind
+/// admission flock: uses the caller-holds-lock reader so a corrupt/oversized
+/// sidecar is surfaced (and quarantined under the held lock) instead of
+/// self-conflicting in `TryLockAndRecheck`.
+fn resolve_rewind_undo_state_under_admission(
+    store: &SessionStore,
+    ledger: &std::path::Path,
+    session_id: &str,
+) -> Result<Option<RewindUndoInfo>, String> {
+    resolve_rewind_undo_state_with(store, ledger, session_id, true)
+}
+
+fn resolve_rewind_undo_state_with(
+    store: &SessionStore,
+    ledger: &std::path::Path,
+    session_id: &str,
+    under_admission: bool,
+) -> Result<Option<RewindUndoInfo>, String> {
+    let record = if under_admission {
+        store.latest_rewound_turns_record_under_admission(session_id)
+    } else {
+        store.latest_rewound_turns_record(session_id)
+    }
+    .map_err(|error| format!("读取回退备份失败: {error:#}"))?;
+    let Some(record) = record else {
         return Ok(None);
     };
     let session = store
@@ -665,10 +1213,40 @@ pub async fn undo_last_rewind(
     store: State<'_, SessionStore>,
 ) -> Result<UndoLastRewindResult, String> {
     let (ledger, execution) = resolve_code_session_roots(&session_id, &store)?;
-    // 忙碌门与 rewind_to_turn 同款：本会话原子占位 + 同执行根跨会话拒绝。
+    // 忙碌门与 rewind_to_turn 同款：先廉价只读检查给出友好文案。
     if pool.is_turn_active(&session_id) {
         return Err("会话正在执行，请先停止当前任务再反悔".to_string());
     }
+
+    // Operation-level rewind admission lock (same order as forward rewind,
+    // 180 s admission wait budget): acquired BEFORE reserving the turn or
+    // flagging the execution root, so a waiter parked on the flock holds no
+    // reservation/root rewind flag. It is acquired BEFORE the undoability
+    // precheck and any workspace/conversation change; the guard is held across
+    // precheck → restore code → restore conversation. The old order was
+    // "restore code first, then let restore_rewound_turns internally take
+    // scheduled_mutation → backup lock → flock": the sidecar flock is global,
+    // so an overlapping writer from a different execution root (a CLI
+    // rewinding another session is a real contender the command's
+    // execution-root mutex cannot see) could make the conversation restore
+    // fail after the short bounded wait — code undone, conversation not
+    // undone, while the wait also held the scheduled_mutation that forward
+    // rewind needs. With the admission lock first: admission failure
+    // (including timeout) happens before any irreversible change and no
+    // in-process lock is held during the wait; the hold shape matches forward
+    // rewind's "admission → restore → truncate", with no lock-order inversion
+    // in either direction. The longer hold makes purge's try_lock skip more
+    // often (orphan entries self-heal through growth-point collection) — the
+    // same disclosure as rewind_to_turn.
+    let admission = tauri::async_runtime::spawn_blocking(move || {
+        crate::features::sessions::lock_rewind_admission()
+            .map_err(|error| format!("回退准入锁获取失败，已中止反悔: {error:#}"))
+    })
+    .await
+    .map_err(|error| format!("反悔准入锁任务失败: {error}"))??;
+
+    // 本会话原子占位 + 同执行根跨会话拒绝（admission 之后；任何早期错误经
+    // RAII 释放）。
     let reservation = pool
         .reserve_turn(&session_id)
         .map_err(|error| format!("预约会话 turn 失败（会话忙碌？）: {error:#}"))?;
@@ -683,34 +1261,16 @@ pub async fn undo_last_rewind(
     )
     .await?;
 
-    // 操作级回退准入锁（limits-audit review P2，与 forward rewind 同序）：
-    // 在可反悔预检与任何工作区/对话变更**之前**取跨进程 rewind 备份 flock，
-    // guard 持有跨 预检→恢复代码→恢复对话 全程。旧序是「先恢复代码、后由
-    // restore_rewound_turns 在内部取 scheduled_mutation → 备份锁 → flock」：
-    // sidecar flock 是全局锁，不同执行根的重叠写方（CLI 回退另一会话即现实
-    // 竞争者，本命令的执行根互斥管不到它）可让对话恢复在 10s 有界等待后
-    // 失败——代码已反悔、对话未反悔，且等待期间还持有 forward rewind 需要
-    // 的 scheduled_mutation。先取准入锁后：准入失败（含超时）发生在任何
-    // 不可逆变更之前，等待期间不再持有任何进程内锁；持有期形状与 forward
-    // rewind 的「准入 → 恢复 → 截断」一致，两个方向无锁序倒置。持有期变长
-    // 使 purge 的 try_lock 更易跳过（孤儿条目，由增长点回收自愈）——与
-    // rewind_to_turn 的披露同一口径。
-    let admission = tauri::async_runtime::spawn_blocking(move || {
-        crate::features::sessions::lock_rewound_turns_file()
-            .map_err(|error| format!("回退准入锁获取失败，已中止反悔: {error:#}"))
-    })
-    .await
-    .map_err(|error| format!("反悔准入锁任务失败: {error}"))??;
-
     // 预检先于 restore：可反悔条件全部满足才动代码，把「代码已反悔、对话未
     // 反悔」的窗口压到最小（restore_rewound_turns_locked 落盘前还会在
     // mutation 锁内复核 turn 数 + revision 双条件）。预检在准入锁持有期内
-    // 运行：无写方能在预检与恢复之间改写 sidecar 的最新记录。
+    // 运行：无写方能在预检与恢复之间改写 sidecar 的最新记录。准入已持有，
+    // 读取走 caller-holds-lock 变体（损坏/超大 sidecar 如实暴露并在持锁下隔离）。
     let store_probe = store.inner().clone();
     let ledger_probe = ledger.clone();
     let session_id_probe = session_id.clone();
     let undo_info = tauri::async_runtime::spawn_blocking(move || {
-        resolve_rewind_undo_state(&store_probe, &ledger_probe, &session_id_probe)
+        resolve_rewind_undo_state_under_admission(&store_probe, &ledger_probe, &session_id_probe)
     })
     .await
     .map_err(|error| format!("反悔预检任务失败: {error}"))??
@@ -720,15 +1280,24 @@ pub async fn undo_last_rewind(
     //    本步——degraded 语义承诺绝不动代码）。对称语义：restore 内部会再打
     //    一次 PreRestore（内容为回退后的状态），「反悔的反悔」仍可恢复；该新
     //    回滚点不影响本 undo 的目标选择（绑定 id 已在 undo_info 里，重试不漂移）。
+    //    Slow eviction ref/sweep/gc cleanup is returned deferred and finished
+    //    after the admission guard drops (also on later errors).
+    let mut deferred_cleanups = Vec::new();
     if let Some(checkpoint_id) = undo_info.checkpoint_id.clone() {
         let ledger_restore = ledger.clone();
         let execution_restore = execution.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            checkpoints::restore_checkpoint(&ledger_restore, &execution_restore, &checkpoint_id)
-                .map_err(|error| format!("恢复回滚点失败: {error:#}"))
+        let (_, cleanup) = tauri::async_runtime::spawn_blocking(move || {
+            checkpoints::restore_checkpoint_preserving_deferred(
+                &ledger_restore,
+                &execution_restore,
+                &checkpoint_id,
+                &[],
+            )
+            .map_err(|error| format!("恢复回滚点失败: {error:#}"))
         })
         .await
         .map_err(|error| format!("恢复回滚点任务失败: {error}"))??;
+        deferred_cleanups.extend(cleanup);
     }
     // 2) 恢复对话：被截消息追加回 transcript 尾部并删 sidecar 记录（阻塞 IO
     //    移出 async worker）。此步失败 = 代码已反悔而对话未反悔——如实报错
@@ -739,13 +1308,28 @@ pub async fn undo_last_rewind(
     //    进出：恢复返回（成功或失败）即把 guard 带回本协程释放。
     let store_restore = store.inner().clone();
     let session_id_restore = session_id.clone();
-    let (restore_result, admission) = tauri::async_runtime::spawn_blocking(move || {
+    let transcript_join = tauri::async_runtime::spawn_blocking(move || {
         let result = store_restore.restore_rewound_turns_locked(&session_id_restore, &admission);
         (result, admission)
     })
-    .await
-    .map_err(|error| format!("恢复对话任务失败: {error}"))?;
+    .await;
+    let (restore_result, admission, join_error) = match transcript_join {
+        Ok((result, guard)) => (Some(result), Some(guard), None),
+        Err(error) => (None, None, Some(format!("恢复对话任务失败: {error}"))),
+    };
     drop(admission);
+    finish_deferred_checkpoint_cleanups(deferred_cleanups).await;
+    if let Some(error) = join_error {
+        return Err(error);
+    }
+    let Some(restore_result) = restore_result else {
+        // Unreachable: join failure already early-returned above with the
+        // guard still owned by the failed task, so `restore_result` can only
+        // be None together with `join_error`. Defensively fail closed instead
+        // of panicking (clippy::expect_used is a warn that the production
+        // leg's -D warnings hard gate would fail on).
+        return Err("恢复对话任务失败: join 结果缺失".to_string());
+    };
     let restored_messages = restore_result.map_err(|error| {
         // 区分可重试与条件已破（评审 M7）：revision/turn 数不匹配（「不可反悔」）
         // 时重试必然再败，如实告知记录仍在、需人工处理，不把用户引向无效重试；
@@ -801,8 +1385,9 @@ mod tests {
         }
     }
 
-    /// 「回退到第 N 轮」= 定位 turn N+1 的 Turn 快照；同 turn 取先创建者，
-    /// PreRestore 快照即使 turn 对得上也不得命中。
+    /// "Rewind to turn N" locates turn N+1's Turn snapshot (exactly one per
+    /// turn number); a PreRestore snapshot must not match even when its turn
+    /// lines up.
     #[test]
     fn rewind_plan_locates_first_created_turn_checkpoint() {
         let entries = vec![
@@ -810,9 +1395,8 @@ mod tests {
             // 防御：PreRestore 不带 turn（实际数据 turn=None），即便带也不得命中。
             meta("c9-9", Some(2), CheckpointKind::PreRestore),
             meta("c2-2", Some(2), CheckpointKind::Turn),
-            meta("c3-3", Some(2), CheckpointKind::Turn),
         ];
-        // 回退到第 1 轮 = 恢复 turn 2 快照，取同 turn 先创建的 c2-2。
+        // Rewinding to turn 1 restores the turn 2 snapshot.
         let plan = resolve_rewind_plan(entries, 1, false).expect("plan");
         assert!(!plan.degraded);
         assert_eq!(plan.checkpoint.expect("checkpoint").id, "c2-2");
@@ -828,6 +1412,48 @@ mod tests {
         )
         .expect("plan");
         assert_eq!(plan.checkpoint.expect("checkpoint").id, "c1-1");
+    }
+
+    /// PR #1025 review P2: two Turn snapshots with the same turn number mean
+    /// an interrupted historical invalidation (in a healthy ledger
+    /// invalidation removes the entry, so at most one per number; two
+    /// same-number entries mean the truncation was committed but cleanup was
+    /// interrupted, and the reconciliation evidence cannot distinguish
+    /// "never truncated" — e.g. the new first turn has the same content as
+    /// the old one). first-wins would then select the old abandoned-branch
+    /// snapshot and restore a workspace unrelated to the current branch, so a
+    /// restore ambiguity must be refused; conversation-only never touches
+    /// code, is not a restore ambiguity, and degrades as usual.
+    #[test]
+    fn rewind_plan_refuses_an_ambiguous_duplicate_turn_entry() {
+        let entries = || {
+            vec![
+                meta("c-old-1", Some(1), CheckpointKind::Turn),
+                meta("c-new-1", Some(1), CheckpointKind::Turn),
+            ]
+        };
+        let error = resolve_rewind_plan(entries(), 0, false).expect_err("must refuse");
+        assert!(
+            error.contains("多个候选快照"),
+            "错误需说明同号候选歧义: {error}"
+        );
+
+        // conversation_only never restores code: the duplicate stays harmless.
+        let plan = resolve_rewind_plan(entries(), 0, true).expect("degraded plan");
+        assert!(plan.degraded);
+        assert!(plan.checkpoint.is_none());
+
+        // Adjacent old/new same-number entries are refused the same way
+        // (append order does not change the outcome).
+        let reversed = vec![
+            meta("c-new-1", Some(1), CheckpointKind::Turn),
+            meta("c-old-1", Some(1), CheckpointKind::Turn),
+        ];
+        let error = resolve_rewind_plan(reversed, 0, false).expect_err("must refuse");
+        assert!(
+            error.contains("多个候选快照"),
+            "错误需说明同号候选歧义: {error}"
+        );
     }
 
     /// 目标 turn 快照不存在：conversation_only=true 降级为仅对话回退并标记
@@ -855,6 +1481,39 @@ mod tests {
         let plan = resolve_rewind_plan(entries, 1, true).expect("degraded plan");
         assert!(plan.degraded);
         assert!(plan.checkpoint.is_none());
+    }
+
+    /// Round-34 P1-1: the freshness gate must compare the confirmed preview
+    /// against the PRE-reservation root generation. The rewind's own turn
+    /// reservation advances the root generation (reserve_turn's bump), so
+    /// the former post-reservation re-read handed the gate the rewind's OWN
+    /// bumped value and made every quiet previewed rewind reject itself —
+    /// including the fresh-root zero case — with the rejection repeating on
+    /// every refresh. Scenarios pinned here: quiet success (the preview
+    /// matches the pre-reservation capture, including generation zero);
+    /// intervening same-root work (any post-preview reservation — even a
+    /// turn that already finished — mismatches and must refuse); successful
+    /// reconfirmation (a refreshed preview taken at the advanced generation
+    /// matches the next rewind's capture); and no credential (`None` —
+    /// older callers, conversation-only, unresolvable root) stays fresh.
+    #[test]
+    fn rewind_preview_freshness_excludes_the_rewind_own_reservation() {
+        // Quiet success on a fresh root: the preview read 0 before any
+        // reservation ever touched the root; the rewind's own bump to 1 must
+        // not participate in the comparison.
+        assert!(rewind_preview_is_fresh(Some(0), 0));
+        // Quiet success after prior activity: preview read 5, no peer since.
+        assert!(rewind_preview_is_fresh(Some(5), 5));
+        // Intervening work: a peer reserved after the preview (root advanced
+        // 5 → 6), even if that turn already finished — refuse.
+        assert!(!rewind_preview_is_fresh(Some(5), 6));
+        // Same shape at the zero boundary: preview 0, peer bumped to 1.
+        assert!(!rewind_preview_is_fresh(Some(0), 1));
+        // Successful reconfirmation: the refreshed preview reads the
+        // advanced generation and the next rewind's capture matches it.
+        assert!(rewind_preview_is_fresh(Some(6), 6));
+        // No credential: the check is skipped entirely.
+        assert!(rewind_preview_is_fresh(None, 7));
     }
 
     fn isolated_store(label: &str) -> (SessionStore, std::sync::MutexGuard<'static, ()>) {
@@ -1100,7 +1759,9 @@ mod tests {
             .expect("c3");
 
         // 回退到第 1 轮（编排层在 restore + 截断成功后调用的正是本函数）。
-        invalidate_abandoned_turn_checkpoints(&ledger, 1);
+        if let Some(cleanup) = invalidate_abandoned_turn_checkpoints(&ledger, 1) {
+            cleanup.finish();
+        }
         let listed = checkpoints::list_checkpoints(&ledger).expect("list");
         assert!(
             listed
@@ -1549,12 +2210,15 @@ mod tests {
         let start = source
             .find("pub async fn rewind_to_turn")
             .expect("rewind_to_turn must exist");
-        let region = &source[start..];
+        let end = source[start..]
+            .find("pub struct RewindUndoInfo")
+            .expect("rewind_to_turn body end marker");
+        let region = &source[start..start + end];
         let precheck = region
-            .find("precheck_rewind_truncate(&session_id_precheck, keep_turns")
+            .find("precheck_rewind_truncate_locked(")
             .expect("the backup admission precheck must stay wired in rewind_to_turn");
         let restore = region
-            .find("checkpoints::restore_checkpoint")
+            .find("checkpoints::restore_checkpoint_preserving_deferred(")
             .expect("the restore step must stay present");
         assert!(
             precheck < restore,
@@ -1563,15 +2227,16 @@ mod tests {
     }
     /// limits-audit review P2: the precheck-then-refused race is closed by
     /// holding the cross-process rewind flock as an operation-level admission
-    /// token — acquired BEFORE the precheck, passed into the locked truncate
-    /// variant, and released only after the truncate returns. Moving the
-    /// acquisition after the precheck (or dropping the guard before the
-    /// truncate) re-opens the window where a concurrent writer consumes the
-    /// budget between projection and landing, restoring the
-    /// restored-then-refused deadlock and the retry's polluted PreRestore
-    /// binding. Same source-scan shape as the precheck pin above; the region
-    /// is the `rewind_to_turn` production body, so test code cannot satisfy
-    /// it.
+    /// token — acquired BEFORE the turn reservation, root rewind flag, stale
+    /// reconciliation and precheck, passed into the locked truncate variant,
+    /// and released only after the truncate returns. Moving the acquisition
+    /// after the precheck (or dropping the guard before the truncate) re-opens
+    /// the window where a concurrent writer consumes the budget between
+    /// projection and landing, restoring the restored-then-refused deadlock and
+    /// the retry's polluted PreRestore binding; acquiring it after the
+    /// reservation/root flag keeps sends blocked on an unrelated slow rewind.
+    /// Same source-scan shape as the precheck pin above; the region is the
+    /// `rewind_to_turn` production body, so test code cannot satisfy it.
     #[test]
     fn rewind_admission_lock_spans_precheck_through_truncate() {
         let source = include_str!("checkpoints.rs");
@@ -1583,28 +2248,347 @@ mod tests {
             .expect("the region end marker must exist");
         let region = &source[start..start + end];
         let flock = region
-            .find("crate::features::sessions::lock_rewound_turns_file()")
+            .find("crate::features::sessions::lock_rewind_admission(")
             .expect("rewind_to_turn must take the operation-level admission flock itself");
+        let reserve = region
+            .find("reserve_turn_without_root_gate(&session_id)")
+            .expect("the turn slot reservation must stay wired (P1-1: the root gate moved into establish_execution_root_rewind)");
+        let root_rewind = region
+            .find("establish_execution_root_rewind(&execution)")
+            .expect("the execution-root rewind flag must stay wired");
+        let reconcile = region
+            .find("rewound_turns_records_under_admission(&session_id_snapshot)")
+            .expect("stale turn snapshot reconciliation must use the locked reader");
+        let reconcile_call = region
+            .find("reconcile_stale_turn_checkpoints_deferred(")
+            .expect("the shared stale-turn reconciler must stay wired");
         let precheck = region
-            .find("precheck_rewind_truncate(&session_id_precheck, keep_turns")
+            .find("precheck_rewind_truncate_locked(")
             .expect("the backup admission precheck must stay wired");
+        let preserve = region
+            .find("matching_retry_pre_restore_id(")
+            .expect("the pre-restore retry binding decision must stay wired");
+        let restore = region
+            .find("checkpoints::restore_checkpoint_preserving_deferred(")
+            .expect("the restore step must stay present");
+        let workspace_match = region
+            .find("checkpoint_trees_match(")
+            .expect("the post-restore workspace tree match evidence must stay wired");
+        let resolver = region
+            .find("resolve_retry_pre_restore_id(")
+            .expect("the retry pre-restore resolver must stay wired");
         let truncate = region
             .find("truncate_to_user_turn_locked(")
             .expect("the truncate must go through the locked variant that receives the held guard");
-        let guard_arg = region
-            .find("&admission,")
-            .expect("the locked truncate must receive the held admission guard");
+        let guard_arg = {
+            let tail = &region[truncate..];
+            truncate
+                + tail
+                    .find("&admission,")
+                    .expect("the locked truncate must receive the held admission guard")
+        };
+        let invalidate = region
+            .find("invalidate_abandoned_turn_checkpoints(&ledger_invalidate, keep_turns)")
+            .expect("abandoned-branch invalidation must stay wired");
         let drop_guard = region
             .find("drop(admission);")
             .expect("the admission guard must be released at a deterministic point");
+        let finish = region
+            .find("finish_deferred_checkpoint_cleanups(deferred_cleanups)")
+            .expect("slow checkpoint ref cleanup must finish outside the admission guard");
         assert!(
-            flock < precheck,
-            "the admission flock must be acquired BEFORE the precheck (the whole point: the concurrent second rewind is refused before any irreversible change)"
+            flock < reserve
+                && reserve < root_rewind
+                && root_rewind < reconcile
+                && reconcile < reconcile_call
+                && reconcile_call < precheck
+                && precheck < preserve
+                && preserve < restore
+                && restore < workspace_match
+                && workspace_match < resolver
+                && resolver < truncate,
+            "admission must be acquired BEFORE reservation/root flag, stale reconciliation, precheck, retry binding, restore, and truncate (no workspace/transcript mutation may precede admission)"
         );
         assert!(
-            guard_arg < drop_guard && truncate < drop_guard,
-            "the admission guard must be released only AFTER the truncate landing (release earlier re-opens the precheck-truncate window)"
+            guard_arg < drop_guard && truncate < invalidate && invalidate < drop_guard,
+            "the admission guard must cover the locked truncate AND the abandoned-branch index invalidation, released only after both"
         );
+        assert!(
+            drop_guard < finish,
+            "slow git ref/gc cleanup must run AFTER the broad admission guard is released (holding it across 120s git subprocesses parks admission waiters)"
+        );
+        assert!(
+            region.contains("但重试回退绑定失败"),
+            "a post-restore retry-binding failure must disclose that the code was already restored (mirroring the truncate-failure wording)"
+        );
+        assert!(
+            region.contains("&preserve_refs"),
+            "the pre-restore P1 must be passed into the deferred restore's preserve set"
+        );
+        assert!(
+            region.contains("&session.messages"),
+            "stale reconciliation must receive the current messages (kept-prefix evidence)"
+        );
+        assert!(
+            region.contains("workspace_matches_target"),
+            "the retry resolver must receive the post-restore workspace tree-match evidence"
+        );
+        assert!(
+            !region.contains("checkpoints::restore_checkpoint("),
+            "rewind must use the deferred restore variant (synchronous eviction cleanup must not run inside admission)"
+        );
+        assert_eq!(
+            region.matches("lock_rewind_admission(").count(),
+            1,
+            "rewind_to_turn must acquire the admission flock exactly once"
+        );
+        assert!(
+            !region.contains("lock_rewound_turns_file("),
+            "rewind_to_turn must use the 180s operation admission lock, not the 10s sidecar RMW lock"
+        );
+        // Round-34 P1-1: the freshness gate must compare the confirmed
+        // preview against the PRE-reservation generation captured inside
+        // establish_execution_root_rewind's critical section — the rewind's
+        // own reservation advances the root generation, so re-reading the
+        // generation AFTER that reservation (the pre-fix shape) made every
+        // quiet previewed rewind reject itself. The freshness decision must
+        // go through the shared pure helper, and the region must not
+        // re-read the generation after the reservation at all.
+        let freshness = region
+            .find("rewind_preview_is_fresh(")
+            .expect("the preview-freshness gate must stay wired");
+        assert!(
+            root_rewind < freshness,
+            "the freshness gate must run after establishment captured the pre-reservation base"
+        );
+        assert!(
+            !region.contains("execution_root_generation(&execution)"),
+            "rewind_to_turn must not re-read the root generation after its own reservation (P1-1: it must use the pre-reservation capture from establish_execution_root_rewind)"
+        );
+        // Round-34 P2-5: BOTH post-restore failure arms (the index reread and
+        // the retry-binding resolution) must persist the retry binding
+        // evidence. Without it, an attempt that restored the workspace and
+        // then failed there left no sidecar record — the restore's PreRestore
+        // (a snapshot of the ORIGINAL tree) stayed live but unbound, and the
+        // retry bound its own fresh PreRestore (the ALREADY-RESTORED tree),
+        // making Undo restore the rewound tree instead of the original.
+        assert_eq!(
+            region.matches("persist_retry_binding_evidence(").count(),
+            2,
+            "both post-restore failure arms must persist the retry binding evidence (P2-5)"
+        );
+        let evidence_first = region
+            .find("persist_retry_binding_evidence(")
+            .expect("the evidence persistence must be present");
+        assert!(
+            restore < evidence_first,
+            "the evidence persistence must sit in the post-restore failure path"
+        );
+        // The helper itself must route through the store's pending-binding
+        // writer (checked at file scope: the helper lives outside the
+        // rewind_to_turn region).
+        let helper_start = source
+            .find("fn persist_retry_binding_evidence(")
+            .expect("the shared evidence helper must exist");
+        let helper_region = &source[helper_start..helper_start + 1200];
+        assert!(
+            helper_region.contains("record_pending_rewind_binding("),
+            "the evidence must go through the store's pending-binding writer"
+        );
+    }
+
+    /// PR #1025 review 6585027595 P1 (preview identity): the confirmed
+    /// checkpoint can differ from the previewed one. The frontend previews
+    /// the FIRST same-turn snapshot (checkpoints.js first-wins over the
+    /// ascending list) while the rewind's stale reconciliation runs BEFORE
+    /// the plan resolution and can invalidate exactly that snapshot — leaving
+    /// the later one to `resolve_rewind_plan` with an UNCHANGED root
+    /// generation, so the generation credential alone passes while the
+    /// restore applies a snapshot the user never saw (notes.md differing
+    /// between the two snapshots is silently reverted). The confirm
+    /// credential must carry the previewed CHECKPOINT ID as well, and the
+    /// orchestrator must refuse when the resolved restore target differs.
+    #[test]
+    fn rewind_confirm_requires_the_previewed_checkpoint_identity() {
+        let source = include_str!("checkpoints.rs").replace("\r\n", "\n");
+        let start = source
+            .find("pub async fn rewind_to_turn")
+            .expect("rewind_to_turn must exist");
+        let end = source[start..]
+            .find("pub struct RewindUndoInfo")
+            .expect("the region end marker must exist");
+        let region = &source[start..start + end];
+        let resolve = region
+            .find("let plan = resolve_rewind_plan(")
+            .expect("the plan resolution must stay wired");
+        let identity = region.find("confirmed_preview_matches_plan(").expect(
+            "the preview-identity gate must be wired into rewind_to_turn: the confirm \
+                 credential must name the checkpoint the user actually previewed",
+        );
+        let restore = region
+            .find("checkpoints::restore_checkpoint_preserving_deferred(")
+            .expect("the restore step must stay present");
+        assert!(
+            resolve < identity && identity < restore,
+            "the preview-identity gate must run after the plan resolves and \
+             BEFORE any code is restored"
+        );
+        // The pure core must fail closed when no id was previewed (an older
+        // caller or a missing credential must not skip the identity check
+        // the way a missing generation once skipped the freshness gate).
+        let helper = source
+            .find("fn confirmed_preview_matches_plan(")
+            .expect("the pure preview-identity core must exist");
+        let helper_region = &source[helper..helper + 1600];
+        assert!(
+            helper_region.contains("preview_checkpoint_id") && helper_region.contains("None"),
+            "the identity core must fail closed on an absent previewed id"
+        );
+    }
+
+    /// PR #1025 review 6585027595 P2 (preview sampling order): checkpoint_diff
+    /// used to check idleness BEFORE reading the generation. A peer turn
+    /// reserving in that gap incremented the generation, wrote files after
+    /// the diff was taken and finished before the user confirmed — the rewind
+    /// then saw an idle root and the SAME generation on both sides, so the
+    /// preview was treated as fresh although it never reflected the peer's
+    /// writes. The generation must be sampled BEFORE the activity checks and
+    /// re-sampled after the blocking diff: a stable bracketing interval
+    /// proves no same-root reservation occurred anywhere between the sample
+    /// and the diff. (A peer starting AFTER the sample is the separate
+    /// rewind-time generation comparison — rewind_preview_is_fresh — and is
+    /// deliberately not covered here.)
+    #[test]
+    fn checkpoint_diff_samples_the_generation_before_the_activity_checks() {
+        let source = include_str!("checkpoints.rs").replace("\r\n", "\n");
+        let start = source
+            .find("pub async fn checkpoint_diff")
+            .expect("checkpoint_diff must exist");
+        let end = source[start..]
+            .find("#[derive(Debug, Clone, Serialize)]")
+            .expect("the region end marker must exist");
+        let region = &source[start..start + end];
+        let sample = region
+            .find("execution_root_generation(&execution)")
+            .expect("the preview's generation must be sampled");
+        let busy = region
+            .find("pool.is_turn_active(&session_id)")
+            .expect("the same-session soft busy gate must stay wired");
+        let peer = region
+            .find("reject_if_peer_busy(")
+            .expect("the cross-session soft busy gate must stay wired");
+        assert!(
+            sample < busy && sample < peer,
+            "the generation must be sampled BEFORE the activity checks: a peer \
+             reserving between the checks and the sample used to escape the \
+             preview's freshness credential entirely (P2)"
+        );
+        assert_eq!(
+            region
+                .matches("execution_root_generation(&execution")
+                .count(),
+            2,
+            "the preview interval must be bracketed by two samples: a second \
+             read after the blocking diff proves no same-root reservation \
+             happened while the diff ran"
+        );
+        let stability = region
+            .find("preview_interval_is_stable(")
+            .expect("the stable preview interval must be validated through the pure core");
+        assert!(
+            peer < stability,
+            "the stability check must run after the activity checks (it \
+             covers the whole sampling interval)"
+        );
+    }
+
+    /// PR #1025 review 6585027595 P2 (repeat post-restore failures): each
+    /// failed retry appends another pending binding record whose fresh
+    /// PreRestore snapshots the ALREADY-RESTORED tree. The rewind
+    /// orchestrator must feed the ledger and the rewind TARGET commit into
+    /// every binding resolver so records binding that tree are skipped and
+    /// the ORIGINAL binding is carried; the file-local newest-match copy of
+    /// the early-refusal lookup must be gone (it would answer P2 and refuse
+    /// the carried chain).
+    #[test]
+    fn rewind_binding_resolvers_receive_the_target_tree_evidence() {
+        let source = include_str!("checkpoints.rs").replace("\r\n", "\n");
+        let start = source
+            .find("pub async fn rewind_to_turn")
+            .expect("rewind_to_turn must exist");
+        let end = source[start..]
+            .find("pub struct RewindUndoInfo")
+            .expect("the region end marker must exist");
+        let region = &source[start..start + end];
+        let window_after = |needle: &str| -> String {
+            let at = region
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} must stay wired"));
+            region[at..at + 420].to_string()
+        };
+        for needle in [
+            "checkpoints::matching_retry_pre_restore_id(",
+            "checkpoints::matching_prior_retry_bound_id(",
+            "checkpoints::resolve_retry_pre_restore_id(",
+        ] {
+            let arguments = window_after(needle);
+            assert!(
+                arguments.contains("&ledger_work") && arguments.contains("target_commit"),
+                "{needle} must receive the ledger root and the rewind target \
+                 commit: without them a repeated failure's record binding the \
+                 already-restored tree shadows the original binding (P2)"
+            );
+        }
+        // The needle is split so this assertion's own source text does not
+        // contain the literal it searches for (include_str! reads the whole
+        // file, tests included).
+        let local_fn_needle = concat!("fn matching_prior_retry_bound_id", "(");
+        assert!(
+            !source.contains(local_fn_needle),
+            "the file-local newest-match lookup must be gone: it cannot skip \
+             records binding the already-restored tree, so the early-refusal \
+             check would answer the repeated failure's id and refuse the \
+             carried original (P2)"
+        );
+    }
+
+    /// Pure cores of the two preview gates (PR #1025 review 6585027595): the
+    /// stable-interval check and the preview-identity check, both fail-closed.
+    #[test]
+    fn preview_gate_pure_cores_fail_closed() {
+        assert!(preview_interval_is_stable(7, 7));
+        assert!(!preview_interval_is_stable(7, 8));
+        assert!(!preview_interval_is_stable(0, 0 + 1));
+
+        let plan_checkpoint = RewindPlan {
+            checkpoint: Some(checkpoints::CheckpointMeta {
+                id: "c12-42".to_string(),
+                turn: Some(2),
+                kind: checkpoints::CheckpointKind::Turn,
+                label: String::new(),
+                commit: "abc123".to_string(),
+                created_at: 42,
+            }),
+            degraded: false,
+        };
+        assert!(confirmed_preview_matches_plan(Some("c12-42"), &plan_checkpoint).is_ok());
+        let missing_id_error = confirmed_preview_matches_plan(None, &plan_checkpoint).expect_err(
+            "an absent previewed id must fail closed for a code-restoring rewind (a missing \
+                 credential must not skip the identity check)",
+        );
+        assert!(missing_id_error.contains("c12-42"));
+        let mismatch_error = confirmed_preview_matches_plan(Some("c12-7"), &plan_checkpoint)
+            .expect_err("a different checkpoint id must refuse");
+        assert!(mismatch_error.contains("c12-7") && mismatch_error.contains("c12-42"));
+
+        // Conversation-only and degraded rewinds restore no code: nothing to
+        // compare, no refusal even without an id.
+        let plan_conversation_only = RewindPlan {
+            checkpoint: None,
+            degraded: true,
+        };
+        assert!(confirmed_preview_matches_plan(None, &plan_conversation_only).is_ok());
+        assert!(confirmed_preview_matches_plan(Some("c12-42"), &plan_conversation_only).is_ok());
     }
     /// limits-audit review P2 (undo direction): the undo orchestrator used to
     /// restore the working tree FIRST and only then enter
@@ -1615,9 +2599,11 @@ mod tests {
     /// was already restored, then fail there — tree restored, transcript not,
     /// while also pinning the mutation lock forward rewind needs. The pin
     /// holds the fixed order in the `undo_last_rewind` production region:
-    /// admission flock → undoability precheck → code restore → locked
-    /// transcript restore, guard released only after that restore returns,
-    /// and the self-locking public restore variant must stay gone.
+    /// admission flock → turn reservation → root rewind flag → undoability
+    /// precheck (locked reader) → deferred code restore → locked transcript
+    /// restore, guard released only after that restore returns, deferred
+    /// cleanup finished after the guard drops, and the self-locking public
+    /// restore variant must stay gone.
     #[test]
     fn undo_admission_lock_spans_the_precheck_through_both_restores() {
         let source = include_str!("checkpoints.rs");
@@ -1629,34 +2615,151 @@ mod tests {
             .expect("the region end marker must exist");
         let region = &source[start..start + end];
         let flock = region
-            .find("crate::features::sessions::lock_rewound_turns_file()")
+            .find("crate::features::sessions::lock_rewind_admission(")
             .expect("undo_last_rewind must take the operation-level admission flock itself");
+        let reserve = region
+            .find("reserve_turn(&session_id)")
+            .expect("the turn reservation must stay wired");
+        let root_rewind = region
+            .find("begin_execution_root_rewind(&execution)")
+            .expect("the execution-root rewind flag must stay wired");
         let precheck = region
-            .find("resolve_rewind_undo_state(&store_probe")
-            .expect("the undoability precheck must stay wired");
+            .find("resolve_rewind_undo_state_under_admission(&store_probe")
+            .expect("the undoability precheck must use the locked reader while admission is held");
         let code_restore = region
-            .find("checkpoints::restore_checkpoint")
+            .find("checkpoints::restore_checkpoint_preserving_deferred(")
             .expect("the working-tree restore step must stay present");
         let transcript_restore = region
             .find("restore_rewound_turns_locked(")
             .expect("the transcript restore must go through the locked variant that receives the held guard");
-        let guard_arg = region
-            .find("&admission)")
-            .expect("the locked restore must receive the held admission guard");
+        let guard_arg = {
+            let tail = &region[transcript_restore..];
+            transcript_restore
+                + tail
+                    .find("&admission)")
+                    .expect("the locked restore must receive the held admission guard")
+        };
         let drop_guard = region
             .find("drop(admission);")
             .expect("the admission guard must be released at a deterministic point");
+        let finish = region
+            .find("finish_deferred_checkpoint_cleanups(deferred_cleanups)")
+            .expect("slow checkpoint ref cleanup must finish outside the admission guard");
         assert!(
-            flock < precheck && precheck < code_restore && code_restore < transcript_restore,
-            "admission must precede the precheck, and no workspace or transcript mutation may precede admission (fail closed with the tree untouched)"
+            flock < reserve
+                && reserve < root_rewind
+                && root_rewind < precheck
+                && precheck < code_restore
+                && code_restore < transcript_restore,
+            "admission must precede reservation/root flag, precheck, and both restores (no workspace or transcript mutation may precede admission; fail closed with the tree untouched)"
         );
         assert!(
-            guard_arg < drop_guard && transcript_restore < drop_guard,
-            "the admission guard must be released only AFTER the transcript restore returns"
+            guard_arg < drop_guard && transcript_restore < drop_guard && drop_guard < finish,
+            "the admission guard must be released only AFTER the transcript restore returns, and deferred cleanup must finish after release"
         );
         assert!(
             !region.contains("restore_rewound_turns("),
             "undo must not call the self-locking public restore (it would re-acquire the held flock = self-timeout)"
+        );
+        assert!(
+            !region.contains("checkpoints::restore_checkpoint("),
+            "undo must use the deferred restore variant (eviction cleanup must not run inside admission)"
+        );
+        assert_eq!(
+            region.matches("lock_rewind_admission(").count(),
+            1,
+            "undo_last_rewind must acquire the admission flock exactly once"
+        );
+        assert!(
+            !region.contains("lock_rewound_turns_file("),
+            "undo_last_rewind must use the 180s operation admission lock, not the 10s sidecar RMW lock"
+        );
+    }
+
+    /// Newest matching prior retry record's bound id is selected, skipping
+    /// records for other keep counts/revisions and unbound (degraded) records.
+    /// The lookup lives in the shared feature layer now (it carries the
+    /// target-tree skip there); the carry filter is inert here (no target
+    /// commit passed), so this pins the desktop wiring's matching semantics.
+    #[test]
+    fn prior_retry_bound_id_matches_keep_turns_and_original_revision() {
+        let record = |kept_turns: u32, original_revision: &str, bound: Option<&str>| {
+            crate::features::sessions::RewoundTurnsRecord {
+                rewound_at: "2026-08-21T10:00:00Z".into(),
+                original_revision: original_revision.into(),
+                kept_turns,
+                pre_restore_checkpoint_id: bound.map(str::to_string),
+                truncated_revision: String::new(),
+                removed_messages: Vec::new(),
+                kept_message_count: 2,
+            }
+        };
+        let records = vec![
+            record(1, "rev-1", Some("p1-old")),
+            record(2, "rev-2", Some("p2-other")),
+            record(1, "rev-1", None),
+            record(1, "rev-1", Some("p1-new")),
+        ];
+        let unused_ledger = std::path::Path::new("/unused-by-inert-target-filter");
+        assert_eq!(
+            checkpoints::matching_prior_retry_bound_id(
+                &records,
+                1,
+                Some("rev-1"),
+                &[],
+                unused_ledger,
+                None,
+            ),
+            Some("p1-new")
+        );
+        assert_eq!(
+            checkpoints::matching_prior_retry_bound_id(
+                &records,
+                1,
+                Some("rev-x"),
+                &[],
+                unused_ledger,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            checkpoints::matching_prior_retry_bound_id(
+                &records,
+                2,
+                Some("rev-2"),
+                &[],
+                unused_ledger,
+                None,
+            ),
+            Some("p2-other")
+        );
+        assert_eq!(
+            checkpoints::matching_prior_retry_bound_id(&records, 1, None, &[], unused_ledger, None,),
+            None
+        );
+    }
+
+    /// Undo's precheck runs while admission is held, so it must use the
+    /// caller-holds-lock reader; the unlocked query path keeps the
+    /// try-lock-and-recheck reader.
+    #[test]
+    fn undo_probe_uses_locked_reader_under_admission() {
+        let source = include_str!("checkpoints.rs");
+        let start = source
+            .find("fn resolve_rewind_undo_state_with(")
+            .expect("resolve_rewind_undo_state_with must exist");
+        let end = source[start..]
+            .find("fn rewind_undo_state_inner")
+            .expect("resolve_rewind_undo_state_with body end marker");
+        let region = &source[start..start + end];
+        assert!(
+            region.contains("latest_rewound_turns_record_under_admission(session_id)"),
+            "undo probe must use the caller-holds-lock reader"
+        );
+        assert!(
+            region.contains("latest_rewound_turns_record(session_id)"),
+            "the unlocked query path must keep its try-lock reader"
         );
     }
 }

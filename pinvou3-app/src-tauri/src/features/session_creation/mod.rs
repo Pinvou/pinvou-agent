@@ -493,7 +493,7 @@ impl SessionCreator for PoolCreator<'_> {
         // spool record survives and the next poll applies once the rebind
         // finishes ("REBIND_IN_PROGRESS" is not in the permanent
         // vocabulary).
-        let _rebind_fence = match input
+        let mut rebind_fence = match input
             .workspace_path
             .as_deref()
             .map(str::trim)
@@ -519,10 +519,27 @@ impl SessionCreator for PoolCreator<'_> {
         let workspace = binding
             .clone()
             .unwrap_or_else(|| self.pool.bridge.workspace.clone());
-        let session = self
-            .store
-            .create_new(model, model_id, workspace)
-            .map_err(|error| format!("create_new: {error:#}"))?;
+        // `create_new`'s save-failure rollback now calls `SessionStore::delete`
+        // (up to a 180 s admission wait), so offload the create to a blocking
+        // worker instead of parking the Tokio worker running the watcher.
+        // The fence rides along with the blocking create: if the outer future
+        // is cancelled while the create runs, the fence stays held until the
+        // blocking work finishes, then returns to the outer future on the
+        // normal path.
+        let create_store = SessionStore::clone(self.store);
+        let create_model = model;
+        let create_model_id = model_id;
+        let create_workspace = workspace;
+        let fence = rebind_fence;
+        let create_task = tokio::task::spawn_blocking(move || {
+            let result = create_store.create_new(create_model, create_model_id, create_workspace);
+            (result, fence)
+        });
+        let (create_result, fence) = create_task
+            .await
+            .map_err(|error| format!("create_new task join failed: {error}"))?;
+        let session = create_result.map_err(|error| format!("create_new: {error:#}"))?;
+        rebind_fence = fence;
         let id = session.metadata.id.clone();
         // Round-4 R2 / round-7 D: the work-lane default mirror (extracted
         // above so the carve-out executes in tests — round-38 behavioral
@@ -534,7 +551,24 @@ impl SessionCreator for PoolCreator<'_> {
             // Round-35 MAJOR 1: extracted so the pipeline's only recovery
             // path has a behavioral red arm against a real store (the pool
             // is not part of this work).
-            bind_workspace_with_rollback(self.store, &id, &canonical)?;
+            // The blocking bind owns the rebind fence (and its rollback
+            // delete): if the outer future is cancelled while the bind is in
+            // flight, the fence stays held until the blocking work finishes,
+            // then returns to the outer future on the normal path so it still
+            // spans the title write and drops before the 30 s delivery.
+            let rollback_store = SessionStore::clone(self.store);
+            let rollback_id = id.clone();
+            let fence = rebind_fence;
+            let bind_task = tokio::task::spawn_blocking(move || {
+                let result =
+                    bind_workspace_with_rollback(&rollback_store, &rollback_id, &canonical);
+                (result, fence)
+            });
+            let (bind_result, fence) = bind_task
+                .await
+                .map_err(|error| format!("bind workspace rollback task join failed: {error}"))?;
+            bind_result?;
+            rebind_fence = fence;
         }
         // Round-38 (behavioral coverage): the fallback chain extracted into
         // resolve_created_title and executed against a real store in tests.
@@ -548,7 +582,7 @@ impl SessionCreator for PoolCreator<'_> {
         // Round-56 review MAJOR-1: the root-accepting writes are done
         // (create + bind + title) — release the fence BEFORE the up-to-30s
         // delivery so an in-flight rebind is not stalled by it.
-        drop(_rebind_fence);
+        drop(rebind_fence);
         let first_message_delivered = match input.first_message.as_deref().map(str::trim) {
             Some(message) if !message.is_empty() => {
                 let dispatched = tokio::time::timeout(

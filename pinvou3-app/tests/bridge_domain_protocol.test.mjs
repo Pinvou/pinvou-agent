@@ -399,7 +399,7 @@ const expectedProtocolHashes = {
   // invoke entry in the sessions lane's call set; the abort-leg outcome
   // notices (round-24 M2) reuse the existing set_plan_mode_next /
   // exit_plan_to_yolo / set_session_mode commands, no other surface change.
-  sessions: '9963384442fa858e598f8e38249dc28740a9b00df4d4c59de433ad1fdfbf626d',
+  sessions: 'b8efbd8967f8de721da07b333add349bf4596dea1561eff56706be84ecbe0bbc', // Recomputed for PR #1025 review follow-up: session:list_changed also applies deletion cleanup on retention_evicted.
   // Recomputed for the dead-code cleanup: the dead saveSettingsAndRestart
   // wrapper (save_settings_and_restart invoke) was removed — no production
   // caller; the plain saveSettings + restart_app path stays the update route.
@@ -507,7 +507,7 @@ const expectedProtocolHashes = {
   // the tombstone outside the session working set and clears the indexed
   // notice; chat:done sweeps waiting notices + tombstones ids; the admission
   // comment was corrected. No new command or event surface.
-  webWireSurface: '9e4525463292b9d72b2af2b81ca7f5a0983835b8fc49629af5b29fbb8f93fa0d',
+  webWireSurface: '65df47bddd35d176a589dfeb49927d8eb9347911d9bbeff20a64d60a21c9311f', // Recomputed for PR #1025 review follow-up: session:list_changed retention_evicted branch only; no new command/event name.
 };
 
 for (const [domain, files] of Object.entries(protocolSources)) {

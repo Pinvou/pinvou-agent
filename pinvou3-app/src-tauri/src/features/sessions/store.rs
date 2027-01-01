@@ -264,7 +264,13 @@ impl SessionStore {
             if recover_interrupted_tools {
                 store.recover_interrupted_tool_histories_locked()?;
             }
-            store.enforce_session_retention_locked()?;
+            // A retention-admission error must not abort boot: the sweep
+            // already skips deletions and reconciles scheduled profiles
+            // before returning the error, so report it and continue.
+            let (_outcome, _evicted, error) = store.enforce_session_retention_locked();
+            if let Some(error) = error {
+                eprintln!("[sessions] retention reconciliation failed after boot: {error:#}");
+            }
         }
         store.purge_all_scheduled_side_maps();
         Ok(store)
@@ -360,6 +366,7 @@ impl SessionStore {
             pinned_sessions: Arc::new(RwLock::new(HashMap::new())),
             pinned_sessions_loaded: Arc::new(AtomicBool::new(false)),
             hidden_sessions: Arc::new(RwLock::new(HashMap::new())),
+            hidden_sessions_loaded: Arc::new(AtomicBool::new(false)),
             execution_root_resolver: Arc::new(RwLock::new(None)),
             session_workspaces: Arc::new(RwLock::new(HashMap::new())),
             code_session_predicate: Arc::new(RwLock::new(None)),
@@ -636,25 +643,116 @@ impl SessionStore {
     /// the delete would rename a stale transcript back over the deletion and
     /// resurrect the session (sidecar entries already purged). Take the same
     /// guard the persist paths hold so the load→persist pair cannot straddle
-    /// a delete. Cross-process delete races remain unguarded (no flock here,
-    /// consistent with the other sidecar writers).
+    /// a delete.
+    ///
+    /// Lock order: rewind admission flock (`<root>/_rewound_turns.json.lock`)
+    /// → `scheduled_mutation`, matching the rewind/undo orchestrators. An
+    /// admitted rewind holds that flock while restoring a session's shadow
+    /// repo and updating its checkpoint index; deleting the session directory
+    /// without it would destroy the PreRestore repo and unlink the held
+    /// `index.json.lock` mid-rewind. Admission acquisition failure aborts the
+    /// delete before any file is removed. Internal cascade legs run through
+    /// lock-free `delete_locked` under the already-held guards.
     pub fn delete(&self, id: &str) -> Result<()> {
+        self.delete_with_admission(id, super::rewind::lock_rewind_admission)
+    }
+
+    pub(crate) fn delete_with_admission<F>(&self, id: &str, acquire_admission: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<std::fs::File>,
+    {
+        self.delete_with_admission_checked(id, acquire_admission, || true)
+            .map(|_| ())
+    }
+
+    /// [`Self::delete_with_admission`] with a post-admission disposition
+    /// revalidation (PR #1025 review P1): `keep_admitted` runs under BOTH the
+    /// rewind admission flock and `scheduled_mutation`, immediately before
+    /// `delete_locked`. `false` keeps the record: nothing is deleted and
+    /// `Ok(false)` is returned. This closes the sampled-fact window the
+    /// turn-gate recheck cannot: the headless cleanup lanes sample the
+    /// adoption state under the session's turn gate, but the durable delete
+    /// then parks on the admission flock (bounded) — a desktop rename
+    /// (`set_title` holds `scheduled_mutation`, not admission) committing
+    /// inside that wait used to reach `delete_locked` unvalidated and delete
+    /// a conversation the user had just adopted. Re-running the disposition
+    /// under the mutation lock is race-free with the rename for its whole
+    /// critical section, so a keep here is final for this delete attempt;
+    /// the gated caller treats it like the turn-gate keep (no forget, no
+    /// late sweep — nothing schedules against a kept session).
+    pub(crate) fn delete_with_admission_checked<F, V>(
+        &self,
+        id: &str,
+        acquire_admission: F,
+        keep_admitted: V,
+    ) -> Result<bool>
+    where
+        F: FnOnce() -> Result<std::fs::File>,
+        V: FnOnce() -> bool,
+    {
         // An invalid id must fail as itself: the derived-id probe below is
         // fail-closed (an unreadable record counts as "present"), so garbage
         // input would otherwise surface as a fabricated "delete aux session"
         // cascade error naming an aux id that was never a session
-        // (round-34 minor 5).
+        // (round-34 minor 5). Validate before paying for the flock.
         super::validators::validate_session_id(id)?;
+        // The scheduled-run prefix refusal is pure (no disk state) and must
+        // not wait behind a global admission flock: a `sched-*` delete is
+        // refused by policy regardless of any in-flight rewind.
+        if super::validators::is_sched_session_id(id) {
+            bail!("Scheduled-run sessions are deleted through their automation");
+        }
+        let _admission = acquire_admission()
+            .context("acquiring rewind admission lock failed; session deletion aborted")?;
         let _mutation = self.scheduled_mutation.lock();
-        self.delete_locked(id)
+        if !keep_admitted() {
+            return Ok(false);
+        }
+        self.delete_locked(id)?;
+        Ok(true)
     }
 
-    /// Locking contract of [`Self::delete`]: the caller holds
-    /// `scheduled_mutation`. The internal create-rollback paths call the
-    /// public [`Self::delete`], which acquires the guard — neither rollback
-    /// site runs while a persist's guard is still held. The one exception is
-    /// the aux cascade below: it runs inside the guard, so it calls
-    /// [`Self::delete_locked`] directly.
+    /// [`Self::delete`] with a bounded rewind-admission wait, for callers
+    /// (e.g. the headless cleanup path) that must not park for the full 180 s
+    /// admission budget. Same validation, ordering and error contract; only
+    /// the admission wait budget differs.
+    pub(crate) fn delete_with_admission_wait(
+        &self,
+        id: &str,
+        wait: std::time::Duration,
+    ) -> Result<()> {
+        self.delete_with_admission(id, || {
+            super::rewind::lock_rewound_turns_file_with_wait(wait, true)
+        })
+    }
+
+    /// [`Self::delete_with_admission_wait`] with the post-admission
+    /// disposition revalidation of [`Self::delete_with_admission_checked`]:
+    /// `Ok(true)` = deletion committed, `Ok(false)` = kept by the revalidation
+    /// (nothing was deleted, no side maps were purged).
+    pub(crate) fn delete_with_admission_wait_checked<V>(
+        &self,
+        id: &str,
+        wait: std::time::Duration,
+        keep_admitted: V,
+    ) -> Result<bool>
+    where
+        V: FnOnce() -> bool,
+    {
+        self.delete_with_admission_checked(
+            id,
+            || super::rewind::lock_rewound_turns_file_with_wait(wait, true),
+            keep_admitted,
+        )
+    }
+
+    /// Locking contract of [`Self::delete`]: the caller holds BOTH the rewind
+    /// admission flock and `scheduled_mutation` (acquired by
+    /// [`Self::delete_with_admission`]). The internal create-rollback paths
+    /// call the public [`Self::delete`], which acquires both — neither
+    /// rollback site runs while a persist's guard is still held. The one
+    /// exception to re-entry is the aux cascade below: it runs inside both
+    /// guards, so it calls [`Self::delete_locked`] directly.
     fn delete_locked(&self, id: &str) -> Result<()> {
         // An aux session is never a scheduled session, so this refusal guard
         // applies to cascade targets naturally and the auxiliary-conversation
@@ -702,9 +800,11 @@ impl SessionStore {
             // durable record removal. Purge store/process side maps now so an
             // error return cannot strand an active id, model binding or turn
             // state forever when the caller never retries.
-            self.purge_session_side_maps(&[id.to_string()]);
-            // The rewind-backup sidecar is likewise cleaned up with the session (best-effort; see its implementation comment).
-            Self::purge_rewound_turns_backups(&[id.to_string()]);
+            self.purge_session_side_maps_without_rewind(&[id.to_string()]);
+            // The rewind-backup sidecar is likewise cleaned up with the session (best-effort).
+            // Admission flock is already held by `delete_with_admission` — purge via the
+            // caller-holds-flock variant rather than self-conflicting `try_lock` on a 2nd fd.
+            Self::purge_rewound_turns_backups_under_admission(&[id.to_string()]);
         }
         match delete_result {
             Ok(()) => {}

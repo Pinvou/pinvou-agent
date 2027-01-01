@@ -1043,6 +1043,7 @@ function touchSessionBuffer(id, buf, scheduled) { return pinvouSharedweb().touch
   function purgeSessionBuffer(id) {
     if (typeof id !== "string" || !id) return;
     cancelStreamTimers(id);
+    sweepWebSessionScopedMaps(id);
     delete sessionStates[id];
     // Real session deletion: any stashed draft is invalidated too and must not flow back into a rebuilt buffer with the same id.
     delete evictedSessionDrafts[id];
@@ -2240,6 +2241,18 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
   async function switchToSessionInternal(id, preserveScheduledRunContext, errorScope, options) {
     const requestToken = ++sessionSwitchRequestToken;
     settlePendingCapabilitySessionSwitch(false);
+    // PR #1025 review P2: removed-session registry stamp taken when the
+    // navigation starts; before committing, decide whether the target was
+    // removed mid-navigation (see the pre-commit gate below).
+    const removalStamp = sessionRemovedStamp();
+    // PR #1025 review P2 (round 16): register this navigation as pending so
+    // applyDeletedSession preserves the target's removal evidence in the
+    // non-FIFO pending map even when the bounded FIFO evicts it (a bulk
+    // delete issuing 128+ removals while this navigation is in flight).
+    // The finally below releases the registration on every exit — the
+    // evidence must survive exactly through settlement, no longer.
+    markPendingNavigation(id);
+    try {
     const forceDurableLoad = !!(options && options.forceDurableLoad);
     let hydrateLiveSession = !!(options && options.hydrateLiveSession);
     if (!id) {
@@ -2340,6 +2353,18 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       reportSessionSwitchFailure(new Error(bt("sessionDataInvalid")), errorScope);
       return false;
     }
+    // PR #1025 review P2: a session may be deleted or retention-evicted
+    // mid-navigation (session:deleted already cleared the list and
+    // buffer), and the in-flight load return can still come back carrying
+    // data for the removed session. This is the last await boundary
+    // before committing active — check the removed-session registry per
+    // id to intercept deletions that happened during this navigation.
+    // Do not report a switch failure (a deletion is not a user error)
+    // and do not advance the global token, so unrelated in-flight
+    // selections complete normally; entries recorded before the
+    // navigation started do not block it, and a session re-created with
+    // the same id after deletion still opens normally.
+    if (isSessionRemovedSince(id, removalStamp)) return false;
     raisePinvouSummonHighwater(pinvouReviews); // 验收后才抬底:被拒导航不得抬账目底(JensenChen28 审 P2)
 
     // load_session 与必要的直接会话数据均成功后，才一次性提交 active/context。
@@ -2419,6 +2444,9 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     if (requestToken !== sessionSwitchRequestToken || state.activeSessionId !== saved.metadata.id) return false;
     reconcileArtifacts(id); // 对账磁盘产物(修重启/跟踪遗漏导致的面板缺文件)
     return true;
+  } finally {
+    releasePendingNavigation(id);
+  }
   }
   function settlePendingCapabilitySessionSwitch(outcome) {
     const pending = pendingCapabilitySessionSwitch;
@@ -2541,6 +2569,18 @@ function applyDeletedSession(id) {
   sweepWebSessionScopedMaps(id);
   return result;
 }
+
+// Removed-session registry queries: the in-flight switchToSessionInternal
+// navigation uses them to intercept, per id, targets removed after the
+// navigation started (PR #1025 review P2), without advancing the global
+// navigation token, so unrelated in-flight selections are unaffected;
+// entries already recorded before the navigation started do not block
+// a new navigation (a session with the same id can be re-created after
+// deletion).
+function sessionRemovedStamp() { return pinvouSharedweb().sessionRemovedStamp(); }
+function isSessionRemovedSince(id, stamp) { return pinvouSharedweb().isSessionRemovedSince(id, stamp); }
+function markPendingNavigation(id) { return pinvouSharedweb().markPendingNavigation(id); }
+function releasePendingNavigation(id) { return pinvouSharedweb().releasePendingNavigation(id); }
 
 function onSessionDeleted(listener) { return pinvouSharedweb().onSessionDeleted(listener); }
 
@@ -4168,6 +4208,7 @@ function applyWorkspaceReboundMark(payload) { return pinvouSharedweb().applyWork
     // owns the stamp (round-13 — previously byte-duplicated with the tauri
     // listener).
     applyWorkspaceReboundMark(payload);
+    if (payload.retention_evicted === true && payload.id) applyDeletedSession(payload.id);
     scheduleHistoryRefresh();
   });
   listen("session:model_changed", function (e) {

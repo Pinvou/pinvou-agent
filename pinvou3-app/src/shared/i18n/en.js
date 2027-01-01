@@ -74,6 +74,7 @@ const codexEn = {
   rewindStatus:{added:'Added',modified:'Modified',deleted:'Deleted',renamed:'Renamed',copied:'Copied',gitlink:'Nested repo (not rewound)',other:'Other'},
   rewindMoreFiles:count=>`${count} more file(s)`,
   rewindLoading:'Loading changes…', rewindPreviewFailed:'Failed to load the change preview',
+  rewindPreviewRequired:'The change preview is not ready; refresh it (or cancel and reopen the dialog) before rewinding the code.',
   rewindConfirm:'Rewind', rewindCancel:'Cancel', rewindBusy:'Rewinding…',
   rewindInFlightBusy:'Another session still has a rewind or undo in progress; please wait for it to finish.',
   rewindRetryReload:'Retry reload', rewindReloadRetryNote:'The operation took effect, but reloading the session failed. Retrying only reloads the session; it does not repeat the operation.',
@@ -198,7 +199,7 @@ export const dictEn = {
         acpAgent: 'ACP Agent',
         newChat: 'New chat', currentChat: 'Current chat', searchChats: 'Search chats', scheduledPlans: 'Scheduled tasks', monitor: 'Status', multiAgentDesktopOnly: 'This swarm conversation is currently available only in the desktop app.', toolStore: 'Plugin Center', cardPool: 'Card Deck', recent: 'History',   sidebarTaskList: 'Tasks', sidebarTaskFilter: 'Filter', sidebarTaskFilterAll: 'All', sidebarTaskFilterPinned: 'Pinned', sidebarTaskFilterCode: 'Projects', sidebarTaskFilterCodeSessions: 'Code sessions', sidebarTaskFilterScheduled: 'Scheduled tasks', sidebarTaskSort: 'Sort', sidebarTaskSortPinnedFirst: 'Pinned first', sidebarTaskSortRecent: 'Recent', sidebarTaskEmpty: 'No tasks', sidebarViewAll: 'View all', sidebarSection: 'Task list', sidebarDateGrouping: 'Group by date', sidebarDateGroupingDesc: 'Group tasks by date; today stays expanded', chatSection: 'Chat', chatStreamingAnimation: 'Streaming fade-in', chatStreamingAnimationDesc: 'Fade in new content as AI responses stream in', sidebarNavExpand: 'Expand navigation', sidebarNavCollapse: 'Collapse navigation', sidebarCollapseAll: 'Collapse', sidebarExpandAll: 'Expand', sidebarTaskStyle: 'Style', sidebarResize: 'Drag to resize the sidebar; double-click to reset', settings: 'Settings', tearoffTitle: 'Detached',  mobileMore: 'More',
         archiveSession: 'Archive', archiveConfirmTitle: 'Archive this task?', archiveConfirmMessage: 'This task will leave the sidebar.', archiveConfirmDetail: 'The conversation and artifacts stay saved, and can be restored on the chat manager page.', archiveConfirmAction: 'Archive',
-        archiveSuccess: 'Archived', archiveSuccessView: 'View',
+        archiveSuccess: 'Archived', archiveSuccessView: 'View', archiveRetentionRemoved: 'Removed by retention — not in Archived', archiveRetentionBatchRemoved: n => `${n} sessions were removed by retention — not in Archived`, archiveBatchEvictedAndFailed: (evicted, failed) => `${evicted} session${evicted === 1 ? ' was' : 's were'} removed by retention — not in Archived; ${failed} task operation${failed === 1 ? '' : 's'} failed. Please retry.`,
         exportSessionArchive: 'Export session log', exportSessionDone: path => `Session log exported to ${path}`, exportSessionFailed: 'Failed to export the session log', unknownError: 'Unknown error',
         sessionBatchFailed: n => `${n} task operation${n === 1 ? '' : 's'} failed. Please retry.`,
    
