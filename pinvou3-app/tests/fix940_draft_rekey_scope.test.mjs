@@ -37,7 +37,11 @@ function loadSharedHelpers() {
     state,
     notify: () => {},
     invoke: async (command) => {
-      if (command === 'list_workspace_files') return ['/w/notes.md'];
+      // Round-31 review P1: the absolute push must be the SAME resolved
+      // workspace file (production geometry: the watcher reports paths under
+      // sessions/<sid>/workspace), otherwise the same-file guard refuses to
+      // move a draft key onto an unrelated file.
+      if (command === 'list_workspace_files') return ['/home/u/.pinvou3/sessions/sess-a/workspace/notes.md'];
       return;
     },
     isScheduledRunSession: () => false,
@@ -61,15 +65,15 @@ test('round-16 F5: reconcile rel→abs migration carries the session scope and k
   await shared.reconcileArtifacts('sess-a');
 
   assert.ok(
-    rekeyCalls.some(([from, to, scope]) => from === 'notes.md' && to === '/w/notes.md' && scope === 'sess-a'),
+    rekeyCalls.some(([from, to, scope]) => from === 'notes.md' && to === '/home/u/.pinvou3/sessions/sess-a/workspace/notes.md' && scope === 'sess-a'),
     'the reconciliation path must pass the owning session scope to the rekey hook',
   );
   assert.ok(
-    rekeyCalls.some(([from, to, scope]) => from === 'notes.md' && to === '/w/notes.md' && scope === undefined),
+    rekeyCalls.some(([from, to, scope]) => from === 'notes.md' && to === '/home/u/.pinvou3/sessions/sess-a/workspace/notes.md' && scope === undefined),
     'the unscoped legacy form migrates too (desktop form)',
   );
   assert.equal(
-    draftCacheMod.peekRestorableMarkdownDraft('/w/notes.md', 'B0'),
+    draftCacheMod.peekRestorableMarkdownDraft('/home/u/.pinvou3/sessions/sess-a/workspace/notes.md', 'B0'),
     'unsaved draft',
     'the draft must be restorable under the absolute key after the path change',
   );
@@ -80,9 +84,9 @@ test('round-16 F5: reconcile rel→abs migration carries the session scope and k
   );
   // Disk contents unchanged: the record reconciles cleanly and survives.
   assert.equal(
-    draftCacheMod.peekRestorableMarkdownDraft('/w/notes.md', 'B0'),
+    draftCacheMod.peekRestorableMarkdownDraft('/home/u/.pinvou3/sessions/sess-a/workspace/notes.md', 'B0'),
     'unsaved draft',
     'a close, path change and reopen with unchanged disk contents keeps the draft',
   );
-  draftCacheMod.discardMarkdownDraft('/w/notes.md');
+  draftCacheMod.discardMarkdownDraft('/home/u/.pinvou3/sessions/sess-a/workspace/notes.md');
 });

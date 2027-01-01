@@ -950,7 +950,7 @@ function mergeHydratedMessages(durableMessages, liveMessages, hideInternalEnvelo
 
 
 
-  function mergeHydratedArtifacts(durableArtifacts, liveArtifacts) { return pinvouSharedtauriSessions().mergeHydratedArtifacts(durableArtifacts, liveArtifacts); }
+  function mergeHydratedArtifacts(durableArtifacts, liveArtifacts, sid) { return pinvouSharedtauriSessions().mergeHydratedArtifacts(durableArtifacts, liveArtifacts, sid); }
 
 function hydratedChatItemKey(item) { return pinvouSharedtauriSessions().hydratedChatItemKey(item); }
 
@@ -1264,7 +1264,7 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       state.pinvouSceneEvents = pinvouSceneEvents.length ? pinvouSceneEvents : (liveBuffer.pinvouSceneEvents || []);
       state.steeredMessages = steeredMessages.length ? steeredMessages : (liveBuffer.steeredMessages || []);
       state.artifacts = filterSessionArtifacts(
-        mergeHydratedArtifacts(saved.artifacts, liveArtifacts),
+        mergeHydratedArtifacts(saved.artifacts, liveArtifacts, state.activeSessionId),
         state.activeSessionId
       );
       // Live hydration: the buffer's toolMeta may hold in-flight tool
@@ -1297,7 +1297,7 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
       state.turnTimeline = turnTimeline;
       resetPendingAssistant();
       state.chatItems = [];
-      state.artifacts = mergeHydratedArtifacts(saved.artifacts, []);
+      state.artifacts = mergeHydratedArtifacts(saved.artifacts, [], state.activeSessionId);
       state.artifacts = filterSessionArtifacts(state.artifacts, state.activeSessionId);
       rerenderFromMessages();
       if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);

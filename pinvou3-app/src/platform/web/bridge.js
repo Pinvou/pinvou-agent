@@ -2342,7 +2342,7 @@ function reportSessionSwitchFailure(error, errorScope) { return pinvouSharedweb(
 function hydratedMessageKey(message, hideInternalEnvelope) { return pinvouSharedweb().hydratedMessageKey(message, hideInternalEnvelope); }
 function mergeHydratedMessages(durableMessages, liveMessages, hideInternalEnvelope) { return pinvouSharedweb().mergeHydratedMessages(durableMessages, liveMessages, hideInternalEnvelope); }
 
-function mergeHydratedArtifacts(durableArtifacts, liveArtifacts) { return pinvouSharedweb().mergeHydratedArtifacts(durableArtifacts, liveArtifacts); }
+function mergeHydratedArtifacts(durableArtifacts, liveArtifacts, sid) { return pinvouSharedweb().mergeHydratedArtifacts(durableArtifacts, liveArtifacts, sid); }
 function hydratedChatItemKey(item) { return pinvouSharedweb().hydratedChatItemKey(item); }
 
   function mergeHydratedChatItems(liveChatItems, liveCurrentStreamId) {let pinvouSharedwebN158313Cache = null;
@@ -2545,7 +2545,7 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       state.pinvouSceneEvents = pinvouSceneEvents.length ? pinvouSceneEvents : (liveBuffer.pinvouSceneEvents || []);
       state.turnTimeline = turnTimeline.length ? turnTimeline : (liveBuffer.turnTimeline || []);
       state.artifacts = filterSessionArtifacts(
-        mergeHydratedArtifacts(saved.artifacts, liveArtifacts),
+        mergeHydratedArtifacts(saved.artifacts, liveArtifacts, state.activeSessionId),
         state.activeSessionId
       );
       // Live hydration: toolMeta may hold in-flight tool entries
@@ -2578,7 +2578,7 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
       state.turnTimeline = turnTimeline;
       resetPendingAssistant();
       state.chatItems = [];
-      state.artifacts = mergeHydratedArtifacts(saved.artifacts, []);
+      state.artifacts = mergeHydratedArtifacts(saved.artifacts, [], state.activeSessionId);
       state.artifacts = filterSessionArtifacts(state.artifacts, state.activeSessionId);
       rerenderFromMessages();
       if (childRecoveryNotices.length) mergeHydratedChatItems(childRecoveryNotices, 0);
@@ -2919,6 +2919,7 @@ function noteArtifactChange(path, event, sessionId) { return pinvouSharedweb().n
 function isSharedMcpArtifactPath(path) { return pinvouSharedweb().isSharedMcpArtifactPath(path); }
 function artifactBelongsToSession(path, sid) { return pinvouSharedweb().artifactBelongsToSession(path, sid); }
 function filterSessionArtifacts(artifacts, sid) { return pinvouSharedweb().filterSessionArtifacts(artifacts, sid); }
+function sameResolvedWorkspaceFile(fromPath, toPath, sid) { return pinvouSharedweb().sameResolvedWorkspaceFile(fromPath, toPath, sid); }
   // 「成品型」扩展名:write_file 写出这类文件即自动当成品进面板(模型常忘 present_artifact)。
   // 办公文档 + markdown 报告 + 数据表 + 图片 + 打包件都算成品(覆盖 AI 常见产出格式)。
   // 中间/草稿(.txt/.json/.xml 等)刻意不在此列 → 不进面板,避免一堆过程文件污染产物列表;
@@ -2947,7 +2948,14 @@ function isDeliverable(path) { return pinvouSharedweb().isDeliverable(path); }
           // Also rekey the scope-less old-shape key once, unconditionally
           // (scope-less records from historical versions); each shape is
           // rekeyed once and the two do not interfere.
-          if (typeof window !== "undefined" && typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__ === "function") {
+          // Round-31 review P1: the basename match alone does not establish
+          // ownership — a root-level notes.md pushed by the watcher while the
+          // tracker holds sub/notes.md must not adopt the other file's draft
+          // (the next autosave would write it over the wrong file). Move the
+          // keys only when both forms resolve to the same workspace file;
+          // the tracker entry itself keeps its existing dedup behavior.
+          if (sameResolvedWorkspaceFile(state.artifacts[i].path, path, state.activeSessionId)
+            && typeof window !== "undefined" && typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__ === "function") {
             const fromPath = state.artifacts[i].path;
             try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(fromPath, path); } catch { /* draft rekey failure must not block tracking */ }
             try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(fromPath, path, state.activeSessionId); } catch { /* draft rekey failure must not block tracking */ }

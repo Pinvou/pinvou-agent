@@ -24,6 +24,7 @@ function noteArtifactChange(path, event, sessionId) { return pinvouSharedtauriAr
 function isSharedMcpArtifactPath(path) { return pinvouSharedtauriArtifactTracker().isSharedMcpArtifactPath(path); }
 function artifactBelongsToSession(path, sid) { return pinvouSharedtauriArtifactTracker().artifactBelongsToSession(path, sid); }
 function filterSessionArtifacts(artifacts, sid) { return pinvouSharedtauriArtifactTracker().filterSessionArtifacts(artifacts, sid); }
+function sameResolvedWorkspaceFile(fromPath, toPath, sid) { return pinvouSharedtauriArtifactTracker().sameResolvedWorkspaceFile(fromPath, toPath, sid); }
   // 「成品型」扩展名:write_file 写出这类文件即自动当成品进面板(模型常忘 present_artifact)。
   // 办公文档 + markdown 报告 + 数据表 + 图片 + 打包件都算成品(覆盖 AI 常见产出格式)。
   // 中间/草稿(.txt/.json/.xml 等)刻意不在此列 → 不进面板,避免一堆过程文件污染产物列表;
@@ -46,8 +47,14 @@ function isDeliverable(path) { return pinvouSharedtauriArtifactTracker().isDeliv
           // 必须随换形搬到新形键(features 层的 markdown-draft-cache 经此
           // 钩子自注册;钩子缺位说明面板从未装载过、无草稿可迁),否则
           // 重挂后逐字查找漏掉旧形键——恰在草稿救援的目标场景丢草稿。
-          // 归属由本替换的「同名同一文件」语义天然保证,不需要模糊匹配。
-          if (typeof window !== "undefined" && typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__ === "function") {
+          // 归属判定 (PR #940 round-31 review P1):「同名」不等于「同一文件」
+          // ——仅当两个形态解析到同一工作区文件才迁移草稿键;根级 notes.md
+          // 与已跟踪的 sub/notes.md 同名不同文件,迁移会把一个文件的草稿
+          // 挂到另一个文件上,下次自动保存写坏磁盘。判定失败按 fail-closed
+          // 保留旧键（可能错过救援但不写坏文件）。跟踪条目本身保持既有
+          // 同名去重行为不变。
+          if (sameResolvedWorkspaceFile(state.artifacts[i].path, path, state.activeSessionId)
+            && typeof window !== "undefined" && typeof window.__PINVOU_MARKDOWN_DRAFT_REKEY__ === "function") {
             try { window.__PINVOU_MARKDOWN_DRAFT_REKEY__(state.artifacts[i].path, path); } catch { /* 草稿迁移失败不阻塞跟踪 */ }
           }
           state.artifacts[i] = { path, basename: bn };
