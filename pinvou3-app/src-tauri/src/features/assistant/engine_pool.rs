@@ -3849,6 +3849,20 @@ impl EnginePool {
     }
 
     async fn evict_locked(&self, session_id: &str) {
+        self.evict_locked_inner(session_id, true).await;
+    }
+
+    /// Evict a resident engine entry only, without invalidating an unsubmitted
+    /// turn reservation when no engine is resident (reserved for the Wave 3/4
+    /// pre-send checkpoint reconciliation, where the caller owns the
+    /// reservation; no caller in this stack wave yet). With no resident entry
+    /// this still removes the watcher-shield mark, matching shared eviction
+    /// semantics — only the reservation invalidation is skipped.
+    pub async fn evict_if_present(&self, session_id: &str) {
+        self.evict_locked_inner(session_id, false).await;
+    }
+
+    async fn evict_locked_inner(&self, session_id: &str, invalidate_absent_reservation: bool) {
         let runtime_lock = self.runtime_model_locks.for_session(session_id).await;
         let _runtime = runtime_lock.lock().await;
         // Round-12 (#657) MINOR 11 / round-13 MINOR 6: the shield mark dies
@@ -3869,11 +3883,13 @@ impl EnginePool {
                 self.reclaim_engine_entry(session_id, entry).await;
             }
             _ => {
-                if let Some(lifecycle) = self.turn_lifecycles.get(session_id) {
-                    // A caller can reserve before lazy spawn. Reclaim that Reserved
-                    // phase without fabricating chat:done; the guard's eventual send
-                    // will observe that its reservation was invalidated.
-                    lifecycle.invalidate_unsubmitted_reservation();
+                if invalidate_absent_reservation {
+                    if let Some(lifecycle) = self.turn_lifecycles.get(session_id) {
+                        // A caller can reserve before lazy spawn. Reclaim that Reserved
+                        // phase without fabricating chat:done; the guard's eventual send
+                        // will observe that its reservation was invalidated.
+                        lifecycle.invalidate_unsubmitted_reservation();
+                    }
                 }
             }
         }
@@ -4164,6 +4180,22 @@ impl EnginePool {
         } else {
             self.compacting_sessions.lock().remove(session_id);
         }
+    }
+
+    /// Probe of the execution-root rewind flag, reserved for the Wave 3/4
+    /// pre-send checkpoint gate: compaction must not be enqueued inside a
+    /// rewind critical section, where it would overwrite the truncated
+    /// transcript with stale in-memory history. No caller exists in this
+    /// stack wave yet.
+    ///
+    /// Not strictly side-effect-free: the flag is resolved via
+    /// `fs::canonicalize` and a missing entry is inserted (`or_default`), and
+    /// the parking_lot lock can briefly block while `reserve_turn` holds the
+    /// flag guard across its baseline load.
+    pub fn is_execution_root_rewinding(&self, execution_root: &std::path::Path) -> bool {
+        self.execution_root_rewind_flag(execution_root)
+            .lock()
+            .clone()
     }
 
     /// Whether this session has a manual compaction in flight (the
@@ -4653,6 +4685,11 @@ impl EnginePool {
     /// is a first-class turn, not a bare send); the session's own mode
     /// governs the turn. (Round-18 minor 20: the old "mirrors" wording
     /// overstate the equivalence.)
+    ///
+    /// Note: this dispatch path delivers a real turn to a work-mode session
+    /// without producing a checkpoint snapshot (snapshots live at `chat.rs`
+    /// and `interaction.rs::accept_plan`); the delivered turn counts in
+    /// `count_user_turns` and degrades to conversation-only rewind.
     pub(crate) async fn deliver_messaging_turn(
         &self,
         session_id: &str,
