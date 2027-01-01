@@ -29,6 +29,7 @@ import { DEFAULT_CHAT_TITLES, dict, createLatestLanguageGate, ensureLanguage, en
 import { mountWhenLanguageReady } from '../shared/entry-boot.js';
 import { formatSessionDate, localDateKey, formatDateGroupLabel } from '../shared/date-utils.js';
 import { groupSessionsWithProjects, resolveSessionProjectId, needsAddFolderConfirm, WORKSPACE_KIND_BOUND } from '../features/projects/projectGrouping.js';
+import { committedSearchKeyIntents, effectiveSearchKeyAction, mergeCommittedSearchKeyIntents } from '../features/settings/search-key-actions.js';
 import { interpretFolderEnsureOutcomes } from '../features/projects/folderEnsure.js';
 // Startup-budget (round-41 merge with #586): project group header + the
 // mobile chrome split behind lazy — they render per project row / only on
@@ -1044,6 +1045,15 @@ const App = () => {
       const [enabledSearchProviders, setEnabledSearchProviders] = useState(['bing']);
       const [searchKeyDrafts, setSearchKeyDrafts] = useState({});
       const [searchKeyActions, setSearchKeyActions] = useState({});
+      // The credential intents (per provider: action + trimmed draft) the
+      // last successful search save committed. A committed intent that has
+      // not changed in flight is already on disk — replaying it into the
+      // next payload makes every later save re-run the same credential
+      // transaction (and, with the OS keyring unavailable + file fallback,
+      // refuse the whole save as an "unverified replacement"). Consumed in
+      // buildSearchSettingsPayload; only recorded on a SUCCESSFUL save
+      // (round-32 982 P2).
+      const searchCommittedKeyIntentsRef = useRef({});
       const searchConfigInitRef = useRef(false);
       const uiPrefsInitRef = useRef(false);
 
@@ -1373,8 +1383,17 @@ const App = () => {
         const baseSearch = (bs && bs.settings && bs.settings.search) || {};
         const credentials = { ...baseSearch.credentials };
         SEARCH_KEY_PROVIDERS.forEach(provider => {
-          const action = searchProviderKeyAction(provider);
+          const pendingAction = searchProviderKeyAction(provider);
           const draft = searchKeyDrafts[provider] || '';
+          // Consume only the exact intent the last successful save committed:
+          // an unchanged committed action collapses to keep_existing, a
+          // newer in-flight edit (different action or draft) is still
+          // pending and is sent (round-32 982 P2).
+          const action = effectiveSearchKeyAction(
+            searchCommittedKeyIntentsRef.current[provider],
+            pendingAction,
+            draft,
+          );
           if (action === 'delete' || (action === 'replace' && draft.trim())) {
             credentials[provider] = {
               ...credentials[provider],
@@ -3381,7 +3400,16 @@ const App = () => {
         const saved = isWeb
           ? await bridge.settings.saveSearchSettings(search)
           : await bridge.settings.saveSearchSettingsAndRestart(search);
-        if (saved === false) setSettingsToast(t.uiMainApp.searchSaveFailed);
+        if (saved === false) {
+          setSettingsToast(t.uiMainApp.searchSaveFailed);
+          return;
+        }
+        // The commit landed: consume the credential actions this payload
+        // carried, so a later save never replays them (round-32 982 P2).
+        searchCommittedKeyIntentsRef.current = mergeCommittedSearchKeyIntents(
+          searchCommittedKeyIntentsRef.current,
+          committedSearchKeyIntents(search.credentials),
+        );
       }
 
       async function handleSaveSearchConfig() {
@@ -3392,6 +3420,12 @@ const App = () => {
           setSettingsToast(t.uiMainApp.searchSaveFailed);
           return false;
         }
+        // The commit landed: consume the credential actions this payload
+        // carried (round-32 982 P2).
+        searchCommittedKeyIntentsRef.current = mergeCommittedSearchKeyIntents(
+          searchCommittedKeyIntentsRef.current,
+          committedSearchKeyIntents(search.credentials),
+        );
         return true;
       }
 
