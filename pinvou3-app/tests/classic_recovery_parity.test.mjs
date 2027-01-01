@@ -429,7 +429,11 @@ test('the classic regressive-wait port stays byte-faithful to the native twin', 
     return match[0];
   };
   const normalize = text => text.split('\n').map(line => line.trim()).join('\n');
-  for (const name of ['isRegressiveForegroundWaitingRow', 'stringOrNull', 'numberOrNull']) {
+  // hasOpLessDeadlineContinuity rides the same guard: the native op-less
+  // collapse gate is a documented byte-faithful port of the bridge twin
+  // (code-native-lane.js), so deadline-parsing drift between the two must
+  // fail this test exactly like the regressive-wait port would.
+  for (const name of ['isRegressiveForegroundWaitingRow', 'stringOrNull', 'numberOrNull', 'hasOpLessDeadlineContinuity']) {
     assert.equal(
       normalize(extract(sharedSrc, name, '  ')),
       normalize(extract(nativeSrc, name, '')),
