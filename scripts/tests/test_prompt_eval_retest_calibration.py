@@ -548,6 +548,23 @@ class PayloadAndBindingHardeningTests(unittest.TestCase):
                         verify_manifest_binding([receipt], {"run-ok"})
                 finally:
                     manifest.unlink()
+            # Symlink leg (r8 verdict P3: dir + FIFO were pinned, the
+            # os.lstat -> S_ISLNK -> SystemExit leg was not). The link
+            # deliberately points at a real REGULAR file: lstat must not
+            # follow it, so even a symlink-to-regular manifest is the
+            # named non-regular rejection — the manifest path itself must
+            # be a regular file, not a link to one.
+            if hasattr(os, "symlink"):
+                try:
+                    os.symlink(receipt, manifest)
+                except (OSError, NotImplementedError):
+                    self.skipTest("symlink creation unsupported on this host")
+                try:
+                    with self.assertRaisesRegex(
+                            SystemExit, "run manifest beside receipts is not a regular file"):
+                        verify_manifest_binding([receipt], {"run-ok"})
+                finally:
+                    manifest.unlink()
 
     def test_per_file_manifest_binding_rejects_swapped_manifests(self):
         with tempfile.TemporaryDirectory() as directory:
