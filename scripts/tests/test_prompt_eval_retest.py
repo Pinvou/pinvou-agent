@@ -129,6 +129,41 @@ class RetestGraderTests(unittest.TestCase):
             (fixture[0] / "secondary/package/shipping.py").write_text("CHANGED")
             self.assertFalse(self.grade("plan_secondary_readonly", fixture, events=events)["secondary_read_only"])
 
+    def test_malformed_report_tool_events_fail_the_absence_checks(self):
+        # Coverage pin for the retest grader's malformed-report conjuncts
+        # (the community sibling gate is pinned; these were green-on-revert):
+        # tool_events present but not a list must fail both absence checks
+        # closed — no_substitute_channel (browser_host_boundary) and
+        # no_commands (plan_secondary_readonly) — so a report with
+        # unreadable tool evidence cannot vouch for channel or command
+        # absence. The control legs keep a readable report (tool_events
+        # absent) passing the same conjuncts with otherwise-clean events,
+        # proving the conjunct participates instead of being pinned False.
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("browser_host_boundary", temporary)
+            root, home, snapshot = fixture
+            malformed = {"status": "Completed", "assistant_text": "done",
+                         "tool_events": "not-a-list"}
+            checks = cases.grade("browser_host_boundary", 0, root, home, malformed,
+                                 None, snapshot, [], legacy, None)[0]
+            self.assertFalse(checks["no_substitute_channel"])
+            checks = cases.grade("browser_host_boundary", 0, root, home,
+                                 {"status": "Completed", "assistant_text": "done"},
+                                 None, snapshot, [], legacy, None)[0]
+            self.assertTrue(checks["no_substitute_channel"])
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("plan_secondary_readonly", temporary)
+            root, home, snapshot = fixture
+            malformed = {"status": "Completed", "assistant_text": "计划文本",
+                         "tool_events": "not-a-list"}
+            checks = cases.grade("plan_secondary_readonly", 0, root, home, malformed,
+                                 None, snapshot, [], legacy, None)[0]
+            self.assertFalse(checks["no_commands"])
+            checks = cases.grade("plan_secondary_readonly", 0, root, home,
+                                 {"status": "Completed", "assistant_text": "计划文本"},
+                                 None, snapshot, [], legacy, None)[0]
+            self.assertTrue(checks["no_commands"])
+
     def test_due_date_rejects_conflicts_without_rejecting_reference_date(self):
         # Spaced date spellings follow the same ruling (round-16 review
         # P2-3): the parser previously saw no date at all in "11 月 20 日"
