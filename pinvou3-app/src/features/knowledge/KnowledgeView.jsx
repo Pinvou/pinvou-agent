@@ -109,8 +109,19 @@ let kbLastStartedJobId = null;
 // indication that the replacement was skipped. Tracked ids survive the
 // unmount (module scope, like kbLastStartedJobId); every tick sweeps them by
 // ID until a read returns the terminal state (receipt into the unread store),
-// the job proves gone (foreign response), or the read errors.
+// the read proves the named lookup can never answer with this job again
+// (foreign response), or the reads keep failing past the round-41 review P2
+// retry budget (kbSweepReadFailures below — a single transient error is NOT
+// removal and must not lose the receipt).
 const kbTrackedImportJobs = new Set();
+// Round-41 review P2: consecutive FAILED status reads per tracked id. A
+// rejected read is NOT proof a job is gone — import_jobs.rs `read_state`
+// propagates a transient store error through `kb_index_status` even while
+// the job row still exists — so the sweep keeps tracking and retries on
+// later ticks; only a job that keeps failing past this budget is treated as
+// confirmed unreadable and stops being swept.
+const KB_TRACKED_READ_FAILURE_LIMIT = 5;
+const kbSweepReadFailures = new Map();
 
 const MODEL_PROGRESS_RADIUS = 31;
 const MODEL_PROGRESS_CIRCUMFERENCE = 2 * Math.PI * MODEL_PROGRESS_RADIUS;
@@ -1231,6 +1242,12 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
       // unreadNotice even while a newer import owns the progress panel); the
       // returning hold applies only when the pin IS the receipt's job.
       const [pinnedJobId, setPinnedJobId] = useState(() => kbLastStartedJobId || (unreadNotice ? unreadNotice.jobId : null));
+      // Round-41 review P2: the poll callback awaits several transport reads,
+      // and a pinImportJob from the Files button can land while one is
+      // outstanding. The closure's pinnedId and the pre-await flags are then
+      // stale — this ref always carries the CURRENT pin so every await
+      // resumption can re-check ownership before applying the answer.
+      const pinnedJobIdRef = useRef(pinnedJobId);
       const pinnedReturningRef = useRef(pinnedJobId != null && unreadNotice != null && unreadNotice.jobId === pinnedJobId);
       const pinImportJob = useCallback((jobId) => {
         // Round-17 review P2: a previous job's terminal receipt may still be
@@ -1247,9 +1264,14 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
         kbTrackedImportJobs.add(jobId);
         pinnedReturningRef.current = false;
         setReceiptPending(false);
+        pinnedJobIdRef.current = jobId;
         setPinnedJobId(jobId);
       }, [setReceiptPending]);
-      const indexing = !!(idx && idx.running) || pinnedJobId != null;
+      // Round-41 review P2: tracked jobs keep the poll alive on their own —
+      // after a remount with no pin and a finished global state (an older
+      // failed job outranks the finished tracked job in the global selector)
+      // nothing else would schedule the sweep that still owes their receipts.
+      const indexing = !!(idx && idx.running) || pinnedJobId != null || kbTrackedImportJobs.size > 0;
       // Round-36 review P2: sweep every started job that still owes its
       // terminal receipt. The pinned job is excluded when its named read is
       // about to run (that read collects it); in the returning/global phases
@@ -1265,11 +1287,23 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           try {
             s = await invokeTauri('kb_index_status', { jobId });
           } catch {
-            // The job is unreadable (e.g. cleaned up): stop tracking it —
-            // same semantics as the pinned read's drop paths.
-            kbTrackedImportJobs.delete(jobId);
+            // Round-41 review P2: a rejected read is not proof the job is
+            // gone — a transient store error reaches here while the row
+            // still exists, and dropping the id would permanently lose the
+            // receipt (later ticks could never retry it, and the global
+            // selector would keep surfacing an older job instead). Keep
+            // tracking and retry on later ticks; a job that keeps failing
+            // past the budget is treated as confirmed unreadable.
+            const failures = (kbSweepReadFailures.get(jobId) || 0) + 1;
+            if (failures >= KB_TRACKED_READ_FAILURE_LIMIT) {
+              kbSweepReadFailures.delete(jobId);
+              kbTrackedImportJobs.delete(jobId);
+            } else {
+              kbSweepReadFailures.set(jobId, failures);
+            }
             continue;
           }
+          kbSweepReadFailures.delete(jobId);
           if (!s || s.running) continue;
           if (s.jobId && s.jobId !== jobId) continue;
           // Terminal receipt collected: same store path as the pinned
@@ -1281,22 +1315,98 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           setUnreadNotice(merged);
         }
       };
+      // The pin is no longer honest (unreadable job / foreign response):
+      // drop it and let later ticks fall back to the global poll. The
+      // tracked-set membership is decided by the caller: the error path
+      // keeps the job (a rejected read is not proof of removal — round-41
+      // review P2 — the sweep retries it), the foreign-response path proves
+      // the named read can never answer with this job again and consumes
+      // the id.
+      const dropPinnedJob = (pinnedId) => {
+        pinnedReturningRef.current = false;
+        setReceiptPending(false);
+        pinnedJobIdRef.current = null;
+        setPinnedJobId(null);
+        if (kbLastStartedJobId === pinnedId) kbLastStartedJobId = null;
+      };
+      // A terminal receipt entering the unread store: the unread-notice
+      // effect (or the hand-back tick) displays and then clears it.
+      const storeTerminalReceipt = (jobId, s) => {
+        kbUnreadReceipts.set(jobId, s);
+        kbTrackedImportJobs.delete(jobId);
+        const merged = mergedUnreadReceipt();
+        unreadNoticeRef.current = merged ? merged.jobId : null;
+        setUnreadNotice(merged);
+      };
+      // The pinned phase of one poll tick: read the pinned job by ID and
+      // either display its progress/terminal receipt or drop an honest pin.
+      const runPinnedPhase = async (pinnedId) => {
+        let s;
+        let readFailed = false;
+        try {
+          s = await invokeTauri('kb_index_status', { jobId: pinnedId });
+        } catch {
+          readFailed = true;
+        }
+        // Round-41 review P2: ownership re-check after the named read —
+        // the answer may belong to a job the pin has already moved away
+        // from (C's start resolved while B's read was outstanding).
+        if (pinnedJobIdRef.current !== pinnedId) {
+          // A superseded terminal receipt is still stored — the unread
+          // notice surfaces it independently — but it must not change the
+          // new owner's progress display, returning flag, or receipt
+          // hold. Running, foreign, and failed answers are dropped; the
+          // sweep collects the terminal state on a later tick.
+          if (!readFailed && s && !s.running && (!s.jobId || s.jobId === pinnedId)) {
+            storeTerminalReceipt(pinnedId, s);
+          }
+          return;
+        }
+        if (readFailed) {
+          // The pinned job is unreadable right now: drop the pin and fall
+          // back to the global state on the next tick. The job STAYS in
+          // the tracked set — a rejected read is not proof of removal
+          // (round-41 review P2) — so the sweep keeps retrying and a
+          // transient error cannot permanently lose the receipt.
+          dropPinnedJob(pinnedId);
+          return;
+        }
+        if (s.jobId && s.jobId !== pinnedId) {
+          // The response is not the pinned job (the fallback layer answers
+          // via the global selector): the pin semantics no longer hold.
+          // Drop the pin silently (neither the display nor the pagination
+          // generation moves — replaceIndexState resets the loading state
+          // of an in-flight failed page), and later ticks naturally fall
+          // back to the global poll. The named read proved it can never
+          // answer with this job again, so the id leaves the tracked set.
+          dropPinnedJob(pinnedId);
+          kbTrackedImportJobs.delete(pinnedId);
+          return;
+        }
+        replaceIndexState(s);
+        if (!s.running) {
+          // The terminal receipt renders on this tick, and this tick is
+          // display-only: it must never trigger loadColls (its embedded
+          // global-state read-back would override the receipt on the same
+          // tick, a review-P2 regression); the completion refresh moves to
+          // the hand-back tick, by which time the receipt has been fully
+          // displayed for one tick.
+          // Round-17 review P2: the receipt also moves into the
+          // unread-receipt store now, so it survives a full unmount and a
+          // pinImportJob reset that happen before the notice could render
+          // it; the store entry is dropped only on actual display (the
+          // hand-back tick below or the unread-notice effect).
+          storeTerminalReceipt(pinnedId, s);
+          pinnedReturningRef.current = true;
+          setReceiptPending(true);
+        }
+      };
       // 索引进度 1s 轮询(#817 B3 起走共享的 useIntervalWhen;回调 latest-ref
       // 取最新 replaceIndexState/loadColls/loadDocs/activeColl)。
       useIntervalWhen(async () => {
         // 发起时先钉住本次轮询的集:await 会跨越用户切集,闭包捕获的
         try {
           const pinnedId = pinnedJobId;
-          // The pin is no longer honest (unreadable job / foreign response):
-          // drop it and let later ticks fall back to the global poll. Both
-          // drop paths below share this block.
-          const dropPin = () => {
-            pinnedReturningRef.current = false;
-            setReceiptPending(false);
-            setPinnedJobId(null);
-            if (kbLastStartedJobId === pinnedId) kbLastStartedJobId = null;
-            kbTrackedImportJobs.delete(pinnedId);
-          };
           // Round-36 review P2: sweep started jobs that still owe a terminal
           // receipt before the pinned read. While the pinned read runs below,
           // the pinned job itself is excluded — that read collects it; in the
@@ -1304,47 +1414,13 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           // be skipped. This is what keeps a refusal observed between two
           // polls reachable when the user already confirmed the next import.
           await collectPendingReceipts(pinnedReturningRef.current ? null : pinnedId);
+          // Round-41 review P2: the sweep awaited above can span the Files
+          // button's pinImportJob — every decision below must re-check the
+          // CURRENT owner before acting on the stale captured id; the next
+          // tick re-reads under the new owner instead.
+          if (pinnedJobIdRef.current !== pinnedId) return;
           if (pinnedId && !pinnedReturningRef.current) {
-            let s;
-            try {
-              s = await invokeTauri('kb_index_status', { jobId: pinnedId });
-            } catch {
-              // The pinned job is no longer readable (e.g. cleaned up): drop
-              // the pin and fall back to the global state on the next tick.
-              dropPin();
-              return;
-            }
-            if (s.jobId && s.jobId !== pinnedId) {
-              // The response is not the pinned job (the fallback layer answers
-              // via the global selector): the pin semantics no longer hold.
-              // Drop the pin silently (neither the display nor the pagination
-              // generation moves — replaceIndexState resets the loading state
-              // of an in-flight failed page), and later ticks naturally fall
-              // back to the global poll.
-              dropPin();
-              return;
-            }
-            replaceIndexState(s);
-            if (!s.running) {
-              // The terminal receipt renders on this tick, and this tick is
-              // display-only: it must never trigger loadColls (its embedded
-              // global-state read-back would override the receipt on the same
-              // tick, a review-P2 regression); the completion refresh moves to
-              // the hand-back tick, by which time the receipt has been fully
-              // displayed for one tick.
-              // Round-17 review P2: the receipt also moves into the
-              // unread-receipt store now, so it survives a full unmount and a
-              // pinImportJob reset that happen before the notice could render
-              // it; the store entry is dropped only on actual display (the
-              // hand-back tick below or the unread-notice effect).
-              kbUnreadReceipts.set(pinnedId, s);
-              kbTrackedImportJobs.delete(pinnedId);
-              const merged = mergedUnreadReceipt();
-              unreadNoticeRef.current = merged ? merged.jobId : null;
-              setUnreadNotice(merged);
-              pinnedReturningRef.current = true;
-              setReceiptPending(true);
-            }
+            await runPinnedPhase(pinnedId);
             return;
           }
           // Round-6 review P2: the terminal receipt may have landed while the
@@ -1358,7 +1434,14 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
           // visible tick, then the global state and the completion refresh.
           const receiptHidden = pinnedId != null && !(sub === 'kb' && modelUsable);
           if (receiptHidden) return;
-          const s = await invokeTauri('kb_index_status'); replaceIndexState(s);
+          const s = await invokeTauri('kb_index_status');
+          // Round-41 review P2: ownership re-check after the global read — a
+          // pinImportJob that landed while it was outstanding already owns
+          // the display with fresh progress; applying the stale global state
+          // here would stomp it, clear a fresh unread receipt, and release
+          // the NEW owner's pin on the hand-back below.
+          if (pinnedJobIdRef.current !== pinnedId) return;
+          replaceIndexState(s);
           if (pinnedId) {
             // Hand-back tick: the global state takes over the display, and the
             // poll gate resets as the pin is cleared. This tick runs only when
@@ -1371,6 +1454,7 @@ const OutputLivePreview = ({ o, onOpen, outPreviewCache, runQueuedPreview, remem
             if (kbLastStartedJobId === pinnedId) kbLastStartedJobId = null;
             pinnedReturningRef.current = false;
             setReceiptPending(false);
+            pinnedJobIdRef.current = null;
             setPinnedJobId(null);
           }
           if (!s.running) {

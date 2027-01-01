@@ -22,7 +22,17 @@
 //   state whose unguarded dereference threw during render (the render guard
 //   itself is pinned below and exercised live in kb_smoke.js);
 // - the outputs-only view must not run the knowledge poll (paused in Outputs,
-//   resumed by the unified view's mount).
+//   resumed by the unified view's mount);
+// - a named read that RESOLVES after pinImportJob already moved the pin to
+//   the next import stores the superseded receipt without stomping the new
+//   owner's progress, returning flag, or receipt hold, and the next tick
+//   keeps the new owner pinned (round-41 review P2);
+// - a remount whose only surviving trace is a tracked id (no pin, a finished
+//   global state) still schedules the sweep that collects the refusal
+//   (round-41 review P2);
+// - a transient read error keeps the job tracked so a later tick collects
+//   its receipt, with a bounded retry budget for genuinely unreadable jobs
+//   (round-41 review P2).
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -79,6 +89,8 @@ const MODULE_DECLS = [
   'const kbUnreadReceipts = new Map();',
   'const mergedUnreadReceipt = () => {',
   'const kbTrackedImportJobs = new Set();',
+  'const KB_TRACKED_READ_FAILURE_LIMIT = 5;',
+  'const kbSweepReadFailures = new Map();',
 ].map(statementAt);
 
 // Hook order must stay fixed across renders, exactly as in the component.
@@ -93,20 +105,24 @@ const COMPONENT_DECLS = [
   'const unreadNoticeRef = useRef(unreadNotice ? unreadNotice.jobId : null);',
   'const clearUnreadReceipts = useCallback(() => {',
   'const [pinnedJobId, setPinnedJobId] = useState(() => kbLastStartedJobId || (unreadNotice ? unreadNotice.jobId : null));',
+  'const pinnedJobIdRef = useRef(pinnedJobId);',
   'const pinnedReturningRef = useRef(pinnedJobId != null && unreadNotice != null && unreadNotice.jobId === pinnedJobId);',
   'const pinImportJob = useCallback((jobId) => {',
-  'const indexing = !!(idx && idx.running) || pinnedJobId != null;',
+  'const indexing = !!(idx && idx.running) || pinnedJobId != null || kbTrackedImportJobs.size > 0;',
   'const collectPendingReceipts = async (excludeId) => {',
+  'const dropPinnedJob = (pinnedId) => {',
+  'const storeTerminalReceipt = (jobId, s) => {',
+  'const runPinnedPhase = async (pinnedId) => {',
   'useIntervalWhen(async () => {',
 ].map(statementAt);
 
 const moduleFactory = new Function(
-  `${MODULE_DECLS.join('\n')}\nreturn { kbLastStartedJobId, kbUnreadReceipts, mergedUnreadReceipt, kbTrackedImportJobs };`,
+  `${MODULE_DECLS.join('\n')}\nreturn { kbLastStartedJobId, kbUnreadReceipts, mergedUnreadReceipt, kbTrackedImportJobs, KB_TRACKED_READ_FAILURE_LIMIT, kbSweepReadFailures };`,
 );
 
 const componentFactory = new Function(
   'env',
-  `const { kbUnreadReceipts, mergedUnreadReceipt, kbTrackedImportJobs, invokeTauri, t,
+  `const { kbUnreadReceipts, mergedUnreadReceipt, kbTrackedImportJobs, KB_TRACKED_READ_FAILURE_LIMIT, kbSweepReadFailures, invokeTauri, t,
     useState, useRef, useCallback, useIntervalWhen, outputsOnly, modelUsable, loadColls, loadDocs, activeCollRef } = env;
 // kbLastStartedJobId is a module-level \`let\` in the real view — a var binding
 // keeps the extracted statements' reassignments legal inside this factory.
@@ -117,6 +133,11 @@ return {
   unreadNotice, setUnreadNotice, unreadNoticeRef, clearUnreadReceipts,
   pinnedJobId, setPinnedJobId, pinnedReturningRef, pinImportJob, indexing,
   collectPendingReceipts,
+  // The module-level let is a local var copy inside this factory: expose it
+  // through a live getter (a plain property would snapshot the render-time
+  // value) so flush() can sync callback writes back before the next render
+  // re-copies it from the module.
+  get kbLastStartedJobId() { return kbLastStartedJobId; },
 };`,
 );
 
@@ -173,7 +194,14 @@ const createHarness = ({
   const invokeTauri = (command, args) => {
     const call = { command, args };
     calls.push(call);
-    return Promise.resolve(backend ? backend(call) : null);
+    try {
+      const result = backend ? backend(call) : null;
+      // A rejected promise from the backend adopts the rejection; a synchronous
+      // throw converts to one, exactly like the Tauri command boundary.
+      return Promise.resolve(result);
+    } catch (e) {
+      return Promise.reject(e);
+    }
   };
 
   const render = () => {
@@ -190,6 +218,10 @@ const createHarness = ({
       const { slot, next } = pending.shift();
       slot.value = typeof next === 'function' ? next(slot.value) : next;
     }
+    // Sync the factory's local copy of the module-level `let` back before the
+    // next render re-copies it from the module: callbacks write the local, the
+    // real view writes the single module binding.
+    if (view) mod.kbLastStartedJobId = view.kbLastStartedJobId;
     render();
   };
 
@@ -229,18 +261,49 @@ const createHarness = ({
 // ── fixtures ────────────────────────────────────────────────────────────────
 
 // The mock backend mirrors the real status read: a named job id answers from
-// that job's row, anything else falls back to the global selector.
+// that job's row, anything else falls back to the global selector. Named reads
+// can be parked until the test resolves them (a click racing an in-flight
+// poll read) or made to reject (a transient store error that propagates out
+// of kb_index_status even though the job row exists).
 const makeStatusBackend = () => {
   const state = { named: {}, global: { running: false, done: 2, total: 2, failed: 0 } };
+  const deferred = new Map();
+  const failOnce = new Set();
+  const failAlways = new Set();
   const backend = (call) => {
     if (call.command === 'kb_index_status') {
       const id = call.args && call.args.jobId;
-      if (id) return state.named[id] !== undefined ? state.named[id] : state.global;
+      if (id) {
+        if (failAlways.has(id) || failOnce.delete(id)) {
+          return Promise.reject(new Error('database is locked'));
+        }
+        if (deferred.has(id)) {
+          const parked = deferred.get(id);
+          deferred.delete(id);
+          return parked;
+        }
+        return state.named[id] !== undefined ? state.named[id] : state.global;
+      }
       return state.global;
     }
     return null;
   };
-  return { state, backend };
+  // The parked promise reads the state at RESOLVE time, mirroring a backend
+  // that answers only after the state has moved on underneath it.
+  const deferNamed = (jobId) => {
+    let resolve;
+    const parked = new Promise((r) => { resolve = r; })
+      .then(() => (state.named[jobId] !== undefined ? state.named[jobId] : state.global));
+    deferred.set(jobId, parked);
+    return () => resolve();
+  };
+  return {
+    state,
+    backend,
+    deferNamed,
+    failNextNamed: (jobId) => failOnce.add(jobId),
+    failNamedAlways: (jobId) => failAlways.add(jobId),
+  };
 };
 
 const runningJob = (jobId, total) => ({
@@ -410,6 +473,181 @@ test('the outputs-only view pauses the knowledge poll and the unified view runs 
   // The unified knowledge view (the return) runs the poll again.
   const unified = createHarness({ backend, outputsOnly: false, lastStartedJobId: 'job-B', receipts: [refusedJob('job-B', 'refused.md')] });
   assert.equal(unified.interval.enabled, true, 'returning to Knowledge resumes the poll');
+});
+
+// ── round-41 review P2: a named read that resolves after the pin moved ──────
+
+test('a named read resolving after the pin moved stores the superseded receipt and leaves the new owner alone', async () => {
+  const { state, backend, deferNamed } = makeStatusBackend();
+  const h = createHarness({ backend });
+
+  // Start import B (the add-sources handler pins it and shows its progress).
+  state.named['job-B'] = runningJob('job-B', 2);
+  h.click('pinImportJob', 'job-B');
+  h.view.replaceIndexState(runningJob('job-B', 2));
+  await h.settle();
+  assert.equal(h.view.pinnedJobId, 'job-B', 'precondition: B owns the pin');
+
+  // Fire the poll tick manually but PARK it on B's named read: the answer
+  // only arrives after the click below (the reviewer's return order: C's
+  // start first, then B's terminal status).
+  const resolveB = deferNamed('job-B');
+  const parkedTick = h.interval.callback();
+  await new Promise((resolve) => { setImmediate(resolve); });
+  assert.equal(namedReads(h, 'job-B').length, 1, 'precondition: the tick is parked on B’s named read');
+
+  // While B's read is outstanding, the Files button's start of C resolves:
+  // pinImportJob hands the pin to C and replaces the progress display.
+  state.named['job-C'] = runningJob('job-C', 1);
+  h.click('pinImportJob', 'job-C');
+  h.view.replaceIndexState(runningJob('job-C', 1));
+  await h.settle();
+  assert.equal(h.view.pinnedJobId, 'job-C', 'precondition: C owns the pin now');
+
+  // B terminalizes and its parked read finally answers — AFTER the handoff.
+  state.named['job-B'] = refusedJob('job-B', 'late.md');
+  resolveB();
+  await parkedTick;
+  await h.settle();
+
+  // The superseded receipt is still stored for the unread notice…
+  const collected = h.mod.kbUnreadReceipts.get('job-B');
+  assert.ok(collected, 'B’s late terminal receipt must be stored');
+  assert.equal(collected.skippedFiles[0].name, 'late.md', 'the stored receipt carries the refusal');
+  assert.equal(h.view.unreadNotice && h.view.unreadNotice.jobId, 'job-B',
+    'the notice surfaces the superseded refusal');
+  // …but it must not stomp C's progress or claim the shared returning flag.
+  assert.equal(h.view.idx && h.view.idx.jobId, 'job-C', 'the display must stay on C');
+  assert.equal(h.view.idx.running, true, 'C is still running');
+  assert.equal(h.view.receiptPending, false, 'the returning hold belongs to C, not to B’s late read');
+
+  // The next tick keeps C pinned: no hand-back while C still runs.
+  await h.tick();
+  assert.equal(h.view.pinnedJobId, 'job-C', 'C keeps the pin');
+  assert.equal(h.mod.kbLastStartedJobId, 'job-C', 'C’s last-started marker survives the late read');
+  assert.equal(h.view.idx && h.view.idx.jobId, 'job-C', 'the display stays on C');
+  assert.equal(h.view.indexing, true, 'the poll stays enabled while C runs');
+  assert.equal(namedReads(h, 'job-B').length, 1, 'the superseded receipt is collected exactly once');
+});
+
+// ── round-41 review P2: a remount with only a tracked id still sweeps ───────
+
+test('a remount with a tracked job but no pin still schedules the sweep', async () => {
+  const { state, backend } = makeStatusBackend();
+  // The state that survives the unmount: C's id is still tracked, the
+  // last-started marker was already consumed (hand-back), no receipt is
+  // unread, and the global selector answers with the OLDER failed job A
+  // (import_jobs.rs orders done_with_errors ahead of the finished C).
+  // C refused a partial replacement while the view was away.
+  state.global = { jobId: 'job-A', running: false, done: 1, total: 3, failed: 2 };
+  state.named['job-C'] = refusedJob('job-C', 'remount.md');
+  const h = createHarness({ backend });
+  h.mod.kbTrackedImportJobs.add('job-C');
+  await h.settle();
+
+  assert.equal(h.view.pinnedJobId, null, 'precondition: no pin survives the remount');
+  assert.equal(h.view.unreadNotice, null, 'precondition: no unread receipt survived');
+  assert.equal(h.view.idx, null, 'precondition: no progress has been fetched yet');
+  assert.equal(h.interval.enabled, true,
+    'a tracked job must keep the poll enabled so its sweep can run');
+
+  await h.tick();
+  const collected = h.mod.kbUnreadReceipts.get('job-C');
+  assert.ok(collected, 'C’s refusal must be collected by the remounted sweep');
+  assert.equal(collected.skippedFiles[0].name, 'remount.md', 'the collected receipt carries C’s refusal');
+  assert.equal(h.view.unreadNotice && h.view.unreadNotice.jobId, 'job-C',
+    'the notice surfaces why the old index was kept');
+  assert.equal(h.mod.kbTrackedImportJobs.has('job-C'), false, 'the collected id leaves the tracked set');
+  assert.equal(h.view.idx && h.view.idx.jobId, 'job-A',
+    'the global selector answers with the older failed job A');
+});
+
+// ── round-41 review P2: a transient read error must not lose the receipt ────
+
+test('a transient sweep read error keeps the receipt collectable', async () => {
+  const { state, backend, failNextNamed } = makeStatusBackend();
+  const h = createHarness({ backend });
+
+  // B ran, was observed running by one tick, and terminalized between polls;
+  // C owns the pin and keeps the poll alive (C retains progress).
+  state.named['job-B'] = runningJob('job-B', 2);
+  h.click('pinImportJob', 'job-B');
+  h.view.replaceIndexState(runningJob('job-B', 2));
+  await h.settle();
+  await h.tick();
+  state.named['job-B'] = refusedJob('job-B', 'flaky.md');
+  state.named['job-C'] = runningJob('job-C', 1);
+  h.click('pinImportJob', 'job-C');
+  h.view.replaceIndexState(runningJob('job-C', 1));
+  await h.settle();
+
+  // The sweep's first read of B rejects: a transient store error propagates
+  // through kb_index_status even though B's row still exists.
+  failNextNamed('job-B');
+  await h.tick();
+
+  assert.equal(h.mod.kbTrackedImportJobs.has('job-B'), true,
+    'a rejected read is not proof of removal — B stays tracked');
+  assert.equal(h.view.pinnedJobId, 'job-C', 'C keeps the pin');
+  assert.equal(h.view.idx && h.view.idx.jobId, 'job-C', 'C keeps the display');
+
+  // The next tick retries B and collects the receipt.
+  await h.tick();
+  const collected = h.mod.kbUnreadReceipts.get('job-B');
+  assert.ok(collected, 'B’s refusal must still be collected after the transient error');
+  assert.equal(collected.skippedFiles[0].name, 'flaky.md', 'the recovered receipt carries the refusal');
+  assert.equal(h.view.unreadNotice && h.view.unreadNotice.jobId, 'job-B',
+    'the notice surfaces the recovered refusal');
+});
+
+test('a transient pinned-read error drops only the pin and keeps the receipt collectable', async () => {
+  const { state, backend, failNextNamed } = makeStatusBackend();
+  const h = createHarness({ backend });
+
+  state.named['job-B'] = runningJob('job-B', 2);
+  h.click('pinImportJob', 'job-B');
+  h.view.replaceIndexState(runningJob('job-B', 2));
+  await h.settle();
+
+  // B's pinned read rejects once (the same transient store error).
+  failNextNamed('job-B');
+  await h.tick();
+
+  assert.equal(h.mod.kbTrackedImportJobs.has('job-B'), true,
+    'the pinned job stays tracked after a transient read error');
+  assert.equal(h.view.pinnedJobId, null,
+    'the pin itself is dropped — the display must not stay stuck on an unreadable owner');
+
+  // The next tick's sweep recovers the terminal state once B lands it.
+  state.named['job-B'] = refusedJob('job-B', 'pinned-flaky.md');
+  await h.tick();
+  const collected = h.mod.kbUnreadReceipts.get('job-B');
+  assert.ok(collected, 'the receipt is collected by the sweep after the pin dropped');
+  assert.equal(collected.skippedFiles[0].name, 'pinned-flaky.md', 'the recovered receipt carries the refusal');
+});
+
+test('a tracked job whose reads keep failing is eventually dropped from the sweep', async () => {
+  const { state, backend, failNamedAlways } = makeStatusBackend();
+  const h = createHarness({ backend });
+
+  state.named['job-B'] = runningJob('job-B', 2);
+  h.click('pinImportJob', 'job-B');
+  h.view.replaceIndexState(runningJob('job-B', 2));
+  await h.settle();
+
+  // Every read of B rejects from here on: the budget must retry before it
+  // concludes the job is unreadable, then stop sweeping it.
+  failNamedAlways('job-B');
+  for (let i = 0; i < 8; i += 1) await h.tick();
+
+  assert.ok(
+    namedReads(h, 'job-B').length >= h.mod.KB_TRACKED_READ_FAILURE_LIMIT,
+    'the budget retries the read before concluding the job is unreadable',
+  );
+  assert.equal(h.mod.kbTrackedImportJobs.has('job-B'), false,
+    'persistent failures eventually stop the sweep');
+  assert.equal(h.mod.kbSweepReadFailures.has('job-B'), false,
+    'the failure budget is cleared with the job');
 });
 
 // ── source contract: the render guard on the collection add button ──────────
