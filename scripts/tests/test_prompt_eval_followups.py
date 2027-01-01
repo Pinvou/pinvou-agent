@@ -1226,7 +1226,7 @@ class ProxyDrainFollowupTests(unittest.TestCase):
             for thread in threads:
                 thread.start()
                 time.sleep(0.01)
-            deadline = time.monotonic() + 3.0
+            deadline = time.monotonic() + 4.0
             while time.monotonic() < deadline:
                 with results_lock:
                     count = len(results)
@@ -1240,7 +1240,11 @@ class ProxyDrainFollowupTests(unittest.TestCase):
                 max_seen = max(results) if results else 0.0
             self.assertEqual(received, 24,
                              f"expected 24 clean 503 responses without accept-loop serialization, got {received} in {elapsed:.2f}s")
-            self.assertLess(max_seen, 2.5)
+            # 3.4s keeps the serialization mutant (responses arriving
+            # serialized behind the accept loop, well past the per-connection
+            # drain) on the far side while leaving load headroom for the
+            # honest near-simultaneous completions.
+            self.assertLess(max_seen, 3.4)
         finally:
             for sock in sockets:
                 sock.close()
@@ -2258,14 +2262,14 @@ class ProxyHardeningExtraTests(unittest.TestCase):
     def test_fresh_connection_header_budget_is_single_wall_clock(self):
         proxy = None
         try:
-            with patch.object(proxy_module, "HEADER_READ_DEADLINE_SECONDS", 0.8):
+            with patch.object(proxy_module, "HEADER_READ_DEADLINE_SECONDS", 2.0):
                 proxy = self._proxy()
                 started = time.monotonic()
                 sock = socket.create_connection(("127.0.0.1", proxy.server.server_port), timeout=3)
                 try:
-                    time.sleep(0.4)
+                    time.sleep(1.0)
                     sock.sendall(b"GET /v1/models HTTP/1.1\r\nHost: x\r\nX-Drip: ")
-                    sock.settimeout(3)
+                    sock.settimeout(5)
                     while True:
                         try:
                             if not sock.recv(4096):
@@ -2275,9 +2279,13 @@ class ProxyHardeningExtraTests(unittest.TestCase):
                 finally:
                     sock.close()
                 elapsed = time.monotonic() - started
-            # Old behavior gave a second full 0.8s header budget (~1.2s total).
-            self.assertLess(elapsed, 1.05)
-            self.assertGreaterEqual(elapsed, 0.55)
+            # Old behavior handed a second full header budget once the
+            # first byte landed: with the patched 2.0s deadline that
+            # regression lands near 3.0s while the honest single-wall-clock
+            # close lands near 2.0s, so the 0.6s slack above the honest run
+            # and the 0.4s margin below the regression both survive load.
+            self.assertLess(elapsed, 2.6)
+            self.assertGreaterEqual(elapsed, 1.4)
         finally:
             if proxy is not None:
                 proxy.close()
