@@ -4410,6 +4410,74 @@ mod tests {
         }
     }
 
+    /// Round-39 review P2 (FE parity): persistence identifies the managed Kimi
+    /// Code entry on the ASCII-lowercased whole URL
+    /// (`identify_coding_plan_endpoint`'s `to_ascii_lowercase`), so a
+    /// mixed-case path spelling saved from the editable international Kimi
+    /// form canonicalizes to the official membership route in
+    /// `normalize_provider_metadata` BEFORE the K3.1 effort gate
+    /// (`normalize_route_limits`) consults the path-case-sensitive foundation
+    /// predicate — the stored Off then maps to Low. The frontend effort
+    /// picker must classify that same effective identity, or the form offers
+    /// a generic Off while save/reopen stores Low.
+    #[test]
+    fn mixed_case_kimi_membership_endpoint_canonicalizes_and_maps_off_to_low() {
+        let mut prefs = UserPrefs::default();
+        for base_url in [
+            "https://api.kimi.ai/coding/V1",
+            "HTTPS://API.KIMI.AI/CODING/V1",
+        ] {
+            let mut record = SavedModel {
+                auth_mode: None,
+                id: "kimi-mixed".into(),
+                name: "kimi-mixed".into(),
+                alias: None,
+                preset: ModelPreset::Kimi,
+                context_window_tokens: None,
+                max_output_tokens: None,
+                reasoning_effort: Some("off".into()),
+                model: "k3.1-pro".into(),
+                base_url: base_url.into(),
+                provider_kind: None,
+                vendor: None,
+                endpoint_mode: None,
+                image_capability_override: Default::default(),
+                vision_model_id: None,
+                api_key: String::new(),
+                credential_ref: None,
+                credential_state: CredentialState::Missing,
+                has_secret: false,
+                credential_action: None,
+                first_run_synthesized: false,
+            };
+            record.base_url = base_url.into();
+            prefs.advanced.saved_models.push(record);
+        }
+        prefs.normalize_saved_model_metadata();
+        let [first, second] = prefs.advanced.saved_models.as_slice() else {
+            panic!("two saved records expected");
+        };
+        for (record, saved_url) in [
+            (first, "https://api.kimi.ai/coding/v1"),
+            (second, "https://api.kimi.ai/coding/v1"),
+        ] {
+            assert_eq!(
+                record.base_url, saved_url,
+                "identify_coding_plan_endpoint must fold the path case and rewrite the stored route"
+            );
+            assert_eq!(
+                record.provider_kind.as_deref(),
+                Some(MODEL_PROVIDER_KIND_CODING_PLAN),
+                "the mixed-case spelling must classify as the managed coding-plan entry"
+            );
+            assert_eq!(
+                record.reasoning_effort.as_deref(),
+                Some("low"),
+                "the canonicalized K3.1 route must map the stored Off to Low on {saved_url}"
+            );
+        }
+    }
+
     #[test]
     fn official_kimi_route_predicate_mirrors_foundation_exact_routes() {
         for base in [

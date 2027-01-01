@@ -508,6 +508,29 @@ test('2026-11-03 catalog refresh lands in their provider groups (preset recognit
     assert.strictEqual(normalizeStoredReasoningEffort(edited, 'max'), 'max', `${model}: a suffix-only endpoint edit must round-trip stored max`);
     assert.deepStrictEqual([...reasoningEffortTiersForModel(edited)], k31Ladder, `${model}: the suffixed edit keeps the K3.1 ladder`);
   }
+  // Review round-39 P2: the same visible-vs-saved contract for a mixed-case
+  // path spelling of the membership route. The editable international Kimi
+  // form on `https://api.kimi.ai/coding/V1` (round-34's suffix strip does not
+  // fold case) used to resolve the generic Off/High table here while
+  // persistence identified the managed entry on the ASCII-lowercased whole
+  // URL (identify_coding_plan_endpoint), rewrote the stored base_url to the
+  // canonical spelling, and mapped the displayed Off to Low on the K3.1
+  // ladder — the visible selection contradicted the saved state. The picker
+  // must classify the same effective provider metadata: the mixed-case
+  // spelling resolves the K3.1 ladder before save, and the reopened
+  // canonical record keeps it.
+  const mixedCaseForm = k31('k3.1-pro', 'https://api.kimi.ai/coding/V1');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(mixedCaseForm)], k31Ladder, 'the mixed-case membership spelling resolves the K3.1 ladder before save');
+  assert.strictEqual(normalizeStoredReasoningEffort(mixedCaseForm, 'off'), 'low', 'the visible Off maps to the Low that persistence will store');
+  assert.strictEqual(normalizeStoredReasoningEffort(mixedCaseForm, 'low'), 'low', 'stored low stays low on the mixed-case spelling');
+  assert.strictEqual(normalizeStoredReasoningEffort(mixedCaseForm, 'max'), 'max', 'stored max stays max on the mixed-case spelling');
+  // Save→reopen: persistence canonicalizes the URL (and Off→Low); the
+  // reopened record resolves the same ladder from the canonical spelling and
+  // shows the stored Low.
+  const reopened = k31('k3.1-pro', 'https://api.kimi.ai/coding/v1');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(reopened)], k31Ladder, 'the reopened canonical record keeps the K3.1 ladder');
+  assert.strictEqual(normalizeStoredReasoningEffort(reopened, 'low'), 'low', 'the stored Low reopens visibly Low');
+  assert.strictEqual(reasoningEffortDisplayForTiers('low', [...reasoningEffortTiersForModel(reopened)]), 'low');
   // The SettingsView edit handlers must renormalize from the
   // persistence-effective endpoint, not the raw input: both call sites
   // (model-ID change over the edited base URL, and the base-URL edit
@@ -1144,6 +1167,14 @@ test('reasoningEffortTiersForModel: Kimi/Moonshot route fixtures match foundatio
     'https://api.kimi.ai/coding/v1/',
     'https://api.kimi.ai/coding/v1//',
     'HTTPS://API.KIMI.AI/coding/v1/',
+    // Managed-entry identity folds the path case: persistence identifies the
+    // coding-plan host on the ASCII-lowercased whole URL
+    // (identify_coding_plan_endpoint) and rewrites the stored base_url to the
+    // canonical spelling before the case-sensitive foundation predicate runs,
+    // so the picker must treat these spellings as the same membership route
+    // (otherwise the form offers a generic Off while save/reopen stores Low).
+    'https://api.kimi.ai/CODING/v1',
+    'https://api.kimi.ai/coding/V1',
   ]) {
     assert.deepStrictEqual(k3Membership(base), memberK3, `positive membership fixture: ${base}`);
     assert.deepStrictEqual(k31Membership(base), k31Tiers, `K3.1 attaches on official membership route: ${base}`);
@@ -1178,10 +1209,10 @@ test('reasoningEffortTiersForModel: Kimi/Moonshot route fixtures match foundatio
     // does not treat bare https://api.kimi.com|ai as a Kimi Code route (the bare
     // Moonshot host is a deliberate direct-platform exemption only). Adding an
     // isBareHttpsAuthority exemption to isExactKimiCodeBaseUrl must turn red.
+    // Path-case spellings of the membership route are NOT here: the managed
+    // entry identity folds them (see the positive membership fixtures above).
     'https://api.kimi.com',
     'https://api.kimi.ai',
-    'https://api.kimi.ai/CODING/v1',
-    'https://api.kimi.ai/coding/V1',
     'https://api.kimi.ai/coding',
     'http://api.kimi.ai/coding/v1',
     'https://api.kimi.ai:443/coding/v1',

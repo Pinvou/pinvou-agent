@@ -2346,9 +2346,25 @@ function isExactMoonshotPlatformBaseUrl(baseUrl) {
 }
 // Kimi Code membership-plan endpoints: api.kimi.com/coding/v1 (default) and
 // the official overseas alias api.kimi.ai/coding/v1 (bare k3 / k3-256k).
+// Persistence identifies the managed coding-plan entries on the
+// ASCII-lowercased whole URL (prefs::identify_coding_plan_endpoint's
+// to_ascii_lowercase, after the chat-completions suffix strip) and rewrites
+// the stored base_url to the canonical spelling on load;
+// findCloudProviderForModel already folds the same normalized comparison for
+// group attribution. The effort ladder must classify that same effective
+// identity: a mixed-case path spelling (`/coding/V1`) is the same managed
+// endpoint to persistence — which canonicalizes the route and then maps a
+// stored Off to Low on the K3.1 ladder — so treating the spelling as outside
+// the membership ladder offered a generic Off here while saving stored Low
+// (the visible selection contradicted the saved state; round-39 review P2).
+// Comparison-only like findCloudProviderForModel: callers keep passing the
+// raw spelling, and only an exact folded equality on the two official
+// membership URLs resolves — bare authorities, other paths, explicit ports,
+// query/fragment, userinfo, and lookalike hosts still fail closed.
 function isExactKimiCodeBaseUrl(baseUrl) {
-  return isExactHttpsRoute(baseUrl, 'api.kimi.com', 'coding/v1')
-    || isExactHttpsRoute(baseUrl, 'api.kimi.ai', 'coding/v1');
+  const folded = foldAsciiLower(normalizeOpenAiBaseUrl(baseUrl));
+  return folded === 'https://api.kimi.com/coding/v1'
+    || folded === 'https://api.kimi.ai/coding/v1';
 }
 // z.ai first-party Chat endpoint (Coding Plan / standard platform / the Zhipu
 // open platform's standard host).
