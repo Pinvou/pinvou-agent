@@ -25,11 +25,16 @@
 //!   可达，LRU 裁剪 = 删索引条目 + 删 ref + 后台 gc。
 //! - 已知限制：被 gitignore（含影子 exclude 列表）排除的文件不进入快照，恢复时
 //!   不会删除 turn 中新建的此类文件；`clean -fd` 不用 `-x`，避免误删 node_modules。
-//!   The only form that breaks this promise (the snapshot tracks a file at a
-//!   path occupied by a directory on disk, and the write-back physically
-//!   deletes the directory tree along with the ignored files inside) is
-//!   intercepted by the pre-restore replacement-conflict probes (the rewind
-//!   is refused; see `restore_checkpoint`).
+//!   The forms that broke this promise are all closed at restore time: the
+//!   replacement conflicts — the snapshot tracks a path whose on-disk form is
+//!   a directory holding ignored files (matched under the work tree's own
+//!   case semantics), or an ignored file occupies a path component a tracked
+//!   entry needs as a directory — refuse the whole rewind before any write
+//!   (see `restore_checkpoint`), and a rule flip (the restored snapshot's
+//!   `.gitignore` turns a locally ignored file cleanable) does not refuse at
+//!   all: the surviving set is admitted to the shadow repo's `info/exclude`
+//!   for the span of the post-write-back clean, so clean's own rule engine
+//!   keeps them.
 //!
 //! 数据布局（账本根下，与审计/产物同体系；会话删除时随私有目录整体清理）：
 //! ```text
@@ -2011,12 +2016,20 @@ pub fn diff_checkpoint(
 /// （.env 等）不在 ignored 覆盖内时（如 .gitignore 用 `!.env` 显式放行）会被
 /// `clean -fd` 波及，恢复流程在 clean 前后对其暂存/放回（见 [`RestoreOutcome`]）。
 /// The two pre-write-back replacement-conflict probes (2026-12-31/2027-01-01
-/// review P1) stop the only form that bypasses the guarantee above before
-/// checkout: when the snapshot tracks a path as a regular file while the same
-/// local path is a directory, checkout would physically delete the directory
-/// tree — if it holds sensitive rescue candidates or ignored files (absent
-/// from both the snapshot and the undo snapshot, which clean would keep) the
-/// whole rewind is refused and the workspace is untouched.
+/// review P1) stop the forms that bypass the guarantee above before checkout:
+/// when the snapshot tracks a path as a regular file while the same local
+/// path is a directory, checkout would physically delete the directory tree;
+/// and when an ignored file occupies a path component a tracked entry needs
+/// as a directory, the write-back removes it to rebuild that directory. If a
+/// replacement site or victim holds sensitive rescue candidates or ignored
+/// files (absent from both the snapshot and the undo snapshot, which clean
+/// would keep), the whole rewind is refused and the workspace is untouched.
+/// The 2027-01-01 review P1 rule-flip gap is handled without refusing:
+/// checkout restores the snapshot's `.gitignore`, so a file ignored under the
+/// local rules may become cleanable under the restored ones — the surviving
+/// set (enumerated before the write-back with the same rule engine clean
+/// uses) is admitted to the shadow repo's `info/exclude` between checkout and
+/// clean, and restored afterwards, so clean itself keeps them.
 pub fn restore_checkpoint(
     ledger_root: &Path,
     execution_root: &Path,
@@ -2155,6 +2168,22 @@ pub fn restore_checkpoint(
             );
         }
     }
+    // 2027-01-01 review P1 (third gap — the ignore-rule flip): the write-back
+    // restores the snapshot's `.gitignore`, so a file ignored under the LOCAL
+    // rules at restore start may become cleanable under the restored rules,
+    // and the post-write-back clean -fd would delete it although the module
+    // contract promises that files excluded from the snapshots survive a
+    // rewind. The sensitive layer stages its own candidates; ordinary ignored
+    // files have no staging layer, so their surviving set is enumerated HERE
+    // — before the write-back, under the same rule engine clean uses
+    // (`--exclude-standard`) — and admitted to the shadow repo's
+    // `info/exclude` after the write-back (see the admission below the
+    // checkout): for the span of the clean, clean's own engine judges them
+    // ignored and keeps them — no plaintext copies, no refusal, a rewind that
+    // flips rules still completes. Any enumeration failure aborts here,
+    // before the workspace is touched.
+    let clean_keep = write_clean_kept_patterns_spill(&repo, &execution_root)
+        .map_err(|error| error.context("枚举本地忽略文件失败（回退已中止，工作区未动）"))?;
     let staged_secrets =
         stage_rescue_candidates(&repo, &execution_root, &keep_dir, &rescue_candidates).map_err(
             |error| {
@@ -2220,11 +2249,48 @@ pub fn restore_checkpoint(
     // 判非 ignored 的进入放回清单，仍 ignored 的就地丢弃明文副本。本步不
     // 引入新的可失败分支（check-ignore 失败按「会被清理」的保守方向处理），
     // 「改写前失败 = 工作区不动」的语义保持不变。
+    //
+    // Before that judgment, admit the clean-surviving set (enumerated above,
+    // pre-write-back) to the shadow repo's info/exclude: the rules on disk
+    // are now the snapshot's, so a locally ignored file the snapshot flips to
+    // cleanable stays ignored for clean through the injected patterns (the
+    // staged-candidates judgment below consults the same file — a staged
+    // candidate that is also protected stays ignored, its original survives
+    // and the redundant plaintext copy is dropped, which is consistent).
+    // Failure here must not fall through to an unprotected clean: the
+    // write-back has already happened, so the guidance names the same
+    // idempotent-retry contract as the checkout failure above and never
+    // promises the in-app Undo (no recovery record exists yet on this path).
+    let exclude_backup = match clean_keep.as_ref() {
+        Some(spill) => match admit_clean_kept_patterns(&repo, spill.path()) {
+            Ok(backup) => Some(backup),
+            Err(admit_error) => {
+                let cleanup = fs::remove_dir_all(&keep_dir);
+                bail!(
+                    "写入清理保护规则失败（写回已完成，清理未执行；请直接重试，写回幂等会重做未完成的写回；敏感文件副本{}）: {admit_error:#}",
+                    if cleanup.is_ok() {
+                        "已清理"
+                    } else {
+                        "清理失败，明文副本滞留"
+                    }
+                );
+            }
+        },
+        None => None,
+    };
     let preserved = partition_staged_secrets(&repo, &execution_root, &staged_secrets, &keep_dir);
     // 2026-11-27 评审 P2：清理成败都进恢复处置——clean 失败不再跳过放回。
     // 暂存副本可能是仅存数据；失败路径仍尝试放回，并如实报告已完成的阶段
     // （checkpoint 已写回、新建文件未清理、敏感文件去向）与暂存目录位置。
     if let Err(clean_error) = git_ok(&repo, &execution_root, RESTORE_CLEAN_ARGS) {
+        // 恢复影子 exclude 原文优先于处置汇报：污染的规则会持续影响后续
+        // 快照/回退的忽略判定，而 ensure_repo 每次快照都会校正，这里先尽力
+        // 归位；失败仅留痕（下一次快照自愈）。
+        if let Some(backup) = exclude_backup.as_deref() {
+            if let Err(error) = restore_info_exclude(&repo, backup) {
+                eprintln!("[checkpoints] 恢复影子排除文件失败（下次快照自动校正）: {error:#}");
+            }
+        }
         let reinstated = reinstate_rescued_secret_files(&execution_root, &keep_dir, &preserved);
         let kept = if preserved.is_empty() {
             "无待放回文件"
@@ -2270,6 +2336,14 @@ pub fn restore_checkpoint(
     // 过期后对账消化），不阻塞回执。
     if let Err(error) = fs::remove_dir_all(&keep_dir) {
         eprintln!("[checkpoints] 恢复暂存目录清理失败（留待随账本生命周期处理）: {error:#}");
+    }
+    // clean 已结束：立即归位影子 exclude 原文，注入的保护规则不再影响后续
+    // 操作。被保护的文件留在工作区（回退前被忽略的文件全部存活）；若恢复
+    // 失败，下一次快照的 ensure_repo 会校正，不阻塞回执。
+    if let Some(backup) = exclude_backup.as_deref() {
+        if let Err(error) = restore_info_exclude(&repo, backup) {
+            eprintln!("[checkpoints] 恢复影子排除文件失败（下次快照自动校正）: {error:#}");
+        }
     }
     Ok(RestoreOutcome {
         undo,
@@ -2847,17 +2921,25 @@ fn find_tracked_conflict_with_rescue_candidates(
     if candidates.is_empty() {
         return Ok(false);
     }
-    let mut conflict_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    // 2027-01-01 review P1, scenario 1: the candidate ancestors come from the
+    // work-tree walk (the on-disk spelling) while the tracked listing carries
+    // the INDEX spelling. On a case-insensitive execution root both spellings
+    // resolve to the same on-disk name, so exact byte lookups miss the
+    // conflict (`item` tracked vs directory `Item/` — the write-back deletes
+    // the directory and the ignored note inside). Compare through the work
+    // tree's own case semantics instead.
+    let fold = fs_is_case_insensitive(execution_root);
+    let mut conflict_paths: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     for entry in candidates {
         let mut ancestor = entry.relative.parent();
         while let Some(dir) = ancestor {
             if dir.as_os_str().is_empty() {
                 break;
             }
-            conflict_paths.insert(dir.to_path_buf());
+            conflict_paths.insert(work_tree_path_key(dir, fold));
             ancestor = dir.parent();
         }
-        conflict_paths.insert(entry.relative.clone());
+        conflict_paths.insert(work_tree_path_key(&entry.relative, fold));
     }
     let spill = CheckpointSpill::create(repo)?;
     let output = git_listing_spilled(repo, execution_root, &["ls-files", "-z"], &spill)?;
@@ -2870,7 +2952,8 @@ fn find_tracked_conflict_with_rescue_candidates(
     let file = fs::File::open(spill.path()).context("open checkpoint tracked listing spill")?;
     let mut conflict = false;
     for_each_listing_record(std::io::BufReader::new(file), |record| {
-        if conflict_paths.contains(&platform::path_from_bytes(record)) {
+        let key = work_tree_path_key(&platform::path_from_bytes(record), fold);
+        if conflict_paths.contains(&key) {
             conflict = true;
         }
         Ok(())
@@ -2906,17 +2989,41 @@ fn find_tracked_conflict_with_rescue_candidates(
 /// wholesale. Symlinks are never followed (`symlink_metadata`), so a
 /// linked directory is not mistaken for a site.
 ///
-/// Ignored descendants: `git ls-files --others --ignored
+/// Replacement victims (2027-01-01 review P1, scenario 2 — the opposite
+/// direction): the same modified listing, but the conflict sits on an
+/// ANCESTOR component of the tracked path. When that component is occupied
+/// on disk by a non-directory — rules like `/sub` plus `!/sub/` keep a plain
+/// file `sub` ignored while the snapshot tracks `sub/readme.txt` — the
+/// write-back must rebuild the directory and removes the occupying file
+/// first (verified with a real Git fixture: modified listing
+/// `sub/readme.txt`, ignored listing `sub`, checkout replaced the file with
+/// the directory). The old probe skipped the record on `NotADirectory` and
+/// never inspected the ancestors, so the ignored occupant died although
+/// clean would have kept it; the victim set is therefore every ancestor
+/// component that lstats as a non-directory, shallow-to-deep, and an ignored
+/// listing record EQUAL to a victim conflicts just as an ignored descendant
+/// of a site does. A plain file occupying a component that is not ignored
+/// does not conflict: it is either tracked in a later snapshot (recoverable
+/// from there, the blessed replacement in
+/// restore_survives_rule_directory_occupied_by_a_plain_file) or untracked
+/// non-ignored territory clean -fd would delete anyway.
+///
+/// Ignored matching: `git ls-files --others --ignored
 /// --exclude-standard -z` is the same rule engine `clean -fd` (no `-x`)
 /// uses to keep ignored files, evaluated at the pre-write-back rule state
 /// (the workspace's own rules; a flip analysis of the snapshot's rules is
-/// the sensitive layer's concern and stays out of scope here). A listed
-/// record whose ancestor chain contains a site would be physically
-/// destroyed by the write-back while clean would have kept it — the exact
-/// contract breach. The listing streams one record at a time (memory
-/// bounded), ancestor chains are walked with plain parent steps and
-/// exact-membership lookups — the same shape as the rescue-candidate probe —
-/// and the site set is a few paths in any realistic workspace.
+/// handled by the clean-surviving admission in `restore_checkpoint`, not by
+/// refusal here). A listed record whose ancestor chain contains a site — or
+/// which is itself a victim — would be physically destroyed by the
+/// write-back while clean would have kept it — the exact contract breach.
+/// The listing streams one record at a time (memory bounded), ancestor
+/// chains are walked with plain parent steps and membership lookups — the
+/// same shape as the rescue-candidate probe — and the site/victim sets are
+/// a few paths in any realistic workspace. Both sets and the listing
+/// records are compared through [`work_tree_path_key`]: the modified
+/// listing carries the index spelling while the ignored listing carries the
+/// work-tree spelling, and on a case-insensitive root only folded comparison
+/// matches them (2027-01-01 review P1, scenario 1).
 ///
 /// Any failure is fail-closed before write-back (the caller aborts the
 /// whole rewind, the workspace is untouched); errors carry no paths.
@@ -2924,6 +3031,7 @@ fn find_ignored_descendant_replacement_conflict(
     repo: &Path,
     execution_root: &Path,
 ) -> Result<bool> {
+    let fold = fs_is_case_insensitive(execution_root);
     let spill = CheckpointSpill::create(repo)?;
     let output = git_listing_spilled(repo, execution_root, &["ls-files", "-m", "-z"], &spill)?;
     if !output.status.success() {
@@ -2933,18 +3041,41 @@ fn find_ignored_descendant_replacement_conflict(
         );
     }
     let file = fs::File::open(spill.path()).context("open checkpoint modified listing spill")?;
-    let mut replacement_sites: std::collections::HashSet<PathBuf> =
+    let mut replacement_sites: std::collections::HashSet<Vec<u8>> =
+        std::collections::HashSet::new();
+    let mut replacement_victims: std::collections::HashSet<Vec<u8>> =
         std::collections::HashSet::new();
     for_each_listing_record(std::io::BufReader::new(file), |record| {
+        if record.is_empty() {
+            return Ok(());
+        }
         let relative = platform::path_from_bytes(record);
-        // Same discipline as the rescue-candidate enumeration: vanished paths
-        // (concurrent deletion races) are skipped as no site; when an
-        // ancestor component is occupied by a regular file (NotADirectory)
-        // the tracked path cannot be a directory on disk (the snapshot tracks
-        // a directory entry and the write-back rebuilds the tree; see
-        // restore_survives_rule_directory_occupied_by_a_plain_file), so it is
-        // likewise not a replacement site; any other lstat failure fails as
-        // is — clean has not run yet, so aborting the rewind loses no file.
+        // Ancestor components shallow-to-deep: the first non-directory is the
+        // victim (nothing beneath it can exist), a missing component means
+        // checkout creates it (nothing to destroy), and NotADirectory means a
+        // SHALLOWER component already owns the victim slot (walked in this
+        // order). Other lstat failures fail closed — clean has not run yet,
+        // so aborting the rewind loses no file.
+        let components: Vec<_> = relative.components().collect();
+        let mut occupied = PathBuf::new();
+        for component in components.iter().take(components.len().saturating_sub(1)) {
+            occupied.push(component.as_os_str());
+            let metadata = match fs::symlink_metadata(execution_root.join(&occupied)) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => break,
+                Err(error) => return Err(error).context("读取跟踪路径祖先元数据失败"),
+            };
+            if !metadata.is_dir() {
+                replacement_victims.insert(work_tree_path_key(&occupied, fold));
+                break;
+            }
+        }
+        // The tracked path itself: a directory on disk is a replacement site
+        // (a vanished path or a content rewrite is neither site nor victim;
+        // NotADirectory is already attributed to an ancestor above). Same
+        // discipline as the rescue-candidate enumeration for the failure
+        // kinds.
         let metadata = match fs::symlink_metadata(execution_root.join(&relative)) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2952,11 +3083,11 @@ fn find_ignored_descendant_replacement_conflict(
             Err(error) => return Err(error).context("读取跟踪路径元数据失败"),
         };
         if metadata.is_dir() {
-            replacement_sites.insert(relative);
+            replacement_sites.insert(work_tree_path_key(&relative, fold));
         }
         Ok(())
     })?;
-    if replacement_sites.is_empty() {
+    if replacement_sites.is_empty() && replacement_victims.is_empty() {
         return Ok(false);
     }
     let spill = CheckpointSpill::create(repo)?;
@@ -2982,12 +3113,19 @@ fn find_ignored_descendant_replacement_conflict(
     let mut conflict = false;
     for_each_listing_record(std::io::BufReader::new(file), |record| {
         let relative = platform::path_from_bytes(record);
+        // The record itself may be the victim: an ignored plain file
+        // occupying a tracked path component dies with the write-back even
+        // though it has no ancestors.
+        if replacement_victims.contains(&work_tree_path_key(&relative, fold)) {
+            conflict = true;
+            return Ok(());
+        }
         let mut ancestor = relative.parent();
         while let Some(dir) = ancestor {
             if dir.as_os_str().is_empty() {
                 break;
             }
-            if replacement_sites.contains(dir) {
+            if replacement_sites.contains(&work_tree_path_key(dir, fold)) {
                 conflict = true;
                 break;
             }
@@ -3010,6 +3148,29 @@ fn ignore_flip_possible(path: &Path, flip_dirs: &[String]) -> bool {
     flip_dirs
         .iter()
         .any(|dir| dir.is_empty() || path.starts_with(&format!("{}/", dir.to_ascii_lowercase())))
+}
+
+/// 替换冲突探针的路径比较键。两份清单对同一盘上目录可能给出不同拼写：
+/// `ls-files -m`（读 index）给 index 拼写，`ls-files --others --ignored`
+/// （走工作区）给盘上拼写——大小写不敏感的执行根上二者解析到同一个名字，
+/// 逐字节查找会漏掉冲突（`item` 跟踪条目 vs 盘上目录 `Item/`，写回会连
+/// 带删除目录里的忽略文件，2027-01-01 review P1 场景 1）。执行根大小写
+/// 不敏感时按 ASCII 折叠比较（Unix/Windows 常见语义的最小保守子集）；大小
+/// 写敏感时保持原字节精确比较——敏感根上折叠会把真实存在的两个不同拼写
+/// 并成一个键，误拒合法回退。非 ASCII 字节原样参与：宿主对非 ASCII 的大小
+/// 写折叠是按 locale 的，ASCII 折叠既不覆盖也无法安全外推；漏掉一个仅非
+/// ASCII 大小写变体的冲突是被记录的残余风险（目录内同名非 ASCII 变体在
+/// 真实工作区罕见），误拒不丢任何文件、漏判则与旧行为同级。
+fn work_tree_path_key(path: &Path, fold: bool) -> Vec<u8> {
+    let bytes = platform::pathspec_bytes(path);
+    if fold {
+        bytes
+            .into_iter()
+            .map(|byte| byte.to_ascii_lowercase())
+            .collect()
+    } else {
+        bytes
+    }
 }
 
 /// 写回后、clean 前的最终保留判断：对每个已暂存候选询问 clean 的同一套
@@ -3076,6 +3237,173 @@ fn partition_staged_secrets(
         })
         .cloned()
         .collect()
+}
+
+/// 2027-01-01 review P1, scenario 3 (the ignore-rule flip): checkout-index
+/// restores the snapshot's `.gitignore`, so a file that is ignored under the
+/// LOCAL rules when the restore starts may become cleanable under the
+/// restored rules, and the post-write-back clean -fd would delete it although
+/// the module contract promises that files excluded from the snapshots
+/// survive a rewind (reproduced with a real Git fixture: snapshot rules
+/// `build/`, local rules `build/` + `*.local.md`, checkout restores the old
+/// rules, clean deletes notes.local.md). The sensitive layer stages its own
+/// candidates, but ordinary ignored files have no staging layer and a copied
+/// staging of arbitrary local documents would scale horribly
+/// (node_modules-class trees), so the surviving set is instead enumerated
+/// BEFORE the write-back — the listing runs with `--exclude-standard`, the
+/// same rule engine clean uses, at the pre-write-back rule state — and
+/// re-admitted to the shadow repo's `info/exclude` for the span of the clean
+/// (see [`admit_clean_kept_patterns`]): clean's own engine then judges them
+/// ignored and keeps them, whatever the restored rules say. The set is a
+/// superset of the actual flip (a file that stays ignored after the write
+/// back is protected harmlessly), which avoids materializing snapshot rule
+/// content just to evaluate it. The listing and the pattern file are
+/// streamed one record at a time; any failure before the write-back aborts
+/// the rewind with the workspace untouched (fail-closed). Returns `None`
+/// when nothing is ignored, so a clean workspace never pays the exclude
+/// rewrite. Non-UTF-8 path bytes round-trip raw on Unix; on Windows the
+/// listing's lossy spelling is accepted as the documented limitation of the
+/// platform path carrier (the same posture as `batch_check_ignored`).
+fn write_clean_kept_patterns_spill(
+    repo: &Path,
+    execution_root: &Path,
+) -> Result<Option<CheckpointSpill>> {
+    let listing = CheckpointSpill::create(repo)?;
+    let output = git_listing_spilled(
+        repo,
+        execution_root,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "-z",
+        ],
+        &listing,
+    )?;
+    if !output.status.success() {
+        bail!(
+            "git ls-files --ignored 失败: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let file = fs::File::open(listing.path()).context("open checkpoint ignored listing spill")?;
+    let patterns = CheckpointSpill::create(repo)?;
+    let mut writer = std::io::BufWriter::new(
+        fs::OpenOptions::new()
+            .write(true)
+            .open(patterns.path())
+            .context("open checkpoint keep-pattern spill")?,
+    );
+    let mut any = false;
+    for_each_listing_record(std::io::BufReader::new(file), |record| {
+        if record.is_empty() {
+            return Ok(());
+        }
+        let Some(line) = escaped_anchored_keep_pattern(record) else {
+            return Ok(());
+        };
+        // io::Write in scope via the BufWriter call below; the module has no
+        // blanket io import, so qualify explicitly.
+        {
+            use std::io::Write as _;
+            writer
+                .write_all(&line)
+                .context("write keep-pattern spill")?;
+            writer
+                .write_all(b"\n")
+                .context("write keep-pattern spill")?;
+        }
+        any = true;
+        Ok(())
+    })?;
+    {
+        use std::io::Write as _;
+        writer.flush().context("flush keep-pattern spill")?;
+    }
+    if !any {
+        // The patterns spill is dropped here and its file removed: an empty
+        // protection set must not rewrite the exclude file at all.
+        return Ok(None);
+    }
+    Ok(Some(patterns))
+}
+
+/// One anchored gitignore pattern (from the restore probe's `ls-files
+/// --others --ignored --exclude-standard` listing, NUL-delimited raw bytes)
+/// that matches exactly the listed path: the leading slash anchors at the
+/// work-tree root (without it the pattern would match the basename in every
+/// directory), gitignore metacharacters are backslash-escaped (`\` `*` `?`
+/// `[`), and trailing spaces — which gitignore strips — are escaped too. A
+/// trailing slash is stripped first (`ls-files` lists files; a directory
+/// form would silently change the pattern's meaning). Returns `None` for a
+/// record that is empty or only slashes, which the caller skips. Case
+/// matching follows the shadow repo's `core.ignorecase` (set from the
+/// execution root's semantics in `ensure_repo`), so a folded host matches
+/// folded spellings exactly like the rest of the rule engine.
+fn escaped_anchored_keep_pattern(record: &[u8]) -> Option<Vec<u8>> {
+    let mut end = record.len();
+    while end > 0 && record[end - 1] == b'/' {
+        end -= 1;
+    }
+    let path = &record[..end];
+    if path.is_empty() {
+        return None;
+    }
+    let trailing_spaces = path.iter().rev().take_while(|&&byte| byte == b' ').count();
+    let body_end = path.len() - trailing_spaces;
+    let mut pattern = Vec::with_capacity(path.len() + 2 + trailing_spaces);
+    pattern.push(b'/');
+    for (index, &byte) in path.iter().enumerate() {
+        if matches!(byte, b'\\' | b'*' | b'?' | b'[') || (index >= body_end && byte == b' ') {
+            pattern.push(b'\\');
+        }
+        pattern.push(byte);
+    }
+    Some(pattern)
+}
+
+/// Admit the enumerated surviving set to the shadow repo's `info/exclude`:
+/// append the anchored patterns behind the existing content and return the
+/// previous bytes as the backup for [`restore_info_exclude`]. Runs strictly
+/// between the write-back and the clean — after checkout restored the
+/// snapshot's rule files, before clean evaluates them — so clean's own rule
+/// engine (standard excludes include `info/exclude`) keeps every enumerated
+/// file regardless of the flip direction. The write is atomic and private;
+/// a crash between admission and [`restore_info_exclude`] leaves the
+/// injected patterns behind until the next `ensure_repo` rewrites the file
+/// canonically (the next snapshot or restore self-heals; snapshots and
+/// restores serialize on the workspace lock, so no concurrent reader sees a
+/// half-written file).
+fn admit_clean_kept_patterns(repo: &Path, patterns_path: &Path) -> Result<Vec<u8>> {
+    let exclude = repo.join("info").join("exclude");
+    let backup = match fs::read(&exclude) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error).context("读取影子排除文件失败"),
+    };
+    let mut payload = backup.clone();
+    if !payload.is_empty() && !payload.ends_with(b"\n") {
+        payload.push(b'\n');
+    }
+    payload.extend(fs::read(patterns_path).context("读取清理保护模式暂存失败")?);
+    if !payload.ends_with(b"\n") {
+        payload.push(b'\n');
+    }
+    crate::platform::filesystem::atomic_write_private(&exclude, &payload)
+        .context("写入影子排除文件失败")?;
+    Ok(backup)
+}
+
+/// Restore the shadow repo's `info/exclude` to the bytes captured before
+/// [`admit_clean_kept_patterns`]. Best-effort at both call sites (after a
+/// clean success and inside the clean failure branch): a failure leaves the
+/// injected patterns in place until the next `ensure_repo` rewrite, which is
+/// the documented self-heal.
+fn restore_info_exclude(repo: &Path, backup: &[u8]) -> Result<()> {
+    let exclude = repo.join("info").join("exclude");
+    crate::platform::filesystem::atomic_write_private(&exclude, backup)
+        .context("写入影子排除文件失败")
 }
 
 /// 逐记录流读 NUL 分隔的 `git ls-files -z` 清单 spill，对每条记录调用
@@ -3355,6 +3683,79 @@ mod tests {
     #[test]
     fn checkpoint_lru_cap_stays_at_100() {
         assert_eq!(MAX_CHECKPOINTS, 100);
+    }
+
+    /// 2027-01-01 review P1 (clean-surviving admission): the anchored keep
+    /// pattern must match EXACTLY the listed path — anchoring, metacharacter
+    /// escaping (a wildcard in a name would otherwise over-protect unrelated
+    /// paths), trailing-space escaping (gitignore strips them) and the
+    /// directory-form slash strip are all load-bearing; a plain
+    /// concatenation would make clean keep files it must remove.
+    #[test]
+    fn escaped_anchored_keep_pattern_matches_exactly_the_listed_path() {
+        assert_eq!(
+            escaped_anchored_keep_pattern(b"notes.local.md").as_deref(),
+            Some(b"/notes.local.md".as_slice()),
+        );
+        assert_eq!(
+            escaped_anchored_keep_pattern(b"sub/dir/notes.local.md").as_deref(),
+            Some(b"/sub/dir/notes.local.md".as_slice()),
+        );
+        // A wildcard in the name must not become a pattern wildcard: "/a*b"
+        // would also match "aXb" (over-protection = clean would keep a file
+        // it must remove). `?` is a single-char wildcard and `[` opens a
+        // class, so both escape; a lone `]` outside a class is literal in
+        // gitignore fnmatch and needs no escape.
+        assert_eq!(
+            escaped_anchored_keep_pattern(b"weird*name[1]?").as_deref(),
+            Some(b"/weird\\*name\\[1]\\?".as_slice()),
+        );
+        // Trailing spaces are stripped by gitignore unless escaped.
+        assert_eq!(
+            escaped_anchored_keep_pattern(b"trailing  ").as_deref(),
+            Some(b"/trailing\\ \\ ".as_slice()),
+        );
+        // A backslash in the name must not escape the anchor's semantics.
+        assert_eq!(
+            escaped_anchored_keep_pattern(b"back\\slash").as_deref(),
+            Some(b"/back\\\\slash".as_slice()),
+        );
+        // A directory-form record is defensive (ls-files lists files): the
+        // slash is stripped so the pattern stays an exact root-anchored path
+        // (gitignore's trailing slash would change it into a directory
+        // semantic); empty and slash-only records match nothing and are
+        // skipped.
+        assert_eq!(
+            escaped_anchored_keep_pattern(b"dir/").as_deref(),
+            Some(b"/dir".as_slice()),
+        );
+        assert_eq!(escaped_anchored_keep_pattern(b""), None);
+        assert_eq!(escaped_anchored_keep_pattern(b"///"), None);
+    }
+
+    /// The probe comparison key: byte-exact on a case-sensitive root (folding
+    /// there could merge two genuinely distinct spellings and refuse a
+    /// legitimate rewind), ASCII-folded on a case-insensitive one (the index
+    /// spelling and the work-tree spelling of the same on-disk name must
+    /// produce the same key), and non-ASCII bytes pass through untouched in
+    /// both modes.
+    #[test]
+    fn work_tree_path_key_folds_only_ascii_on_case_insensitive_roots() {
+        let path = Path::new("Item/Notizen.md");
+        let exact = work_tree_path_key(path, false);
+        assert_eq!(exact, b"Item/Notizen.md".to_vec());
+        let folded = work_tree_path_key(path, true);
+        assert_eq!(folded, b"item/notizen.md".to_vec());
+        assert_eq!(
+            work_tree_path_key(Path::new("item/notizen.md"), true),
+            folded,
+            "cross-spelling lookups must collide under folding",
+        );
+        // Distinct spellings stay distinct on a case-sensitive root.
+        assert_ne!(
+            work_tree_path_key(Path::new("item"), false),
+            work_tree_path_key(Path::new("Item"), false),
+        );
     }
 
     /// round-12 审（B-2 回归修复）：回拨 mtime 的测试助手统一走
@@ -5128,6 +5529,273 @@ mod tests {
         assert!(
             !exec.path().join("item/draft.txt").exists(),
             "the ordinary draft is clean's documented territory and must be removed"
+        );
+    }
+
+    /// 2027-01-01 review P1, scenario 3 (same-spelling guard): the snapshot
+    /// tracks `item` as a regular file while the workspace holds a directory
+    /// at the same path holding an ignored note. The write-back replaces the
+    /// directory — and physically deletes the ignored note with it — although
+    /// clean -fd (no -x) would have kept the note, so the whole rewind must
+    /// be refused before any write (reviewed at
+    /// [`find_ignored_descendant_replacement_conflict`]). This pins the
+    /// same-spelling detection the round-36 fix shipped; the case-insensitive
+    /// spelling variant and the opposite replacement direction below extend
+    /// the same contract.
+    #[test]
+    fn restore_refuses_directory_replacement_holding_ignored_files() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("icase-guard-ledger");
+        let exec = TestDir::new("icase-guard-exec");
+        exec.write("item", "v1\n");
+        exec.write(".gitignore", "*.local.md\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        // Local: replace the tracked file with a directory holding an ignored
+        // note, spelled identically to the tracked entry.
+        fs::remove_file(exec.path().join("item")).unwrap();
+        fs::create_dir_all(exec.path().join("item")).unwrap();
+        exec.write("item/notes.local.md", "my local notes\n");
+
+        let error = restore_checkpoint(ledger.path(), exec.path(), &first.id)
+            .err()
+            .expect("a replacement directory holding an ignored note must refuse the rewind");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("替换冲突") && rendered.contains("工作区未动"),
+            "the refusal must name the replacement conflict and the untouched workspace: {rendered}"
+        );
+        assert_eq!(
+            exec.read("item/notes.local.md").as_deref(),
+            Some("my local notes\n"),
+            "the ignored note must survive the refused rewind untouched"
+        );
+    }
+
+    /// 2027-01-01 review P1, scenario 1: the same replacement conflict as
+    /// above, but the on-disk directory is spelled differently from the
+    /// tracked entry (`item` tracked, directory `Item/`) on a
+    /// case-insensitive volume. Git lists the tracked path `item` as
+    /// modified and the ignored note under its work-tree spelling
+    /// `Item/notes.local.md`; the probe's exact `HashSet<PathBuf>` lookups
+    /// compared the two spellings byte-wise, missed the parent, let the
+    /// write-back through, and checkout physically deleted the note
+    /// (reproduced with a real Git fixture: modified listing `item`, ignored
+    /// listing `Item/notes.local.md`, checkout removes the note). Path
+    /// comparisons in the replacement-conflict probes must therefore use the
+    /// work tree's own case semantics: on a case-insensitive execution root
+    /// both sides are matched through ASCII-folded keys. Pinned red: the
+    /// exact-comparison probes let the rewind through and the note died.
+    #[test]
+    fn restore_refuses_case_insensitive_directory_replacement_conflict() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("icase-ledger");
+        let exec = TestDir::new("icase-exec");
+        if !fs_is_case_insensitive(exec.path()) {
+            // On a case-sensitive root the scenario is not a breach at all:
+            // the tracked `item` and the directory `Item` are distinct
+            // entries, checkout creates the file beside the directory, and
+            // the note survives — the destructive spelling mismatch cannot
+            // exist here (the fixture is exercised on case-insensitive CI
+            // hosts, including the reviewer's Windows and the macOS lanes).
+            eprintln!(
+                "[checkpoints] skipping case-insensitive replacement coverage: execution root is case-sensitive"
+            );
+            return;
+        }
+        exec.write("item", "v1\n");
+        exec.write(".gitignore", "*.local.md\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        // Local: replace the tracked file `item` with a directory `Item`
+        // (different spelling of the same on-disk name) holding the note.
+        fs::remove_file(exec.path().join("item")).unwrap();
+        fs::create_dir_all(exec.path().join("Item")).unwrap();
+        exec.write("Item/notes.local.md", "my local notes\n");
+        // Fixture anchors from the reproduced failure: the modified listing
+        // reports the INDEX spelling and the ignored listing reports the
+        // work-tree spelling.
+        let repo = repo_dir(ledger.path());
+        git_ok(&repo, exec.path(), &["read-tree", &first.commit]).unwrap();
+        let modified = git_ok(&repo, exec.path(), &["ls-files", "-m"]).unwrap();
+        assert_eq!(
+            modified.trim(),
+            "item",
+            "fixture: the modified listing must report the tracked spelling"
+        );
+        let ignored = git_ok(
+            &repo,
+            exec.path(),
+            &["ls-files", "--others", "--ignored", "--exclude-standard"],
+        )
+        .unwrap();
+        assert_eq!(
+            ignored.trim(),
+            "Item/notes.local.md",
+            "fixture: the ignored listing must report the work-tree spelling"
+        );
+
+        let error = restore_checkpoint(ledger.path(), exec.path(), &first.id)
+            .err()
+            .expect("a cross-spelling replacement conflict must refuse the rewind on a case-insensitive root");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("替换冲突") && rendered.contains("工作区未动"),
+            "the refusal must name the replacement conflict and the untouched workspace: {rendered}"
+        );
+        assert_eq!(
+            exec.read("Item/notes.local.md").as_deref(),
+            Some("my local notes\n"),
+            "the ignored note must survive the refused rewind untouched"
+        );
+    }
+
+    /// 2027-01-01 review P1, scenario 2: the opposite replacement direction.
+    /// The rules `/sub` plus `!/sub/` make the snapshot track `sub/readme.txt`
+    /// while an ignored regular FILE may occupy the path component `sub`.
+    /// Checkout-index must rebuild the directory to write the tracked entry,
+    /// so it removes the occupying file first (reproduced with a real Git
+    /// fixture: modified listing `sub/readme.txt`, ignored listing `sub`,
+    /// checkout replaced the file with the directory) — although clean -fd
+    /// would have kept the ignored file. The old probe only classified the
+    /// tracked path's own on-disk form and skipped the record on
+    /// `NotADirectory`, so the ignored ancestor was never seen. The probe
+    /// must additionally treat an ancestor component occupied by a
+    /// non-directory as a replacement victim and refuse when that victim is
+    /// ignored. Pinned red: the rewind proceeded and the local file's only
+    /// copy died.
+    #[test]
+    fn restore_refuses_ignored_file_at_tracked_path_component() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("victim-ledger");
+        let exec = TestDir::new("victim-exec");
+        exec.write(".gitignore", "/sub\n!/sub/\n");
+        exec.write("sub/readme.txt", "readme v1\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        // Local: remove the directory and occupy the path component with an
+        // ignored regular file (the `!/sub/` negation matches directories
+        // only, so the plain file stays ignored under the same rules).
+        fs::remove_dir_all(exec.path().join("sub")).unwrap();
+        exec.write("sub", "irreplaceable local data\n");
+
+        let error = restore_checkpoint(ledger.path(), exec.path(), &first.id)
+            .err()
+            .expect(
+                "a tracked entry whose path component holds an ignored file must refuse the rewind",
+            );
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("替换冲突") && rendered.contains("工作区未动"),
+            "the refusal must name the replacement conflict and the untouched workspace: {rendered}"
+        );
+        assert_eq!(
+            exec.read("sub").as_deref(),
+            Some("irreplaceable local data\n"),
+            "the ignored plain file must survive the refused rewind untouched"
+        );
+    }
+
+    /// 2027-01-01 review P1, scenario 3: the snapshot's `.gitignore` is older
+    /// than the local one. A note ignored under the CURRENT local rules
+    /// (`*.local.md`) becomes cleanable once checkout-index writes back the
+    /// snapshot's rules (only `build/`), and the subsequent clean -fd deletes
+    /// it — the module contract promises that files excluded from the
+    /// snapshots survive the rewind. The restore must complete (rule
+    /// restoration is the point of the rewind) while keeping every file that
+    /// was ignored when the restore started: the surviving set is admitted to
+    /// the shadow repo's info/exclude for the span of the clean and restored
+    /// afterwards, so clean's engine itself keeps them without any copied
+    /// plaintext. Pinned red: clean deleted the note after the rule flip.
+    /// The bound undo path replays the same machinery in the opposite
+    /// direction and must keep the note too.
+    #[test]
+    fn restore_preserves_locally_ignored_files_flipped_cleanable_by_restored_rules() {
+        if !git_available() {
+            return;
+        }
+        let ledger = TestDir::new("flip-ledger");
+        let exec = TestDir::new("flip-exec");
+        exec.write("ok.txt", "v1\n");
+        exec.write(".gitignore", "build/\n");
+        let first = create_checkpoint(
+            ledger.path(),
+            exec.path(),
+            Some(1),
+            CheckpointKind::Turn,
+            "t1",
+        )
+        .unwrap();
+        // Local turn state: extended rules + ignored notes at two depths, and
+        // an ordinary untracked file that clean's documented semantics must
+        // still remove (the protection may not over-protect).
+        exec.write(".gitignore", "build/\n*.local.md\n");
+        exec.write("ok.txt", "v2\n");
+        exec.write("notes.local.md", "root note\n");
+        exec.write("sub/notes.local.md", "nested note\n");
+        exec.write("junk-new.txt", "turn-new junk\n");
+
+        let outcome = restore_checkpoint(ledger.path(), exec.path(), &first.id)
+            .expect("a rule flip must not refuse the rewind");
+        assert_eq!(
+            exec.read(".gitignore").as_deref(),
+            Some("build/\n"),
+            "the snapshot's rules must be genuinely restored"
+        );
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v1\n"));
+        assert_eq!(
+            exec.read("notes.local.md").as_deref(),
+            Some("root note\n"),
+            "a file ignored when the restore started must survive the rule flip"
+        );
+        assert_eq!(
+            exec.read("sub/notes.local.md").as_deref(),
+            Some("nested note\n"),
+            "the nested ignored note must survive the rule flip too"
+        );
+        assert!(
+            !exec.path().join("junk-new.txt").exists(),
+            "untracked non-ignored files stay clean's documented territory"
+        );
+
+        // The bound undo path: back to the pre-restore state (local rules
+        // restored), the notes must still be alive afterwards.
+        restore_checkpoint(ledger.path(), exec.path(), &outcome.undo.id)
+            .expect("the bound undo must complete");
+        assert_eq!(
+            exec.read(".gitignore").as_deref(),
+            Some("build/\n*.local.md\n"),
+            "the undo must restore the local rules"
+        );
+        assert_eq!(exec.read("ok.txt").as_deref(), Some("v2\n"));
+        assert_eq!(
+            exec.read("notes.local.md").as_deref(),
+            Some("root note\n"),
+            "the note must survive the complete restore AND undo path"
         );
     }
 
