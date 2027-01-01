@@ -696,13 +696,15 @@ export function ProvidersSection({ t }) {
       await pending;
       if (agent === activeAgentRef.current) {
         setError('');
-        // 结束态保留展示（不自动收起）：关设置窗口重开仍能看到结果。
+        // Keep the final state on display (no auto-collapse): closing and
+        // reopening the settings window still shows the result.
         setInstallPhase('done');
       }
     } catch (e) {
       // 后端把取消写成失败退出；这里按结构化标记收口为「已取消」，不重复报
-      // 红错（不依赖中文文案子串，复审低危 5）。收口同样只发生在发起
-      // Agent 的标签页：切页后由跨挂载 heal 按记录的 outcome 收敛。
+      // 红错（不依赖中文文案子串，复审低危 5）。The wrap-up likewise happens
+      // only in the tab that initiated the Agent: after switching tabs, the
+      // cross-mount heal converges on the recorded outcome.
       if (agent === activeAgentRef.current) {
         if (String(e).includes('install_cancelled')) {
           setInstallPhase('cancelled');

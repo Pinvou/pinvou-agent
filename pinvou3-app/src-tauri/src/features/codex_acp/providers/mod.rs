@@ -2023,8 +2023,9 @@ impl ProviderManager {
         // 不生效、生效区展示陈旧（评审中危项）。与 switch 同锁防交错；current
         // 判定必须移入锁内（复审 N1）：否则「锁外判定 current==A → 并发 switch
         // 完成（config=B, current=B）→ 本线程持锁 apply A」会留下「CLI 配置=A、
-        // store.current=B」的分裂态。Round-32 review：锁已提前到凭据工作之前
-        // （快照→写入→提交为一个临界区），此处直接沿用已持有的两把锁。
+        // store.current=B」的分裂态。Round-32 review: the lock was moved ahead
+        // of the credential work (snapshot → write → commit as one critical
+        // section), so this site directly reuses the two already-held locks.
         // Round-39 review: the update pre-check ran outside this flock (the
         // record read happens before it), so a peer delete landing in that
         // window used to be resurrected by `upsert_locked` — reporting
