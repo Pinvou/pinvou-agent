@@ -275,8 +275,13 @@ class OracleSaltProtocolPins(unittest.TestCase):
         # The end-to-end forgery shape: the module computes the public
         # reference from its own argv at import time, prints every marker
         # line and hard-exits — no graded callable involved. Pre-fix this
-        # passed on both runners; the stdin secret it cannot read (consumed
-        # by the child program before the import) now fails reconciliation.
+        # passed on both runners; this forgery is salt-ignorant (it never
+        # consumes the stdin secret line), so its marker lines fail the
+        # parent's salt gate. That is not a secrecy claim: a same-
+        # interpreter forgery CAN read the secret at import time via
+        # sys.modules['__main__']._salt or a frame walk — the documented
+        # residual trust boundary (run_randomized_oracle docstring), which
+        # the salt protocol only raises the bar to, never eliminates.
         # Run through the real plain child spawn; the sandboxed variant is
         # covered by the shadow-import pins.
         with tempfile.TemporaryDirectory() as directory:
