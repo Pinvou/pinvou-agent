@@ -563,6 +563,21 @@ test('rejected rewind/undo invoke disarms the authoritative-reload mark (source 
   const helperClear = source.indexOf('lane.needsAuthoritativeReload = false;', helperStart);
   assert.ok(helperGuard > helperStart && helperClear > helperGuard,
     'the disarm helper mirrors the arm contract: native lanes only, clears the flag field');
+  // A4 P3-1 ownership plumbing: the disarm may only clear an arming this
+  // flow created, so the helper must read the captured record, select its
+  // token only on a sessionId match, and clear through that token — replacing
+  // the selection with a null pass-through would silently disarm a foreign
+  // flow's arming. Text-scanned like the rest of this tripwire (no VM
+  // function extraction, so there is no extraction set to keep in sync).
+  const helperBody = source.slice(helperStart, source.indexOf('function guardedReload', helperStart));
+  const recordAt = helperBody.indexOf('const record = rewindArmTokenRef.current;');
+  const tokenAt = helperBody.indexOf('const token = record && record.sessionId === sessionId ? record.token : null;');
+  const tokenClearAt = helperBody.indexOf('if (!clearNativeLaneAuthoritativeReload(lane, token)) return;');
+  assert.ok(recordAt >= 0 && tokenAt > recordAt && tokenClearAt > tokenAt,
+    'the disarm helper reads the captured arming record, selects the token only on a sessionId match, and clears through it');
+  const captureCount = source.split('rewindArmTokenRef.current = { sessionId, token: armToken };').length - 1;
+  assert.equal(captureCount, 2,
+    'both mutation flows capture the arm call\'s returned token (rewind + undo)');
   const disarmCount = source.split('disarmNativeLaneAuthoritativeReload(sessionId);').length - 1;
   assert.equal(disarmCount, 2,
     'the disarm runs exactly on the two invoke rejection paths (rewind + undo)');
@@ -578,11 +593,14 @@ test('rejected rewind/undo invoke disarms the authoritative-reload mark (source 
     ['confirmRewind', rewindBody, "await invoke('rewind_to_turn'"],
     ['confirmRewindUndo', undoBody, "await invoke('undo_last_rewind'"],
   ]) {
-    const armAt = body.indexOf('markNativeLaneAuthoritativeReload(getNativeLane(sessionId));');
+    const armAt = body.indexOf('const armToken = markNativeLaneAuthoritativeReload(getNativeLane(sessionId));');
+    const captureAt = body.indexOf('rewindArmTokenRef.current = { sessionId, token: armToken };');
     const invokeAt = body.indexOf(invokeMarker);
     const disarmAt = body.indexOf('disarmNativeLaneAuthoritativeReload(sessionId);');
     const rethrowAt = body.indexOf('throw invokeError;');
-    assert.ok(armAt >= 0 && invokeAt > armAt,
+    assert.ok(armAt >= 0 && captureAt > armAt,
+      name + ' captures the arm call\'s returned token after arming (A4 P3-1 ownership)');
+    assert.ok(invokeAt > captureAt,
       name + ' keeps the arm-before-mutation ordering (fail-safe for a mid-flight switch-away)');
     assert.ok(disarmAt > invokeAt && rethrowAt > disarmAt,
       name + ' disarms only after the rejected invoke and rethrows so the error still surfaces');
