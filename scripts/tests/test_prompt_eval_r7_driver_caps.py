@@ -876,6 +876,53 @@ class ManifestRunIdTypePins(unittest.TestCase):
                                   "string identity is minted")
             self.assertNotEqual(rows[0]["run_id"], manifest["run_id"])
 
+    def test_community_tampered_int_run_id_is_a_named_pre_spend_rejection(self):
+        # r13 review P3: the community driver adopted a truthy non-string
+        # run_id verbatim (`stored.get("run_id") or mint`); with an empty
+        # results.jsonl a hand-edited `run_id: 42` re-burned the whole plan
+        # under identity 42 and the int-stamped rows then wedged the next
+        # load_receipts (spend-then-wedge). Mirrors the suite guard's
+        # non-empty-string-or-null predicate with a named pre-spend
+        # rejection.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = community_args(root)
+            calls = []
+
+            def counting_model(argv, **kwargs):
+                calls.append(argv)
+                return SimpleNamespace(stdout=json.dumps(scripted_report()),
+                                       stderr="", returncode=0)
+
+            with community_runtime(community_driver), \
+                    patch.object(sandbox_module, "bounded_run",
+                                 side_effect=counting_model, create=True):
+                community_driver.run(args)
+            self.assertEqual(len(calls), 2,
+                             "the paired baseline/candidate trials are paid once")
+            manifest_file = args.output / "manifest.json"
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            manifest["run_id"] = 42
+            manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+            (args.output / "results.jsonl").unlink()
+            spend = AssertionError("model spend before validation")
+            with community_runtime(community_driver), \
+                    patch.object(sandbox_module, "bounded_run",
+                                 side_effect=spend, create=True):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(
+                            ValueError,
+                            r"run manifest run_id must be a non-empty string or null "
+                            r"\(got 42\)"):
+                        community_driver.run(args)
+            self.assertEqual(len(calls), 2,
+                             "the tampered identity must be rejected before "
+                             "any model spend (RED pre-fix: the plan re-ran "
+                             "under run_id 42 and the int-stamped rows "
+                             "wedged the next load_receipts)")
+            self.assertFalse((args.output / "results.jsonl").exists(),
+                             "no receipt may be recreated by the rejection")
+
 
 class SuitePostSpendContainedRowPins(unittest.TestCase):
     """P2-3 (r13 seal): the suite's post-spend I/O window (the stdout/

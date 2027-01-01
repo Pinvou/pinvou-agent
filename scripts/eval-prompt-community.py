@@ -307,7 +307,19 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     # 等值核对会先拒绝——不存在「延用旧内容哈希」的兼容路径。）
     if mf.exists():
         stored = stored_resume_manifest(mf)
-        manifest["run_id"] = stored.get("run_id") or provenance.run_id(manifest)
+        stored_run_id = stored.get("run_id")
+        # 采用前先做类型校验（r13 评审 P3，与 suite 驱动同一谓词）：手改
+        # manifest 里的 truthy 非 run_id（如 42）原先被 `run_id or 新铸`
+        # 原样采纳——results.jsonl 为空时下面的外来行守卫拦不住，整个计划
+        # 按 42 身份重烧真实模型花费，落账行的 int run_id 又让下一次
+        # load_receipts 以「回执行坏」楔死（先花费后楔死）。凡非「非空字
+        # 符串或 null」的形状一律在任何模型花费前点名拒绝。
+        if stored_run_id is not None and (not isinstance(stored_run_id, str)
+                                          or not stored_run_id):
+            raise ValueError(
+                f"{mf}: run manifest run_id must be a non-empty string "
+                f"or null (got {stored_run_id!r})")
+        manifest["run_id"] = stored_run_id or provenance.run_id(manifest)
         if stored != manifest:
             raise ValueError("resume requires identical protocol, sources, binaries and model")
     else:
