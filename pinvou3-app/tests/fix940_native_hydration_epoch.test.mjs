@@ -806,6 +806,136 @@ try {
     recovery.cancel();
   });
 
+  // PR #940 round-36 review P2 (finding 4): a stale activation's recovery
+  // state must not poison the re-activated session. Leave A while its third
+  // delayed reload is in flight, switch to B, return to A before the old
+  // response arrives: the spent step budget used to survive the switch, the
+  // completion arriving during the new initial read was swallowed by the
+  // stale in-flight flag (the onChatDone gate), the obsolete response
+  // resolved without any retry, and the fresh read's settle found all three
+  // steps spent — no timer, lane still cold, sending disabled with no further
+  // event. The view now resets the lane's recovery on the session-switch edge
+  // and a stale reload's settlement can no longer touch the current flight.
+  await test('re-activation resets the spent recovery budget; the stale reload neither gates completion nor exhausts the fresh chain', async () => {
+    const lane = createNativeLane();
+    const timers = createFakeTimers();
+    const state = { activeSessionId: SESSION_ID, requestEpoch: 0 };
+    let loadCalls = 0;
+    let churn = true; // every read skips hydration while the turn churn continues
+    let thirdReloadGate = null;
+
+    const bumpTurnBoundary = label => {
+      applyNativeChatEvent(lane, 'chat:turn_started', { session_id: SESSION_ID, turn_id: label });
+    };
+
+    const runLoadSession = async () => {
+      loadCalls += 1;
+      const call = loadCalls;
+      const readEpoch = state.requestEpoch;
+      const laneEpoch = lane.timelineReadEpoch || 0;
+      if (call === 4) {
+        // The third delayed reload: still pending when the user switches
+        // away and back (the reviewer's "leave during its third delayed
+        // reload, return before the old response arrives").
+        thirdReloadGate = deferred();
+        await thirdReloadGate.promise;
+      }
+      if (churn) bumpTurnBoundary(`first-churn-${call}`);
+      const hydration = await resolveNativeHydrationSnapshot(lane, laneEpoch, structuredClone(OLD_SAVED), {
+        reread: async () => {
+          if (churn) bumpTurnBoundary(`reread-churn-${call}`);
+          return structuredClone(STALE_PRETURN_REREAD);
+        },
+        sleep: async () => {},
+        isCurrent: () => state.requestEpoch === readEpoch,
+      });
+      if (hydration.aborted) return null;
+      // CodexAcpView.jsx stale guard: a superseded read nulls out before the
+      // hydration settle hook ever runs.
+      if (state.requestEpoch !== readEpoch) return null;
+      if (!hydration.skip) {
+        hydrateNativeLane(lane, hydration.saved,
+          (lane.timelineReadEpoch || 0) === laneEpoch
+            ? CONSISTENT_TIMELINE.map(event => ({ ...event }))
+            : lane.timeline);
+      }
+      recovery.onHydrationSettled(SESSION_ID, lane);
+      return hydration;
+    };
+
+    const guardedReload = sessionId => (
+      state.activeSessionId === sessionId ? runLoadSession() : Promise.resolve(null)
+    );
+
+    const recovery = createNativeColdHydrationRecovery(guardedReload, {
+      isActive: (sessionId, laneArg) => state.activeSessionId === sessionId && laneArg === lane,
+      setTimeout: (cb, ms) => timers.setTimeout(cb, ms),
+      clearTimeout: id => timers.clearTimeout(id),
+    });
+
+    // Phase 1 — the initial read churns through its rereads and the bounded
+    // delayed chain runs three reloads; the third stays in flight.
+    runLoadSession();
+    await flushMicrotasks();
+    assert.equal(loadCalls, 1, 'fixture: the initial churn read skipped');
+    assert.equal(lane.hydrated, false, 'fixture: the lane is cold');
+    assert.deepEqual(timers.delays(), [300], 'fixture: the delayed chain armed');
+    timers.runNext();
+    await flushMicrotasks();
+    timers.runNext();
+    await flushMicrotasks();
+    assert.equal(loadCalls, 3, 'fixture: two delayed reloads ran');
+    timers.runNext();
+    await flushMicrotasks();
+    assert.equal(loadCalls, 4, 'fixture: the third delayed reload started');
+    assert.ok(thirdReloadGate, 'fixture: the third delayed reload is in flight');
+
+    // Phase 2 — switch to B, then return to A before the old response
+    // arrives. The view's session-switch edge resets the lane's recovery
+    // state (pre-fix this hook did not exist, which is the defect).
+    state.activeSessionId = 'B';
+    state.requestEpoch += 1;
+    state.activeSessionId = SESSION_ID;
+    state.requestEpoch += 1;
+    if (typeof recovery.beginLaneActivation === 'function') {
+      recovery.beginLaneActivation(lane);
+    }
+
+    // Phase 3 — the fresh activation read starts, and a completion for A
+    // arrives while it is still in flight.
+    const newRead = runLoadSession();
+    await flushMicrotasks();
+    const loadsAfterNewReadStarted = loadCalls;
+    applyNativeChatEvent(lane, 'chat:done', { session_id: SESSION_ID, status: 'Completed' });
+    recovery.onChatDone(SESSION_ID, lane);
+    await flushMicrotasks();
+    assert.ok(
+      loadCalls > loadsAfterNewReadStarted,
+      'the completion during the fresh read must not be swallowed by the stale in-flight reload',
+    );
+
+    // The obsolete response arrives late (nulls out at the stale guard) and
+    // the fresh read settles with a skip.
+    thirdReloadGate.resolve();
+    await flushMicrotasks();
+    await newRead;
+    await flushMicrotasks();
+    assert.deepEqual(
+      timers.delays(),
+      [300],
+      'the fresh read must settle into a RESET budget, not the spent three-step chain',
+    );
+
+    // The churn subsides; the armed retry heals the lane and sending
+    // re-enables.
+    churn = false;
+    timers.runNext();
+    for (let i = 0; i < 20 && !lane.hydrated; i += 1) await flushMicrotasks();
+    assert.equal(lane.hydrated, true, 'the re-activated session self-heals');
+    assert.equal(Boolean(SESSION_ID && lane.hydrated), true, 'sessionReady flips so sending re-enables');
+    assert.equal(timers.count, 0, 'no further timers once hydrated');
+  });
+
   await test('CodexAcpView wires recovery into loadSession, guardedReload, chat:done, and unmount cleanup', () => {
     const viewSource = readFileSync(path.join(root, 'src', 'features', 'codex', 'CodexAcpView.jsx'), 'utf8');
     assert.ok(viewSource.includes('createNativeColdHydrationRecovery('), 'CodexAcpView constructs the recovery scheduler');
@@ -815,6 +945,10 @@ try {
     assert.match(viewSource, /if \(name === 'chat:done'\) \{[^}]*coldHydrationRecoveryRef\.current\?\.onChatDone\(sessionId, lane\);/,
       'chat:done event listener notifies recovery scheduler');
     assert.ok(viewSource.includes('recovery?.cancel()'), 'unmount cleanup cancels pending recovery timers');
+    assert.ok(
+      viewSource.includes('beginLaneActivation'),
+      'the session-switch edge resets the lane recovery state (round-36 finding 4)',
+    );
   });
 } finally {
   rmSync(temp, { recursive: true, force: true });

@@ -1524,7 +1524,7 @@ export function createNativeColdHydrationRecovery(reload, {
   const chainFor = (lane) => {
     let chain = laneChains.get(lane);
     if (!chain) {
-      chain = { step: 0, timer: null, generation: 0, inFlight: false };
+      chain = { step: 0, timer: null, generation: 0, inFlight: false, flightSeq: 0 };
       laneChains.set(lane, chain);
     }
     return chain;
@@ -1560,13 +1560,20 @@ export function createNativeColdHydrationRecovery(reload, {
   const runReload = (sessionId, lane) => {
     const chain = chainFor(lane);
     chain.inFlight = true;
+    // PR #940 round-36 review P2: a stale activation's reload may still be
+    // pending when the session is re-activated (beginLaneActivation below
+    // resets the chain and starts fresh flights). The obsolete flight must
+    // neither clear the current flight's in-flight marker in its settlement
+    // nor arm a settle from its dead context — both are guarded by the
+    // flight identity.
+    const flight = ++chain.flightSeq;
     let rejected = false;
     Promise.resolve()
       .then(() => reload(sessionId))
       .catch(() => { rejected = true; return null; })
       // .finally (not .then) keeps the base guarantee: inFlight resets on
       // every settled outcome, before the settle arm below runs.
-      .finally(() => { chain.inFlight = false; })
+      .finally(() => { if (chain.flightSeq === flight) chain.inFlight = false; })
       .then(() => {
         // A rejected reload (PR #940 round-6 review P2: the second
         // load_session issued from a chat:done trigger while the initial
@@ -1576,7 +1583,8 @@ export function createNativeColdHydrationRecovery(reload, {
         // could not send. Settle a failed attempt through the same bounded
         // chain as a settled hydration: retry while the lane is still the
         // active mounted owner, stop once hydrated or exhausted.
-        if (rejected && lane && !lane.hydrated && isActive(sessionId, lane)) {
+        if (rejected && lane && !lane.hydrated && isActive(sessionId, lane)
+          && chain.flightSeq === flight) {
           settleAndArm(sessionId, lane);
         }
       });
@@ -1604,6 +1612,26 @@ export function createNativeColdHydrationRecovery(reload, {
     // for a non-aborted hydration result.
     onHydrationSettled(sessionId, lane) {
       settleAndArm(sessionId, lane);
+    },
+    // Call when the view activates a session (its session-switch edge, before
+    // the fresh initial read starts). PR #940 round-36 review P2: recovery
+    // state belongs to ONE activation. Leaving a session while a delayed
+    // reload of its spent chain was in flight and returning later used to
+    // inherit that state: the stale in-flight marker swallowed the completion
+    // arriving during the fresh initial read (onChatDone's gate), the
+    // obsolete response resolved with no retry, and the fresh read's settle
+    // found all three steps spent — no timer, lane still cold, sending
+    // disabled with no further event. Reset the budget, kill the previous
+    // activation's pending delayed fires, and retire its in-flight reload:
+    // its settlement keeps the lane's state untouched (the flight identity
+    // guard in runReload).
+    beginLaneActivation(lane) {
+      const chain = chainFor(lane);
+      chain.step = 0;
+      chain.generation += 1;
+      clearLaneTimer(lane);
+      chain.flightSeq += 1;
+      chain.inFlight = false;
     },
     // Call on native chat:done after applyNativeChatEvent has processed it.
     onChatDone(sessionId, lane) {

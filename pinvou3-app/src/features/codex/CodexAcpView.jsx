@@ -3219,6 +3219,16 @@ export function CodexAcpView({
       skipNextActiveLoadRef.current = null;
       return;
     }
+    // PR #940 round-36 review P2: activating a native session resets its
+    // cold-hydration recovery state — the previous activation's spent step
+    // budget and stale in-flight marker belong to that activation, and a
+    // still-pending obsolete reload must neither gate this activation's
+    // chat:done completion nor leave the fresh read settling into an
+    // exhausted chain (the lane stayed cold and sending stayed disabled with
+    // no further event).
+    if (nativeSessionIdsRef.current.has(activeId)) {
+      coldHydrationRecoveryRef.current?.beginLaneActivation(getNativeLane(activeId));
+    }
     loadSession(activeId).catch(showError);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- load only on the session switch edge; loadSession/showError reference changes must not retrigger loading
   }, [activeId]);
