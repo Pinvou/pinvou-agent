@@ -999,6 +999,14 @@ pub struct ProviderManager {
     /// and the call is a no-op.
     #[cfg(test)]
     divergence_gate: Arc<DivergenceGate>,
+    /// Round-32 test seam: when armed (tests only), `save`'s Replace lane
+    /// parks here between its previous-secret capture and its keychain write
+    /// — the snapshot→write window the section lock now covers — so the
+    /// two-controlled-writers test can observe that a peer save cannot
+    /// complete inside it. Production construction leaves the gate idle and
+    /// the call is a no-op.
+    #[cfg(test)]
+    credential_snapshot_gate: Arc<DivergenceGate>,
 }
 
 /// Test-only rendezvous for the divergence-guard window (see the field doc
@@ -1079,6 +1087,14 @@ impl DivergenceGate {
         let (state, condvar) = &*self.state;
         *state.lock().unwrap() = DivergenceGateState::Released;
         condvar.notify_all();
+    }
+
+    /// Test side: arm the gate again for a second rendezvous on the same
+    /// instance (the Released state parks every later arrival, so a second
+    /// worker's arrival must be awaited against the Armed state, not probed
+    /// after the fact).
+    fn re_arm(&self) {
+        *self.state.0.lock().unwrap() = DivergenceGateState::Armed;
     }
 }
 
@@ -1183,6 +1199,8 @@ impl ProviderManager {
             switch_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             #[cfg(test)]
             divergence_gate: Arc::default(),
+            #[cfg(test)]
+            credential_snapshot_gate: Arc::default(),
         })
     }
 
@@ -1200,6 +1218,22 @@ impl ProviderManager {
         let gate = Arc::new(DivergenceGate::default());
         gate.arm();
         manager.divergence_gate = gate.clone();
+        (manager, gate)
+    }
+
+    /// Round-32 test-only constructor: `new_for_test` plus an ARMED
+    /// snapshot-window gate so the two-controlled-writers test can park a
+    /// save between its previous-secret capture and its keychain write —
+    /// the window the section lock must close — while a peer save runs.
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_armed_snapshot_gate(
+        root: &Path,
+        store_double: Arc<dyn CredentialStore + Send + Sync>,
+    ) -> (Self, Arc<DivergenceGate>) {
+        let mut manager = Self::new_for_test(root, store_double);
+        let gate = Arc::new(DivergenceGate::default());
+        gate.arm();
+        manager.credential_snapshot_gate = gate.clone();
         (manager, gate)
     }
 
@@ -1223,6 +1257,8 @@ impl ProviderManager {
             switch_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             #[cfg(test)]
             divergence_gate: Arc::default(),
+            #[cfg(test)]
+            credential_snapshot_gate: Arc::default(),
         }
     }
 
@@ -1246,6 +1282,8 @@ impl ProviderManager {
             switch_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             #[cfg(test)]
             divergence_gate: Arc::default(),
+            #[cfg(test)]
+            credential_snapshot_gate: Arc::default(),
         }
     }
 
@@ -1745,10 +1783,9 @@ impl ProviderManager {
             .as_ref()
             .and_then(|record| record.validated_credential_pointer(agent));
         // Round-40 review: track what THIS call wrote so the under-lock bail
-        // below can take it back — the credential work runs before the
-        // section lock (it can park on a keychain prompt), and a peer delete
-        // landing in that window must not leave the just-written key in the
-        // keychain under a reference no record names any more.
+        // below can take it back — a peer delete landing in the credential
+        // window must not leave the just-written key in the keychain under a
+        // reference no record names any more.
         let mut written_credential: Option<CredentialReference> = None;
         // The plaintext value THIS call wrote at `written_credential`. The
         // persist-failure take-back below re-reads the entry and only deletes
@@ -1768,6 +1805,32 @@ impl ProviderManager {
         // the surviving record advertises; a keyless delete reads None and
         // restores nothing (nothing was destroyed).
         let mut deleted_key_value: Option<String> = None;
+        // Round-32 review: the credential work is serialized through the
+        // section lock — the SNAPSHOT, the keychain write/delete, and the
+        // record commit form one critical section. It used to run BEFORE the
+        // locks (it can park on a keychain prompt), which left this window
+        // open: a CLI save for the SAME provider committed (rotated the
+        // deterministic slot) between this call's previous-secret capture and
+        // its own keychain write; this call's write then clobbered the
+        // peer's committed value, and a failed record commit restored the
+        // STALE captured previous over it — "checking only the last write"
+        // (current == this call's write) cannot see a peer commit that landed
+        // before the write. Every flock writer (GUI save, CLI save) runs THIS
+        // function, so moving the work inside the lock closes the window for
+        // all of them: a peer either finished completely before the capture
+        // (the capture sees its value, the restore puts it back) or waits
+        // behind this critical section. The known trade (round-37 review's
+        // degrade path): a keychain prompt now parks while holding the
+        // section, and a peer waiting longer than SECTION_LOCK_TIMEOUT
+        // proceeds unlocked with a warning — the pre-lock shape had the same
+        // degrade, only for a peer's whole credential window.
+        let lock = self.switch_lock(agent);
+        let _switch_guard = lock.lock();
+        // Round-37 review MAJOR: one flock across the fresh `current` read,
+        // the vendor-config apply AND the store persist — same split-brain
+        // closure as `switch` (a peer switch landing between the read and
+        // the persist used to leave config/store disagreeing).
+        let _section = self.store.section_lock();
         let credential = match api_key_action {
             CredentialEditAction::Replace => {
                 let key = api_key
@@ -1806,6 +1869,13 @@ impl ProviderManager {
                             anyhow::bail!("读取 Provider 现有凭据失败，已拒绝覆盖：{message}");
                         }
                     };
+                // Round-32 test seam: parks between the previous-secret
+                // capture and the keychain write — the snapshot→write window
+                // the section lock covers — so the two-controlled-writers
+                // test can prove a peer save cannot complete inside it.
+                // No-op unless armed by a test.
+                #[cfg(test)]
+                self.credential_snapshot_gate.wait_while_armed();
                 self.credentials.set(&reference, key)?;
                 written_credential = Some(reference.clone());
                 written_key_value = Some(key.to_string());
@@ -1939,37 +2009,28 @@ impl ProviderManager {
                 .map(|record| record.created_at.clone())
                 .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
         };
-        // Round-44 review: the KeepExisting arms decide from the pre-lock
-        // keychain read (an AUTHORITATIVE backend read since round-51 —
-        // a cache-served "still there" would have kept a peer-rotated
-        // reference stale) and the pre-lock record clone (the credential
-        // work runs before the section lock because it can park on a
-        // keychain prompt). A peer `--delete-key` landing in that window
-        // removes the keychain entry AND clears the record's credential;
-        // re-derive the carried reference from the fresh record under the
-        // held lock so the upsert cannot resurrect a `has_credential: true`
-        // whose keychain entry is already gone.
+        // Round-44 review: the KeepExisting arms decide from the keychain read
+        // (an AUTHORITATIVE backend read since round-51 — a cache-served
+        // "still there" would have kept a peer-rotated reference stale) and
+        // the pre-lock record clone. A peer `--delete-key` landing before the
+        // held lock removes the keychain entry AND clears the record's
+        // credential; re-derive the carried reference from the fresh record
+        // under the held lock so the upsert cannot resurrect a
+        // `has_credential: true` whose keychain entry is already gone.
         let keep_existing_carry = matches!(api_key_action, CredentialEditAction::KeepExisting)
             && written_credential.is_none();
         // 编辑**生效中**的 Provider 必须同步重写 CLI 配置，否则 base_url/模型
         // 不生效、生效区展示陈旧（评审中危项）。与 switch 同锁防交错；current
         // 判定必须移入锁内（复审 N1）：否则「锁外判定 current==A → 并发 switch
         // 完成（config=B, current=B）→ 本线程持锁 apply A」会留下「CLI 配置=A、
-        // store.current=B」的分裂态。
-        let lock = self.switch_lock(agent);
-        let _switch_guard = lock.lock();
-        // Round-37 review MAJOR: one flock across the fresh `current` read,
-        // the vendor-config apply AND the store persist — same split-brain
-        // closure as `switch` (a peer switch landing between the read and
-        // the persist used to leave config/store disagreeing).
-        let _section = self.store.section_lock();
+        // store.current=B」的分裂态。Round-32 review：锁已提前到凭据工作之前
+        // （快照→写入→提交为一个临界区），此处直接沿用已持有的两把锁。
         // Round-39 review: the update pre-check ran outside this flock (the
-        // credential work between the two locks can park on a keychain
-        // prompt), so a peer delete landing in that window used to be
-        // resurrected by `upsert_locked` — reporting `has_credential: true`
-        // from the stale `existing` clone while the real credential was
-        // already gone. Re-validate under the held lock: updating a record a
-        // peer removed fails honestly instead.
+        // record read happens before it), so a peer delete landing in that
+        // window used to be resurrected by `upsert_locked` — reporting
+        // `has_credential: true` from the stale `existing` clone while the
+        // real credential was already gone. Re-validate under the held lock:
+        // updating a record a peer removed fails honestly instead.
         // Round-48 test seam: parks a test worker here — between the
         // pre-lock read above and the fresh re-read below — so the test can
         // land a peer store write inside the exact window this guard
@@ -2917,6 +2978,190 @@ mod tests {
         worker.join().unwrap();
         assert!(done.load(Ordering::SeqCst));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Round-32 review: the credential SNAPSHOT, the keychain write and the
+    /// record commit are one section-lock critical section, so a CLI save of
+    /// the SAME provider can no longer commit between the desktop save's
+    /// previous-secret capture and its keychain write. Two controlled writers
+    /// replay the reviewer's ordering: writer 1 parks inside that window
+    /// (snapshot taken, write not yet landed) while a peer save of the same
+    /// provider runs; the peer must be unable to capture, write, or commit
+    /// there. When writer 1's record commit then FAILS, its rollback restores
+    /// the value it captured — correct, because no peer value could land
+    /// inside the serialized window — and the peer's subsequent save runs on
+    /// top of the rolled-back state and commits cleanly. On the pre-fix shape
+    /// the peer's pre-lock credential work completed inside the parked window
+    /// (its rotation landed mid-park) and writer 1's stale-previous rollback
+    /// then destroyed the peer's committed secret.
+    #[test]
+    #[cfg(unix)]
+    fn peer_save_cannot_commit_inside_the_desktop_snapshot_window() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = section_test_dir("snapshot-window-two-writers-");
+        let store_double = Arc::new(RecordingCredentialStore::new());
+        // The bootstrap save must run on a gate-IDLE manager: the armed gate
+        // parks the Replace lane between capture and write, so seeding state
+        // through the writers' manager would deadlock before the test even
+        // starts. Both managers share the same store file, and every mutator
+        // reloads from disk first.
+        let bootstrap = ProviderManager::new_for_test(&root, store_double.clone());
+        let created = bootstrap
+            .save(
+                "codex",
+                None,
+                "Rotation Target".into(),
+                "https://rotation.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-v0-original".into()),
+                CredentialEditAction::Replace,
+            )
+            .expect("keyed create saves");
+        let (manager, snapshot_gate) =
+            ProviderManager::new_for_test_with_armed_snapshot_gate(&root, store_double.clone());
+        let manager = Arc::new(manager);
+        let reference = CredentialReference::for_acp_provider("codex", &created.id);
+        assert_eq!(
+            store_double
+                .get_authoritative(&reference)
+                .unwrap()
+                .as_deref(),
+            Some("sk-v0-original"),
+            "bootstrap state: the original secret sits at the canonical slot"
+        );
+
+        // Writer 1 (the desktop save): parks between its previous-secret
+        // capture and its keychain write, holding the switch + section locks.
+        let writer1_manager = manager.clone();
+        let created_id = created.id.clone();
+        let writer1 = std::thread::spawn(move || {
+            writer1_manager.save(
+                "codex",
+                Some(&created_id),
+                "Rotation Target".into(),
+                "https://rotation.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-v1-desktop".into()),
+                CredentialEditAction::Replace,
+            )
+        });
+        assert!(
+            snapshot_gate.wait_until_arrived(std::time::Duration::from_secs(10)),
+            "writer 1 must reach the parked snapshot window"
+        );
+        assert_eq!(
+            store_double
+                .get_authoritative(&reference)
+                .unwrap()
+                .as_deref(),
+            Some("sk-v0-original"),
+            "writer 1 is parked AFTER its snapshot but BEFORE its write: the slot still holds v0"
+        );
+
+        // Writer 2 (the CLI save of the same provider): must not be able to
+        // capture, write, or commit inside writer 1's critical section.
+        let done = Arc::new(AtomicBool::new(false));
+        let done_in = done.clone();
+        let writer2_manager = manager.clone();
+        let writer2_id = created.id.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let writer2 = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let result = writer2_manager.save(
+                "codex",
+                Some(&writer2_id),
+                "Rotation Target".into(),
+                "https://rotation.example.com/v1".into(),
+                None,
+                None,
+                None,
+                ProviderWireApi::Openai,
+                Some("sk-v2-cli".into()),
+                CredentialEditAction::Replace,
+            );
+            done_in.store(true, Ordering::SeqCst);
+            result
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("writer 2 must start");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "the peer save must not complete inside writer 1's parked snapshot window"
+        );
+        assert_eq!(
+            store_double
+                .get_authoritative(&reference)
+                .unwrap()
+                .as_deref(),
+            Some("sk-v0-original"),
+            "the peer must not even write its key inside the window"
+        );
+
+        // Writer 1's record commit fails (read-only data dir). Its rollback
+        // restores the value it captured — no peer value could land inside
+        // the serialized window, so the stale-previous hazard cannot fire.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555))
+            .expect("make the data dir read-only");
+        let fault_induced = std::fs::write(root.join(".persist-fault-probe"), b"x").is_err();
+        assert!(
+            fault_induced,
+            "chmod read-only must be enforced on this host"
+        );
+        snapshot_gate.release();
+        let _writer1_error = writer1
+            .join()
+            .expect("writer 1 must not panic")
+            .expect_err("writer 1's record commit must fail on the read-only data dir");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the data dir");
+
+        // Writer 2 waited out writer 1's critical section and now runs its own
+        // snapshot→write→commit on top of the rolled-back state. Its Replace
+        // lane must not commit into the read-only window, so re-arm the gate:
+        // writer 2 parks again between its capture and its write and is only
+        // released once the data dir is writable. If writer 2 slipped past
+        // the re-arm the moment writer 1's locks dropped (its park exits on
+        // the Armed write), it completes on its own and the bounded wait
+        // times out harmlessly.
+        snapshot_gate.re_arm();
+        if snapshot_gate.wait_until_arrived(std::time::Duration::from_secs(3)) {
+            snapshot_gate.release();
+        }
+        let writer2_record = writer2
+            .join()
+            .expect("writer 2 must not panic")
+            .expect("the peer save must commit cleanly after writer 1 rolled back");
+        assert_eq!(
+            writer2_record.id, created.id,
+            "the peer save updates the same provider record"
+        );
+        assert_eq!(
+            store_double
+                .get_authoritative(&reference)
+                .unwrap()
+                .as_deref(),
+            Some("sk-v2-cli"),
+            "the peer's committed rotation must be the final slot value"
+        );
+        assert_eq!(
+            manager
+                .store()
+                .record_after_reload("codex", &created.id)
+                .and_then(|record| record.validated_credential_pointer("codex")),
+            Some(reference),
+            "the surviving record must keep advertising the canonical slot"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// A first-ever mutation on a fresh home: the store's parent directory
