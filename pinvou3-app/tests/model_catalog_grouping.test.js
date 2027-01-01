@@ -47,12 +47,14 @@ vm.runInContext(
   `this.stripChatCompletionsSuffixProbe = stripChatCompletionsSuffixProbe;\n` +
   `this.normalizeEndpointUrl = normalizeEndpointUrl;\n` +
   `this.normalizeOpenAiBaseUrl = normalizeOpenAiBaseUrl;\n` +
-  `this.isOfficialKimiRouteBaseUrl = isOfficialKimiRouteBaseUrl;\n`,
+  `this.isOfficialKimiRouteBaseUrl = isOfficialKimiRouteBaseUrl;\n` +
+  `this.identifiedCodingPlanRoute = identifiedCodingPlanRoute;\n` +
+  `this.ridesLocalReasoningRoute = ridesLocalReasoningRoute;\n`,
   ctx,
   { filename: srcPath },
 );
 
-const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers, reasoningProviderForModel } = ctx;
+const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers, reasoningProviderForModel, ridesLocalReasoningRoute, identifiedCodingPlanRoute } = ctx;
 
 // i18n 测试替身:复刻实际字典里会用到的字段
 const t = {
@@ -1948,15 +1950,25 @@ test('the catalog mirror trims identity strings with the Rust str::trim set (rou
 // trailing slashes insignificant — the same semantics as the
 // foundation-family twins. A mixed-case path is the neighboring relay
 // route on BOTH sides, so neither layer attaches the contract there.
-test('the K3.1 attachment arm keeps path case like is_official_kimi_route_base_url (round-11 finding 10)', () => {
+test('the K3.1 attachment arm keeps path case like is_official_kimi_route_base_url except the managed rewrite (round-11 finding 10, corrected round-32)', () => {
   const tiers = (model) => [...(reasoningEffortTiersForModel(model) || [])];
-  // Mixed-case PATH: the backend attachment gate no longer folds it (the
-  // foundation comparison keeps the path exact), so the stored effort
-  // passes through and the FE must keep exposing the generic ladder
-  // (['off','high']) — a null here would HIDE a control the engine keeps,
-  // the one direction this surface must never drift. A whole-URL
-  // lowercase revert goes red on the first two legs.
-  for (const url of ['https://Api.Kimi.AI/CODING/V1/', 'https://api.moonshot.cn/V1/']) {
+  // Round-32 982 P2 correction, verified against the real normalize_record:
+  // the K3.1 drop ALSO attaches through identify_coding_plan_endpoint, which
+  // folds ASCII case over the whole stripped URL and rewrites vendor/base_url
+  // BEFORE the path-sensitive gate runs. The mixed-case MANAGED Kimi Code
+  // spellings therefore land where the backend CLEARS the stored effort —
+  // the FE must attach (null) there or it offers a ladder the save silently
+  // drops (the round-32 draft repro). The moonshot.cn hosts are NOT in the
+  // managed table: their mixed-case path stays the neighboring route on both
+  // sides and keeps the generic ladder.
+  for (const url of ['https://Api.Kimi.AI/CODING/V1/', 'https://api.kimi.com/coding/V1']) {
+    assert.strictEqual(
+      reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
+      null,
+      `the managed Kimi Code spelling ${url} canonicalizes onto the contract on both sides`,
+    );
+  }
+  for (const url of ['https://api.moonshot.cn/V1/']) {
     assert.deepStrictEqual(
       tiers({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
       ['off', 'high'],
@@ -1981,13 +1993,15 @@ test('the K3.1 attachment arm keeps path case like is_official_kimi_route_base_u
     ['off', 'high'],
     'a non-canonical path does not attach the K3.1 contract on either side',
   );
-  // The per-host/model K3 tiered ladder shares the foundation's
-  // path-sensitive semantics: a mixed-case path is a neighboring route
-  // there (is_exact_https_route), not the official endpoint.
+  // The per-host/model K3 tiered ladder judges the EFFECTIVE saved route
+  // too (round-32 982 P2): the mixed-case managed URL canonicalizes onto the
+  // exact Kimi Code route before the engine resolves its ladder, so the FE
+  // must ride the tiered ladder there — the generic ladder would let the UI
+  // persist an off the engine's tiered shaper rewrites.
   assert.deepStrictEqual(
     tiers({ preset: 'openai_compatible', vendor: 'kimi', model: 'k3', base_url: 'https://api.kimi.com/CODING/v1' }),
-    ['off', 'high'],
-    'the K3 tiered ladder stays path case-sensitive (foundation is_exact_https_route mirror)',
+    ['low', 'high', 'max'],
+    'the mixed-case managed URL canonicalizes onto the exact Kimi Code route for the K3 ladder too',
   );
   assert.deepStrictEqual(
     tiers({ preset: 'openai_compatible', vendor: 'kimi', model: 'k3', base_url: 'https://api.kimi.com/coding/v1/' }),
@@ -2259,11 +2273,21 @@ test('K3.1 effort-drop tiers match Rust is_moonshot_k31_route across presets, su
       `fail-closed neighbor ${baseUrl} must keep the original deepseek ladder`,
     );
   }
+  // Round-32 982 P2: the mixed-case spellings of the MANAGED Kimi Code route
+  // canonicalize onto the contract (identify_coding_plan_endpoint folds case
+  // before the gate) and expose no ladder; the bare host, the port neighbor,
+  // and the http downgrade stay outside the managed table and keep the
+  // generic moonshot ladder.
+  for (const baseUrl of ['https://api.kimi.com/coding/V1', 'https://api.kimi.com/coding/V1/chat/completions']) {
+    assert.strictEqual(
+      reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: baseUrl }),
+      null,
+      `the managed spelling ${baseUrl} canonicalizes onto the K3.1 contract on both sides`,
+    );
+  }
   for (const baseUrl of [
     'https://api.kimi.com',
     'https://api.kimi.com:443/coding/v1',
-    'https://api.kimi.com/coding/V1',
-    'https://api.kimi.com/coding/V1/chat/completions',
     'http://api.moonshot.ai/v1/chat/completions',
   ]) {
     assert.deepStrictEqual(
@@ -2306,6 +2330,74 @@ test('form tier probes on JS-trimmed values match doSave persistence for BOM/FEF
     ['off', 'high'],
     'untrimmed FEFF URL misses the K3 route — confirming the form must pass baseUrl.trim()',
   );
+});
+
+// ── Round-32 982 P2: effort controls must resolve the EFFECTIVE saved route ──
+
+test('local_vllm record stamped vendor kimi rides the moonshot route (picker route gate)', () => {
+  // The repro record: a local vLLM deployment whose vendor stamp says kimi.
+  const vendored = { preset: 'local_vllm', model: 'llama3', vendor: 'kimi', base_url: 'http://127.0.0.1:8000/v1' };
+  assert.strictEqual(ridesLocalReasoningRoute(vendored), false,
+    'a recognized vendor stamp redirects the route away from the local preset (vendor-first dispatch)');
+  assert.deepStrictEqual([...(reasoningEffortTiersForModel(vendored) || [])], ['off', 'high'],
+    'the static resolution rides the moonshot route tiers');
+  assert.strictEqual(normalizeStoredReasoningEffort(vendored, 'low'), 'high',
+    'the stored low is out-of-tier for the moonshot route and reopens normalized to its default');
+  assert.strictEqual(defaultReasoningEffortForModel(vendored), 'high',
+    'the route default is high, not the local low');
+
+  // The vendor-less twin keeps the local route end to end.
+  const plain = { preset: 'local_vllm', model: 'llama3', vendor: '', base_url: 'http://127.0.0.1:8000/v1' };
+  assert.strictEqual(ridesLocalReasoningRoute(plain), true,
+    'an unstamped local_vllm record rides the vllm route');
+  assert.deepStrictEqual([...(reasoningEffortTiersForModel(plain) || [])], ['off', 'low', 'medium', 'high']);
+  assert.strictEqual(normalizeStoredReasoningEffort(plain, 'low'), 'low',
+    'the local route keeps a stored low valid across the round trip');
+  // An unknown vendor stamp falls back to the preset (same dispatch rule).
+  const customVendor = { preset: 'local_vllm', model: 'llama3', vendor: 'my-relay', base_url: 'http://127.0.0.1:8000/v1' };
+  assert.strictEqual(ridesLocalReasoningRoute(customVendor), true,
+    'an unrecognized vendor keeps the preset fallback (Rust provider() vendor->preset)');
+});
+
+test('custom DeepSeek k3.1-pro draft on the managed Kimi Code route offers no effort ladder', () => {
+  // The draft BEFORE any save: preset deepseek, vendor empty, the hand-pasted
+  // managed URL with a capitalized path that misses the path-case-sensitive
+  // exact-route arm. The backend identifies it case-insensitively, stamps
+  // vendor=kimi + the canonical URL, and clears the stored effort — so the
+  // draft must not offer tiers the save would silently drop.
+  const draft = { preset: 'deepseek', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/V1' };
+  const identified = identifiedCodingPlanRoute('https://api.kimi.com/coding/V1');
+  assert.strictEqual(identified && identified.vendor, 'kimi');
+  assert.strictEqual(identified && identified.baseUrl, 'https://api.kimi.com/coding/v1',
+    'the managed-route identification folds case over the whole stripped URL and returns the canonical rewrite');
+  assert.strictEqual(reasoningEffortTiersForModel(draft), null,
+    'the draft must attach the K3.1 no-control contract via the effective saved route');
+  assert.strictEqual(normalizeStoredReasoningEffort(draft, 'low'), null,
+    'no stored tier survives: the field is omitted, matching the backend normalization');
+  assert.strictEqual(defaultReasoningEffortForModel(draft), null,
+    'no machine-written default either');
+  assert.strictEqual(reasoningEffortTiersForModel({ preset: 'deepseek', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/v1/chat/completions' }), null,
+    'the chat-completions-suffixed spelling of the managed route attaches too (same identification)');
+  assert.strictEqual(reasoningEffortTiersForModel({ preset: 'deepseek', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.ai/coding/V1' }), null,
+    'the overseas alias arm identifies the same way');
+
+  // The round trip after the backend normalization: the saved record (vendor
+  // kimi, canonical URL) attaches the contract on both sides.
+  const saved = { preset: 'deepseek', vendor: 'kimi', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/v1' };
+  assert.strictEqual(reasoningEffortTiersForModel(saved), null,
+    'the normalized record keeps the no-control contract across the round trip');
+
+  // No over-attach: a relay that is NOT a managed Kimi Code route keeps the
+  // existing contract (effort offered and kept in passthrough).
+  assert.deepStrictEqual(
+    [...(reasoningEffortTiersForModel({ preset: 'deepseek', vendor: '', model: 'k3.1-pro', base_url: 'https://relay.example.com/v1' }) || [])],
+    ['off', 'low', 'high', 'max'],
+    'an unstamped relay keeps the deepseek ladder (the engine keeps a stored effort in passthrough)',
+  );
+  assert.deepStrictEqual(
+    [...(reasoningEffortTiersForModel({ preset: 'deepseek', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/V2' }) || [])],
+    ['off', 'low', 'high', 'max'],
+    'a path neighbor that is not in the identification table is not the managed route');
 });
 
 // The summary prints AFTER the last test (review round-5: it used to run

@@ -10,6 +10,7 @@ import {
   localReasoningTiers,
   reasoningEffortDisplayForTiers,
   reasoningEffortTiersForModel,
+  ridesLocalReasoningRoute,
 } from './model-catalog.js';
 
 // Probes the local server kind (vllm/ollama/lmstudio/generic) and returns { probedKind, probePending }.
@@ -112,9 +113,18 @@ export function useModelReasoningTierState({ model, storedEffort = null, baseUrl
   // Ollama/LM Studio/Tachyon 候选都存成该预设；探测出 tachyon（驭光）时档表
   // 必须切到 ['off','low','medium','max']（其 wire 无 high、最深档是 xhigh），
   // 否则表单暴露的 high 实际只能发 medium、真实最深档 max 不可达。
+  // Round-32 982 P2: the probe table rides the model's EFFECTIVE saved route.
+  // A recognized vendor stamp redirects the route away from the preset (the
+  // Rust dispatch resolves the vendor FIRST — bridge provider() /
+  // effective_route), so a local_vllm record stamped vendor=kimi rides the
+  // moonshot route: offering the local four tiers there let a picked `low`
+  // reopen normalized to the route default (high) and a rename-only save
+  // persist that high. When the vendor owns the route, the static table
+  // (below) governs and the probe is not even scheduled.
   const isLocalCompatible = !!model
     && (model.preset === 'openai_compatible' || model.preset === 'local_vllm')
-    && baseUrlUsesLocalOrPrivate(baseUrl);
+    && baseUrlUsesLocalOrPrivate(baseUrl)
+    && ridesLocalReasoningRoute(model);
   const { probedKind, probePending } = useLocalServerKindProbe({
     enabled: isLocalCompatible,
     baseUrl,
@@ -144,9 +154,12 @@ export function useModelReasoningTierState({ model, storedEffort = null, baseUrl
     : (model ? (reasoningEffortTiersForModel(model) || []) : []);
   // Local routes (vllm preset / local-compatible endpoints) hit the "always-thinking,
   // no-control" knowledge table: the effort-tier area shows an "always on" hint instead of
-  // probe-unsupported.
+  // probe-unsupported. The knowledge table is a LOCAL-route overlay — with the
+  // effective-route gate above, a vendor-owned route resolves its tiers from the
+  // static table and never shows this hint (round-32 982 P2).
   const noControlThinking = !!model
     && (model.preset === 'local_vllm' || isLocalCompatible)
+    && ridesLocalReasoningRoute(model)
     && !!(alwaysThinkingSpecForModel(model.model) || {}).noControl;
   // Highlight fallback: the display maps a stored tier missing from the (possibly
   // probed-narrowed) table to the nearest tier (think:true is equivalent to high), while

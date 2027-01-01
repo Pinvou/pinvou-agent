@@ -2433,6 +2433,58 @@ function isOfficialKimiRouteBaseUrl(baseUrl) {
     || isExactHttpsRoute(baseUrl, 'api.kimi.com', 'coding/v1')
     || isExactHttpsRoute(baseUrl, 'api.kimi.ai', 'coding/v1');
 }
+
+// Managed-route identification twin of `identify_coding_plan_endpoint`
+// (prefs/model.rs): the backend's normalize_provider_metadata identifies the
+// coding-plan endpoints by folding ASCII case over the WHOLE stripped URL
+// (host AND path — the match arm lowercases first), then REWRITES the record:
+// vendor := the identified vendor and base_url := the canonical route, BEFORE
+// any route gate reads them. A draft whose URL spells a managed route in any
+// path case (e.g. the hand-pasted /coding/V1) therefore lands as that vendor
+// on the canonical route at save/load. Exact equality after the strip + fold
+// mirrors the Rust arms precisely — the table matches no ports, schemes,
+// trailing slashes, or path neighbors either (verified against the real
+// normalize_record for the kimi arms, round-32 982 P2).
+const CODING_PLAN_ENDPOINT_TABLE = [
+  ['https://open.bigmodel.cn/api/coding/paas/v4', 'glm'],
+  ['https://api.z.ai/api/coding/paas/v4', 'glm'],
+  ['https://api.kimi.com/coding/v1', 'kimi'],
+  ['https://api.lkeap.cloud.tencent.com/coding/v3', 'tencent'],
+  ['https://tokenhub.tencentmaas.com/plan/v3', 'tencent'],
+  ['https://api.lkeap.cloud.tencent.com/plan/v3', 'tencent'],
+  ['https://ark.cn-beijing.volces.com/api/coding/v3', 'doubao'],
+  ['https://coding.dashscope.aliyuncs.com/v1', 'qwen'],
+  ['https://api.kimi.ai/coding/v1', 'kimi'],
+  ['https://coding-intl.dashscope.aliyuncs.com/v1', 'qwen'],
+];
+
+// Returns `{ vendor, baseUrl }` for a managed coding-plan URL (the canonical
+// rewrite the backend applies), or null when the URL is not managed.
+function identifiedCodingPlanRoute(strippedBaseUrl) {
+  const normalized = asciiLowercase(strippedBaseUrl || '');
+  if (!normalized) return null;
+  for (const [canonical, vendor] of CODING_PLAN_ENDPOINT_TABLE) {
+    if (normalized === canonical) return { vendor, baseUrl: canonical };
+  }
+  return null;
+}
+
+// The EFFECTIVE saved route metadata of a record or draft (round-32 982 P2):
+// the tier gates must judge the route the backend normalizes the record
+// INTO, not the raw draft metadata — otherwise the surface offers tiers the
+// backend clears on save (a custom DeepSeek k3.1-pro draft on the managed
+// /coding/V1 spelled with a capitalized path) and hides ladders the engine
+// rides (a K3 record whose mixed-case managed URL canonicalizes onto the
+// exact Kimi Code route). A URL outside the managed table keeps the raw
+// (suffix-stripped) metadata.
+function effectiveTierRouteMetadata(model) {
+  const rawBaseUrl = stripChatCompletionsSuffixProbe((model && (model.base_url || model.baseUrl)) || '');
+  const identified = identifiedCodingPlanRoute(rawBaseUrl);
+  if (identified) {
+    return { vendor: identified.vendor, baseUrl: identified.baseUrl };
+  }
+  return { vendor: rustTrim((model && model.vendor) || ''), baseUrl: rawBaseUrl };
+}
 // z.ai first-party Chat endpoint (Coding Plan / standard platform / the Zhipu
 // open platform's standard host).
 // Aligned with the base provider.rs is_exact_zai_chat_route's three hosts
@@ -2600,6 +2652,14 @@ function reasoningProviderForModel(model) {
   // 对齐 Rust provider() 优先级：官方 deepseek base_url 优先（即使 preset 是
   // openai_compatible 且无 vendor，只要指向官方 deepseek 端点即按 deepseek 暴露档位）。
   if (isOfficialDeepseekBaseUrl(model.base_url)) return 'deepseek';
+  // Round-32 982 P2: the dispatch consumes the EFFECTIVE saved route — the
+  // managed coding-plan identification stamps vendor and canonicalizes
+  // base_url before the engine's dispatch reads them, so a vendor-owned
+  // managed URL (api.kimi.com/coding/V1 in any path case) dispatches to the
+  // identified provider, not the preset's. The vendor/preset arms below read
+  // the effective metadata; the official-DeepSeek arm above already used the
+  // raw URL (the DeepSeek official host is not in the managed table).
+  const effective = effectiveTierRouteMetadata(model);
   // REVIEW round-8 (review MAJOR follow-up): ASCII-only fold, like the Rust
   // vendor route fold (prefs/mod.rs effective_route's to_ascii_lowercase and
   // the picker twin's effectiveRouteKey vendor fold). Unicode toLowerCase
@@ -2611,7 +2671,7 @@ function reasoningProviderForModel(model) {
   // file must stay import-free for the vm harness (same constraint as the
   // twin above). rustTrimText twin below mirrors provider()'s str::trim on
   // the vendor stamp.
-  const vendor = rustTrim(model.vendor || '').replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
+  const vendor = effective.vendor.replaceAll(/[A-Z]/g, (ch) => ch.toLowerCase());
   const preset = model.preset || '';
   // Explicit per-record endpoint_mode wins before every derived arm, matching
   // the engine's explicit_responses_mode/uses_responses_wire/provider chain.
@@ -2652,9 +2712,24 @@ function reasoningProviderForModel(model) {
       // 探测后 Ollama/vLLM 思考控制真正生效（Ollama→think 开关、vLLM→档位）；
       // LM Studio/通用端点 wire 层空操作（前端按探测结果另行提示）。
       // 远端自定义 OpenAI 兼容端点不提供切换。
-      return baseUrlUsesLocalOrPrivate(model.base_url || model.baseUrl) ? 'local' : null;
+      return baseUrlUsesLocalOrPrivate(effective.baseUrl) ? 'local' : null;
     default: return null;
   }
+}
+
+// Whether the model's EFFECTIVE reasoning route is the local wire (the vLLM
+// four-tier table or the probe-driven local-compatible table). Vendor-first,
+// mirroring the Rust dispatch (bridge provider()/effective_route resolve a
+// recognized vendor stamp BEFORE the preset): a local_vllm record stamped
+// vendor=kimi rides the MOONSHOT route, so the local probe table must not
+// offer its low/medium tiers there — a picked `low` is out-of-tier for the
+// route, reopens normalized to the route default (high), and a rename-only
+// save persists that high (round-32 982 P2: the local picker and the static
+// normalization resolved DIFFERENT routes for the same record; both must use
+// the effective saved route).
+function ridesLocalReasoningRoute(model) {
+  const provider = reasoningProviderForModel(model);
+  return provider === 'vllm' || provider === 'local';
 }
 
 // Local-deployment knowledge table (fallback) for "thinking always on" models.
@@ -2736,14 +2811,19 @@ function reasoningEffortTiersForModel(model) {
   // vendor stamp OR the official Kimi/Moonshot URL arm attaches. Hoist the
   // same no-control exit ahead of provider dispatch so non-moonshot preset
   // or vendor rows on official Kimi URLs also offer no ladder. The URL arm
-  // inside `moonshotK31ContractAttaches` pre-strips `/chat/completions` so a
-  // raw pasted draft classifies like Rust's normalized `base_url`.
+  // inside `moonshotK31ContractAttaches` consumes the effective saved route
+  // (managed-route identification included), so a raw pasted draft
+  // classifies like Rust's normalized record.
   if (moonshotK31NoControlExit(model, modelName)) return null;
   const provider = reasoningProviderForModel(model);
   if (!provider) return null;
   const tiers = REASONING_EFFORT_TIERS[provider];
   if (!tiers) return null;
-  const baseUrl = (model && model.base_url) || '';
+  // The per-provider exact-route gates below must judge the same effective
+  // saved route the backend normalizes the record into (round-32 982 P2): a
+  // mixed-case spelling of a managed coding-plan URL canonicalizes onto the
+  // exact route before the engine resolves its ladder.
+  const baseUrl = effectiveTierRouteMetadata(model).baseUrl;
   // Local routes (vllm preset / local loopback openai_compatible endpoint) that
   // hit the always-thinking knowledge table: noControl → null (reusing the
   // "not adjustable" semantic exit); tiers → the knowledge-table tiers replace
@@ -2786,8 +2866,10 @@ function reasoningEffortTiersForModel(model) {
 // low/high/max routing.
 function isExactMoonshotK3Route(model, modelName) {
   // Probe the post-save URL shape: Rust `normalize_provider_metadata` strips
-  // `/chat/completions` from persisted base_url before route tier checks.
-  const baseUrl = stripChatCompletionsSuffixProbe((model && model.base_url) || '');
+  // `/chat/completions` from persisted base_url and applies the managed-route
+  // rewrite before route tier checks (round-32 982 P2) — the exact gate must
+  // judge the effective saved route, not the raw draft URL.
+  const baseUrl = effectiveTierRouteMetadata(model).baseUrl;
   if (modelName === 'kimi-k3') return isExactMoonshotPlatformBaseUrl(baseUrl);
   if (modelName === 'k3' || modelName === 'k3-256k') return isExactKimiCodeBaseUrl(baseUrl);
   return false;
@@ -2805,28 +2887,41 @@ function isExactMoonshotK3Route(model, modelName) {
 // load path (2026-11-05 review parity fix).
 // Round-11 finding 10 (backend + FE aligned): the former residual corner is
 // closed in BOTH directions — the backend gate
-// (is_official_kimi_route_base_url) and this route arm now use the same
+// (is_official_kimi_route_base_url) and this route arm use the same
 // foundation is_exact_https_route comparison (path case-sensitive, all
-// trailing slashes insignificant; a mixed-case path is the neighboring
-// relay route on both sides), so a stamp-less record attaches the contract
-// exactly when the backend drops the stored effort: neither a freshly
-// picked tier silently vanishing (the old Rust-superset direction) nor a
-// hidden control the engine keeps in passthrough (the reverse — the one
-// direction this surface must never drift) can recur. (The per-host/model
+// trailing slashes insignificant), so a stamp-less record attaches the
+// contract exactly when the backend drops the stored effort: neither a
+// freshly picked tier silently vanishing (the old Rust-superset direction)
+// nor a hidden control the engine keeps in passthrough (the reverse — the
+// one direction this surface must never drift) can recur. (The per-host/model
 // K3 ladder gates above share the same foundation semantics their own Rust
 // counterparts define.)
+// Round-32 982 P2 correction (verified against the real normalize_record):
+// the round-11 "path case-sensitive on both sides" claim held only for the
+// is_official_kimi_route_base_url gate. The K3.1 drop ALSO attaches through
+// the managed-route identification (identify_coding_plan_endpoint), which
+// folds ASCII case over the whole stripped URL and rewrites vendor/base_url
+// BEFORE the gate runs — so the mixed-case spellings of the MANAGED Kimi
+// Code URLs (api.kimi.com/coding/V1, Api.Kimi.AI/CODING/V1/) land where the
+// backend clears the effort, and the FE must attach there too. The
+// moonshot.cn hosts are not in the managed table and stay path-sensitive on
+// both sides. This arm therefore consumes effectiveTierRouteMetadata.
 function moonshotK31ContractAttaches(model) {
-  const vendor = asciiLowercase(rustTrim((model && model.vendor) || ''));
+  // The backend evaluates is_moonshot_k31_route AFTER
+  // normalize_provider_metadata — which stamps vendor and canonicalizes the
+  // base_url for managed coding-plan routes (round-32 982 P2) — so the
+  // attachment must consume the EFFECTIVE saved route: a raw path-case miss
+  // on a managed URL still lands where the contract attaches, and the tiers
+  // surface must not offer a ladder the backend clears on save.
+  const effective = effectiveTierRouteMetadata(model);
+  const vendor = asciiLowercase(effective.vendor);
   if (vendor === 'kimi' || vendor === 'moonshot') return true;
-  const rawBaseUrl = (model && (model.base_url || model.baseUrl)) || '';
-  // The attachment arm consumes the APP-side vendor-own gate
+  // The URL arm consumes the APP-side vendor-own gate
   // (is_official_kimi_route_base_url) — the foundation is_exact_https_route
   // comparison over the four path-bearing canonical routes PLUS the two
   // bare moonshot-host arms (is_bare_https_authority, round-10 982 P2-5),
-  // same semantics as the foundation-family exact-route twins above. Probe
-  // the `/chat/completions`-stripped fixpoint URL because Rust evaluates
-  // is_moonshot_k31_route on `self.base_url` after normalize_provider_metadata.
-  return isOfficialKimiRouteBaseUrl(stripChatCompletionsSuffixProbe(rawBaseUrl));
+  // same semantics as the foundation-family exact-route twins above.
+  return isOfficialKimiRouteBaseUrl(effective.baseUrl);
 }
 
 function moonshotK31NoControlExit(model, modelName) {
@@ -3094,4 +3189,5 @@ export {
   localReasoningTiers,
   reasoningEffortDisplayForTiers,
   baseUrlUsesLocalOrPrivate,
+  ridesLocalReasoningRoute,
 };
