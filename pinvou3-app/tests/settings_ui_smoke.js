@@ -649,7 +649,7 @@ assert.match(
 // single-call-site guard here.
 const saveBatchRowsStart = settingsViewSource.indexOf('async function saveBatchRows({');
 assert.notStrictEqual(saveBatchRowsStart, -1, 'the module-level saveBatchRows helper must exist');
-const saveBatchRowsEndMarker = 'return { added, rowFailures };\n}';
+const saveBatchRowsEndMarker = 'return { added, rowFailures, unattemptedRows };\n}';
 const saveBatchRowsEnd = settingsViewSource.indexOf(saveBatchRowsEndMarker, saveBatchRowsStart);
 assert.notStrictEqual(saveBatchRowsEnd, -1, 'the saveBatchRows helper boundary must exist');
 const saveBatchRowsSource = settingsViewSource.slice(saveBatchRowsStart, saveBatchRowsEnd + saveBatchRowsEndMarker.length);
@@ -661,7 +661,7 @@ assert.equal(
 const addAllConfirmBody = addAllSource.slice(confirmHandlerIndex);
 assert.match(
   addAllConfirmBody,
-  /const \{ added, rowFailures \} = await saveBatchRows\(\{/,
+  /const \{ added, rowFailures, unattemptedRows \} = await saveBatchRows\(\{/,
   'the batch save loop must run only in the confirmed path: the confirmed handler is the single caller of the module-level saveBatchRows helper (confirm first, saves after)',
 );
 // 复审 M9(批量 IPC 风暴):确认批量的逐行保存必须带 deferRefresh 跳过桥内
@@ -1079,8 +1079,8 @@ assert.match(
 );
 assert.match(
   settingsViewSource,
-  /let outcome;\s*try \{\s*outcome = await onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\);\s*\} catch \(rowError\) \{[\s\S]{0,400}rowFailures\.push\(rowError\);\s*continue;\s*\}[\s\S]{0,700}bookSaveOutcome\(rowKeys, outcome\);\s*added \+= 1;/,
-  'the batch loop must register each landed row as committed-unlisted — deferred rows book without the floor (the closing reload may not have run), the no-reload fallback books through the full chain verdict; a failed closing reload keeps landed prefix rows blocked until listed; and ONE row refusal (e.g. a keyless add onto an occupied identity) must not abort the remaining rows — the row is skipped, its booking stays registered until the finally block releases it, and the reason is surfaced as a partial result',
+  /let outcome;\s*try \{\s*outcome = await onSave\(buildEndpointModelPayload\(row, \{ baseUrl: confirmBaseUrl, preset: confirmPreset \}\), batchReloadAvailable \? \{ deferRefresh: true \} : undefined\);\s*\} catch \(rowError\) \{[\s\S]{0,400}rowFailures\.push\(rowError\);[\s\S]{0,800}settings_recovery_required'\) \{\s*unattemptedFrom = rowIndex \+ 1;\s*break;\s*\}\s*continue;\s*\}[\s\S]{0,700}bookSaveOutcome\(rowKeys, outcome\);\s*added \+= 1;/,
+  'the batch loop must register each landed row as committed-unlisted — deferred rows book without the floor (the closing reload may not have run), the no-reload fallback books through the full chain verdict; a failed closing reload keeps landed prefix rows blocked until listed; and ONE ordinary row refusal (e.g. a keyless add onto an occupied identity) must not abort the remaining rows — the row is skipped, its booking stays registered until the finally block releases it, and the reason is surfaced as a partial result — EXCEPT the settings_recovery_required classification, which stops the batch (a later success would rebuild settings.json from defaults while the notice still tells the user to restore the backup over it; round-1014 review P2 round two, behavioral coverage in settings_race)',
 );
 // Behavioural pin (settings_race.test.mjs): the shipped unit is extracted and
 // executed in a vm realm against the real identity logic — a revert of the

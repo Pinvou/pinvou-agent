@@ -1360,6 +1360,7 @@ Object.assign(dictJa.uiSettingsDetail, {
   addedCount:n=>`${n} 件のモデルを追加しました`,
   saveModelUnknownError:'モデルの保存に失敗しました。もう一度お試しください',
   addedCountPartial:(n,error)=>`${n} 件のモデルを追加しました。一部のモデルは追加されませんでした：${error}`,
+  addedCountPartialHeld:(n,held,error)=>`${n} 件のモデルを追加しました。バッチを停止したため ${held} 行は追加を試みていません：${error}`,
   addedCountReloadFailed:(n,error)=>`${n} 件のモデルを追加しました。保存後の一覧更新に失敗しました：${error}。モデルリストの再試行から保存済みリストを再読み込みしてください。`,
   modelsListRefreshDegraded:'更新後の一覧を読み取れず、保存済みリストが一時的に利用できません（保存済みエントリ自体は保持されています）',
   savedListReadFailed:'保存済みモデルリストを読み取れませんでした。保存済みエントリ自体は保持されています。再試行してリストを再読み込みできます。',

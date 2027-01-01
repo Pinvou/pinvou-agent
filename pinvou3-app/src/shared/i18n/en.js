@@ -1353,6 +1353,7 @@ Object.assign(dictEn.uiSettingsDetail, {
   addedCount:n=>`Added ${n} model${n === 1 ? '' : 's'}`,
   saveModelUnknownError:'Failed to save the model; please try again',
   addedCountPartial:(n,error)=>`Added ${n} model${n === 1 ? '' : 's'}; some rows were not added: ${error}`,
+  addedCountPartialHeld:(n,held,error)=>`Added ${n} model${n === 1 ? '' : 's'}; the batch stopped before ${held} unattempted row${held === 1 ? '' : 's'}: ${error}`,
   addedCountReloadFailed:(n,error)=>`Added ${n} model${n === 1 ? '' : 's'}; the post-save list refresh failed: ${error}. Retry loading the saved list from the model list.`,
   modelsListRefreshDegraded:'the refreshed list could not be read; the saved list is temporarily unavailable (the saved entries themselves are kept)',
   savedListReadFailed:'The saved model list could not be read; the saved entries are kept. Retry to reload the list.',

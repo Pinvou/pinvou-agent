@@ -870,11 +870,11 @@ test('add-all loop: a refused row must not abort the batch, and the partial resu
   // exactly as shipped.
   const rowsStart = settingsViewSource.indexOf('async function saveBatchRows({');
   assert.ok(rowsStart > 0, 'saveBatchRows must stay extractable');
-  const rowsReturnMarker = 'return { added, rowFailures };';
+  const rowsReturnMarker = 'return { added, rowFailures, unattemptedRows };';
   const rowsReturnAt = settingsViewSource.indexOf(rowsReturnMarker, rowsStart);
   assert.ok(rowsReturnAt > rowsStart, 'the saveBatchRows aggregate must stay extractable');
   const rowsSrc = settingsViewSource.slice(rowsStart, rowsReturnAt + rowsReturnMarker.length + '\n}'.length);
-  const tailStartMarker = 'const { added, rowFailures } = await saveBatchRows({';
+  const tailStartMarker = 'const { added, rowFailures, unattemptedRows } = await saveBatchRows({';
   const tailStart = settingsViewSource.indexOf(tailStartMarker, rowsReturnAt);
   assert.ok(tailStart > rowsReturnAt, 'the batch tail must consume the saveBatchRows aggregate');
   // The reload-only branch (round-38 finding 9) also closes the picker, so

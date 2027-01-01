@@ -1248,6 +1248,7 @@ Object.assign(dictZh.uiSettingsDetail, {
   addedCount:n=>`已添加 ${n} 个模型`,
   saveModelUnknownError:'保存模型失败，请重试',
   addedCountPartial:(n,error)=>`已添加 ${n} 个模型，部分模型未添加：${error}`,
+  addedCountPartialHeld:(n,held,error)=>`已添加 ${n} 个模型，批次已停止，${held} 行未尝试添加：${error}`,
   addedCountReloadFailed:(n,error)=>`已添加 ${n} 个模型，但保存后的列表刷新失败：${error}。请通过模型列表中的重试重新加载已保存列表。`,
   modelsListRefreshDegraded:'刷新后的列表无法读取，已保存列表暂时不可用（已保存的条目本身仍在）',
   savedListReadFailed:'已保存模型列表无法读取，已保存的条目本身仍在。可重试以重新加载列表。',
