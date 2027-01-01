@@ -2149,9 +2149,7 @@ function mergeRecoveryCandidatesByTurnIdentity(candidates) {
 // slice via outer turn ids (never raw inner receipt.turn_id).
 function deriveHydrationRecoveryPlacements(priorItems, rebuiltItems, priorTimeline, laneTimeline, recoveryTimeline, language, isTurnLive, nextIdFn, localToFetchedTurnId) {
   const userStarts = laneTimeline.filter(event => event && event.event === 'user_start' && event.turn_id);
-  const sendErrorIds = new Set(laneTimeline
-    .filter(event => event?.event === 'assistant_done' && String(event.status || '').toLowerCase() === 'send_error' && event.turn_id)
-    .map(event => String(event.turn_id)));
+  const sendErrorIds = sendErrorTurnIds(laneTimeline);
   const visibleUserStarts = userStarts.filter(event => !sendErrorIds.has(String(event.turn_id)));
   const rebuiltUserCount = rebuiltItems.filter(item => item && item.type === 'user').length;
   // When saved messages still contain a rejected (send_error) user bubble, the
@@ -2172,9 +2170,7 @@ function deriveHydrationRecoveryPlacements(priorItems, rebuiltItems, priorTimeli
     const index = sliceIndexByTurnId.get(String(outerTurnId));
     return index != null && index < rebuiltUserCount ? index : null;
   };
-  const priorSendErrorIds = new Set(priorTimeline
-    .filter(event => event?.event === 'assistant_done' && String(event.status || '').toLowerCase() === 'send_error' && event.turn_id)
-    .map(event => String(event.turn_id)));
+  const priorSendErrorIds = sendErrorTurnIds(priorTimeline);
   // Insertion-ordered dedupe (Set iteration order matches the former
   // array+includes push order byte-identically).
   const priorOuterTurnIds = new Set();
