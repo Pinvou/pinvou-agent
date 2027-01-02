@@ -225,6 +225,167 @@ test('a failed refresh after a replaced-source refusal arms the degraded state, 
   );
 });
 
+// Reopen + duplicate guard proof (PR #1014 round-7 review item 1, zhuowp):
+// drives the REAL shipped saveModel + REAL SettingsView mirror effect on the
+// reviewer's exact scenario — start with M loaded, hit a single-save
+// settings_read_source_replaced refusal after another writer replaced
+// settings.json without M, then reopen Settings (remount). The displayed
+// list must omit M and the duplicate guard (inFlightModelCreates.listedGenuine)
+// must release M so M can be re-added.
+test('single replaced-source refusal -> reopen clears removed model M from display and duplicate guard', async () => {
+  const rt = loadSettingsFeature();
+  const mirrorBody = extractMirrorEffectBody();
+  const modelM = { id: 'm1', model: 'm-removed', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm', max_output_tokens: 2048 };
+  rt.state.savedModels = [modelM];
+  rt.state.lastConfirmedModels = [modelM];
+  rt.state.modelsListLoadFailed = false;
+  // Before refusal: mount SettingsView mirror effect — M is in listedGenuine.
+  const before = runWithPickerLogic(`
+${REGISTRY_SRC}
+const effect = new Function(${JSON.stringify(MIRROR_EFFECT_PARAMS.join(','))}, ${JSON.stringify(mirrorBody)});
+const registry = makeRegistry();
+const live = { seq: 1, models: ${JSON.stringify([modelM])}, failed: false };
+effect(
+  ${JSON.stringify({ modelsListLoadFailed: false, lastConfirmedModels: [modelM] })},
+  ${JSON.stringify([modelM])},
+  savedModelKeys,
+  savedIdentityPairs,
+  registry,
+  { models: { readPublishedModelsEvidence: () => live } },
+  () => false,
+  () => {},
+  () => {},
+  live,
+);
+const mKeys = [...modelDuplicationKeys('m-removed', 'http://127.0.0.1:8000/v1', draftEffectiveRoute('', 'local_vllm', 'm-removed', 'http://127.0.0.1:8000/v1', ''), 'local_vllm')];
+this.result = {
+  mKeys,
+  listedGenuine: [...registry.listedGenuine],
+};
+`);
+  assert.ok(before.mKeys.length > 0, 'precondition: modelDuplicationKeys yields identity keys');
+  assert.ok(
+    before.mKeys.some((k) => before.listedGenuine.includes(k)),
+    'precondition: M starts in the duplicate guard',
+  );
+
+  // Single save hits settings_read_source_replaced; another writer wrote valid
+  // settings without M.
+  const rejection = new Error('save_model: [refusal:settings_read_source_replaced] settings read degraded: settings.json could not be parsed; different live bytes now answer at settings.json');
+  const dSave = rt.defer('save_model');
+  const dList = rt.defer('list_models');
+  const dSettings = rt.defer('get_settings');
+  const pending = rt.api.saveModel(modelM, { editIntent: true });
+  dSave.reject(rejection);
+  dList.resolve({ models: [], active_model_id: null });
+  dSettings.resolve({ settings: {} });
+  await assert.rejects(pending, (error) => error === rejection);
+
+  // Reopen Settings: mount reads the refreshed bridge state + live published
+  // evidence (seq 2, models [], failed false).
+  const reopened = runWithPickerLogic(`
+${REGISTRY_SRC}
+const effect = new Function(${JSON.stringify(MIRROR_EFFECT_PARAMS.join(','))}, ${JSON.stringify(mirrorBody)});
+const registry = makeRegistry();
+const bs = ${JSON.stringify({ modelsListLoadFailed: rt.state.modelsListLoadFailed, lastConfirmedModels: [...rt.state.lastConfirmedModels] })};
+const savedModels = ${JSON.stringify([...rt.state.savedModels])};
+const live = { seq: 2, models: savedModels, failed: bs.modelsListLoadFailed };
+effect(
+  bs,
+  savedModels,
+  savedModelKeys,
+  savedIdentityPairs,
+  registry,
+  { models: { readPublishedModelsEvidence: () => live } },
+  () => false,
+  () => {},
+  () => {},
+  live,
+);
+const mKeys = [...modelDuplicationKeys('m-removed', 'http://127.0.0.1:8000/v1', draftEffectiveRoute('', 'local_vllm', 'm-removed', 'http://127.0.0.1:8000/v1', ''), 'local_vllm')];
+this.result = {
+  displayed: savedModels,
+  degradedBanner: bs.modelsListLoadFailed || live.failed,
+  stillBlocked: mKeys.some((k) => registry.listedGenuine.has(k)),
+};
+`);
+  assert.equal(
+    reopened.displayed.length,
+    0,
+    'after single refusal + reopen, displayed records must reflect the authoritative empty list (no stale M)',
+  );
+  assert.equal(
+    reopened.degradedBanner,
+    false,
+    'authoritative refresh succeeded, so no failed-read banner should appear',
+  );
+  assert.equal(
+    reopened.stillBlocked,
+    false,
+    'duplicate guard must release M after the authoritative refresh proved M is gone, allowing re-add',
+  );
+});
+
+// Degraded fallback refresh proof (PR #1014 round-7 review item 1): if
+// list_models returns the backend fallback payload ({ fallback: true, models: [] })
+// during the refusal-triggered refresh, the bridge must still run loadSettings,
+// rethrow the original refusal, clear displayed rows, arm the degraded banner
+// + retry button, and keep the duplicate guard frozen via lastConfirmedModels.
+test('fallback-degraded refresh after a replaced-source refusal arms degraded banner and keeps duplicate guard frozen', async () => {
+  const rt = loadSettingsFeature();
+  const mirrorBody = extractMirrorEffectBody();
+  const modelM = { id: 'm1', model: 'm-frozen', base_url: 'http://127.0.0.1:8000/v1', preset: 'local_vllm' };
+  rt.state.savedModels = [modelM];
+  rt.state.lastConfirmedModels = [modelM];
+  rt.state.modelsListLoadFailed = false;
+  const rejection = new Error('save_model: [refusal:settings_read_source_replaced] settings read degraded');
+  const dSave = rt.defer('save_model');
+  const dList = rt.defer('list_models');
+  const dSettings = rt.defer('get_settings');
+  const pending = rt.api.saveModel(modelM, { editIntent: true });
+  dSave.reject(rejection);
+  dList.resolve({ fallback: true, models: [] });
+  dSettings.resolve({ settings: {} });
+  await assert.rejects(pending, (error) => error === rejection);
+
+  assert.equal(rt.state.modelsListLoadFailed, true, 'fallback response must arm modelsListLoadFailed (banner + retry)');
+  assert.deepEqual([...rt.state.savedModels], [], 'fallback response clears displayed rows');
+  assert.deepEqual([...rt.state.lastConfirmedModels], [modelM], 'fallback response retains lastConfirmedModels');
+  assert.deepEqual([...rt.calls.invoke], ['save_model', 'list_models', 'get_settings']);
+
+  const reopened = runWithPickerLogic(`
+${REGISTRY_SRC}
+const effect = new Function(${JSON.stringify(MIRROR_EFFECT_PARAMS.join(','))}, ${JSON.stringify(mirrorBody)});
+const registry = makeRegistry();
+const bs = ${JSON.stringify({ modelsListLoadFailed: rt.state.modelsListLoadFailed, lastConfirmedModels: [...rt.state.lastConfirmedModels] })};
+const savedModels = ${JSON.stringify([...rt.state.savedModels])};
+const live = { seq: 1, models: savedModels, failed: bs.modelsListLoadFailed };
+effect(
+  bs,
+  savedModels,
+  savedModelKeys,
+  savedIdentityPairs,
+  registry,
+  { models: { readPublishedModelsEvidence: () => live } },
+  () => false,
+  () => {},
+  () => {},
+  live,
+);
+const mKeys = [...modelDuplicationKeys('m-frozen', 'http://127.0.0.1:8000/v1', draftEffectiveRoute('', 'local_vllm', 'm-frozen', 'http://127.0.0.1:8000/v1', ''), 'local_vllm')];
+this.result = {
+  degradedBanner: bs.modelsListLoadFailed || live.failed,
+  stillBlocked: mKeys.some((k) => registry.listedGenuine.has(k)),
+};
+`);
+  assert.equal(reopened.degradedBanner, true, 'reopen must display the degraded banner + retry button');
+  assert.equal(
+    reopened.stillBlocked,
+    true,
+    'duplicate guard must stay frozen from lastConfirmedModels when the refresh degrades',
+  );
+});
+
 test('saveModel does not refresh the model list on a non-quarantine refusal', async () => {
   const rt = loadSettingsFeature();
   const rejection = new Error('[refusal:duplicate_identity] duplicate model identity');
@@ -238,7 +399,43 @@ test('saveModel does not refresh the model list on a non-quarantine refusal', as
   assert.deepEqual(
     [...rt.calls.invoke],
     ['save_model'],
-    'only the quarantine, removed-record and replaced-source refusals trigger the recovery refresh; other refusals leave the list alone',
+    'only the quarantine, removed-record, replaced-source and source-changed refusals trigger the recovery refresh; other refusals leave the list alone',
+  );
+});
+
+// Source-changed recovery (PR #1014 round-7 review item 2): when the byte
+// recheck diverges BEFORE any backup copy is taken, the refusal rides its own
+// wire code `settings_read_source_changed` with conservative reload-and-check
+// guidance (no removal advice, no backup promise). The bridge must refresh
+// models and settings on that token too so reopening Settings shows the live
+// file's list rather than the stale cache.
+test('saveModel refreshes models and settings after a source-changed refusal, then rethrows', async () => {
+  const rt = loadSettingsFeature();
+  const rejection = new Error('save_model: [refusal:settings_read_source_changed] settings read degraded: settings.json could not be parsed when this load read it, but the file changed on disk while it was being parsed');
+  const staleRow = { id: 'm1', model: 'm1', base_url: 'http://127.0.0.1:8000/v1', max_output_tokens: 2048 };
+  const freshRow = { id: 'm1', model: 'm1', base_url: 'http://127.0.0.1:8000/v1', max_output_tokens: 4096 };
+  rt.state.savedModels = [staleRow];
+  rt.state.lastConfirmedModels = [staleRow];
+  const dSave = rt.defer('save_model');
+  const dList = rt.defer('list_models');
+  const dSettings = rt.defer('get_settings');
+  const pending = rt.api.saveModel({ id: 'm1', model: 'm1', base_url: 'http://127.0.0.1:8000/v1' }, { editIntent: true });
+  dSave.reject(rejection);
+  dList.resolve({ models: [freshRow], active_model_id: 'm1' });
+  dSettings.resolve({ settings: {} });
+  await assert.rejects(pending, (error) => {
+    assert.equal(error, rejection, 'the original refusal must be rethrown unchanged');
+    return true;
+  });
+  assert.deepEqual(
+    [...rt.calls.invoke],
+    ['save_model', 'list_models', 'get_settings'],
+    'a settings_read_source_changed refusal must refresh models and settings before rethrowing',
+  );
+  assert.deepEqual(
+    [...rt.state.savedModels],
+    [freshRow],
+    'the refresh must publish the live file\'s record',
   );
 });
 
@@ -987,10 +1184,11 @@ const settingsCopy = {
   saveModelUnknownError: 'save-unknown',
   modelSaveRefusals: {
     duplicate_identity: '该身份已存在',
-    // Round-38 review P2: the replaced-source refusal rides its OWN code, and
-    // the batch join must render THAT copy — never the generic degraded
-    // fix-or-remove advice carried next to it in the stub.
+    // Round-38/44 review P2: the replaced-source and source-changed refusals
+    // ride their OWN codes, and the batch join must render THOSE copies —
+    // never the generic degraded fix-or-remove advice carried next to it.
     settings_read_source_replaced: '文件已被替换',
+    settings_read_source_changed: 'source changed without backup',
     settings_read_degraded: '请修复或移除',
   },
 };
@@ -1037,13 +1235,19 @@ function runBatch(mode) {
         // sentence). The batch join must localize THIS code to its own copy.
         throw new Error('save_model: [refusal:settings_read_source_replaced] settings read degraded: settings.json could not be parsed; different live bytes now answer at settings.json');
       }
+      if (mode === 'failSourceChanged' && payload.model === 'beta') {
+        // Round-44 review P2: the pre-backup recheck-divergent arm carries its
+        // own wire code; the batch join must localize THIS code to its own
+        // conservative copy and continue the batch.
+        throw new Error('save_model: [refusal:settings_read_source_changed] settings read degraded: settings.json could not be parsed when this load read it, but the file changed on disk while it was being parsed');
+      }
       if (mode === 'failNull' && payload.model === 'beta') {
         throw null; // a bridge rejection carrying no error object at all
       }
       return { refresh: 'deferred' };
     },
     buildEndpointModelPayload: (row) => ({ id: row.id, model: row.model, base_url: row.base_url, preset: row.preset }),
-    batchReloadAvailable: !['failBeta', 'failBetaAndGamma', 'failNull', 'allOk', 'failSourceReplaced'].includes(mode),
+    batchReloadAvailable: !['failBeta', 'failBetaAndGamma', 'failNull', 'allOk', 'failSourceReplaced', 'failSourceChanged'].includes(mode),
     bridge: {
       models: {
         reloadSavedModels: async () => {
@@ -1107,6 +1311,7 @@ this.result = {
   partial: runBatch('failBeta'),
   dual: runBatch('failBetaAndGamma'),
   sourceReplaced: runBatch('failSourceReplaced'),
+  sourceChanged: runBatch('failSourceChanged'),
   nullRejection: runBatch('failNull'),
   allOk: runBatch('allOk'),
   reloadOnlyFailure: runBatch('reloadOnlyFailure'),
@@ -1164,6 +1369,20 @@ this.result = {
     'the batch join must render the replaced-source copy for its own token, never the generic fix-or-remove degraded copy',
   );
   assert.equal(sourceReplaced.pickerCloses, 0, 'the picker stays open on the replaced-source partial path');
+  // Round-44 review P2: a source-changed refusal in the batch must localize
+  // to its own conservative copy and keep the batch running to its own reload.
+  const sourceChanged = await result.sourceChanged;
+  assert.deepEqual(
+    [...sourceChanged.saves],
+    ['alpha', 'beta', 'gamma', 'delta'],
+    'the source-changed refusal must not abort the batch either',
+  );
+  assert.equal(
+    sourceChanged.addResults[0].text,
+    'partial-3:source changed without backup',
+    'the batch join must render the source-changed copy for its own token, never the generic fix-or-remove copy',
+  );
+  assert.equal(sourceChanged.pickerCloses, 0, 'the picker stays open on the source-changed partial path');
   // Round-6 review (updated in round-11): a null rejection has no usable
   // message, so it falls back to the localized generic reason instead of
   // rendering "null"/"undefined"/"[object Object]" — and must not throw
@@ -2267,6 +2486,67 @@ test('a replaced-source refusal renders its own reload-and-check copy — never 
     assert.ok(!copy.includes(anchors[lang].repair), `${lang}: the replaced-source copy must never inherit the generic fix-or-remove advice`);
     assert.ok(copy.includes(anchors[lang].reload), `${lang}: the replaced-source copy must tell the user to reload and check the current file first`);
     assert.ok(copy.includes(anchors[lang].keep), `${lang}: the replaced-source copy must warn against removing/overwriting the current file`);
+  }
+});
+
+test('a source-changed refusal renders conservative reload-and-check copy — never fix-or-remove and never a backup promise (round-44 P2)', () => {
+  // The pre-backup recheck-divergent arm (SourceChangedUnverified) carries its
+  // own wire code `settings_read_source_changed` (round-44 review item 2): an
+  // editor or sync client finished writing valid settings between the malformed
+  // read and the byte recheck, so the live file was left untouched and NO
+  // backup was taken. The localized copy must neither advise fixing/removing
+  // the possibly valid file nor promise a backup that was never created.
+  const raw = 'save_model: [refusal:settings_read_source_changed] settings read degraded: settings.json could not be parsed when this load read it, but the file changed on disk while it was being parsed — the live bytes were left untouched and NO backup was taken';
+  const anchors = {
+    en: {
+      repair: 'Fix or remove',
+      noBackup: 'NO backup was taken',
+      reload: 'Reload the app',
+      keep: 'Do not remove',
+    },
+    zh: {
+      repair: '修复或移除',
+      noBackup: '没有制作任何备份',
+      reload: '重启应用',
+      keep: '删除或覆盖',
+    },
+    ja: {
+      repair: '修復または削除',
+      noBackup: 'バックアップは作成されていません',
+      reload: 'アプリを再起動',
+      keep: '削除したり上書きしたりしない',
+    },
+  };
+  const forbiddenBackupPromises = [
+    'backup copy of those unparseable bytes has been preserved',
+    'backup copy has been preserved',
+    'preserved backup holds only',
+    '这些无法解析的字节已作为备份保留',
+    '保留的备份中只有',
+    '解析できなかったバイト列は設定ファイルの隣にバックアップとして保持されています',
+    '保持されているバックアップには',
+  ];
+  for (const lang of ['en', 'zh', 'ja']) {
+    const ui = dict[lang].uiSettingsDetail;
+    const copy = ui.modelSaveRefusals.settings_read_source_changed;
+    assert.ok(typeof copy === 'string' && copy.length > 40, `${lang}: settings_read_source_changed must carry its own localized copy`);
+    assert.equal(
+      saveFailureText(ui, raw),
+      copy,
+      `${lang}: the banner twin must classify settings_read_source_changed to its own copy`,
+    );
+    assert.equal(
+      saveFailureBody(ui, raw),
+      copy,
+      `${lang}: the batch reason twin must classify settings_read_source_changed to its own copy`,
+    );
+    assert.ok(!copy.includes(anchors[lang].repair), `${lang}: must never suggest fix-or-remove on a possibly valid replacement`);
+    for (const phrase of forbiddenBackupPromises) {
+      assert.ok(!copy.includes(phrase), `${lang}: must never promise a backup on the pre-backup recheck path (found "${phrase}")`);
+    }
+    assert.ok(copy.includes(anchors[lang].noBackup), `${lang}: must disclose that no backup was taken`);
+    assert.ok(copy.includes(anchors[lang].reload), `${lang}: must instruct the user to reload/reopen and check the current file`);
+    assert.ok(copy.includes(anchors[lang].keep), `${lang}: must warn against removing/overwriting the current file`);
   }
 });
 

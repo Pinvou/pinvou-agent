@@ -146,17 +146,22 @@ function readModelsReadGeneration() { return pinvouSharedtauriSettings().readMod
      // loader: it clears the displayed list and sets the failed marker that
      // arms the degraded banner + retry button, while the original refusal
      // still surfaces to the editor.
+     // Source-changed recovery (PR #1014 round-7 review item 2): the
+     // settings_read_source_changed refusal (live bytes diverged before any
+     // backup copy was attempted) carries the same reload-and-check-the-list
+     // guidance with the same stale-list shape, so it rides the same refresh.
      const saveErrorMessage = String((saveError && saveError.message) || saveError);
      if (
        saveErrorMessage.includes("[refusal:settings_read_quarantined]")
        || saveErrorMessage.includes("[refusal:record_removed_during_edit]")
        || saveErrorMessage.includes("[refusal:settings_read_source_replaced]")
+       || saveErrorMessage.includes("[refusal:settings_read_source_changed]")
      ) {
        try {
          await loadModels();
          await loadSettings();
        } catch (reloadError) {
-         console.warn("[settings] model list refresh after a quarantine, removed-record or replaced-source refusal failed", reloadError);
+         console.warn("[settings] model list refresh after a quarantine, removed-record, replaced-source or source-changed refusal failed", reloadError);
        }
      }
      throw saveError;

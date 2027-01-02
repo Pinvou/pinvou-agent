@@ -2696,6 +2696,10 @@ mod tests {
                 "settings_read_source_replaced",
             ),
             (
+                SettingsRefusal::SettingsReadSourceChanged,
+                "settings_read_source_changed",
+            ),
+            (
                 SettingsRefusal::DuplicateModelIdentity,
                 "duplicate_identity",
             ),

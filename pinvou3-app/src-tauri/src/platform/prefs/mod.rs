@@ -57,18 +57,19 @@ pub enum SettingsRefusal {
     /// this build cannot decode — a schema downgrade or unknown variant,
     /// `syntax_corrupt == false` — so quarantine is deliberately not
     /// attempted, or the settings lock was unavailable, the lock file could
-    /// not be created, the on-disk bytes diverged from the parsed snapshot,
-    /// or the copy failed), so the
-    /// whole-document overwrite was refused. This is the refusal for THIS
-    /// save. No permission change and no other write happens on this arm:
-    /// the file is left byte-for-byte in place. When the quarantine DOES
+    /// not be created, or the copy failed while the observed bytes stayed on
+    /// disk), so the whole-document overwrite was refused. This is the refusal
+    /// for THIS save. No permission change and no other write happens on this
+    /// arm: the file is left byte-for-byte in place. When the quarantine DOES
     /// succeed, the file is moved aside by the verified copy + no-replace
     /// move-aside/inode-promotion primitive (`quarantine_secret_file`: the
     /// destination copy is created owner-only and the source is unlinked
     /// only after re-verifying it still holds the copied bytes) and THIS
     /// save gets [`SettingsRefusal::SettingsReadQuarantined`] instead — or
     /// [`SettingsRefusal::SettingsReadSourceReplaced`] when the live file
-    /// was replaced by a concurrent writer inside the divergence window.
+    /// was replaced inside the primitive's divergence window, or
+    /// [`SettingsRefusal::SettingsReadSourceChanged`] when the live bytes
+    /// diverged before any backup copy was created (round-44 review item 2).
     SettingsReadDegraded,
     /// The settings file could not be parsed and THIS load's quarantine
     /// already moved it aside, so the whole-document overwrite was refused.
@@ -95,6 +96,18 @@ pub enum SettingsRefusal {
     /// real settings — so the copy must send the user to reload and inspect
     /// the current file before deciding on any repair.
     SettingsReadSourceReplaced,
+    /// The settings file could not be parsed when THIS load read it, but the
+    /// live file's bytes diverged BEFORE any quarantine backup copy was
+    /// created (round-44 review item 2: an editor or sync client finished
+    /// writing valid settings between the read and the byte recheck — or
+    /// between the recheck and the copy attempt — leaving the live file
+    /// untouched with NO backup). Distinct from
+    /// [`SettingsRefusal::SettingsReadSourceReplaced`] because NO backup
+    /// exists on this path (so the copy must not promise one), and distinct
+    /// from [`SettingsRefusal::SettingsReadDegraded`] because the live file
+    /// may already be valid (so generic fix-or-remove advice would talk the
+    /// user into deleting valid settings).
+    SettingsReadSourceChanged,
     /// A record with the same canonical identity already exists.
     DuplicateModelIdentity,
     /// The previous credential could not be read from the credential store
@@ -199,6 +212,7 @@ impl SettingsRefusal {
             Self::SettingsReadDegraded => "settings_read_degraded",
             Self::SettingsReadQuarantined => "settings_read_quarantined",
             Self::SettingsReadSourceReplaced => "settings_read_source_replaced",
+            Self::SettingsReadSourceChanged => "settings_read_source_changed",
             Self::DuplicateModelIdentity => "duplicate_identity",
             Self::CredentialReadFailed => "credential_read_failed",
             Self::KeyringUnreachable => "keyring_unreachable",
@@ -218,7 +232,7 @@ impl SettingsRefusal {
 /// the unclassified entry points return (CLI and logs keep printing it),
 /// `refusal` names the wrapper's own classification when present: the read-gate
 /// codes (`SettingsReadDegraded` / `SettingsReadQuarantined` /
-/// `SettingsReadSourceReplaced`), plaintext
+/// `SettingsReadSourceReplaced` / `SettingsReadSourceChanged`), plaintext
 /// migration failure codes (by `CredentialErrorKind` through
 /// `From<CredentialErrorKind>`: keyring-unreachable, store-unavailable, or
 /// write-failed), settings lock acquisition failure, `save_unlocked` commit
@@ -1890,9 +1904,9 @@ pub(crate) fn scheduled_quarantine_evidence_present() -> bool {
 /// the same unreadable bytes and the degraded gate never lifts on its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum QuarantineDisposition {
-    /// No quarantine ran (lock unavailable, the observed bytes changed before
-    /// the attempt, or the primitive failed): the original file is untouched
-    /// in place.
+    /// No quarantine ran (lock unavailable, schema-incompatible JSON, or the
+    /// copy failed while the observed bytes remained on disk): the original
+    /// file is untouched in place.
     None,
     /// The source was moved aside and the evidence copy lives at the target:
     /// the path no longer names the unparseable bytes, so the next load sees
@@ -1908,6 +1922,13 @@ pub(crate) enum QuarantineDisposition {
     /// concurrent writer won the quarantine's divergence window): the next
     /// load parses whatever is live now, so no repair claim is made.
     SourceReplaced(std::path::PathBuf),
+    /// The live bytes diverged BEFORE any backup copy was created (round-44
+    /// review item 2: an editor or sync client finished writing valid settings
+    /// between the read and the byte recheck — or before the copy attempt
+    /// opened the file). The live file was left untouched and NO backup exists
+    /// on this path, so refusal copy must neither advise fix-or-remove nor
+    /// promise a backup.
+    SourceChangedUnverified,
 }
 
 /// Classifies the post-quarantine state of `path` into a
@@ -1957,6 +1978,12 @@ pub(crate) fn degraded_save_refusal(quarantined: &QuarantineDisposition) -> Stri
             "settings read degraded: settings.json could not be parsed; a quarantine copy of the observed bytes is preserved at {}, but the file was not displaced and different live bytes now answer at settings.json — this read was not authoritative, so the save was refused; reload the app and inspect the current settings.json before deciding on any repair (it may already be valid: removing it would discard those live bytes, and the preserved copy holds only the older unparseable ones; the next load parses whatever is live now)",
             target.display()
         ),
+        // Round-44 review item 2: live bytes diverged BEFORE any backup copy
+        // was attempted — different live bytes answer and NO backup of either
+        // the observed or the live bytes was taken. Never offer fix-or-remove
+        // advice (the live file may already be valid) and never promise a
+        // backup on this path.
+        QuarantineDisposition::SourceChangedUnverified => "settings read degraded: settings.json could not be parsed when this load read it, but the file changed on disk while it was being parsed — the live bytes were left untouched and NO backup was taken; this refusal may be stale because the live file may already be valid; reload the app (or close and reopen Settings) and inspect the current settings.json and the model list before deciding on any repair (do not remove or overwrite it on this refusal's account; the next load parses whatever is live now)".to_string(),
         QuarantineDisposition::None => "settings read degraded: the existing settings file could not be read or parsed; refusing a whole-document overwrite (fix or remove settings.json, then retry)".to_string(),
     }
 }
@@ -1964,20 +1991,21 @@ pub(crate) fn degraded_save_refusal(quarantined: &QuarantineDisposition) -> Stri
 /// The refusal CODE the degraded-read gate attaches per quarantine
 /// disposition. The arms carry different codes because their remediations
 /// differ and the localized copy must match the one each arm actually needs
-/// (round-38 review P2): the displaced arm promises that a fresh-write retry
-/// applies ([`SettingsRefusal::SettingsReadQuarantined`]); the
-/// replaced-source arm may face a VALID replacement file, so it carries its
-/// own [`SettingsRefusal::SettingsReadSourceReplaced`] — the generic
-/// [`SettingsRefusal::SettingsReadDegraded`] code's localized copy says
-/// "fix or remove settings.json", and following it on a replaced source
-/// would discard the user's valid new settings; the still-live unreadable
-/// arm and the no-quarantine arm keep the generic degraded code (the same
-/// unreadable file really is still in the way, or no preserved copy exists
-/// to account for).
+/// (round-38/44 review P2): the displaced arm promises that a fresh-write
+/// retry applies ([`SettingsRefusal::SettingsReadQuarantined`]); the
+/// replaced-source arm preserves a backup of the observed bytes while facing
+/// a possibly valid replacement ([`SettingsRefusal::SettingsReadSourceReplaced`]);
+/// the pre-backup divergent-recheck arm leaves the live file untouched with
+/// NO backup ([`SettingsRefusal::SettingsReadSourceChanged`]); the still-live
+/// unreadable arm and the no-quarantine arm keep the generic degraded code
+/// ([`SettingsRefusal::SettingsReadDegraded`]).
 pub(crate) fn degraded_save_refusal_code(quarantined: &QuarantineDisposition) -> SettingsRefusal {
     match quarantined {
         QuarantineDisposition::Displaced(_) => SettingsRefusal::SettingsReadQuarantined,
         QuarantineDisposition::SourceReplaced(_) => SettingsRefusal::SettingsReadSourceReplaced,
+        QuarantineDisposition::SourceChangedUnverified => {
+            SettingsRefusal::SettingsReadSourceChanged
+        }
         QuarantineDisposition::SourceStillLive(_) | QuarantineDisposition::None => {
             SettingsRefusal::SettingsReadDegraded
         }
@@ -2146,15 +2174,18 @@ impl UserPrefs {
             // committed), a peer transaction committed fresh bytes, or an
             // external non-flock writer (hand editor, sync tool) changed the
             // file between the read and this check. Name all three honestly;
-            // the consequence is the same (leave it alone, the next load
-            // parses whatever is on disk now).
+            // the consequence is the same (leave it alone, no backup taken,
+            // the next load parses whatever is on disk now). Round-44 review
+            // item 2: return SourceChangedUnverified instead of None so the
+            // save refusal never offers fix-or-remove advice on a possibly
+            // valid replacement and never promises a backup.
             eprintln!(
                 "[pinvou3-app] settings.json changed on disk while this load was parsing it; \
-                 leaving it alone (another settings-aware process got here first — a peer \
-                 instance's quarantine or a fresh committed write — or an external writer \
-                 changed the file; the next load parses whatever is on disk now)"
+                 leaving it alone, no backup taken (another settings-aware process got here \
+                 first — a peer instance's quarantine or a fresh committed write — or an \
+                 external writer changed the file; the next load parses whatever is on disk now)"
             );
-            return QuarantineDisposition::None;
+            return QuarantineDisposition::SourceChangedUnverified;
         }
         // Shared primitive: on Unix it creates the quarantine copy at mode
         // 0600 (on Windows the create_new copy inherits the quarantine
@@ -2203,11 +2234,25 @@ impl UserPrefs {
                             target.display()
                         );
                     }
-                    QuarantineDisposition::None => {}
+                    QuarantineDisposition::None
+                    | QuarantineDisposition::SourceChangedUnverified => {}
                 }
                 disposition
             }
             Err(error) => {
+                // Round-44 review item 2: if a concurrent writer replaced or
+                // quarantined settings.json in the sub-window between the
+                // recheck above and quarantine_secret_file opening it, the
+                // primitive can fail (e.g. NotFound) without creating a backup
+                // while the live file is no longer the malformed bytes we read.
+                // Classify that as SourceChangedUnverified so the refusal
+                // never suggests removing a possibly valid replacement.
+                if !disk_still_holds_the_loaded_bytes(path, bytes_at_load) {
+                    eprintln!(
+                        "[pinvou3-app] settings.json could not be moved aside ({error}) and disk bytes diverged before backup; leaving the live file alone, no backup taken"
+                    );
+                    return QuarantineDisposition::SourceChangedUnverified;
+                }
                 eprintln!(
                     "[pinvou3-app] settings.json could not be parsed and could not be moved aside ({error}); saving stays blocked until the file is fixed or removed"
                 );
@@ -6340,6 +6385,110 @@ mod tests {
         });
     }
 
+    /// Round-44 review item 2 (zhuowp) born-red: an editor finishes writing
+    /// valid settings AFTER malformed bytes were read and BEFORE the byte
+    /// recheck runs. The recheck leaves the new file alone without creating a
+    /// backup — this must NOT map to SettingsReadDegraded (whose localized
+    /// copy tells the user to fix or remove settings.json), and must NOT map
+    /// to SettingsReadSourceReplaced (whose copy promises a backup that was
+    /// never taken on this path).
+    #[test]
+    fn replacement_before_backup_recheck_leaves_valid_file_without_removal_advice_or_backup_promise()
+     {
+        for settings_lock_held in [true, false] {
+            with_temp_home(
+                if settings_lock_held {
+                    "prefs-replaced-before-recheck-tx"
+                } else {
+                    "prefs-replaced-before-recheck-plain"
+                },
+                || {
+                    let path = crate::platform::paths::settings_path();
+                    let dir = path.parent().unwrap().to_path_buf();
+                    std::fs::create_dir_all(&dir).unwrap();
+
+                    let malformed_bytes_at_load = b"{ not valid json".to_vec();
+                    let valid_replacement = br#"{"theme":"dark","language":"en"}"#;
+                    std::fs::write(&path, valid_replacement).unwrap();
+
+                    let disposition = UserPrefs::quarantine_unparseable_settings(
+                        &path,
+                        &malformed_bytes_at_load,
+                        settings_lock_held,
+                    );
+
+                    // The valid replacement must stay untouched on disk and no
+                    // quarantine backup copy may be created.
+                    assert_eq!(
+                        std::fs::read(&path).unwrap(),
+                        valid_replacement,
+                        "the recheck must leave the valid replacement file untouched"
+                    );
+                    let backups: Vec<_> = std::fs::read_dir(&dir)
+                        .unwrap()
+                        .filter_map(|entry| entry.ok())
+                        .filter(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"))
+                        .collect();
+                    assert!(
+                        backups.is_empty(),
+                        "no backup copy may be created when the pre-backup recheck diverges: {backups:?}"
+                    );
+
+                    assert_eq!(
+                        disposition,
+                        QuarantineDisposition::SourceChangedUnverified,
+                        "pre-backup recheck divergence must return SourceChangedUnverified (lock_held={settings_lock_held})"
+                    );
+                    let code = degraded_save_refusal_code(&disposition);
+                    assert_eq!(
+                        code,
+                        SettingsRefusal::SettingsReadSourceChanged,
+                        "replacement before backup must ride SettingsReadSourceChanged, not \
+                         SettingsReadDegraded (fix-or-remove) or SettingsReadSourceReplaced \
+                         (backup promise): disposition={disposition:?} (lock_held={settings_lock_held})"
+                    );
+                    assert_eq!(
+                        code.as_str(),
+                        "settings_read_source_changed",
+                        "wire spelling must be settings_read_source_changed"
+                    );
+                    assert_eq!(
+                        degraded_save_refusal_code(&QuarantineDisposition::None),
+                        SettingsRefusal::SettingsReadDegraded,
+                        "the plain no-quarantine arm must keep SettingsReadDegraded"
+                    );
+                    assert_eq!(
+                        degraded_save_refusal_code(&QuarantineDisposition::SourceReplaced(
+                            std::path::PathBuf::new()
+                        )),
+                        SettingsRefusal::SettingsReadSourceReplaced,
+                        "the post-copy replaced-source arm must keep SettingsReadSourceReplaced"
+                    );
+
+                    let message = degraded_save_refusal(&disposition);
+                    assert!(
+                        !message.contains("fix or remove"),
+                        "must not suggest fixing or removing the possibly valid live file: {message}"
+                    );
+                    assert!(
+                        !message.contains("copy of the observed bytes is preserved")
+                            && !message.contains("backup copy is preserved"),
+                        "must not promise a backup on this path: {message}"
+                    );
+                    assert!(
+                        message.contains("NO backup was taken"),
+                        "must disclose that no backup was taken: {message}"
+                    );
+                    assert!(
+                        message.contains("may already be valid") && message.contains("reload"),
+                        "must tell the user the refusal may be stale and to reload and inspect \
+                         the current file: {message}"
+                    );
+                },
+            );
+        }
+    }
+
     /// Round-3 review REQUIRED: the plain-load arm of the quarantine — the
     /// path every boot-time `load()` takes — had no coverage: all quarantine
     /// tests flowed through `update_transaction` (settings_lock_held = true),
@@ -6962,12 +7111,13 @@ mod tests {
         let quarantine_at = region[reverify_at..]
             .find("quarantine_secret_file(")
             .expect("the quarantine write site present");
+        let between = &region[reverify_at..reverify_at + quarantine_at];
         assert!(
-            region[reverify_at..reverify_at + quarantine_at]
-                .contains("return QuarantineDisposition::None;"),
-            "a failed re-verification must SKIP the quarantine (QuarantineDisposition::None), \
-             not just log it: a warning-only stub re-opens the concurrent-writer \
-             displacement the re-verify exists to prevent"
+            between.contains("return QuarantineDisposition::SourceChangedUnverified;"),
+            "a failed re-verification must SKIP the quarantine via \
+             QuarantineDisposition::SourceChangedUnverified, not just log it: a \
+             warning-only stub re-opens concurrent-writer displacement, and \
+             returning None would re-attach generic fix-or-remove advice"
         );
     }
 
