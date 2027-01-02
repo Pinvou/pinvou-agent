@@ -431,8 +431,9 @@ fn collapse_text(value: &str) -> String {
 /// Inline pure-parse script for `.eml` (python stdlib only; see
 /// [`parse_eml_via_python`] for the argv contract).
 const EML_PARSE_SCRIPT: &str = r#"
-import sys, email, base64, re, html
+import sys, email, base64, unicodedata
 from email import policy
+from html.parser import HTMLParser
 from email.errors import (
     StartBoundaryNotFoundDefect,
     MultipartInvariantViolationDefect,
@@ -593,38 +594,131 @@ if plain_part is not None:
         plain_errors = [detail(e)]
 # The html part may replace a broken plain body and clear its diagnostics
 # only as a substantive alternative of the same body: a text/html part that
-# decodes cleanly, carries visible body text after its markup is stripped
-# and character references are decoded, and lives under the same
-# multipart/alternative container as the plain part (or is the only body
-# when no plain part exists). A zero-length part, a blank part, a
-# markup-only shell like <html><body></body></html>, a body whose only
-# "content" is whitespace character references (<p>&#160;</p> renders a
-# nonbreaking space), a head-metadata-only shell (<title> in <head> is not
-# visible body text), a decode-failed part, or an unrelated html part
-# (e.g. a footer that is a sibling of the alternative inside
-# multipart/mixed) does not qualify: the readable plain text stays the body
-# and the extraction is reported incomplete (round-16 review P2; round-33
-# review P2 adds the shell and the related-root cases; round-39 review P2
-# adds character-reference decoding and the head-metadata exclusion).
+# decodes cleanly, carries visible body text when parsed separately from the
+# original markup (ignoring comments, script/style/template bodies, explicit
+# and implicit head metadata, and whitespace/formatting-only characters), and
+# lives under the same multipart/alternative container as the plain part (or
+# is the only body when no plain part exists). A zero-length part, a blank
+# part, a markup-only shell like <html><body></body></html>, a body whose
+# only "content" is whitespace or invisible formatting characters (<p>&#160;</p>
+# nonbreaking space, <p>&#8203;</p> zero-width space, &shy;, bidi marks,
+# variation selectors, control chars), a head-metadata-only shell with either
+# explicit (<head><title>...) or implicit (<html><title>Notice</title><body>)
+# head tags, a decode-failed part, or an unrelated html part (e.g. a footer
+# that is a sibling of the alternative inside multipart/mixed) does not
+# qualify: the readable plain text stays the body and the extraction is
+# reported incomplete (round-16 review P2; round-33 review P2 adds the shell
+# and related-root cases; round-39 review P2 adds character-reference decoding
+# and explicit head exclusion; round-45 review P2 switches to HTMLParser +
+# Unicode format/control filtering so implicit head metadata and invisible
+# formatting-only characters cannot mask a readable plain body).
+def _strip_invisible(text):
+    out = []
+    for ch in text:
+        cp = ord(ch)
+        if ch.isspace():
+            continue
+        if unicodedata.category(ch) in ('Cc', 'Cf', 'Cs'):
+            continue
+        if (cp in (0x034F, 0x061C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180E,
+                   0x3164, 0xFEFF, 0xFFA0)
+                or 0x200B <= cp <= 0x200F
+                or 0x202A <= cp <= 0x202E
+                or 0x2060 <= cp <= 0x206F
+                or 0xFE00 <= cp <= 0xFE0F
+                or 0xFFF9 <= cp <= 0xFFFB
+                or 0xE0100 <= cp <= 0xE01EF
+                or 0xE0000 <= cp <= 0xE007F):
+            continue
+        out.append(ch)
+    return ''.join(out)
+class _VisibleBodyTextParser(HTMLParser):
+    _HEAD_METADATA_VOID = frozenset(('base', 'link', 'meta'))
+    _IMPLICIT_HEAD_TAGS = frozenset((
+        'html', 'head', 'base', 'link', 'meta', 'title', 'style', 'script',
+        'template', 'noscript',
+    ))
+    _NON_VISIBLE_CONTAINERS = frozenset(('title', 'style', 'script', 'template'))
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self._in_explicit_head = False
+        self._seen_body = False
+        self._skip_stack = []
+        self._chunks = []
+
+    def _enter_body_if_needed(self, tag):
+        if tag == 'body':
+            self._in_explicit_head = False
+            self._seen_body = True
+            return
+        if not self._seen_body:
+            if tag not in self._IMPLICIT_HEAD_TAGS:
+                self._in_explicit_head = False
+                self._seen_body = True
+        elif self._in_explicit_head and tag not in self._IMPLICIT_HEAD_TAGS:
+            self._in_explicit_head = False
+            self._seen_body = True
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in self._HEAD_METADATA_VOID:
+            return
+        self._enter_body_if_needed(tag)
+        if tag == 'head':
+            if not self._seen_body:
+                self._in_explicit_head = True
+            return
+        if tag in self._NON_VISIBLE_CONTAINERS:
+            self._skip_stack.append(tag)
+            return
+        if tag == 'noscript' and not self._seen_body:
+            self._skip_stack.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in self._HEAD_METADATA_VOID or tag in self._NON_VISIBLE_CONTAINERS:
+            return
+        if tag == 'noscript' and not self._seen_body:
+            return
+        self._enter_body_if_needed(tag)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag == 'head':
+            self._in_explicit_head = False
+            return
+        if tag in self._skip_stack:
+            while self._skip_stack:
+                if self._skip_stack.pop() == tag:
+                    break
+
+    def handle_data(self, data):
+        if self._skip_stack or self._in_explicit_head:
+            return
+        if not self._seen_body:
+            if not _strip_invisible(data):
+                return
+            self._seen_body = True
+        self._chunks.append(data)
+
+    def visible_text(self):
+        return _strip_invisible(''.join(self._chunks))
 def html_visible_text(markup):
-    # Substantive-body check: drop script/style bodies, comments, head
-    # metadata (title/meta are not rendered body text) and tags; decode
-    # character references (html.unescape covers both the named forms and
-    # the numeric forms like &#160; that the old manual replace list
-    # missed); what remains after whitespace stripping is the visible text
-    # (U+00A0 from &#160; counts as whitespace for str.strip). An empty
-    # shell like <html><body></body></html> or <p>&#160;</p> has none, so
-    # it must not replace a broken plain body and clear its decode errors
-    # (round-33 review P2; round-39 review P2).
+    # Check visible body text separately from the original markup (which is
+    # emitted untouched when substantive): HTMLParser parses tags before
+    # decoding character references so entity-encoded words and entity-encoded
+    # angle brackets stay visible while explicit/implicit head metadata,
+    # script/style/template/comments, and formatting-only characters such as
+    # U+200B (&#8203;) or U+00A0 (&#160;) yield empty text. Fail closed on
+    # unexpected parser errors so an empty shell can never clear diagnostics.
     try:
-        text = re.sub(r'(?is)<(script|style)\b[^>]*>.*?</\1\s*>', ' ', markup)
-        text = re.sub(r'(?s)<!--.*?-->', ' ', text)
-        text = re.sub(r'(?is)<head\b[^>]*>.*?</head\s*>', ' ', text)
-        text = re.sub(r'(?s)<[^>]*>', ' ', text)
-        text = html.unescape(text)
-        return text.strip()
+        parser = _VisibleBodyTextParser()
+        parser.feed(markup)
+        parser.close()
+        return parser.visible_text()
     except Exception:
-        return markup.strip()
+        return ''
 parents = {}
 def index_parents(part, parent):
     parents[id(part)] = parent
@@ -780,15 +874,16 @@ if errors:
 /// the attachments section output path from argv[3], and the body error detail
 /// output path from argv[4]; body prefers plain text. HTML may replace a
 /// broken plain body and clear its diagnostics only as a substantive
-/// alternative of the same body — decoded cleanly, carrying visible text
-/// after markup is stripped, character references are decoded (a
-/// `<p>&#160;</p>` body renders a nonbreaking space and does not qualify)
-/// and head metadata is excluded (`<title>` in `<head>` is not visible body
-/// text; a markup-only `<html><body></body></html>` shell does not qualify
-/// either) — and under the same multipart/alternative container, where a
+/// alternative of the same body — decoded cleanly, carrying visible body text
+/// when parsed separately from the original markup (ignoring whitespace and
+/// invisible formatting-only characters such as `&#160;` and `&#8203;`, plus
+/// explicit and implicit head metadata like `<html><title>Notice</title><body>`,
+/// while keeping entity-encoded words substantive) — and under the same
+/// multipart/alternative container, where a
 /// multipart/related ancestor is climbed through on BOTH the html and the
 /// plain side to match how `get_body` descends to the related root
-/// (round-16 review P2; round-33 review P2; round-39 review P2).
+/// (round-16 review P2; round-33 review P2; round-39 review P2; round-45
+/// review P2).
 /// The body is written to a separate file (it can grow to 50 MiB of input,
 /// beyond the 4 MiB capture cap); the attachments section also goes through a
 /// file rather than stdout so the Rust side can assemble in the original
@@ -1568,6 +1663,141 @@ mod tests {
         assert!(
             !markdown.contains("Newsletter"),
             "head metadata must not be promoted to the body: {markdown}"
+        );
+    }
+
+    #[test]
+    fn eml_zero_width_space_html_shell_cannot_mask_broken_plain_body() {
+        // Round-45 review P2: `<p>&#8203;</p>` decodes to U+200B ZERO WIDTH
+        // SPACE, which survives Python's `str.strip()`. A formatting-only HTML
+        // shell must not replace the readable plain body ("Report") or clear
+        // its unknown-charset decode diagnostic.
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Zero Width Space Shell\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"IN\"\r\n\r\n",
+            "--IN\r\n",
+            "Content-Type: text/plain; charset=x-nonexistent-charset-123\r\n",
+            "Content-Transfer-Encoding: 8bit\r\n\r\n",
+            "Report\r\n",
+            "--IN\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>&#8203;</p>\r\n",
+            "--IN--\r\n",
+        );
+        let result = ingest_eml_for_test(raw.as_bytes(), "zwsp-html-shell.eml");
+        assert!(
+            result.extraction_incomplete,
+            "a zero-width-space html shell must not clear the plain decode errors: {result:?}"
+        );
+        let warning = result.warning.expect("the broken plain body must warn");
+        assert!(warning.contains("邮件正文解析失败"), "{warning}");
+        assert!(warning.contains("unknown encoding"), "{warning}");
+        let markdown = result.markdown.expect("headers survive");
+        assert!(markdown.contains("Zero Width Space Shell"), "{markdown}");
+        assert!(markdown.contains("正文:"), "{markdown}");
+        assert!(
+            markdown.contains("Report"),
+            "the readable plain body (Report) must survive: {markdown}"
+        );
+        assert!(
+            !markdown.contains("&#8203;"),
+            "the formatting-only html shell must not replace Report: {markdown}"
+        );
+    }
+
+    #[test]
+    fn eml_implicit_head_html_shell_cannot_mask_broken_plain_body() {
+        // Round-45 review P2: HTML allows an implicit `<head>` without explicit
+        // `<head>...</head>` tags. `<title>Notice</title>` before `<body>` is
+        // still head metadata, not visible body text, so an empty body with an
+        // implicit head must not replace Report or clear its diagnostic.
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Implicit Head Shell\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"IN\"\r\n\r\n",
+            "--IN\r\n",
+            "Content-Type: text/plain; charset=x-nonexistent-charset-123\r\n",
+            "Content-Transfer-Encoding: 8bit\r\n\r\n",
+            "Report\r\n",
+            "--IN\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<html><title>Notice</title><body></body></html>\r\n",
+            "--IN--\r\n",
+        );
+        let result = ingest_eml_for_test(raw.as_bytes(), "implicit-head-shell.eml");
+        assert!(
+            result.extraction_incomplete,
+            "an implicit-head empty-body html shell must not clear plain decode errors: {result:?}"
+        );
+        let warning = result.warning.expect("the broken plain body must warn");
+        assert!(warning.contains("邮件正文解析失败"), "{warning}");
+        assert!(warning.contains("unknown encoding"), "{warning}");
+        let markdown = result.markdown.expect("headers survive");
+        assert!(markdown.contains("Implicit Head Shell"), "{markdown}");
+        assert!(markdown.contains("正文:"), "{markdown}");
+        assert!(
+            markdown.contains("Report"),
+            "the readable plain body (Report) must survive: {markdown}"
+        );
+        assert!(
+            !markdown.contains("Notice"),
+            "implicit-head title metadata must not replace Report: {markdown}"
+        );
+    }
+
+    #[test]
+    fn eml_entity_encoded_words_and_tags_positive_control_clears_errors() {
+        // Positive control for the round-45 P2 fix: checking visible body text
+        // separately from the original markup ignores formatting-only content
+        // while still recognizing entity-encoded words (including entity-encoded
+        // angle brackets so tag stripping never runs after entity decoding) and
+        // delivers the original HTML markup untouched.
+        if !crate::platform::os::command_exists(&crate::platform::paths::python_command()) {
+            eprintln!("skip: Python is not available");
+            return;
+        }
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Entity Encoded Words\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"IN\"\r\n\r\n",
+            "--IN\r\n",
+            "Content-Type: text/plain; charset=x-nonexistent-charset-123\r\n",
+            "Content-Transfer-Encoding: 8bit\r\n\r\n",
+            "PlainFallback\r\n",
+            "--IN\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<html><title>Report Mail</title><body><p>&#82;&#101;&#112;&#111;&#114;&#116; &amp; &lt;b&gt;Q1&lt;/b&gt;</p></body></html>\r\n",
+            "--IN--\r\n",
+        );
+        let result = ingest_eml_for_test(raw.as_bytes(), "entity-encoded-words.eml");
+        assert!(
+            !result.extraction_incomplete,
+            "entity-encoded words are substantive visible body text: {result:?}"
+        );
+        assert_eq!(result.warning, None, "{result:?}");
+        let markdown = result.markdown.expect("html alternative body");
+        assert!(
+            markdown.contains("&#82;&#101;&#112;&#111;&#114;&#116; &amp; &lt;b&gt;Q1&lt;/b&gt;"),
+            "the original entity-encoded HTML markup must reach the body intact: {markdown}"
+        );
+        assert!(
+            !markdown.contains("PlainFallback"),
+            "substantive HTML alternative must replace the broken plain part: {markdown}"
         );
     }
 
