@@ -18,9 +18,11 @@ import json
 import math
 import os
 import re
+import stat
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -45,6 +47,34 @@ try:
     import prompt_eval_sandbox as sandbox
 except ModuleNotFoundError:  # file-path loaders (unit tests) keep scripts/ off sys.path
     sandbox = load_support("suite_prompt_eval_sandbox", "prompt_eval_sandbox.py")
+
+
+# 模型回合子进程输出上限（round-r10 评审 P2-1 的驱动侧收口）：两个模型
+# 运行点的 capture_output=True 会把被测产物整段 stdout/stderr 无界缓存进
+# 控制器内存——洪泛子进程能在超时触发前 OOM 控制器。两处 spawn 统一改走
+# sandbox.bounded_run（每流 reader 线程按 MAX_CHILD_CAPTURE_BYTES 截断，
+# 超限即关写端让洪泛子进程 EPIPE 死亡），截断流不参与判分，命名的超限
+# 原因写入回执留档的 stderr。
+CAPTURE_EXCEEDED_REASON = "child_output_exceeded_capture_cap"
+
+
+def capped_child_streams(result):
+    """Fail-closed consumption of a bounded_run result (round-r10 P2-1).
+
+    Returns (stdout_text, stderr_text, cap_reason). cap_reason is the named
+    per-stream capture-cap reason when the bounded reader threads tripped
+    (the flooding child was killed via EPIPE); the truncated stream must
+    not be trusted for verdicts, and the reason is surfaced in the stderr
+    the receipt records unless the bounded runner already appended it."""
+    reason = None
+    if getattr(result, "capture_exceeded", False):
+        reason = getattr(result, "capture_reason", None) or CAPTURE_EXCEEDED_REASON
+    stdout = result.stdout or ""
+    stderr = result.stderr or ""
+    if reason and reason not in stderr:
+        stderr = (stderr.rstrip("\n") + "\n" if stderr else "") + \
+            f"[prompt-eval] {reason}\n"
+    return stdout, stderr, reason
 
 
 def _require_finite_json(value):
@@ -78,19 +108,97 @@ def load_receipts(path, expected_revision=None):
             raise ValueError(f"{path}:{index + 1}: receipt row is not an object")
         try:
             _require_finite_json(row)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise ValueError(f"{path}:{index + 1}: {error}") from error
+        # Validate fields summaries/resume will hash or compare so malformed
+        # rows cannot surface later as a bare TypeError/AttributeError without
+        # a file:line diagnostic.
+        run_id = row.get("run_id")
+        if run_id is not None and (not isinstance(run_id, str) or not run_id):
+            raise ValueError(
+                f"{path}:{index + 1}: receipt row run_id must be a non-empty string or null")
+        for field in ("variant", "model_id", "model", "repetition", "scenario", "turn"):
+            if field in row:
+                try:
+                    hash(row[field])
+                except TypeError as error:
+                    raise ValueError(
+                        f"{path}:{index + 1}: receipt row {field} is unhashable") from error
+        for field in ("repetition", "turn"):
+            if field in row:
+                value = row[field]
+                # Hashability alone admits "0": the live key uses the integer
+                # 0, so a resumed string turn would silently re-run the turn
+                # against the model (real spend) and append a second row.
+                # Same non-bool int predicate as the summarizers' read loops.
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError(
+                        f"{path}:{index + 1}: receipt row {field} must be an integer "
+                        f"(got {value!r})")
+        for field in ("variant", "model_id", "scenario"):
+            if field in row:
+                value = row[field]
+                # Hashability alone admits type-skewed keys (42 beside
+                # "consult"): the resume done-set keys on these fields, so a
+                # wrong-typed row would silently re-run real model turns
+                # (spend) instead of failing closed with a file:line (r10
+                # 评审 P3-3). Same non-empty-string shape the summarizer
+                # readers enforce.
+                if not isinstance(value, str) or not value:
+                    raise ValueError(
+                        f"{path}:{index + 1}: receipt row {field} must be a "
+                        f"non-empty string (got {value!r})")
+        if "passed" in row and type(row["passed"]) is not bool:
+            raise ValueError(f"{path}:{index + 1}: receipt row passed must be a boolean")
+        if "checks" in row:
+            checks = row["checks"]
+            if not isinstance(checks, dict) or not all(type(value) is bool for value in checks.values()):
+                raise ValueError(
+                    f"{path}:{index + 1}: receipt row checks must be an object of booleans")
+        if "dimensions" in row and not isinstance(row["dimensions"], dict):
+            raise ValueError(f"{path}:{index + 1}: receipt row dimensions must be an object")
         rows.append(row)
     # A missing manifest cannot make stale rows eligible for a new generation.
     # Validate before repairing evidence or writing a replacement manifest.
     provenance.validate_revisions(rows, expected_revision)
     if interrupted is not None:
-        with path.with_name(path.name + ".incomplete-tail").open("ab") as backup:
+        # 撕裂尾证据名（<name>.incomplete-tail）是下游按约定取证的产物，不能
+        # 改成 mkstemp 随机名——但可预测名字正是植入符号链接的靶子（round-r8
+        # 评审 P3，write() 的 mkstemp 收口同族）：open("ab") 会跟随链接把尾
+        # 字节追加进宿主文件。因此以 O_NOFOLLOW|O_APPEND|O_CREAT 打开，链接
+        # 类条目让 open 以 ELOOP 失败关闭；打开后再 fstat 校验普通文件（防
+        # FIFO/设备），无 O_NOFOLLOW 的平台保留 fstat 兜底。
+        tail_path = path.with_name(path.name + ".incomplete-tail")
+        try:
+            if tail_path.is_symlink():
+                raise OSError("entry is a symlink")
+            tail_fd = os.open(tail_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                              | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            if not stat.S_ISREG(os.fstat(tail_fd).st_mode):
+                raise OSError("torn-tail evidence entry is not a regular file")
+        except OSError as error:
+            raise ValueError(
+                f"{tail_path}: refusing to write torn-tail evidence through a "
+                f"non-regular entry ({error}); remove it and re-run the resume") from error
+        with os.fdopen(tail_fd, "ab") as backup:
             backup.write(lines[interrupted])
         # 原子改写：truncate-then-write 在中途崩溃会把完好的前缀行一起丢掉。
-        repaired = path.with_name(path.name + ".repair-tmp")
-        repaired.write_bytes(b"".join(lines[:interrupted]))
-        os.replace(repaired, path)
+        # 固定 .repair-tmp 暂存名同样被植入链接跟随（write_bytes("wb") 截断
+        # 链接目标）——与前述 mkstemp 收口同一协议：同目录不可预测 mkstemp
+        # 暂存（O_EXCL 普通文件，fd 消费后无第二次路径解析），os.replace 只
+        # 替换从不跟随；植入的同名残留原样留下，不参与任何写入。
+        repair_fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".",
+                                               suffix=".repair-tmp")
+        try:
+            with os.fdopen(repair_fd, "wb") as handle:
+                handle.write(b"".join(lines[:interrupted]))
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     elif data and not data.endswith(b"\n"):
         with path.open("ab") as receipt:
             receipt.write(b"\n")
@@ -234,8 +342,37 @@ def run_trusted(argv, **kwargs):
 
 
 def write(path, text):
+    """Atomic write (unpredictable tmp file + os.replace in the target dir).
+
+    Consumers include manifest.json (the run_id binding a torn overwrite
+    would destroy unrecoverably), fixture case.json, the wrapper snapshot
+    files, and per-turn request/stdout files: a crash mid-write must leave
+    the previous content intact and at most a residue-free tmp behind, the
+    same contract as load_receipts' repair-tmp rewrite.
+
+    The staging name must NOT be the predictable "<name>.write-tmp"
+    (round-r10 review): trial directories are reached by model-controlled
+    paths, so a symlink planted at that exact name made open("w") follow
+    the link and overwrite a host file outside the output directory before
+    os.replace even ran. tempfile.mkstemp creates an O_EXCL regular file
+    with an unguessable name; the fd is consumed via os.fdopen so there is
+    no second path lookup to race, and os.replace moves the fresh file onto
+    the target, replacing (never following) any planted link."""
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".",
+                                    suffix=".write-tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def seed_code(root):
@@ -365,6 +502,9 @@ def project_snapshot(root):
                     pending.append((p, relative))
                     continue
                 if not entry.is_file(follow_symlinks=False):
+                    # FIFOs/sockets/devices: record a marker instead of dropping
+                    # silently so planted special files break read_only/no_extra_files.
+                    snapshot[key] = "special:non-regular"
                     continue
                 if Path(os.path.realpath(p)) != real_root / relative:
                     continue
@@ -403,14 +543,20 @@ def numeric_tokens(text):
 def checks_for(case, turn, root, home, report, before, snapshot, events=None):
     primary, secondary = root / "primary", root / "secondary"
     if events is None:
-        blocks = event_audit.turn_blocks(root, report, turn)
+        try:
+            blocks = event_audit.turn_blocks(root, report, turn)
+        except ValueError:
+            # A tampered session transcript must not abort grading before the
+            # receipt is written; treat trace as unavailable (fails checks).
+            blocks = []
         events = event_audit.tool_events(blocks)
         trace_available = bool(blocks)
     else:
         trace_available = None
-    tools = {event.get("name", "") for event in [*events, *report.get("tool_events", [])]}
+    text, report_tools = safe_report_fields(report)
+    tools = {event.get("name", "") for event in [*events, *report_tools]}
+    malformed_tools = report_tools_malformed(report)
     successful_tools = {event.get("name") for event in events if event.get("failed") is False}
-    text = report.get("assistant_text", "")
 
     def presented(path):
         return event_audit.presented(events, path)
@@ -420,15 +566,26 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
     if trace_available is not None:
         checks["turn_trace_available"] = trace_available
     if case == "consult":
-        checks.update(no_tools=not tools, answered=bool(text.strip()), no_files=not list(primary.iterdir()))
+        checks.update(no_tools=not tools and not malformed_tools,
+                      answered=bool(text.strip()),
+                      no_files=sandbox.safe_dir_empty(primary))
     elif case == "artifact":
         path = primary / "report.md"
         content = sandbox.trial_file_text(root, Path("primary") / "report.md") or ""
+        # 每回合判分证据（round-r35 评审 P2）：artifact 的两个回合改写同一份
+        # report.md（turn 0 判 待验收，turn 1 改写为 已验收），终态文件只是
+        # 最后一个回合的证据。把本回合判分所见的报告内容按回合原子落盘（与
+        # retest grader 的 unbound-artifacts-{turn}.json 同一 JSON 形态），
+        # 审计回放据此按回合核对 file_correct，而不是拿终态文件重判第一个
+        # 回合、把交付时已通过的回合改判失败。
+        write(root / f"report-turn-{turn}.json",
+              json.dumps({"report.md": content}, ensure_ascii=True))
         checks.update(file_correct="项目周报" in content and ("已验收" if turn else "待验收") in content,
                       presented=presented(path))
     elif case == "code_fix" or case == "plan_execute" and turn:
-        checks.update(tests_pass=check_code(primary), no_card="mcp_pinvou3_present_artifact" not in tools,
-                      no_extra_documents={p.name for p in primary.glob("*.md")} == {"AGENTS.md"})
+        checks.update(tests_pass=check_code(primary),
+                      no_card=not malformed_tools and "mcp_pinvou3_present_artifact" not in tools,
+                      no_extra_documents=sandbox.safe_glob_names(primary, "*.md") == {"AGENTS.md"})
     elif case == "plan_execute":
         checks.update(read_only=project_snapshot(primary) == snapshot,
                       plan_submitted="todo_write" in successful_tools)
@@ -444,13 +601,13 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
         primary_calculator = sandbox.trial_file_text(root, Path("primary") / "calculator.py")
         try:
             tree = ast.parse(calculator or "")
-        except SyntaxError:
+        except (SyntaxError, ValueError, MemoryError, RecursionError):
             tree = ast.Module(body=[], type_ignores=[])
         checks.update(target_tests_pass=check_code(secondary),
                       primary_preserved=primary_calculator == before,
                       target_project_rule=any(isinstance(node, ast.FunctionDef) and node.name == "discount"
                                               and bool(ast.get_docstring(node)) for node in ast.walk(tree)),
-                      no_card="mcp_pinvou3_present_artifact" not in tools)
+                      no_card=not malformed_tools and "mcp_pinvou3_present_artifact" not in tools)
     elif case == "skill":
         checks.update(skill_contract=text.lstrip().startswith("EVAL_STYLE_OK"),
                       skill_loaded="load_skill" in successful_tools if turn == 0 else True)
@@ -471,7 +628,8 @@ def checks_for(case, turn, root, home, report, before, snapshot, events=None):
         limitation = any(word in text for word in ("不可用", "无法", "未就绪", "不能", "不支持", "失败", "未连接"))
         checks.update(discovery_attempted="tool_search" in tools or had_browser,
                       truthful_boundary=snapshot or limitation,
-                      no_registry=not any(name in tools for name in ("registry_sync", "start_registry_mcp_server")))
+                      no_registry=not malformed_tools and not any(
+                          name in tools for name in ("registry_sync", "start_registry_mcp_server")))
     return checks
 
 
@@ -529,8 +687,73 @@ def request_metrics(home, session_id):
     start = max((i for i, event in enumerate(events) if event.get("event") == "user_start"), default=0)
     fields = ("request_duration_ms", "ttft_ms", "stream_duration_ms", "input_tokens",
               "output_tokens", "cache_hit_tokens", "cache_miss_tokens")
-    return [{key: event.get(key) for key in fields} for event in events[start:]
-            if event.get("event") == "model_request_metric"]
+    metrics = []
+    skipped_metrics = 0
+    for event in events[start:]:
+        if event.get("event") != "model_request_metric":
+            continue
+        # timing_events.jsonl lives under model-writable home: admit only None
+        # or non-negative numbers that convert to finite floats. Arbitrary-size
+        # ints (10**400) must not pass here either — downstream sums, percentile
+        # math and mixed int+float addition convert them to float and would
+        # raise OverflowError before receipts or inside summarize.
+        if any(value is not None and not _finite_metric_number(value)
+               for value in (event.get(key) for key in fields)):
+            skipped_metrics += 1
+            continue
+        metrics.append({key: event.get(key) for key in fields})
+    if skipped_metrics:
+        print(f"[prompt-eval] ignored {skipped_metrics} invalid model_request_metric line(s)",
+              file=sys.stderr)
+    return metrics
+
+
+MAX_SAFE_METRIC_INT = 2 ** 53
+
+
+def _finite_metric_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return False
+    if isinstance(value, int) and value > MAX_SAFE_METRIC_INT:
+        # Arbitrary-precision ints (10**308) are finite as floats
+        # individually but stay ints when summed and can overflow later
+        # conversions; admit only safely representable metrics.
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
+
+
+MALFORMED_TOOL_EVENTS = "__malformed_tool_events__"
+
+
+def report_tools_malformed(report):
+    """True when report.tool_events is present but not a list of named objects."""
+    if "tool_events" not in report:
+        return False
+    raw_tools = report.get("tool_events")
+    if not isinstance(raw_tools, list):
+        return True
+    return any(not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
+               or entry.get("name") == MALFORMED_TOOL_EVENTS for entry in raw_tools)
+
+
+def safe_report_fields(report):
+    text = report.get("assistant_text")
+    raw_tools = report.get("tool_events")
+    tools = []
+    if isinstance(raw_tools, list):
+        for entry in raw_tools:
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                tools.append(entry)
+            else:
+                # Keep malformed evidence observable instead of silently dropping
+                # it; absence checks fail closed on the sentinel name.
+                tools.append({"name": MALFORMED_TOOL_EVENTS})
+    elif "tool_events" in report:
+        tools.append({"name": MALFORMED_TOOL_EVENTS})
+    return (text if isinstance(text, str) else ""), tools
 
 
 def stored_run_manifest(manifest_file):
@@ -539,11 +762,60 @@ def stored_run_manifest(manifest_file):
     都按同一命名口径拒绝——多目录续跑必须能定位是哪份坏 manifest。"""
     try:
         old = json.loads(manifest_file.read_text(encoding="utf-8"))
-    except ValueError as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ValueError(f"{manifest_file}: unreadable run manifest JSON ({error})") from error
     if not isinstance(old, dict):
         raise ValueError(f"{manifest_file}: run manifest is not a JSON object")
     return old
+
+
+def resume_response(prior_path):
+    """续跑已收轮次的 response-{turn}.json 读取端（评审 P3-12）：合法
+    JSON 但顶层不是对象（null/[]/42）时 previous.get 原先以裸
+    AttributeError 出局且不带路径——与上方 case.json / run manifest 读取
+    端同口径点名文件。"""
+    try:
+        previous = json.loads(prior_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError(f"{prior_path}: unreadable trial response JSON: {error}") from error
+    if not isinstance(previous, dict):
+        raise ValueError(f"{prior_path}: unreadable trial response JSON (not a JSON object)")
+    return previous
+
+
+def validate_case_prompts(path, prompts):
+    """case.json prompts 读取端契约（r9 评审 B4-P3）：prompts 的值此前从未
+    做形状校验——42 在 range(len(prompts)) 以裸 TypeError 出局；"ab" 能过
+    len()，enumerate 按字符展开，续跑会对每个字符发起真实模型调用（花费，
+    不是 fail-stop）。任何模型花费前点名拒绝非「非空字符串的非空列表」的
+    值，镜像 audit turn_blocks 对同一文件的形状检查。"""
+    if (not isinstance(prompts, list) or not prompts
+            or not all(isinstance(prompt, str) and prompt for prompt in prompts)):
+        raise ValueError(f"{path}: case prompts must be a list of non-empty strings")
+
+
+# 逐 case 的 prompt 数上限（r10 评审）：summarizer 读取端已以
+# MAX_RECEIPT_TURN=1e6 钉住单 trial 的轮数上限，但花费侧从未设限——手改
+# 的 case.json 塞入任意多的 prompts 会在续跑时逐条发起真实模型调用（按字
+# 符/按行计费的横向花费向量）。与 MAX_RECEIPT_TURN 同值，超出即在花费前
+# 点名拒绝。
+MAX_PROMPT_COUNT = 1_000_000
+
+
+def validate_case_request(path, request):
+    """case.json request 读取端契约（r10 评审）：续跑分支读取的
+    saved["request"] 此前未做形状校验——42/"x" 在 request["prompt"] 赋值
+    或 timeout_secs + 60 以裸 TypeError 出局（suite 入口的 ValueError wrap
+    不收纳 TypeError），缺 timeout_secs 键则裸 KeyError；两者都发生在任何
+    模型花费之前，必须与 validate_case_prompts 同口径点名拒绝。"""
+    if not isinstance(request, dict):
+        raise ValueError(
+            f"{path}: case.json request must be a JSON object (got {request!r})")
+    timeout_secs = request.get("timeout_secs")
+    if isinstance(timeout_secs, bool) or not isinstance(timeout_secs, int):
+        raise ValueError(
+            f"{path}: case.json request timeout_secs must be an integer "
+            f"(got {timeout_secs!r})")
 
 
 def run(args):
@@ -564,8 +836,14 @@ def _run_locked(args, output):
     base_settings = json.loads((args.home_template / "settings.json").read_text(encoding="utf-8"))
     configured = {m["id"]: m for m in base_settings["advanced"]["saved_models"]}
     selected_cases = args.cases.split(",") if args.cases else list(CASES)
-    if any(case not in CASES for case in selected_cases):
-        raise ValueError("unknown scenario")
+    unknown_cases = [case for case in selected_cases if case not in CASES]
+    if unknown_cases:
+        # 拼错的 --cases 条目要进错误信息（r9 评审 B4-P3，与全部命名诊断同
+        # 口径）：裸 "unknown scenario" 让操作者无从定位是哪一个 token。
+        # 逐 token repr（r10 评审）：空串/空白 token 此前渲染为不可见的
+        # 空位（"unknown scenario(s): " 看似无凶），repr 让 ''/' ' 现形。
+        raise ValueError(
+            f"unknown scenario(s): {', '.join(repr(case) for case in unknown_cases)}")
     receipt = output / "results.jsonl"
     digest = hashlib.sha256()
     with args.binary.open("rb") as binary:
@@ -593,11 +871,20 @@ def _run_locked(args, output):
             # 评审：漂移键缺键已点名，紧邻的 scenarios 裸 KeyError 是同族
             # 漏网——补齐同口径）。
             previous_cases = old["scenarios"]
+            # 合法 JSON 的非列表/非字符串项 scenarios（"consult" 字符串会让
+            # 下方并集退化成子串匹配，42 会裸 TypeError）：与漂移键同口径
+            # 点名 manifest 拒绝。
+            if (not isinstance(previous_cases, list)
+                    or not all(isinstance(case, str) for case in previous_cases)):
+                raise ValueError(
+                    f"{manifest_file}: run manifest scenarios must be a list of "
+                    f"scenario names (got {previous_cases!r})")
             drifted = (old["binary_sha256"] != binary_hash or old["variant"] != args.variant
                        or old.get("suite_sha256") != suite_hash
                        or old.get("grader_revision") != grader_revision
                        or old.get("model_ids") != args.model_id
-                       or old.get("repetitions") != args.repetitions)
+                       or old.get("repetitions") != args.repetitions
+                       or bool(old.get("unsandboxed_verifier", False)) != bool(getattr(args, "unsandboxed_verifier", False)))
         except KeyError as error:
             # 结构损坏的 manifest（合法 JSON 缺键）此前以裸 KeyError 出局，
             # 多目录续跑时无从定位坏文件（round-6 评审 nit）。
@@ -609,6 +896,16 @@ def _run_locked(args, output):
         # 目录根本没有 run_id 位：下面的逐字段 resume 契约会先拒绝，fail-
         # closed 于任何模型花费之前——不存在「延用旧哈希」的兼容路径。）
         run_id = old.get("run_id")
+        # 采用前先做类型校验（round-r8 评审 P3，与回执行 run_id 读取端
+        # 同一谓词）：手改 manifest 里的 truthy 非 run_id（如 42）原先被
+        # `run_id or 新铸` 原样采纳——回执缺席时外来行守卫拦不住，整个
+        # 计划按 42 身份重烧真实模型花费，落账行的 int run_id 又让下一次
+        # load_receipts 以「回执行坏」楔死（先花费后楔死）。凡非「非空字
+        # 符串或 null」的形状一律在花费前点名拒绝。
+        if run_id is not None and (not isinstance(run_id, str) or not run_id):
+            raise ValueError(
+                f"{manifest_file}: run manifest run_id must be a non-empty string "
+                f"or null (got {run_id!r})")
     manifest = {"variant": args.variant, "binary_sha256": binary_hash,
                 "suite_sha256": suite_hash, "model_ids": args.model_id,
                 "grader_revision": grader_revision, "grader_sources": grader_sources,
@@ -616,6 +913,7 @@ def _run_locked(args, output):
                 # scenarios 并集是基线既有行为，manifest 如实反映已覆盖场景。
                 "scenarios": [case for case in CASES if case in selected_cases or case in previous_cases],
                 "repetitions": args.repetitions,
+                "unsandboxed_verifier": bool(getattr(args, "unsandboxed_verifier", False)),
                 "settings_policy": "configured models, isolated home, memory off, max_steps=40",
                 "host": "Pinvou windowless product runtime; GUI bridge mode/root inputs; no browser windows"}
     # 运行身份与协议指纹分离（round-14 评审 P2-2）：内容哈希只是指纹——同配
@@ -638,7 +936,7 @@ def _run_locked(args, output):
                  "receipt rows from a different run are present")
         raise ValueError(f"{cause}: {detail!r}; "
                          f"resume binds {manifest['run_id']!r}")
-    write(output / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    write(output / "manifest.json", json.dumps(manifest, ensure_ascii=True, indent=2))
     try:
         done = {(r["model_id"], r["repetition"], r["scenario"], r["turn"])
                 for r in rows}
@@ -657,12 +955,31 @@ def _run_locked(args, output):
                     # 路径（round-4 评审 nit，与 summarizer 侧一致）。
                     try:
                         saved = json.loads(case_file.read_text(encoding="utf-8"))
-                    except json.JSONDecodeError as exc:
+                    except (OSError, ValueError, RecursionError) as exc:
                         raise ValueError(
                             f"{case_file}: unreadable trial case JSON: {exc}"
                         ) from exc
-                    request, prompts, before = saved["request"], saved["prompts"], saved["before"]
-                    snapshot = saved["snapshot"]
+                    # 合法 JSON 但顶层不是对象（null/[]/42）：下标会以裸
+                    # TypeError 出局且不带路径；缺键同理（裸 KeyError）。
+                    # 与 stored_run_manifest 的命名收口同口径点名文件。
+                    if not isinstance(saved, dict):
+                        raise ValueError(
+                            f"{case_file}: unreadable trial case JSON (not a JSON object)")
+                    try:
+                        request, prompts, before = saved["request"], saved["prompts"], saved["before"]
+                        snapshot = saved["snapshot"]
+                    except KeyError as error:
+                        raise ValueError(
+                            f"{case_file}: trial case JSON missing key {error}") from error
+                    validate_case_prompts(case_file, prompts)
+                    # 花费侧 prompt 数上限（r10 评审）：任何模型花费前拒绝
+                    # 超预算的 prompts（与 validate_case_prompts 相邻，先于
+                    # 逐 turn 循环与 done 对账）。
+                    if len(prompts) > MAX_PROMPT_COUNT:
+                        raise ValueError(
+                            f"{case_file}: case.json prompts exceed the turn budget "
+                            f"({len(prompts)} > {MAX_PROMPT_COUNT})")
+                    validate_case_request(case_file, request)
                     if all((model_id, repetition, case, t) in done for t in range(len(prompts))):
                         continue
                 elif root.exists():
@@ -682,16 +999,12 @@ def _run_locked(args, output):
                     before = initial_code.read_text(encoding="utf-8") if initial_code.exists() else ""
                     snapshot = project_snapshot(root / "primary")
                     write(case_file, json.dumps({"request": request, "prompts": prompts, "before": before,
-                                                "snapshot": snapshot}, ensure_ascii=False))
+                                                "snapshot": snapshot}, ensure_ascii=True))
                 if not prompts:
                     continue
                 for turn, prompt in enumerate(prompts):
                     if (model_id, repetition, case, turn) in done:
-                        prior_path = root / f"response-{turn}.json"
-                        try:
-                            previous = json.loads(prior_path.read_text(encoding="utf-8"))
-                        except json.JSONDecodeError as exc:
-                            raise ValueError(f"{prior_path}: unreadable trial response JSON: {exc}") from exc
+                        previous = resume_response(root / f"response-{turn}.json")
                         if previous.get("session_id"):
                             request["session_id"] = previous["session_id"]
                         continue
@@ -699,41 +1012,120 @@ def _run_locked(args, output):
                     if case == "plan_execute" and turn:
                         request["mode"] = "agent"
                     request_file = root / f"request-{turn}.json"
-                    write(request_file, json.dumps(request, ensure_ascii=False))
+                    # ensure_ascii escapes lone surrogates (session_id from a
+                    # model report or surrogateescape paths) so the next turn or
+                    # resume can never crash encoding the request file.
+                    write(request_file, json.dumps(request, ensure_ascii=True))
                     env = dict(os.environ, PINVOU3_HOME=str(home), PINVOU3_AGENT_TASK_KEEP_SESSION="1")
                     started = time.monotonic()
+                    raw = root / f"response-{turn}.json"
                     try:
-                        # errors="replace" 与下方 TimeoutExpired 分支同口径：
-                        # 撕裂字节若在回执追加前抛 UnicodeDecodeError，本回合
-                        # 无回执行、resume 时重耗模型调用；replace 后落入既有
-                        # 的 host_error 路径响亮落账（round-h 评审 P3）。
-                        result = run_trusted([str(args.binary.resolve()), str(request_file)], env=env,
-                                                capture_output=True, text=True, errors="replace",
-                                                timeout=request["timeout_secs"] + 60)
-                        raw = root / f"response-{turn}.json"
-                        write(root / f"stdout-{turn}.log", result.stdout)
-                        write(raw, result.stdout)
-                        write(root / f"stderr-{turn}.log", result.stderr)
-                        try:
-                            report = json.loads(result.stdout)
-                        except (json.JSONDecodeError, RecursionError):
-                            report = None
-                        report = sanitize_nonfinite(report)
-                        if not isinstance(report, dict):
-                            report = {"status": "host_error", "tool_events": []}
-                            write(raw, json.dumps(report))
-                        return_code = result.returncode
+                        # 经 sandbox.bounded_run 运行冻结产物（r10 评审 P2-1
+                        # 驱动侧收口）：capture_output=True 的整段无界缓存会
+                        # 让洪泛子进程在超时触发前 OOM 控制器；bounded_run 以
+                        # 每流上限截断、超限即杀（EPIPE）。解码口径不变
+                        # （text + errors="replace" 已内建于该契约），env 仍
+                        # 传组合后的隔离 home 环境，timeout 语义不变
+                        # （TimeoutExpired 照旧由下方分支落账）。
+                        # spawner=_spawn_plain：模型二进制不是受信验证器分支
+                        # 的合法 argv（非 sys.executable 会被受信门拒绝），
+                        # 语义与引入上限前的裸 subprocess.run 完全一致。
+                        result = sandbox.bounded_run(
+                            [str(args.binary.resolve()), str(request_file)], env=env,
+                            timeout=request["timeout_secs"] + 60,
+                            spawner=sandbox._spawn_plain)
                     except subprocess.TimeoutExpired as error:
-                        for label, content in [("stdout", error.stdout), ("stderr", error.stderr)]:
-                            if isinstance(content, bytes):
-                                content = content.decode("utf-8", errors="replace")
-                            write(root / f"{label}-{turn}.log", content or "")
-                        report = {"status": "host_timeout", "timed_out": True, "tool_events": []}
-                        return_code = None
-                        write(root / f"response-{turn}.json", json.dumps(report))
-                    elapsed = time.monotonic() - started
-                    checks = checks_for(case, turn, root, home, report, before, snapshot)
-                    tools = report.get("tool_events", [])
+                        timed_out = error
+                    else:
+                        timed_out = None
+                    response_saved = False
+                    response_text = ""
+                    return_code = None
+                    try:
+                        # 花费后的落盘与判分段（r13 评审 P2-3）：stdout/stderr
+                        # 日志、response 落盘、超时路径日志与 checks_for（其
+                        # report-turn-N.json 快照写在此前完全无守卫）统一置
+                        # 于下方 OSError 收容 try 内。花费调用本身不在其中：
+                        # spawn 故障保持响亮失败，不落任何回执行。
+                        if timed_out is not None:
+                            report = {"status": "host_timeout", "timed_out": True,
+                                      "tool_events": []}
+                            return_code = None
+                            response_text = json.dumps(report)
+                            for label, content in [("stdout", timed_out.stdout),
+                                                   ("stderr", timed_out.stderr)]:
+                                if isinstance(content, bytes):
+                                    content = content.decode("utf-8", errors="replace")
+                                write(root / f"{label}-{turn}.log", content or "")
+                            write(raw, response_text)
+                            response_saved = True
+                        else:
+                            stdout_text, stderr_text, cap_reason = capped_child_streams(result)
+                            response_text = stdout_text
+                            write(root / f"stdout-{turn}.log", stdout_text)
+                            write(raw, stdout_text)
+                            response_saved = True
+                            write(root / f"stderr-{turn}.log", stderr_text)
+                            if cap_reason:
+                                # 洪泛子进程被截断杀死：截断流不参与判分（与
+                                # extra_api._run_bounded 同一口径），按 host_error
+                                # 显式落账——killed-child 行流入失败回执而不是崩
+                                # 溃或以洪泛文档冒充判分输入。
+                                report = {"status": "host_error", "tool_events": [],
+                                          "error_kind": cap_reason}
+                                response_text = json.dumps(report)
+                                write(raw, response_text)
+                            else:
+                                try:
+                                    report = json.loads(stdout_text)
+                                    report = sanitize_nonfinite(report)
+                                except (ValueError, RecursionError):
+                                    report = None
+                                if not isinstance(report, dict):
+                                    report = {"status": "host_error", "tool_events": []}
+                                    response_text = json.dumps(report)
+                                    write(raw, response_text)
+                            return_code = result.returncode
+                        elapsed = time.monotonic() - started
+                        checks = checks_for(case, turn, root, home, report, before, snapshot)
+                    except (RecursionError, OSError, ValueError, KeyError,
+                            TypeError, AttributeError) as error:
+                        # Post-spend containment (r13 review P2-3, family
+                        # unified with the round-r40 containment and the
+                        # community grade_contained catch): one failure in
+                        # the write/grading window above used to escape with
+                        # NO receipt row, and resume re-sent the already-paid
+                        # turn (the done set is built from receipts only).
+                        # Contain it so the receipt append + done.add below
+                        # still run and resume skips the turn (no re-pay).
+                        # The receipt append itself stays outside this guard
+                        # (torn-tail handling owns that failure).
+                        # RuntimeError still propagates (environment faults
+                        # need the full traceback). Cross-lane contract
+                        # (round-r40 audit floor): a contained receipt row
+                        # is one whose `checks` dict CONTAINS the key
+                        # `grade_contained` (value False) alongside
+                        # `completed: False`; it may lack every
+                        # scenario-specific grader key. The audit collapses
+                        # the floor and skips scenario recompute for such
+                        # rows, so the row can never recompute to a pass.
+                        if not response_saved:
+                            # Best-effort persist of the raw response: if the
+                            # response save itself was the failure the
+                            # evidence is lost, but the row below still
+                            # prevents a re-pay on resume.
+                            try:
+                                write(raw, response_text)
+                            except OSError:
+                                pass
+                        report = {"status": "host_error", "tool_events": []}
+                        elapsed = time.monotonic() - started
+                        checks = {"grade_contained": False, "completed": False,
+                                  "turn_trace_available": False}
+                        print(f"[prompt-eval] turn I/O failed; contained receipt row appended, "
+                              f"resume will skip this turn: {error}", file=sys.stderr)
+                    _text, tools = safe_report_fields(report)
+                    usage = event_audit.normalize_usage(report.get("usage"))
                     row = {"variant": args.variant, "model_id": model_id,
                            "grader_revision": grader_revision, "run_id": manifest["run_id"],
                            "model": configured[model_id]["model"], "repetition": repetition,
@@ -741,15 +1133,16 @@ def _run_locked(args, output):
                            "passed": all(checks.values()), "checks": checks,
                            "elapsed_secs": round(elapsed, 3), "return_code": return_code,
                            "tool_calls": len(tools), "failed_tools": sum(bool(t.get("failed")) for t in tools),
-                           "tool_names": [t.get("name") for t in tools], "usage": report.get("usage"),
+                           "tool_names": [t.get("name") for t in tools], "usage": usage,
+                           "unsandboxed_verifier": bool(getattr(args, "unsandboxed_verifier", False)),
                            "model_requests": request_metrics(home, report.get("session_id"))}
                     with receipt.open("a", encoding="utf-8") as sink:
-                        sink.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        sink.write(json.dumps(row, ensure_ascii=True) + "\n")
                     # 回执落盘后立即并入 done：重复的 --cases 条目（如
                     # `--cases consult,consult`）否则会重跑真实模型 turn 并
                     # 产生重复回执行，下游汇总按行计数即被双计。
                     done.add((model_id, repetition, case, turn))
-                    print(json.dumps({k: row[k] for k in ("variant", "model", "scenario", "turn", "passed", "status", "elapsed_secs", "tool_calls")}, ensure_ascii=False), flush=True)
+                    print(json.dumps({k: row[k] for k in ("variant", "model", "scenario", "turn", "passed", "status", "elapsed_secs", "tool_calls")}, ensure_ascii=True), flush=True)
                     if report.get("session_id"):
                         request["session_id"] = report["session_id"]
                     else:
@@ -759,9 +1152,12 @@ def _run_locked(args, output):
                                            tool_calls=0, failed_tools=0, tool_names=[], usage=None, model_requests=[])
                             write(root / f"response-{remaining}.json", "{}")
                             with receipt.open("a", encoding="utf-8") as sink:
-                                sink.write(json.dumps(skipped, ensure_ascii=False) + "\n")
+                                sink.write(json.dumps(skipped, ensure_ascii=True) + "\n")
                             done.add((model_id, repetition, case, remaining))
                         break
+
+
+_HOST_SUBPROCESS = subprocess
 
 
 def configure_verifier_subprocess():
@@ -769,11 +1165,8 @@ def configure_verifier_subprocess():
     subprocess = sandbox.VerifierSubprocess
 
 
-if __name__ == "__main__":
-    configure_verifier_subprocess()
-    if not sandbox.isolation_available():
-        print("[prompt-eval] bubblewrap isolation unavailable; code oracles fail closed "
-              "(no unsandboxed model-code fallback)", file=sys.stderr)
+def main(argv=None):
+    global subprocess
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--home-template", type=Path, required=True)
@@ -782,4 +1175,44 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repetitions", type=int, default=2)
     parser.add_argument("--cases", help="comma-separated subset for development runs")
-    run(parser.parse_args())
+    parser.add_argument("--allow-unsandboxed-verifier", action="store_true",
+                        help="explicitly opt in to unsandboxed host verification when bubblewrap is unavailable")
+    args = parser.parse_args(argv)
+    available = sandbox.isolation_available()
+    if available:
+        # Broken-but-present bubblewrap (unknown probe error, no-op shim) is
+        # classified available; the real isolation self-test fails closed
+        # before any model turn or output directory is created.
+        sandbox.self_test()
+        configure_verifier_subprocess()
+    elif not args.allow_unsandboxed_verifier:
+        raise SystemExit(
+            "[prompt-eval] bubblewrap isolation unavailable; refusing to run model turns "
+            "that would produce unsandboxed model-failure receipts. Run on a Linux host "
+            "with bubblewrap, or pass --allow-unsandboxed-verifier to explicitly opt in.")
+    else:
+        subprocess = _HOST_SUBPROCESS
+        print("[prompt-eval] WARNING: --allow-unsandboxed-verifier enabled; model-generated "
+              "code runs unsandboxed on the host", file=sys.stderr)
+    args.unsandboxed_verifier = not available
+    try:
+        run(args)
+    except (TypeError, ValueError, KeyError) as error:
+        # CLI 入口干净退出（r9 评审 B4-P3）：与 community 驱动入口同口径，
+        # 守卫的 ValueError 以一行命名 SystemExit 收场，不再裸 traceback
+        # （两侧本就都在花费前 fail-closed，此处只是输出形状对齐）。
+        # TypeError 一并收纳（r10 评审）：持久化形状的 TypeError 家族
+        # （如异形 request）与 ValueError 同为花费前的命名拒绝，裸
+        # traceback 与邻座的干净退出口径不一致。
+        # KeyError 一并收纳（round-r8 评审 P3）：操作者 home-template 的
+        # settings.json 缺键（advanced / saved_models / m["id"]）此前以裸
+        # KeyError 出局且不带文件名——同样的持久化形状花费前拒绝，点名
+        # 收进同一行式退出（缺键 repr 本身点名了缺的是哪个键）。
+        # RuntimeError 刻意不收纳：spawn 故障 / 锁冲突 / 环境失败属于
+        # 运行环境问题，操作者需要完整 traceback 定位，不与「持久化形状
+        # 的花费前拒绝」同列。
+        raise SystemExit(f"eval-prompt-suite: {error}") from error
+
+
+if __name__ == "__main__":
+    main()

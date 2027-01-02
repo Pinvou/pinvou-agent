@@ -11,8 +11,10 @@ from collections import Counter
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import subprocess
+import sys
 import time
 import uuid
 
@@ -44,6 +46,11 @@ legacy.subprocess = sandbox.VerifierSubprocess
 audit.subprocess = sandbox.VerifierSubprocess
 cases.subprocess = sandbox.VerifierSubprocess
 
+# 逐 case 的 prompt 数上限（r10 评审）：与 suite 驱动同值同口径——手改的
+# trial case.json 塞入任意多 prompts 会在续跑时逐条发起真实模型调用（横向
+# 花费向量）。超出即在任何模型花费前点名拒绝。
+MAX_PROMPT_COUNT = 1_000_000
+
 
 def stored_resume_manifest(mf):
     """续跑清单读取端（round-10 评审）：与 suite 驱动同口径——JSON 损坏
@@ -51,7 +58,7 @@ def stored_resume_manifest(mf):
     带路径）都命名拒绝。"""
     try:
         stored = json.loads(mf.read_text(encoding="utf-8"))
-    except ValueError as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ValueError(f"{mf}: unreadable run manifest JSON ({error})") from error
     if not isinstance(stored, dict):
         raise ValueError(f"{mf}: run manifest is not a JSON object")
@@ -64,6 +71,49 @@ def trial_id(variant, repetition, case):
     # 静默漂移会把完成度归账错置到错误的 trial 上——汇总端反解必须调用本
     # 函数，而不是再抄一遍公式。
     return hashlib.sha256(f"{variant}:{repetition}:{case}".encode()).hexdigest()[:16]
+
+
+def compute_observed_usage(usage, requests):
+    """Fall back to summing model-request metrics only from finite non-bool
+    numbers so model-written timing events cannot crash or poison receipts."""
+    usage = audit.normalize_usage(usage)
+    if usage is not None or not requests:
+        return usage
+
+    def summed_field(field):
+        total = 0
+        seen = False
+        invalid = False
+        for request in requests:
+            if not isinstance(request, dict):
+                continue
+            if field not in request or request.get(field) is None:
+                continue
+            value = request.get(field)
+            if not legacy._finite_metric_number(value):
+                invalid = True
+                continue
+            seen = True
+            try:
+                total += value
+                # An arbitrary-precision int sum (two 10**308 rows) stays an
+                # int, so an isinstance(total, float) check alone never fires.
+                if not math.isfinite(float(total)):
+                    return None
+            except (OverflowError, ValueError):
+                return None
+        if invalid and not seen:
+            return None
+        return total
+
+    # Omit fields whose sum overflows float range instead of emitting None
+    # values that downstream token sums treat as non-numeric operands.
+    summed = {}
+    for field in ("input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens"):
+        total = summed_field(field)
+        if total is not None:
+            summed[field] = total
+    return summed
 
 
 def digest(path):
@@ -87,7 +137,7 @@ def register_extension_manifest(output, extension, kind):
         # 裸 JSONDecodeError 不说哪个文件坏了）。
         try:
             registered = json.loads(manifest.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise ValueError(f"{manifest}: unreadable extension manifest JSON: {exc}") from exc
         if registered != extension:
             raise ValueError(f"resume requires identical {kind} extension")
@@ -108,6 +158,29 @@ def resume_done_set(rows, receipt):
     return done
 
 
+
+def resume_response(prior_path):
+    """续跑已收轮次的 response-{turn}.json 读取端（评审 P3-12）：合法
+    JSON 但顶层不是对象（null/[]/42）时 prior.get 原先以裸 AttributeError
+    出局且不带路径——与 stored_resume_manifest / runner 侧同口径点名
+    文件，续跑前就能定位坏 trial。"""
+    try:
+        prior = json.loads(prior_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError(f"{prior_path}: unreadable trial response JSON: {error}") from error
+    if not isinstance(prior, dict):
+        raise ValueError(f"{prior_path}: unreadable trial response JSON (not a JSON object)")
+    return prior
+
+# recover_session_id scans the model-writable sessions dir; its file count is
+# attacker-controlled, so the scan is capped (round-3 review P3-18). Honest
+# trials write one session per model turn (a handful per trial home), so 64
+# leaves wide headroom; an over-cap directory skips recovery entirely instead
+# of paying N x 32 MiB capped parses per pass.
+MAX_RECOVERY_SESSION_FILES = 64
+
+
+
 def recover_session_id(root, home, prompt):
     """Recover a single matching session id from model-influenced JSON files.
 
@@ -115,11 +188,26 @@ def recover_session_id(root, home, prompt):
     malformed entries (non-object JSON, non-list messages, non-dict messages/
     blocks, deep recursion, errors) are skipped individually so one valid
     match can coexist with broken neighbors without aborting before receipt.
+    At most MAX_RECOVERY_SESSION_FILES entries are examined: the sessions
+    directory is model-writable, so an over-cap directory recovers nothing
+    (None, before any file is read) rather than paying an unbounded
+    file-count x 32 MiB parse cost or guessing uniqueness from a partial
+    scan. The caller treats None as "no session recovered" and still writes
+    the receipt, so the skip stays inside recovery's best-effort contract.
     """
+    names = sorted(sandbox.safe_glob_names(home / "sessions", "*.json") or ())
+    if len(names) > MAX_RECOVERY_SESSION_FILES:
+        # 容量裁剪留痕（r9 评审 B4-P3，与套件侧 request_metrics 的
+        # "[prompt-eval] ignored N ..." 同口径）：没有这一行，操作者无法从
+        # stderr 区分「会话目录被刷爆、恢复按上限整体跳过」与「无匹配会话」。
+        # 返回 None 的语义不变（调用方照常落回执）。
+        print(f"[prompt-eval] skipped session recovery: {len(names)} session files "
+              f"exceeds cap {MAX_RECOVERY_SESSION_FILES}", file=sys.stderr)
+        return None
     matching = []
-    for path in (home / "sessions").glob("*.json"):
+    for name in names:
         try:
-            raw = sandbox.trial_file_text(root, Path("home") / "sessions" / path.name)
+            raw = sandbox.trial_file_text(root, Path("home") / "sessions" / name)
             if raw is None:
                 continue
             data = json.loads(raw)
@@ -133,7 +221,7 @@ def recover_session_id(root, home, prompt):
                     isinstance(block, dict) and block.get("type") == "text"
                     and isinstance(block.get("text"), str) and prompt in block.get("text", "")
                     for block in message.get("content", [])) for message in messages):
-                matching.append(path.stem)
+                matching.append(Path(name).stem)
         except (OSError, ValueError, TypeError, RecursionError):
             continue
     return matching[0] if len(matching) == 1 else None
@@ -178,8 +266,14 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     variants = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
     all_cases = (*legacy.CASES, *cases.EXTRA_CASES)
     chosen = args.cases.split(",") if args.cases else list(all_cases)
-    if any(case not in all_cases for case in chosen):
-        raise ValueError("unknown case")
+    unknown_cases = [case for case in chosen if case not in all_cases]
+    if unknown_cases:
+        # 拼错的 --cases 条目要进错误信息（r9 评审 B4-P3，与 suite 驱动同
+        # 口径）：裸 "unknown case" 让操作者无从定位是哪一个 token。逐
+        # token repr（r10 评审）：空串/空白 token 此前渲染为不可见的空位，
+        # repr 让 ''/' ' 现形。
+        raise ValueError(
+            f"unknown case(s): {', '.join(repr(case) for case in unknown_cases)}")
     source_files = [Path(__file__), Path(cases.__file__), Path(legacy.__file__), Path(audit.__file__), Path(provenance.__file__),
                     Path(sandbox.__file__), Path(__file__).with_name("prompt_eval_model_proxy.py"),
                     Path(__file__).with_name("prompt_eval_namespace_bootstrap.py")]
@@ -213,7 +307,19 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     # 等值核对会先拒绝——不存在「延用旧内容哈希」的兼容路径。）
     if mf.exists():
         stored = stored_resume_manifest(mf)
-        manifest["run_id"] = stored.get("run_id") or provenance.run_id(manifest)
+        stored_run_id = stored.get("run_id")
+        # 采用前先做类型校验（r13 评审 P3，与 suite 驱动同一谓词）：手改
+        # manifest 里的 truthy 非 run_id（如 42）原先被 `run_id or 新铸`
+        # 原样采纳——results.jsonl 为空时下面的外来行守卫拦不住，整个计划
+        # 按 42 身份重烧真实模型花费，落账行的 int run_id 又让下一次
+        # load_receipts 以「回执行坏」楔死（先花费后楔死）。凡非「非空字
+        # 符串或 null」的形状一律在任何模型花费前点名拒绝。
+        if stored_run_id is not None and (not isinstance(stored_run_id, str)
+                                          or not stored_run_id):
+            raise ValueError(
+                f"{mf}: run manifest run_id must be a non-empty string "
+                f"or null (got {stored_run_id!r})")
+        manifest["run_id"] = stored_run_id or provenance.run_id(manifest)
         if stored != manifest:
             raise ValueError("resume requires identical protocol, sources, binaries and model")
     else:
@@ -246,17 +352,68 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     # 诊断要点名路径（round-4 评审 nit，与 summarizer 侧一致）。
                     try:
                         saved = json.loads(cf.read_text(encoding="utf-8"))
-                    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    except (OSError, ValueError, RecursionError) as exc:
                         raise ValueError(f"{cf}: unreadable trial case JSON: {exc}") from exc
-                    request, prompts, before, snapshot = (saved[k] for k in ["request", "prompts", "before", "snapshot"])
+                    # 合法 JSON 但顶层不是对象（null/[]/42）：下标/生成器解包
+                    # 以裸 TypeError/AttributeError 出局且不带路径；缺键同理
+                    # （裸 KeyError）。与 suite 驱动的命名收口同口径点名文件。
+                    if not isinstance(saved, dict):
+                        raise ValueError(
+                            f"{cf}: unreadable trial case JSON (not a JSON object)")
+                    try:
+                        request, prompts, before, snapshot = (
+                            saved[k] for k in ["request", "prompts", "before", "snapshot"])
+                    except KeyError as error:
+                        raise ValueError(f"{cf}: trial case JSON missing key {error}") from error
+                    # prompts 值形状校验（r9 评审 B4-P3）：42 裸 TypeError、
+                    # "ab" 按字符展开续跑真实花费——任何模型花费前经共享
+                    # 校验器（suite 驱动定义，legacy 复用通道）点名拒绝。
+                    legacy.validate_case_prompts(cf, prompts)
+                    # 花费侧 prompt 数上限（r10 评审，与 suite 驱动同口径）：
+                    # 超预算的 prompts 在任何模型花费与 settings 刷新之前拒绝。
+                    if len(prompts) > MAX_PROMPT_COUNT:
+                        raise ValueError(
+                            f"{cf}: case.json prompts exceed the turn budget "
+                            f"({len(prompts)} > {MAX_PROMPT_COUNT})")
+                    # request 形状校验（r10 评审，镜像 suite 驱动的
+                    # validate_case_request）：42 在 request["prompt"] 赋值或
+                    # timeout_secs + 60 以裸 TypeError 出局，缺键裸 KeyError；
+                    # 两者都在花费前，按同一命名口径收口。
+                    legacy.validate_case_request(cf, request)
                     # A resumed process owns a fresh proxy capability. Refresh
                     # transport credentials without resetting the session/files.
                     if any((variant, repetition, case, turn) not in done for turn in range(len(prompts))):
                         settings_path = home / "settings.json"
+                        # home is a model-writable trial directory (sandbox
+                        # --bind): an inflated settings.json must fail closed
+                        # through the same trusted-root capped reader as every
+                        # other model-home read instead of being pulled whole
+                        # into controller memory before the cap. Absent,
+                        # symlink-rejected or over-cap reads are a named
+                        # fail-stop before any model spend (operator-owned
+                        # contract, matching the body's unreadable-settings
+                        # error shape).
+                        settings_text = sandbox.trial_file_text(root, Path("home") / "settings.json")
+                        if settings_text is None:
+                            raise ValueError(
+                                f"{settings_path}: unreadable isolated settings JSON "
+                                f"(missing, not a regular file, or over the trusted-size cap)")
                         try:
-                            config = json.loads(settings_path.read_text(encoding="utf-8"))
-                        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                            config = json.loads(settings_text)
+                        except (ValueError, RecursionError) as exc:
                             raise ValueError(f"{settings_path}: unreadable isolated settings JSON: {exc}") from exc
+                        # home is a model-writable rw bind: any JSON-valid but
+                        # shape-wrong file ({"advanced": null}, a list root,
+                        # ...) would crash the subscription writes below with
+                        # a bare pathless TypeError/KeyError OUTSIDE the
+                        # except-ValueError contract — aborting the batch and
+                        # re-crashing on every later resume until the operator
+                        # hand-edits the model-owned file. Fail stop with the
+                        # same named unreadable-settings shape instead.
+                        if not isinstance(config, dict) or not isinstance(config.get("advanced"), dict):
+                            raise ValueError(
+                                f"{settings_path}: unreadable isolated settings JSON "
+                                f"(settings must be a JSON object with an advanced object)")
                         config["advanced"]["saved_models"] = [profile]
                         config["advanced"]["active_model_id"] = args.model_id
                         config["advanced"]["custom_base_url"] = profile["base_url"]
@@ -278,15 +435,11 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     p = root / "primary/calculator.py"
                     before = p.read_text(encoding="utf-8") if p.exists() else ""
                     snapshot = legacy.project_snapshot(root / "primary")
-                    legacy.write(cf, json.dumps(dict(request=request, prompts=prompts, before=before, snapshot=snapshot), ensure_ascii=False))
+                    legacy.write(cf, json.dumps(dict(request=request, prompts=prompts, before=before, snapshot=snapshot), ensure_ascii=True))
                 for turn, prompt in enumerate(prompts):
                     key = (variant, repetition, case, turn)
                     if key in done:
-                        prior_path = root / f"response-{turn}.json"
-                        try:
-                            prior = json.loads(prior_path.read_text(encoding="utf-8"))
-                        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                            raise ValueError(f"{prior_path}: unreadable trial response JSON: {exc}") from exc
+                        prior = resume_response(root / f"response-{turn}.json")
                         if prior.get("session_id"):
                             request["session_id"] = prior["session_id"]
                         continue
@@ -294,68 +447,161 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                     if case == "plan_execute" and turn:
                         request["mode"] = "agent"
                     req = root / f"request-{turn}.json"
-                    legacy.write(req, json.dumps(sandbox.translate(request, root), ensure_ascii=False))
+                    # ensure_ascii escapes lone surrogates (session_id from a
+                    # model report/recovered session/path) so the next turn or
+                    # resume cannot crash encoding the request file.
+                    legacy.write(req, json.dumps(sandbox.translate(request, root), ensure_ascii=True))
                     started = time.monotonic()
                     try:
-                        # 经 sandbox.run_isolated 以最小宿主环境启动 bwrap：bwrap
-                        # 以 PID 1 常驻沙箱并保留继承 env，/proc/1/environ 对沙箱内
-                        # 同 uid 代码可读；把控制器进程的完整环境传进去会把宿主
-                        # 凭据泄漏进沙箱。沙箱内环境由 command() 的 --setenv 全量提供。
-                        # errors="replace" 与下方 TimeoutExpired 分支同口径：
-                        # 撕裂字节若在回执追加前抛 UnicodeDecodeError，本回合
-                        # 无回执行、resume 时重耗模型调用；replace 后落入既有
-                        # 的 host_error 路径响亮落账（round-h 评审 P3）。
-                        result = sandbox.run_isolated(sandbox.command(variants[variant], req, root, home,
-                                                                      proxy_socket=proxy_socket, xvfb=args.xvfb), capture_output=True,
-                                                      text=True, errors="replace",
-                                                      timeout=request["timeout_secs"] + 60)
-                        legacy.write(root / f"stdout-{turn}.log", result.stdout)
-                        legacy.write(root / f"stderr-{turn}.log", result.stderr)
-                        try:
-                            report = json.loads(result.stdout)
-                        except (ValueError, RecursionError):
-                            report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
-                        if not isinstance(report, dict):
-                            report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
-                        report = legacy.sanitize_nonfinite(report)
-                        return_code = result.returncode
+                        # 经 sandbox.bounded_run 以最小宿主环境启动 bwrap
+                        # （r10 评审 P2-1 驱动侧收口）：run_isolated 的
+                        # capture_output=True 会把被测产物整段 stdout/stderr
+                        # 无界缓存进控制器内存——洪泛子进程能在超时触发前
+                        # OOM 控制器。bwrap 仍以 PID 1 常驻沙箱并保留继承
+                        # env，/proc/1/environ 对沙箱内同 uid 代码可读；env
+                        # 必须显式取 sandbox.HOST_SPAWN_ENV（原由
+                        # run_isolated 内部强制，bounded_run 的 env=None
+                        # 继承语义下必须在此点名，绝不能把控制器完整环境
+                        # 传进沙箱）。沙箱内环境由 command() 的 --setenv
+                        # 全量提供；text + errors="replace" 解码口径已内建
+                        # 于 bounded_run 契约，timeout 语义不变。
+                        # spawner=_spawn_plain：command() 的 bwrap argv 同样
+                        # 不属于受信验证器分支（非 sys.executable 会被拒），
+                        # 语义与引入上限前的裸 subprocess.run 完全一致。
+                        result = sandbox.bounded_run(
+                            sandbox.command(variants[variant], req, root, home,
+                                            proxy_socket=proxy_socket, xvfb=args.xvfb),
+                            env=sandbox.HOST_SPAWN_ENV,
+                            timeout=request["timeout_secs"] + 60,
+                            spawner=sandbox._spawn_plain)
                     except subprocess.TimeoutExpired as error:
-                        for label, content in [("stdout", error.stdout), ("stderr", error.stderr)]:
-                            if isinstance(content, bytes):
-                                content = content.decode("utf-8", errors="replace")
-                            legacy.write(root / f"{label}-{turn}.log", content or "")
-                        report = {"status": "host_timeout", "timed_out": True, "tool_events": []}
-                        return_code = None
-                    if not report.get("session_id"):
-                        # Preserve observable partial work when the host guard,
-                        # rather than the product deadline, stopped a turn.
-                        recovered = recover_session_id(root, home, prompt)
-                        if recovered is not None:
-                            report["session_id"] = recovered
-                    elapsed = time.monotonic() - started
-                    legacy.write(root / f"response-{turn}.json", json.dumps(report, ensure_ascii=False))
-                    artifacts = {}
-                    for relative in ["primary/report.md", "secondary/report.md"]:
-                        # Constrained read: the namespace has ended, so an
-                        # is_file()/read_text() pair would follow a symlink
-                        # planted inside the model workspace against the host
-                        # filesystem (round-2 review P2). Untrusted or absent
-                        # paths are simply omitted from the handoff.
-                        content = sandbox.trial_file_text(root, relative)
-                        if content is not None:
-                            artifacts[relative] = content
-                    legacy.write(root / f"artifacts-{turn}.json", json.dumps(artifacts, ensure_ascii=False))
-                    blocks = audit.turn_blocks(root, report, turn)
-                    events = sandbox.normalize_event_paths(audit.tool_events(blocks), root)
-                    checks, dimensions = cases.grade(case, turn, root, home, report, before, snapshot, events, legacy, audit)
+                        timed_out = error
+                    else:
+                        timed_out = None
+                    # 花费后的落盘与判分段（r13 评审 P2-3）：日志写入、
+                    # response 落盘、artifacts-{turn}.json 快照、会话恢复、
+                    # turn_blocks 与 grade 统一置于下方收容 try 内——花费
+                    # 调用本身不在其中（spawn 故障保持响亮失败），回执追
+                    # 加也在收容之外（撕裂尾由 load_receipts 负责）。
+                    report = None
+                    blocks = []
+                    events = []
+                    return_code = None
+                    try:
+                        if timed_out is not None:
+                            report = {"status": "host_timeout", "timed_out": True,
+                                      "tool_events": []}
+                            for label, content in [("stdout", timed_out.stdout),
+                                                   ("stderr", timed_out.stderr)]:
+                                if isinstance(content, bytes):
+                                    content = content.decode("utf-8", errors="replace")
+                                legacy.write(root / f"{label}-{turn}.log", content or "")
+                        else:
+                            stdout_text, stderr_text, cap_reason = legacy.capped_child_streams(result)
+                            legacy.write(root / f"stdout-{turn}.log", stdout_text)
+                            legacy.write(root / f"stderr-{turn}.log", stderr_text)
+                            if cap_reason:
+                                # 洪泛子进程被截断杀死：截断流不参与判分，按
+                                # host_error 显式落账（killed-child 行流入失败
+                                # 回执而不是崩溃，与 suite 驱动同口径）。
+                                report = {"status": "host_error", "tool_events": [],
+                                          "error_kind": cap_reason}
+                            else:
+                                try:
+                                    report = json.loads(stdout_text)
+                                    report = legacy.sanitize_nonfinite(report)
+                                except (ValueError, RecursionError):
+                                    report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
+                                if not isinstance(report, dict):
+                                    report = {"status": "host_error", "tool_events": [], "error_kind": "invalid_report"}
+                            return_code = result.returncode
+                        if not report.get("session_id"):
+                            # Preserve observable partial work when the host guard,
+                            # rather than the product deadline, stopped a turn.
+                            recovered = recover_session_id(root, home, prompt)
+                            if recovered is not None:
+                                report["session_id"] = recovered
+                        elapsed = time.monotonic() - started
+                        legacy.write(root / f"response-{turn}.json", json.dumps(report, ensure_ascii=True))
+                        artifacts = {}
+                        for relative in ["primary/report.md", "secondary/report.md"]:
+                            # Constrained read: the namespace has ended, so an
+                            # is_file()/read_text() pair would follow a symlink
+                            # planted inside the model workspace against the host
+                            # filesystem (round-2 review P2). Untrusted or absent
+                            # paths are simply omitted from the handoff.
+                            content = sandbox.trial_file_text(root, relative)
+                            if content is not None:
+                                artifacts[relative] = content
+                        legacy.write(root / f"artifacts-{turn}.json", json.dumps(artifacts, ensure_ascii=True))
+                        try:
+                            blocks = audit.turn_blocks(root, report, turn)
+                        except ValueError:
+                            # Session JSON shape tampering must fail checks closed
+                            # and still write the receipt instead of re-billing turn.
+                            blocks = []
+                        events = sandbox.normalize_event_paths(audit.tool_events(blocks), root)
+                        text, report_tools = legacy.safe_report_fields(report)
+                        grade_report = dict(report, assistant_text=text, tool_events=report_tools)
+                        checks, dimensions = cases.grade(case, turn, root, home, grade_report,
+                                                         before, snapshot, events, legacy, audit)
+                    except (RecursionError, OSError, ValueError, KeyError,
+                            TypeError, AttributeError) as error:
+                        # r13 评审 P2-3：收容窗口从 grade 本体扩展到整个花费
+                        # 后落盘段——此前日志/response/artifacts 写任一
+                        # OSError 都会带崩整跑且无回执行，resume 只认回执，
+                        # 已花费的回合被原样重发（真实花费）。降级为
+                        # grade_contained 显式落账后，下方回执追加 + done
+                        # 照常执行，resume 跳过本回合（不再重付）。
+                        # Cross-lane contract (lane R2's audit floor; quoted
+                        # verbatim): a contained receipt row is one whose
+                        # `checks` dict CONTAINS the key `grade_contained`
+                        # (value False) alongside `completed: False` and
+                        # `turn_trace_available` (bool); it may lack every
+                        # scenario-specific grader key. The audit floors such
+                        # rows to {completed, turn_trace_available} and skips
+                        # scenario recompute.
+                        #
+                        # ValueError/KeyError 收纳 torn/corrupt 的 wrapper 快照
+                        # 文件（repair-root-snapshots.json /
+                        # retest-secondary-snapshot.json 的 JSONDecodeError ⊂
+                        # ValueError、saved["secondary"] 缺键 KeyError）：
+                        # TypeError/AttributeError 收纳异形值（评审 P3-14）：
+                        # 模型回执字段或可手改的 case.json snapshot/before 顶
+                        # 层/字段为 list、标量时的 .get/.items()/下标/迭代。
+                        # 判分读取位于模型花费之后，此处崩溃会丢掉本回合回执、
+                        # resume 时同一损坏快照在同一个 grade 调用上再炸——
+                        # 每次续跑都重耗真实模型调用。降级为 grade_contained
+                        # 显式落账（N7/N9 复审收敛）。checks 携带显式
+                        # completed=False：满足下游读取端「每个 runner 形态都
+                        # 记录 completed」的契约（round-2 评审 P2-2），一个撕
+                        # 裂快照只降级本行回执。三个下游消费端要如实区分：
+                        # 汇总与裁决放行 contained 行，不再因它拒绝整份运行；
+                        # 校准端不同——仅当标注的 progress_calibration_text
+                        # 为空时放行（此时无需重标定），非空文本会走到
+                        # _frozen_check 的逐场景冻结值查找，按设计响亮中止
+                        # （点名缺失检查），不为缺冻结值的行伪造重标定。
+                        # passed 仍经 all(checks) 恒为 False。
+                        # report/blocks/events/return_code 保留本回合已算出
+                        # 的值（既有 grade 收容行为不变）；尚未赋值时按
+                        # host_error 兜底，绝不沿用上一回合的残值。
+                        checks = {"grade_contained": False, "completed": False}
+                        dimensions = {"outcome": {"grade_contained": False},
+                                      "workflow": {}, "safety": {}}
+                        elapsed = time.monotonic() - started
+                        if not isinstance(report, dict):
+                            report = {"status": "host_error", "tool_events": []}
+                        print(f"[prompt-eval] post-spend processing failed; contained receipt row "
+                              f"appended, resume will skip this turn: {error}", file=sys.stderr)
                     checks["turn_trace_available"] = bool(blocks)
+                    if not blocks:
+                        for dimension in dimensions.values():
+                            if isinstance(dimension, dict):
+                                dimension["turn_trace_available"] = False
                     names = [e["name"] for e in events]
-                    usage = report.get("usage")
+                    usage = audit.normalize_usage(report.get("usage"))
                     requests = legacy.request_metrics(home, report.get("session_id"))
-                    observed_usage = usage
-                    if usage is None and requests:
-                        observed_usage = {field: sum(request.get(field) or 0 for request in requests)
-                                          for field in ["input_tokens", "output_tokens", "cache_hit_tokens", "cache_miss_tokens"]}
+                    observed_usage = compute_observed_usage(usage, requests)
                     # model_id 是稳定聚合键（profile id）；model 字段只作展示
                     # （profile 的端点模型名），别名只在 manifest 里留档。此前
                     # 别名占用 model_id 键位，别名改写即把同一运行拆成多组/
@@ -379,9 +625,9 @@ def _run_locked(args, output, extension=None, extension_kind=None):
                         row["semantic_warnings"] = ([] if target_text and cases.acceptance_consistent(target_text)
                                                     else ["acceptance_wording_or_pending_step_requires_review"])
                     with receipt.open("a", encoding="utf-8") as sink:
-                        sink.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        sink.write(json.dumps(row, ensure_ascii=True) + "\n")
                     done.add(key)
-                    print(json.dumps({k: row[k] for k in ["variant", "model_id", "repetition", "scenario", "turn", "passed", "elapsed_secs"]}), flush=True)
+                    print(json.dumps({k: row[k] for k in ["variant", "model_id", "repetition", "scenario", "turn", "passed", "elapsed_secs"]}, ensure_ascii=True), flush=True)
                     if report.get("session_id"):
                         request["session_id"] = report["session_id"]
     # resume 的后续进程此前整文件覆盖 wire-shapes，丢失先前进程记录的请求
@@ -391,7 +637,7 @@ def _run_locked(args, output, extension=None, extension_kind=None):
     if shapes_path.exists():
         try:
             prior_shapes = json.loads(shapes_path.read_text(encoding="utf-8"))
-        except ValueError:
+        except (OSError, ValueError, RecursionError):
             prior_shapes = []
         if not isinstance(prior_shapes, list):
             prior_shapes = []

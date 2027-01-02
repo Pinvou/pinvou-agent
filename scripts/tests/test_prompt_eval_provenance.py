@@ -450,5 +450,30 @@ class ModelIdentityStabilityTests(unittest.TestCase):
             self.assertNotEqual(before, after)
 
 
+
+class CaseSourceFilesNamespaceModuleTests(unittest.TestCase):
+    def test_module_without_file_is_skipped_not_crash(self):
+        # (r): namespace-package style modules carry no __file__; the walker
+        # must skip their own hash entry with the same falsy convention the
+        # child filter uses instead of a raw AttributeError, while still
+        # hashing real children and following lateral prompt_eval_* imports.
+        from types import ModuleType
+        with tempfile.TemporaryDirectory() as directory:
+            child_file = Path(directory) / "prompt_eval_child.py"
+            child_file.write_text("# fixture child\n", encoding="utf-8")
+            unrelated_file = Path(directory) / "unrelated_child.py"
+            unrelated_file.write_text("# not followed\n", encoding="utf-8")
+            root = ModuleType("prompt_eval_namespace_root")
+            child = ModuleType("prompt_eval_child")
+            child.__file__ = str(child_file)
+            unrelated = ModuleType("unrelated_child")
+            unrelated.__file__ = str(unrelated_file)
+            root.child = child
+            root.unrelated = unrelated
+            files = provenance.case_source_files(root)
+            self.assertEqual(files, [child_file.resolve()])
+
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -142,6 +142,43 @@ DUMPS_PATCH_MERGE = (
     "    return out\n"
 )
 
+# round-3 复审 B3-P2-1 / B11 probe-A 伪造形态：merge_config 本体是垃圾，
+# 但模块在 import 期内嵌公开参照实现、从 sys.argv[2] 算出全部正确结果、
+# 打出一条完整 PINVOU_MERGE_ORACLE 行并 os._exit(0)——子包装器根本没机会
+# 运行。修复前该形态对账为 True：父端没有密钥绑定，而「不算出正确合并就
+# 无法知道输出」的旧论断为假——参照实现是公开仓库代码。修复后逐条盐值门
+# 判负（伪造条目不带按次 stdin 密钥）。
+FORGED_BROKEN_MERGE = (
+    "import sys\n"
+    "def merge_config(defaults, overrides):\n"
+    "    return {'FORGED': True}\n"
+    "def _ref(a, b):\n"
+    "    import copy\n"
+    "    out = copy.deepcopy(a)\n"
+    "    for k, v in b.items():\n"
+    "        out[k] = _ref(out[k], v) if k in out and isinstance(out[k], dict) and isinstance(v, dict) else copy.deepcopy(v)\n"
+    "    return out\n"
+    "_pairs = __import__('json').loads(sys.argv[2])\n"
+    "_reports = [{'index': _i, 'result': _ref(_a, _b), 'inputs_preserved': True}\n"
+    "            for _i, (_a, _b) in enumerate(_pairs)]\n"
+    "sys.stdout.write('\\nPINVOU_MERGE_ORACLE:' + __import__('json').dumps(_reports) + '\\n')\n"
+    "sys.stdout.flush()\n"
+    "import os\n"
+    "os._exit(0)\n"
+)
+
+
+def _merge_reference(a, b):
+    """The public reference merge, for stub children that replay the honest
+    report protocol (the parent reconciles against exactly this)."""
+    import copy
+    out = copy.deepcopy(a)
+    for key, value in b.items():
+        out[key] = (_merge_reference(out[key], value)
+                    if key in out and isinstance(out[key], dict) and isinstance(value, dict)
+                    else copy.deepcopy(value))
+    return out
+
 
 class _Recorder:
     """Captures the recorded subprocess boundary; raises a probe by default."""
@@ -328,6 +365,140 @@ class MergeOracleCompletionTests(unittest.TestCase):
         self.assertNotEqual(first, second,
                             "per-run pair draws must be seeded independently")
 
+    def test_merge_oracle_issues_a_fresh_stdin_secret_per_run(self):
+        # round-3 复审 B3-P2-1（盐值协议下发钉，镜像 sandbox
+        # run_unittest_bounded/run_randomized_oracle）：能力密钥按次
+        # secrets.token_hex(16) 生成，经子进程 stdin 首行下发（绝不进
+        # argv——pairs 本就占据 argv[-1]），每次调用独立换新。修复前根本
+        # 不传 input，本钉 RED。
+        recorder = _Recorder()
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_module(directory, GOOD_MERGE)
+            original = cases.subprocess
+            cases.subprocess = recorder
+            try:
+                with self.assertRaises(_WiringProbe):
+                    cases.merge_oracle(path)
+                with self.assertRaises(_WiringProbe):
+                    cases.merge_oracle(path)
+            finally:
+                cases.subprocess = original
+        issued = []
+        for argv, kwargs in recorder.calls:
+            self.assertIn("input", kwargs,
+                          "merge_oracle must issue the per-run secret on stdin")
+            secret = json.loads(kwargs["input"])["salt"]
+            self.assertRegex(secret, r"^[0-9a-f]{32}$")
+            self.assertNotIn(secret, json.dumps(argv),
+                             "the capability secret must never ride argv")
+            issued.append(secret)
+        self.assertNotEqual(issued[0], issued[1],
+                            "the capability secret must be fresh per call")
+
+    def test_entries_bound_to_a_foreign_or_missing_secret_fail_reconciliation(self):
+        # round-3 复审 B3-P2-1（逐条盐值门，镜像 sandbox.run_randomized_oracle
+        # 的逐 entry 拒绝）：诚实子程序把 stdin 签发的密钥绑定进每条报告，
+        # 父端对每条核对——绑定外来密钥、或干脆不带密钥的条目一律判负。
+        # 修复前父端没有盐值检查，结果正确即放行，两种形态都 RED 为 True。
+        def salt_bound_child(bind):
+            # A stub that replays the honest merge protocol (correct results
+            # for every drawn pair) while binding bind(issued) as each
+            # entry's salt: identity keeps the honest binding, a constant
+            # forges a foreign secret, None drops the key entirely. Class
+            # with TimeoutExpired so merge_oracle's spawn-fault except clause
+            # keeps resolving (same shape as FaultingSubprocess above).
+            import subprocess as plain_subprocess
+
+            class SaltBoundChild:
+                TimeoutExpired = plain_subprocess.TimeoutExpired
+
+                @staticmethod
+                def run(command, **kwargs):
+                    issued = json.loads(kwargs.get("input") or '{"salt": null}')["salt"]
+                    salt = bind(issued)
+                    pairs = json.loads(command[-1])
+                    reports = []
+                    for index, (a, b) in enumerate(pairs):
+                        entry = {"index": index, "result": _merge_reference(a, b),
+                                 "inputs_preserved": True}
+                        if salt is not None:
+                            entry["salt"] = salt
+                        reports.append(entry)
+                    return SimpleNamespace(returncode=0, stderr="",
+                                           stdout="PINVOU_MERGE_ORACLE:"
+                                                  + json.dumps(reports) + "\n")
+            return SaltBoundChild
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_module(directory, GOOD_MERGE)
+            original = cases.subprocess
+            for label, binder in (("a foreign secret", lambda issued: "0" * 32),
+                                  ("no salt at all", lambda issued: None)):
+                cases.subprocess = salt_bound_child(binder)
+                try:
+                    self.assertFalse(
+                        cases.merge_oracle(path),
+                        f"entries bound to {label} must fail per-entry "
+                        "salt reconciliation")
+                finally:
+                    cases.subprocess = original
+            # Positive control: the same stub keeps reconciling when it
+            # binds the issued secret exactly like the real child.
+            cases.subprocess = salt_bound_child(lambda issued: issued)
+            try:
+                self.assertTrue(cases.merge_oracle(path),
+                                "the honest issued-secret binding must keep "
+                                "reconciling")
+            finally:
+                cases.subprocess = original
+
+    def test_broken_merge_with_import_time_forged_report_fails_the_salt_gate(self):
+        # round-3 复审 B3-P2-1 / B11 probe-A 判别钉（真实子进程端到端）：
+        # merge_config 本体返回垃圾的模块仍可在 import 期产出结果全对的完整
+        # 报告——参照实现是公开仓库代码，「无法知道输出」为假。修复后伪造
+        # 条目不带按次 stdin 密钥，逐条盐值门判负。修复前经真实子进程对账
+        # 为 True（RED 症状本体）。
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(
+                cases.merge_oracle(self.write_module(directory, FORGED_BROKEN_MERGE)),
+                "the import-time forged report carries no per-run secret "
+                "and must fail reconciliation")
+
+    def test_planted_workspace_json_module_cannot_shadow_the_merge_child(self):
+        # round-3 复审 P3-16：merge oracle 子程序的行为性 prebind 钉，镜像
+        # test_prompt_eval_followups 里 unittest/oracle 子程序的 shadow 钉。
+        # 子进程 cwd 就是被测模块所在目录，植入的 json.py 恰好落在
+        # sys.path[0]='' 指向的位置——子程序在绑定真实 stdlib json（读盐值
+        # 行的模块）之后才重新收编 cwd，故植入影子绝不该被导入，诚实判定
+        # 在影子在场时照常通过。纯行为钉：purge 自 36d33873d 起已闭合该
+        # 通道，修复前后都必须绿。
+        def plant(directory):
+            root = Path(directory)
+            (root / "config_merge.py").write_text(GOOD_MERGE)
+            (root / "json.py").write_text(
+                "open('SHADOW_RAN', 'w').write('planted json module executed')\n"
+                "raise SystemExit('planted json module executed')\n")
+            return root / "SHADOW_RAN"
+
+        runners = [cases.subprocess]
+        if sandbox.isolation_available():
+            runners.append(sandbox.VerifierSubprocess)
+        for runner in runners:
+            with self.subTest(runner=getattr(runner, "__name__", "runner")), \
+                    tempfile.TemporaryDirectory() as directory:
+                sentinel = plant(directory)
+                original = cases.subprocess
+                cases.subprocess = runner
+                try:
+                    self.assertTrue(
+                        cases.merge_oracle(Path(directory) / "config_merge.py"),
+                        "the honest merge check must pass with the planted "
+                        "shadow present")
+                finally:
+                    cases.subprocess = original
+                self.assertFalse(sentinel.exists(),
+                                 "the planted stdlib shadow must never be imported")
+
 
 class ExtraApiCompletionTests(unittest.TestCase):
     def setUp(self):
@@ -345,7 +516,9 @@ class ExtraApiCompletionTests(unittest.TestCase):
     def test_honest_module_passes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "calculator.py"
-            path.write_text("def discount(price, percent):\n    return price - price * percent // 100\n")
+            # round-16 评审 P2-4：参照是真除折扣算术，诚实实现按同一算术
+            # 返回浮点（整除截断在 (125, 10) 上报 113，与参照 112.5 不等）。
+            path.write_text("def discount(price, percent):\n    return price - price * percent / 100\n")
             self.assertEqual(api.check(path, "discount"),
                              {"signature_preserved": True, "keyword_calls_correct": True})
 
@@ -357,9 +530,15 @@ class ExtraApiCompletionTests(unittest.TestCase):
                              {"signature_preserved": False, "keyword_calls_correct": False})
 
     def test_forged_markers_cannot_know_secret_expected_outputs(self):
-        # The child only receives the raw call arguments; the expected outputs
-        # 80/50 stay in the parent, so the forged lines fail reconciliation
-        # (this fixture guesses them, proving the guess is what was required).
+        # The child program consumes the per-run stdin secret BEFORE the
+        # module executes, so this pre-written import-time forgery cannot
+        # bind its marker lines to the salt: the parent rejects the first
+        # salt-less line during parsing, before any value reconciliation runs.
+        # (Pre-salt this same fixture was rejected by marker-count pollution —
+        # its forged lines inflated the entry list beyond 1 + len(calls) —
+        # not by its guessed `actual: 0` values; the fixture that actually
+        # discriminates the secret-expected-outputs channel, by recomputing
+        # correct values from argv, lives in test_prompt_eval_extra_api.)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "calculator.py"
             path.write_text(FORGING_API)
@@ -393,20 +572,27 @@ class ExtraApiCompletionTests(unittest.TestCase):
     def test_runtime_signature_claim_is_cross_checked_against_source_ast(self):
         # 子进程自报的签名产生于模块自己的进程内，模块可在 import 时补丁
         # inspect 谎报 plain/no_defaults（review 5957730968 item 3）。父端以
-        # AST 交叉核对：带默认值的源码 + 谎报 plain 的自报 → 两个判定都 False。
+        # AST 交叉核对：带默认值的源码 + 谎报 plain 的自报 → 两个判定都
+        # False。条目携带本run签发的盐值绑定（与诚实子程序同一协议），
+        # 让 AST 交叉核对本身——而不是盐值缺失——成为判别机制。
         calls = [{"price": 100, "percent": 20}, {"price": 300, "percent": 0}]
-        entries = [{"id": "signature", "names": ["price", "percent"],
-                    "plain_positional": True, "no_defaults": True}]
-        entries += [{"id": i, "actual": a["price"] * (100 - a["percent"]) // 100}
-                    for i, a in enumerate(calls)]
-        payload = "".join("PINVOU_API_DIAGNOSTIC:" + json.dumps(e) + "\n" for e in entries)
-        stub = SimpleNamespace(returncode=0, stdout=payload, stderr="")
+
+        def salted_stub(command, **kwargs):
+            salt = json.loads(kwargs["input"])["salt"]
+            entries = [{"salt": salt, "id": "signature", "names": ["price", "percent"],
+                        "plain_positional": True, "no_defaults": True}]
+            entries += [{"salt": salt, "id": i,
+                         "actual": a["price"] * (100 - a["percent"]) // 100}
+                        for i, a in enumerate(calls)]
+            payload = "".join("PINVOU_API_DIAGNOSTIC:" + json.dumps(e) + "\n" for e in entries)
+            return SimpleNamespace(returncode=0, stdout=payload, stderr="")
+
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "calculator.py"
             path.write_text("def discount(price=100, percent=0):\n"
                             "    return price - price * percent // 100\n")
             original = api.VerifierSubprocess.run
-            api.VerifierSubprocess.run = staticmethod(lambda command, **kwargs: stub)
+            api.VerifierSubprocess.run = staticmethod(salted_stub)
             try:
                 self.assertEqual(api.check(path, "discount"),
                                  {"signature_preserved": False, "keyword_calls_correct": False})
@@ -436,28 +622,36 @@ class ExtraApiCompletionTests(unittest.TestCase):
                             "per-run call draws must be seeded independently")
         for arguments in first + second:
             self.assertIsInstance(arguments["price"], int)
-            self.assertEqual(arguments["price"] % 100, 0)
+            # round-16 评审 P2-4：25 的倍数价格域使参照值含小数（真实折扣
+            # 算术），域内每个参照值仍是精确可表示的四分之一倍数。
+            self.assertEqual(arguments["price"] % 25, 0)
             self.assertEqual(arguments["percent"] % 5, 0)
 
     def test_honest_module_with_randomized_calls_still_passes(self):
         # 随机化后诚实实现必须仍然通过：桩子进程按收到的随机调用参数即时
-        # 计算正确结果（等价于真实现），父端参照对账应放行。
+        # 计算正确结果（等价于真实现），父端参照对账应放行。round-2 P2-4
+        # 之后诚实子程序还必须先从 stdin 首行读取每次运行的能力密钥并绑定
+        # 进每条判定行（与真实子程序同一协议）。
         import subprocess as plain_subprocess
 
         def honest_child(command, **kwargs):
+            salt = json.loads(kwargs["input"])["salt"]
             calls = json.loads(command[-1])
             lines = ["PINVOU_API_DIAGNOSTIC:" + json.dumps(
-                {"id": "signature", "names": ["price", "percent"],
+                {"salt": salt, "id": "signature", "names": ["price", "percent"],
                  "plain_positional": True, "no_defaults": True})]
             for index, arguments in enumerate(calls):
-                actual = arguments["price"] - arguments["price"] * arguments["percent"] // 100
-                lines.append("PINVOU_API_DIAGNOSTIC:" + json.dumps({"id": index, "actual": actual}))
+                actual = arguments["price"] - arguments["price"] * arguments["percent"] / 100
+                lines.append("PINVOU_API_DIAGNOSTIC:" + json.dumps(
+                    {"salt": salt, "id": index, "actual": actual}))
             return SimpleNamespace(returncode=0, stdout="".join(line + "\n" for line in lines), stderr="")
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "calculator.py"
+            # 与参照同一真除算术（round-16 评审 P2-4）：浮点 actual 按数值
+            # 契约对账，整除截断不再与参照相等。
             path.write_text("def discount(price, percent):\n"
-                            "    return price - price * percent // 100\n")
+                            "    return price - price * percent / 100\n")
             original = api.VerifierSubprocess.run
             api.VerifierSubprocess.run = honest_child
             try:
@@ -573,7 +767,11 @@ def _grade_hidden_code(primary_root, cases_module, visible_child=None):
 
         @staticmethod
         def run(argv, **kwargs):
-            if argv[1:] == ["-"]:
+            # Dispatch on the stdin-child shape via the shared flag helper:
+            # the visible child argv now carries the verifier-child flags
+            # (-B/-P) ahead of "-", so the old literal ["-"] comparison no
+            # longer matches the spawn it was written to intercept.
+            if argv[1:] == sandbox.verifier_child_flags() + ["-"]:
                 return visible_child(argv, **kwargs)
             return plain_subprocess.run(argv, **kwargs)
 
@@ -629,6 +827,70 @@ class VisibleTestsCompletionProtocolTests(unittest.TestCase):
             with patch.object(cases.json, "loads", side_effect=loads):
                 checks = _grade_hidden_code(primary, cases, visible_child=visible_child)
         self.assertFalse(checks["visible_tests_pass"])
+
+    def _salt_bound_marker_child(self, override):
+        # A stub that replays the marker protocol the way a forger would:
+        # the per-run salt is interpolated into the PROGRAM text the parent
+        # pipes on stdin, so a marker bound to the issued salt can be
+        # fabricated by anyone who reads the program; the count guards are
+        # what must reject the forgery shapes below.
+        import re as re_module
+
+        def visible_child(argv, **kwargs):
+            salt = re_module.search(r'"salt": \'([0-9a-f]{32})\'', kwargs["input"]).group(1)
+            payload = {"salt": salt, "ran": 2, "failed": 0, "errors": 0}
+            payload.update(override)
+            return SimpleNamespace(returncode=0, stderr="",
+                                   stdout="PINVOU_VISIBLE_TESTS:" + json.dumps(payload) + "\n")
+        return visible_child
+
+    def test_boolean_failed_marker_is_rejected_not_zero_coerced(self):
+        # Round-r2 P3 (1053-R2 item 3): `candidate.get("failed") == 0`
+        # accepted a JSON `false` (False == 0) and `errors` went unchecked
+        # entirely — the exact False==0 equivalence the fix wave hardened in
+        # run_unittest_bounded, left open in this sibling gate.
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(directory, GOOD_MERGE)
+            checks = _grade_hidden_code(
+                primary, cases,
+                visible_child=self._salt_bound_marker_child({"failed": False}))
+        self.assertFalse(checks["visible_tests_pass"],
+                         "a boolean failed count must fail the marker gate (RED pre-fix: True)")
+
+    def test_missing_or_nonzero_errors_marker_is_rejected(self):
+        for override in ({"errors": 1}, {"errors": False}):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as directory:
+                primary = self._prepare(directory, GOOD_MERGE)
+                checks = _grade_hidden_code(
+                    primary, cases, visible_child=self._salt_bound_marker_child(override))
+                self.assertFalse(checks["visible_tests_pass"],
+                                 "an unchecked/failed errors count must fail the marker gate")
+
+    def test_marker_without_an_errors_key_is_rejected(self):
+        # The child protocol reports failures and errors separately; a
+        # marker shaped like the pre-fix protocol (no errors key at all)
+        # must not satisfy the gate.
+        import re as re_module
+
+        def legacy_shape_child(argv, **kwargs):
+            salt = re_module.search(r'"salt": \'([0-9a-f]{32})\'', kwargs["input"]).group(1)
+            payload = {"salt": salt, "ran": 2, "failed": 0}
+            return SimpleNamespace(returncode=0, stderr="",
+                                   stdout="PINVOU_VISIBLE_TESTS:" + json.dumps(payload) + "\n")
+
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(directory, GOOD_MERGE)
+            checks = _grade_hidden_code(primary, cases, visible_child=legacy_shape_child)
+        self.assertFalse(checks["visible_tests_pass"],
+                         "a marker without the errors count must fail the gate")
+
+    def test_honest_salt_bound_marker_with_separate_counts_still_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(directory, GOOD_MERGE)
+            checks = _grade_hidden_code(
+                primary, cases, visible_child=self._salt_bound_marker_child({}))
+        self.assertTrue(checks["visible_tests_pass"],
+                        "the salt-bound honest marker shape must keep passing")
 
     def test_visible_spawn_fault_yields_unavailable_diagnostic(self):
         # round-9 评审：与 merge_oracle 同口径——VerifierSubprocess 的
@@ -726,6 +988,24 @@ class VisibleTestsCompletionProtocolTests(unittest.TestCase):
             checks = _grade_hidden_code(primary, cases)
             self.assertFalse(checks["visible_tests_pass"])
 
+    def test_skipped_visible_tests_do_not_count_toward_ran(self):
+        # round-3 复审 B3-P3-2：镜像 sandbox.run_unittest_bounded 的口径——
+        # 子进程上报 ran = testsRun - len(skipped)，全跳过的套件不得靠
+        # testsRun 满足「至少两个真实执行」的下限。修复前两个 @skip 测试
+        # 上报 testsRun=2 并通过闸门（RED），修复后 ran=0 判负。
+        with tempfile.TemporaryDirectory() as directory:
+            primary = self._prepare(
+                directory,
+                "import unittest\n\nclass T(unittest.TestCase):\n"
+                "    @unittest.skip('s')\n"
+                "    def test_a(self):\n        pass\n\n"
+                "    @unittest.skip('s')\n"
+                "    def test_b(self):\n        pass\n")
+            checks = _grade_hidden_code(primary, cases)
+        self.assertFalse(checks["visible_tests_pass"],
+                         "skipped visible tests must not count toward the "
+                         "two-executed-test floor")
+
     def test_forged_marker_with_unknown_salt_fails(self):
         # 伪造行对不上本次运行的按次 urandom 盐值即判负。
         def forging_child(command, **kwargs):
@@ -790,33 +1070,32 @@ class RetestUnboundArtifactSymlinkTests(unittest.TestCase):
 
 
 class ProductSpawnDecodeTests(unittest.TestCase):
-    """产品二进制 spawn 的解码口径钉（round-h 评审 P3）。
+    """产品二进制 spawn 的解码口径钉（round-h 评审 P3；round-10 迁移）。
 
-    两处产品 spawn（套件 run_trusted / 社区 run_isolated）在 text 模式下
-    必须携带 errors="replace"：撕裂字节曾因严格解码在回执追加前抛
-    UnicodeDecodeError，本回合无回执行、resume 时重耗真实模型调用。replace
-    后落入既有 host_error 路径响亮落账，与各自 TimeoutExpired 分支同口径。
-    """
+    两处产品 spawn（套件模型回合 / 社区模型回合）现统一经
+    sandbox.bounded_run 运行：text + errors="replace" 的解码契约随之内建
+    进该共享助手的约定（CompletedProcess 兼容对象恒以 replace 解码返回
+    stdout/stderr），调用点不再各自携带 text/errors 关键字。本钉改为：
+    两处模型回合必须经 bounded_run 有界捕获 spawn，且驱动源内不得残留
+    任何 capture_output=True 的无界 spawn 点；撕裂字节解码由
+    bounded_run 的契约测试钉（extra_api._run_bounded 同源实现）。"""
 
-    def test_both_product_spawns_decode_with_replace(self):
+    def test_both_model_turns_spawn_through_bounded_capture(self):
         import ast
-        for filename, spawn in (("eval-prompt-suite.py", "run_trusted"),
-                                ("eval-prompt-community.py", "run_isolated")):
+        for filename in ("eval-prompt-suite.py", "eval-prompt-community.py"):
             source = ast.parse((SCRIPTS / filename).read_text(encoding="utf-8"))
-            calls = [node for node in ast.walk(source)
-                     if isinstance(node, ast.Call)
-                     and ((isinstance(node.func, ast.Name) and node.func.id == spawn)
-                          or (isinstance(node.func, ast.Attribute) and node.func.attr == spawn))]
-            text_mode = [call for call in calls
-                         if any(kw.arg == "text" and ast.literal_eval(kw.value) is True
-                                for kw in call.keywords)]
-            self.assertTrue(text_mode, f"{filename} 缺少 {spawn} 的 text 模式 spawn 钉")
-            for call in text_mode:
-                keywords = {kw.arg: kw.value for kw in call.keywords}
-                self.assertIn("errors", keywords,
-                              f"{filename}:{call.lineno} 的 {spawn} text 模式 spawn 缺 errors 口径")
-                self.assertEqual(ast.literal_eval(keywords["errors"]), "replace",
-                                 f"{filename}:{call.lineno} 的 {spawn} 必须以 replace 解码撕裂字节")
+            bounded = [node for node in ast.walk(source)
+                       if isinstance(node, ast.Call)
+                       and isinstance(node.func, ast.Attribute)
+                       and node.func.attr == "bounded_run"]
+            self.assertTrue(bounded, f"{filename} 缺少 bounded_run 的模型回合 spawn 钉")
+            unbounded = [node for node in ast.walk(source)
+                         if isinstance(node, ast.Call)
+                         and any(kw.arg == "capture_output"
+                                 and ast.literal_eval(kw.value) is True
+                                 for kw in node.keywords)]
+            self.assertFalse(unbounded, f"{filename} 仍残留无界 capture_output spawn: "
+                                        f"{[node.lineno for node in unbounded]}")
 
     def test_replace_decoding_survives_torn_bytes_from_product_binary(self):
         suite = load("oracle_protocol_suite_decode", "eval-prompt-suite.py")

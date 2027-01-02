@@ -32,33 +32,20 @@ from collections import defaultdict
 import json
 import importlib.util
 from pathlib import Path
-import statistics
 import sys
-
-
-def _reject_json_constant(value):
-    # 回执行里的 NaN/Infinity/-Infinity 不是运行器能产出的值（elapsed 是
-    # round 过的浮点）：按不可读行处理而不是流入统计（round-9 评审——
-    # NaN 经 median 传成 verdict=complete，且 json.dumps 落盘裸 NaN，
-    # 破坏下游严格 JSON 重读）。
-    raise ValueError(f"non-finite JSON constant {value}")
-
-def _reject_nonfinite_float(text):
-    # 1e400 形状的合法 JSON 数字词法不触发 parse_constant（json 只对
-    # NaN/Infinity/-Infinity 字面量调用它），却解析成 inf 流入统计、再以
-    # 裸 Infinity 落进汇总输出（round-10 评审）。逐 float 词法拒绝非有限
-    # 值，让溢出行走与 NaN 同一条「不可读行」收口。
-    value = float(text)
-    if value != value or value == float("inf") or value == float("-inf"):
-        raise ValueError(f"non-finite JSON number {text}")
-    return value
-
 
 
 _spec = importlib.util.spec_from_file_location(
     "prompt_family_stats", Path(__file__).with_name("summarize-prompt-community.py"))
 family_stats = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(family_stats)
+
+
+# 回执行里的 NaN/Infinity/-Infinity 与 1e400 形状的非有限数字词法按不可读
+# 行拒绝（round-9/-10 评审）：实现折叠进 family_stats
+# （summarize-prompt-community）单份维护，下方读取端经既有导入通道复用
+# family_stats._reject_*。audit/adjudication/calibration 的各自副本属其他
+# 文件，不在本折叠范围。
 
 # 写端命名契约（round-9 评审）：trial 目录名由驱动端 trial_id() 定义，读端
 # 反解调用同一函数而不是复写公式（漂移会静默错置完成度归账）。
@@ -69,13 +56,27 @@ _community_driver_spec.loader.exec_module(community_driver)
 
 
 def percentile(values, fraction):
-    values = sorted(values)
-    if not values:
+    # Folded delegate (round-10 review): the single percentile
+    # implementation lives in family_stats (summarize-prompt-community.py)
+    # with a digits parameter; this module keeps its historical 3-digit
+    # rounding for external callers. Internal call sites go through
+    # family_stats.percentile(..., digits=3) directly.
+    return family_stats.percentile(values, fraction, digits=3)
+
+
+def _observed_tokens_per_family(tokens, success):
+    if not success:
         return None
-    index = (len(values) - 1) * fraction
-    low = int(index)
-    high = min(low + 1, len(values) - 1)
-    return round(values[low] + (values[high] - values[low]) * (index - low), 3)
+    if "input_tokens" not in tokens or "output_tokens" not in tokens:
+        return None
+    total = family_stats.safe_sum([tokens["input_tokens"], tokens["output_tokens"]])
+    if total is None:
+        return None
+    try:
+        result = round(total / success, 1)
+    except (OverflowError, ZeroDivisionError, ValueError):
+        return None
+    return result if family_stats.finite_number(result) else None
 
 
 def summarize(rows, require_complete_families=True):
@@ -88,35 +89,68 @@ def summarize(rows, require_complete_families=True):
         scenarios[row["scenario"]].append(row)
     success = sum(all(row["passed"] for row in task) for task in families.values())
     usages = [row.get("observed_usage", row.get("usage")) for row in rows]
-    usages = [usage for usage in usages if usage is not None]
-    tokens = {field: sum(usage.get(field, 0) for usage in usages)
-              for field in ("input_tokens", "output_tokens", "cache_hit_tokens",
-                            "cache_miss_tokens", "cache_write_tokens", "reasoning_tokens")}
-    requests = [request for row in rows for request in row["model_requests"]]
-    ttft = [request["ttft_ms"] for request in requests if request.get("ttft_ms") is not None]
+    usages = [usage for usage in usages if isinstance(usage, dict)]
+
+    tokens = {}
+    for field in ("input_tokens", "output_tokens", "cache_hit_tokens",
+                  "cache_miss_tokens", "cache_write_tokens", "reasoning_tokens"):
+        total = family_stats.safe_sum(usage.get(field) for usage in usages)
+        if total is not None:
+            tokens[field] = total
+    requests = []
+    for row in rows:
+        raw_requests = row.get("model_requests")
+        if isinstance(raw_requests, list):
+            requests.extend(request for request in raw_requests if isinstance(request, dict))
+    ttft = [request.get("ttft_ms") for request in requests
+            if family_stats.finite_nonnegative(request.get("ttft_ms"))]
+    # dependency_not_run rows never ran a model turn (elapsed_secs=0 by
+    # writer contract): including them pulls turn_median_secs/elapsed_total
+    # down and counts them as timing samples. Exclude them by the explicit
+    # status, keep them visible in turns/passed and in the harness_failures
+    # grouping below; the completeness verdict logic is unchanged.
+    ran_rows = [row for row in rows if row.get("status") != "dependency_not_run"]
+    elapsed_values = [row.get("elapsed_secs") for row in ran_rows
+                      if family_stats.finite_nonnegative(row.get("elapsed_secs"))]
+    elapsed_total = family_stats.safe_sum(row.get("elapsed_secs") for row in ran_rows)
+    family_latencies = []
+    for task in families.values():
+        ran_task = [row for row in task if row.get("status") != "dependency_not_run"]
+        elapsed = [row.get("elapsed_secs") for row in ran_task]
+        if elapsed and all(family_stats.finite_nonnegative(value) for value in elapsed):
+            total = family_stats.safe_sum(elapsed)
+            if total is not None:
+                family_latencies.append(total)
     return {
         "turns": len(rows), "passed_turns": sum(row["passed"] for row in rows),
         "families": len(families), "passed_families": success,
-        "elapsed_total_secs": round(sum(row["elapsed_secs"] for row in rows), 3),
-        "turn_median_secs": round(statistics.median(row["elapsed_secs"] for row in rows), 3),
-        "turn_p90_secs": percentile([row["elapsed_secs"] for row in rows], 0.9),
-        "family_median_secs": round(statistics.median(sum(row["elapsed_secs"] for row in task)
-                                                    for task in families.values()), 3),
+        "elapsed_total_secs": round(elapsed_total, 3) if elapsed_total is not None else None,
+        "turn_median_secs": family_stats.safe_median(elapsed_values, 3),
+        "turn_p90_secs": family_stats.percentile(elapsed_values, 0.9, digits=3),
+        "family_median_secs": family_stats.safe_median(family_latencies, 3),
         "request_count": len(requests), "ttft_samples": len(ttft),
-        "request_ttft_median_ms": percentile(ttft, 0.5),
-        "request_ttft_p90_ms": percentile(ttft, 0.9),
-        "tool_calls": sum(row["tool_calls"] for row in rows),
-        "failed_tools": sum(row["failed_tools"] for row in rows),
-        "unsettled_tools": sum(row.get("unsettled_tools", 0) for row in rows),
-        "tool_accounting_corrections": sum(row.get("tool_accounting_changed", False) for row in rows),
-        "partial_usage_turns": sum(row.get("usage_partial", row.get("usage") is None) for row in rows),
+        "request_ttft_median_ms": family_stats.percentile(ttft, 0.5, digits=3),
+        "request_ttft_p90_ms": family_stats.percentile(ttft, 0.9, digits=3),
+        "tool_calls": sum(family_stats._safe_count(row.get("tool_calls")) for row in rows),
+        "failed_tools": sum(family_stats._safe_count(row.get("failed_tools")) for row in rows),
+        "unsettled_tools": sum(family_stats._safe_count(row.get("unsettled_tools", 0)) for row in rows),
+        "tool_accounting_corrections": sum(row.get("tool_accounting_changed") is True for row in rows),
+        "partial_usage_turns": sum(row.get("usage_partial", row.get("usage") is None) is True for row in rows),
         "turns_missing_usage": len(rows) - len(usages), "usage": tokens,
-        "observed_tokens_per_successful_family":
-            round((tokens["input_tokens"] + tokens["output_tokens"]) / success, 1) if success else None,
+        "observed_tokens_per_successful_family": _observed_tokens_per_family(tokens, success),
         "scenarios": {name: {
             "passed_turns": sum(row["passed"] for row in task), "turns": len(task),
-            "median_secs": round(statistics.median(row["elapsed_secs"] for row in task), 3),
-            "failed_checks": [key for row in task for key, passed in row["checks"].items() if not passed],
+            "median_secs": family_stats.safe_median(
+                [row.get("elapsed_secs") for row in task
+                 if row.get("status") != "dependency_not_run"
+                 and family_stats.finite_nonnegative(row.get("elapsed_secs"))], 3),
+            # dependency_session_available is a harness-side fact, not a
+            # model-check failure: list it separately so skipped-turn rows
+            # cannot read as model failures in the failed_checks section.
+            "failed_checks": [key for row in task for key, passed in row["checks"].items()
+                              if not passed and key != "dependency_session_available"],
+            "harness_failures": [key for row in task for key, passed in row["checks"].items()
+                                 if not passed and key == "dependency_session_available"],
         } for name, task in sorted(scenarios.items())},
     }
 
@@ -140,9 +174,18 @@ def planned_turn_counts(directory, manifest, manifest_path=None):
         return community_trial_counts(directory, manifest, manifest_path)
     counts = {}
     degraded = []
-    for index, model in enumerate(manifest.get("model_ids") or []):
-        for repetition in range(manifest.get("repetitions") or 0):
-            for case in manifest.get("scenarios") or []:
+    shown = str(manifest_path) if manifest_path is not None else "run manifest"
+    repetitions = family_stats.manifest_repetitions(manifest, shown_as=shown)
+    models = manifest.get("model_ids") or []
+    scenarios = manifest.get("scenarios") or []
+    # 交叉积上限（round-r3 评审 P2-4）：repetitions 上限只钉住单一维度，
+    # model_ids/scenarios 无长度上限——cap 合法的 1e6 × 10 × 10 形状会在
+    # 下面的逐格 stat 循环里走 ~1e8 格（实测 ~10 分钟/份）。按各维长度
+    # 计积（不构建列表），超 MAX_EXPECTED_CELLS 指名拒绝后再进入循环。
+    family_stats.checked_plan_cells(shown, [variant], models, repetitions, scenarios)
+    for index, model in enumerate(models):
+        for repetition in range(repetitions):
+            for case in scenarios:
                 key = (variant, model, repetition, case)
                 trial_dir = directory / f"m{index}-r{repetition}-{case}"
                 fixture = trial_dir / "case.json"
@@ -166,7 +209,7 @@ def planned_turn_counts(directory, manifest, manifest_path=None):
                     continue
                 try:
                     data = json.loads(fixture.read_text(encoding="utf-8"))
-                except (ValueError, OSError):
+                except (ValueError, OSError, RecursionError):
                     degraded.append(key)
                     continue
                 # JSON 合法但顶层不是对象（null/[]/42）：.get 会以裸
@@ -217,8 +260,16 @@ def community_trial_counts(directory, manifest, manifest_path=None):
     if not trials.is_dir():
         return {}, []
     keys_by_trial = {}
+    shown = str(manifest_path) if manifest_path is not None else "community manifest"
+    repetitions = family_stats.manifest_repetitions(manifest, shown_as=shown)
+    # 交叉积上限（round-r3 评审 P2-4）：keys_by_trial 反解表按
+    # PAIRED_VARIANTS × repetitions × scenarios 物化，model_ids/scenarios
+    # 无长度上限时 cap 合法的声明会物化 1e8+ 哈希键。按各维长度计积，
+    # 超 MAX_EXPECTED_CELLS 指名拒绝后再进入反解循环。
+    family_stats.checked_plan_cells(shown, family_stats.PAIRED_VARIANTS, models,
+                                    repetitions, scenarios)
     for variant in family_stats.PAIRED_VARIANTS:
-        for repetition in range(manifest.get("repetitions") or 0):
+        for repetition in range(repetitions):
             for case in scenarios:
                 keys_by_trial[f"trial-{community_driver.trial_id(variant, repetition, case)}"] = (
                     variant, models[0], repetition, case)
@@ -246,7 +297,7 @@ def community_trial_counts(directory, manifest, manifest_path=None):
             continue
         try:
             data = json.loads(fixture.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
+        except (ValueError, OSError, RecursionError):
             degraded.append(key)
             continue
         # JSON 合法但顶层不是对象（null/[]/42）：与 suite 布局同口径，
@@ -339,6 +390,13 @@ def main():
     parser.add_argument("--strict", action="store_true",
                         help="拒绝不满足自身运行计划的报告，而不是标记 completeness")
     args = parser.parse_args()
+    # stderr 与 stdout 同钉（round-f/N6 复审）：gaps 明细按
+    # ensure_ascii=False 输出，收据字符串可能携带孤立代理字符
+    # （合法 JSON 转义 \ud800 还原即成），stderr 编码跟随 locale 时会在
+    # 报告输出中途 UnicodeEncodeError；backslashreplace 使其可见且不致命。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     groups = defaultdict(list)
     keys = set()
     plans = []
@@ -361,9 +419,9 @@ def main():
             raise ValueError(f"{path}: undecodable receipts ({error})") from error
         for number, line in enumerate(lines, 1):
             try:
-                row = json.loads(line, parse_constant=_reject_json_constant,
-                            parse_float=_reject_nonfinite_float)
-            except ValueError as error:
+                row = json.loads(line, parse_constant=family_stats._reject_json_constant,
+                            parse_float=family_stats._reject_nonfinite_float)
+            except (ValueError, RecursionError) as error:
                 raise ValueError(f"{path}:{number}: unreadable receipt line ({error})") from error
             if not isinstance(row, dict):
                 raise ValueError(f"{path}:{number}: receipt row is not an object")
@@ -381,10 +439,81 @@ def main():
                 # 缺键同样在读取端点名文件与行号，而不是在聚合深处抛无路径
                 # 的 KeyError。
                 row["passed"]
+                # failed_checks iterates row["checks"] for every scenario
+                # block (round-2 review P3): a missing checks object must
+                # name this file and line here, not crash the aggregation.
+                row["checks"]
             except KeyError as error:
                 raise ValueError(
                     f"{path}:{number}: receipt row missing field {error}") from error
+            run_id = row.get("run_id")
+            if run_id is not None and not isinstance(run_id, str):
+                raise ValueError(f"{path}:{number}: receipt row run_id must be a string or null")
+            # Identity typing mirrors validate_row_identity and the community
+            # reader: a wrong-typed identity field (scenario 5 vs "consult")
+            # would otherwise crash family_groups/input_plan_gaps with a bare
+            # pathless TypeError (sorted(set(...)) mixing int/str keys).
+            # Explicit nulls are rejected too (round-r2 P3): the 17a041a5f
+            # typing mirror copied validate_row_identity's run_id None
+            # exemption, so a hand-edited row with scenario=null still
+            # crashed aggregation with a bare pathless TypeError
+            # (sorted(groups.items()) at the group loop). Only run_id keeps
+            # the null legacy allowance; writers never emit null identity
+            # fields.
+            for field in ("variant", "model_id", "model", "scenario"):
+                if field in row and not isinstance(row[field], str):
+                    raise ValueError(f"{path}:{number}: receipt row {field} must be a string")
+            for field in ("repetition", "turn"):
+                value = row[field]
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError(f"{path}:{number}: receipt row {field} must be an integer")
+                # 负 repetition 通过上面的 plain-int 检查，但会在
+                # family_groups 里以裸无路径 ValueError（"incomplete task
+                # family"）出局（round-r9 评审 B7 探针：repetition -1）：
+                # 与 manifest_repetitions 同一条命名口径，在读取端点名文件
+                # 与行号。负 turn 此前被读取端放行、与 repetition 不对称
+                # （round-r12 评审 P3）：合法写端从不产出负 turn，放行只会
+                # 在计划对账/聚合深处以路径不清的形状出局——同一条命名口径
+                # 覆盖两个计数字段。
+                if value < 0:
+                    raise ValueError(f"{path}:{number}: receipt row {field} must be a "
+                                     f"non-negative integer (got {value!r})")
+            # Absurd repetition values are rejected at the same named
+            # convention (round-r14 F2, mirroring the community reader's
+            # repetition cap): a huge repetition passes the plain-int and
+            # non-negative checks above, then either dies in the family
+            # aggregation with a bare pathless ValueError or is silently
+            # aggregated when no declared count is available — same sanity
+            # cap as the turn field below.
+            if row["repetition"] > family_stats.MAX_RECEIPT_REPETITION:
+                raise ValueError(f"{path}:{number}: receipt row repetition {row['repetition']} "
+                                 f"exceeds the sanity cap of {family_stats.MAX_RECEIPT_REPETITION} "
+                                 f"(corrupt or hand-edited receipt)")
+            # Absurd turn values are rejected instead of flowing into the
+            # gap classification (round-r2 P3 cardinality caps; same named
+            # convention as the community reader and manifest_repetitions).
+            if row["turn"] > family_stats.MAX_RECEIPT_TURN:
+                raise ValueError(f"{path}:{number}: receipt row turn {row['turn']} "
+                                 f"exceeds the sanity cap of {family_stats.MAX_RECEIPT_TURN} "
+                                 f"(corrupt or hand-edited receipt)")
             key = (variant, model, repetition, scenario, turn)
+            try:
+                hash(key)
+                hash(run_id)
+            except TypeError as error:
+                raise ValueError(
+                    f"{path}:{number}: receipt row has unhashable key/run_id field") from error
+            if type(row["passed"]) is not bool:
+                raise ValueError(f"{path}:{number}: receipt row passed must be a boolean")
+            checks = row["checks"]
+            # 空 checks 对象此前随 all() 的空值真值空过、按通过轮计账：
+            # 聚合用 checks 的 completed 键喂维度分母，空对象属损坏输出
+            # 而非干净通过。community 读取端对同一形状已要求非空且含
+            # completed；此处补齐非空拒绝（round-r12 评审 P3），错误信息
+            # 保持同一信息族（原有断言按子串匹配继续命中）。
+            if not isinstance(checks, dict) or not checks or not all(type(value) is bool for value in checks.values()):
+                raise ValueError(f"{path}:{number}: receipt row checks must be an "
+                                 "object of booleans and non-empty")
             if key in keys:
                 raise ValueError(f"duplicate receipt: {key}")
             keys.add(key)
@@ -522,8 +651,8 @@ def main():
     if args.strict and any(not gaps["complete"] for _, _, gaps, _ in plans):
         raise SystemExit("--strict: some input carries plan gaps for models with no "
                          "receipt rows at all; refusing to summarize an incomplete report")
-    sys.stdout.reconfigure(encoding="utf-8")
-    print(json.dumps(summarized, ensure_ascii=False, indent=2))
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    print(json.dumps(summarized, ensure_ascii=False, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

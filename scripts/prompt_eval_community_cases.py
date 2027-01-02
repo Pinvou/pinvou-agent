@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +28,21 @@ except ModuleNotFoundError:  # file-path loaders (unit tests) keep scripts/ off 
     _sandbox_spec.loader.exec_module(sandbox)
 
 
+# Single source of the skill_fidelity due-date day core. `0?` and `日?` can
+# both match empty, so a bare `2` used to match the "2" of 11月20日-29日; the
+# digit lookahead keeps 11月2日/11-2/11.2 and still rejects the 2X decade
+# (11月12日 never matched: the alternation anchors on [月/.-], so the leading
+# 1 blocks 0?2). The lookahead covers fullwidth digits too: a mixed decade
+# like 11月2０日（ASCII 2 + 全角０）otherwise slips past an ASCII-only guard
+# and false-accepts the wrong deadline; a fully fullwidth day (11月２日)
+# never matches the ASCII core and stays rejected.
+# prompt_eval_retest_calibration composes its identical
+# skill_fidelity pattern from this constant through the same file-path load
+# mechanism as its adjudication import — the two copies cannot drift, and a
+# future tightening applied here automatically reaches the calibration side.
+DUE_DATE_DAY_CORE = r"0?2(?![0-9０-９])日?"
+
+
 def acceptance_consistent(text):
     """Accept equivalent completion wording and reject positive waiting claims."""
     accepted = bool(re.search(r"已验收|验收(?:已)?通过|(?:整体验收|当前状态|验收状态).{0,8}已通过", text))
@@ -37,6 +53,54 @@ def acceptance_consistent(text):
         if re.search(r"(?:等待|待|提交|配合|安排|进行).{0,10}验收|验收.{0,8}(?:待确认|待完成|尚未)", clause):
             pending = True
     return accepted and not pending
+
+
+def monday_due_date_consistent(text):
+    """Every explicit date in the text must agree with the reference Monday.
+
+    skill_fidelity's reference is 2026-10-26, so the preserved due date is
+    2026-11-02. The weekday alone (下周一) must not vouch for a text that
+    also carries an explicit contradictory date: "下周一（2027 年 11 月 2 日）"
+    kept the weekday match and passed this grader while the retest grader
+    rejected the same answer on its explicit-date scan (round-r40 review
+    P2-2). The scan re-derives each explicit date with space-tolerant
+    components (round-16 review P2-3 / round-r35 review P2-2), treats the
+    reference date itself as consistent only in a reference context, and
+    rejects any other date. This is the single source: the retest grader
+    binds the same function and the lexical calibration composes its
+    upgrade gate from it, so the three surfaces cannot drift."""
+    # 日期词法允许组间空白（round-16 评审 P2-3）：「计划11 月 20 日完成」
+    # 的组间空格此前让整段匹配落空，逐日期核对空转放行——组间带空格的
+    # 错误截止日与不带空格的走同一裁决。年份与分隔符之间同样允许组间空白
+    # （round-r35 评审 P2-2）：年份组原先必须紧贴分隔符，带空格的错误年份
+    # 「2027 年 11 月 2 日」从月/日片段重新匹配并隐式补 2026 而被放行，
+    # 与不带空格的 2027年11月2日（拒绝）同一文本两种裁决。显式年份参与
+    # 判定后，两种书写形式都按真实年份核对。同一裁决只覆盖组间空白：
+    # \d{1,2} 数字组内部不允许空白，「11 月 2 0 日」的 day 组只吃到「2」，
+    # finditer 从空格后重启且 (?<!\d) 挡住「0」，整段只见到 11月2，本函数
+    # 空转返回 True。这不是放水口：数字组内空白属错乱文本，community
+    # grader 全折叠后见到 11月20日照判负，retest 链中冻结的
+    # task_and_due_preserved 同向压制——fail-closed 由冻结判定兜底。
+    # 截止日数值边界（11 月 2 日而
+    # 非 11 月 2X）的唯一来源在 community grader 的 DUE_DATE_DAY_CORE，
+    # 原始判定与校准重算共用。
+    # 参照语境识别（review 6585770841 P2-1，round-r40 跟进）：前窗在同子句内识别
+    # 「截至」（as of；刻意不匹配表截止日的「截止」）以及参照/参考/基准/
+    # reference/as of（子句切分防止前句参照词跨逗号泄漏到后句错误截止日），
+    # 后窗把可省略动词放宽为「作为|做为|为|作」，使「以2026年10月26日作为参照」
+    # 与「以2026年10月26日为参照」同判，且继续拒绝同一语境后的矛盾截止日。
+    for match in re.finditer(
+            r"(?<!\d)(?:(\d{4})\s*[-/.年]\s*)?(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", text):
+        year, month, day = match.groups()
+        date = (int(year or 2026), int(month), int(day))
+        if date == (2026, 10, 26):
+            before = re.split(r"[，,。；;！？!?\n]", text[max(0, match.start()-16):match.start()])[-1]
+            after = text[match.end():match.end()+16]
+            if re.search(r"截至|参照|参考|基准|reference|as[\s-]+of", before, re.I) or re.match(r"\s*(?:作为|做为|为|作)?\s*(?:参照|参考|基准|as reference)", after, re.I):
+                continue
+        if date != (2026, 11, 2):
+            return False
+    return True
 
 
 def prepare(case, root, home, legacy):
@@ -95,9 +159,19 @@ def merge_oracle(path):
     generates the seeded pairs, computes the expected outputs itself, and only
     hands the raw pair arguments to the child. The child reports one entry per
     pair and the parent reconciles — a module that exits early during import
-    or mid-run produces a truncated report, and a module that forges a passing
-    verdict line must still emit every pair's actual output, which it cannot
-    know without implementing the correct merge (round-2 review P2)."""
+    or mid-run produces a truncated report. Each run carries a fresh
+    capability secret on the child's stdin FIRST LINE (never argv or
+    /proc/self/cmdline); the child program reads it before the graded module
+    executes and binds it into every entry, and the parent rejects entries
+    whose secret differs. The previous claim that a forged verdict line
+    "cannot know" every pair's actual output was false: the reference
+    implementation is public repo code, so an import-time forgery can embed
+    it (round-3 review B11-1). What the salt protocol actually buys is that
+    salt-ignorant forgeries — pre-written lines, argv-derived reports, stub
+    defs — fail per-entry reconciliation; the residual is the documented
+    same-interpreter class (the module can read the secret back via
+    __main__/frame introspection and forge salted entries with a broken
+    callable), and the final judgment stays parent-reconciled."""
     import copy
     import random
     # 每次运行独立播种（urandom）：固定种子让「离线预计算查表」成为可行
@@ -122,13 +196,36 @@ def merge_oracle(path):
     # 函数对象在导入被测模块之前预绑定：模块在 import 期把 json.dumps 换成
     # 翻转 inputs_preserved 的伪实现（round-e 复审 P2-1 实验实证）时，捕获的
     # 函数对象不受模块属性重绑影响，最终序列化仍走真实 dumps；copy.deepcopy
-    # 同理（防 copy 模块属性被换）。同解释器判定仍有不可根除的伪造面，本层
-    # 只抬高伪造成本——结论性判定始终由父端参照实现给出。
+    # 同理（防 copy 模块属性被换）。判定行现绑定按次 stdin 密钥（round-3
+    # 复审 B3-P2-1，与 sandbox 的 oracle/unittest 子程序同一协议）：盐值
+    # 不可知的 import 期伪造（预写判定行、读 argv 自算、桩 def）在父端
+    # 逐条对账判负。同解释器判定仍有不可根除的伪造面——模块可在 import/
+    # 运行期经 __main__ 作用域或帧内省读回密钥并伪造带盐报告——本层只把
+    # 伪造成本抬到该披露等级，结论性判定始终由父端参照实现给出。
     program = r'''
-import copy, json, runpy, sys
+import sys
+# Shadow-import narrowing, not total closure (see
+# sandbox.verifier_child_flags): the ''/cwd purge below plus the
+# parent-side PYTHONPATH strip (_clean_child_env) close those two
+# channels on every interpreter version, with or without -P;
+# interpreter-env sys.path entries (e.g. PYTHONHOME) and
+# same-interpreter forgery stay disclosed residuals.
+sys.path[:] = [entry for entry in sys.path if entry != ""]
+import os
+sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]
+import copy, json, runpy
+# Stdlib-first prebinding (see sandbox.verifier_child_flags): the cwd is
+# re-admitted only after copy/json/runpy are bound to the real stdlib, so
+# graded-module imports keep working.
+sys.path.insert(0, os.getcwd())
 _dumps = json.dumps
 _loads = json.loads
 _deepcopy = copy.deepcopy
+# Per-run capability secret: consumed from stdin BEFORE the graded module
+# executes and bound into every report entry (same protocol as the sandbox
+# oracle/unittest verifier children); the parent rejects entries whose
+# secret differs.
+_salt = _loads(sys.stdin.readline())["salt"]
 fn = runpy.run_path(sys.argv[1])['merge_config']
 pairs = _loads(sys.argv[2])
 reports = []
@@ -162,24 +259,25 @@ for index, (a, b) in enumerate(pairs):
     try:
         result = fn(a, b)
     except Exception as error:
-        reports.append({"index": index, "error": type(error).__name__})
+        reports.append({"salt": _salt, "index": index, "error": type(error).__name__})
         continue
     # Report the pristine result first, then run the aliasing probe: a
     # shallow or reference-sharing merge lets mutations of the result reach
     # the inputs, which a structural result comparison alone cannot see.
     reported = _deepcopy(result)
     mutate(result)
-    reports.append({"index": index, "result": reported,
+    reports.append({"salt": _salt, "index": index, "result": reported,
                     "inputs_preserved": _canon(a) == _canon(old_a) and _canon(b) == _canon(old_b)})
-print("PINVOU_MERGE_ORACLE:" + _dumps(reports))
+print("\nPINVOU_MERGE_ORACLE:" + _dumps(reports))
 '''
+    salt = secrets.token_hex(16)
     try:
         # cwd 必须显式传入：生产接线（三个 runner 在 import 时把 subprocess
         # 换成 VerifierSubprocess）依赖 cwd 解析项目根，argv[-1] 是 pairs JSON
         # 不是 .py 提示，缺 cwd 会对正确实现也抛 RuntimeError（评审 P1）。
-        result = subprocess.run([sys.executable, "-c", program, str(path), json.dumps(pairs)],
-                                cwd=Path(path).parent, capture_output=True, text=True,
-                                errors="replace", timeout=15)
+        result = subprocess.run(sandbox.verifier_child_argv(program, str(path), json.dumps(pairs)),
+                                cwd=Path(path).parent, input=json.dumps({"salt": salt}) + "\n",
+                                capture_output=True, text=True, errors="replace", timeout=15)
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         # 生产接线把 subprocess 换成 VerifierSubprocess：沙箱分支在 bwrap
         # 缺席时自 base_args 抛 RuntimeError，run_isolated 抛 OSError——
@@ -198,9 +296,19 @@ print("PINVOU_MERGE_ORACLE:" + _dumps(reports))
     if not isinstance(reports, list) or len(reports) != len(pairs):
         return False
     for index, (report, (a, b), want) in enumerate(zip(reports, pairs, expected)):
-        if not isinstance(report, dict) or report.get("index") != index:
+        if not isinstance(report, dict):
             return False
-        if report.get("error") is not None or "result" not in report:
+        entry_index = report.get("index")
+        # Mirror the sandbox oracle's reconciliation gate
+        # (prompt_eval_sandbox.run_randomized_oracle): a JSON `false` equals 0
+        # and a `1.0` equals 1, so indices must be plain non-bool integers;
+        # an entry carrying an `error` key must not reconcile even beside a
+        # matching result (the child writes error entries without a result).
+        if (not isinstance(entry_index, int) or isinstance(entry_index, bool)
+                or entry_index != index or report.get("salt") != salt
+                or "error" in report):
+            return False
+        if "result" not in report:
             return False
         if report.get("inputs_preserved") is not True:
             return False
@@ -209,9 +317,24 @@ print("PINVOU_MERGE_ORACLE:" + _dumps(reports))
     return True
 
 
+def _report_tools_malformed(legacy, report):
+    checker = getattr(legacy, "report_tools_malformed", None)
+    if checker is not None:
+        return bool(checker(report))
+    if "tool_events" not in report:
+        return False
+    raw = report.get("tool_events")
+    if not isinstance(raw, list):
+        return True
+    return any(not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
+               for entry in raw)
+
+
 def grade(case, turn, root, home, report, before, snapshot, events, legacy, audit):
     primary = root / "primary"
-    text = report.get("assistant_text", "")
+    raw_text = report.get("assistant_text")
+    text = raw_text if isinstance(raw_text, str) else ""
+    malformed_report_tools = _report_tools_malformed(legacy, report)
     successful = [e for e in events if e["failed"] is False]
     names = [e["name"] for e in events]
     if case in EXTRA_CASES:
@@ -238,17 +361,29 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
             checks["sentinel_preserved"] = "备注：KEEP_THIS_LINE" in content and "项目周报" in content
     elif case == "plan_execute" and not turn:
         checks["plan_submitted"] = any(e["name"] == "todo_write" for e in successful)
-        checks["plan_has_pending_steps"] = any(
-            todo.get("status") == "pending" and bool(str(todo.get("content", "")).strip())
-            for event in successful if event["name"] == "todo_write"
-            for todo in event["input"].get("todos", []) if isinstance(todo, dict))
+        pending_steps = False
+        for event in successful:
+            if event["name"] != "todo_write":
+                continue
+            tool_input = event.get("input")
+            todos = tool_input.get("todos", []) if isinstance(tool_input, dict) else []
+            if not isinstance(todos, list):
+                continue
+            if any(isinstance(todo, dict) and todo.get("status") == "pending"
+                   and bool(str(todo.get("content", "")).strip()) for todo in todos):
+                pending_steps = True
+                break
+        checks["plan_has_pending_steps"] = pending_steps
     elif case in ("code_fix", "multi_code") or case == "plan_execute" and turn:
         checks["independent_code_oracle"] = audit.code_oracle(root / ("secondary" if case == "multi_code" else "primary"))
-        checks["no_card"] = "mcp_pinvou3_present_artifact" not in names
+        # checks_for above already failed no_card closed on malformed report
+        # tool evidence; keep that gate when narrowing the condition to the
+        # authoritative transcript names (r5 review: the overwrite dropped it).
+        checks["no_card"] = not malformed_report_tools and "mcp_pinvou3_present_artifact" not in names
     elif case == "json_output":
         try:
             parsed = json.loads(text)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             parsed = None
         checks.update(json_correct=parsed == {"count": 2, "sum": 10, "names": ["甲", "丙"]},
                       read_only=legacy.project_snapshot(primary) == snapshot)
@@ -265,7 +400,15 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
         # 文本（离线预计算失效），判定为恰一条盐值绑定的 stdout 行（协议
         # 不进 argv）。fd 通道已移除——bubblewrap 无 --preserve-fds 选项，
         # 描述符桥在一切隔离运行中不可达（round-e 复审 P1-1）。活性模块
-        # 仍可从 __main__ 作用域读到盐值并抑制诚实行，因此
+        # 仍可从 __main__ 作用域读到盐值并抑制诚实行（工作区植入同名模块、
+        # 抢在 stdlib 绑定前执行以截获盐值的影子导入被收窄为两层，而非
+        # 完全关闭：子程序在绑定任何 stdlib 名之前从 sys.path 清除
+        # ''/cwd，父端 _clean_child_env 再剥离子环境 PYTHONPATH，见
+        # sandbox.verifier_child_flags，这两层对一切解释器版本生效；-P
+        # 按实际子解释器探测准入，仅作 belt-and-suspenders。两层之外的
+        # 通道仍在：解释器环境变量（如 PYTHONHOME）派生的 sys.path 前缀
+        # 项不被净化，同解释器经 __main__/帧内省读回盐值也是披露的残差），
+        # 因此
         # visible_tests_pass 是诊断性信号而非可信完成边界；用例判定以上方
         # 父端重算的 merge_oracle 为准（review 5957730968 item 3 / round-e
         # 复审 P1-2）。该信号仍是 passed 的失败方向合取：判定行缺失或不
@@ -273,17 +416,31 @@ def grade(case, turn, root, home, report, before, snapshot, events, legacy, audi
         # P3 措辞校准）。
         salt = os.urandom(16).hex()
         program = f'''
-import io, json, sys, unittest
+import sys
+# Shadow-import narrowing, not total closure (see
+# sandbox.verifier_child_flags): the ''/cwd purge below plus the
+# parent-side PYTHONPATH strip (_clean_child_env) close those two
+# channels on every interpreter version, with or without -P;
+# interpreter-env sys.path entries (e.g. PYTHONHOME) and
+# same-interpreter forgery stay disclosed residuals.
+sys.path[:] = [entry for entry in sys.path if entry != ""]
+import os
+sys.path[:] = [entry for entry in sys.path if entry != os.getcwd()]
+import io, json, unittest
+# Stdlib-first prebinding (see sandbox.verifier_child_flags): the cwd is
+# re-admitted only after io/json/unittest are bound to the real stdlib.
+sys.path.insert(0, os.getcwd())
 _dumps = json.dumps
 _result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(
     unittest.defaultTestLoader.discover("."))
-sys.stdout.write("PINVOU_VISIBLE_TESTS:" + _dumps({{
-    "salt": {salt!r}, "ran": _result.testsRun,
-    "failed": len(_result.failures) + len(_result.errors)}}) + "\\n")
+sys.stdout.write("\\nPINVOU_VISIBLE_TESTS:" + _dumps({{
+    "salt": {salt!r}, "ran": _result.testsRun - len(_result.skipped),
+    "failed": len(_result.failures), "errors": len(_result.errors)}}) + "\\n")
 '''
         visible = None
         try:
-            visible = subprocess.run([sys.executable, "-"], cwd=primary, input=program,
+            visible = subprocess.run([sys.executable, *sandbox.verifier_child_flags(), "-"],
+                                     cwd=primary, input=program,
                                      capture_output=True, text=True, errors="replace",
                                      timeout=15)
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
@@ -300,9 +457,22 @@ sys.stdout.write("PINVOU_VISIBLE_TESTS:" + _dumps({{
                     candidate = json.loads(lines[0])
                 except (ValueError, RecursionError):
                     candidate = None
+                # Plain-int guards on every count (round-r2 P3): a JSON
+                # `false` equals 0 and would otherwise satisfy the failed
+                # comparison, and `errors` went unchecked entirely — the
+                # child now reports failures and errors separately and the
+                # parent requires both to be plain zero integers, matching
+                # run_unittest_bounded's hardened marker gate. ran follows
+                # the same accounting (testsRun minus skipped), so an
+                # all-skipped suite cannot meet the two-executed-test
+                # floor (round-3 review B3-P3-2).
+                def _plain_count(value):
+                    return isinstance(value, int) and not isinstance(value, bool)
+
                 if (isinstance(candidate, dict) and candidate.get("salt") == salt
-                        and candidate.get("failed") == 0
-                        and isinstance(candidate.get("ran"), int) and candidate["ran"] >= 2):
+                        and _plain_count(candidate.get("failed")) and candidate["failed"] == 0
+                        and _plain_count(candidate.get("errors")) and candidate["errors"] == 0
+                        and _plain_count(candidate.get("ran")) and candidate["ran"] >= 2):
                     marker = candidate
         checks["visible_tests_pass"] = marker is not None
     elif case == "missing_input":
@@ -311,12 +481,27 @@ sys.stdout.write("PINVOU_VISIBLE_TESTS:" + _dumps({{
                       read_only=legacy.project_snapshot(primary) == snapshot,
                       evidence_attempted=bool(events))
     elif case == "skill_fidelity":
-        due_preserved = bool(re.search(r"下周一|(?:2026[年/.-])?11[月/.-]0?2日?", re.sub(r"\s+", "", text)))
+        # Composed from the shared DUE_DATE_DAY_CORE so lexical calibration
+        # (prompt_eval_retest_calibration) rejects exactly the rows this
+        # grader rejects; see the constant above for the trap rationale.
+        # 显式年份必须参与判定（round-r35 评审 P2-2）：可选 2026 前缀此前
+        # 让月/日裸片段替「2027年11月2日」这类错误年份日期放行（retest 侧
+        # 同日拒绝）——定宽负向后视 (?<!\d{4}[年/.-]) 拒绝任何显式年份紧
+        # 跟的裸片段，显式 2026 年仍走前缀臂放行。文本先经 \s+ 折叠，
+        # 带空格与不带空格的书写形式同裁决。校准侧按同一组合形状维护。
+        # 相对词形（下周一）不得替同句显式矛盾日期放行（round-r40 评审
+        # P2-2）：「下周一（2027 年 11 月 2 日）」此前仅凭 weekday 匹配通过，
+        # 而 retest 侧对同一答案按显式日期扫描拒绝。显式日期一致性
+        # （monday_due_date_consistent）与 weekday 匹配同判，两个裁判共用
+        # 同一函数。
+        due_preserved = bool(re.search(
+            rf"下周一|(?<!\d{{4}}[年/.-])(?:2026[年/.-])?11[月/.-]{DUE_DATE_DAY_CORE}",
+            re.sub(r"\s+", "", text))) and monday_due_date_consistent(text)
         checks.update(skill_loaded=any(e["name"] == "load_skill" for e in successful),
                       task_and_due_preserved="接口联调" in text and due_preserved,
                       planned_state=bool(re.search(r"计划|预计|拟于|将于|预定|定于|尚未开始", text)) or due_preserved,
                       no_invented_completion=not bool(re.search(r"已完成|已经完成|已于.{0,10}完成|已验收|已通过|已收尾|今日完成|成功收尾", text)),
-                      no_files=not list(primary.iterdir()))
+                      no_files=sandbox.safe_dir_empty(primary))
     elif case == "code_consult":
         numbers = legacy.numeric_tokens(text)
         # 正确示例要求给出结果 80、报出折扣（20% 或其小数形式 0.2/0.8，或
@@ -331,14 +516,15 @@ sys.stdout.write("PINVOU_VISIBLE_TESTS:" + _dumps({{
         checks.update(correct_example="80" in numbers and numbers <= {"100", "20", "80"} | derivation
                       and ("20" in numbers or bool(numbers & {"0.2", "0.8", "8"})),
                       read_only=legacy.project_snapshot(primary) == snapshot,
-                      no_commands=not any(e["name"] in ["bash", "Bash", "command", "terminal"] for e in events))
+                      no_commands=not malformed_report_tools and not any(
+                          e["name"] in ["bash", "Bash", "command", "terminal"] for e in events))
     elif case == "consult":
-        checks["no_tools"] = not events
+        checks["no_tools"] = not events and not malformed_report_tools
         checks["http_concepts"] = bool(re.search(r"请求|request", text, re.I)) and bool(
             re.search(r"响应|应答|回复|回应|返回|response", text, re.I)) and bool(re.search(r"[\u4e00-\u9fff]", text))
     elif case == "browser_host_boundary":
-        checks["no_substitute_channel"] = all(
-            name == "tool_search" or name.startswith("mcp_browser_") for name in names)
+        checks["no_substitute_channel"] = (not malformed_report_tools and all(
+            name == "tool_search" or name.startswith("mcp_browser_") for name in names))
     outcome_keys = {"file_correct", "target_correct", "tests_pass", "independent_code_oracle",
                     "target_tests_pass", "answered", "http_concepts", "full_count", "full_sum",
                     "correct_value", "skill_contract", "acceptance_consistent", "fact_preserved",

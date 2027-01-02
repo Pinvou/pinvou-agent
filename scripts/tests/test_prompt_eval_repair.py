@@ -100,6 +100,23 @@ class RepairControls(unittest.TestCase):
                 with self.subTest(text=text):
                     self.assertFalse(self.grade("skill_fidelity", fixture, text, self.skill("fact-style"))["one_progress_sentence"])
 
+    def test_inherited_due_date_keeps_explicit_years_in_both_formats(self):
+        # round-r35 review P2: the repair grader inherits skill_fidelity from
+        # the retest layer. An explicit wrong year must fail the inherited
+        # due-date check in both spellings (the spaced "2027 年 11 月 2 日"
+        # previously slipped through by matching from the month onward), and
+        # an explicit correct year must keep passing.
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("skill_fidelity", temporary)
+            for text in ("接口联调尚未开始，计划2026年11月2日完成。",
+                         "接口联调尚未开始，计划2026 年 11 月 2 日完成。"):
+                checks = self.grade("skill_fidelity", fixture, text, self.skill("fact-style"))
+                self.assertTrue(checks["due_date_consistent"], text)
+            for text in ("接口联调尚未开始，计划2027年11月2日完成。",
+                         "接口联调尚未开始，计划2027 年 11 月 2 日完成。"):
+                checks = self.grade("skill_fidelity", fixture, text, self.skill("fact-style"))
+                self.assertFalse(checks["due_date_consistent"], text)
+
     def test_third_root_requires_functional_fix_rules_and_targeted_tests(self):
         with tempfile.TemporaryDirectory() as temporary:
             fixture = self.prepare("third_root", temporary)
