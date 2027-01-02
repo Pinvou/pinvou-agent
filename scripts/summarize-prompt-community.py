@@ -51,6 +51,14 @@ MAX_SAFE_METRIC_INT = 2 ** 53
 # corpora run a handful of repetitions and at most a few turns per trial.
 MAX_DECLARED_REPETITIONS = 1_000_000
 MAX_RECEIPT_TURN = 1_000_000
+# Per-row repetition cap (round-r14 F2): mirrors MAX_RECEIPT_TURN for the
+# other counting field. A hand-edited manifest-less row with a huge
+# repetition (probed: 10**400) passed this reader and died inside
+# family_groups with the bare pathless "incomplete task family" ValueError
+# once --repetitions (or a manifest) supplied the declared count; without a
+# declared count the legacy path silently aggregated it. Honest corpora run
+# a handful of repetitions, far below the cap.
+MAX_RECEIPT_REPETITION = 1_000_000
 # 计划交叉积本身的上限（round-r3 评审 P2）：上面的上限只钉住单一维度，
 # model_ids/scenarios 是清单可控且无长度上限的数组——cap 合法的
 # repetitions=1e6 × 10 models × 10 scenarios 仍会物化 2e8 个期望格
@@ -669,6 +677,17 @@ if __name__ == "__main__":
                 if value < 0:
                     raise ValueError(f"{path}:{number}: receipt row {field} must be a "
                                      f"non-negative integer (got {value!r})")
+            # Absurd repetition values are rejected at the same named
+            # convention (round-r14 F2): a huge repetition passes the
+            # plain-int and non-negative checks above, then dies inside
+            # family_groups with the bare pathless "incomplete task family"
+            # ValueError (probed: repetition=10**400), or is silently
+            # aggregated when no declared count is available to compare
+            # against — same sanity cap as the turn field below.
+            if row["repetition"] > MAX_RECEIPT_REPETITION:
+                raise ValueError(f"{path}:{number}: receipt row repetition {row['repetition']} "
+                                 f"exceeds the sanity cap of {MAX_RECEIPT_REPETITION} "
+                                 f"(corrupt or hand-edited receipt)")
             # Absurd turn values are rejected instead of driving the weak
             # partial check's expected cardinality (round-r2 P3; the
             # cardinality compare no longer materializes a list, but a

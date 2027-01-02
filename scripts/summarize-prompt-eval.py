@@ -478,6 +478,17 @@ def main():
                 if value < 0:
                     raise ValueError(f"{path}:{number}: receipt row {field} must be a "
                                      f"non-negative integer (got {value!r})")
+            # Absurd repetition values are rejected at the same named
+            # convention (round-r14 F2, mirroring the community reader's
+            # repetition cap): a huge repetition passes the plain-int and
+            # non-negative checks above, then either dies in the family
+            # aggregation with a bare pathless ValueError or is silently
+            # aggregated when no declared count is available — same sanity
+            # cap as the turn field below.
+            if row["repetition"] > family_stats.MAX_RECEIPT_REPETITION:
+                raise ValueError(f"{path}:{number}: receipt row repetition {row['repetition']} "
+                                 f"exceeds the sanity cap of {family_stats.MAX_RECEIPT_REPETITION} "
+                                 f"(corrupt or hand-edited receipt)")
             # Absurd turn values are rejected instead of flowing into the
             # gap classification (round-r2 P3 cardinality caps; same named
             # convention as the community reader and manifest_repetitions).
