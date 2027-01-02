@@ -1322,7 +1322,25 @@ function timelineSortRank(event) {
   return 1;
 }
 
+// Pairing window for mapNearbyLocalStartsInTime: a fetched start may pair
+// with a local start only when |adjustedFetchedTs − localTs| is within this
+// radius. Five minutes because the delta check runs before any anchor gate:
+// without anchors offsetMs is 0 and the entire raw client/server skew lands
+// inside the delta, so the radius must cover minutes-level skew (with
+// anchors the calibrated delta shrinks to latency + median-estimate
+// residual, far inside the window). It stays a finite bound so each local
+// start scans only a binary-searched in-window slice instead of draining
+// every fetched row, and so starts of genuinely different turns far apart in
+// time are never offered to the nearest-delta assignment below.
 const MAX_LOCAL_START_PAIR_DELTA_MS = 5 * 60_000;
+// Ordering grace for doneCandidateAllowed / fetchedCandidatePairingAllowed:
+// the offset-adjusted terminal must not precede the candidate's local start.
+// A genuine pair can still show the done slightly before the start (median
+// clock-offset estimation residual + writer timestamp jitter), so a small
+// grace keeps those pairs admissible; 250ms dwarfs that jitter while staying
+// far below any real turn duration, so a done belonging to an older turn
+// (the server-ahead pairing that used to swallow a repeated prompt's
+// terminal record) still fails the check.
 const LOCAL_START_DONE_GRACE_MS = 250;
 
 function sendErrorTurnIds(events) {
@@ -1474,8 +1492,10 @@ function mapNearbyLocalStartsInTime(prior, fetchedUserStarts, ghostTurnIds, done
     seenLocalIds.add(localId);
     localStarts.push({ localId, timestamp: Number(event.timestamp) || 0 });
   }
-  // 已在本地终态闭合的 start（本地 assistant_done 同 turn_id）：把它吸收进
-  // 对应 fetched 行是纯去重，client 时钟域内的本地 done/echo 都可比。
+  // A start already closed by a local terminal (a local assistant_done with
+  // the same turn_id): absorbing it into the matching fetched row is pure
+  // dedup — the local done/echo are both in the client clock domain and thus
+  // comparable.
   const localDoneTurnIds = new Set(prior
     .filter(event => event && event.event === 'assistant_done' && event.turn_id)
     .map(event => String(event.turn_id)));
@@ -2493,14 +2513,17 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
   const priorTransientItems = transientSourceItems.map(item => ({ ...item }));
   const transientOwnedIds = new Set(transientSourceItems.map(item => item.id));
   const priorItems = lane.items;
-  // 单个三目避免嵌套 ternary（unicorn/no-unnecessary-nested-ternary）。
+  // A single ternary avoids a nested ternary (unicorn/no-unnecessary-nested-ternary).
   const priorTimeline = (!authoritative && Array.isArray(lane.timeline)) ? [...lane.timeline] : [];
   const placementsPriorItems = authoritative ? [] : priorItems;
   const fetchedTimeline = Array.isArray(timelineEvents) ? timelineEvents : [];
-  // Merge fetched + live timeline（含 local↔fetched turn 配对与时钟 offset 估计）
-  // 提前到 live 保留块之前：重复 prompt 匹配门（下方 localEchoTs 比较）需要同一份
-  // 锚定 offset 与锚点存在性。函数对其入参只读（fetched/prior 行均克隆），提前调用
-  // 不改变任何可见行为；合并结果在下方原位置写回 lane.timeline。
+  // The fetched + live timeline merge (including local↔fetched turn pairing
+  // and clock-offset estimation) is hoisted ahead of the live-preserve block:
+  // the repeated-prompt matching gate (the localEchoTs comparison below) needs
+  // the same anchored offset and anchor-presence result. The function only
+  // reads its inputs (fetched/prior rows are cloned), so the earlier call
+  // changes no observable behavior; the merged result is written back to
+  // lane.timeline at its original position below.
   const recoveryMerge = mergeRecoveryTimeline(fetchedTimeline, priorTimeline);
   // Live non-recovery state (streaming text, running tools, active question and
   // approval cards, optimistic user bubbles) must survive a hydration that
@@ -2887,11 +2910,15 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
                 && candidateStartTs - recoveryMerge.clockOffsetMs >= priorUser.localEchoTs - 1000;
               if (!anchorFresh && cursor !== fetchedUserStarts.length - 1) continue;
             } else {
-              // offset = server − client：终态比较式统一换算到客户端时钟域。
-              // 锚定：校准比较，行为不变。无锚点 + in-flight echo（本地无终态）：
-              // server 终态与客户端 echo 属于不可比时钟域，保守拒绝吸收 —— 重复
-              // prompt 保持独立 trailing turn。无锚点但本地已终态：原年龄比较
-              //（offset 为 0，同修复前行为），纯去重吸收不受影响。
+              // offset = server − client: the terminal comparison is uniformly
+              // converted into the client clock domain. Anchored: a calibrated
+              // comparison, behavior unchanged. Unanchored + in-flight echo (no
+              // local terminal): the server terminal and the client echo are in
+              // incomparable clock domains, so the absorb is conservatively
+              // refused — the repeated prompt stays an independent trailing
+              // turn. Unanchored but locally terminated: the original age
+              // comparison (offset is 0, same as before the fix); the
+              // pure-dedupe absorb is unaffected.
               if (!recoveryMerge.hasClockAnchors && !locallyTerminatedEcho(priorUser.localEchoTs)) continue;
               if (terminalTs - recoveryMerge.clockOffsetMs < priorUser.localEchoTs - 1000) continue;
             }
@@ -3089,9 +3116,10 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
         && preservedActivePlanMarkdowns.has(String(item.planMarkdown || ''))));
     }
   }
-  // 合并事件（上方 recoveryMerge，含 loadSession await 期间追加的本地
-  // model_recovery），后续 terminal 仍可 adopt recoveryOperationId。Closure 与
-  // persisted open foreground waiting rows 在合并后的 timeline 上一次性计算。
+  // Merged events (the recoveryMerge above, including local model_recovery
+  // rows appended during the loadSession await) still let later terminals
+  // adopt recoveryOperationId. Closure and the persisted open foreground
+  // waiting rows are computed in one pass over the merged timeline.
   // Persisted child rows stay off foreground items; live child waits follow
   // their own closure.
   lane.timeline = recoveryMerge.timeline;
@@ -3122,7 +3150,8 @@ export function hydrateNativeLane(lane, saved, timelineEvents = [], options = {}
     .filter(event => event && event.event === 'user_start' && event.turn_id)
     .map(event => String(event.turn_id)));
   const mergedUserStarts = lane.timeline.filter(event => event && event.event === 'user_start' && event.turn_id);
-  // sendErrorTurnIds 本就返回 Set（空集同为假值安全），单次扫描即可。
+  // sendErrorTurnIds already returns a Set (an empty set is just as safe as a
+  // falsy value here), so a single scan suffices.
   const sendErrorIds = sendErrorTurnIds(lane.timeline);
   const visibleMergedStarts = mergedUserStarts.filter(event => !sendErrorIds.has(String(event.turn_id)));
   const hydratedUserTexts = lane.items.filter(item => item && item.type === 'user').map(item => item.text);
