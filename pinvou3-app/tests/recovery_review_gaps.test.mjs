@@ -1381,3 +1381,73 @@ test('thin branch: ambiguous tied queries fail closed only when every candidate 
   assert.equal(analyzeRecoveryTimeline(tieRows(true)).isReceiptClosed(tieQuery, 'T-query'), true,
     'an all-closed tie fails CLOSED (ambiguous query reports closed)');
 });
+
+test('thin branch: native equal-attempt mixed fold refuses deadline skew over 5s', () => {
+  // Upper-bound contrast pin for hasEqualAttemptDeadlineTwin
+  // (code-native-lane.js): mergeReducedForegroundGroups folds an equal-attempt
+  // op-less/op-keyed pair when retry deadlines sit within adoptReceiptEntry's
+  // 5s tolerance (4.9s positive control folds to 1 card keeping the op lineage
+  // id), and must REFUSE to fold when the deadline skew exceeds 5s (6s
+  // contrast renders 2 distinct cards). Widening the 5000ms tolerance (e.g. to
+  // 60000ms) turns the 6s refusal asserts RED; tightening below 4.9s turns the
+  // positive control RED.
+  const runMixedFold = (skewMs, opId) => {
+    const baseDeadline = Date.now() + 120_000;
+    const lane = createNativeLane();
+    lane.busy = true;
+    applyNativeChatEvent(lane, 'chat:user_message', { session_id: 's', content: 'turn 2 prompt' }, { language: 'en' });
+    applyNativeChatEvent(lane, 'chat:transient_error', {
+      model_recovery: {
+        state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: baseDeadline,
+      },
+    }, { language: 'en' });
+    const localStartTs = lane.timeline.find(event => event.event === 'user_start').timestamp;
+    hydrateNativeLane(lane, {
+      messages: [
+        userMsg('turn 1 prompt'),
+        { role: 'assistant', content: [{ type: 'text', text: 'turn 1 answer' }] },
+        userMsg('turn 2 prompt'),
+      ],
+    }, [
+      { turn_id: 'turn_be_1', event: 'user_start', timestamp: localStartTs - 30_000 },
+      { turn_id: 'turn_be_1', event: 'assistant_done', timestamp: localStartTs - 29_000, status: 'Completed' },
+      { turn_id: 'turn_be_2', event: 'user_start', timestamp: localStartTs + 5 },
+      {
+        turn_id: 'turn_be_2',
+        event: 'model_recovery',
+        timestamp: localStartTs + 10,
+        model_recovery: {
+          state: 'waiting',
+          attempt: 2,
+          max_attempts: 20,
+          next_retry_at_ms: baseDeadline + skewMs,
+          operation_id: opId,
+        },
+      },
+    ], { language: 'en', busy: true });
+    return { cards: visibleWaits(lane.items), baseDeadline };
+  };
+
+  // Lower-bound control: 4.9s skew sits inside the 5s tolerance and folds to 1 card.
+  const inside = runMixedFold(4900, 'fg-fold-4p9s');
+  assert.equal(inside.cards.length, 1,
+    `4.9s-skewed equal-attempt mixed pair must fold to 1 card, got ${inside.cards.length}`);
+  assert.equal(inside.cards[0].modelRecovery.operation_id, 'fg-fold-4p9s',
+    'folded card keeps the op lineage identity');
+  assert.equal(inside.cards[0].modelRecovery.next_retry_at_ms, inside.baseDeadline + 4900,
+    'folded card keeps the newer deadline');
+
+  // Upper-bound pin: 6s skew exceeds the 5s tolerance and must REFUSE to fold,
+  // rendering both cards (matching adoptReceiptEntry's 5s refusal boundary).
+  const outside = runMixedFold(6000, 'fg-fold-6s');
+  assert.equal(outside.cards.length, 2,
+    `6s-skewed equal-attempt mixed pair must refuse to fold and render 2 cards, got ${outside.cards.length}`);
+  const opCard = outside.cards.find(card => card.modelRecovery.operation_id === 'fg-fold-6s');
+  const opLessCard = outside.cards.find(card => !card.modelRecovery.operation_id);
+  assert.ok(opCard, 'persisted op-keyed card survives unfolded');
+  assert.equal(opCard.modelRecovery.next_retry_at_ms, outside.baseDeadline + 6000,
+    'persisted op-keyed card keeps its own deadline');
+  assert.ok(opLessCard, 'refused op-less live card stays rendered beside the op card');
+  assert.equal(opLessCard.modelRecovery.next_retry_at_ms, outside.baseDeadline,
+    'refused op-less live card keeps its own deadline');
+});
