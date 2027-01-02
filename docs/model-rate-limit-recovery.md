@@ -173,8 +173,9 @@ a reopened `waiting` on the same operation is admitted there. Forwarder
 tombstones ignore late waiting replays without blocking later operations on the
 same agent, and pending-cap overflow settles evicted entries to `stopped` rather
 than leaking live cards. The frontend timing-timeline analyzer described above
-has no tombstone input; it applies its receipt-state monotonicity rules to the
-rows it can observe. Typed child terminal events
+receives no tombstone input from the forwarder; its agent-closed set
+(`closedAgents`) is derived internally from the receipts it observes, and it
+applies its receipt-state monotonicity rules to those rows. Typed child terminal events
 settle live waiting notices without waiting for the parent turn to end. Live
 notices are emitted before durable timeline rows are serialized by one ordered
 background writer, which is flushed under a bounded timeout before
