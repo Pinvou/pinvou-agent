@@ -21,13 +21,14 @@ const STAGES = [
 ];
 
 // `invertedCount` is the number of samples whose raw delta was negative and
-// was therefore clamped to 0 by collectEngineStartupSamples. Both stamps come
-// from chrono::Utc::now() inside the same OS process (host timing.rs:now_ms
-// and CodeWhale TurnStarted.created_at), so an inverted pair is never
-// cross-clock skew; it indicates an ordering/attribution anomaly (rarely, a
-// same-process wall-clock step backward such as an NTP correction can also
-// invert a pair). Carrying the count through keeps a clamped 0 from being
-// indistinguishable from a genuine instant start.
+// was therefore clamped to 0 by collectEngineStartupSamples. All interval
+// timestamps come from chrono::Utc::now() inside the same OS process (host
+// timing.rs:now_ms and CodeWhale TurnStarted.created_at), so an inverted pair
+// is never cross-clock skew; it indicates an ordering/attribution anomaly
+// (rarely, a same-process wall-clock step backward such as an NTP correction
+// can also invert a pair). Carrying the count through every interval
+// distribution keeps a clamped 0 from being indistinguishable from a genuine
+// instant start.
 function distribution(values, invertedCount = 0) {
   const finite = values.filter(Number.isFinite);
   return {
@@ -214,9 +215,15 @@ export async function collectEngineStartupSamples(input, {
         send_to_ready_ms: Number.isFinite(turn.userStart) && Number.isFinite(turn.engineReady)
           ? Math.max(0, turn.engineReady - turn.userStart)
           : null,
+        send_to_ready_inverted: Number.isFinite(turn.userStart)
+          && Number.isFinite(turn.engineReady)
+          && turn.engineReady < turn.userStart,
         ready_to_first_output_ms: Number.isFinite(turn.engineReady) && Number.isFinite(turn.firstOutput)
           ? Math.max(0, turn.firstOutput - turn.engineReady)
           : null,
+        ready_to_first_output_inverted: Number.isFinite(turn.engineReady)
+          && Number.isFinite(turn.firstOutput)
+          && turn.firstOutput < turn.engineReady,
         ready_to_turn_started_ms: Number.isFinite(turn.engineReady) && Number.isFinite(turn.engineTurnStarted)
           ? Math.max(0, turn.engineTurnStarted - turn.engineReady)
           : null,
@@ -239,6 +246,9 @@ export async function collectEngineStartupSamples(input, {
         send_to_first_output_ms: Number.isFinite(turn.userStart) && Number.isFinite(turn.firstOutput)
           ? Math.max(0, turn.firstOutput - turn.userStart)
           : null,
+        send_to_first_output_inverted: Number.isFinite(turn.userStart)
+          && Number.isFinite(turn.firstOutput)
+          && turn.firstOutput < turn.userStart,
         // Strict like the stamps: `Number(turn.acquire[stage]) || 0` used to
         // coerce a corrupt stage value (a boolean, say) into 0, merging it
         // with genuine instant-stage zeros. A non-finite-number stage instead
@@ -268,8 +278,14 @@ export function summarizeEngineStartup(samples, {
     const selected = samples.filter(sample => sample.kind === kind);
     groups[kind] = {
       acquisition: distribution(selected.map(sample => sample.total_ms)),
-      send_to_ready: distribution(selected.map(sample => sample.send_to_ready_ms)),
-      ready_to_first_output: distribution(selected.map(sample => sample.ready_to_first_output_ms)),
+      send_to_ready: distribution(
+        selected.map(sample => sample.send_to_ready_ms),
+        selected.filter(sample => sample.send_to_ready_inverted === true).length,
+      ),
+      ready_to_first_output: distribution(
+        selected.map(sample => sample.ready_to_first_output_ms),
+        selected.filter(sample => sample.ready_to_first_output_inverted === true).length,
+      ),
       ready_to_turn_started: distribution(
         selected.map(sample => sample.ready_to_turn_started_ms),
         selected.filter(sample => sample.ready_to_turn_started_inverted === true).length,
@@ -278,7 +294,10 @@ export function summarizeEngineStartup(samples, {
         selected.map(sample => sample.turn_started_to_first_output_ms),
         selected.filter(sample => sample.turn_started_to_first_output_inverted === true).length,
       ),
-      send_to_first_output: distribution(selected.map(sample => sample.send_to_first_output_ms)),
+      send_to_first_output: distribution(
+        selected.map(sample => sample.send_to_first_output_ms),
+        selected.filter(sample => sample.send_to_first_output_inverted === true).length,
+      ),
       stages: Object.fromEntries(STAGES.map(stage => [stage, distribution(selected.map(sample => sample.stages[stage]))])),
     };
   }

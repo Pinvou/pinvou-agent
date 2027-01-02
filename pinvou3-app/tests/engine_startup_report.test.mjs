@@ -147,6 +147,12 @@ test('an inverted turn_started/first_output pair clamps to zero and stays visibl
       'an inverted turn_started/first_output pair must clamp, not go negative');
     assert.equal(samples[0].turn_started_to_first_output_inverted, true);
     assert.equal(samples[0].ready_to_turn_started_inverted, false);
+    // ready = 1505 and firstOutput = 1500 -> raw delta is -5 ms.
+    assert.equal(samples[0].ready_to_first_output_ms, 0);
+    assert.equal(samples[0].ready_to_first_output_inverted, true);
+    const report = summarizeEngineStartup(samples, { minSamples: 1 });
+    assert.equal(report.groups.cold.ready_to_first_output.p95_ms, 0);
+    assert.equal(report.groups.cold.ready_to_first_output.inverted_count, 1);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -176,6 +182,114 @@ test('equal timestamps are a genuine zero, not an inversion', async () => {
     assert.equal(samples[0].turn_started_to_first_output_inverted, false);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('genuine zero and negative deltas are distinguished across all five interval distributions and table send columns', async () => {
+  const writeSession = async (root, name, lines) => {
+    const session = path.join(root, name);
+    await mkdir(session);
+    await writeFile(path.join(session, 'timing_events.jsonl'), lines.join('\n'));
+  };
+  const coldRecord = (turn, total, stamps) => startupTurn(turn, 'cold', total, stamps);
+  const reusedRecord = (turn, total, stamps) => startupTurn(turn, 'reused', total, stamps);
+  const intervalNames = [
+    'send_to_ready',
+    'ready_to_first_output',
+    'ready_to_turn_started',
+    'turn_started_to_first_output',
+    'send_to_first_output',
+  ];
+  const intervalFlags = [
+    'send_to_ready_inverted',
+    'ready_to_first_output_inverted',
+    'ready_to_turn_started_inverted',
+    'turn_started_to_first_output_inverted',
+    'send_to_first_output_inverted',
+  ];
+
+  // 1. Genuine zeros: equal timestamps across every pair must report duration 0
+  // with inverted_count = 0 in JSON and no `inverted=` suffix in formatted cells.
+  const zeroRoot = await mkdtemp(path.join(os.tmpdir(), 'pinvou-engine-all-zero-'));
+  try {
+    await writeSession(zeroRoot, 'session-zero', [
+      coldRecord('zero-cold', 420, { start: 1_000, ready: 1_000, turnStarted: 1_000, firstOutput: 1_000 }),
+      reusedRecord('zero-reused', 10, { start: 2_000, ready: 2_000, turnStarted: 2_000, firstOutput: 2_000 }),
+    ]);
+    const samples = await collectEngineStartupSamples(zeroRoot);
+    assert.equal(samples.length, 2);
+    for (const sample of samples) {
+      for (const name of intervalNames) assert.equal(sample[`${name}_ms`], 0);
+      for (const flag of intervalFlags) assert.equal(sample[flag], false);
+    }
+    const report = JSON.parse(JSON.stringify(summarizeEngineStartup(samples, { minSamples: 1 })));
+    for (const name of intervalNames) {
+      assert.equal(report.groups.cold[name].count, 1, `zero cold ${name} count`);
+      assert.equal(report.groups.cold[name].p95_ms, 0, `zero cold ${name} p95`);
+      assert.equal(report.groups.cold[name].inverted_count, 0, `zero cold ${name} inverted_count`);
+      assert.equal(report.groups.reused[name].inverted_count, 0, `zero reused ${name} inverted_count`);
+    }
+    const zeroLines = formatEngineStartupReport(report).split('\n');
+    const header = zeroLines[1].split('\t');
+    const coldRow = zeroLines.find(line => line.startsWith('cold\t')).split('\t');
+    const reusedRow = zeroLines.find(line => line.startsWith('reused\t')).split('\t');
+    assert.equal(coldRow[header.indexOf('send→ready P95')], '0 (n=1)');
+    assert.equal(coldRow[header.indexOf('ready→turn_started P95')], '0 (n=1)');
+    assert.equal(coldRow[header.indexOf('turn_started→first output P95')], '0 (n=1)');
+    assert.equal(coldRow[header.indexOf('send→first output P95')], '0 (n=1)');
+    assert.equal(reusedRow[header.indexOf('send→ready P95')], '0 (n=1)');
+    assert.equal(reusedRow[header.indexOf('send→first output P95')], '0 (n=1)');
+  } finally {
+    await rm(zeroRoot, { recursive: true, force: true });
+  }
+
+  // 2. Negative deltas across all five intervals (strictly decreasing stamps)
+  // plus a genuine zero sample in the same group: every clamped negative sample
+  // must increment inverted_count in JSON and print `, inverted=1` in both send
+  // columns of the formatted table without changing the acquisition verdict.
+  const negRoot = await mkdtemp(path.join(os.tmpdir(), 'pinvou-engine-all-neg-'));
+  try {
+    await writeSession(negRoot, 'session-neg', [
+      coldRecord('neg-cold', 420, { start: 2_000, ready: 1_990, turnStarted: 1_980, firstOutput: 1_970 }),
+      coldRecord('zero-cold', 450, { start: 3_000, ready: 3_000, turnStarted: 3_000, firstOutput: 3_000 }),
+      reusedRecord('reused-1', 10, { start: 4_000, ready: 4_010, turnStarted: 4_015, firstOutput: 4_030 }),
+      reusedRecord('reused-2', 15, { start: 5_000, ready: 5_015, turnStarted: 5_020, firstOutput: 5_040 }),
+    ]);
+    const samples = await collectEngineStartupSamples(negRoot);
+    assert.equal(samples.length, 4);
+    for (const name of intervalNames) assert.equal(samples[0][`${name}_ms`], 0);
+    for (const flag of intervalFlags) assert.equal(samples[0][flag], true);
+    for (const name of intervalNames) assert.equal(samples[1][`${name}_ms`], 0);
+    for (const flag of intervalFlags) assert.equal(samples[1][flag], false);
+
+    const report = JSON.parse(JSON.stringify(summarizeEngineStartup(samples, {
+      minSamples: 2,
+      coldP95ThresholdMs: 300,
+      minPotentialImprovementPercent: 20,
+    })));
+    assert.equal(report.verdict, 'cold_start_issue_confirmed',
+      'interval inversion diagnostics must not affect the acquisition-based prewarm verdict');
+    for (const name of intervalNames) {
+      assert.equal(report.groups.cold[name].count, 2, `mixed cold ${name} count`);
+      assert.equal(report.groups.cold[name].p50_ms, 0, `mixed cold ${name} p50`);
+      assert.equal(report.groups.cold[name].p95_ms, 0, `mixed cold ${name} p95`);
+      assert.equal(report.groups.cold[name].max_ms, 0, `mixed cold ${name} max`);
+      assert.equal(report.groups.cold[name].inverted_count, 1, `mixed cold ${name} inverted_count`);
+      assert.equal(report.groups.reused[name].inverted_count, 0, `reused ${name} inverted_count`);
+    }
+
+    const negLines = formatEngineStartupReport(report).split('\n');
+    const header = negLines[1].split('\t');
+    const coldRow = negLines.find(line => line.startsWith('cold\t')).split('\t');
+    const reusedRow = negLines.find(line => line.startsWith('reused\t')).split('\t');
+    assert.equal(coldRow[header.indexOf('send→ready P95')], '0 (n=2, inverted=1)');
+    assert.equal(coldRow[header.indexOf('ready→turn_started P95')], '0 (n=2, inverted=1)');
+    assert.equal(coldRow[header.indexOf('turn_started→first output P95')], '0 (n=2, inverted=1)');
+    assert.equal(coldRow[header.indexOf('send→first output P95')], '0 (n=2, inverted=1)');
+    assert.equal(reusedRow[header.indexOf('send→ready P95')], '15 (n=2)');
+    assert.equal(reusedRow[header.indexOf('send→first output P95')], '40 (n=2)');
+  } finally {
+    await rm(negRoot, { recursive: true, force: true });
   }
 });
 
@@ -446,8 +560,12 @@ test('a corrupt user_start timestamp degrades to legacy rows (round-8)', async (
     assert.equal(samples.length, 1);
     assert.equal(samples[0].send_to_ready_ms, null,
       'a corrupt user_start must drop the send→ready pair, not fabricate a sample');
+    assert.equal(samples[0].send_to_ready_inverted, false,
+      'a corrupt user_start must not flag send→ready as inverted');
     assert.equal(samples[0].send_to_first_output_ms, null,
       'a corrupt user_start must drop the send→first-output pair too');
+    assert.equal(samples[0].send_to_first_output_inverted, false,
+      'a corrupt user_start must not flag send→first-output as inverted');
     assert.equal(samples[0].ready_to_turn_started_ms, 5,
       'engine-internal pairs are unaffected by the corrupt user_start');
   } finally {
