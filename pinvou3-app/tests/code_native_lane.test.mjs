@@ -2373,6 +2373,99 @@ try {
     assert.equal(cards[0].modelRecovery.attempt, 3, 'the heartbeat receipt wins in place');
   }
 
+  // ── r14 L5 F4: explicit native placements pin for hasEqualAttemptDeadlineTwin
+  // (consumed by mergeReducedForegroundGroups). Strict deadline continuity
+  // (hasOpLessDeadlineContinuity) refuses unequal deadlines and null deadlines,
+  // so every leg below isolates hasEqualAttemptDeadlineTwin directly:
+  //   1) equal-attempt mixed pair within 5s (4s skew) collapses to one card,
+  //   2) equal-attempt mixed pair with a missing deadline collapses via the
+  //      null-deadline arm,
+  //   3) equal-attempt mixed pair beyond 5s (6s skew) refuses to collapse,
+  //   4) unequal attempts with a missing deadline never collapse.
+  {
+    const visibleWaits = items => items.filter(item => (
+      item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly
+    ));
+    const hydrateMixedPair = ({ liveReceipt, persistedReceipt, operationId }) => {
+      const lane = createNativeLane();
+      lane.busy = true;
+      applyNativeChatEvent(lane, 'chat:user_message', { session_id: 's-twin', content: 'twin prompt' }, { language: 'en' });
+      applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: liveReceipt }, { language: 'en' });
+      const localTs = lane.timeline.find(event => event.event === 'user_start').timestamp;
+      hydrateNativeLane(lane, {
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'twin prompt' }] }],
+      }, [
+        { turn_id: 'turn_twin', event: 'user_start', timestamp: localTs + 5 },
+        { turn_id: 'turn_twin', event: 'model_recovery', timestamp: localTs + 10, model_recovery: persistedReceipt },
+      ], { language: 'en', busy: true });
+      return {
+        lane,
+        cards: visibleWaits(lane.items).filter(item => (
+          item.modelRecovery.operation_id === operationId || item.modelRecovery.operation_id == null
+        )),
+      };
+    };
+
+    // 1) Within 5s (4s skew): collapses to one card preserving operation_id.
+    const baseDeadline = Date.now() + 120_000;
+    const within5s = hydrateMixedPair({
+      operationId: 'twin-op-within-5s',
+      liveReceipt: { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: baseDeadline },
+      persistedReceipt: {
+        state: 'waiting', attempt: 2, max_attempts: 20,
+        next_retry_at_ms: baseDeadline + 4_000, operation_id: 'twin-op-within-5s',
+      },
+    });
+    assert.equal(within5s.cards.length, 1,
+      `equal-attempt mixed pair within 5s (4s skew) must collapse to one card, got ${within5s.cards.length}`);
+    assert.equal(within5s.cards[0].modelRecovery.operation_id, 'twin-op-within-5s');
+    assert.equal(within5s.cards[0].modelRecovery.attempt, 2);
+    assert.equal(within5s.cards[0].modelRecovery.next_retry_at_ms, baseDeadline + 4_000);
+
+    // 2) Missing deadline on one side: collapses via the null-deadline arm.
+    const nullDeadline = hydrateMixedPair({
+      operationId: 'twin-op-null-deadline',
+      liveReceipt: { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: baseDeadline },
+      persistedReceipt: {
+        state: 'waiting', attempt: 2, max_attempts: 20,
+        next_retry_at_ms: null, operation_id: 'twin-op-null-deadline',
+      },
+    });
+    assert.equal(nullDeadline.cards.length, 1,
+      `equal-attempt mixed pair with missing deadline must collapse to one card, got ${nullDeadline.cards.length}`);
+    assert.equal(nullDeadline.cards[0].modelRecovery.operation_id, 'twin-op-null-deadline');
+    assert.equal(nullDeadline.cards[0].modelRecovery.attempt, 2);
+    assert.equal(nullDeadline.cards[0].modelRecovery.next_retry_at_ms, baseDeadline);
+
+    // 3) Beyond 5s (6s skew): refuses to collapse, rendering both cards.
+    const beyond5s = hydrateMixedPair({
+      operationId: 'twin-op-beyond-5s',
+      liveReceipt: { state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: baseDeadline },
+      persistedReceipt: {
+        state: 'waiting', attempt: 2, max_attempts: 20,
+        next_retry_at_ms: baseDeadline + 6_000, operation_id: 'twin-op-beyond-5s',
+      },
+    });
+    assert.equal(beyond5s.cards.length, 2,
+      `equal-attempt mixed pair beyond 5s (6s skew) must refuse to collapse, got ${beyond5s.cards.length}`);
+    assert.ok(beyond5s.cards.some(card => card.modelRecovery.operation_id === 'twin-op-beyond-5s'
+      && card.modelRecovery.next_retry_at_ms === baseDeadline + 6_000));
+    assert.ok(beyond5s.cards.some(card => card.modelRecovery.operation_id == null
+      && card.modelRecovery.next_retry_at_ms === baseDeadline));
+
+    // 4) Attempt mismatch guard with missing deadline: unequal attempts must not collapse.
+    const mismatchedAttempt = hydrateMixedPair({
+      operationId: 'twin-op-attempt-mismatch',
+      liveReceipt: { state: 'waiting', attempt: 3, max_attempts: 20, next_retry_at_ms: baseDeadline },
+      persistedReceipt: {
+        state: 'waiting', attempt: 2, max_attempts: 20,
+        next_retry_at_ms: null, operation_id: 'twin-op-attempt-mismatch',
+      },
+    });
+    assert.equal(mismatchedAttempt.cards.length, 2,
+      `unequal attempts with a missing deadline must not collapse via twin arm, got ${mismatchedAttempt.cards.length}`);
+  }
+
   // ── r13 P3: the regressive-wait guard must normalize the OWNING turn id.
   // The classifier String()-compares each row's turn_id (round-8 A16 P3-1
   // fixed the row side), but the chat:transient_error arm passed the raw
