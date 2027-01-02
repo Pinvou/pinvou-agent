@@ -290,9 +290,45 @@ pub(crate) fn stage_remote_attachment_source(
 /// `read` 分页 / `bash` 聚合（底座 `read` 原生支持 offset/limit）。
 pub(crate) const ATTACH_INLINE_MAX_TOKENS: u32 = 8_000;
 const ATTACH_TOTAL_BUDGET_TOKENS: u32 = 16_000;
+
+/// Rough token estimate for prompt text outside `IngestResult::token_estimate`
+/// (warning lines): `chars / 4`. A producer warning can be up to thousands of
+/// chars, so treating it as free lets many warned attachments overflow the
+/// inline budget even though each body looks small.
+fn text_token_estimate(text: &str) -> u32 {
+    (text.chars().count() as u32).div_ceil(4)
+}
+
+/// Effective prompt cost of one attachment: the markdown body estimate plus
+/// its warning (which `push_text_attachment_section` also emits).
+fn attachment_token_budget(a: &crate::features::files::file_ingest::IngestResult) -> u32 {
+    a.token_estimate
+        .saturating_add(a.warning.as_deref().map(text_token_estimate).unwrap_or(0))
+}
 /// 路径模式的开头预览:行数与字符双上限,先到为准。
 const ATTACH_PREVIEW_LINES: usize = 20;
 const ATTACH_PREVIEW_MAX_CHARS: usize = 1_500;
+const READ_ONLY_TOOLS_DIRECTIVE: &str =
+    "当前会话只有只读工具;不要请求 bash、代码执行、write 或 edit。";
+/// The zero-tool turn's equivalent: even `read` is unavailable this turn
+/// (bridge `allowed_tools = Some(vec![])`), so no tool command of any kind
+/// may be suggested — the model can only answer from the message text.
+const NO_TOOLS_DIRECTIVE: &str = "本轮没有任何工具可用;不要请求任何工具调用,直接基于消息内容作答。";
+
+/// The per-turn tool surface the attachment guidance may reference —
+/// bridge.rs `allowed_tools`' three-way table (ADR-0024). `Full` = the
+/// ordinary catalog (read + bash). `ReadOnly` = evaluation policies that
+/// keep the read/file tools but drop write/bash. `NoTools` = zero tools
+/// this turn: the scheduled-task creation-guide turn sends
+/// `restrictTools: true`, which the bridge maps to an empty allowlist, so
+/// such a turn cannot open a staged copy at all and must never be told to
+/// `read`/`bash` anything (round-33 review P2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnToolSurface {
+    Full,
+    ReadOnly,
+    NoTools,
+}
 
 /// 把超限附件的转换产物写进指定的 workspace 相对目录(防重名递增),返回
 /// workspace 相对路径。普通对话的 text 仍直接使用原路径；scheduled 对话会复制
@@ -373,14 +409,33 @@ fn converted_ext(kind: &str) -> &'static str {
     }
 }
 
-/// 取 markdown 开头若干行做预览,返回 (预览, 总行数)。
+/// Take the first few lines of the markdown as a preview and return
+/// (preview, total line count). When a single line exceeds the whole preview
+/// character budget, take a bounded prefix of that line — dropping whole
+/// lines used to leave the converted output of a single extremely long line
+/// with an empty preview: on turns with no tools at all (the scheduled-task
+/// creation-guide turn, `restrictTools: true`) the agent can neither open
+/// the on-disk path nor see any attachment text (round-33 review P2).
 fn attachment_preview(md: &str) -> (String, usize) {
     let total_lines = md.lines().count();
     let mut preview = String::new();
     for (i, line) in md.lines().enumerate() {
-        if i >= ATTACH_PREVIEW_LINES
-            || preview.chars().count() + line.chars().count() > ATTACH_PREVIEW_MAX_CHARS
-        {
+        if i >= ATTACH_PREVIEW_LINES {
+            break;
+        }
+        let remaining = ATTACH_PREVIEW_MAX_CHARS.saturating_sub(preview.chars().count());
+        if remaining == 0 {
+            break;
+        }
+        let line_chars = line.chars().count();
+        if line_chars > remaining {
+            // A single line longer than the whole preview budget (a minified
+            // export, a converted single-line file) still contributes its
+            // bounded prefix so the preview stays non-empty; terminate the
+            // clipped line with `\n` so the closing Markdown fence starts on
+            // its own line while respecting the char cap either way.
+            preview.extend(line.chars().take(remaining));
+            preview.push('\n');
             break;
         }
         preview.push_str(line);
@@ -401,9 +456,13 @@ fn push_large_attachment_section(
     attachment_dir: &str,
     stage_original_text: bool,
     reference_absolute: bool,
-    read_only_tools: bool,
+    tool_surface: TurnToolSurface,
 ) {
-    let read_path = if a.kind == "text" && !stage_original_text {
+    // Only reuse the original on-disk text path when it is already UTF-8 plain
+    // text (no conversion warning). Converted GBK/UTF-16 content is staged as
+    // UTF-8 markdown so complete-content labels and bash/awk guidance point at
+    // bytes that actually match.
+    let read_path = if a.kind == "text" && !stage_original_text && a.warning.is_none() {
         a.path.clone()
     } else {
         match stage_text_in_workspace(
@@ -424,47 +483,90 @@ fn push_large_attachment_section(
         }
     };
     let (preview, total_lines) = attachment_preview(md);
+    // Round-33 review P2: a zero-tool turn cannot open the staged copy, so
+    // when the preview carries nothing usable the section would hand the
+    // model a path it cannot read and zero attachment text. That shape is
+    // not actionable — refuse the attachment with concrete next steps
+    // instead (the staged copy stays on disk for later tool-enabled turns).
+    if tool_surface == TurnToolSurface::NoTools && preview.trim().is_empty() {
+        out.push_str(&format!(
+            "⚠️ 此文件约 ~{} tokens,超过单附件可内嵌上限(约 {} tokens),完整内容**没有**嵌入本消息;\
+             且**本轮没有任何工具**,无法读取落盘副本,开头预览也没有可用内容。\
+             请告知用户:该附件本轮无法读取,请拆分文件后重新上传,或直接把需要的开头内容粘贴在消息里。\
+             不要凭空臆测文件内容。\n",
+            a.token_estimate, ATTACH_INLINE_MAX_TOKENS
+        ));
+        return;
+    }
     // 抽取出过问题的超限附件（复审 P2，与 inline 臂的 round-25 review P2
     // 同源）：落盘产物只是抽取诊断/残留片段。若仍宣称「完整内容已是纯文本」
     // 并给出统计/聚合引导，模型会把诊断文本当全量数据作答。此处明确该路径
     // 不是完整内容，并撤下数据集分析引导；抽取警告随后仍按原样附在段尾。
-    let extraction_degraded = a.warning.is_some();
+    let extraction_degraded = a.extraction_incomplete;
     let staged_note = if extraction_degraded {
-        format!(
-            "**注意:该文件抽取出现问题,路径 `{}` 落盘的只是抽取诊断/残留内容(共 {} 行),\
-             不是文件完整内容,不得当作数据集使用;完整内容请用 `read` 或 `file_search` \
-             重新读取原文件。**",
-            read_path, total_lines
-        )
+        if tool_surface == TurnToolSurface::NoTools {
+            format!(
+                "**注意:该文件抽取出现问题,路径 `{}` 落盘的只是抽取诊断/残留内容(共 {} 行),\
+                 不是文件完整内容,不得当作数据集使用。**",
+                read_path, total_lines
+            )
+        } else {
+            format!(
+                "**注意:该文件抽取出现问题,路径 `{}` 落盘的只是抽取诊断/残留内容(共 {} 行),\
+                 不是文件完整内容,不得当作数据集使用;完整内容请用 `read` 或 `file_search` \
+                 重新读取原文件。**",
+                read_path, total_lines
+            )
+        }
     } else {
         format!(
             "完整内容已是纯文本,共 {} 行,路径: `{}`",
             total_lines, read_path
         )
     };
+    let preview_label = if tool_surface == TurnToolSurface::NoTools {
+        "本轮没有任何工具,无法读取落盘副本,下面的开头预览是本轮唯一可见的内容,\
+         **绝不能**只凭预览回答涉及全文/全表的问题。"
+    } else {
+        "你只看到下面的开头预览,**绝不能**只凭预览回答涉及全文/全表的问题。"
+    };
     out.push_str(&format!(
-        "⚠️ 此文件约 ~{} tokens,过大,完整内容**没有**嵌入本消息。你只看到下面的开头预览,\
-         **绝不能**只凭预览回答涉及全文/全表的问题。\n\
+        "⚠️ 此文件约 ~{} tokens,过大,完整内容**没有**嵌入本消息。{}\n\
          {}\n\
-         预览(仅开头几行):\n```\n{}```\n\
+         预览(仅开头部分):\n```\n{}```\n\
          需要完整内容时:\n",
-        a.token_estimate, staged_note, preview
+        a.token_estimate, preview_label, staged_note, preview
     ));
     if extraction_degraded {
-        // 退化附件不提供「把落盘产物当数据集分析」的引导；只保留工具形态约束。
-        if read_only_tools {
-            out.push_str("- 当前会话只有只读工具;不要请求 bash、代码执行、write 或 edit\n");
+        // Degraded attachments get paged read syntax for the staged fragment
+        // plus the tool constraints, never dataset-aggregation guidance.
+        if tool_surface == TurnToolSurface::NoTools {
+            out.push_str("- 不要把上述落盘诊断当作数据集统计或聚合\n- ");
+            out.push_str(NO_TOOLS_DIRECTIVE);
+            out.push('\n');
         } else {
-            out.push_str(
-                "- 如需保存修改版本,用 `write` 以相对路径写到当前工作区(即每轮元信息的 \
-                 `Current workspace` 目录);不要把上述落盘诊断当作数据集统计或聚合\n",
-            );
+            out.push_str("- 通读/定位已落盘片段:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n");
+            if tool_surface == TurnToolSurface::ReadOnly {
+                out.push_str("- ");
+                out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
+                out.push('\n');
+            } else {
+                out.push_str("- 不要把上述落盘诊断当作数据集统计或聚合\n");
+            }
         }
-    } else if read_only_tools {
+    } else if tool_surface == TurnToolSurface::ReadOnly {
+        out.push_str("- 通读/定位:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n- ");
+        out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
+        out.push('\n');
+    } else if tool_surface == TurnToolSurface::NoTools {
+        // Zero-tool turn: no read/bash/file_search command may be suggested —
+        // the model cannot call anything this turn (round-33 review P2).
         out.push_str(
-            "- 通读/定位:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n\
-             - 当前会话只有只读工具;不要请求 bash、代码执行、write 或 edit\n",
+            "- 本轮无法读取上述落盘副本;如需完整内容,告知用户本轮读不了该附件,\
+             请其拆分文件后重新上传,或把需要的片段直接粘贴在消息里,不要臆测其余内容\n- ",
         );
+        out.push_str(NO_TOOLS_DIRECTIVE);
+        out.push('\n');
     } else {
         out.push_str(
             "- 统计/筛选/聚合(尤其表格数据):优先用 `bash(command=...)` 写 awk 或 python,按工具声明的实际 shell 使用可用的解释器或原生命令,一次算出结果,不要逐页通读\n\
@@ -492,7 +594,7 @@ fn staged_reference(
 /// image-input path (`prepare_native_user_message_in_dir`): header (name/kind/bytes/token)
 /// + original path, token-budget routing (small → full-content fenced block, large → staged + preview + tool guidance,
 /// see `push_large_attachment_section`), and the conversion-failure warning branch. Both call paths produce
-/// byte-for-byte identical output; `read_only_tools` / `reference_absolute` only switch guidance wording and staged-reference form.
+/// byte-for-byte identical output; `tool_surface` / `reference_absolute` only switch guidance wording and staged-reference form.
 /// `inline_spent` accumulates the inlined token budget across attachments.
 fn push_text_attachment_section(
     out: &mut String,
@@ -500,30 +602,57 @@ fn push_text_attachment_section(
     workspace: &std::path::Path,
     attachment_dir: &str,
     reference_absolute: bool,
-    read_only_tools: bool,
+    tool_surface: TurnToolSurface,
     inline_spent: &mut u32,
 ) {
     push_attachment_header(out, a);
     if let Some(md) = &a.markdown {
-        let fits = a.token_estimate <= ATTACH_INLINE_MAX_TOKENS
-            && inline_spent.saturating_add(a.token_estimate) <= ATTACH_TOTAL_BUDGET_TOKENS;
+        let budgeted_tokens = attachment_token_budget(a);
+        let fits = budgeted_tokens <= ATTACH_INLINE_MAX_TOKENS
+            && inline_spent.saturating_add(budgeted_tokens) <= ATTACH_TOTAL_BUDGET_TOKENS;
         if fits {
-            *inline_spent = inline_spent.saturating_add(a.token_estimate);
-            if let Some(warning) = &a.warning {
-                // markdown+warning 并存 = 抽取只剩诊断注记/部分内容（例如电子
-                // 表格全部工作表的值读取失败、CSV 回退也失败后留下的注记）：
-                // 代码块**不是文件完整内容**，不得宣称「无需再读」，且抽取警
-                // 告必须保留——否则短诊断会被贴上完整内容标签、警告被吞掉
-                // （round-25 review P2）。
-                out.push_str(&format!(
-                    "**注意:以下代码块不是该文件的完整内容(抽取出现问题),仅供参考;\
-                     完整内容请用 `read` 或 `file_search` 重新读取。**\n⚠️ {warning}\n"
-                ));
-            } else if read_only_tools {
+            *inline_spent = inline_spent.saturating_add(budgeted_tokens);
+            if a.extraction_incomplete {
+                // Degraded extraction (partial content / diagnostics only): the
+                // code block is not the full content and must not claim
+                // "no need to re-read", and the extraction warning must be
+                // kept — otherwise a short diagnostic gets the full-content
+                // label while the warning is swallowed (round-25 review P2).
+                // The tool-surface constraint must also hold on the degraded
+                // branch: a zero-tool turn cannot re-read the original, so
+                // its note must not command `read`/`file_search`.
+                if tool_surface == TurnToolSurface::NoTools {
+                    out.push_str(
+                        "**注意:以下代码块不是该文件的完整内容(抽取出现问题),仅供参考;\
+                         不得当作完整数据使用。**\n",
+                    );
+                    out.push_str(NO_TOOLS_DIRECTIVE);
+                    out.push('\n');
+                } else {
+                    out.push_str(
+                        "**注意:以下代码块不是该文件的完整内容(抽取出现问题),仅供参考;\
+                         完整内容请用 `read` 或 `file_search` 重新读取。**\n",
+                    );
+                    if tool_surface == TurnToolSurface::ReadOnly {
+                        out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
+                        out.push('\n');
+                    }
+                }
+                if let Some(warning) = &a.warning {
+                    out.push_str(&format!("⚠️ {warning}\n"));
+                }
+            } else if tool_surface == TurnToolSurface::ReadOnly {
                 out.push_str(
-                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\
-                     当前会话只有只读工具;不要请求 write、edit、bash 或代码执行动作。\n",
+                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\n",
                 );
+                out.push_str(READ_ONLY_TOOLS_DIRECTIVE);
+                out.push('\n');
+            } else if tool_surface == TurnToolSurface::NoTools {
+                out.push_str(
+                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\n",
+                );
+                out.push_str(NO_TOOLS_DIRECTIVE);
+                out.push('\n');
             } else {
                 out.push_str(
                     "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\
@@ -537,6 +666,13 @@ fn push_text_attachment_section(
                 out.push('\n');
             }
             out.push_str("```\n");
+            if !a.extraction_incomplete {
+                if let Some(warning) = &a.warning {
+                    // Informational warnings (encoding conversion, OCR tolerance)
+                    // do not make the content incomplete, but must still surface.
+                    out.push_str(&format!("⚠️ {warning}\n"));
+                }
+            }
         } else {
             push_large_attachment_section(
                 out,
@@ -546,7 +682,7 @@ fn push_text_attachment_section(
                 attachment_dir,
                 attachment_dir != "attachments",
                 reference_absolute,
-                read_only_tools,
+                tool_surface,
             );
             // 路径/预览模式同样保留抽取警告——预览只是片段,警告说明抽取本身
             // 出过问题（round-25 review P2 同源）。
@@ -580,6 +716,11 @@ fn push_attachment_header(out: &mut String, a: &crate::features::files::file_ing
 /// 图片拷进 workspace 后引导 LLM 调 image_analyze 读图(Qwen3.6 有视觉能力);
 /// 文本类附件按 token 预算分流:小→全量内联,大→落盘+路径+预览(见常量注释)。
 /// `reference_absolute` 见 `staged_reference`；普通对话与 scheduled 传 false。
+/// Turns with `restrict_tools=true` (the scheduled-task creation-guide turn;
+/// bridge.js sends `restrictTools: true`, so the engine's tool table is empty
+/// for the turn) take `TurnToolSurface::NoTools`: the on-disk section must
+/// not suggest `read`/`bash`, and an unavailable preview gets an actionable
+/// size refusal.
 /// `image_tools_allowed=false`(如 GAIA offline 策略禁 `image_analyze`)时,图片段
 /// 改为如实告知无法读图,不得引导模型调用不存在的工具。
 fn build_message_with_attachments_in_dir_with_access(
@@ -588,7 +729,7 @@ fn build_message_with_attachments_in_dir_with_access(
     workspace: &std::path::Path,
     attachment_dir: &str,
     reference_absolute: bool,
-    read_only_tools: bool,
+    tool_surface: TurnToolSurface,
     image_tools_allowed: bool,
 ) -> String {
     if attachments.is_empty() {
@@ -653,7 +794,7 @@ fn build_message_with_attachments_in_dir_with_access(
                 workspace,
                 attachment_dir,
                 reference_absolute,
-                read_only_tools,
+                tool_surface,
                 &mut inline_spent,
             );
         }
@@ -662,12 +803,21 @@ fn build_message_with_attachments_in_dir_with_access(
     out
 }
 
+/// Attachment entry for normal chat/scheduled/agentic turns.
+/// `restrict_tools=true` (the scheduled-task creation-guide turn: bridge.js
+/// carries `restrictTools: true` and the bridge clears the turn's tool
+/// table) takes the zero-tool surface: the on-disk section no longer
+/// suggests `read`/`bash`, an empty preview yields an actionable size
+/// refusal (round-33 review P2), and the image section discloses that
+/// `image_analyze` is unavailable this turn instead of commanding a call
+/// the zero-tool turn cannot make (round-39 review P2).
 pub(crate) fn build_message_with_attachments_in_dir(
     text: String,
     attachments: Vec<crate::features::files::file_ingest::IngestResult>,
     workspace: &std::path::Path,
     attachment_dir: &str,
     reference_absolute: bool,
+    restrict_tools: bool,
 ) -> String {
     build_message_with_attachments_in_dir_with_access(
         text,
@@ -675,8 +825,16 @@ pub(crate) fn build_message_with_attachments_in_dir(
         workspace,
         attachment_dir,
         reference_absolute,
-        false,
-        true,
+        if restrict_tools {
+            TurnToolSurface::NoTools
+        } else {
+            TurnToolSurface::Full
+        },
+        // The image-tool guidance must carry the ACTUAL turn capability:
+        // a zero-tool turn cannot call `image_analyze` any more than
+        // `read`/`bash`, so it gets the unavailability disclosure instead
+        // of the mandatory-call hard rule (round-39 review P2).
+        !restrict_tools,
     )
 }
 
@@ -689,7 +847,19 @@ pub(crate) fn build_message_with_attachments(
     attachments: Vec<crate::features::files::file_ingest::IngestResult>,
     workspace: &std::path::Path,
 ) -> String {
-    build_message_with_attachments_in_dir(text, attachments, workspace, "attachments", false)
+    build_message_with_attachments_in_dir(text, attachments, workspace, "attachments", false, false)
+}
+
+/// Test entry for zero-tool turns (the scheduled-task creation-guide turn):
+/// built through the same construction path as the production
+/// `restrictTools: true` channel.
+#[cfg(test)]
+pub(crate) fn build_tool_free_message_with_attachments(
+    text: String,
+    attachments: Vec<crate::features::files::file_ingest::IngestResult>,
+    workspace: &std::path::Path,
+) -> String {
+    build_message_with_attachments_in_dir(text, attachments, workspace, "attachments", false, true)
 }
 
 /// Restricted evaluation entry point. Attachment evidence is identical to the
@@ -710,7 +880,7 @@ pub(crate) fn build_read_only_message_with_attachments(
         workspace,
         "attachments",
         false,
-        true,
+        TurnToolSurface::ReadOnly,
         image_tools_allowed,
     )
 }
@@ -725,6 +895,12 @@ pub(crate) fn build_read_only_message_with_attachments(
 /// `ContentBlock::ImageUrl`(data URL),并按 route 能力在请求前剥离。
 /// **不注入**"看不到图"硬规则、不引导 image_analyze;非图片附件沿用现有
 /// token 预算分流文本段(与 build_message_with_attachments_in_dir 同规则)。
+/// `restrict_tools` mirrors `build_message_with_attachments_in_dir`: when
+/// true (the scheduled-task creation-guide turn, bridge.js sends
+/// `restrictTools: true`) the non-image attachment sections are built for
+/// the zero-tool surface — capability-honest guidance for oversized
+/// attachments instead of `read`/`bash` commands this turn cannot call
+/// (round-39 review P2).
 /// 标记使用暂存后的绝对路径(引擎以主进程 cwd 读文件,相对路径不可靠),
 /// 不带用户原始路径(设计 §10.1)。任一图片暂存失败即 Err——不静默降级
 /// 为纯文本(设计 §10.2)。
@@ -733,7 +909,13 @@ pub(crate) fn prepare_native_user_message_in_dir(
     attachments: Vec<crate::features::files::file_ingest::IngestResult>,
     workspace: &std::path::Path,
     attachment_dir: &str,
+    restrict_tools: bool,
 ) -> Result<String, String> {
+    let tool_surface = if restrict_tools {
+        TurnToolSurface::NoTools
+    } else {
+        TurnToolSurface::Full
+    };
     let mut inline_spent: u32 = 0;
     let mut segment = String::new();
     if !text.trim().is_empty() {
@@ -772,7 +954,7 @@ pub(crate) fn prepare_native_user_message_in_dir(
             attachment_dir,
             // In the native branch, images/files are staged to the execution root; the staging root matches the engine cwd, with relative references.
             false,
-            false,
+            tool_surface,
             &mut inline_spent,
         );
     }
@@ -784,7 +966,10 @@ pub(crate) fn prepare_native_user_message_in_dir(
 
 #[cfg(test)]
 mod read_only_prompt_tests {
-    use super::{build_message_with_attachments, build_read_only_message_with_attachments};
+    use super::{
+        build_message_with_attachments, build_read_only_message_with_attachments,
+        build_tool_free_message_with_attachments,
+    };
     use crate::features::files::file_ingest::IngestResult;
 
     fn attachment(markdown: String, token_estimate: u32) -> IngestResult {
@@ -796,6 +981,7 @@ mod read_only_prompt_tests {
             token_estimate,
             byte_size: 128,
             warning: None,
+            extraction_incomplete: false,
         }
     }
 
@@ -839,6 +1025,7 @@ mod read_only_prompt_tests {
         let workspace = tempfile::tempdir().unwrap();
         let mut degraded = attachment("抽取诊断:所有工作表的值读取失败\n".repeat(200), 50_000);
         degraded.warning = Some("spreadsheet extraction failed; only diagnostics retained".into());
+        degraded.extraction_incomplete = true;
         let read_only = build_read_only_message_with_attachments(
             "inspect".into(),
             vec![degraded.clone()],
@@ -857,6 +1044,12 @@ mod read_only_prompt_tests {
         assert!(with_tools.contains("不是文件完整内容"));
         assert!(with_tools.contains("不得当作数据集使用"));
         assert!(!with_tools.contains("bash(command="));
+        assert!(
+            !with_tools.contains("write"),
+            "degraded large attachment must not suggest the write tool:\n{with_tools}"
+        );
+        assert!(read_only.contains("read(path=..., offset=..., limit=...)"));
+        assert!(with_tools.contains("read(path=..., offset=..., limit=...)"));
 
         // 健康超限附件不受影响：落盘路径仍是完整内容标签 + 数据集分析引导。
         let healthy = build_read_only_message_with_attachments(
@@ -867,6 +1060,437 @@ mod read_only_prompt_tests {
         );
         assert!(healthy.contains("完整内容已是纯文本"));
         assert!(healthy.contains("read(path=..., offset=..., limit=...)"));
+    }
+
+    #[test]
+    fn benign_warning_keeps_complete_content_copy_and_read_only_directive() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut benign = attachment("A | B\n1 | 2".into(), 10);
+        benign.warning = Some("检测到 UTF-16 LE 编码,已转换为 UTF-8".into());
+        let read_only = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![benign],
+            workspace.path(),
+            true,
+        );
+        assert!(read_only.contains("以下代码块是文件完整内容"));
+        assert!(!read_only.contains("不是该文件的完整内容"));
+        assert!(read_only.contains("当前会话只有只读工具"));
+        assert!(read_only.contains("重新读取。**\n当前会话只有只读工具"));
+        assert!(read_only.contains("UTF-16"));
+        let fence_end = read_only.rfind("```").expect("closing fence present");
+        let warning_pos = read_only.find("UTF-16").expect("warning present");
+        assert!(
+            warning_pos > fence_end,
+            "良性警告必须在代码块闭合围栏之后:\n{read_only}"
+        );
+
+        let with_tools = build_message_with_attachments(
+            "inspect".into(),
+            vec![benign_with_warning()],
+            workspace.path(),
+        );
+        let with_tools_fence_end = with_tools.rfind("```").expect("closing fence present");
+        let with_tools_warning_pos = with_tools.find("UTF-16").expect("warning present");
+        assert!(with_tools.contains("以下代码块是文件完整内容"));
+        assert!(with_tools_warning_pos > with_tools_fence_end);
+    }
+
+    fn benign_with_warning() -> IngestResult {
+        let mut benign = attachment("A | B\n1 | 2".into(), 10);
+        benign.warning = Some("检测到 UTF-16 LE 编码,已转换为 UTF-8".into());
+        benign
+    }
+
+    /// The round-33 review P2 file: a 12,800-char single ASCII line saved as
+    /// UTF-16LE with BOM. `estimate_tokens` (chars / 1.6) puts the body at
+    /// exactly 8,000 tokens and the 27-char conversion warning adds 7
+    /// (`chars / 4`), so `attachment_token_budget` moves the attachment from
+    /// 8,000 to 8,007 — over `ATTACH_INLINE_MAX_TOKENS` — and the single
+    /// line exceeds the whole preview budget.
+    fn oversized_single_line_with_utf16_warning() -> IngestResult {
+        let mut a = attachment("x".repeat(12_800), 8_000);
+        a.kind = "text".into();
+        a.basename = "big_utf16.txt".into();
+        a.path = "/original/big_utf16.txt".into();
+        a.byte_size = 25_602;
+        a.warning = Some("检测到 UTF-16 LE 编码,已转换为 UTF-8".into());
+        a
+    }
+
+    #[test]
+    fn preview_budget_takes_a_bounded_prefix_of_an_oversized_first_line() {
+        // The old loop dropped the first line whole when it exceeded the
+        // char cap, so a single-line file previewed as nothing at all.
+        let line = "x".repeat(12_800);
+        let (preview, total_lines) = super::attachment_preview(&line);
+        assert_eq!(total_lines, 1);
+        assert!(!preview.trim().is_empty(), "the preview must not be empty");
+        let preview_chars = preview.trim_end_matches('\n').chars().count();
+        assert!(
+            preview_chars <= super::ATTACH_PREVIEW_MAX_CHARS,
+            "the prefix must respect the char cap: {preview_chars}"
+        );
+        assert!(
+            preview.starts_with("xxxx"),
+            "the prefix must carry the line's opening content: {}",
+            preview.chars().take(10).collect::<String>()
+        );
+        assert!(
+            preview.ends_with('\n'),
+            "a clipped single-line preview must end with a newline before the closing fence: {preview:?}"
+        );
+
+        // Multi-line previews keep line granularity for lines that fit whole;
+        // a later line that would overflow the cap contributes only the
+        // remaining prefix (bounded either way) and terminates with a newline.
+        let multi = format!(
+            "{}\n{}\n{}",
+            "a".repeat(1_000),
+            "b".repeat(1_000),
+            "c".repeat(2_000)
+        );
+        let (preview, total_lines) = super::attachment_preview(&multi);
+        assert_eq!(total_lines, 3);
+        assert!(
+            preview.ends_with('\n'),
+            "a clipped multi-line preview must end with a newline before the closing fence: {preview:?}"
+        );
+        let kept: Vec<&str> = preview.lines().collect();
+        assert_eq!(
+            kept,
+            vec!["a".repeat(1_000).as_str(), "b".repeat(499).as_str()],
+            "the second line takes only the remaining char budget"
+        );
+    }
+
+    #[test]
+    fn tool_free_turn_large_attachment_previews_prefix_without_tool_commands() {
+        // Round-33 review P2: the scheduled-task creation-guide turn sends
+        // `restrictTools: true` (bridge.js) → the engine's tool table is
+        // empty for that turn. The large-attachment section used to give
+        // the turn an EMPTY preview (single 12,800-char line over the whole
+        // preview budget) plus a staged path it cannot open and `read`/
+        // `bash` commands it cannot call — zero attachment text. The turn
+        // must receive a bounded preview and capability-honest guidance.
+        let workspace = tempfile::tempdir().unwrap();
+        let prompt = build_tool_free_message_with_attachments(
+            "创建定时任务".into(),
+            vec![oversized_single_line_with_utf16_warning()],
+            workspace.path(),
+        );
+
+        // The warning pushed the budget to 8,007: the large section ran.
+        assert!(prompt.contains("此文件约 ~8000 tokens"), "{prompt}");
+        assert!(prompt.contains("完整内容**没有**嵌入本消息"), "{prompt}");
+        // The preview carries the line's opening content now, terminated by a
+        // newline so the closing Markdown fence sits on its own line.
+        let preview_start = prompt
+            .find("预览(仅开头部分):\n```\n")
+            .expect("preview block present")
+            + "预览(仅开头部分):\n```\n".len();
+        let preview_end = prompt[preview_start..]
+            .find("```")
+            .expect("preview closing fence");
+        let preview = &prompt[preview_start..preview_start + preview_end];
+        assert!(
+            !preview.trim().is_empty(),
+            "the tool-free turn must receive attachment text: {prompt}"
+        );
+        assert!(
+            preview.ends_with('\n'),
+            "clipped preview line must be terminated before the closing fence: {preview:?}"
+        );
+        assert!(
+            prompt[preview_start..].contains("\n```\n"),
+            "closing Markdown fence must sit on its own line:\n{prompt}"
+        );
+        assert!(
+            preview.trim_end_matches('\n').chars().all(|c| c == 'x'),
+            "{preview}"
+        );
+        assert!(
+            preview.trim_end_matches('\n').chars().count() <= 1_500,
+            "the preview prefix respects the char cap: {}",
+            preview.trim_end_matches('\n').chars().count()
+        );
+        // No tool command may be suggested to a zero-tool turn.
+        assert!(
+            !prompt.contains("read(path="),
+            "a tool-free turn cannot call read:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("bash(command="),
+            "a tool-free turn cannot call bash:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("file_search"),
+            "a tool-free turn cannot call file_search:\n{prompt}"
+        );
+        assert!(prompt.contains("本轮没有任何工具"), "{prompt}");
+        assert!(prompt.contains("无法读取落盘副本"), "{prompt}");
+        assert!(prompt.contains("拆分文件后重新上传"), "{prompt}");
+        // The staged copy is still written for later tool-enabled turns.
+        let staged = std::fs::read_dir(workspace.path().join("attachments"))
+            .expect("staged directory exists")
+            .count();
+        assert_eq!(staged, 1, "the UTF-8 staged copy stays available: {prompt}");
+    }
+
+    #[test]
+    fn tool_free_turn_empty_preview_gets_actionable_size_refusal() {
+        // When nothing usable reaches the turn (no preview text, staged path
+        // unreadable for a zero-tool turn), the section must refuse the
+        // attachment with concrete next steps instead of pretending the path
+        // or an empty preview helps.
+        let workspace = tempfile::tempdir().unwrap();
+        let mut a = attachment(String::new(), 9_000);
+        a.kind = "text".into();
+        a.basename = "empty_body.txt".into();
+        a.path = "/original/empty_body.txt".into();
+        let prompt = build_tool_free_message_with_attachments(
+            "创建定时任务".into(),
+            vec![a],
+            workspace.path(),
+        );
+        assert!(prompt.contains("无法读取落盘副本"), "{prompt}");
+        assert!(prompt.contains("拆分文件后重新上传"), "{prompt}");
+        assert!(prompt.contains("不要凭空臆测文件内容"), "{prompt}");
+        assert!(
+            !prompt.contains("read(path="),
+            "a tool-free turn cannot call read:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("完整内容已是纯文本"),
+            "an unreadable attachment must not claim full-content delivery:\n{prompt}"
+        );
+    }
+
+    #[test]
+    fn tool_free_turn_small_attachment_still_inlines_with_no_tool_directive() {
+        // Inline content needs no tools; the zero-tool turn keeps the
+        // full-content block, and the appended directive must reflect the
+        // actual (empty) tool surface, not the read-only wording.
+        let workspace = tempfile::tempdir().unwrap();
+        let prompt = build_tool_free_message_with_attachments(
+            "创建定时任务".into(),
+            vec![attachment("A | B\n1 | 2".into(), 10)],
+            workspace.path(),
+        );
+        assert!(prompt.contains("以下代码块是文件完整内容"), "{prompt}");
+        assert!(prompt.contains("本轮没有任何工具可用"), "{prompt}");
+        assert!(
+            !prompt.contains("当前会话只有只读工具"),
+            "the read-only directive misstates a zero-tool turn:\n{prompt}"
+        );
+        assert!(!prompt.contains("bash(command="), "{prompt}");
+    }
+
+    #[test]
+    fn large_benign_warning_uses_complete_path_guidance_in_both_tool_modes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut benign = attachment("row\n".repeat(20_000), 50_000);
+        benign.warning = Some("检测到 UTF-16 LE 编码,已转换为 UTF-8".into());
+        benign.extraction_incomplete = false;
+
+        let read_only = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![benign.clone()],
+            workspace.path(),
+            true,
+        );
+        assert!(read_only.contains("完整内容已是纯文本"), "{read_only}");
+        assert!(!read_only.contains("不是文件完整内容"), "{read_only}");
+        assert!(!read_only.contains("抽取出现问题"), "{read_only}");
+        assert!(read_only.contains("当前会话只有只读工具"), "{read_only}");
+        assert!(!read_only.contains("bash(command="), "{read_only}");
+        let read_only_staged = read_only.find("完整内容已是纯文本").unwrap();
+        let read_only_warning = read_only.rfind("UTF-16").expect("warning present");
+        assert!(read_only_warning > read_only_staged);
+
+        let mut benign_text = benign.clone();
+        benign_text.kind = "text".into();
+        benign_text.basename = "big_gbk.txt".into();
+        benign_text.path = "/original/big_gbk.txt".into();
+        let read_only_text = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![benign_text.clone()],
+            workspace.path(),
+            true,
+        );
+        let check_staged_utf8 = |note_line: &str| {
+            let rel = note_line
+                .split('`')
+                .nth(1)
+                .expect("staged note carries backticked path");
+            assert!(
+                rel.starts_with("attachments/big_gbk") && rel.ends_with(".txt"),
+                "{rel}"
+            );
+            assert!(!rel.contains("original"), "{rel}");
+            let bytes =
+                std::fs::read(workspace.path().join(rel)).expect("staged UTF-8 file exists");
+            assert_eq!(std::str::from_utf8(&bytes).unwrap(), "row\n".repeat(20_000));
+        };
+        let note_line = read_only_text
+            .lines()
+            .find(|line| line.contains("完整内容已是纯文本"))
+            .expect("benign text keeps clean large-path note");
+        check_staged_utf8(note_line);
+        let with_tools_text =
+            build_message_with_attachments("inspect".into(), vec![benign_text], workspace.path());
+        let note_line_tools = with_tools_text
+            .lines()
+            .find(|line| line.contains("完整内容已是纯文本"))
+            .expect("tools mode keeps clean large-path note");
+        check_staged_utf8(note_line_tools);
+        assert!(
+            with_tools_text.contains("awk 或 python"),
+            "{with_tools_text}"
+        );
+
+        let with_tools =
+            build_message_with_attachments("inspect".into(), vec![benign], workspace.path());
+        assert!(with_tools.contains("完整内容已是纯文本"), "{with_tools}");
+        assert!(!with_tools.contains("不是文件完整内容"), "{with_tools}");
+        assert!(!with_tools.contains("抽取出现问题"), "{with_tools}");
+        assert!(with_tools.contains("bash(command="), "{with_tools}");
+        assert!(with_tools.contains("read(path=..., offset=..., limit=...)"));
+        assert!(!with_tools.contains("当前会话只有只读工具"), "{with_tools}");
+        let with_tools_staged = with_tools.find("完整内容已是纯文本").unwrap();
+        let with_tools_warning = with_tools.rfind("UTF-16").expect("warning present");
+        assert!(with_tools_warning > with_tools_staged);
+    }
+
+    #[test]
+    fn incomplete_without_warning_keeps_degraded_copy_and_read_only_rules() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut degraded = attachment("partial diagnostics".into(), 10);
+        degraded.extraction_incomplete = true;
+        degraded.warning = None;
+
+        let inline_read_only = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![degraded.clone()],
+            workspace.path(),
+            true,
+        );
+        assert!(inline_read_only.contains("不是该文件的完整内容"));
+        assert!(inline_read_only.contains("当前会话只有只读工具"));
+        assert!(!inline_read_only.contains("⚠️"), "{inline_read_only}");
+        assert!(
+            !inline_read_only.contains("不需要再调"),
+            "{inline_read_only}"
+        );
+        assert!(!inline_read_only.contains("write` 以相对路径"));
+
+        let inline_with_tools = build_message_with_attachments(
+            "inspect".into(),
+            vec![degraded.clone()],
+            workspace.path(),
+        );
+        assert!(inline_with_tools.contains("不是该文件的完整内容"));
+        assert!(!inline_with_tools.contains("⚠️"));
+        assert!(!inline_with_tools.contains("当前会话只有只读工具"));
+
+        let mut large_text = attachment("line\n".repeat(20_000), 50_000);
+        large_text.kind = "text".into();
+        large_text.basename = "big.txt".into();
+        large_text.path = workspace
+            .path()
+            .join("big.txt")
+            .to_string_lossy()
+            .into_owned();
+        large_text.extraction_incomplete = true;
+        large_text.warning = None;
+
+        let large_read_only = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![large_text.clone()],
+            workspace.path(),
+            true,
+        );
+        assert!(
+            large_read_only.contains("不是文件完整内容"),
+            "{large_read_only}"
+        );
+        assert!(!large_read_only.contains("完整内容已是纯文本"));
+        assert!(large_read_only.contains("当前会话只有只读工具"));
+        // The only ⚠️ is the over-limit section's inherent not-embedded note;
+        // no extra extraction warning can be attached.
+        assert_eq!(large_read_only.matches("⚠️").count(), 1);
+
+        let large_with_tools =
+            build_message_with_attachments("inspect".into(), vec![large_text], workspace.path());
+        assert!(large_with_tools.contains("不是文件完整内容"));
+        assert!(!large_with_tools.contains("当前会话只有只读工具"));
+        assert_eq!(large_with_tools.matches("⚠️").count(), 1);
+    }
+
+    #[test]
+    fn degraded_inline_attachment_keeps_read_only_directive() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut degraded = attachment("diagnostics".into(), 10);
+        degraded.warning = Some("部分工作表的值读取失败".into());
+        degraded.extraction_incomplete = true;
+        let prompt = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![degraded],
+            workspace.path(),
+            true,
+        );
+        assert!(prompt.contains("不是该文件的完整内容"));
+        assert!(prompt.contains("当前会话只有只读工具"));
+        assert!(!prompt.contains("write` 以相对路径"));
+        assert!(prompt.contains("部分工作表的值读取失败"), "{prompt}");
+        assert_eq!(prompt.matches("⚠️").count(), 1, "{prompt}");
+    }
+
+    #[test]
+    fn warning_tokens_count_toward_attachment_budgets() {
+        let workspace = tempfile::tempdir().unwrap();
+        let warned = |basename: &str| {
+            let mut a = attachment("row\nrow\n".into(), 5_000);
+            a.basename = basename.into();
+            a.warning = Some("w".repeat(2_800)); // 700 tokens at chars / 4
+            a
+        };
+        // Without warning accounting 3 * 5,000 = 15,000 fits the 16,000 total;
+        // with the warning cost (5,700 each) the third becomes a large one.
+        let prompt = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![warned("a.xlsx"), warned("b.xlsx"), warned("c.xlsx")],
+            workspace.path(),
+            true,
+        );
+        assert_eq!(
+            prompt.matches("以下代码块是文件完整内容").count(),
+            2,
+            "{prompt}"
+        );
+        assert!(prompt.contains("过大"), "{prompt}");
+        assert!(prompt.contains("attachments/c.csv"), "{prompt}");
+
+        // A body under the per-file cap becomes a large attachment once its
+        // warning cost pushes the effective total over ATTACH_INLINE_MAX_TOKENS.
+        let mut per_file = attachment("x".into(), 7_900);
+        per_file.warning = Some("w".repeat(1_000)); // 250 tokens
+        let large = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![per_file],
+            workspace.path(),
+            true,
+        );
+        assert!(large.contains("过大"), "{large}");
+        assert!(!large.contains("以下代码块是文件完整内容"), "{large}");
+
+        let clean = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![attachment("x".into(), 7_900)],
+            workspace.path(),
+            true,
+        );
+        assert!(clean.contains("以下代码块是文件完整内容"), "{clean}");
     }
 
     #[test]
@@ -883,6 +1507,7 @@ mod read_only_prompt_tests {
             token_estimate: 0,
             byte_size: 64,
             warning: None,
+            extraction_incomplete: false,
         };
         let without_tools = build_read_only_message_with_attachments(
             "inspect".into(),
@@ -903,6 +1528,63 @@ mod read_only_prompt_tests {
         );
         assert!(with_tools.contains("**必须先**调用"));
         assert!(with_tools.contains("image_analyze(image_path="));
+    }
+
+    #[test]
+    fn tool_free_turn_mixed_image_and_text_disclose_unavailable_tools() {
+        // Round-39 review P2: the fallback image path enabled the
+        // image-tool hard rule unconditionally, so a zero-tool turn
+        // (scheduled-task creation guide, `restrictTools: true`) with a
+        // PNG + text mix was told to call `image_analyze` — a tool the
+        // bridge's empty allowlist does not offer this turn. The image
+        // guidance must carry the actual turn capability: disclose the
+        // unavailability instead of commanding the call, while the text
+        // section keeps its zero-tool wording.
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join("attachments")).unwrap();
+        let staged = workspace.path().join("attachments/photo.png");
+        std::fs::write(&staged, b"png").unwrap();
+        let img = IngestResult {
+            kind: "image".into(),
+            basename: "photo.png".into(),
+            path: staged.to_string_lossy().into_owned(),
+            markdown: None,
+            token_estimate: 0,
+            byte_size: 64,
+            warning: None,
+            extraction_incomplete: false,
+        };
+        let prompt = build_tool_free_message_with_attachments(
+            "创建定时任务".into(),
+            vec![img.clone(), attachment("A | B\n1 | 2".into(), 10)],
+            workspace.path(),
+        );
+        assert!(
+            prompt.contains("image_analyze` 不可用"),
+            "the image section must disclose the unavailable tool:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("必须先**调用") && !prompt.contains("必须先调用"),
+            "a zero-tool turn must not be commanded to call image_analyze:\n{prompt}"
+        );
+        assert!(!prompt.contains("image_analyze(image_path="), "{prompt}");
+        assert!(
+            prompt.contains("本轮没有任何工具可用"),
+            "the text section keeps the zero-tool directive:\n{prompt}"
+        );
+
+        // Control: the same mix on an ordinary tool-enabled turn still
+        // commands the image_analyze call.
+        let with_tools = build_message_with_attachments(
+            "创建定时任务".into(),
+            vec![img, attachment("A | B\n1 | 2".into(), 10)],
+            workspace.path(),
+        );
+        assert!(with_tools.contains("**必须先**调用"), "{with_tools}");
+        assert!(
+            with_tools.contains("image_analyze(image_path="),
+            "{with_tools}"
+        );
     }
 }
 

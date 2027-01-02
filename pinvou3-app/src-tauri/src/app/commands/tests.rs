@@ -1358,6 +1358,7 @@ fn scheduled_attachment_staging_and_artifact_resolution_use_task_workspace() {
             &locked,
             &staged_dir,
             false,
+            false,
         );
 
         let staged_relative = format!("{staged_dir}/source.png");
@@ -1367,6 +1368,7 @@ fn scheduled_attachment_staging_and_artifact_resolution_use_task_workspace() {
             vec![mk_attachment("text", "big.log", 9_000, 50_000)],
             &locked,
             &staged_dir,
+            false,
             false,
         );
         let report = locked.join("report.md");
@@ -1742,6 +1744,7 @@ fn mk_image_attachment(
         token_estimate: 0,
         byte_size,
         warning: None,
+        extraction_incomplete: false,
     }
 }
 
@@ -1769,6 +1772,7 @@ fn native_image_message_builds_marker_lines_in_order() {
         ],
         &ws,
         "attachments",
+        false,
     )
     .expect("Native 构造应成功");
 
@@ -1826,6 +1830,7 @@ fn native_image_message_allows_pure_image() {
         vec![mk_image_attachment("only.png", &src, 13)],
         &ws,
         "attachments",
+        false,
     )
     .expect("纯图片消息应允许");
 
@@ -1855,6 +1860,7 @@ fn native_image_message_stage_failure_is_error_not_silent_text() {
         vec![mk_image_attachment("missing.png", &missing, 0)],
         &ws,
         "attachments",
+        false,
     );
     let error = result.expect_err("暂存失败必须报错");
     assert!(
@@ -1870,9 +1876,14 @@ fn native_image_message_stage_failure_is_error_not_silent_text() {
 fn native_prepare_text_only_and_non_image_regression() {
     let ws = mk_test_ws("native-regression");
 
-    let text_only =
-        prepare_native_user_message_in_dir("你好".to_string(), Vec::new(), &ws, "attachments")
-            .expect("纯文本");
+    let text_only = prepare_native_user_message_in_dir(
+        "你好".to_string(),
+        Vec::new(),
+        &ws,
+        "attachments",
+        false,
+    )
+    .expect("纯文本");
     assert_eq!(text_only, "你好");
 
     let with_text = prepare_native_user_message_in_dir(
@@ -1880,6 +1891,7 @@ fn native_prepare_text_only_and_non_image_regression() {
         vec![mk_attachment("text", "a.txt", 3, 10)],
         &ws,
         "attachments",
+        false,
     )
     .expect("文本附件");
     let legacy = build_message_with_attachments(
@@ -1893,6 +1905,80 @@ fn native_prepare_text_only_and_non_image_regression() {
     );
 
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// Round-39 review P2: a zero-tool native-image turn (scheduled-task
+/// creation guide, `restrictTools: true`, native image model) with mixed
+/// attachments — a PNG plus the 12,800-character UTF-16 example whose task
+/// details sit near the end. The UTF-16 conversion warning pushes the
+/// attachment budget from exactly 8,000 to over the inline cap, so the
+/// text reaches the turn as a preview; the native branch used to drop
+/// `restrict_tools` during message construction and built that section
+/// with the full tool surface, suggesting `bash`/`read` commands the turn
+/// cannot call. The section must be built for the actual zero-tool
+/// surface: a preview plus actionable guidance on how to supply the
+/// missing text, with no tool commands at all.
+#[test]
+fn native_tool_free_mixed_attachments_get_zero_tool_text_guidance() {
+    let tmp = mk_test_ws("native-toolfree");
+    let ws = tmp.join("workspace");
+    std::fs::create_dir_all(&ws).expect("create workspace");
+    let src = tmp.join("plan.png");
+    std::fs::write(&src, b"\x89PNG\r\n\x1a\nfake").expect("write fake png");
+
+    let mut text = mk_attachment("text", "example.txt", 1, 8_000);
+    text.basename = "big_utf16.txt".into();
+    text.path = "/original/big_utf16.txt".into();
+    // Task details deliberately sit at the end: the preview carries only
+    // the opening, so the guidance — not an uncappable tool — must cover
+    // the rest.
+    let mut body = "x".repeat(12_800);
+    body.replace_range(12_780.., "TASK_DETAIL_999");
+    text.markdown = Some(body);
+    text.byte_size = 25_602;
+    text.warning = Some("检测到 UTF-16 LE 编码,已转换为 UTF-8".into());
+
+    let segment = prepare_native_user_message_in_dir(
+        "创建定时任务".to_string(),
+        vec![mk_image_attachment("plan.png", &src, 13), text],
+        &ws,
+        "attachments",
+        true,
+    )
+    .expect("mixed-attachment native build should succeed");
+
+    // The image rides the native marker, no image_analyze guidance.
+    assert!(segment.contains("[Attached image: "), "{segment}");
+    assert!(!segment.contains("image_analyze"), "{segment}");
+    // Zero-tool surface: the oversized text attachment must not suggest
+    // commands this turn cannot call.
+    assert!(
+        !segment.contains("bash(command="),
+        "a tool-free turn cannot call bash:\n{segment}"
+    );
+    assert!(
+        !segment.contains("read(path="),
+        "a tool-free turn cannot call read:\n{segment}"
+    );
+    assert!(
+        segment.contains("本轮没有任何工具"),
+        "the zero-tool directive must be present:\n{segment}"
+    );
+    // The warning pushed the budget past the inline cap: the preview
+    // section appears and explains how to supply the missing text.
+    assert!(segment.contains("此文件约 ~8000 tokens"), "{segment}");
+    assert!(
+        segment.contains("拆分文件后重新上传"),
+        "the turn must explain how to supply the missing text:\n{segment}"
+    );
+    assert!(
+        !segment.contains("TASK_DETAIL_999"),
+        "end-of-file details stay outside the preview; guidance must cover them:\n{segment}"
+    );
+    // The staged copy is still written for later tool-enabled turns.
+    assert!(ws.join("attachments/big_utf16.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Unsupported 路径的稳定错误码(设计 §9.2):前端按码匹配,码后必须带
@@ -1960,6 +2046,7 @@ fn mk_attachment(
         token_estimate: tokens,
         byte_size: 1,
         warning: None,
+        extraction_incomplete: false,
     }
 }
 
@@ -1981,6 +2068,7 @@ fn project_bound_code_session_references_staged_attachments_by_absolute_path() {
         &ledger,
         "attachments",
         true,
+        false,
     );
     let staged = ledger.join("attachments/big.csv");
     assert!(
@@ -1999,6 +2087,7 @@ fn project_bound_code_session_references_staged_attachments_by_absolute_path() {
         vec![mk_attachment("xlsx", "big.xlsx", 9_000, 50_000)],
         &relative_ledger,
         "attachments",
+        false,
         false,
     );
     assert!(relative_prompt.contains("`attachments/big.csv`"));
@@ -2356,6 +2445,7 @@ fn diagnostic_only_attachment_keeps_warning_and_allows_reread() {
     let ws = mk_test_ws("diag-warn");
     let mut a = mk_attachment("xlsx", "broken.xlsx", 2, 50);
     a.warning = Some("全部工作表的值读取失败: row number overflow".into());
+    a.extraction_incomplete = true;
     let prompt = build_message_with_attachments("看下这个".into(), vec![a], &ws);
 
     assert!(

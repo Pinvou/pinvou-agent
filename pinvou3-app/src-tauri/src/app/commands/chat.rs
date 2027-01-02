@@ -201,17 +201,19 @@ pub(crate) async fn chat_with_reservation(
     // 维持现有文本拼接(Fallback 含 image_analyze 硬规则提示)。两分支互斥,
     // 各自 consume message/attachments。图片暂存到引擎执行根;文本附件引用
     // 走账本根,两根不同时引用取绝对路径。
-    let mut full = if has_images && image_mode == ImageInputMode::Native {
-        prepare_native_user_message_in_dir(message, attachments, &roots.execution, &attachment_dir)?
-    } else {
-        build_message_with_attachments_in_dir(
-            message,
-            attachments,
-            &ledger_root,
-            &attachment_dir,
-            reference_absolute,
-        )
-    };
+    let mut full = build_chat_user_message(
+        store,
+        &sid,
+        message,
+        attachments,
+        &ledger_root,
+        &roots.execution,
+        &attachment_dir,
+        reference_absolute,
+        restrict_tools,
+        has_images,
+        image_mode,
+    )?;
     super::personas::unequip_persona_deleted_elsewhere(app, store, &sid);
     let pending_injections = store.take_pending_turn_injections(&sid);
     // Side B 卡片池: 加持后首条消息一次性 prepend 完整人设 body(agency-agents-zh)。
@@ -430,6 +432,64 @@ pub(crate) async fn chat_with_reservation(
     }
 }
 
+/// Assemble the outgoing user message with attachments using the turn's
+/// effective tool capability (`effective_turn_restrict_tools`: caller flag,
+/// conversational-only persona such as `pinvou-card-creator`, or `aux-`
+/// session prefix) rather than the caller's `restrict_tools` flag alone.
+#[allow(clippy::too_many_arguments)]
+fn build_chat_user_message(
+    store: &SessionStore,
+    sid: &str,
+    message: String,
+    attachments: Vec<crate::features::files::file_ingest::IngestResult>,
+    ledger_root: &std::path::Path,
+    execution_root: &std::path::Path,
+    attachment_dir: &str,
+    reference_absolute: bool,
+    restrict_tools: Option<bool>,
+    has_images: bool,
+    image_mode: ImageInputMode,
+) -> Result<String, String> {
+    let effective_restrict_tools = if attachments.is_empty() {
+        false
+    } else {
+        crate::features::assistant::engine_pool::effective_turn_restrict_tools(
+            store,
+            sid,
+            restrict_tools.unwrap_or(false),
+        )
+    };
+    if has_images && image_mode == ImageInputMode::Native {
+        // Native image markers need no tools, while mixed-in text attachments
+        // use the same token-budget section; carry the effective turn
+        // capability (scheduled-task guide, conversational-only persona, or
+        // aux session) so zero-tool turns never get `read`/`bash` guidance
+        // they cannot execute (round-39 / round-45 review P2).
+        prepare_native_user_message_in_dir(
+            message,
+            attachments,
+            execution_root,
+            attachment_dir,
+            effective_restrict_tools,
+        )
+    } else {
+        // Build the attachment section for the effective turn surface: a
+        // zero-tool turn (scheduled-task creation guide, conversational-only
+        // card creation chat, or aux session) receives no `read`/`bash`
+        // commands, image-tool unavailability disclosure on fallback, and
+        // actionable split/paste guidance for truncated previews
+        // (round-33 / round-39 / round-45 review P2).
+        Ok(build_message_with_attachments_in_dir(
+            message,
+            attachments,
+            ledger_root,
+            attachment_dir,
+            reference_absolute,
+            effective_restrict_tools,
+        ))
+    }
+}
+
 /// Server-side wall-clock bound for one steer enqueue, sitting deliberately
 /// BELOW the frontend's STEER_INVOKE_TIMEOUT_MS (25s,
 /// platform/tauri/bridge/chat.js): a healthy engine reserves capacity
@@ -639,6 +699,7 @@ mod attachment_record_tests {
             token_estimate: 0,
             byte_size: 1,
             warning: None,
+            extraction_incomplete: false,
         }];
         assert_eq!(
             display_chat_message("请分析", &attachments),
@@ -660,5 +721,242 @@ mod steer_timeout_pins {
     #[test]
     fn steer_chat_timeout_stays_at_20s() {
         assert_eq!(STEER_CHAT_TIMEOUT, std::time::Duration::from_secs(20));
+    }
+}
+
+#[cfg(test)]
+mod turn_capability_attachment_tests {
+    use super::build_chat_user_message;
+    use crate::features::assistant::image_capability::ImageInputMode;
+    use crate::features::files::file_ingest::IngestResult;
+    use crate::features::personas;
+    use crate::features::sessions::SessionStore;
+
+    fn oversized_utf16_card_requirements_attachment() -> IngestResult {
+        // Exact budget shape from assistant/attachments.rs:1106-1114:
+        // 12,800-char UTF-16LE single-line text (8,000 tokens) plus the 27-char
+        // conversion notice (+7 tokens -> 8,007 > 8,000 inline cap), with card
+        // requirements placed at the tail beyond the 1,500-char preview cap.
+        let body = format!("{}CARD_REQUIREMENTS_AT_TAIL", "x".repeat(12_775));
+        assert_eq!(body.chars().count(), 12_800);
+        IngestResult {
+            kind: "text".into(),
+            basename: "big_utf16.txt".into(),
+            path: "/original/big_utf16.txt".into(),
+            markdown: Some(body),
+            token_estimate: 8_000,
+            byte_size: 25_602,
+            warning: Some("检测到 UTF-16 LE 编码,已转换为 UTF-8".into()),
+            extraction_incomplete: false,
+        }
+    }
+
+    #[test]
+    fn card_creation_chat_uses_effective_zero_tool_guidance_for_oversized_utf16() {
+        // Round-45 review P2: AI card creation equips the conversational-only
+        // built-in card (`pinvou-card-creator`), while the frontend sends
+        // `restrictTools: false`. Building the message from the caller flag
+        // alone recommended `bash` and `read` even though the engine pool
+        // strips all tools later — leaving the model unable to recover the
+        // card requirements cut off past the 1,500-char preview.
+        crate::platform::test_support::with_temp_home("card-creator-capability", || {
+            let store = SessionStore::boot().expect("boot session store");
+            let session = store
+                .create_new("AI Card Creation".into(), None, std::env::temp_dir())
+                .expect("create chat session");
+            let sid = session.metadata.id.clone();
+            let ledger_root = store.ledger_root(&sid).expect("ledger root");
+            std::fs::create_dir_all(&ledger_root).expect("create ledger dir");
+            store.set_persona(
+                &sid,
+                Some("pinvou-card-creator".into()),
+                Some("card creator body".into()),
+            );
+
+            let prompt = build_chat_user_message(
+                &store,
+                &sid,
+                "请根据附件末尾的要求帮我设计一张专家卡".into(),
+                vec![oversized_utf16_card_requirements_attachment()],
+                &ledger_root,
+                &ledger_root,
+                "attachments",
+                false,
+                Some(false),
+                false,
+                ImageInputMode::Native,
+            )
+            .expect("build card-creation message");
+
+            assert!(prompt.contains("此文件约 ~8000 tokens"), "{prompt}");
+            assert!(prompt.contains("完整内容**没有**嵌入本消息"), "{prompt}");
+            assert!(
+                prompt.contains("本轮没有任何工具"),
+                "conversational-only card turn must disclose zero tools:\n{prompt}"
+            );
+            assert!(
+                prompt.contains("拆分文件后重新上传") && prompt.contains("粘贴在消息里"),
+                "must direct the user to split or paste the missing tail:\n{prompt}"
+            );
+            assert!(
+                !prompt.contains("bash(command="),
+                "card-creation turn cannot call bash:\n{prompt}"
+            );
+            assert!(
+                !prompt.contains("read(path="),
+                "card-creation turn cannot call read:\n{prompt}"
+            );
+            assert!(
+                !prompt.contains("file_search"),
+                "card-creation turn cannot call file_search:\n{prompt}"
+            );
+
+            // Mixed native-image + oversized UTF-16 text in the same card-creation
+            // chat must also apply the effective zero-tool capability to the text
+            // attachment.
+            let img_path = ledger_root.join("sample.png");
+            std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake").expect("write png");
+            let img = IngestResult {
+                kind: "image".into(),
+                basename: "sample.png".into(),
+                path: img_path.to_string_lossy().into_owned(),
+                markdown: None,
+                token_estimate: 0,
+                byte_size: 12,
+                warning: None,
+                extraction_incomplete: false,
+            };
+            let native_prompt = build_chat_user_message(
+                &store,
+                &sid,
+                "请结合图片和附件末尾要求出卡".into(),
+                vec![img.clone(), oversized_utf16_card_requirements_attachment()],
+                &ledger_root,
+                &ledger_root,
+                "attachments",
+                false,
+                Some(false),
+                true,
+                ImageInputMode::Native,
+            )
+            .expect("build native mixed card-creation message");
+            assert!(
+                native_prompt.contains("拆分文件后重新上传")
+                    && native_prompt.contains("粘贴在消息里"),
+                "native branch must also use effective zero-tool guidance:\n{native_prompt}"
+            );
+            assert!(
+                !native_prompt.contains("bash(command=") && !native_prompt.contains("read(path="),
+                "native branch must not recommend unavailable tools:\n{native_prompt}"
+            );
+
+            // Fallback image branch in a card-creation chat must also disclose
+            // that `image_analyze` is unavailable rather than commanding a call.
+            let fallback_prompt = build_chat_user_message(
+                &store,
+                &sid,
+                "看图并按要求出卡".into(),
+                vec![img],
+                &ledger_root,
+                &ledger_root,
+                "attachments",
+                false,
+                Some(false),
+                true,
+                ImageInputMode::VisionToolFallback,
+            )
+            .expect("build fallback mixed card-creation message");
+            assert!(
+                fallback_prompt.contains("image_analyze` 不可用"),
+                "card-creation fallback image must disclose unavailable tool:\n{fallback_prompt}"
+            );
+            assert!(
+                !fallback_prompt.contains("image_analyze(image_path="),
+                "card-creation turn cannot call image_analyze:\n{fallback_prompt}"
+            );
+
+            // Positive control 1: an ordinary session without a conversational
+            // card keeps full tool guidance.
+            let normal = store
+                .create_new("Ordinary Chat".into(), None, std::env::temp_dir())
+                .expect("create ordinary session");
+            let normal_sid = normal.metadata.id.clone();
+            let normal_root = store.ledger_root(&normal_sid).expect("normal ledger");
+            std::fs::create_dir_all(&normal_root).expect("create normal dir");
+            let normal_prompt = build_chat_user_message(
+                &store,
+                &normal_sid,
+                "分析这个文件".into(),
+                vec![oversized_utf16_card_requirements_attachment()],
+                &normal_root,
+                &normal_root,
+                "attachments",
+                false,
+                Some(false),
+                false,
+                ImageInputMode::Native,
+            )
+            .expect("build ordinary message");
+            assert!(
+                normal_prompt.contains("bash(command=") && normal_prompt.contains("read(path="),
+                "ordinary tool-enabled chat must keep read/bash guidance:\n{normal_prompt}"
+            );
+
+            // Positive control 2: equipping an ordinary executable persona
+            // (`conversational_only == false`) must NOT strip tools.
+            let exec_card = personas::executable_cards()
+                .into_iter()
+                .next()
+                .expect("embedded executable persona exists");
+            assert!(!exec_card.conversational_only);
+            store.set_persona(&normal_sid, Some(exec_card.id.clone()), None);
+            let exec_prompt = build_chat_user_message(
+                &store,
+                &normal_sid,
+                "分析这个文件".into(),
+                vec![oversized_utf16_card_requirements_attachment()],
+                &normal_root,
+                &normal_root,
+                "attachments",
+                false,
+                Some(false),
+                false,
+                ImageInputMode::Native,
+            )
+            .expect("build executable-persona message");
+            assert!(
+                exec_prompt.contains("bash(command=") && exec_prompt.contains("read(path="),
+                "non-conversational persona must keep read/bash guidance:\n{exec_prompt}"
+            );
+
+            // Aux session with caller_restrict=false must also resolve to
+            // effective zero-tool guidance.
+            let aux_sid = format!("aux-{normal_sid}");
+            let aux_root = normal_root.join("aux-ws");
+            std::fs::create_dir_all(&aux_root).expect("create aux dir");
+            let aux_restricted = build_chat_user_message(
+                &store,
+                &aux_sid,
+                "分析这个文件".into(),
+                vec![oversized_utf16_card_requirements_attachment()],
+                &aux_root,
+                &aux_root,
+                "attachments",
+                false,
+                Some(false),
+                false,
+                ImageInputMode::Native,
+            )
+            .expect("build aux message");
+            assert!(
+                aux_restricted.contains("拆分文件后重新上传")
+                    && aux_restricted.contains("粘贴在消息里"),
+                "aux session must use effective zero-tool guidance:\n{aux_restricted}"
+            );
+            assert!(
+                !aux_restricted.contains("bash(command=") && !aux_restricted.contains("read(path="),
+                "aux session must not recommend unavailable tools:\n{aux_restricted}"
+            );
+        });
     }
 }

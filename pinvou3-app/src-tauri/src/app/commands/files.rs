@@ -24,7 +24,8 @@ fn conversation_attachment_context(
 }
 
 /// 把一个用户上传的文件转成 markdown（或标记不支持），返回 IngestResult。
-/// 前端在 chip 行展示 token 估算 / 警告，发送时拼接 markdown 到 user message。
+/// Model-facing prompt and ACP disclosure paths surface warning and
+/// `extraction_incomplete` when building the user message.
 #[tauri::command]
 pub async fn ingest_file(
     path: String,
