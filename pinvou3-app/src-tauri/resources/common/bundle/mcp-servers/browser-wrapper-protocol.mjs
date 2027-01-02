@@ -250,10 +250,10 @@ export function restoreAsyncProtocolStdout(stdout) {
  * stream as bounded sequential chunks: a monolithic huge write only completes
  * once the peer has absorbed every byte, so no counter would move while the
  * peer drains it incrementally and a steadily reading peer would look
- * indistinguishable from a stopped one. Splitting the frame keeps
- * `pendingBytes` decreasing per accepted chunk, which gives shutdown pacing a
- * live progress signal within the active frame while a fully stopped peer
- * still freezes it (bounded exit). Chunks are raw Buffer slices of the
+ * indistinguishable from a stopped one. Splitting the frame makes
+ * `completedBytes` advance per accepted chunk, which gives shutdown pacing a
+ * live write-progress signal within the active frame while a fully stopped
+ * peer still freezes it (bounded exit). Chunks are raw Buffer slices of the
  * pre-encoded frame, so multibyte characters split across chunk boundaries
  * stay byte-exact.
  */
@@ -285,6 +285,12 @@ export function createOrderedWritableQueue(
   let activeBytes = 0;
   let queuedBytes = 0;
   let scheduledWrites = 0;
+  // Total bytes handed to the underlying descriptor so far. Unlike the
+  // remaining counters it never decreases and is unaffected by later writes
+  // entering the queue, so it is the only progress signal that stays truthful
+  // when a concurrent reply legitimately enqueues while a caller (shutdown
+  // pacing) is watching for drain progress.
+  let completedBytes = 0;
 
   const recordFailure = (error) => {
     if (!failure) failure = normalizeWritableError(error);
@@ -311,6 +317,7 @@ export function createOrderedWritableQueue(
   const writeChunk = (chunk) => new Promise((resolve, reject) => {
     let waitingForDrain = false;
     let settled = false;
+    const chunkBytes = Buffer.byteLength(chunk);
 
     const cleanup = () => {
       if (waitingForDrain && typeof stream.off === 'function') stream.off('drain', onDrain);
@@ -319,6 +326,12 @@ export function createOrderedWritableQueue(
     const finish = () => {
       if (settled) return;
       settled = true;
+      // The chunk reached the underlying descriptor (the write callback fired,
+      // or the stream drained after backpressure). Only here does the counter
+      // advance: a chunk parked on a backpressured or stopped peer completes
+      // never, which is exactly the stopped-reader signal shutdown pacing
+      // relies on.
+      completedBytes += chunkBytes;
       cleanup();
       resolve();
     };
@@ -431,6 +444,9 @@ export function createOrderedWritableQueue(
     },
     get queuedBytes() {
       return queuedBytes;
+    },
+    get completedBytes() {
+      return completedBytes;
     },
   };
 }

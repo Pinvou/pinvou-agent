@@ -2467,6 +2467,229 @@ test('deferred operation completing while the rejection queue is full waits for 
   }
 });
 
+test('a concurrent completion entering the queue mid-wait cannot hide drain progress', async () => {
+  // The drain wait must observe WRITE progress, not remaining queue bytes.
+  // Its quiet timer resets only while the counter it watches moves the right
+  // way; a counter that mixes queue depth with write progress can be pinned by
+  // a concurrent reply that legitimately enters the queue during the wait (a
+  // deferred operation completing mid-pass, or a late stdin request): the
+  // freshly enqueued bytes push the remaining total back above its earlier
+  // minimum, and at the paced peer's rate the extra bytes exceed what one
+  // quiet window can drain, so the total never undercuts the minimum even
+  // though the peer accepts chunk after chunk. The wait then "times out",
+  // abandons the replies it has not visited yet, and forces exit 1 — hiding
+  // real, continuous write progress. Completed bytes (chunks actually accepted
+  // by the peer) move monotonically regardless of queue depth, so tracking
+  // progress on them keeps the same stopped-reader bound (no accepted chunk
+  // for a full quiet window still gives up) while a steadily draining peer
+  // survives concurrent enqueues.
+  //
+  // Size model (peer: one 16KiB chunk per 5ms => 40 chunks per 200ms window):
+  // the concurrent completion line spans 48 peer chunks, so no 200ms window
+  // can drain enough of it to undercut the pre-enqueue minimum. The test
+  // releases the deferred operation AFTER the pass started waiting (the wide
+  // frame pins the wait for ~64 chunks) and BEFORE the pass finishes, which is
+  // exactly the concurrent window the existing tests never exercise: they all
+  // release the deferred operation after the rejection pass has completed.
+  const QUEUE_CAP_BYTES = 1024 * 1024;
+  const PEER_CHUNK_BYTES = 16 * 1024;
+  const QUIET_WINDOW_CHUNKS = 40; // 200ms / 5ms per 16KiB chunk
+  const rejectionLineBytes = (id) => Buffer.byteLength(JSON.stringify(
+    { jsonrpc: '2.0', id, error: { code: -32000, message: SHUTTING_DOWN_ERROR } },
+  )) + 1;
+  const padId = (prefix, targetBytes) => {
+    assert.ok(
+      rejectionLineBytes(prefix) < targetBytes,
+      `${prefix} base rejection line must be smaller than its ${targetBytes}-byte target`,
+    );
+    const id = `${prefix}${'p'.repeat(targetBytes - rejectionLineBytes(prefix))}`;
+    assert.equal(
+      rejectionLineBytes(id),
+      targetBytes,
+      `${prefix} rejection line must serialize to exactly ${targetBytes} bytes`,
+    );
+    return id;
+  };
+  // The batch is the mixed-size shape: the wide reply becomes the slow ACTIVE
+  // write, the mid reply sits queued behind it, and the huge reply cannot fit
+  // while mid is queued (mid + huge > cap), so the pass parks in the drain
+  // wait until mid becomes the active write.
+  const wideId = padId('wide-0001', 1_048_000);
+  const midId = padId('mid-0001', 50_000);
+  const hugeId = padId('huge-0001', 1_048_000);
+  const tailIds = ['tail-0001', 'tail-0002'];
+  // The concurrent completion reply spans 48 peer chunks: strictly more than
+  // one quiet window can drain (40 chunks), so a remaining-bytes minimum
+  // cannot be undercut within the window even with continuous progress.
+  const CONCURRENT_ID = 'concurrent-completion';
+  const CONCURRENT_LINE_TARGET = 48 * PEER_CHUNK_BYTES;
+  const concurrentBaseLine = Buffer.byteLength(JSON.stringify(
+    { jsonrpc: '2.0', id: CONCURRENT_ID, error: { code: -32000, message: '' } },
+  )) + 1;
+  const CONCURRENT_ERROR_MESSAGE = 'C'.repeat(CONCURRENT_LINE_TARGET - concurrentBaseLine);
+  const completionLineBytes = Buffer.byteLength(JSON.stringify(
+    { jsonrpc: '2.0', id: CONCURRENT_ID, error: { code: -32000, message: CONCURRENT_ERROR_MESSAGE } },
+  )) + 1;
+  assert.equal(
+    completionLineBytes,
+    CONCURRENT_LINE_TARGET,
+    'the concurrent completion line must span exactly 48 peer chunks',
+  );
+  assert.ok(
+    rejectionLineBytes(midId) + rejectionLineBytes(hugeId) > QUEUE_CAP_BYTES,
+    'the queued mid reply plus the huge reply must exceed the cap so the pass waits for huge',
+  );
+  assert.ok(
+    completionLineBytes > QUIET_WINDOW_CHUNKS * PEER_CHUNK_BYTES,
+    'the concurrent reply must exceed what one quiet window drains at the paced peer rate',
+  );
+  assert.ok(
+    completionLineBytes + rejectionLineBytes(midId) <= QUEUE_CAP_BYTES,
+    'the concurrent reply must fit alongside the queued mid reply so it enqueues without waiting',
+  );
+  assert.ok(
+    completionLineBytes <= QUEUE_CAP_BYTES,
+    'the concurrent reply must fit an empty queue individually',
+  );
+
+  const fixture = await makeFixture();
+  const host = createFakeHost(fixture);
+  let wrapper = null;
+  let slowPeer = null;
+  let bodyError = null;
+
+  try {
+    wrapper = driveWrapper(fixture, { PINVOU3_BROWSER_LIFECYCLE_DIAGNOSTICS: '1' });
+    await wrapper.requestOnce(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'concurrent-completion-drain-test', version: '0' },
+    });
+    wrapper.notify('notifications/initialized');
+    const warmUp = await wrapper.requestOnce('warmup-pages', 'tools/call', {
+      name: 'list_pages',
+      arguments: {},
+    });
+    assert.equal(warmUp.error, undefined, `warmup failed: ${JSON.stringify(warmUp.error)}`);
+
+    host.state.deferBeginOperation = true;
+    wrapper.request(CONCURRENT_ID, 'tools/call', {
+      name: 'click',
+      arguments: { uid: 'concurrent-completion' },
+    });
+    await waitUntil(
+      () => host.state.deferredBegins.length === 1,
+      () => `concurrent blocker did not block in begin_agent_operation; stderr: ${wrapper.stderrText()}`,
+      5_000,
+    );
+
+    const batch = [wideId, midId, hugeId, ...tailIds].map((id) => ({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: { name: 'click', arguments: { uid: `mixed-${id.slice(0, 9)}` } },
+    }));
+    wrapper.sendBatch(batch);
+    await wrapper.requestOnce('concurrent-sentinel', 'tools/list', {});
+
+    slowPeer = startSlowPeerReader(wrapper);
+
+    triggerUpstreamExit(fixture, 7);
+    // Release DURING the pass's drain wait, not after it: once shutdown is
+    // entered the pass has already parked waiting for room for the huge reply
+    // (the wide active frame needs ~64 peer chunks), so a completion landing
+    // ~50ms in enqueues its 48-chunk reply straight into that wait.
+    await waitUntil(
+      () => wrapper.stderrText().includes('"phase":"shutdown-entered"'),
+      () => `shutdown did not start after upstream exit; stderr: ${wrapper.stderrText().slice(-1000)}`,
+      5_000,
+    );
+    await sleep(50);
+    host.releaseDeferredBegins({ ok: false, error: CONCURRENT_ERROR_MESSAGE });
+
+    const outcome = await wrapper.waitForClose(30_000);
+    assert.equal(
+      outcome.code,
+      7,
+      `continuous drain progress must survive a concurrent enqueue and keep exit code 7; stderr tail: ${wrapper.stderrText().slice(-2000)}`,
+    );
+    assert.equal(outcome.signal, null);
+    assert.doesNotMatch(wrapper.stderrText(), /unhandled rejection|uncaught exception|UnhandledPromiseRejection/i);
+    assert.doesNotMatch(
+      wrapper.stderrText(),
+      /stopped draining during shutdown rejection pass|queued backlog limit|protocol stdout failed/,
+      'a peer that keeps draining must never be abandoned, cap-tripped, or failed',
+    );
+
+    // Let the slow peer finish receiving whatever the wrapper flushed before
+    // exit, then parse its byte stream exactly once per expected id.
+    await waitUntil(
+      () => slowPeer.chunks.length > 0 && wrapper.closeInfo() !== null,
+      'slow peer produced no bytes',
+      5_000,
+    );
+    await Promise.race([slowPeer.closed, sleep(2_000)]);
+    slowPeer.stop();
+
+    const deliveredText = Buffer.concat(slowPeer.chunks.map((chunk) => Buffer.from(chunk))).toString('utf8');
+    const deliveredLines = deliveredText.split('\n');
+    const trailingPartial = deliveredLines.pop();
+    assert.equal(
+      trailingPartial,
+      '',
+      `slow peer received a partial trailing line (${trailingPartial?.length} bytes): the final flush must deliver whole lines`,
+    );
+    const expectedIds = [wideId, midId, hugeId, ...tailIds];
+    const deliveredIds = new Map();
+    for (const line of deliveredLines) {
+      if (!line) continue;
+      const message = JSON.parse(line);
+      if (typeof message?.id === 'string' && expectedIds.includes(message.id)) {
+        deliveredIds.set(message.id, (deliveredIds.get(message.id) ?? 0) + 1);
+        assert.deepEqual(
+          message.error,
+          { code: -32000, message: SHUTTING_DOWN_ERROR },
+          `rejection for ${message.id.slice(0, 24)}... must carry the shutdown error`,
+        );
+      }
+      if (message?.id === CONCURRENT_ID) {
+        deliveredIds.set(message.id, (deliveredIds.get(message.id) ?? 0) + 1);
+        assert.equal(
+          message.error?.message,
+          CONCURRENT_ERROR_MESSAGE,
+          'the concurrent completion must deliver the host begin failure verbatim',
+        );
+      }
+    }
+    assert.equal(
+      deliveredIds.size,
+      expectedIds.length + 1,
+      `every batch id and the concurrent completion must be delivered in full; got ${deliveredIds.size}/${expectedIds.length + 1}`,
+    );
+    for (const [id, count] of deliveredIds) {
+      assert.equal(count, 1, `id ${String(id).slice(0, 24)} must be delivered exactly once`);
+    }
+
+    const passStartedLines = wrapper.stderrText().split(/\r?\n/).filter((line) =>
+      line.includes('"phase":"shutdown-pass-started"')
+    );
+    assert.equal(
+      passStartedLines.length,
+      1,
+      `concurrent-completion shutdown must run exactly one pass; got ${passStartedLines.length}`,
+    );
+  } catch (error) {
+    bodyError = error;
+    throw error;
+  } finally {
+    await safeCleanup(() => {
+      slowPeer?.stop();
+      host.releaseDeferredBegins();
+      return cleanupFixture(fixture, host, wrapper);
+    }, bodyError);
+  }
+});
+
 test('duplicate queued ids are answered exactly once or abandoned zero times', async () => {
   // Part 1: upstream-exit (non-cancel) flavor — two queued lines sharing one
   // id must receive exactly one shutdown rejection in total.

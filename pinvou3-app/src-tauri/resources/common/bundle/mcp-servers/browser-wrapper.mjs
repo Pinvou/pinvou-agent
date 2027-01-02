@@ -825,27 +825,31 @@ const pendingShutdownResponses = new Set();
 // Bounded drain wait shared by the shutdown rejection pass and the
 // capacity-gated shutdown responses: yield to the event loop until the queued
 // backlog leaves the caller's required space, or give up when the peer stops
-// reading. Progress is observed on the queue's TOTAL remaining bytes (active
-// frame + queued backlog), not just the queued backlog: the active frame is
-// exempt from the queued budget, so queuedBytes cannot move until a queued
-// write becomes active, and a peer steadily draining a large active frame
-// would otherwise look stalled after one quiet window. The queue decrements
-// its remaining counter per accepted chunk of an active frame, so continuous
-// reads keep resetting this timer; only a peer that accepts no bytes for a
-// full quiet window gives up, preserving the bounded exit for a stopped
-// reader.
+// reading. Progress is observed on the queue's COMPLETED bytes — the count of
+// chunks the stream actually accepted — not on any remaining-bytes counter:
+// remaining totals mix queue depth with write progress, so a concurrent reply
+// that legitimately enters the queue while this wait is parked (a deferred
+// operation completing mid-pass, or a late stdin request) pushes the total
+// back above its earlier minimum and, when the added bytes exceed what one
+// quiet window can drain, hides continuous peer progress until the timer
+// expires. Completed bytes only ever move when the peer accepts a chunk, so
+// they cannot be pinned by queue-depth changes from either direction: a peer
+// draining a large ACTIVE frame keeps the timer reset (the frame is written in
+// bounded chunks, one completion per accepted chunk), and only a peer that
+// accepts no bytes for a full quiet window gives up, preserving the bounded
+// exit for a stopped reader.
 async function awaitProtocolOutputDrain(targetQueuedBytes) {
   // Re-enter the event loop so the protocol write chain can drain the
   // batch before the next one.
   await new Promise((resolve) => setImmediate(resolve));
-  let lastRemainingBytes = protocolOutput.pendingBytes;
+  let lastCompletedBytes = protocolOutput.completedBytes;
   let lastProgressAt = performance.now();
   while (protocolOutput.queuedBytes > targetQueuedBytes) {
     await new Promise((resolve) => setImmediate(resolve));
-    const nowRemainingBytes = protocolOutput.pendingBytes;
+    const nowCompletedBytes = protocolOutput.completedBytes;
     const now = performance.now();
-    if (nowRemainingBytes < lastRemainingBytes) {
-      lastRemainingBytes = nowRemainingBytes;
+    if (nowCompletedBytes > lastCompletedBytes) {
+      lastCompletedBytes = nowCompletedBytes;
       lastProgressAt = now;
       continue;
     }
@@ -1350,13 +1354,15 @@ const MANAGED_UPSTREAM_SETTLEMENT_GRACE_MS = 5_000;
 // SHUTDOWN_REJECTION_DRAIN_QUIET_MS) is given up on: the pass abandons the
 // unvisited queued work without responding and the wrapper fails loudly with
 // exit 1 instead of hanging or silently dropping rejections for a live peer.
-// Progress is observed on the queue's total remaining bytes so steady reads
-// of a large ACTIVE frame also count: the queue writes active frames in
-// bounded chunks, so a draining peer decrements the counter per accepted
-// chunk while queuedBytes stays pinned until the frame finishes entirely. The
-// same capacity accounting and quiet window coordinate shutdown responses
-// that bypass the pass (deferred managed/host-core completions and late
-// stdin rejections) through respondOutWhenCapacity.
+// Progress is observed on the queue's completed bytes (chunks the stream
+// actually accepted) so steady reads of a large ACTIVE frame also count and a
+// concurrent reply enqueued mid-wait cannot pin the progress signal: the
+// queue writes active frames in bounded chunks, so a draining peer advances
+// the counter per accepted chunk while queuedBytes stays pinned until the
+// frame finishes entirely. The same capacity accounting and quiet window
+// coordinate shutdown responses that bypass the pass (deferred
+// managed/host-core completions and late stdin rejections) through
+// respondOutWhenCapacity.
 const SHUTDOWN_REJECTION_YIELD_INTERVAL = 256;
 const PIPE_HIGH_WATER_MARK_BYTES = process.stdout?.writableHighWaterMark > 0
   ? process.stdout.writableHighWaterMark
