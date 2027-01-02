@@ -424,13 +424,18 @@ fn attachment_preview(md: &str) -> (String, usize) {
             break;
         }
         let remaining = ATTACH_PREVIEW_MAX_CHARS.saturating_sub(preview.chars().count());
+        if remaining == 0 {
+            break;
+        }
         let line_chars = line.chars().count();
         if line_chars > remaining {
             // A single line longer than the whole preview budget (a minified
             // export, a converted single-line file) still contributes its
-            // bounded prefix so the preview stays non-empty; the char cap is
-            // respected either way.
+            // bounded prefix so the preview stays non-empty; terminate the
+            // clipped line with `\n` so the closing Markdown fence starts on
+            // its own line while respecting the char cap either way.
             preview.extend(line.chars().take(remaining));
+            preview.push('\n');
             break;
         }
         preview.push_str(line);
@@ -1131,10 +1136,14 @@ mod read_only_prompt_tests {
             "the prefix must carry the line's opening content: {}",
             preview.chars().take(10).collect::<String>()
         );
+        assert!(
+            preview.ends_with('\n'),
+            "a clipped single-line preview must end with a newline before the closing fence: {preview:?}"
+        );
 
         // Multi-line previews keep line granularity for lines that fit whole;
         // a later line that would overflow the cap contributes only the
-        // remaining prefix (bounded either way).
+        // remaining prefix (bounded either way) and terminates with a newline.
         let multi = format!(
             "{}\n{}\n{}",
             "a".repeat(1_000),
@@ -1143,6 +1152,10 @@ mod read_only_prompt_tests {
         );
         let (preview, total_lines) = super::attachment_preview(&multi);
         assert_eq!(total_lines, 3);
+        assert!(
+            preview.ends_with('\n'),
+            "a clipped multi-line preview must end with a newline before the closing fence: {preview:?}"
+        );
         let kept: Vec<&str> = preview.lines().collect();
         assert_eq!(
             kept,
@@ -1170,7 +1183,8 @@ mod read_only_prompt_tests {
         // The warning pushed the budget to 8,007: the large section ran.
         assert!(prompt.contains("此文件约 ~8000 tokens"), "{prompt}");
         assert!(prompt.contains("完整内容**没有**嵌入本消息"), "{prompt}");
-        // The preview carries the line's opening content now.
+        // The preview carries the line's opening content now, terminated by a
+        // newline so the closing Markdown fence sits on its own line.
         let preview_start = prompt
             .find("预览(仅开头部分):\n```\n")
             .expect("preview block present")
@@ -1183,11 +1197,22 @@ mod read_only_prompt_tests {
             !preview.trim().is_empty(),
             "the tool-free turn must receive attachment text: {prompt}"
         );
-        assert!(preview.chars().all(|c| c == 'x'), "{preview}");
         assert!(
-            preview.chars().count() <= 1_500,
+            preview.ends_with('\n'),
+            "clipped preview line must be terminated before the closing fence: {preview:?}"
+        );
+        assert!(
+            prompt[preview_start..].contains("\n```\n"),
+            "closing Markdown fence must sit on its own line:\n{prompt}"
+        );
+        assert!(
+            preview.trim_end_matches('\n').chars().all(|c| c == 'x'),
+            "{preview}"
+        );
+        assert!(
+            preview.trim_end_matches('\n').chars().count() <= 1_500,
             "the preview prefix respects the char cap: {}",
-            preview.chars().count()
+            preview.trim_end_matches('\n').chars().count()
         );
         // No tool command may be suggested to a zero-tool turn.
         assert!(
