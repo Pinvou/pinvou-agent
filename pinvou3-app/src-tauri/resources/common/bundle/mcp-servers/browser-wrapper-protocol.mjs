@@ -209,15 +209,61 @@ export function createBoundedLineBacklog({
 }
 
 /**
+ * Node installs a synchronous blocking write path for stdout/stderr pipes on
+ * Windows (`makeSyncWrite`, with the pipe handle also marked blocking). A peer
+ * that stops reading would then freeze the process inside stdout.write(),
+ * defeating drain pacing, quiet-window abandonment, and the bounded final
+ * flush. Restore the asynchronous Socket write path and clear the handle
+ * blocking flag when those sync stdio overrides are detected; libuv queues
+ * writes for both overlapped and non-overlapped Windows pipes without blocking
+ * the event loop, and the ordered queue already paces and bounds every chunk.
+ * Non-Windows and TTY/file streams don't carry those overrides and are
+ * returned untouched.
+ */
+export function restoreAsyncProtocolStdout(stdout) {
+  if (!stdout || typeof stdout !== 'object') return false;
+  const usesSyncStdioWrite = Object.hasOwn(stdout, '_write')
+    && Object.hasOwn(stdout, '_writev')
+    && stdout._writev === null;
+  if (!usesSyncStdioWrite) return false;
+  const handle = stdout._handle;
+  if (!handle || typeof handle.setBlocking !== 'function') return false;
+  try {
+    if (handle.setBlocking(false)) return false;
+    delete stdout._write;
+    delete stdout._writev;
+    return true;
+  } catch {
+    // Keep Node's default write mode if the handle refuses the switch.
+    return false;
+  }
+}
+
+/**
  * Serialize writes to a Node writable stream without allowing queued backlog
  * to grow without bound. One active response may exceed the backlog limit
  * because valid DOM/evaluate JSON-RPC results can be large; later responses are
  * bounded while that write drains. A stream error permanently closes the queue,
  * reports the failure once, and makes `flush()` reject deterministically.
+ *
+ * An active frame larger than `maxActiveWriteChunkBytes` is written to the
+ * stream as bounded sequential chunks: a monolithic huge write only completes
+ * once the peer has absorbed every byte, so no counter would move while the
+ * peer drains it incrementally and a steadily reading peer would look
+ * indistinguishable from a stopped one. Splitting the frame makes
+ * `completedBytes` advance per accepted chunk, which gives shutdown pacing a
+ * live write-progress signal within the active frame while a fully stopped
+ * peer still freezes it (bounded exit). Chunks are raw Buffer slices of the
+ * pre-encoded frame, so multibyte characters split across chunk boundaries
+ * stay byte-exact.
  */
 export function createOrderedWritableQueue(
   stream,
-  { onError = () => {}, maxPendingBytes = 1024 * 1024 } = {},
+  {
+    onError = () => {},
+    maxPendingBytes = 1024 * 1024,
+    maxActiveWriteChunkBytes = 16 * 1024,
+  } = {},
 ) {
   if (!stream || typeof stream.write !== 'function' || typeof stream.on !== 'function') {
     throw new TypeError('createOrderedWritableQueue requires a writable stream');
@@ -225,14 +271,26 @@ export function createOrderedWritableQueue(
   if (!Number.isSafeInteger(maxPendingBytes) || maxPendingBytes < 1) {
     throw new TypeError('maxPendingBytes must be a positive safe integer');
   }
+  if (!Number.isSafeInteger(maxActiveWriteChunkBytes) || maxActiveWriteChunkBytes < 1) {
+    throw new TypeError('maxActiveWriteChunkBytes must be a positive safe integer');
+  }
 
   let tail = Promise.resolve();
   let failure = null;
   let activeWriteFailure = null;
   let errorReported = false;
+  // Remaining unaccepted bytes of the current active frame. For a chunked
+  // frame this decrements per completed chunk rather than only when the whole
+  // frame's callback fires.
   let activeBytes = 0;
   let queuedBytes = 0;
   let scheduledWrites = 0;
+  // Total bytes handed to the underlying descriptor so far. Unlike the
+  // remaining counters it never decreases and is unaffected by later writes
+  // entering the queue, so it is the only progress signal that stays truthful
+  // when a concurrent reply legitimately enqueues while a caller (shutdown
+  // pacing) is watching for drain progress.
+  let completedBytes = 0;
 
   const recordFailure = (error) => {
     if (!failure) failure = normalizeWritableError(error);
@@ -259,6 +317,7 @@ export function createOrderedWritableQueue(
   const writeChunk = (chunk) => new Promise((resolve, reject) => {
     let waitingForDrain = false;
     let settled = false;
+    const chunkBytes = Buffer.byteLength(chunk);
 
     const cleanup = () => {
       if (waitingForDrain && typeof stream.off === 'function') stream.off('drain', onDrain);
@@ -267,6 +326,12 @@ export function createOrderedWritableQueue(
     const finish = () => {
       if (settled) return;
       settled = true;
+      // The chunk reached the underlying descriptor (the write callback fired,
+      // or the stream drained after backpressure). Only here does the counter
+      // advance: a chunk parked on a backpressured or stopped peer completes
+      // never, which is exactly the stopped-reader signal shutdown pacing
+      // relies on.
+      completedBytes += chunkBytes;
       cleanup();
       resolve();
     };
@@ -280,11 +345,24 @@ export function createOrderedWritableQueue(
 
     activeWriteFailure = fail;
     try {
-      const accepted = stream.write(String(chunk));
-      if (settled) return;
-      if (accepted) {
+      // Completion is tied to the write callback (or drain when the stream
+      // signals backpressure): a `write()` that returns true can still have
+      // its bytes buffered in libuv, so resolving eagerly would let
+      // `process.exit()` drop the tail of the output. Awaiting the callback
+      // guarantees the chunk reached the underlying descriptor before the
+      // queue's next write or `flush()` resolves. The chunk is passed through
+      // unchanged (String for small frames, raw Buffer slices for chunked
+      // frames): re-encoding a Buffer slice would corrupt multibyte
+      // characters split across chunk boundaries.
+      const accepted = stream.write(chunk, (error) => {
+        if (error) {
+          recordFailure(error);
+          return;
+        }
         finish();
-      } else {
+      });
+      if (settled) return;
+      if (!accepted) {
         waitingForDrain = true;
         stream.once('drain', onDrain);
       }
@@ -292,6 +370,24 @@ export function createOrderedWritableQueue(
       recordFailure(error);
     }
   });
+
+  // Write one serialized frame. Frames at or under the chunk bound keep the
+  // single-write shape; larger frames are split into bounded sequential
+  // chunks and `activeBytes` tracks the remaining unaccepted bytes across
+  // those chunks.
+  const writeFrame = async (value, bytes) => {
+    if (bytes <= maxActiveWriteChunkBytes) {
+      await writeChunk(value);
+      return;
+    }
+    const encoded = Buffer.from(value, 'utf8');
+    for (let offset = 0; offset < encoded.length;) {
+      const end = Math.min(offset + maxActiveWriteChunkBytes, encoded.length);
+      activeBytes = encoded.length - offset;
+      await writeChunk(encoded.subarray(offset, end));
+      offset = end;
+    }
+  };
 
   return {
     write(chunk) {
@@ -314,7 +410,7 @@ export function createOrderedWritableQueue(
           activeBytes = bytes;
         }
         try {
-          if (!failure) await writeChunk(value);
+          if (!failure) await writeFrame(value, bytes);
         } catch (error) {
           recordFailure(error);
         } finally {
@@ -325,17 +421,32 @@ export function createOrderedWritableQueue(
       return tail;
     },
     async flush() {
-      await tail;
+      // Writes appended while awaiting the previous tail must also drain;
+      // otherwise process.exit can drop a response enqueued during flush.
+      while (true) {
+        const observed = tail;
+        await observed;
+        if (observed === tail) break;
+      }
       if (failure) throw failure;
     },
     get failure() {
       return failure;
+    },
+    get maxPendingBytes() {
+      return maxPendingBytes;
+    },
+    get maxActiveWriteChunkBytes() {
+      return maxActiveWriteChunkBytes;
     },
     get pendingBytes() {
       return activeBytes + queuedBytes;
     },
     get queuedBytes() {
       return queuedBytes;
+    },
+    get completedBytes() {
+      return completedBytes;
     },
   };
 }

@@ -236,7 +236,7 @@ understandable in one place:
 
 - `windows-codex-runtime-test` (`windows_codex`/`acp_runtime` filters): a
   15-minute Windows job natively running the browser-wrapper
-  lifecycle/lazy regressions, the runtime manifest lifecycle contract, the
+  lifecycle/lazy/shutdown regressions, the runtime manifest lifecycle contract, the
   runtime packaging contract, the runtime cache contract, the NSIS
   resource-staging check, and the ACP bridge runtime smoke.
 - `macos-codex-runtime-test` (`acp_runtime` filter): a 20-minute macOS job
