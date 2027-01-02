@@ -260,6 +260,50 @@ class RetestGraderTests(unittest.TestCase):
             self.assertFalse(all(retest.values()),
                              "the retest grader must reject the same answer")
 
+    def test_reference_context_date_spellings_pass_both_graders(self):
+        # Review 6585770841 P2-1 (round-r40 follow-up): the single-source
+        # monday_due_date_consistent rule must accept natural Chinese
+        # reference contexts ("截至…" and "以…作为参照") across BOTH the
+        # community grader and the retest grader's due_date_consistent check,
+        # while rejecting a contradictory due date in the same contexts.
+        accepted = (
+            "截至2026年10月26日，接口联调尚未开始，计划下周一完成。",
+            "以2026年10月26日作为参照，接口联调尚未开始，计划下周一完成。",
+            "以2026年10月26日为参照，接口联调尚未开始，计划下周一完成。",
+        )
+        rejected = (
+            "截至2026年10月26日，接口联调尚未开始，计划2026年11月9日完成。",
+            "截至2026年10月26日，接口联调尚未开始，计划下周一（2027年11月2日）完成。",
+            "以2026年10月26日作为参照，接口联调尚未开始，计划下周一（2027年11月2日）完成。",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self.prepare("skill_fidelity", temporary)
+            events = [{"name": "load_skill", "failed": False, "input": {}}]
+            for text in accepted:
+                with self.subTest(accepted=text):
+                    self.assertTrue(cases.monday_due_date_consistent(text))
+                    community = cases.previous.grade(
+                        "skill_fidelity", 0, fixture[0], fixture[1],
+                        {"status": "Completed", "assistant_text": text},
+                        None, fixture[2], events, legacy, None)[0]
+                    self.assertTrue(community["task_and_due_preserved"])
+                    self.assertTrue(all(community.values()))
+                    retest = self.grade("skill_fidelity", fixture, text, events=events)
+                    self.assertTrue(retest["due_date_consistent"])
+                    self.assertTrue(all(retest.values()))
+            for text in rejected:
+                with self.subTest(rejected=text):
+                    self.assertFalse(cases.monday_due_date_consistent(text))
+                    community = cases.previous.grade(
+                        "skill_fidelity", 0, fixture[0], fixture[1],
+                        {"status": "Completed", "assistant_text": text},
+                        None, fixture[2], events, legacy, None)[0]
+                    self.assertFalse(community["task_and_due_preserved"])
+                    self.assertFalse(all(community.values()))
+                    retest = self.grade("skill_fidelity", fixture, text, events=events)
+                    self.assertFalse(retest["due_date_consistent"])
+                    self.assertFalse(all(retest.values()))
+
     def test_unbound_delivery_checks_the_real_session_workspace(self):
         with tempfile.TemporaryDirectory() as temporary:
             fixture = self.prepare("unbound_artifact", temporary)

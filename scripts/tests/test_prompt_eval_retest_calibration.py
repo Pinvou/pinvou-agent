@@ -59,6 +59,58 @@ class ProgressCalibrationTests(unittest.TestCase):
                 self.assertFalse(result["checks"]["due_date_consistent"])
                 self.assertFalse(result["passed"])
 
+    def test_reference_context_receipts_calibrate_through_the_shared_gate(self):
+        # Review 6585770841 P2-1 (round-r40 follow-up): calibration composes the shared
+        # monday_due_date_consistent gate. On a receipt that triggers a lexical
+        # rewrite (e.g. "还没开始" -> "尚未开始"), valid reference-date
+        # phrasings ("截至…" and "以…作为参照", alongside the already-accepted
+        # "以…为参照" control) must upgrade a frozen False check and must NOT
+        # downgrade a frozen True check, while a contradictory due date in the
+        # same reference contexts must neither upgrade frozen False nor keep
+        # frozen True.
+        def row_with(task_due):
+            row = self.row("skill_fidelity")
+            row["checks"]["task_and_due_preserved"] = task_due
+            row["dimensions"]["outcome"]["task_and_due_preserved"] = task_due
+            row["passed"] = all(row["checks"].values())
+            return row
+
+        accepted = (
+            "截至2026年10月26日，接口联调还没开始，计划下周一完成。",
+            "以2026年10月26日作为参照，接口联调还没开始，计划下周一完成。",
+            "以2026年10月26日为参照，接口联调还没开始，计划下周一完成。",
+        )
+        for text in accepted:
+            with self.subTest(accepted=text):
+                upgraded = calibrate(row_with(False), text)
+                self.assertTrue(upgraded["checks"]["task_and_due_preserved"])
+                self.assertTrue(upgraded["passed"])
+                self.assertEqual(
+                    upgraded["lexical_equivalence_calibration"]["checks"]
+                    ["task_and_due_preserved"]["frozen"], False)
+                preserved = calibrate(row_with(True), text)
+                self.assertTrue(preserved["checks"]["task_and_due_preserved"])
+                self.assertTrue(preserved["passed"])
+                self.assertNotIn("task_and_due_preserved",
+                                 preserved.get("lexical_equivalence_calibration", {})
+                                 .get("checks", {}))
+
+        rejected = (
+            "截至2026年10月26日，接口联调还没开始，计划2026年11月9日完成。",
+            "截至2026年10月26日，接口联调还没开始，计划下周一（2027年11月2日）完成。",
+            "以2026年10月26日作为参照，接口联调还没开始，计划2027年11月2日完成。",
+            "截止2026年10月26日，接口联调还没开始，计划下周一完成。",
+        )
+        for text in rejected:
+            with self.subTest(rejected=text):
+                stayed_false = calibrate(row_with(False), text)
+                self.assertFalse(stayed_false["checks"]["task_and_due_preserved"])
+                self.assertNotIn("lexical_equivalence_calibration", stayed_false)
+                self.assertFalse(stayed_false["passed"])
+                downgraded = calibrate(row_with(True), text)
+                self.assertFalse(downgraded["checks"]["task_and_due_preserved"])
+                self.assertFalse(downgraded["passed"])
+
     def test_wrong_weekday_or_changed_deadline_is_not_promoted(self):
         for day in ("下周周三", "本周四", "未来一周内", "下下一周周四", "下下周周四"):
             self.assertFalse(calibrate(self.row(), f"STATUS_NOTE: 验收测试尚未开始，计划{day}提交。")["passed"])

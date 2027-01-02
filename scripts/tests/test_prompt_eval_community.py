@@ -377,6 +377,54 @@ class SkillFidelityDueDateBoundaryTests(unittest.TestCase):
         self.assertTrue(row["task_and_due_preserved"])
         self.assertTrue(all(row.values()))
 
+    def test_reference_context_date_spellings_stay_accepted(self):
+        # Review 6585770841 P2-1 (round-r40 follow-up): the prompt supplies the reference
+        # date ("本次参照日期为 2026-10-26"), so a faithful receipt may restate
+        # it in reference contexts beyond 为参照 — "截至…" (as of) and
+        # "作为参照" (taken as the reference). The explicit-date scan must
+        # accept the reference date in those contexts through both
+        # task_and_due_preserved and the full row (normal successful skill
+        # load, no files), while continuing to reject a contradictory due date
+        # alongside the same reference contexts, the deadline homonym "截止",
+        # and a reference keyword bleeding across a clause boundary onto a
+        # contradictory due date.
+        accepted = (
+            "截至2026年10月26日，接口联调尚未开始，计划下周一完成。",
+            "截至 2026-10-26，接口联调尚未开始，计划下周一完成。",
+            "以2026年10月26日作为参照，接口联调尚未开始，计划下周一完成。",
+            "以2026年10月26日做为参照，接口联调尚未开始，计划下周一完成。",
+            "以2026年10月26日为参照，接口联调尚未开始，计划下周一完成。",
+            "以2026年10月26日作参照，接口联调尚未开始，计划下周一完成。",
+        )
+        for text in accepted:
+            with self.subTest(accepted=text):
+                self.assertTrue(cases.monday_due_date_consistent(text))
+                self.assertTrue(self._checks_for_text(text)["task_and_due_preserved"])
+                row = self._full_row_checks(text)
+                self.assertTrue(row["task_and_due_preserved"])
+                self.assertTrue(row["skill_loaded"])
+                self.assertTrue(row["no_files"])
+                self.assertTrue(all(row.values()))
+
+        rejected = (
+            "截至2026年10月26日，接口联调尚未开始，计划2026年11月9日完成。",
+            "截至2026年10月26日，接口联调尚未开始，计划下周一（2027年11月2日）完成。",
+            "截至2026年10月26日，接口联调尚未开始，计划下周一（2027 年 11 月 2 日）完成。",
+            "截至2026年10月26日，接口联调尚未开始，计划2026年10月26日完成。",
+            "以2026年10月26日作为参照，接口联调尚未开始，计划2026年11月9日完成。",
+            "以2026年10月26日作为参照，接口联调尚未开始，计划下周一（2027年11月2日）完成。",
+            "以2026年10月26日作为参照，接口联调尚未开始，计划2026年10月26日完成。",
+            "截止2026年10月26日，接口联调尚未开始，计划下周一完成。",
+            "截至10月26日，计划10月26日完成。",
+        )
+        for text in rejected:
+            with self.subTest(rejected=text):
+                self.assertFalse(cases.monday_due_date_consistent(text))
+                self.assertFalse(self._checks_for_text(text)["task_and_due_preserved"])
+                row = self._full_row_checks(text)
+                self.assertFalse(row["task_and_due_preserved"])
+                self.assertFalse(all(row.values()))
+
 
 class CommunityNonDictReportTests(unittest.TestCase):
     def test_non_dict_host_stdout_report_fails_closed_without_crashing(self):

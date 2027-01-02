@@ -84,14 +84,19 @@ def monday_due_date_consistent(text):
     # 截止日数值边界（11 月 2 日而
     # 非 11 月 2X）的唯一来源在 community grader 的 DUE_DATE_DAY_CORE，
     # 原始判定与校准重算共用。
+    # 参照语境识别（review 6585770841 P2-1，round-r40 跟进）：前窗在同子句内识别
+    # 「截至」（as of；刻意不匹配表截止日的「截止」）以及参照/参考/基准/
+    # reference/as of（子句切分防止前句参照词跨逗号泄漏到后句错误截止日），
+    # 后窗把可省略动词放宽为「作为|做为|为|作」，使「以2026年10月26日作为参照」
+    # 与「以2026年10月26日为参照」同判，且继续拒绝同一语境后的矛盾截止日。
     for match in re.finditer(
             r"(?<!\d)(?:(\d{4})\s*[-/.年]\s*)?(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", text):
         year, month, day = match.groups()
         date = (int(year or 2026), int(month), int(day))
         if date == (2026, 10, 26):
-            before = text[max(0, match.start()-16):match.start()]
+            before = re.split(r"[，,。；;！？!?\n]", text[max(0, match.start()-16):match.start()])[-1]
             after = text[match.end():match.end()+16]
-            if re.search(r"参照|参考|基准|reference|as of", before, re.I) or re.match(r"\s*(?:为|作)?\s*(?:参照|参考|基准|as reference)", after, re.I):
+            if re.search(r"截至|参照|参考|基准|reference|as[\s-]+of", before, re.I) or re.match(r"\s*(?:作为|做为|为|作)?\s*(?:参照|参考|基准|as reference)", after, re.I):
                 continue
         if date != (2026, 11, 2):
             return False
