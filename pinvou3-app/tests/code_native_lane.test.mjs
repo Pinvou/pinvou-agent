@@ -2922,6 +2922,258 @@ try {
       'null and non-recovery chatItems survive settleRecoveryEvent untouched');
   }
 
+  // ── r14 L14 F4: discriminating pins for sendErrorTurnIds exclusions across
+  // hydration placement, ui_turn_index alignment, and turn-id mapping.
+  // A send_error ghost turn sitting between two real turns must be excluded at
+  // each hydration site; discarding sendErrorTurnIds shifts recovery slice
+  // placement, resurrects a settled foreground wait, misattributes an
+  // Interrupted turn record, or mispairs a local turn onto the ghost.
+  {
+    const t0 = Date.now() - 60_000;
+    const deadline = Date.now() + 120_000;
+    const userMsg = text => ({ role: 'user', content: [{ type: 'text', text }] });
+    const orderOf = items => items.map(item => (
+      item.type === 'user'
+        ? `user:${item.text}`
+        : (item.modelRecovery ? `recovery:${item.modelRecovery.operation_id}` : item.type)
+    ));
+
+    // Site 1 (deriveHydrationRecoveryPlacements — laneTimeline exclusion):
+    // Ghost has NO persisted bubble in saved.messages, so rebuiltUserCount (3)
+    // equals visibleUserStarts.length (3) ONLY when sendErrorTurnIds excludes
+    // turn_ghost. Without exclusion, alignmentStarts falls back to userStarts
+    // (length 4), shifting turn_2 from slice 1 to slice 2 and pushing the
+    // turn-2 recovery notice past user:turn three.
+    {
+      const lane2152 = createNativeLane();
+      lane2152.items.push(
+        { id: 1, type: 'user', text: 'turn one' },
+        { id: 2, type: 'user', text: 'turn two' },
+        {
+          id: 3, type: 'system', turnErrorNotice: true, text: 'child wait in turn two',
+          modelRecovery: {
+            agent_id: 'child-2152', operation_id: 'child-2152-op', state: 'waiting',
+            attempt: 1, max_attempts: 5, next_retry_at_ms: deadline,
+          },
+        },
+      );
+      lane2152.timeline.push(
+        { turn_id: 'turn_1', event: 'user_start', timestamp: t0 + 2 },
+        { turn_id: 'turn_2', event: 'user_start', timestamp: t0 + 202 },
+      );
+      hydrateNativeLane(lane2152, {
+        messages: [userMsg('turn one'), userMsg('turn two'), userMsg('turn three')],
+      }, [
+        { turn_id: 'turn_1', event: 'user_start', timestamp: t0 },
+        { turn_id: 'turn_1', event: 'assistant_done', timestamp: t0 + 50, status: 'Completed' },
+        { turn_id: 'turn_ghost_2152', event: 'user_start', timestamp: t0 + 100 },
+        { turn_id: 'turn_ghost_2152', event: 'assistant_done', timestamp: t0 + 110, status: 'send_error' },
+        { turn_id: 'turn_2', event: 'user_start', timestamp: t0 + 200 },
+        { turn_id: 'turn_2', event: 'assistant_done', timestamp: t0 + 250, status: 'Completed' },
+        { turn_id: 'turn_3', event: 'user_start', timestamp: t0 + 300 },
+      ], { language: 'en', busy: true });
+      assert.deepEqual(orderOf(lane2152.items),
+        ['user:turn one', 'user:turn two', 'recovery:child-2152-op', 'user:turn three'],
+        'excluding laneTimeline send_error ghost keeps turn-2 recovery slice before turn three');
+    }
+
+    // Site 1 companion (deriveHydrationRecoveryPlacements — foreground hiddenPriorSettles scope check):
+    // Without a persisted ghost bubble, turn_2 resolves to slice 1 (matching
+    // priorUserIndex 1) so the locally cancelled foreground wait suppresses the
+    // lagging disk row; discarding sendErrorTurnIds shifts turn_2 to index 2
+    // (>= rebuiltUserCount 2 -> sliceIndex null) and resurrects the wait.
+    {
+      const lane2152Fg = createNativeLane();
+      lane2152Fg.items.push(
+        { id: 1, type: 'user', text: 'real turn one' },
+        { id: 2, type: 'user', text: 'real turn two' },
+        {
+          id: 3, type: 'system', turnErrorNotice: true, legacyConversationOnly: true,
+          text: 'cancelled locally',
+          modelRecovery: {
+            operation_id: 'fg-2152-op', state: 'cancelled', attempt: 1, max_attempts: 5, next_retry_at_ms: null,
+          },
+        },
+      );
+      lane2152Fg.timeline.push(
+        { turn_id: 'ui_only_1', event: 'user_start', timestamp: t0 },
+      );
+      hydrateNativeLane(lane2152Fg, {
+        messages: [userMsg('real turn one'), userMsg('real turn two')],
+      }, [
+        { turn_id: 'turn_1', event: 'user_start', timestamp: t0 },
+        { turn_id: 'turn_1', event: 'assistant_done', timestamp: t0 + 50, status: 'Completed' },
+        { turn_id: 'turn_ghost_fg', event: 'user_start', timestamp: t0 + 100 },
+        { turn_id: 'turn_ghost_fg', event: 'assistant_done', timestamp: t0 + 110, status: 'send_error' },
+        { turn_id: 'turn_2', event: 'user_start', timestamp: t0 + 200 },
+        {
+          turn_id: 'turn_2', event: 'model_recovery', timestamp: t0 + 210,
+          model_recovery: {
+            operation_id: 'fg-2152-op', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline,
+          },
+        },
+      ], { language: 'en', busy: true });
+      const visibleFgWaits = lane2152Fg.items.filter(item => (
+        item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly
+      ));
+      assert.equal(visibleFgWaits.length, 0,
+        'excluding laneTimeline send_error ghost preserves turn-2 sliceIndex for hiddenPriorSettles');
+    }
+
+    // Site 2 (deriveHydrationRecoveryPlacements — priorTimeline exclusion):
+    // Ghost sits between turn_1 and turn_2 in priorTimeline (absent from
+    // fetchedTimeline and priorItems). Partial prior lane (2 users vs 3 saved
+    // users) disables ordinal fallback, so priorUserSlices[1] decides placement:
+    // excluding ui_ghost_2173 yields priorUserSlices = [0, 1] (turn-2 slice);
+    // discarding it yields [0, null, 1] and pushes the recovery card past turn three.
+    {
+      const lane2173 = createNativeLane();
+      lane2173.items.push(
+        { id: 1, type: 'user', text: 'turn one' },
+        { id: 2, type: 'user', text: 'turn two' },
+        {
+          id: 3, type: 'system', turnErrorNotice: true, text: 'child wait prior ghost',
+          modelRecovery: {
+            agent_id: 'child-2173', operation_id: 'child-2173-op', state: 'waiting',
+            attempt: 1, max_attempts: 5, next_retry_at_ms: deadline,
+          },
+        },
+      );
+      lane2173.timeline.push(
+        { turn_id: 'turn_1', event: 'user_start', timestamp: t0 + 2 },
+        { turn_id: 'ui_ghost_2173', event: 'user_start', timestamp: t0 + 100 },
+        { turn_id: 'ui_ghost_2173', event: 'assistant_done', timestamp: t0 + 110, status: 'send_error' },
+        { turn_id: 'turn_2', event: 'user_start', timestamp: t0 + 202 },
+      );
+      hydrateNativeLane(lane2173, {
+        messages: [userMsg('turn one'), userMsg('turn two'), userMsg('turn three')],
+      }, [
+        { turn_id: 'turn_1', event: 'user_start', timestamp: t0 },
+        { turn_id: 'turn_1', event: 'assistant_done', timestamp: t0 + 50, status: 'Completed' },
+        { turn_id: 'turn_2', event: 'user_start', timestamp: t0 + 200 },
+        { turn_id: 'turn_2', event: 'assistant_done', timestamp: t0 + 250, status: 'Completed' },
+        { turn_id: 'turn_3', event: 'user_start', timestamp: t0 + 300 },
+      ], { language: 'en', busy: true });
+      assert.deepEqual(orderOf(lane2173.items),
+        ['user:turn one', 'user:turn two', 'recovery:child-2173-op', 'user:turn three'],
+        'excluding priorTimeline send_error ghost keeps priorUserSlices aligned so turn-2 recovery stays before turn three');
+    }
+
+    // Site 3 (hydrateNativeLane — ui_turn_index alignment lane.timeline exclusion):
+    // Ghost sits between turn_1 (Interrupted) and open turn_2 with NO persisted
+    // ghost bubble. Excluding turn_ghost makes visibleMergedStarts align 1:1
+    // with hydrated users (length 2) so turn_1 gets ui_turn_index=0 and turn_2
+    // gets ui_turn_index=1; discarding it enters the deficit branch and deletes
+    // ui_turn_index on both visible starts.
+    {
+      const lane3126 = createNativeLane();
+      hydrateNativeLane(lane3126, {
+        messages: [userMsg('first real turn'), userMsg('second real turn')],
+      }, [
+        { turn_id: 'turn_1', event: 'user_start', timestamp: t0 },
+        { turn_id: 'turn_1', event: 'assistant_done', timestamp: t0 + 50, status: 'Interrupted', error: 'Rate limit exceeded: turn one' },
+        { turn_id: 'turn_ghost_3126', event: 'user_start', timestamp: t0 + 100 },
+        { turn_id: 'turn_ghost_3126', event: 'assistant_done', timestamp: t0 + 110, status: 'send_error' },
+        { turn_id: 'turn_2', event: 'user_start', timestamp: t0 + 200 },
+      ], { language: 'en', busy: true });
+      const start3126 = id => lane3126.timeline.find(event => event.event === 'user_start' && event.turn_id === id);
+      assert.equal(start3126('turn_1')?.ui_turn_index, 0,
+        'excluding lane.timeline send_error ghost stamps aligned ui_turn_index=0 on turn_1');
+      assert.equal(start3126('turn_2')?.ui_turn_index, 1,
+        'excluding lane.timeline send_error ghost stamps aligned ui_turn_index=1 on turn_2');
+      assert.equal(start3126('turn_ghost_3126')?.ui_turn_index, undefined,
+        'send_error ghost itself stays unindexed');
+      const turns3126 = projectNativeLane(lane3126, 'ghost-3126', { language: 'en' }).turns;
+      assert.deepEqual(turns3126.map(turn => turn.userText), ['first real turn', 'second real turn']);
+      assert.equal(turns3126[0].status, 'Interrupted',
+        'turn 1 keeps its Interrupted terminal via aligned ui_turn_index');
+      assert.ok(String(turns3126[0].error || '').includes('Rate limit exceeded: turn one'),
+        'turn 1 retains its own error card');
+      assert.notEqual(turns3126[1].status, 'Interrupted',
+        'turn 2 must not inherit turn 1 Interrupted');
+      assert.equal(turns3126[1].error, null,
+        'turn 2 stays error-free');
+    }
+
+    // Site 4 (hydrateNativeLane — priorStartTextByTurnId priorTimeline exclusion):
+    // Excluding ui_ghost_3137 aligns priorVisibleStarts with priorUserTexts so
+    // the unpaired local start matches its hydrated bubble by text (slot 2)
+    // instead of falling back to the last positional trailing slot (slot 3).
+    {
+      const lane3137 = createNativeLane();
+      lane3137.items.push(
+        { id: 1, type: 'user', text: 'other prompt' },
+        { id: 2, type: 'user', text: 'target prompt' },
+      );
+      lane3137.timeline.push(
+        { turn_id: 'ui_other_3137', event: 'user_start', timestamp: t0 + 5 },
+        { turn_id: 'ui_ghost_3137', event: 'user_start', timestamp: t0 - 500_000 },
+        { turn_id: 'ui_ghost_3137', event: 'assistant_done', timestamp: t0 - 499_900, status: 'send_error' },
+        { turn_id: 'ui_target_3137', event: 'user_start', timestamp: t0 - 400_000 },
+      );
+      hydrateNativeLane(lane3137, {
+        messages: [
+          userMsg('fetched one'),
+          userMsg('fetched two'),
+          userMsg('target prompt'),
+          userMsg('trailing prompt'),
+        ],
+      }, [
+        { turn_id: 'turn_fetched_3137', event: 'user_start', timestamp: t0 },
+      ], { language: 'en', busy: false });
+      const targetStart = lane3137.timeline.find(event => event.event === 'user_start' && event.turn_id === 'ui_target_3137');
+      assert.equal(targetStart?.ui_turn_index, 2,
+        'excluding priorTimeline send_error ghost aligns priorStartTextByTurnId to slot 2 instead of positional slot 3');
+    }
+
+    // Site 5 (mapLocalTurnIdsToFetched — ghostTurnIds exclusion):
+    // When a send_error ghost turn shares a foreground operation_id with the
+    // real fetched turn (beyond the 5-minute timestamp pairing window), an
+    // earlier clock anchor lets timestamp proximity pair the local start onto
+    // the nearby ghost if op-mapping fails. Excluding the ghost leaves a unique
+    // op-match target (turn_real_map); discarding it makes fetchedByOp ambiguous
+    // (size 2) and lets timestamp proximity hijack ui_local_map onto turn_ghost_map.
+    {
+      const opMapFetched = {
+        operation_id: 'op-ghost-map', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline,
+      };
+      const opMapLocal = {
+        ...opMapFetched, attempt: 2, next_retry_at_ms: deadline + 15_000,
+      };
+      const lane1564 = createNativeLane();
+      lane1564.items.push(
+        { id: 1, type: 'user', text: 'anchor turn' },
+        { id: 2, type: 'user', text: 'real turn' },
+        { id: 3, type: 'system', turnErrorNotice: true, text: 'waiting map', modelRecovery: { ...opMapLocal } },
+      );
+      lane1564.timeline.push(
+        { turn_id: 'turn_anchor_map', event: 'user_start', timestamp: t0 - 1005 },
+        { turn_id: 'turn_anchor_map', event: 'assistant_done', timestamp: t0 - 505, status: 'Completed' },
+        { turn_id: 'ui_local_map', event: 'user_start', timestamp: t0 + 5 },
+        { turn_id: 'ui_local_map', event: 'model_recovery', timestamp: t0 + 15, model_recovery: { ...opMapLocal } },
+      );
+      hydrateNativeLane(lane1564, {
+        messages: [userMsg('anchor turn'), userMsg('real turn')],
+      }, [
+        { turn_id: 'turn_anchor_map', event: 'user_start', timestamp: t0 - 1000 },
+        { turn_id: 'turn_anchor_map', event: 'assistant_done', timestamp: t0 - 500, status: 'Completed' },
+        { turn_id: 'turn_ghost_map', event: 'user_start', timestamp: t0 },
+        { turn_id: 'turn_ghost_map', event: 'model_recovery', timestamp: t0 + 10, model_recovery: { ...opMapFetched } },
+        { turn_id: 'turn_ghost_map', event: 'assistant_done', timestamp: t0 + 200, status: 'send_error' },
+        { turn_id: 'turn_real_map', event: 'user_start', timestamp: t0 + 400_000 },
+        { turn_id: 'turn_real_map', event: 'model_recovery', timestamp: t0 + 400_010, model_recovery: { ...opMapFetched } },
+      ], { language: 'en', busy: true });
+      const localMapRow = lane1564.timeline.find(event => (
+        event.event === 'model_recovery' && event.model_recovery?.attempt === 2
+      ));
+      assert.equal(localMapRow?.turn_id, 'turn_real_map',
+        'excluding send_error ghost in mapLocalTurnIdsToFetched binds local recovery to turn_real_map, never turn_ghost_map');
+      assert.deepEqual(lane1564.timeline.filter(event => event.event === 'user_start').map(event => event.turn_id),
+        ['turn_anchor_map', 'turn_ghost_map', 'turn_real_map'],
+        'ui_local_map pairs cleanly onto turn_real_map without leaving a duplicate start');
+    }
+  }
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });
