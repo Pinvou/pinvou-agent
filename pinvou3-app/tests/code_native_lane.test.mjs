@@ -682,6 +682,30 @@ try {
   assert.equal(lane5Users.length, 4, '超过 30 秒窗口的装饰回声不并入本地气泡');
   assert.equal(lane5Users[3].text, '第二句\n\n📎 ["b.png"]', '窗口外的回声按回声文本独立成泡');
 
+  // Text-branch dedup outside the 30s window: an echo whose text matches the
+  // local user bubble still dedupes when localEchoTs is past the 30s window,
+  // isolating the `lastUser.text === content` conjunct.
+  const lane5StartsBefore = lane5.timeline.filter(event => event.event === 'user_start').length;
+  const idLateTextEcho = appendLocalUserMessage(lane5, 'late matching plain text echo');
+  lane5.items.find(item => item.id === idLateTextEcho).localEchoTs = Date.now() - 31_000;
+  const lane5EpochBeforeEcho = lane5.eventEpoch;
+  const lateTextChanged = applyNativeChatEvent(lane5, 'chat:user_message', {
+    session_id: 's5',
+    content: 'late matching plain text echo',
+  });
+  assert.equal(lateTextChanged, false,
+    'matching text echo outside the 30s window must dedupe via the text branch');
+  const lane5UsersAfterTextEcho = lane5.items.filter(item => item.type === 'user');
+  assert.equal(lane5UsersAfterTextEcho.length, 5,
+    'matching text echo outside the 30s window must not append a duplicate user bubble');
+  assert.equal(lane5UsersAfterTextEcho[4].text, 'late matching plain text echo');
+  assert.equal(lane5UsersAfterTextEcho[4].localEchoTs, undefined,
+    'text-branch dedup clears localEchoTs on the matched bubble');
+  assert.equal(lane5.timeline.filter(event => event.event === 'user_start').length, lane5StartsBefore + 1,
+    'text-branch dedup must not record a duplicate user_start');
+  assert.equal(lane5.eventEpoch, lane5EpochBeforeEcho,
+    'text-branch dedup early return must not move eventEpoch');
+
   // ── 后台 shell 任务终态：工具卡更新为最终状态并合并输出尾段 ──────
   const lane6 = createNativeLane();
   applyNativeChatEvent(lane6, 'chat:tool_start', { session_id: 's6', id: 'call-sh', name: 'exec_shell', args: { command: 'npm test' } });
@@ -1600,8 +1624,50 @@ try {
     assert.equal(starts[0].turn_id, 'turn_backend_wait');
     assert.ok(raceWaiting.timeline.filter(event => event.event === 'model_recovery')
       .every(event => event.turn_id === 'turn_backend_wait'), 'surviving local recovery rows bind to owning timing turn_id');
-    assert.equal(raceWaiting.items.filter(item => item.modelRecovery?.operation_id === 'race-wait-1'
-      && item.modelRecovery.state === 'waiting').length, 1, 'live and persisted waits merge to one item');
+    const mergedRaceWaits = raceWaiting.items.filter(item => item.modelRecovery?.operation_id === 'race-wait-1'
+      && item.modelRecovery.state === 'waiting');
+    assert.equal(mergedRaceWaits.length, 1, 'live and persisted waits merge to one item');
+    assert.equal(mergedRaceWaits[0].modelRecovery.attempt, 2,
+      'merged recovery item must carry the live attempt 2, not the stale persisted attempt 1');
+    assert.equal(mergedRaceWaits[0].modelRecovery.next_retry_at_ms, liveWaitReceipt.next_retry_at_ms,
+      'merged recovery item must keep the live attempt retry deadline');
+    assert.ok(mergedRaceWaits[0].text.includes('2/20'),
+      `merged recovery item copy must reflect live attempt 2, got: ${mergedRaceWaits[0].text}`);
+
+    // Mixed-form companion: when the lagging persisted snapshot carries an
+    // op-less attempt-1 row (not pre-folded by analyzeRecoveryTimeline), the
+    // placements merge (preferCandidateReceipt / preferNewerRecoveryReceipt)
+    // itself chooses live attempt 2 over stale persisted attempt 1.
+    const liveMixedReceipt = {
+      operation_id: 'race-wait-mixed', state: 'waiting', attempt: 2, max_attempts: 20,
+      next_retry_at_ms: Date.now() + 150_000,
+    };
+    const raceMixed = createNativeLane();
+    appendLocalUserMessage(raceMixed, 'live mixed waiting turn');
+    applyNativeChatEvent(raceMixed, 'chat:transient_error', { model_recovery: liveMixedReceipt }, { language: 'en' });
+    const liveMixedRow = raceMixed.timeline.find(event => event.event === 'model_recovery');
+    hydrateNativeLane(raceMixed, {
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'live mixed waiting turn' }] }],
+    }, [
+      { turn_id: 'turn_backend_mixed', event: 'user_start', timestamp: liveMixedRow.timestamp - 50 },
+      {
+        turn_id: 'turn_backend_mixed',
+        event: 'model_recovery',
+        timestamp: liveMixedRow.timestamp + 20,
+        model_recovery: {
+          state: 'waiting', attempt: 1, max_attempts: 20,
+          next_retry_at_ms: liveMixedReceipt.next_retry_at_ms - 15_000,
+        },
+      },
+    ], { language: 'en' });
+    const mergedMixedWaits = raceMixed.items.filter(item => item.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly);
+    assert.equal(mergedMixedWaits.length, 1, 'mixed-form live attempt 2 and persisted op-less attempt 1 merge to one item');
+    assert.equal(mergedMixedWaits[0].modelRecovery.attempt, 2,
+      'mixed-form merge must pick live attempt 2 over stale persisted attempt 1');
+    assert.equal(mergedMixedWaits[0].modelRecovery.operation_id, 'race-wait-mixed',
+      'mixed-form merge must preserve the live operation_id');
+    assert.equal(mergedMixedWaits[0].modelRecovery.next_retry_at_ms, liveMixedReceipt.next_retry_at_ms,
+      'mixed-form merge must keep the live attempt deadline');
   }
 
   // Fetched snapshot has only waiting for operation X, while local lane raced to
