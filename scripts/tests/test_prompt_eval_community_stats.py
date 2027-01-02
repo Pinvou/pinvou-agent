@@ -1729,6 +1729,59 @@ class IdentityTypingAndStatsHygieneTests(unittest.TestCase):
                                  "(RED pre-fix: bare sorted() TypeError)")
                 self.assertIn("receipt row variant must be a string", result.stderr)
 
+    def test_wrong_typed_run_id_is_named_at_read_time(self):
+        # Round-r14 F2 typing pin: both summarizer readers have rejected a
+        # wrong-typed run_id (int/bool) with a named error since the
+        # run_id dedup-key hardening, but nothing pinned the check — a
+        # deleted check would regress silently into the unhashable-key
+        # handler or a bare aggregation crash. RED proof: deleting either
+        # reader's run_id type check turns these legs RED (mutation probe
+        # recorded in the fix report).
+        for script in ("summarize-prompt-eval.py", "summarize-prompt-community.py"):
+            for bad_run_id in (5, True):
+                with self.subTest(summarizer=script, run_id=bad_run_id), \
+                        tempfile.TemporaryDirectory() as directory:
+                    rows = [self._receipt_row(turn=0, run_id=bad_run_id)]
+                    self._write_run(directory, rows)
+                    command = [sys.executable, str(SCRIPTS_STATS / script),
+                               str(Path(directory) / "results.jsonl")]
+                    if script.endswith("community.py"):
+                        command += ["--repetitions", "1"]
+                    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+                    self.assertNotEqual(result.returncode, 0)
+                    # The named (file:line) form is load-bearing: the
+                    # downstream family_groups mirror raises the same
+                    # message pathlessly, so a deleted reader check must
+                    # still turn this leg RED (mutation-verified).
+                    self.assertIn("results.jsonl:1: receipt row run_id must be a string or null",
+                                  result.stderr,
+                                  "a wrong-typed run_id must be named at read time")
+                    self.assertNotIn("ValueError: receipt row run_id must be a string or null",
+                                     result.stdout + result.stderr,
+                                     "the bare pathless aggregation error must not surface")
+
+    def test_run_id_typing_keeps_the_string_and_null_allowances(self):
+        # Control legs for the run_id typing pin: the check must keep
+        # admitting exactly the shapes the writers emit and the legacy
+        # corpora carry — a non-null string and explicit null — so a
+        # tightened check (e.g. rejecting null) cannot slip in unnoticed.
+        for script, extra in (("summarize-prompt-eval.py", []),
+                              ("summarize-prompt-community.py", ["--repetitions", "1"])):
+            for run_id in (self.RUN_ID, None):
+                with self.subTest(summarizer=script, run_id=run_id), \
+                        tempfile.TemporaryDirectory() as directory:
+                    rows = [self._receipt_row(turn=0, run_id=run_id, variant="baseline"),
+                            self._receipt_row(turn=0, run_id=run_id, variant="candidate")]
+                    (Path(directory) / "results.jsonl").write_text(
+                        "".join(json.dumps(row, ensure_ascii=True) + "\n" for row in rows),
+                        encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPTS_STATS / script),
+                         str(Path(directory) / "results.jsonl")] + extra,
+                        capture_output=True, text=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr[-400:])
+                    self.assertNotIn("run_id must be a string or null", result.stderr)
+
     def test_negative_repetition_is_named_at_read_time(self):
         # Round-r9 P3 (B7 probe): repetition -1 passes the plain-int typing
         # but crashes family_groups with a bare pathless ValueError
