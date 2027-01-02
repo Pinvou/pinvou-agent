@@ -278,7 +278,8 @@ def run_isolated(argv, **kwargs):
     洪泛字节整块缓存在控制器内存里，OOM 抢先于一切超时。因此本函数只
     接受有界契约能兑现的 kwargs（cwd/env/timeout/input，text 捕获始终
     开启）；check=True、capture_output=False、text=False、其他 errors
-    策略等一律 ValueError 响亮拒绝，绝不静默丢弃语义。超限结果按
+    策略、或在调用方自管 stdout/stderr 时传入 capture_cap 等一律
+    ValueError 响亮拒绝，绝不静默丢弃语义。超限结果按
     fail-closed 返回：returncode 强制非零、截断流视为未验证、命名原因
     （child_output_exceeded_capture_cap）写入返回的 stderr 并暴露在
     capture_reason 属性上。"""
@@ -307,6 +308,11 @@ def run_isolated(argv, **kwargs):
             raise ValueError(
                 "run_isolated requires stdout and stderr fds together when "
                 "caller-owned capture plumbing is passed")
+        caller_capture_cap = kwargs.pop("capture_cap", None)
+        if caller_capture_cap is not None:
+            raise ValueError(
+                "run_isolated cannot honor capture_cap when caller-owned "
+                "stdout/stderr capture plumbing is passed")
         return _spawn_plain(argv, cwd=kwargs.pop("cwd", None),
                             input=kwargs.pop("input", None),
                             stdout=caller_stdout, stderr=caller_stderr,

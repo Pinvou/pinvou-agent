@@ -432,6 +432,39 @@ class BoundedCapturePins(unittest.TestCase):
             sandbox.run_isolated([sys.executable, "-c", "pass"],
                                  capture_output=True, text=True, stdout=199)
 
+    def test_run_isolated_rejects_capture_cap_with_caller_owned_fds(self):
+        # Round-r14 L1 F4: capture_cap is in run_isolated's allowed kwargs
+        # for the bounded_run branch, but the caller-owned stdout/stderr
+        # branch bypasses bounded_run and previously ignored capture_cap
+        # silently, violating the loud-rejection contract. Any non-None
+        # capture_cap on the caller-owned branch must raise ValueError
+        # before spawning; capture_cap without caller-owned fds still
+        # routes through bounded_run and enforces that cap.
+        for cap in (1024, 0):
+            with self.subTest(capture_cap=cap):
+                with tempfile.TemporaryFile("w+") as sink:
+                    with self.assertRaisesRegex(ValueError, "capture_cap"):
+                        sandbox.run_isolated(
+                            [sys.executable, "-c", "print('SHOULD_NOT_RUN')"],
+                            capture_output=True, text=True,
+                            stdout=sink, stderr=sink, capture_cap=cap,
+                            timeout=15)
+                    sink.flush()
+                    sink.seek(0)
+                    self.assertEqual(
+                        sink.read(), "",
+                        "rejected call must fail before spawning the child")
+        # Control: capture_cap without caller-owned fds still enforces the
+        # caller-supplied ceiling through bounded_run.
+        code = "import sys; sys.stdout.write('X' * 2048); sys.stdout.flush()"
+        result = sandbox.run_isolated(
+            [sys.executable, "-c", code],
+            capture_output=True, text=True, capture_cap=1024, timeout=15)
+        self.assertTrue(result.capture_exceeded)
+        self.assertEqual(result.capture_reason, CAP_REASON)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(CAP_REASON, result.stderr)
+
 
 class VerdictMarkerCountStrictnessPins(unittest.TestCase):
     """B7-3: `unexpected_successes` was the only marker count read with a
