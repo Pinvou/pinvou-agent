@@ -12,6 +12,15 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 BASH = shutil.which("bash")
+EXPECTED_COMMIT_COUNT_CONDITION = 'if [[ "$commit_count" == "$EXPECTED_COMMITS" ]]; then'
+
+
+def _assert_commit_count_condition(source):
+    matches = re.findall(r'^if \[\[ "\$commit_count".*$', source, flags=re.M)
+    if matches != [EXPECTED_COMMIT_COUNT_CONDITION]:
+        raise AssertionError(
+            f"commit count condition must be {EXPECTED_COMMIT_COUNT_CONDITION!r}, got {matches}"
+        )
 
 
 def isolated_git_env():
@@ -51,28 +60,35 @@ class ForkGuardAncestryTests(unittest.TestCase):
             args.extend(["-p", parent])
         return self.git(*args)
 
-    def run_gate(self, maintenance):
+    def run_gate(self, maintenance, head=None, expected_commits=3):
         # Execute the production topology block, stopping before unrelated
         # file fingerprints. No network, fake Git, or production checkout edits.
         source = (ROOT / "scripts/fork-guard.sh").read_text(encoding="utf-8")
+        _assert_commit_count_condition(source)
+        head_value = head or self.head
+        if head is not None:
+            self.git("update-ref", "HEAD", head)
         source, boundary, remainder = source.partition(
             '\nbold "── 第 1 层：登记主题与父仓适配指纹 ──"\n'
         )
         self.assertTrue(boundary, "missing topology/fingerprint boundary")
-        self.assertRegex(remainder, r"\A# 格式：[^\n]*\nfingerprints=\(")
+        self.assertRegex(remainder, r"\A# 格式：[^\n]*\n(?:#[^\n]*\n)*fingerprints=\(")
         for name, value in {
             "EXPECTED_UPSTREAM": self.upstream,
             "R1_CLOSURE": self.r1,
-            "EXPECTED_HEAD": self.head,
+            "EXPECTED_HEAD": head_value,
             "MAINTENANCE_BASE": maintenance,
         }.items():
             source, count = re.subn(rf'^{name}="[^"]*"$', f'{name}="{value}"', source, flags=re.M)
             self.assertEqual(count, 1)
-        source, count = re.subn(r"^EXPECTED_COMMITS=\d+$", "EXPECTED_COMMITS=3", source, flags=re.M)
+        source, count = re.subn(
+            r"^EXPECTED_COMMITS=\d+$", f"EXPECTED_COMMITS={expected_commits}", source, flags=re.M
+        )
         self.assertEqual(count, 1)
+        _assert_commit_count_condition(source)
         script = self.root / "scripts/fork-guard.sh"
         script.parent.mkdir()
-        script.write_text(source + '\nexit "$fail"\n', encoding="utf-8", newline="\n")
+        script.write_bytes((source + '\nexit "$fail"\n').encode("utf-8"))
         return subprocess.run(
             [BASH, "scripts/fork-guard.sh", "--fast"], cwd=self.root,
             env=isolated_git_env(),
@@ -93,6 +109,33 @@ class ForkGuardAncestryTests(unittest.TestCase):
         result = self.run_gate("f" * 40)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("does not contain public maintenance base", result.stdout)
+
+    def test_commit_count_condition_is_pinned_exactly(self):
+        source = (ROOT / "scripts/fork-guard.sh").read_text(encoding="utf-8")
+        _assert_commit_count_condition(source)
+        mutant = source.replace(
+            EXPECTED_COMMIT_COUNT_CONDITION,
+            'if [[ "$commit_count" -ge 0 ]]; then',
+            1,
+        )
+        self.assertNotEqual(mutant, source)
+        with self.assertRaises(AssertionError):
+            _assert_commit_count_condition(mutant)
+
+    def test_fewer_commits_than_expected_fail(self):
+        # upstream..maintenance is 2 commits (r1, maintenance), expected 3.
+        result = self.run_gate(self.maintenance, head=self.maintenance)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("2 commits above v0.9.12; expected 3", result.stdout)
+
+    def test_more_commits_than_expected_fail(self):
+        # Extend candidate by 96 commits so upstream..HEAD is 99 commits, expected 3.
+        tip = self.head
+        for index in range(96):
+            tip = self.commit(f"extra {index}", tip)
+        result = self.run_gate(self.maintenance, head=tip)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("99 commits above v0.9.12; expected 3", result.stdout)
 
 
 @unittest.skipUnless(BASH, "requires bash")
@@ -128,7 +171,7 @@ class GitEnvironmentIsolationTests(unittest.TestCase):
                      for path in root.rglob("*") if path.is_file()}
             self.assertEqual(after, before, "fixture changed the foreign repository or index")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("Ran 3 tests", result.stderr)
+            self.assertIn("Ran 6 tests", result.stderr)
 
 
 if __name__ == "__main__":

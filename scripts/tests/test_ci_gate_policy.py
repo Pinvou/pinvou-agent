@@ -1,7 +1,9 @@
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -5785,22 +5787,26 @@ def _invocation_lines(path):
 # space-form value and as the next flag, so a failing line
 # (`npm -! -! …` with no `ci`) made the engine enumerate a Fibonacci
 # number of partitions, and one crafted line in any walked file wedged
-# the walker. Two independent defenses:
+# the walker. Three guards keep the partition unique without possessive
+# quantifiers (`*+` requires Python 3.11+, while this suite also runs on
+# Python 3.9):
 #   * `(?!-)` keeps value tokens and flag tokens in disjoint classes —
 #     a dash-prefixed token is always a flag, never a value — so the
-#     partition ambiguity is gone at the language level. The narrowed
-#     corner (a dash-prefixed space-form value that is not itself a
-#     valid flag, e.g. `npm --prefix - ci`) is rejected by npm itself
+#     flag/value partition ambiguity is gone at the language level. The
+#     narrowed corner (a dash-prefixed space-form value that is not itself
+#     a valid flag, e.g. `npm --prefix - ci`) is rejected by npm itself
 #     and pinned below.
-#   * `(?!ci\b)` plus the possessive `*+` loop keep the greedy parse
-#     committed: without the ci guard a value could swallow the ` ci`
-#     token the trailing anchor needs and possessive matching could not
-#     give it back; with it, the committed parse is the only viable one.
-#     The possessive form is also CodeQL's documented remediation for
-#     py/redos, so the rule stays closed (the guarded but backtracking
-#     form kept the alert open on e12238aff). Possessive quantifiers
-#     need Python 3.11+; CI pins 3.12/3.x and the dev floor is 3.12.
-_NPM_CI_LANE_RX = r"\bnpm(?: --?[^\s=]+(?:=\S+|\s+(?!-)(?!ci\b)\S+)?)*+ ci\b"
+#   * `(?!ci\b)` keeps the ` ci` anchor token out of space-form values.
+#   * `[^\s=-]` immediately after `--?` forbids `-` as the first character
+#     of a flag body. Without it, `[^\s=]+` after `--?` can split `--a`
+#     either as `-` + `-a` or `-` + `--a` / `a`, giving two equivalent
+#     splits per flag token (2^N backtracking on `"npm " + "--a "*n` with
+#     no `ci` tail, measured >3s at n=24). With dash ownership unique there
+#     is exactly one partition per token, so plain `*` stays linear. A bare
+#     ` --` end-of-options separator (e.g. `npm -- ci`) gets its own branch;
+#     it requires a space right after `--`, disjoint from flag bodies, so
+#     `npm -- ci` is still bounded without adding backtracking ambiguity.
+_NPM_CI_LANE_RX = r"\bnpm(?: --| --?[^\s=-][^\s=]*(?:=\S+|\s+(?!-)(?!ci\b)\S+)?)* ci\b"
 # The per-leg bound that must END the head before a matched lane:
 # an inline GNU timeout with --kill-after, or the journey helper.
 _LANE_HEAD_BOUND_RX = r"(?:timeout --kill-after=\d+ \d+|run_with_timeout \d+)\s*$"
@@ -5929,16 +5935,25 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
         # IT exits — drain timing must measure the deadline, not the pipe.
         # Redirect both streams to a file instead.
         out_path = os.path.join(tmp, "out.log")
-        started = time.monotonic()
-        with open(out_path, "w", encoding="utf-8") as out:
-            completed = subprocess.run(
-                ["bash", str(ROOT / "scripts/ci/npm-ci-bounded.sh"), "1"],
-                stdout=out,
-                stderr=out,
-                env=env,
-                timeout=60,
-            )
-        elapsed = time.monotonic() - started
+        # On a heavily loaded host perl/bash startup can occasionally eat the
+        # whole 1s budget before fake npm writes grandchild.pid; retry only
+        # that never-spawned setup case (the orphan assertion still runs in
+        # full whenever the grandchild existed).
+        for _attempt in range(3):
+            if os.path.exists(grandchild_pid_path):
+                os.unlink(grandchild_pid_path)
+            started = time.monotonic()
+            with open(out_path, "w", encoding="utf-8") as out:
+                completed = subprocess.run(
+                    ["bash", str(ROOT / "scripts/ci/npm-ci-bounded.sh"), "1"],
+                    stdout=out,
+                    stderr=out,
+                    env=env,
+                    timeout=60,
+                )
+            elapsed = time.monotonic() - started
+            if os.path.exists(grandchild_pid_path):
+                break
         with open(out_path, "r", encoding="utf-8") as handle:
             output_text = handle.read()
         self.assertNotEqual(
@@ -5963,7 +5978,8 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
         # direct-child-only kill would leave it installing for another ~29s
         # while the caller already failed the step. Poll briefly for the
         # SIGKILL propagation, then hard-assert.
-        grandchild_pid = int(open(grandchild_pid_path, encoding="utf-8").read().strip())
+        with open(grandchild_pid_path, encoding="utf-8") as handle:
+            grandchild_pid = int(handle.read().strip())
 
         def grandchild_completed():
             # Non-destructive completion check. Native Windows Python's
@@ -6160,8 +6176,8 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             "timeout --kill-after=15 600 npm --prefix pinvou3-app --no-audit ci",
             "flag after a space-form value",
         )
-        # A flag directly before `ci` must match: under the possessive
-        # loop this is exactly the shape a dropped `(?!ci\b)` value guard
+        # A flag directly before `ci` must match: this is the shape a
+        # dropped `(?!ci\b)` value guard
         # breaks (the committed value would swallow the ` ci` anchor).
         lane("timeout --kill-after=15 600 npm --no-audit ci", "flag directly before ci")
 
@@ -6171,15 +6187,14 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
         # next flag, so a failing line (`npm -! -! …` with no `ci`) made the
         # backtracking engine enumerate a Fibonacci number of partitions —
         # 28 tokens already cost 60ms, doubling per +2 tokens, and one such
-        # line in any walked file would wedge the walker. The `(?!-)` guard
-        # makes value and flag tokens disjoint and the possessive loop
-        # commits the single viable parse, so these runs are linear by
-        # construction. At this size the unguarded matcher cannot finish
+        # line in any walked file would wedge the walker. The `(?!-)` value
+        # guard plus `[^\s=-]` after `--?` give each flag token a single
+        # parse, so plain `*` stays linear without a Python 3.11+ possessive
+        # quantifier. At this size the unguarded matcher cannot finish
         # before the job cap, so completing with these verdicts is the
         # regression signal for a dropped guard — no wall-clock assertion
-        # needed. (Dropping only the possessive keeps runtime linear; that
-        # regression re-opens the CodeQL alert and is caught by the scan,
-        # not by this pin.)
+        # needed. (The `--a` double-dash ambiguity is pinned under a
+        # subprocess timeout in the test below.)
         unbounded = "npm" + " -!" * 20000
         self.assertIsNone(re.search(_NPM_CI_LANE_RX, unbounded))
         bounded = "timeout --kill-after=15 600 " + "npm" + " -!" * 20000 + " ci"
@@ -6190,6 +6205,116 @@ class NpmCiBoundsPolicyTests(unittest.TestCase):
             _LANE_HEAD_BOUND_RX,
             "bound not required at the head end of the flag-token run",
         )
+
+    def test_npm_lane_matcher_valid_flag_table(self):
+        # Real lane shapes enumerated from the repo workflows/scripts plus
+        # flag attachment permutations and negative lookalikes. Note `ci\b`
+        # is a word boundary, so `ci-extra` still anchors on `ci` (the `-`
+        # boundary matches); non-word-boundary suffixes like `cicd` do not.
+        true_lanes = [
+            "npm ci",
+            "npm --prefix pinvou3-app ci",
+            "npm --prefix remote-control-relay ci",
+            "npm --prefix ../remote-control-relay ci",
+            "npm --prefix=x ci",
+            "npm --registry https://example.test ci",
+            "npm --cache=/tmp/c ci",
+            "npm --no-audit ci",
+            "npm --no-audit --registry https://example.test --cache=/tmp/c ci",
+            "npm -g --prefix=/opt/npm ci",
+            "npm --registry https://example.test --no-audit ci",
+            "npm --registry ci",
+            "npm -- ci",
+            "npm --no-audit -- ci",
+            "npm -- ci --dry-run",
+        ]
+        false_lanes = [
+            "npm run ci",
+            "npm install ci",
+            "npm --prefix pinvou3-app run ci",
+            "npm --prefix - ci",
+            "npm --registry https://example.test install",
+            "npm --no-audit cicd",
+            "npm ci2",
+            "npm -- ci2",
+            "npm --registry=ci install",
+            "npm --flag -a",
+        ]
+        for line in true_lanes:
+            with self.subTest(line=line):
+                match = re.search(_NPM_CI_LANE_RX, line)
+                self.assertIsNotNone(match, f"valid lane not matched: {line!r}")
+                bounded_line = "timeout --kill-after=15 600 " + line
+                bounded_match = re.search(_NPM_CI_LANE_RX, bounded_line)
+                self.assertIsNotNone(bounded_match)
+                self.assertRegex(
+                    bounded_line[: bounded_match.start()], _LANE_HEAD_BOUND_RX
+                )
+        for line in false_lanes:
+            with self.subTest(line=line):
+                self.assertIsNone(
+                    re.search(_NPM_CI_LANE_RX, line),
+                    f"non-lane matched: {line!r}",
+                )
+        # `ci\b` boundary semantics pinned explicitly so future edits to
+        # the lookahead must make a deliberate choice here.
+        self.assertIsNotNone(re.search(_NPM_CI_LANE_RX, "npm --flag ci-extra"))
+
+    def test_npm_lane_matcher_redos_double_dash_runs_stay_linear(self):
+        # `"npm " + "--a "*n` (no `ci`) has 2^N dash-ownership partitions
+        # if `[^\s=]+` may eat the second dash; at n=28 an exponential
+        # matcher runs for minutes while the linear matcher finishes in
+        # microseconds. Run each interpreter in a fresh subprocess with a
+        # 3s timeout so an exponential regression reliably times out,
+        # and verify Python 3.9 `re.compile` compatibility (no `*+`).
+        script = (
+            "import json, re, sys, time\n"
+            "rx = re.compile(sys.argv[1])\n"
+            "times = {}\n"
+            "for label, seq in (('flag', '--a '), ('bare', '-- ')):\n"
+            "    for n in (10, 20, 28, 40):\n"
+            "        line = 'npm ' + seq * n\n"
+            "        start = time.perf_counter()\n"
+            "        found = rx.search(line)\n"
+            "        times[label + ':' + str(n)] = (time.perf_counter() - start) * 1000\n"
+            "        if found is not None:\n"
+            "            raise SystemExit('unexpected lane match without ci tail: ' + label)\n"
+            "    if rx.search('npm ' + seq * 40 + 'ci') is None:\n"
+            "        raise SystemExit('expected lane match with ci tail: ' + label)\n"
+            "print(json.dumps(times))\n"
+        )
+        interpreters = []
+        for candidate in (
+            sys.executable,
+            "/usr/bin/python3",
+            "/opt/homebrew/bin/python3",
+        ):
+            resolved = os.path.realpath(candidate)
+            if resolved not in interpreters and os.path.isfile(candidate):
+                interpreters.append(resolved)
+        self.assertTrue(interpreters, "no Python interpreter found for ReDoS probe")
+        for interpreter in interpreters:
+            try:
+                completed = subprocess.run(
+                    [interpreter, "-c", script, _NPM_CI_LANE_RX],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+            except subprocess.TimeoutExpired:
+                self.fail(
+                    f"{interpreter}: _NPM_CI_LANE_RX exceeded 3s on "
+                    "'npm ' + '--a '*28 without ci (exponential backtracking)"
+                )
+            self.assertEqual(
+                completed.returncode, 0,
+                f"{interpreter}: probe failed: {completed.stderr}",
+            )
+            timings = json.loads(completed.stdout.strip())
+            for ms in timings.values():
+                self.assertLess(
+                    ms, 100.0, f"{interpreter}: regex search took {ms:.3f}ms"
+                )
 
     def test_release_script_npm_ci_lanes_use_the_guarded_helper(self):
         # The release scripts run on maintainer machines, including macOS
@@ -6844,6 +6969,399 @@ class CurlBoundsPolicyTests(unittest.TestCase):
                 any(re.search(_PIP_INSTALL_LANE_RX, line) for line in _invocation_lines(mjs_lane)),
                 "pip walker matcher must see lanes inside .mjs script sources",
             )
+
+
+class TestedSourceRouteCoverageTests(unittest.TestCase):
+    """Curated source -> contract test -> CI job route cross-checks (#963 review).
+
+    `required-gate` accepts `skipped` for path-gated jobs, so a source-only edit
+    whose paths match no filter group gating a job that runs the contract test
+    can merge green. Rather than parsing arbitrary JS readFileSync expressions,
+    pin the concrete asserted source paths and the step/job that executes them.
+    """
+
+    def setUp(self):
+        self.workflow = PR_WORKFLOW.read_text(encoding="utf-8")
+        self.changes = _changes_block(self.workflow)
+        self.required_gate = _without_yaml_comments(
+            _extract_job_block(self.workflow, "required-gate")
+        )
+        self.package_json = json.loads(
+            (ROOT / "pinvou3-app/package.json").read_text(encoding="utf-8")
+        )
+
+    def _assert_runner_covers(self, source, test, job, fragment, auto_discovery):
+        job_block = _extract_job_block(self.workflow, job)
+        self.assertIn("needs: changes", job_block)
+        self.assertIn("- " + job + "\n", self.required_gate)
+
+        job_if = _extract_job_level_if(job_block)
+        groups = re.findall(
+            r"needs\.changes\.outputs\.([A-Za-z0-9_]+) == 'true'", job_if
+        )
+        self.assertTrue(groups, f"{job} must be gated on changes filter groups")
+
+        matches = [
+            text
+            for _name, text in _steps_of(job_block)
+            if fragment in _without_inline_comments(text)
+        ]
+        self.assertEqual(
+            len(matches), 1,
+            f"{job} must run {test} via exactly one active step matching {fragment!r}",
+        )
+        self.assertIsNone(
+            re.search(r"^ {8}if:", matches[0], re.M),
+            f"{job} step running {test} must not carry its own skip `if:`",
+        )
+
+        if auto_discovery:
+            scripts = self.package_json["scripts"]
+            self.assertIn("npm run test:node", scripts["test"])
+            self.assertTrue(scripts["test:node"].startswith("node --test"))
+            self.assertIsNone(
+                re.search(r"\.test\.[cm]?js\b", scripts["test:node"]),
+                "test:node must rely on default test discovery for this mapping",
+            )
+            self.assertTrue(test.startswith("pinvou3-app/tests/"))
+
+        patterns_by_group = {
+            group: _extract_quoted_paths(_dorny_filter_group(self.changes, group))
+            for group in groups
+        }
+        self.assertTrue(
+            (ROOT / source).is_file(), f"mapped source no longer exists: {source}"
+        )
+        covering = [
+            group
+            for group, patterns in patterns_by_group.items()
+            if _matches_paths_filter(source, patterns)
+        ]
+        self.assertTrue(
+            covering,
+            f"{source} changes match no changes group gating {job}, "
+            f"which runs {test}; edit-only PRs for it would skip {job} "
+            f"(and required-gate accepts skipped)",
+        )
+        return patterns_by_group
+
+    def test_contract_test_sources_trigger_a_job_running_that_test(self):
+        cases = [
+            (
+                "pinvou3-app/scripts/engine-startup-report.mjs",
+                "pinvou3-app/tests/engine_startup_report.test.mjs",
+                "frontend-test",
+                "npm test",
+                True,
+            ),
+            (
+                "pinvou3-app/scripts/audit-compat.mjs",
+                "pinvou3-app/tests/compat_audit.test.mjs",
+                "frontend-test",
+                "npm test",
+                True,
+            ),
+            (
+                "pinvou3-app/src-tauri/src/platform/capabilities.rs",
+                "pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                "windows-codex-runtime-test",
+                "node --test pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/src-tauri/src/features/codex_acp/mod.rs",
+                "pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                "windows-codex-runtime-test",
+                "node --test pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/src-tauri/src/features/codex_acp/install.rs",
+                "pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                "windows-codex-runtime-test",
+                "node --test pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/src-tauri/src/features/codex_acp/platform/mod.rs",
+                "pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                "windows-codex-runtime-test",
+                "node --test pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/src-tauri/src/features/codex_acp/platform/windows.rs",
+                "pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                "windows-codex-runtime-test",
+                "node --test pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/src-tauri/src/platform/os/windows/windows_path.rs",
+                "pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                "windows-codex-runtime-test",
+                "node --test pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/src-tauri/src/platform/process.rs",
+                "pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                "windows-codex-runtime-test",
+                "node --test pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/scripts/tauri/build.js",
+                "pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                "windows-codex-runtime-test",
+                "node --test pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/scripts/tauri/codex-bridge.js",
+                "pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                "windows-codex-runtime-test",
+                "node --test pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/scripts/codex-bridge-runtime/package.json",
+                "pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                "windows-codex-runtime-test",
+                "node --test pinvou3-app/tests/codex_acp_windows_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/src-tauri/resources/platforms/linux/knowledge-host/pinvou-knowledge-host-helper",
+                "pinvou3-app/tests/knowledge_host_packaging.test.mjs",
+                "release-contract-test",
+                "npm --prefix pinvou3-app run test:knowledge-host-packaging",
+                False,
+            ),
+            (
+                "pinvou3-app/scripts/tauri/knowledge-host.js",
+                "pinvou3-app/tests/knowledge_host_packaging.test.mjs",
+                "release-contract-test",
+                "npm --prefix pinvou3-app run test:knowledge-host-packaging",
+                False,
+            ),
+            (
+                "pinvou3-app/src-tauri/config/platforms/linux/tauri.conf.json",
+                "pinvou3-app/tests/knowledge_host_packaging.test.mjs",
+                "release-contract-test",
+                "npm --prefix pinvou3-app run test:knowledge-host-packaging",
+                False,
+            ),
+            (
+                "pinvou3-app/src-tauri/src/app/commands/shared_knowledge_host.rs",
+                "pinvou3-app/tests/knowledge_host_packaging.test.mjs",
+                "release-contract-test",
+                "npm --prefix pinvou3-app run test:knowledge-host-packaging",
+                False,
+            ),
+            (
+                "pinvou3-app/src-tauri/src/features/shared_knowledge_host/platform/linux.rs",
+                "pinvou3-app/tests/knowledge_host_packaging.test.mjs",
+                "release-contract-test",
+                "npm --prefix pinvou3-app run test:knowledge-host-packaging",
+                False,
+            ),
+            (
+                "pinvou3-app/src/features/remote-knowledge/RemoteKnowledgeView.jsx",
+                "pinvou3-app/tests/knowledge_host_packaging.test.mjs",
+                "release-contract-test",
+                "npm --prefix pinvou3-app run test:knowledge-host-packaging",
+                False,
+            ),
+            (
+                "pinvou3-app/run-dev.sh",
+                "pinvou3-app/tests/knowledge_host_packaging.test.mjs",
+                "release-contract-test",
+                "npm --prefix pinvou3-app run test:knowledge-host-packaging",
+                False,
+            ),
+            (
+                "pinvou3-app/src-tauri/rust-toolchain.toml",
+                "pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
+                "windows-rustup-repair-test",
+                "node --test pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/scripts/ci/ensure-rust-toolchain.ps1",
+                "pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
+                "windows-rustup-repair-test",
+                "node --test pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/tests/windows_rustup_repair_smoke.ps1",
+                "pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
+                "windows-rustup-repair-test",
+                "node --test pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/package.json",
+                "pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
+                "windows-rustup-repair-test",
+                "node --test pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
+                False,
+            ),
+            (
+                "pinvou3-app/src-tauri/scripts/rustc-stack-wrapper-select.sh",
+                "pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
+                "windows-rustup-repair-test",
+                "node --test pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
+                False,
+            ),
+            (
+                ".gitignore",
+                "pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
+                "windows-rustup-repair-test",
+                "node --test pinvou3-app/tests/windows_rust_toolchain_contract.test.js",
+                False,
+            ),
+        ]
+        # Also pin the dedicated job-specific source routes (build.js,
+        # package.json, scripts/tauri/**, etc.) without duplicating runner checks.
+        seen = set()
+        for case in cases:
+            key = (case[0], case[2])
+            if key in seen:
+                continue
+            seen.add(key)
+            self._assert_runner_covers(*case)
+
+    def test_frontend_mapping_covers_drafts_and_dropped_entry_fails(self):
+        job_if = _extract_job_level_if(_extract_job_block(self.workflow, "frontend-test"))
+        self.assertNotIn("draft", job_if)
+        patterns = _extract_quoted_paths(_dorny_filter_group(self.changes, "frontend"))
+        source = "pinvou3-app/scripts/engine-startup-report.mjs"
+        self.assertTrue(_matches_paths_filter(source, patterns))
+        self.assertFalse(
+            _matches_paths_filter(
+                source, [p for p in patterns if p != source]
+            ),
+            "without its explicit filter entry engine-startup-report.mjs matches nothing",
+        )
+
+    def _assert_exact_run_step(self, job_block, step_name, expected_run,
+                               expected_working_directory=None):
+        # Exact `run:` body equality closes every suffix-based exit swallow
+        # (`|| true`, `|| echo x`, `; true`, `|| exit 0`), multi-command
+        # masking and block-scalar wrapping in one check; `_step_named`
+        # raises unless the step name occurs exactly once (also catching
+        # step deletion and decoy duplicates).
+        step = _step_named(job_block, step_name)
+        clean = _without_inline_comments(step)
+        self.assertEqual(
+            re.findall(r"^ {8}run:[ \t]*(.*)$", clean, re.M),
+            [expected_run],
+            f"step {step_name!r} must run exactly {expected_run!r} via one run: line",
+        )
+        self.assertIsNone(
+            re.search(r"^ {8}if:", step, re.M),
+            f"step {step_name!r} must not carry its own skip `if:`",
+        )
+        self.assertNotIn(
+            "continue-on-error",
+            clean,
+            f"step {step_name!r} must not set continue-on-error",
+        )
+        if expected_working_directory is not None:
+            self.assertEqual(
+                re.findall(r"^ {8}working-directory:[ \t]*(.*)$", clean, re.M),
+                [expected_working_directory],
+                f"step {step_name!r} must keep working-directory {expected_working_directory!r}",
+            )
+        return step
+
+    def test_windows_new_contract_steps_pin_exact_run_and_filters(self):
+        job = "windows-codex-runtime-test"
+        job_block = _extract_job_block(self.workflow, job)
+        self.assertIn("needs: changes", job_block)
+        self.assertIn("- " + job + "\n", self.required_gate)
+        pinned = (
+            (
+                "Pet asset validation gate suite",
+                "npm --prefix pinvou3-app run test:pet-asset-gate",
+            ),
+            (
+                "Codex ACP Windows source contract",
+                "node --test pinvou3-app/tests/codex_acp_windows_contract.test.js",
+            ),
+            (
+                "Tauri effective config contract on Windows",
+                "npm --prefix pinvou3-app run test:tauri-effective-config",
+            ),
+        )
+        for step_name, run_cmd in pinned:
+            self._assert_exact_run_step(job_block, step_name, run_cmd)
+            run_lines = sum(
+                1
+                for _name, text in _steps_of(job_block)
+                for line in _without_inline_comments(text).splitlines()
+                if line.strip() == "run: " + run_cmd
+            )
+            self.assertEqual(
+                run_lines, 1,
+                f"{run_cmd} must be active in exactly one step of {job}",
+            )
+
+        # Each suite's test files must route through the `windows_codex`
+        # dorny filter group gating `windows-codex-runtime-test` (job `if:`
+        # itself is pinned verbatim in GATE_JOB_LEVEL_IFS).
+        windows_codex = _extract_quoted_paths(
+            _dorny_filter_group(self.changes, "windows_codex")
+        )
+        for entry in (
+            "pinvou3-app/tests/pet_asset_validation_gate.test.mjs",
+            "pinvou3-app/tests/codex_acp_*",
+            "pinvou3-app/tests/tauri_effective_config.test.js",
+            "pinvou3-app/scripts/validate-pet-assets.mjs",
+            "pinvou3-app/scripts/tauri/effective-config.js",
+        ):
+            self.assertIn(entry, windows_codex)
+        for test_file in (
+            "pinvou3-app/tests/pet_asset_validation_gate.test.mjs",
+            "pinvou3-app/tests/codex_acp_windows_contract.test.js",
+            "pinvou3-app/tests/tauri_effective_config.test.js",
+        ):
+            self.assertTrue(
+                _matches_paths_filter(test_file, windows_codex),
+                f"{test_file} must match the windows_codex filter",
+            )
+
+    def test_release_staged_runtime_effective_config_step_is_pinned(self):
+        # Under `node --test`, Node strips `--require-staged-runtime` from
+        # child argv and tauri_effective_config.test.js falls back to a
+        # synthetic fixture that exits 0 with no staged runtime. Pin the
+        # verbatim direct-`node` invocation (no wrapper), its working
+        # directory, no step skip/failure-swallowing keys, and ordering
+        # strictly after `npm run runtime:windows:stage`.
+        release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        job_block = _extract_job_block(release_text, "build-windows-x64")
+        stage_name = "展开 Windows 独立运行时并写入 descriptor"
+        check_name = "已 staging Windows 运行时有效配置契约"
+        self._assert_exact_run_step(
+            job_block,
+            stage_name,
+            "npm run runtime:windows:stage",
+            expected_working_directory="pinvou3-app",
+        )
+        self._assert_exact_run_step(
+            job_block,
+            check_name,
+            "node tests/tauri_effective_config.test.js --require-staged-runtime",
+            expected_working_directory="pinvou3-app",
+        )
+        names = [name for name, _text in _steps_of(job_block)]
+        self.assertLess(
+            names.index(stage_name),
+            names.index(check_name),
+            "staged-runtime config check must run after runtime:windows:stage",
+        )
 
 
 if __name__ == "__main__":

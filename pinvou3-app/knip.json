@@ -41,5 +41,8 @@
   "ignoreDependencies": [
     "lightningcss"
   ],
+  "ignoreBinaries": [
+    "mkfifo"
+  ],
   "ignoreExportsUsedInFile": true
 }

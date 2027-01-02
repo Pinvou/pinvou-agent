@@ -631,6 +631,15 @@
 - 持锁副作用 await 上界：会话 turn gate 持有期间的四类副作用 await 以 `TURN_GATE_AWAIT_TIMEOUT`（5s）为上界（issue [pinvou-agent#255](https://github.com/Pinvou/pinvou-agent/issues/255)）——取消阶段二级联 send、shell 清理 join、回收 shutdown send 与 shell reclaim finalize。超时放弃该次副作用并记日志：被放弃的级联 send 因 tokio mpsc send 的取消安全语义未入队，且所有持锁发送方与下一轮 `SendMessage` 串行于同一把 turn gate，不会迟到误杀经 gate 提交的新轮（引擎自治轮不经 gate 启动、由 forwarder 在 `TurnStarted` 时认领，属既有窗口）；超时的 reclaim finalize 转入后台继续收尾并保守预置 cleanup_failed，不会永久卡死会话的 active scope（rebind 与 delete 重置 registry 可解）；panic 的 finalize 如实判为「未结算」并以一次全新的 detached 收尾重试替代（finalize 幂等），终态绝不因收尾中途死亡而谎报已验证的干净 shell 状态——detached 收尾落定前，会话的下一发可能以 scope 未关瞬态失败、落定后重发即成功（rebind 与 delete 会重置 registry，天然免疫）。清理调用不再经 turn gate 串行，重叠的击杀梯次与后台 worker 清扫一律由 registry 级 cleanup gate 串行——否则并发的 `cleanup_scope_once` 会对 `PendingKill.attempts` 双计数、在任务尚在退出时耗尽 `MAX_KILL_ATTEMPTS` 永久停止重试。回收 shutdown send 超时后，未送达的收尾 op 由不持 gate 的 detached 任务按原 FIFO 顺序重试补投（每个 op 以 60s 为上界）：engine 自持有 tx_op 克隆、entry 摘除不会关闭其 ops 通道，run loop 只能经正常 `Shutdown` 路径退出，不补投则引擎任务存活到进程退出；重试亦超时则放弃并记日志，此时引擎任务滞留是持续卡死本身的结果，delete/evict 已先行返回时，滞留引擎迟到的终态落盘会在已删除的会话目录下留下孤儿文件（无害：会话列表只读顶层 `<id>.json`，不会出现幽灵会话）。提交侧的持锁等待亦已上界（issue [pinvou-agent#525](https://github.com/Pinvou/pinvou-agent/issues/525)，[pinvou-agent#255](https://github.com/Pinvou/pinvou-agent/issues/255) 残余的发送半边）：用户/评测/重发消息的提交 send 以 `TURN_GATE_AWAIT_TIMEOUT` 为上界，超时即以干净错误令预约失败（tokio 有界 reserve/send 的取消安全语义保证超时的 op 未入队、轮次确定未启动；transcript 规则随预约 Drop 回滚，已准备的 shell scope 由其自身 Drop 弃置），向已卡死引擎发新消息不再经 gate 重新阻塞 evict/delete；spawn 失败拆除的 Shutdown send 同受上界，未送达的 op 交由不持 gate 的 detached 重试补投；reclaim 终态落盘 join 受上界，超时终态如实预置 Failed（未经核实的落盘不得谎报干净，detached 落盘仍可稍后落定）；forwarder abort-join 受上界，超时 detach 放任（forwarder 不持 gate/pool/会话表状态，无法再阻塞 evict/delete）。仍无界的持锁等待不止 scheduled 轮的整轮 gate 持有与其无界 send（既有设计，[pinvou-agent#525](https://github.com/Pinvou/pinvou-agent/issues/525) 明示不在范围内）：冷 spawn 时在 gate 下物化会话 skill 的 spawn_blocking join、以及每次提交经 `prepare_turn` 读取 shell 基线任务清单的 spawn_blocking join 同样不经引擎通道，暂依赖磁盘/互斥锁健康假设（后者仅对锁健康敏感），后续可按同一上界收口。行为测试 `forkguard_cancel_holds_turn_lock_boundedly`、`forkguard_bounded_join_reports_panicked_task_as_not_settled`、`forkguard_bounded_join_detaches_task_that_outlives_budget`、`forkguard_reclaim_shutdown_sends_bounded_and_retried`、`forkguard_reclaim_shutdown_retry_gives_up_within_patience`、`forkguard_reclaim_cleanup_failed_preset_clears_on_success`、`forkguard_background_cleanup_sweep_takes_cleanup_gate`、`forkguard_reserved_submit_send_fails_cleanly_on_wedged_engine`、`forkguard_spawn_failure_teardown_shutdown_bounded_and_retried`、`forkguard_reclaimed_persistence_join_detaches_task_that_outlives_budget` 由 fork-guard 第 3 层执行。
 - 定时会话 `EngineCumulative` 令牌核算内核（对齐官方构建 `624c384941` 会话侧改动的本仓移植版，随 [pinvou-agent#865](https://github.com/Pinvou/pinvou-agent/pull/865) 回流落地，详见 `docs/scheduled-token-accounting.md`）：`ScheduledTokenAccounting` 增补 `EngineCumulative { base_total_tokens, engine_total_tokens }` 变体，由 `persist_scheduled_engine_state` 的配对匹配消费。编码合同：base + engine 经 `scheduled_lifetime_total` 饱和相加后**替换**（不累加、也不取 max）持久化总额；过期 base 允许把总额调低，因此每次重 spawn 必须从持久化总额重读基线。生产 `SessionUpdated` 路径维持 `PreservePersisted`（与主支行为一致），该变体在本树与官方构建都仅由测试构造。本仓超出上游块的加固：两条持久化路径共享同一 `scheduled_lifetime_total` 编码（上游为两处裸 `saturating_add`），以及上游没有的回归钉（跨重启重读、首落 125、同引擎不双计 140、过期基线 105、`u64::MAX` 饱和——含 `persist_scheduled_token_total` 直写路径的两条腿）；官方构建同批被判定破坏性的 workspace 字段半块改动刻意不取。登记动机：主支 `60dba2f64` 死代码清扫曾把单变体枚举整体删除一次；在生产者接线（应用侧后续 PR，#856–#868 系列不含）落地之前，本条与 APP 指纹防止清扫轮或未来对齐同步再次无声移除内核。由 `scheduled_engine_token_accounting_preserves_persisted_totals_across_restarts` 锁定，枚举与共享编码登记为 fork-guard 的 APP 指纹。
 
+- APP 侧构建/发布与诊断门禁的 APP 指纹扩充（CodeWhale gitlink 与底座行为不变，全部净增均在 APP 层）：
+  - 锚点变化（直接按本树 `scripts/fork-guard.sh` 的 `fingerprints` 数组核对）：总数 400 → 459，其中 APP 87 → 146（净 +59；新增 62 行、替换 3 行既有 APP 锚点），非 APP 保持 313 不变（其中 5 条既有非 APP 行换钉现行 needle）。`fork-guard.sh` 的指纹总数下限同步为 459（`fingerprint_total -ge 459`）；CodeWhale `forkguard_*` 独立行为名登记下限保持 64 不变。
+  - 指纹形态：本波新增 60 条 `line:` 精确行锚点（基线为 0），连同子串锚点一起作为锚点/下限钉定使用；`line:` 行钉住的是指定行文本本身，具体强制语义仍由各行为测试套件兜底。
+  - CLI 2.13.0 参数翻译门禁（`pinvou3-app/scripts/tauri/build.js` 等）：覆盖 `--bundles none` 跳过 bundle、NSIS 已验证 staging 跳过重 staging 的 fail-closed 门、`--config` 位置/重复/合并语义与 `--` 边界、交叉编译 target 解析与 `tauri dev` feature 区间解析，由 `tauri_cli_flag_differential.test.js`、`tauri_bundles_none`、`tauri_effective_config.test.js`、`tauri_cross_build_gate.test.js` 等套件做行为验证。
+  - 桌宠资源校验（`pinvou3-app/scripts/validate-pet-assets.mjs`）：WebP RIFF/VP8X 结构校验、release 下符号链接拒绝与 `pet.json`/封面尺寸契约，行为回归在 `pet_asset_validation_gate.test.mjs`。
+  - 冷启动观测与兼容审计脚本（`engine-startup-report.mjs`、`audit-compat.mjs`）：报告侧非负有限数校验、`inverted_count` 与 `rebuilt` 分类口径；审计侧 CSS 上下文/转义判定与单次构建的行号索引 `indexedLineNumber`。另补 fork-guard 自检结构与 codex/knowledge 宿主脚本等 APP 锚点。
+  - 已验证 staging 终局波锚点补充（2026-12-31 评审波，#963 CHANGES_REQUESTED P2）：`assertValidatedNsisStaging` 终局核验的新门行为此前零 APP 锚点、无登记条目化，本波补入指纹层——installer-hooks 逐字节再生成对比（`expectedNsisStagingHooksBuffer` 期望字节重算定义 + `actualHooks.equals(expectedHooks)` 字节比较）、authority 配置源交叉核对（`readResourceSources` 读取 base `tauri.conf.json` 与 `target/windows-runtime/tauri.generated.conf.json` 两份权威配置，`expectedMappingPairs` 配对与 `manifest.mappings` 逐一比对）、资源字节数钉（`manifest.resourceBytes !== stagedSummary.bytes`）与 `--` 后 cargo target 拒绝（`postDoubleDashCargoTarget`）。锚点变化：总数 459 → 465，其中 APP 146 → 152（+6），非 APP 保持 313 不变；`line:` 精确行锚点 60 → 65（新增 5 条 `line:` 行；第 6 条为子串锚点，因其源行含 `||` 运算符无法整行钉定）。`fork-guard.sh` 的指纹总数下限同步为 465（`fingerprint_total -ge 465`）；CodeWhale `forkguard_*` 独立行为名登记下限保持 64 不变。
+  - 上述区域在 HEAD 代码复核后的开放后续项（2026-12-31 评审波更新）：本波识别出的缺口——已验证 staging 终局门行为零指纹锚点——已由上一条在同一 PR 内补齐，其余区域维持 none identified in this pass。相关机制在 HEAD 已就位：审计行号统一由单次构建的 `indexedLineNumber` 提供（`audit-compat.mjs`），报告经 `optionalNumber` 仅接受 `value >= 0` 的有限数（`engine-startup-report.mjs`），`turn_started` 由 `record_engine_turn_started_at` 与 forwarder 按 `submission_id` 绑定（`timing.rs`、`forwarder.rs`，仅未绑定 `None` 回落到未绑定队尾）。CLI 参数镜像的非阻断长期演进方向与探针级残余（基于 `composeEffectiveConfig` 的拼写无关判定、Windows 盘符/`\\?\` 前缀的专用 win32 探针）记录在下方 runbook 一节。
+
 ## 12. 软上限评估与后续减量
 
 历史净增 17336 行（该数字测量于 2026-09-22/23 批次波次头 `4767c2816`——该波次头现已不在公开 refs 上，沿开源仓同文口径沿用；登记头 `13ee4dfd2`（历史测量头，现行登记头见 §0）时点的 drift 为 `445 files, +67393/-21049`、净增 46344，`252 files, +36785/-5754`、净增 31031 为 `0bc868ff0` 时点值）；当前净增以第 0 节登记为准，超过 1500 行软上限；`engine.rs`、`turn_loop.rs` 和 `engine/tests.rs` 也超过单文件 200 行提示线。原因是状态机、最终分发安全、“完整专家人设仅进入被选子智能体”的 spawn 边界、bundle Skills 排除 ambient 文件源的权限边界，以及评审要求的结果式生命周期/评测回归必须和 v0.9.12 原生 Engine 同步，拆成 app 侧镜像会形成更危险的双状态源。当前 Rust/Clippy/rustdoc 兼容只包含等价重写、`Default` 补全、窄 lint 说明、文档可达性修复和无调用测试 helper 清理，不改变公开函数签名或新增运行语义。
@@ -1066,3 +1075,51 @@ Official 的骨架拆分 composer、受限 AGENTS.md 注入链、无人值守 sh
 Rust 行为按 Official 现状手工落位：`tool_policy::PINVOU3_ALWAYS_LOADED_TOOLS` 增加 `mcp_pinvou3_present_artifact`（deny 仍优先；code 模式由 `SessionPolicy::unavailable_tools` 隐藏，不扩权）；`engine.rs` 的 `SCHEDULED_TURN_REMINDER` 换为三行无人值守契约（目标不改写、授权范围内直接推进且不发起等待用户确认的操作、缺条件或授权时如实报告阻塞后结束本轮），`unattended_disallowed_tools` 与对应 shield 测试增加 `request_user_input`（保留 Official 既有 MESSAGING/registry 条目）；`session_policy.rs` 的 `PLAN_REMINDER` 换为 todo_write 提交方案步骤契约并补三处文案断言；`bridge.rs` 在 project rules 注入后、execution root 已绑定时追加 `pinvou3:project-rule-scopes` inline 注入（已加载规则按来源路径作用域生效 + 附加根与更深层规则按需发现的 caveat，中英双语），新增 `project_rules_keep_additional_roots_for_on_demand_discovery` 并按来源改写 symlink/多根断言；`runtime_bundle/platform/mod.rs` 的 `MODE_EXECUTE_MD` 改为跟随本轮 `<turn_meta>` 权限/沙箱姿态、拒绝后仅在授权或运行时条件实际变化时重议且不换通道绕过，`MEMORY_SECTION_MD`/`MEMORY_OFF_NOTICE_MD` 改为「未取得保存结果前不断言已持久保存」，composer/canonical 测试随新语义改写（骨架占位顺序含「验证与交付」节、code 模式不再携带 auto-approval 宿主注、canonical 断言按新骨架）。
 
 行为回归：`artifact_delivery_is_loaded_without_widening_code_mode_tools`、`unattended_turn_denies_scheduled_task_write_family`（含 `request_user_input`）、`plan_reminder_is_same_text_for_both_modes_for_now`、`project_rules_keep_additional_roots_for_on_demand_discovery`、`code_session_project_rules_rejects_symlinked_agents_md`（含附加根不注入）、`shared_skeleton_keeps_mode_placeholder_rows_in_place`、`code_instructions_preserve_core_permissions_without_a_host_override`、`mode_execute_defers_to_read_only_turn_reminders`、`work_instructions_use_canonical_tools_without_hidden_bash_surface`、`work_instructions_include_browser_capability_section`。fork-guard 指纹层新增 10 条 T3（钉 CodeWhale 字符串，gitlink `f1eb10ef` 已含全部目标串）与 8 条 APP 指纹；来源的「Registry start preserves bounded fallback」needle Official 已有等价登记，未重复添加。不修改底座 gitlink 或底座行为。bundle 版本处置：instructions 四文件受 `BUNDLE_INSTRUCTIONS_HASH` 覆盖，`BUNDLE_VERSION` 哈希位随内容自动变化，已装机启动即整包刷新；`present_artifact_server.py` 与内置技能内容不参与哈希，但前者每次启动按 `write_if_changed` 内容比对重写（同 0.35 登记），后者随本次版本变化一并刷新，故不 bump 语义版本槽位（与来源 PR 及 mod.rs 版本登记惯例一致）。
+
+## 包装脚本 CLI 升级复验
+
+### CLI bump re-validation runbook
+
+The pins prove wrapper/CLI parity only at authoring time. When
+`@tauri-apps/cli` moves (the dependency is pinned `^2.12.6`, so bumps
+arrive via routine lockfile refresh), re-validate in this order:
+
+1. `node --test tests/tauri_cli_flag_differential.test.js` — the
+   differential pin parses the new CLI's own help output and fails on any
+   value-flag drift; update `TAURI_VALUE_FLAGS`/`SHORT_VALUE_CHARS` and
+   the membership pin together with it.
+2. Re-probe the spelling matrices against the new CLI and update the rows
+   (config × long/short/attached/`=`/group; bundle × same + none-family +
+   multi-value run; target × same + repeats; dangling values; bare `--`).
+   A grammar change makes rows silently wrong, not red — this step has no
+   automated net.
+3. Re-check the verdict-stage comments quoting CLI error strings (config
+   read vs arg-parse stage, `invalid value` wordings) — they drift with
+   the CLI's internal failure ordering.
+4. Re-probe the door/merge semantics the gate leans on: config merge
+   order (last wins), inline JSON acceptance, optional-multi `-b`/`-f`
+   shapes, post-`--` positional rules.
+5. `./scripts/fork-guard.sh --fast` pins build.js text, not the CLI — no
+   CLI-coupled churn there, but run it after any build.js edit.
+
+Recorded follow-ups added in this wave, not fixed here: extend the
+content-based classification idea (checking the merged effective config
+via `composeEffectiveConfig` instead of mirroring argv) from an
+extraction follow-up to the target design — it would make the gate
+spelling-agnostic by construction and delete the mirror's load-bearing
+role; fold the register's sha256/`stageId`/consistently-lying-pair trust
+family into it. The Windows identity classes (drive-letter case, `\\?\`
+prefix forms) are handled at the code level — drive-letter case folds
+through `samePath`'s win32 case-folding and the `\\?\` prefix forms
+collapse in the realpath equality leg — but unlike the
+8.3/trailing-dot/`::$DATA` classes they carry no dedicated win32-gated
+probe, so they remain probe-level residuals only. Recorded residual, kept
+intentionally: `usesValidatedNsisStaging` munges backslashes to forward
+slashes before `path.resolve` on every platform, and on POSIX a literal
+backslash is a legal filename character, so a locally crafted
+backslash-named config could engage the gate on a different file than the
+CLI opens. The munge stays: win32 is the deployment target where it is
+correct, the shape requires deliberately crafted local filenames, and it
+sits inside the gate's documented local-tamper model (the same trust family
+as the recorded verification TOCTOU window and the sha256/`stageId`
+follow-ups).
