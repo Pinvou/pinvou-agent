@@ -1060,6 +1060,17 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
     notify();
   }); });
 
+  // Session-terminal fence bump (round-35 P2-5, consumed by tauri
+  // sessions.js's switch publish check — web bridge twin): a terminal newer
+  // than a session switch's in-flight timing-log fetch suppresses the stale
+  // foreground-wait reconstruction. chat:done is the only bumper: it is the
+  // one event that settles every foreground wait in the live sweep and (for
+  // scheduled runs) skips the ordinary transcript reconciliation.
+  function bumpSessionTerminalFence(sid) {
+    if (!sid) return;
+    if (!state.sessionTerminalFenceSeq) state.sessionTerminalFenceSeq = new Map();
+    state.sessionTerminalFenceSeq.set(String(sid), (state.sessionTerminalFenceSeq.get(String(sid)) || 0) + 1);
+  }
   // chat:done 特殊:同步收尾(flush/busy=false/mode 复位)走 runSyncOnSession
   // 路由到对应 session;异步收尾(discard_plan/落盘/刷新列表)按显式 sid 路由,
   // 不依赖工作集 —— 这样后台 session 跑完也能正确落盘。
@@ -1071,6 +1082,7 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
         !knownDoneSession && !scheduledDoneSession) {
       return;
     }
+    bumpSessionTerminalFence(sid);
     safeConsoleInfo("[pinvou3][chat-ui] chat done event", {
       sid,
       error: e.payload && e.payload.error || null,
@@ -1456,11 +1468,22 @@ function finalizeStreamingReasoning(index) { return pinvouSharedtauriChatEvents(
   // 可恢复的瞬态错误（SSE idle timeout / 瞬态工具失败）：turn 没结束，引擎会 retry，
   // 绝不 setBusy(false)，只飘一条 ⚠️ 提示。
   listen("chat:transient_error", function (e) {
-    const childRecovery = !!e.payload?.model_recovery?.agent_id;
+    const recoveryReceipt = e.payload?.model_recovery;
+    const recoveryApi = window.PinvouModelRecovery
+      || (typeof globalThis === "undefined" ? null : globalThis.PinvouModelRecovery);
+    // Foreground/child split resolves through the shared recoveryAgentId
+    // predicate directly (agent_id 0 is a real child id; null/undefined/''
+    // are foreground) — no inline duplicate to drift from it.
+    const childRecovery = Boolean(recoveryReceipt && typeof recoveryApi?.recoveryAgentId === "function"
+      && recoveryApi.recoveryAgentId(recoveryReceipt) !== null);
     onSessionEvent(e, function () {
       if (!childRecovery && e.payload?.session_id) turnUsageDirty[e.payload.session_id] = true; // 重试轮 usage 含重发请求
       const error = e.payload && e.payload.error;
       refreshEffectiveModelConfigAfterAuthError(error);
+      if (e.payload && e.payload.model_recovery) {
+        window.PinvouBridgeShared.recordModelRecoveryTimeline(
+          state, latestOpenTimelineStart(), e.payload.model_recovery);
+      }
       if (error) {
         const messages = bridgeMessages();
         const addedModelServiceNotice = typeof messages.addModelServiceErrorNotice === "function" &&

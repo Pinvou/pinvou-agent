@@ -105,8 +105,57 @@ The desktop/web bridges and native code conversations show localized waiting
 and interrupted notices with the attempt count. When a notice is created or
 derived from stored history, it shows the attempt/reset time if it is in the
 future. Missing, invalid, or elapsed timestamps use the localized unknown time.
-Native code conversations reload saved recovery rows when reopened. Until then,
-the live view can show a recovery notice alongside its generic error card.
+Native code conversations preserve live child `waiting` notices on reload
+regardless of turn liveness, while live foreground candidates are
+liveness-gated exactly like persisted rows; the reload materializes unclosed
+saved foreground `waiting` rows only for live turns (or, on the quiet-lane
+branch only, conservatively when the pending-input registry read fails after a
+retry — once live events were observed during the load, an observed terminal
+reconciles the lane to idle and no wait is materialized); idle or closed turns
+never resurrect them, and persisted child groups stay out of foreground turns. Classic desktop/web lanes preserve cached live waiting
+notices across cached restore only when the authoritative timeline leaves them
+open, and their cold reopen reconstructs unclosed persisted foreground
+`waiting` rows from the timing log (closed rows stay dropped; child-only rows
+are not reconstructed there). Edit rollback restores the prior transcript items
+in place without duplicating user or assistant bubbles or leaving optimistic
+streaming items.
+Notice identity and closure share one operation/lineage model: receipts with an
+`operation_id` close or update only their own operation (with narrow
+single-lineage cross-form transitions during wire identity changes, including
+attempt N to N+1, and an op-less terminal never closes an op-bearing wait or
+creates a phantom terminal bubble beside it). Cached notice closure resolves
+local `ui_*` turn ids against backend `turn_*` timeline ids by compatible
+lineage (same agent/max-attempts and inner turn when present) when the filter
+turn is unknown to the timeline; open waiting candidates are preferred and
+ambiguous open candidates fail open instead of hiding an active wait, while a
+unique closed candidate (or an all-closed tie) stays closed. Disk timeline rows
+can lag live receipts, so unrecorded `operation_id` child waits stay open on
+fail-open checks, while foreground waits close once their owning turn finishes
+even if the receipt row itself was not persisted. An anonymous op-less
+foreground terminal arriving beside a still-open op-bearing wait is ignored on
+both live and hydrated lanes instead of rendering a second interrupted bubble. `recovered` and `interrupted` are
+episode-final: an equal/lower-attempt `stopped` or `cancelled` row neither
+replaces them nor unlocks a later reopen. `cancelled` and `stopped`
+observations reopen on a strictly newer attempt; after
+`model_recovery_terminal` a new child waiting observation may reopen on an
+equal or newer attempt, and the agent tombstone clears only when that waiting
+is accepted. Untagged fallback ties fail closed when every tied candidate is
+already closed. Foreground `waiting` bubbles deduplicate per owning turn and
+lineage (preferring the newer attempt/deadline), and terminal turn completion
+hides non-waiting foreground bubbles in both live and reloaded native lanes so
+presentation comes from one surface.
+On the DeepSeek conversation surface, the projection that pairs timing-log
+receipts with turns lets a foreground terminal receipt replace a waiting one in
+both arrival orders regardless of attempt direction — intentionally unlike the
+analyzer's attempt monotonicity, which refuses an attempt-regressing
+non-waiting receipt. A typed `rate_limit` error hides the op-less legacy
+interrupted card beside it only when the typed error itself carries no
+`operation_id`; an op-bearing typed error keeps beside-cards whose
+`operation_id` differs from its own (op-less cards included), while child
+notices (`agent_id` 0 included) stay visible. Records assembled only from local rows carry a local-only marker: they
+stay eligible for unpaired turns while hydrated records cannot fill them, and
+the local-only surplus is dropped once hydrated complete records fill every
+turn.
 Content-free recovery receipts are retained with the local timing timeline;
 the terminal event provides the end of cancelled or failed observations.
 A transport interruption notice only describes automatic recovery. A user
@@ -116,13 +165,17 @@ group with their operation identity (missing operation ids get a best-effort
 synthetic id reused only for a unique same-turn candidate, otherwise minted
 fresh per agent; unmatched anonymous terminals pass through with no
 `operation_id` and close via the normal anonymous notice match). Concurrent
-operations on one child are tracked separately. Tombstones are bounded and
-operation-scoped, and apply only to `recovered`/`interrupted` receipts and
-worker-terminal settlement — `cancelled`/`stopped` receipts remove the live
-entry without tombstoning it, so a reopened `waiting` on the same operation is
-admitted. Tombstoned operations ignore late waiting replays without blocking
-later operations on the same agent, and pending-cap overflow settles evicted
-entries to `stopped` rather than leaking live cards. Typed child terminal events
+operations on one child are tracked separately. On the Rust forwarder side,
+tombstones are bounded and operation-scoped, and apply only to
+`recovered`/`interrupted` receipts and worker-terminal settlement —
+`cancelled`/`stopped` receipts remove the live entry without tombstoning it, so
+a reopened `waiting` on the same operation is admitted there. Forwarder
+tombstones ignore late waiting replays without blocking later operations on the
+same agent, and pending-cap overflow settles evicted entries to `stopped` rather
+than leaking live cards. The frontend timing-timeline analyzer described above
+receives no tombstone input from the forwarder; its agent-closed set
+(`closedAgents`) is derived internally from the receipts it observes, and it
+applies its receipt-state monotonicity rules to those rows. Typed child terminal events
 settle live waiting notices without waiting for the parent turn to end. Live
 notices are emitted before durable timeline rows are serialized by one ordered
 background writer, which is flushed under a bounded timeout before

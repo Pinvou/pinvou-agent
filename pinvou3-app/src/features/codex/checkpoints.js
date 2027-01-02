@@ -145,17 +145,24 @@ export function rewindUndoAvailable(undoState) {
  * hydrate 可能已完成而重载尾部步骤失败/被并发守卫提前返回，lane 已是新内容
  * 时必须兜底触发重投影；reload 本身失败时错误返回给调用方如实上屏，不静默。
  * 「撤销回退」成功后复用同一编排（undo_last_rewind 同样重建 engine + 还原对话）。
+ * When reload returns normally but carries reloadIncomplete (for example
+ * the authoritative reload's timeline read failed — round-35 P2-7), the
+ * orchestration returns incomplete=true to the caller: the reload did not
+ * finish (the screen still shows the old content), and the caller keeps
+ * the reload-only retry under the reloadFailed semantics and must not
+ * close the recovery dialog directly.
  */
 export async function reloadSessionAfterRewind({ reload, bumpTick }) {
   let error = null;
+  let reloadResult = null;
   try {
-    await reload();
+    reloadResult = await reload();
   } catch (err) {
     error = String(err && err.message ? err.message : err);
   } finally {
     bumpTick();
   }
-  return { error };
+  return { error, incomplete: Boolean(reloadResult && reloadResult.reloadIncomplete) };
 }
 
 /**

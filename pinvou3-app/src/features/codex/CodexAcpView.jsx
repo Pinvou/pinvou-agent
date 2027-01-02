@@ -55,8 +55,10 @@ import {
   applyNativeChatEvent,
   appendLocalUserMessage,
   appendNativeSystemItem,
+  clearNativeLaneAuthoritativeReload,
   createNativeLane,
-  hydrateNativeLane,
+  loadNativeSessionLaneSnapshot,
+  markNativeLaneAuthoritativeReload,
   nativeModelServiceContext,
   projectNativeLane,
   replayNativePendingApprovals,
@@ -1262,6 +1264,11 @@ export function CodexAcpView({
   // finally 会把 B 的守卫标志抹掉（评审 M2）。
   const rewindInFlightRef = useRef(null);
   const rewindUndoInFlightRef = useRef(null);
+  // Arming record for the authoritative reload (review A4 P3-1): { sessionId, token } —
+  // written when rewind/undo arms; if that invoke is rejected, disarm
+  // compare-and-clears on this token. The global single flight (the two refs
+  // above) keeps only one flow in flight at a time, so an overwrite invalidates it.
+  const rewindArmTokenRef = useRef(null);
   // 「撤销回退」：入口可见性由 rewindCheckpoints.undoState（rewind_undo_state）
   // 驱动，null 不渲染。确认弹窗由本地条目副本 rewindUndoEntry 驱动（打开时快照
   // undoState）——后端可反悔状态会因 refreshKey 边沿/记录消费随时变 null，若
@@ -2156,7 +2163,7 @@ export function CodexAcpView({
     setError('');
   }
 
-  async function loadSession(id) {
+  async function loadSession(id, options = {}) {
     const requestId = sessionLoadRequestRef.current + 1;
     sessionLoadRequestRef.current = requestId;
     activeIdRef.current = id;
@@ -2168,32 +2175,16 @@ export function CodexAcpView({
       // 原生（品悟）会话：历史与 turn timeline 来自 SavedSession / timing_events，
       // 不走 ACP 的 timeline / pending / session_info 命令。
       if (nativeSessionIdsRef.current.has(id)) {
-        const [saved, sessionTimeline] = await Promise.all([
-          invoke('load_session', { id, setActive: false }),
-          invoke('get_session_timeline', { sessionId: id }).catch(() => []),
-        ]);
-        if (sessionLoadRequestRef.current !== requestId) return null;
-        const lane = getNativeLane(id);
-        hydrateNativeLane(lane, saved, sessionTimeline || []);
-        // lane 随组件卸载销毁，chat:user_input_required 不重发：经后端 pending
-        // 登记还原挂起的确认卡（applyNativeChatEvent 按 toolCallId 幂等去重），
-        // 并顺带恢复 turn 进行中的 busy 展示。
-        const pendingState = await invoke('get_pending_user_inputs', { sessionId: id })
-          .catch(() => null);
-        if (sessionLoadRequestRef.current !== requestId) return null;
-        if (pendingState) {
-          (pendingState.pending || []).forEach(request => {
-            applyNativeChatEvent(lane, 'chat:user_input_required', {
-              session_id: id,
-              id: request.id,
-              questions: request.questions,
-            });
-          });
-          if (pendingState.busy && !lane.busy) {
-            lane.busy = true;
-            lane.thinking = { active: true, startedAt: Date.now(), phase: 'thinking', toolName: null };
-          }
-        }
+        const loaded = await loadNativeSessionLaneSnapshot({
+          lane: getNativeLane(id),
+          sessionId: id,
+          language: nativeEventContextRef.current && nativeEventContextRef.current.language,
+          invoke,
+          isStale: () => sessionLoadRequestRef.current !== requestId,
+          authoritative: options.authoritative === true,
+        });
+        if (loaded.stale || sessionLoadRequestRef.current !== requestId) return null;
+        const lane = loaded.lane;
         // tri-mode approval-card restoration: the same "pending registry → synthetic event" approach
         // as user_input; the shared replay helper (review item 4) carries the terminal-generation
         // fence and the idempotent dedup — the decide-failure reconcile consumes the same helper so
@@ -2211,7 +2202,12 @@ export function CodexAcpView({
         await refreshNativeControls(id);
         if (sessionLoadRequestRef.current !== requestId) return null;
         setNativeLaneTick(tick => tick + 1);
-        return null;
+        // Surface an incomplete authoritative reload (timeline read failed —
+        // the lane kept prior content and the retry arming): reloadSession-
+        // AfterRewind maps this to its incomplete arm so the rewind/undo
+        // flows retain the reload-only retry instead of closing the recovery
+        // UI over pre-rewind content (round-35 P2-7).
+        return { reloadIncomplete: loaded.timelineFetchFailed === true };
       }
       const [timeline, permissions, elicitations] = await Promise.all([
         loadAcpTimeline(id),
@@ -2248,13 +2244,45 @@ export function CodexAcpView({
     acpEventSeqTrackerRef.current?.rebase(sessionId, maxSeq);
   }
 
+  // Disarm the authoritative re-hydration mark when a rollback/undo invoke
+  // is rejected (review A16 P3-5): the backend truncation did not happen,
+  // so this arming is no longer needed. Disarm follows arming ownership
+  // compare-and-clear (review A4 P3-1): only the rollback/undo that minted
+  // the lane's CURRENT arming may clear it — an earlier rollback whose
+  // authoritative reload is still in flight (the failed-refetch window)
+  // must keep its arming, or the next loadSession hydrates
+  // non-authoritatively and merges stale pre-truncation lane extras back
+  // over the truncated disk. Single-rollback flows behave identically
+  // (their arming is the current arming and the clear succeeds). The
+  // contract is owned by code-native-lane.js
+  // (mark/clearNativeLaneAuthoritativeReload); the arm-before-mutation
+  // ordering is unchanged. The direct field-clear line at the end of the
+  // helper is a structural twin pinned by the classic_recovery_parity
+  // source tripwire (the clear already reset both the flag and the
+  // ownership marker; this line preserves the pinned observable contract).
+  function disarmNativeLaneAuthoritativeReload(sessionId) {
+    if (!nativeSessionIdsRef.current.has(sessionId)) return;
+    const lane = getNativeLane(sessionId);
+    if (!lane) return;
+    const record = rewindArmTokenRef.current;
+    const token = record && record.sessionId === sessionId ? record.token : null;
+    if (!clearNativeLaneAuthoritativeReload(lane, token)) return;
+    lane.needsAuthoritativeReload = false;
+  }
+
   // reload 前置归属检查（评审 M4）：回退/撤销在途时用户切到其它会话，
   // loadSession(原会话) 会把 activeIdRef 改回原会话、作废新会话的在途
   // 加载并冻结其流式输出。已切走则跳过重载——磁盘已是目标状态，切回时
   // loadSession 自然重注水；notice 补发走 pendingNotice 暂存。
-  function guardedReload(sessionId) {
+  function guardedReload(sessionId, options = {}) {
+    // Persist the authority requirement on the lane before (and even if) we
+    // skip the immediate reload because the user already switched away: the
+    // next loadSession for this session must still drop truncated turns.
+    if (options.authoritative === true && nativeSessionIdsRef.current.has(sessionId)) {
+      markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+    }
     return activeIdRef.current === sessionId
-      ? loadSession(sessionId)
+      ? loadSession(sessionId, options)
       : Promise.resolve(null);
   }
 
@@ -2285,18 +2313,39 @@ export function CodexAcpView({
     }
     const sessionId = activeId;
     rewindInFlightRef.current = sessionId;
+    // Mark before the backend mutation: a switch-away while rewind/undo is in
+    // flight must not let a later switch-back hydrate non-authoritatively.
+    // Record this flow's arming token: its rejected invoke may only clear an
+    // arming this flow created (A4 P3-1 ownership).
+    if (nativeSessionIdsRef.current.has(sessionId)) {
+      const armToken = markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+      rewindArmTokenRef.current = { sessionId, token: armToken };
+    }
     setRewinding(true);
     setRewindError('');
     try {
-      const result = target.reloadFailed
-        ? null
-        : await invoke('rewind_to_turn', {
-          sessionId,
-          keepTurns: target.keepTurns,
-          conversationOnly: target.conversationOnly,
-        });
-      const { error: reloadError } = await reloadSessionAfterRewind({
-        reload: () => guardedReload(sessionId),
+      let result = null;
+      if (!target.reloadFailed) {
+        try {
+          result = await invoke('rewind_to_turn', {
+            sessionId,
+            keepTurns: target.keepTurns,
+            conversationOnly: target.conversationOnly,
+          });
+        } catch (invokeError) {
+          // The backend truncation did not happen: disarm this flow's own
+          // arming via ownership compare-and-clear (only when the current
+          // arming belongs to this flow), then rethrow (the success path's
+          // arm-before-mutation ordering and the in-flight switch-away
+          // fail-safe stay unchanged).
+          disarmNativeLaneAuthoritativeReload(sessionId);
+          throw invokeError;
+        }
+      }
+      const { error: reloadError, incomplete: reloadIncomplete } = await reloadSessionAfterRewind({
+        // Rewind/undo truncate the transcript: reload is authoritative and
+        // must drop prior timeline extras instead of merging them back.
+        reload: () => guardedReload(sessionId, { authoritative: true }),
         bumpTick: () => setNativeLaneTick(tick => tick + 1),
       });
       // 跨会话竞态：await 期间会话被程序化切换（remote control）时，UI 收口
@@ -2308,6 +2357,25 @@ export function CodexAcpView({
       // 取消重试」路径不补发是有意的：彼时屏上仍是截断前的陈旧时间线，补发
       // 「已回退」反而误导。
       if (activeIdRef.current !== sessionId) return;
+      // Incomplete reload (the authoritative reload's timeline read failed:
+      // the lane keeps the prior content and the retry arming — round-35
+      // P2-7): handled with the same semantics as reloadError — the dialog
+      // keeps the reload-only retry and surfaces the incomplete reason
+      // honestly; the success-path dialog close and notice replay must not
+      // run, otherwise the recovery UI closes while the screen still shows
+      // pre-rewind content.
+      if (reloadIncomplete) {
+        setRewindTarget({
+          ...target,
+          reloadFailed: true,
+          pendingNotice: result
+            ? rewindNoticeText(codexCopy, result, target.keepTurns)
+            : (target.pendingNotice ?? null),
+        });
+        setRewindError(codexCopy.rewindReloadIncomplete);
+        rewindCheckpoints.refresh();
+        return;
+      }
       if (reloadError) {
         // 回退已在后端生效：把成功结果随目标暂存（pendingNotice），重试只补
         // 重载、成功后补发提示——避免整条流走完时间线却没有「已回退」确认项。
@@ -2362,18 +2430,43 @@ export function CodexAcpView({
     const sessionId = activeId;
     const reloadOnly = Boolean(entry.reloadFailed);
     rewindUndoInFlightRef.current = sessionId;
+    if (nativeSessionIdsRef.current.has(sessionId)) {
+      // Same arm-time token capture as confirmRewind (A4 P3-1 ownership).
+      const armToken = markNativeLaneAuthoritativeReload(getNativeLane(sessionId));
+      rewindArmTokenRef.current = { sessionId, token: armToken };
+    }
     setRewindUndoing(true);
     setRewindUndoError('');
     try {
       if (!reloadOnly) {
-        await invoke('undo_last_rewind', { sessionId });
+        try {
+          await invoke('undo_last_rewind', { sessionId });
+        } catch (invokeError) {
+          // The backend truncation/restore did not happen: disarm via
+          // ownership compare-and-clear (same treatment as confirmRewind).
+          disarmNativeLaneAuthoritativeReload(sessionId);
+          throw invokeError;
+        }
       }
-      const { error: reloadError } = await reloadSessionAfterRewind({
-        reload: () => guardedReload(sessionId),
+      const { error: reloadError, incomplete: reloadIncomplete } = await reloadSessionAfterRewind({
+        // Rewind/undo truncate the transcript: reload is authoritative and
+        // must drop prior timeline extras instead of merging them back.
+        reload: () => guardedReload(sessionId, { authoritative: true }),
         bumpTick: () => setNativeLaneTick(tick => tick + 1),
       });
       // 跨会话竞态：await 期间会话被程序化切换时不再写原会话的 UI 状态。
       if (activeIdRef.current !== sessionId) return;
+      // Incomplete reload (the authoritative reload's timeline read failed —
+      // round-35 P2-7): handled with the same semantics as reloadError —
+      // the entry is flagged reloadFailed and stays on screen (the retry
+      // only reloads) and the incomplete reason is surfaced honestly; the
+      // dialog must not be closed nor the undo-done notice replayed.
+      if (reloadIncomplete) {
+        setRewindUndoEntry({ ...entry, reloadFailed: true });
+        setRewindUndoError(codexCopy.rewindReloadIncomplete);
+        rewindCheckpoints.refresh();
+        return;
+      }
       if (reloadError) {
         setRewindUndoEntry({ ...entry, reloadFailed: true });
         setRewindUndoError(reloadError);

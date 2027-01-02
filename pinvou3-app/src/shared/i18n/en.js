@@ -77,6 +77,7 @@ const codexEn = {
   rewindConfirm:'Rewind', rewindCancel:'Cancel', rewindBusy:'Rewinding…',
   rewindInFlightBusy:'Another session still has a rewind or undo in progress; please wait for it to finish.',
   rewindRetryReload:'Retry reload', rewindReloadRetryNote:'The operation took effect, but reloading the session failed. Retrying only reloads the session; it does not repeat the operation.',
+  rewindReloadIncomplete:'The operation took effect, but the view reload did not finish (the timeline read failed), so the screen still shows pre-operation content. Retrying only reloads the session.',
   rewindNoticeRestored:n=>n>0?`Rewound to the end of turn ${n}: code and conversation restored. The pre-rewind code state was saved as a rollback point, so you can undo this.`:'Rewound to before turn 1: code and conversation restored. The pre-rewind code state was saved as a rollback point, so you can undo this.',
   rewindNoticeDegraded:'Conversation rewound; the code snapshot for that point is unavailable (possibly evicted), so the code was not changed.',
   rewindNoticeConversationOnly:'Conversation rewound; the code was not changed.',

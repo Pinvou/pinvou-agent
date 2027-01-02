@@ -112,6 +112,68 @@ try {
   assert.equal(tieRecoveryRecord.userError.recoveryOperationId, 'tie-operation');
   assert.equal(tieRecoveryRecord.userError.message, historicalRecovery[0].userError.message);
 
+  // Terminal-over-waiting preference on one outer turn: a lagging/replayed
+  // waiting row (same-timestamp tie or late local recorder append) must never
+  // clobber the Interrupted terminal receipt, or the turn loses its rate_limit
+  // recoveryOperationId and attempt wording and the projection re-surfaces the
+  // op-less legacy interrupted card beside the generic error.
+  const staleWaitRecovery = {
+    ...interruptedRecovery, state: 'waiting', operation_id: 'stale-wait-operation',
+  };
+  const terminalOverWaitingEvents = [
+    { event: 'user_start', turn_id: 'terminal-over-waiting', timestamp: 1000 },
+    { event: 'model_recovery', turn_id: 'terminal-over-waiting', timestamp: 1001, model_recovery: interruptedRecovery },
+    { ...recoveryEvents[2], turn_id: 'terminal-over-waiting' },
+    { event: 'model_recovery', turn_id: 'terminal-over-waiting', timestamp: 1002, model_recovery: staleWaitRecovery },
+  ];
+  const terminalOverWaiting = pairDeepSeekTimeline(terminalOverWaitingEvents, { language: 'en' })[0];
+  assert.equal(terminalOverWaiting.modelRecovery, interruptedRecovery);
+  assert.equal(terminalOverWaiting.status, 'Interrupted');
+  assert.equal(terminalOverWaiting.userError.kind, 'rate_limit');
+  assert.equal(terminalOverWaiting.userError.recoveryOperationId, 'foreground-operation');
+  assert.ok(terminalOverWaiting.userError.message.includes('3/20'));
+  // Projection parity: with the terminal receipt kept, the turn's typed
+  // rate_limit error replaces the matching foreground interrupted notice (no
+  // duplicate legacy card beside the generic error).
+  const terminalOverWaitingProjection = projectDeepSeekConversation({
+    chatItems: [
+      { id: 130, type: 'user', text: 'Request' },
+      { id: 131, type: 'system', text: 'Legacy interrupted card', modelRecovery: interruptedRecovery },
+    ],
+    timelineEvents: terminalOverWaitingEvents,
+    language: 'en',
+  }).turns[0];
+  assert.ok(!terminalOverWaitingProjection.presentation.some(item => item.legacyItem.id === 131));
+
+  // Terminal-vs-terminal identity preference on one outer turn: an op-less
+  // interrupted terminal (legacy/tool row) must never displace an op-bearing
+  // interrupted terminal, in either arrival order, or the record loses the
+  // operation_id that keys the typed rate_limit recoveryOperationId and the
+  // projection re-surfaces the legacy card. Waiting rows keep newest-wins
+  // (live heartbeat semantics), pinned by the terminal-over-waiting block.
+  const opLessTerminalRecovery = {
+    state: 'interrupted', attempt: 3, max_attempts: 20, next_retry_at_ms: elapsedRetryTime,
+  };
+  const terminalIdentityEvents = opBearingFirst => [
+    { event: 'user_start', turn_id: 'terminal-identity', timestamp: 1000 },
+    {
+      event: 'model_recovery', turn_id: 'terminal-identity', timestamp: 1001,
+      model_recovery: opBearingFirst ? interruptedRecovery : opLessTerminalRecovery,
+    },
+    { ...recoveryEvents[2], turn_id: 'terminal-identity' },
+    {
+      event: 'model_recovery', turn_id: 'terminal-identity', timestamp: 1002,
+      model_recovery: opBearingFirst ? opLessTerminalRecovery : interruptedRecovery,
+    },
+  ];
+  for (const opBearingFirst of [true, false]) {
+    const terminalIdentityRecord = pairDeepSeekTimeline(terminalIdentityEvents(opBearingFirst), { language: 'en' })[0];
+    assert.equal(terminalIdentityRecord.modelRecovery, interruptedRecovery,
+      'the op-bearing interrupted terminal must survive on the record in both arrival orders');
+    assert.equal(terminalIdentityRecord.userError.recoveryOperationId, 'foreground-operation');
+    assert.ok(terminalIdentityRecord.userError.message.includes('3/20'));
+  }
+
   const recoveryItems = [
     { id: 101, type: 'user', text: 'Request' },
     { id: 102, type: 'system', text: 'Foreground recovery', modelRecovery: interruptedRecovery },

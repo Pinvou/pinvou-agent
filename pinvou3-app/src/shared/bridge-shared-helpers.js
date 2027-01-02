@@ -6408,7 +6408,28 @@
         if (!resolvedPlanTickets[key]) resolvedPlanTickets[key] = [];
         resolvedPlanTickets[key].push(String(item.planId));
       });
-      const liveChatItems = rawLiveChatItems.filter(function (item) { return liveChatItemKeptForHydration(item); });
+      const recoveryHelper = globalThis.PinvouModelRecovery;
+      // Reconcile commits an authoritative idle transcript (busy=false below).
+      // Local turnTimeline can lag the terminal write, so a foreground waiting
+      // bubble must never be retained on local timeline openness alone. Child
+      // waits survive root turn terminals and drop on timeline closure evidence.
+      const reconcileTimeline = (state.turnTimeline && state.turnTimeline.length
+        ? state.turnTimeline
+        : buf?.turnTimeline) || [];
+      let recoveryTimeline = null;
+      const liveChatItems = rawLiveChatItems.filter(function (item) {
+        if (!liveChatItemKeptForHydration(item)) return false;
+        if (!item?.modelRecovery) return true;
+        const receipt = item.modelRecovery;
+        // Foreground/child split resolves through the shared recoveryAgentId
+        // predicate directly (agent_id 0 is a real child id; null/undefined/''
+        // are foreground) — no inline duplicate to drift from it.
+        const isChildReceipt = typeof recoveryHelper?.recoveryAgentId === "function"
+          && recoveryHelper.recoveryAgentId(receipt) !== null;
+        if (!isChildReceipt) return false;
+        if (!recoveryTimeline) recoveryTimeline = recoveryHelper?.analyzeRecoveryTimeline?.(reconcileTimeline);
+        return !(recoveryHelper?.isRecoveryNoticeClosedInTimeline?.(receipt, recoveryTimeline, item.recoveryTurnId || null));
+      });
       state.messages = saved.messages;
       state.artifacts = filterSessionArtifacts(
         mergeHydratedArtifacts(saved.artifacts, state.artifacts),
@@ -6831,6 +6852,347 @@
       },
     });
   }
+  // Shared by web+tauriChatEvents: foreground model_recovery timeline row.
+  // Both lanes now call this shared recorder so the turn/ts shape cannot drift
+  // (ts is required by parse_timeline_line when reading persisted events back).
+  // The completed-turn map keys and lookups go through String(event.turn_id) —
+  // the same normalization the analyzer applies to event ids
+  // (model-recovery.js applyEvent) and the sibling classifier below applies to
+  // persisted row ids. Plain-property access would coerce numeric keys to the
+  // same string property anyway, so this is behavior-preserving today; stating
+  // the id-identity convention in the source keeps it intact if the map ever
+  // becomes a real Map (whose get() does NOT coerce) and matches the fallback
+  // copy in bridge-messages.js line for line.
+  function foregroundRecoveryTurnId(state, openStart) {
+    if (!state) return null;
+    let start = openStart || null;
+    if (!start) {
+      const events = Array.isArray(state.turnTimeline) ? state.turnTimeline : [];
+      const completed = Object.create(null);
+      events.forEach(function (event) {
+        if (event && event.event === "assistant_done") completed[String(event.turn_id)] = true;
+      });
+      for (let index = events.length - 1; index >= 0; index--) {
+        const event = events[index];
+        if (event && event.event === "user_start" && !completed[String(event.turn_id)]) {
+          start = event;
+          break;
+        }
+      }
+    }
+    const turnId = state.activeTurnTimelineId || (start && start.turn_id);
+    return turnId ? String(turnId) : null;
+  }
+
+  // Regressive foreground-wait classifier for the recorder below and for
+  // bridge-messages addModelServiceErrorNotice: byte-faithful forced
+  // duplication of isRegressiveForegroundWaitingRow
+  // (src/features/codex/code-native-lane.js, the native chat:transient_error
+  // arm) — this classic-script IIFE is not importable from that ES module, the
+  // same forced-duplication pattern as hasOpLessDeadlineContinuity above.
+  // Drift between the two would let the classic lanes record or re-open
+  // regressive waiting receipts the native lane refuses. Pinned by the
+  // byte-parity drift guard in tests/classic_recovery_parity.test.mjs.
+  // The persisted row's turn id is normalized with String() before the
+  // compare — the same normalization the analyzer applies to event ids
+  // (model-recovery.js applyEvent) — so a row whose turn_id came back as a
+  // NUMBER equal to the owning string id (hand-edited session JSON or a
+  // backend writer bug) is still classified instead of being silently
+  // skipped past a settled prior.
+  function stringOrNull(value) {
+    return value == null || value === '' ? null : String(value);
+  }
+
+  function numberOrNull(value) {
+    return value == null || value === '' ? null : Number(value);
+  }
+
+  function isRegressiveForegroundWaitingRow(timeline, turnId, receipt) {
+    if (receipt.state !== 'waiting') return false;
+    const operationId = stringOrNull(receipt.operation_id);
+    for (let index = timeline.length - 1; index >= 0; index -= 1) {
+      const row = timeline[index];
+      if (!row || row.event !== 'model_recovery' || String(row.turn_id) !== turnId || !row.model_recovery) continue;
+      const prev = row.model_recovery;
+      const prevOp = stringOrNull(prev.operation_id);
+      if (operationId && prevOp && operationId !== prevOp) continue;
+      if (prev.state === 'recovered' || prev.state === 'interrupted') return true;
+      if (prev.state !== 'cancelled' && prev.state !== 'stopped') continue;
+      const prevAttempt = numberOrNull(prev.attempt);
+      const nextAttempt = numberOrNull(receipt.attempt);
+      if (prevAttempt == null || nextAttempt == null || nextAttempt <= prevAttempt) return true;
+    }
+    return false;
+  }
+
+  function recordModelRecoveryTimeline(state, openStart, receipt) {
+    // Agent presence must match the analyzer's recoveryAgentId semantics
+    // (model-recovery.js): agent_id 0 is a real id, only null/undefined/''
+    // mean a foreground receipt. A truthy check would route an agent_id 0
+    // child receipt onto the foreground turn timeline.
+    if (!receipt || (receipt.agent_id != null && receipt.agent_id !== '')) return null;
+    const turnId = foregroundRecoveryTurnId(state, openStart);
+    if (!turnId) {
+      // Round-36 P2-2: a foreground SETTLEMENT (recovered/interrupted/…) with
+      // no open turn to own it used to be dropped entirely — no timeline row,
+      // no card update. A load in flight then committed the stale fetched log
+      // whose waiting row for the same operation still read open, and the
+      // settled wait was reconstructed back with nothing left to converge it
+      // away. Record the settlement under the receipt's own turn id so the
+      // load merge can carry the newer operation-level settlement into the
+      // closure consults; waiting receipts keep their no-open-turn drop (no
+      // owning turn, no trace to poison), and turn-less rows are inert for
+      // turn pairing (pairDeepSeekTimeline skips them; op-bearing receipts
+      // key by operation id).
+      if (!receipt.state || receipt.state === 'waiting') return null;
+      const timestamp = Date.now();
+      const settledRecord = {
+        turn_id: receipt.turn_id,
+        event: "model_recovery",
+        timestamp,
+        ts: new Date(timestamp).toISOString(),
+        model_recovery: receipt,
+      };
+      state.turnTimeline = [...(state.turnTimeline || []), settledRecord];
+      return settledRecord;
+    }
+    // Round-6 P2-7 classic parity with the native lane
+    // (code-native-lane.js chat:transient_error arm): a regressive foreground
+    // waiting receipt (a replay of a settled lineage, or a lower/equal-attempt
+    // re-send after a cancelled/stopped cycle) must not enter the turn
+    // timeline — an unconditional push would poison later closure consults,
+    // because the regressive row itself reads as open lineage evidence.
+    // Callers (tauri chat-events.js / web bridge.js) ignore the return value,
+    // so returning null here is behaviorally invisible to them. Non-waiting
+    // receipts fail open inside the classifier.
+    if (isRegressiveForegroundWaitingRow(
+      Array.isArray(state.turnTimeline) ? state.turnTimeline : [], turnId, receipt,
+    )) return null;
+    const timestamp = Date.now();
+    const record = {
+      turn_id: turnId,
+      event: "model_recovery",
+      timestamp,
+      ts: new Date(timestamp).toISOString(),
+      model_recovery: receipt,
+    };
+    state.turnTimeline = [...(state.turnTimeline || []), record];
+    return record;
+  }
+
+  // Op-less foreground receipt pair: agent_id null/undefined/'' on both sides
+  // (0 is a real child id, matching recoveryAgentId), no explicit operation_id
+  // on either side (matching recoveryReceiptKey: distinct operation ids are
+  // distinct receipts), and the same max_attempts ceiling. Extracted from the
+  // dedupe fallback below so that function stays inside its complexity budget.
+  function isOpLessForegroundPair(left, right) {
+    return (left.agent_id == null || left.agent_id === '')
+      && (right.agent_id == null || right.agent_id === '')
+      && !left.operation_id && !right.operation_id
+      && String(left.max_attempts ?? '') === String(right.max_attempts ?? '');
+  }
+
+  // Strict duplicate identities for the cached/persisted dedupe below, in
+  // precedence order: helper.sameRecoveryReceiptIdentity (shared receipt),
+  // a shared recoveryTurnId (same-namespace row) WITH agreeing operation
+  // identity, or a shared non-empty explicit operation_id (recoveryReceiptKey
+  // pairs rows by operation id — distinct ids are distinct receipts). The
+  // turn-id branch alone is not proof: the item layer supports two distinct-
+  // operation foreground waits on one owning turn (isUpsertTargetMatch in
+  // model-recovery.js requires operation-id equality; findClosureFallbackIndex
+  // refuses a scope with two open op ids), so a shared outer turn id may only
+  // collapse when both receipts are op-less or carry the same non-null op id.
+  // The loose op-less fallback in the caller only runs when none of these
+  // match; kept as a pure predicate so the dedupe loop stays inside its
+  // complexity budget.
+  function isStrictDuplicateRecoveryPair(existing, item, helper) {
+    const left = existing && existing.modelRecovery;
+    const right = item && item.modelRecovery;
+    if (!left || !right) return false;
+    if (helper && typeof helper.sameRecoveryReceiptIdentity === "function"
+        && helper.sameRecoveryReceiptIdentity(left, right)) return true;
+    if (existing.recoveryTurnId && item.recoveryTurnId
+        && existing.recoveryTurnId === item.recoveryTurnId) {
+      return (!left.operation_id && !right.operation_id)
+        || (Boolean(left.operation_id) && left.operation_id === right.operation_id);
+    }
+    return Boolean(left.operation_id) && left.operation_id === right.operation_id;
+  }
+
+  // Freshness policy for a same-wait pair (strict identity or the op-less
+  // fallback below): the two rows are the same wait at different retry
+  // attempts, whichever side is newer. Keep the newer-attempt copy; when it
+  // is the cached one, graft the persisted recoveryTurnId (backend
+  // namespace) onto it so later closure checks keep matching the timeline.
+  // On an attempt tie the persisted copy wins: it is the reconstruction from
+  // the authoritative timeline. Strict pairs share this policy too — an
+  // explicit-operation retry advances the attempt and deadline on the SAME
+  // receipt identity, so the current persisted notice must not be discarded
+  // just because a stale cached copy matched first.
+  function isNewerPersistedRecoveryReceipt(left, right) {
+    return (Number(right.attempt) || 0) >= (Number(left.attempt) || 0);
+  }
+
+  // Retry-deadline reader mirroring numericRetryAt in model-recovery.js:
+  // null for missing/empty/non-numeric deadlines. A missing deadline carries
+  // no ordering evidence (pinned fixtures legitimately have receipts without
+  // next_retry_at_ms), so callers must not fail closed on it.
+  function numericRetryAt(receipt) {
+    if (!receipt || receipt.next_retry_at_ms == null || receipt.next_retry_at_ms === '') return null;
+    const value = Number(receipt.next_retry_at_ms);
+    return Number.isFinite(value) ? value : null;
+  }
+
+  // Same-wait guard for BOTH op-less collapse arms in the dedupe below,
+  // direction-aware because each arm admits only the deadline shape
+  // consistent with its winner:
+  // - cached-wins (persisted attempt < cached attempt): attempt progression
+  //   WITHIN one wait moves the retry deadline monotonically forward, so the
+  //   persisted row can only be an earlier attempt of the cached card's wait
+  //   when its deadline is not later than the cached one. A gap of 2+ full
+  //   attempts is treated as a distinct wait even then: under monotone
+  //   backoff a genuine same-wait reconstruction can lag the card by at most
+  //   the in-flight attempt, while a fresh re-send restarts at attempt 1.
+  //   Residual ambiguity (honest): a 1-attempt lag with an earlier persisted
+  //   deadline (cached N/5 vs persisted N-1/5) is indistinguishable from the
+  //   legitimate same-wait lag shape at this layer and stays collapsing —
+  //   only a backend-issued wait-lineage id could close that class.
+  // - persisted-wins (persisted attempt > cached attempt): replacing the
+  //   cached card additionally requires the persisted deadline to be strictly
+  //   later (monotone progression). Without this the stale OPEN row of a
+  //   crashed wait (attempt 5/5, expired deadline) replaced a NEW wait's live
+  //   cached card on attempt ordering alone — the mirrored invisible-new-wait
+  //   harm. Equal attempts keep the persisted tie policy only for equal
+  //   deadlines (a true tie replays the same receipt content); an
+  //   equal-deadline non-tie (e.g. a quota-window clamp pinning both attempts
+  //   to one deadline) renders both transiently and heals at closure — the
+  //   documented cost of requiring provable progression.
+  // - Missing/degenerate deadlines on either side of ANY op-less collapse
+  //   render both: they carry no ordering evidence, and the ceiling-only
+  //   op-less identity cannot prove the same lineage by itself (the old
+  //   fail-open let a stale card absorb a NEW wait whose receipt lacked
+  //   next_retry_at_ms — observe() genuinely produces those, and legacy
+  //   persisted rows may lack the field). Strict-identity pairs prove the
+  //   same lineage outright and never consult this gate.
+  function hasOpLessDeadlineContinuity(cached, persisted) {
+    const cachedRetryAt = numericRetryAt(cached);
+    const persistedRetryAt = numericRetryAt(persisted);
+    if (cachedRetryAt == null || persistedRetryAt == null) return false;
+    const cachedAttempt = Number(cached.attempt) || 0;
+    const persistedAttempt = Number(persisted.attempt) || 0;
+    if (persistedAttempt >= cachedAttempt) {
+      if (persistedAttempt === cachedAttempt) return persistedRetryAt === cachedRetryAt;
+      return persistedRetryAt > cachedRetryAt;
+    }
+    if (cachedAttempt - persistedAttempt >= 2) return false;
+    return persistedRetryAt <= cachedRetryAt;
+  }
+
+  // Shared by web+tauriSessions: cached-live vs persisted-reconstruction
+  // recovery-notice dedupe for the cold-reopen/cached-restore path. ONE body
+  // in the shared base prevents the drift that let attempt progression render
+  // the same op-less foreground wait twice (cached "1/5" + persisted "2/5"):
+  // retry attempts 1..N collapse into one open analyzer entry, so the stale
+  // cached attempt-N card and the freshly reconstructed attempt-N+1 row share
+  // no operation_id and live in different turn-id namespaces (ui_* vs turn_*).
+  // helper is globalThis.PinvouModelRecovery (sameRecoveryReceiptIdentity).
+  function dedupeCachedAndPersistedRecoveryNotices(cachedNotices, persistedNotices, helper) {
+    const combined = Array.isArray(cachedNotices) ? [...cachedNotices] : [];
+    const incoming = Array.isArray(persistedNotices) ? persistedNotices : [];
+    for (const item of incoming) {
+      // Frozen-static-surface totality guard: a null/non-object persisted
+      // entry can pair with nothing (the scan's !right branch skips it) but
+      // used to fall through to the duplicateAt<0 push and leak into the
+      // combined list. Skip it before the scan, and keep the push below
+      // truthy-only, so nothing unusable reaches the merged surface. Valid
+      // inputs are untouched: today's callers cannot produce such entries,
+      // and cached-side entries still pass through unchanged.
+      if (!item || typeof item !== "object") continue;
+      const right = item && item.modelRecovery;
+      let duplicateAt = -1;
+      let keepPersisted = false;
+      for (let index = 0; index < combined.length; index += 1) {
+        const existing = combined[index];
+        const left = existing && existing.modelRecovery;
+        if (!existing || !left || !right) continue;
+        // Same-wait pair (strict identity, or the op-less foreground fallback
+        // when no identity matches — see isOpLessForegroundPair): select by
+        // freshness with the shared policy above. The op-less fallback must
+        // ALSO pass the direction-aware deadline gate
+        // (hasOpLessDeadlineContinuity): the ceiling-only op-less identity
+        // cannot tell a same-wait lag/progression from two DISTINCT waits at
+        // different attempts, on either arm. Strict pairs keep the plain
+        // freshness policy — their shared identity already proves the same
+        // lineage.
+        const strictPair = isStrictDuplicateRecoveryPair(existing, item, helper);
+        const opLessPair = !strictPair && isOpLessForegroundPair(left, right)
+          && hasOpLessDeadlineContinuity(left, right);
+        if (strictPair || opLessPair) {
+          duplicateAt = index;
+          keepPersisted = isNewerPersistedRecoveryReceipt(left, right);
+          if (!keepPersisted && item.recoveryTurnId) {
+            combined[duplicateAt] = { ...existing, recoveryTurnId: item.recoveryTurnId };
+          }
+          break;
+        }
+      }
+      if (duplicateAt < 0 && item) combined.push(item);
+      else if (keepPersisted) combined[duplicateAt] = item;
+    }
+    return combined;
+  }
+
+  function isLiveRecoverySettlementRow(row) {
+    return Boolean(
+      row && row.event === "model_recovery" && row.model_recovery
+        && row.model_recovery.state && row.model_recovery.state !== "waiting"
+    );
+  }
+
+  function liveRecoverySettlementRows(liveSource) {
+    const timeline = liveSource && Array.isArray(liveSource.turnTimeline)
+      ? liveSource.turnTimeline
+      : [];
+    return timeline.filter(isLiveRecoverySettlementRow);
+  }
+
+  // Shared by web+tauriSessions: re-attach unsettled live recovery settlement
+  // rows (recovered/interrupted/cancelled/stopped/…) onto a fetched timing log
+  // before committing fetch-wins. The backend emits live recovery receipts
+  // before persisting durable timeline rows (forwarder.rs), and settlements
+  // arrive without chat:done so the session-terminal fence never advances.
+  // Callers pass the current working `state` when reloading the active session
+  // (active events mutate `state.turnTimeline` directly without flushing to
+  // `sessionStates[id]`) and `sessionStates[id]` for a background session.
+  // When `preserveLiveBufferOnEmpty` is true (live hydration whose timeline
+  // fetch returned empty / failed), return the empty fetched list untouched so
+  // the caller's `turnTimeline.length ? turnTimeline : liveBuffer.turnTimeline`
+  // fallback keeps the full live timeline instead of truncating it down to
+  // settlement rows alone.
+  function mergeUnsettledLiveRecoverySettlements(fetchedTimeline, liveSource, helper, options) {
+    const fetched = Array.isArray(fetchedTimeline) ? fetchedTimeline : [];
+    if (options && options.preserveLiveBufferOnEmpty && fetched.length === 0) {
+      return fetched;
+    }
+    const fallbackGlobal = typeof globalThis === "undefined" ? null : globalThis.PinvouModelRecovery;
+    const api = helper || fallbackGlobal;
+    if (!api || typeof api.analyzeRecoveryTimeline !== "function"
+        || typeof api.isRecoveryNoticeClosedInTimeline !== "function") {
+      return fetched;
+    }
+    const liveRows = liveRecoverySettlementRows(liveSource);
+    if (!liveRows.length) return fetched;
+    const fetchedRecoveryAnalysis = api.analyzeRecoveryTimeline(fetched);
+    const unsettledSettlementRows = liveRows.filter(function (row) {
+      const outerTurnId = row.turn_id == null ? null : String(row.turn_id);
+      return !api.isRecoveryNoticeClosedInTimeline(
+        row.model_recovery,
+        fetchedRecoveryAnalysis,
+        outerTurnId,
+      );
+    });
+    return unsettledSettlementRows.length ? [...fetched, ...unsettledSettlementRows] : fetched;
+  }
 
   root.PinvouBridgeShared = Object.freeze({
     create: function (cluster, deps) {
@@ -6846,6 +7208,19 @@
     isApprovalResolutionDecision,
     createApprovalTombstoneTracker,
     createStateApprovalTombstoneTracker,
+    // Timeline recorder on the same static surface: foreground model_recovery (no deps).
+    recordModelRecoveryTimeline,
+    foregroundRecoveryTurnId,
+    // Round-6 P2-7: regressive foreground-wait classifier, shared by the
+    // recorder above and bridge-messages addModelServiceErrorNotice (classic
+    // parity with the native lane guard; byte-parity pinned in
+    // tests/classic_recovery_parity.test.mjs).
+    isRegressiveForegroundWaitingRow,
+    // Cold-reopen/cached-restore notice dedupe (web + tauriSessions; pure, no deps).
+    dedupeCachedAndPersistedRecoveryNotices,
+    // Re-attach unsettled live recovery settlements onto fetched timing logs
+    // before commit (web + tauriSessions; pure, no deps).
+    mergeUnsettledLiveRecoverySettlements,
   });
 // eslint-disable-next-line unicorn/no-this-outside-of-class -- UMD root reference
 })(typeof window === "undefined" ? this : window);
