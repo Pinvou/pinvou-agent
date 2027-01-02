@@ -1,16 +1,16 @@
 #!/usr/bin/env node
-// Round-7 perf pins (fix lane FX-D): the absorb-gate echo ceiling outcomes,
-// the echo re-hydrate complexity ratio, and the classic-restore shared
-// analysis. The mapNearby early break is NOT among them: the complexity
-// fixture below calls hydrateNativeLane with an EMPTY fetched timeline, so
-// mapNearbyLocalStartsInTime never scans in the timed run — that early-exit
-// is enforced by its in-code comment only. Behavior is unchanged by
+// Recovery perf pins: the absorb-gate echo ceiling outcomes, the echo
+// re-hydrate complexity ratio, the mapNearbyLocalStartsInTime pairing
+// complexity ratio (lowerBoundAdjustedFetchedStart early-side binary search
+// plus the late-side monotone break over a non-empty clock-skewed fetched
+// timeline), and the classic-restore shared analysis. Behavior is unchanged by
 // construction — the /tmp differential replayed the old and new gate decisions
 // over seeded and fuzzed fixtures with identical verdicts — so these pins hold
-// the documented visibility outcomes plus a complexity-ratio pin on the
-// re-hydrate (round-4 lesson: absolute timing ceilings flake; the A11-1 audit
-// proved the old 5000ms ceiling vacuous — the pre-fix quadratic gate passed it
-// with 8x margin — so the pin asserts scaling, not speed).
+// the documented visibility outcomes plus scaling-ratio pins on both the
+// re-hydrate absorb gate and the local-to-fetched pairing scan (round-4
+// lesson: absolute timing ceilings flake; the A11-1 audit proved the old
+// 5000ms ceiling vacuous — the pre-fix quadratic gate passed it with 8x
+// margin — so the pins assert scaling, not speed).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -172,6 +172,147 @@ test('perf pin: the echo re-hydrate stays linear in the candidate count (ratio p
     `absorb-gate re-hydrate backstop: ${halfMs.toFixed(1)}ms @${halfCount} / ${fullMs.toFixed(1)}ms @${fullCount}, ceiling is 30000ms each`);
   assert.ok(ratio < 8,
     `echo re-hydrate took ${ratio.toFixed(2)}x longer at ${fullCount} candidates than at ${halfCount} (ceiling 8x): the absorb gate has gone super-linear`);
+});
+
+// Non-empty fetched + local pairing fixture under calibrated server-trails-client
+// clock skew (-1,800,000ms, well past MAX_LOCAL_START_PAIR_DELTA_MS = 300,000ms).
+// Half the fetched starts sit over-window EARLY (adjustedTs <= base - 10M ms) and
+// half sit over-window LATE (adjustedTs >= base + 10M ms) around the localStarts
+// band at base, so dropping EITHER optimization turns the scan quadratic:
+//   - reverting lowerBoundAdjustedFetchedStart (binary search -> index 0) drains
+//     the early prefix per local start (the round-8 A16 P3-2 shape);
+//   - reverting the late-side monotone break drains the late tail per local start;
+//   - reverting both drains the full fetched list per local start.
+// Four boundary controls plus a skewed clock anchor ride along so the in-run
+// correctness guard also verifies exact-boundary pairing across the skew.
+const MAP_NEARBY_MAX_WINDOW_MS = 5 * 60_000;
+const MAP_NEARBY_SKEW_MS = -1_800_000;
+const MAP_NEARBY_BASE_TS = 1_700_000_000_000;
+
+const buildMapNearbyPairingFixture = (localCount, fetchedCount) => {
+  const lane = createNativeLane();
+  const fetchedTimeline = [];
+  const halfFetched = Math.floor(fetchedCount / 2);
+
+  // Calibrated clock anchor (fetchedTs - localTs === MAP_NEARBY_SKEW_MS):
+  // distinct client/server timestamps keep fetchedCloneEventKeys from excluding it.
+  const anchorClientTs = MAP_NEARBY_BASE_TS - 22_000_000;
+  lane.timeline.push({ turn_id: 'anchor_0', event: 'user_start', timestamp: anchorClientTs });
+  fetchedTimeline.push({ turn_id: 'anchor_0', event: 'user_start', timestamp: anchorClientTs + MAP_NEARBY_SKEW_MS });
+
+  // Boundary controls spaced 1,000,000ms apart so they never cross-pair:
+  // exact early/late window edges (delta === 300,000ms) pair across the skew;
+  // +1ms outside either edge refuses pairing and survives as a local start.
+  const ctrlBase = MAP_NEARBY_BASE_TS - 20_000_000;
+  const addBoundaryControl = (localId, fetchedId, localTs, adjustedFetchedTs) => {
+    lane.timeline.push({ turn_id: localId, event: 'user_start', timestamp: localTs });
+    const fetchedTs = adjustedFetchedTs + MAP_NEARBY_SKEW_MS;
+    fetchedTimeline.push({ turn_id: fetchedId, event: 'user_start', timestamp: fetchedTs });
+    // 400s turn duration places assistant_done past localTs - LOCAL_START_DONE_GRACE_MS
+    // even when adjustedFetchedTs sits at localTs - MAP_NEARBY_MAX_WINDOW_MS.
+    fetchedTimeline.push({ turn_id: fetchedId, event: 'assistant_done', timestamp: fetchedTs + 400_000, status: 'Completed' });
+  };
+  addBoundaryControl('ui_native_ctrl_early_in', 'srv_ctrl_early_in', ctrlBase, ctrlBase - MAP_NEARBY_MAX_WINDOW_MS);
+  addBoundaryControl('ui_native_ctrl_early_out', 'srv_ctrl_early_out', ctrlBase + 1_000_000, ctrlBase + 1_000_000 - MAP_NEARBY_MAX_WINDOW_MS - 1);
+  addBoundaryControl('ui_native_ctrl_late_in', 'srv_ctrl_late_in', ctrlBase + 2_000_000, ctrlBase + 2_000_000 + MAP_NEARBY_MAX_WINDOW_MS);
+  addBoundaryControl('ui_native_ctrl_late_out', 'srv_ctrl_late_out', ctrlBase + 3_000_000, ctrlBase + 3_000_000 + MAP_NEARBY_MAX_WINDOW_MS + 1);
+
+  for (let i = 0; i < halfFetched; i += 1) {
+    fetchedTimeline.push({
+      turn_id: `srv_early_${i}`,
+      event: 'user_start',
+      timestamp: (MAP_NEARBY_BASE_TS - 10_000_000 - i) + MAP_NEARBY_SKEW_MS,
+    });
+  }
+  for (let i = 0; i < fetchedCount - halfFetched; i += 1) {
+    fetchedTimeline.push({
+      turn_id: `srv_late_${i}`,
+      event: 'user_start',
+      timestamp: (MAP_NEARBY_BASE_TS + 10_000_000 + i) + MAP_NEARBY_SKEW_MS,
+    });
+  }
+  for (let i = 0; i < localCount; i += 1) {
+    lane.timeline.push({
+      turn_id: `ui_native_mid_${i}`,
+      event: 'user_start',
+      timestamp: MAP_NEARBY_BASE_TS + i,
+    });
+  }
+  return { lane, fetchedTimeline };
+};
+
+// One timed pairing hydrate with its correctness guard inside the helper.
+const timedMapNearbyPairingMs = (localCount, fetchedCount) => {
+  const { lane, fetchedTimeline } = buildMapNearbyPairingFixture(localCount, fetchedCount);
+  const started = performance.now();
+  hydrateNativeLane(lane, { messages: [] }, fetchedTimeline, { language: 'en', busy: true });
+  const elapsed = performance.now() - started;
+
+  const survivingStarts = lane.timeline.filter(event => event && event.event === 'user_start');
+  const expectedStarts = (fetchedCount + 5) + (localCount + 2);
+  assert.equal(survivingStarts.length, expectedStarts,
+    'only anchor and exact-boundary controls pair; all out-of-window local starts survive (correctness guard inside the timing pin)');
+  const survivingLocalIds = new Set();
+  let anchorCount = 0;
+  for (const event of survivingStarts) {
+    const id = String(event.turn_id);
+    if (id === 'anchor_0') anchorCount += 1;
+    else if (id.startsWith('ui_native_')) survivingLocalIds.add(id);
+  }
+  assert.equal(anchorCount, 1,
+    'skewed clock anchor dedupes to the single fetched row');
+  assert.equal(survivingLocalIds.has('ui_native_ctrl_early_in'), false,
+    'early exact-window boundary pairs across clock skew');
+  assert.equal(survivingLocalIds.has('ui_native_ctrl_early_out'), true,
+    '1ms past the early window boundary refuses pairing');
+  assert.equal(survivingLocalIds.has('ui_native_ctrl_late_in'), false,
+    'late exact-window boundary pairs across clock skew');
+  assert.equal(survivingLocalIds.has('ui_native_ctrl_late_out'), true,
+    '1ms past the late window boundary refuses pairing');
+  return elapsed;
+};
+
+test('perf pin: mapNearbyLocalStartsInTime pairing stays O((L+F) log F) under clock skew (ratio pin)', () => {
+  // Asserts scaling class on the pairing path directly (r14 P2-4): scaling both
+  // local starts (L=3*F) and fetched starts by 4x scales the linearithmic fixed
+  // path ~4.5-5.3x while any reverted O(L x F) scan scales its quadratic term
+  // 16x across BOTH the early-side prefix and the late-side tail.
+  //
+  // Measured on this machine (arm64, node v22.24.0, full-suite interleaved min-of-3):
+  //   fixed tip (HEAD):           ~14.1-17.7ms @L=6000/F=2000 / ~59.0-82.4ms @L=24000/F=8000
+  //                               -> ratio 3.73-4.66 (3.73 / 3.85 / 3.96 / 4.22 / 4.45 / 4.66;
+  //                               worst observed across calibration 5.27)
+  //   no-bsearch revert (idx=0):  ~78.0-81.6ms @L=6000/F=2000 / ~1083.6-1164.5ms @L=24000/F=8000
+  //                               -> ratio 13.28 / 14.54 / 14.74 (worst 13.28)
+  //   no-late-break revert:       ~65.4-73.4ms @L=6000/F=2000 / ~986.7-1101.4ms @L=24000/F=8000
+  //                               -> ratio 15.00 / 15.09 / 15.51 (worst 15.00; earlier 14.05)
+  //   full quadratic revert:      ~127.4-143.0ms @L=6000/F=2000 / ~2011.1-2263.8ms @L=24000/F=8000
+  //                               -> ratio 14.72 / 15.78 / 16.44 (worst 14.72)
+  // Ceiling 8.5 sits at the geometric midpoint (1.61x above the worst observed
+  // linear ratio 5.27 and 0.64x of the worst single-mechanism quadratic ratio
+  // 13.28, 0.57x of 15.00 without late-side break, and 0.58x of 14.72 full
+  // quadratic), leaving >35% margin on both sides.
+  const halfLocal = 6000;
+  const halfFetched = 2000;
+  const fullLocal = halfLocal * 4;
+  const fullFetched = halfFetched * 4;
+  // Warm-up: absorb JIT tier-up before the interleaved measured window.
+  timedMapNearbyPairingMs(1000, 1000);
+  const halfTimes = [];
+  const fullTimes = [];
+  for (let rep = 0; rep < 3; rep += 1) {
+    halfTimes.push(timedMapNearbyPairingMs(halfLocal, halfFetched));
+    fullTimes.push(timedMapNearbyPairingMs(fullLocal, fullFetched));
+  }
+  const halfMs = Math.min(...halfTimes);
+  const fullMs = Math.min(...fullTimes);
+  const ratio = fullMs / halfMs;
+  console.log(`[recovery_perf_pins] mapNearby pairing L=${halfLocal}/${fullLocal} F=${halfFetched}/${fullFetched}: ${halfMs.toFixed(1)}ms / ${fullMs.toFixed(1)}ms, ratio ${ratio.toFixed(2)}`);
+  // Absolute backstop: trip only on a pathological machine, never on load.
+  assert.ok(halfMs < 30000 && fullMs < 30000,
+    `mapNearby pairing backstop: ${halfMs.toFixed(1)}ms @L=${halfLocal}/F=${halfFetched} / ${fullMs.toFixed(1)}ms @L=${fullLocal}/F=${fullFetched}, ceiling is 30000ms each`);
+  assert.ok(ratio < 8.5,
+    `mapNearby pairing took ${ratio.toFixed(2)}x longer at L=${fullLocal}/F=${fullFetched} than at L=${halfLocal}/F=${halfFetched} (ceiling 8.5x): the pairing scan has gone quadratic`);
 });
 
 test('perf pin: both classic restores compute and share exactly one recovery analysis', () => {
