@@ -2191,8 +2191,9 @@ try {
   // fires, and THEN the child agent's waiting receipt materializes its card
   // before the timeline read returns. The child card bump moved eventEpoch
   // past lastTerminalEpoch, so liveAfterTerminal went true, the observed-
-  // terminal idle arm (reconcileNativeSnapshotBusy) was bypassed, and line
-  // 3319 trusted the stale unmatched start as live activity — busy was
+  // terminal idle arm (reconcileNativeSnapshotBusy) was bypassed, and the
+  // hadLiveTurn fallback in hydrateNativeLane trusted the stale unmatched
+  // start as live activity — busy was
   // restored against the registry's busy=false with no further parent
   // completion expected, disabling sending permanently. The child card is a
   // lane mutation but not foreground activity: its epoch must stay separate
@@ -2556,6 +2557,136 @@ try {
       'control: the still-armed optimistic start keeps the lane live and supersedes the prior wait');
     assert.deepEqual(await rollbackLoad(true), { pendingUnavailable: true, busy: true, foregroundWaits: 1 },
       'an in-window send rollback restores quiet state and must not drop the persisted foreground wait');
+  }
+
+  // ── r14 L7 F3: pin the six never-bump arms promised by the liveness epoch
+  // policy comment in applyNativeChatEvent (chat:usage, chat:mode_changed,
+  // chat:memory, chat:shell_task_status, chat:plan_resolved,
+  // chat:approval_resolved). None of their branches may move eventEpoch on a
+  // quiet lane — including active state/card settlement arms — and none may
+  // defeat the conservative pending-fetch-failure busy arm.
+  {
+    const quietProbes = [
+      ['chat:usage positive', 'chat:usage',
+        { session_id: 's-nb', input_tokens: 4200, context_window: 128_000 }, true],
+      ['chat:usage zero no-op', 'chat:usage',
+        { session_id: 's-nb', input_tokens: 0 }, false],
+      ['chat:mode_changed', 'chat:mode_changed',
+        { session_id: 's-nb', mode: 'plan' }, false],
+      ['chat:memory populated', 'chat:memory',
+        { session_id: 's-nb', runtime_path: '/tmp/mem.md', items: [{ id: 'm1', kind: 'profile', text: 'concise replies' }] }, true],
+      ['chat:memory empty', 'chat:memory',
+        { session_id: 's-nb', runtime_path: '', items: [] }, true],
+      ['chat:shell_task_status ghost', 'chat:shell_task_status',
+        { session_id: 's-nb', tool_id: 'ghost-shell', task_id: 'task-1', status: 'Completed', exit_code: 0 }, false],
+      ['chat:plan_resolved ghost', 'chat:plan_resolved',
+        { session_id: 's-nb', plan_id: 'ghost-plan', action: 'discard_plan' }, false],
+      ['chat:approval_resolved ghost', 'chat:approval_resolved',
+        { session_id: 's-nb', approval_id: 'ghost-appr', decision: 'allow' }, false],
+      ['chat:approval_resolved invalid decision', 'chat:approval_resolved',
+        { session_id: 's-nb', approval_id: 'ghost-appr', decision: 'bogus' }, false],
+    ];
+    for (const [label, eventName, payload, expectedChanged] of quietProbes) {
+      const quietLane = createNativeLane();
+      const epochBefore = quietLane.eventEpoch;
+      const changed = applyNativeChatEvent(quietLane, eventName, payload, { language: 'en' });
+      assert.equal(changed, expectedChanged, `${label}: dispatch return value must match contract`);
+      assert.equal(quietLane.eventEpoch, epochBefore,
+        `${label}: never-bump arm must leave eventEpoch unchanged on a quiet lane`);
+    }
+
+    // Active-mutation arms for the three item-settling handlers: even when the
+    // dispatch mutates an existing card/tool item, eventEpoch must stay put.
+    const shellLane = createNativeLane();
+    applyNativeChatEvent(shellLane, 'chat:tool_start', { id: 'nb-tool-1', name: 'exec_shell', args: { command: 'sleep 1' } }, { language: 'en' });
+    const shellEpochBefore = shellLane.eventEpoch;
+    assert.equal(applyNativeChatEvent(shellLane, 'chat:shell_task_status', {
+      session_id: 's-nb', tool_id: 'nb-tool-1', task_id: 'task-nb', status: 'Completed', exit_code: 0, stdout_tail: 'ok',
+    }, { language: 'en' }), true, 'chat:shell_task_status active arm settles matched tool');
+    assert.equal(shellLane.items.find(item => item.toolId === 'nb-tool-1')?.state, 'done');
+    assert.equal(shellLane.eventEpoch, shellEpochBefore,
+      'chat:shell_task_status active arm must not move eventEpoch');
+
+    const planLane = createNativeLane();
+    applyNativeChatEvent(planLane, 'chat:plan_ready', {
+      session_id: 's-nb',
+      plan_id: 'nb-plan-1',
+      plan_snapshot: { explanation: 'step', items: [{ step: 's1', status: 'pending' }] },
+      todos_snapshot: null,
+    }, { language: 'en' });
+    const planEpochBefore = planLane.eventEpoch;
+    assert.equal(applyNativeChatEvent(planLane, 'chat:plan_resolved', {
+      session_id: 's-nb', plan_id: 'nb-plan-1', action: 'discard_plan',
+    }, { language: 'en' }), true, 'chat:plan_resolved active arm freezes matched plan card');
+    assert.equal(planLane.items.find(item => item.planId === 'nb-plan-1')?.cardState, 'frozen');
+    assert.equal(planLane.eventEpoch, planEpochBefore,
+      'chat:plan_resolved active arm must not move eventEpoch');
+
+    for (const [decision, expectedCardState, expectedResolved] of [
+      ['allow', 'allowed', true],
+      ['unknown', 'unknown', false],
+    ]) {
+      const approvalLane = createNativeLane();
+      applyNativeChatEvent(approvalLane, 'chat:approval_required', {
+        session_id: 's-nb', approval_id: `nb-appr-${decision}`, tool_name: 'exec_shell', description: 'run',
+      }, { language: 'en' });
+      const apprEpochBefore = approvalLane.eventEpoch;
+      assert.equal(applyNativeChatEvent(approvalLane, 'chat:approval_resolved', {
+        session_id: 's-nb', approval_id: `nb-appr-${decision}`, decision,
+      }, { language: 'en' }), true, `chat:approval_resolved (${decision}) settles matched card`);
+      const apprCard = approvalLane.items.find(item => item.approvalId === `nb-appr-${decision}`);
+      assert.equal(apprCard?.cardState, expectedCardState);
+      assert.equal(apprCard?.resolved, expectedResolved);
+      assert.equal(approvalLane.eventEpoch, apprEpochBefore,
+        `chat:approval_resolved (${decision}) active arm must not move eventEpoch`);
+    }
+
+    // Load-window consequence for the three never-bump arms absent from the
+    // followup matrix (chat:usage, chat:mode_changed, chat:memory): none may
+    // flip conservative pending-fetch-failure busy and drop the persisted wait.
+    const loadWithNeverBumpEvent = eventSpec => {
+      const lane = createNativeLane();
+      const timeline = [
+        { event: 'user_start', turn_id: 't1', timestamp: 1000 },
+        { event: 'assistant_done', turn_id: 't1', timestamp: 2000, status: 'Completed' },
+        { event: 'user_start', turn_id: 't2', timestamp: 3000 },
+        { event: 'model_recovery', turn_id: 't2', timestamp: 3100, model_recovery: { state: 'waiting', attempt: 1, max_attempts: 3 } },
+      ];
+      const saved = { messages: [
+        { role: 'user', content: [{ type: 'text', text: 'q1' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'a1' }] },
+        { role: 'user', content: [{ type: 'text', text: 'q2' }] },
+      ] };
+      let pendingCalls = 0;
+      const invoke = cmd => {
+        if (cmd === 'load_session') return Promise.resolve(saved);
+        if (cmd === 'get_session_timeline') return Promise.resolve(timeline);
+        if (cmd === 'get_pending_user_inputs') {
+          pendingCalls += 1;
+          if (pendingCalls === 1 && eventSpec) {
+            applyNativeChatEvent(lane, eventSpec[0], eventSpec[1], { language: 'en' });
+          }
+          return Promise.reject(new Error('registry down'));
+        }
+        return Promise.resolve([]);
+      };
+      return loadNativeSessionLaneSnapshot({ lane, sessionId: 'r14-never-bump', language: 'en', invoke })
+        .then(result => ({
+          pendingUnavailable: result.pendingUnavailable,
+          busy: result.lane.busy,
+          waits: result.lane.items.filter(item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly).length,
+        }));
+    };
+    assert.deepEqual(await loadWithNeverBumpEvent(null), { pendingUnavailable: true, busy: true, waits: 1 },
+      'control: failed pending fetch conservatively materializes persisted open wait');
+    for (const eventSpec of [
+      ['chat:usage', { session_id: 'r14-never-bump', input_tokens: 900, context_window: 64_000 }],
+      ['chat:mode_changed', { session_id: 'r14-never-bump', mode: 'auto' }],
+      ['chat:memory', { session_id: 'r14-never-bump', runtime_path: '/tmp/m.md', items: [{ id: 'm1', kind: 'profile', text: 'note' }] }],
+    ]) {
+      assert.deepEqual(await loadWithNeverBumpEvent(eventSpec), { pendingUnavailable: true, busy: true, waits: 1 },
+        `${eventSpec[0]} during failed-pending window must not drop the persisted open wait`);
+    }
   }
 
   console.log('code_native_lane.test.mjs: all assertions passed');
