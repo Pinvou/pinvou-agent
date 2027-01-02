@@ -22,15 +22,16 @@ const readSrc = relative => fs.readFileSync(path.join(appRoot, relative), 'utf8'
 
 const recoveryCards = items => items.filter(item => item && item.modelRecovery);
 
-// Loads the classic-script pair in index.html order (shared helpers before
-// bridge messages) into one fresh window; PinvouModelRecovery is the same ES
-// module surface the production bundle exposes to the classic scripts.
+// Loads the classic-script pair in src/index.html order (bridge-messages
+// before bridge-shared-helpers) into one fresh window; PinvouModelRecovery is
+// the same ES module surface the production bundle exposes to the classic
+// scripts.
 function bootClassicWindow() {
   const win = { PinvouModelRecovery: modelRecovery };
   const sandbox = { window: win, globalThis: win };
   vm.runInNewContext([
-    readSrc('src/shared/bridge-shared-helpers.js'),
     readSrc('src/shared/bridge-messages.js'),
+    readSrc('src/shared/bridge-shared-helpers.js'),
   ].join('\n'), sandbox, { filename: 'classic-recovery-parity-window.js' });
   return win;
 }
@@ -106,8 +107,8 @@ function bootTauriChatEventsListener(state) {
     setTimeout, clearTimeout, console,
   };
   vm.runInNewContext([
-    readSrc('src/shared/bridge-shared-helpers.js'),
     readSrc('src/shared/bridge-messages.js'),
+    readSrc('src/shared/bridge-shared-helpers.js'),
     readSrc('src/platform/tauri/bridge/chat-events.js'),
   ].join('\n'), sandbox, { filename: 'classic-recovery-parity-harness.js' });
   const factory = root.__PINVOU_TAURI_BRIDGE_FEATURES__['chat-events'];
