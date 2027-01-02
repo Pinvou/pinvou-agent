@@ -531,10 +531,11 @@ for (const lane of ['web', 'tauriMain']) {
       'model-recovery.js must export numericRetryAt');
   }
 
-  // Finding 4b (receiptFallbackScore alias drift): the +4 inner-turn score
-  // reads the canonical recoveryTurnId (turn_id || turnId), so an entry whose
-  // stored receipt carries the camelCase alias scores identically to its
-  // snake_case twin and still wins the unambiguous fallback match.
+  // Finding 4b (receiptFallbackScore inner-turn contract): the +4 inner-turn
+  // score reads the snake_case RecoveryReceipt.turn_id wire field via
+  // recoveryTurnId; a speculative camelCase turnId property is not part of
+  // the wire contract (matching agent_id/operation_id/max_attempts and Rust
+  // RecoveryReceipt) and does not score or match as turn_id.
   {
     const t4b = Date.now() - 90_000;
     const childReceipt = (innerKey, innerValue) => ({
@@ -543,17 +544,25 @@ for (const lane of ['web', 'tauriMain']) {
     });
     // Entry A (outer-a) is closed by the later user_start while entry B
     // (outer-b) stays open, so only the +4 inner-turn score can make A win.
-    const timeline4b = aliasKey => ([
+    const timeline4b = innerKey => ([
       { event: 'user_start', turn_id: 'outer-a', timestamp: t4b },
-      { event: 'model_recovery', turn_id: 'outer-a', timestamp: t4b + 1, model_recovery: childReceipt(aliasKey, 'inner-9') },
+      { event: 'model_recovery', turn_id: 'outer-a', timestamp: t4b + 1, model_recovery: childReceipt(innerKey, 'inner-9') },
       { event: 'user_start', turn_id: 'outer-b', timestamp: t4b + 2 },
       { event: 'model_recovery', turn_id: 'outer-b', timestamp: t4b + 3, model_recovery: childReceipt('turn_id', 'inner-8') },
     ]);
     const query4b = { state: 'waiting', attempt: 2, max_attempts: 10, next_retry_at_ms: t4b + 120_000, turn_id: 'inner-9' };
     assert.equal(analyzeRecoveryTimeline(timeline4b('turn_id')).matchEntry(query4b)?.turnId, 'outer-a',
-      'control: a snake_case stored receipt scores the +4 inner-turn match');
-    assert.equal(analyzeRecoveryTimeline(timeline4b('turnId')).matchEntry(query4b)?.turnId, 'outer-a',
-      'a camelCase alias stored receipt must score the +4 inner-turn match identically');
+      'a snake_case stored receipt scores the +4 inner-turn match');
+    assert.equal(analyzeRecoveryTimeline(timeline4b('turnId')).matchEntry(query4b)?.turnId, 'outer-b',
+      'a camelCase turnId key is not a wire alias and must not score as inner turn_id');
+    assert.equal(
+      sameRecoveryReceiptIdentity(
+        { state: 'waiting', attempt: 2, max_attempts: 10, turn_id: 'inner-9' },
+        { state: 'waiting', attempt: 2, max_attempts: 10, turnId: 'inner-9' },
+      ),
+      false,
+      'sameRecoveryReceiptIdentity reads snake_case turn_id only',
+    );
   }
 
   // Finding 4c (child-close latent): an open agent-scoped entry is not closed

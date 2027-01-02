@@ -84,8 +84,6 @@ function selectBestMatch(items, predicate, scoreOf) {
 
 function receiptFallbackScore(entry, innerTurn, expectedAttempt, useInnerTurn) {
   let score = 0;
-  // Canonical alias-aware reader (turn_id || turnId): a stored camelCase
-  // receipt keeps the +4 inner-turn score exactly like its snake_case twin.
   if (useInnerTurn && innerTurn && recoveryTurnId(entry.receipt) === innerTurn) score += 4;
   if (expectedAttempt != null && recoveryAttempt(entry.receipt) === expectedAttempt) score += 2;
   if (!entry.closed && entry.receipt.state === 'waiting') score += 1;
@@ -107,7 +105,7 @@ function recoveryReceiptKey(receipt, turnId) {
 
 function recoveryTurnId(value) {
   if (!value) return null;
-  const raw = value.turn_id || value.turnId;
+  const raw = value.turn_id;
   return raw ? String(raw) : null;
 }
 
