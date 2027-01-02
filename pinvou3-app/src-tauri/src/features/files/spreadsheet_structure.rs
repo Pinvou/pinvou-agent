@@ -987,6 +987,38 @@ pub(super) fn formula_only_workbook_fixture() -> Vec<u8> {
     formula_only_fixture(false)
 }
 
+/// Formula-only workbook paired with a blank companion sheet whose only stored
+/// cell is a single preserved space in an inline text cell (round-45 review
+/// P2): calamine returns a 1x1 nonempty value range for the placeholder, so a
+/// value-sheet counter that runs before trimming flips `has_values` to true and
+/// certifies the workbook complete even though no stored value renders.
+#[cfg(test)]
+pub(super) fn formula_only_workbook_with_blank_sheet_fixture() -> Vec<u8> {
+    xlsx_fixture(&[
+        ("[Content_Types].xml", TEST_CONTENT_TYPES),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Formulas" sheetId="1" r:id="rId1"/><sheet name="Blank" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1)</f></c><c r="B1"><f>SUM(2)</f></c></row></sheetData></worksheet>"#,
+        ),
+        (
+            "xl/worksheets/sheet2.xml",
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t xml:space="preserve"> </t></is></c></row></sheetData></worksheet>"#,
+        ),
+    ])
+}
+
 #[cfg(test)]
 fn style_cells_fixture(count: usize) -> Vec<u8> {
     let mut sheet = String::from(

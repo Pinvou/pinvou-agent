@@ -385,7 +385,8 @@ fn spreadsheet_text_from_bytes(
             out.push('\n');
             out.push_str("(values unavailable: cell span too large)\n\n");
         }
-        let mut has_values = false;
+        let mut sheet_rows = String::new();
+        let mut rendered_rows = 0usize;
         if !values_over_cap {
             let range = match wb.worksheet_range(&name) {
                 Ok(r) => r,
@@ -407,25 +408,33 @@ fn spreadsheet_text_from_bytes(
                     continue;
                 }
             };
-            has_values = !range.is_empty();
-            if has_values {
-                // 空表（零行）不算「读出值」——它与全表失败一样只该保留回退资格；
-                // 但公式注记本身是内容（见下方公式输出长度检查）。
-                values_sheets += 1;
-                out.push_str("## 工作表：");
-                out.push_str(&name);
-                out.push('\n');
+            if !range.is_empty() {
+                // Count value sheets ONLY after trimming produces at least one
+                // rendered row: a sheet holding only whitespace placeholders
+                // (e.g. a preserved space in an inline text cell) yields a
+                // nonempty calamine range that trims to zero rows, so it must
+                // neither emit a bare header nor flip a formula-only workbook
+                // to complete (round-45 review P2).
                 for row in range.rows() {
                     let cells: Vec<String> = row.iter().map(&cell).collect();
                     let last = match cells.iter().rposition(|c| !c.is_empty()) {
                         Some(i) => i,
                         None => continue, // 整行空
                     };
-                    out.push_str(&cells[..=last].join(" | "));
-                    out.push('\n');
+                    sheet_rows.push_str(&cells[..=last].join(" | "));
+                    sheet_rows.push('\n');
+                    rendered_rows += 1;
                 }
-                out.push('\n');
             }
+        }
+        let has_values = rendered_rows > 0;
+        if has_values {
+            values_sheets += 1;
+            out.push_str("## 工作表：");
+            out.push_str(&name);
+            out.push('\n');
+            out.push_str(&sheet_rows);
+            out.push('\n');
         }
         let formula_allowed = if formula_guard_required {
             match span_limits.as_ref().and_then(|limits| limits.get(&name)) {
@@ -919,6 +928,81 @@ mod tests {
             result.warning
         );
         assert!(result.extraction_incomplete);
+    }
+
+    #[test]
+    fn blank_placeholder_sheet_cannot_certify_formula_only_workbook_complete() {
+        // Round-45 review P2: pairing the uncached formula sheet with a second
+        // sheet holding only a single preserved space in an inline text cell
+        // gives calamine a nonempty 1x1 range. Counting a value sheet before
+        // trimming away its only cell flipped `has_values` to true and cleared
+        // the warning (`extraction_incomplete=false`) even though no stored
+        // value rendered. Value sheets must be counted AFTER trimming, while a
+        // real-value companion sheet (`mixed_values_and_formula_only_book_
+        // stays_complete`) still yields a complete verdict.
+        let bytes =
+            super::super::spreadsheet_structure::formula_only_workbook_with_blank_sheet_fixture();
+        let (txt, has_values, unavailable, gaps, formula_only) =
+            spreadsheet_text_from_bytes(&bytes, true).expect("blank-companion workbook 应能解析");
+        assert!(
+            !has_values,
+            "a preserved-space-only sheet renders no value, so has_values must stay false: {txt}"
+        );
+        assert_eq!(unavailable, 0, "{txt}");
+        assert_eq!(gaps, 0, "{txt}");
+        assert_eq!(formula_only, 1, "{txt}");
+        assert!(txt.contains("### 工作表公式：Formulas"), "{txt}");
+        assert!(
+            !txt.contains("## 工作表：Blank"),
+            "a sheet whose only cell trims away must not emit a bare header: {txt}"
+        );
+
+        // End-to-end through ingest_spreadsheet (shared by CLI JSON and inline
+        // attachment): must keep the formula-only incomplete verdict.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("formula-only-with-blank.xlsx");
+        std::fs::write(&path, &bytes).unwrap();
+        let result = super::ingest_spreadsheet(
+            &path,
+            "formula-only-with-blank.xlsx".into(),
+            path.display().to_string(),
+            bytes.len() as u64,
+            "xlsx",
+        );
+        let markdown = result.markdown.expect("公式注记照常交付");
+        assert!(markdown.contains("### 工作表公式：Formulas"), "{markdown}");
+        assert!(!markdown.contains("## 工作表：Blank"), "{markdown}");
+        assert_eq!(
+            result.warning.as_deref(),
+            Some("公式已提取，但文件不含缓存计算值"),
+            "{:?}",
+            result.warning
+        );
+        assert!(result.extraction_incomplete);
+
+        // Positive control: pairing the same formula-only sheet with a
+        // real-value companion sheet renders real values and stays complete.
+        let real_companion = super::super::spreadsheet_structure::formula_only_sheet_fixture();
+        let (real_txt, real_has_values, real_unavailable, real_gaps, real_formula_only) =
+            spreadsheet_text_from_bytes(&real_companion, true)
+                .expect("real-value companion workbook 应能解析");
+        assert!(real_has_values, "{real_txt}");
+        assert_eq!(real_unavailable, 0);
+        assert_eq!(real_gaps, 0);
+        assert_eq!(real_formula_only, 1);
+        assert!(real_txt.contains("## 工作表：Data"), "{real_txt}");
+        assert!(real_txt.contains("host"), "{real_txt}");
+        let real_path = dir.path().join("formula-only-with-values.xlsx");
+        std::fs::write(&real_path, &real_companion).unwrap();
+        let real_result = super::ingest_spreadsheet(
+            &real_path,
+            "formula-only-with-values.xlsx".into(),
+            real_path.display().to_string(),
+            real_companion.len() as u64,
+            "xlsx",
+        );
+        assert!(!real_result.extraction_incomplete, "{real_result:?}");
+        assert_eq!(real_result.warning, None, "{real_result:?}");
     }
 
     #[test]
