@@ -85,7 +85,7 @@ class ProxyHardeningCapsTests(unittest.TestCase):
             proxy.close()
 
     def test_header_byte_flood_fails_fast_with_431(self):
-        # ~737 KiB of header bytes across 90 lines: every line is under the
+        # ~721 KiB (738,360 B) of header bytes across 90 lines: every line is under the
         # stdlib per-line cap and the line count is under any stdlib count
         # cap, so only the proxy's own total-byte cap can reject it. The cap
         # must fire during parsing, pre-auth, without waiting out the 15s
@@ -147,9 +147,15 @@ class ProxyHardeningCapsTests(unittest.TestCase):
         # 100 header lines len(headers) reaches 101 and stdlib answers 431
         # "Too many headers" at the same fixture count — on all builds,
         # so this widening is load-bearing everywhere and deleting it
-        # re-masks a removed proxy cap. The 431 reason text is asserted to
-        # be the proxy's own ("Request Header Fields Too Large"), pinning
-        # that the PROXY cap answered, not stdlib.
+        # re-masks a removed proxy cap. The asserted 431 reason text
+        # ("Request Header Fields Too Large") is NOT itself a layer
+        # discriminator: the proxy's 431 and stdlib's 431 emit the same
+        # phrase in the status line from the same HTTPStatus table, and
+        # stdlib's "Too many headers" reason lands only in the HTML error
+        # body. The layer proof is the in-process _MAXHEADERS
+        # neutralization above: with stdlib's own cap neutralized, stdlib
+        # cannot answer 431 at this fixture count, so any observed 431
+        # must come from the proxy cap.
         # No timing asserts: statuses only.
         proxy = self._proxy()
         try:
@@ -180,9 +186,14 @@ class ProxyHardeningCapsTests(unittest.TestCase):
                         f"({after_request + 1} accounted) must map to {expected}")
                     if expected == 431:
                         self.assertIn(b"Request Header Fields Too Large", line,
-                                      "the 431 must come from the proxy's own "
-                                      "header-line cap, not the stdlib "
-                                      "_MAXHEADERS backport")
+                                      "sanity check on the status line only: this "
+                                      "phrase cannot distinguish the answering "
+                                      "layer (both the proxy's 431 and stdlib's 431 "
+                                      "emit it from the same HTTPStatus table, and "
+                                      "stdlib's 'Too many headers' reason lives only "
+                                      "in the HTML body) — the layer proof is the "
+                                      "_MAXHEADERS neutralization above, which leaves "
+                                      "stdlib unable to answer 431 at this fixture count")
         finally:
             proxy.close()
 
@@ -313,7 +324,8 @@ class ProxyHardeningCapsTests(unittest.TestCase):
     def test_oversized_body_skips_parse_but_still_forwarded(self):
         # Above MAX_WIRE_SHAPES_BYTES the parse result is unused: the wire
         # shape gate rejects the body by length after parsing. The proxy must
-        # therefore skip json.loads entirely (a 32 MiB body costs ~90ms of
+        # therefore skip json.loads entirely (a ~1 MiB body — just above
+        # MAX_WIRE_SHAPES_BYTES — costs ~90ms of
         # pure parse per POST), while the bytes still reach the upstream
         # untouched and no shape is recorded - exactly the old outcome.
         seen = []
