@@ -2349,38 +2349,22 @@ function interruptedDisplayRange(item) { return pinvouSharedwebN158313().interru
     // skip the ordinary post-done reconciliation — reconstructing a wait from
     // the stale log would publish a settled wait that nothing converges away.
     const terminalArrivedDuringLoad = webSessionTerminalFence(id) !== startSessionTerminalFence;
-    // Round-36 P2-2: a settlement receipt (recovered/interrupted/…) that
-    // landed live in this session's buffer while the fetches were in flight
-    // is NEWER than the fetched timing log (disk lag). Committing the fetched
-    // log as-is dropped the settlement, and the stale log's still-open
-    // waiting row for the same operation was then reconstructed/merged back
-    // even though the operation had recovered — the turn keeps running, so no
-    // chat:done advances the round-35 P2-5 terminal fence to suppress it, and
-    // the equal-attempt persisted-wins dedupe even replaced a live card the
-    // settlement had just hidden in place. Re-attach the live-window
-    // settlement rows the fetched log does not yet reflect (shared closure
-    // consult); plain waiting heartbeats stay fetch-wins, and a cold open
-    // with no matching live settlement keeps rebuilding the persisted wait.
-    const settlementHelper = globalThis.PinvouModelRecovery;
-    const liveSettlementBuffer = sessionStates[id];
-    const liveSettlementRows = ((liveSettlementBuffer && Array.isArray(liveSettlementBuffer.turnTimeline))
-      ? liveSettlementBuffer.turnTimeline : []).filter(function (row) {
-        return row && row.event === "model_recovery" && row.model_recovery
-          && row.model_recovery.state !== "waiting";
-      });
-    if (settlementHelper && typeof settlementHelper.analyzeRecoveryTimeline === "function"
-        && typeof settlementHelper.isRecoveryNoticeClosedInTimeline === "function"
-        && liveSettlementRows.length) {
-      const fetchedRecoveryAnalysis = settlementHelper.analyzeRecoveryTimeline(turnTimeline);
-      const unsettledSettlementRows = liveSettlementRows.filter(function (row) {
-        return !settlementHelper.isRecoveryNoticeClosedInTimeline(
-          row.model_recovery,
-          fetchedRecoveryAnalysis,
-          row.turn_id == null ? null : String(row.turn_id),
-        );
-      });
-      if (unsettledSettlementRows.length) turnTimeline = [...turnTimeline, ...unsettledSettlementRows];
-    }
+    // Round-36 P2-2 (shared with tauri/bridge/sessions.js): a settlement
+    // receipt (recovered/interrupted/…) that landed live while the fetches were
+    // in flight is NEWER than the fetched timing log (disk lag) and arrives
+    // without chat:done (so the round-35 P2-5 terminal fence never advances).
+    // Active-session reloads read the current working `state` (events run
+    // inline on `state` before saveWorkingSetTo flushes to sessionStates[id]);
+    // background loads read `sessionStates[id]`. On live hydration with an
+    // empty/failed timeline fetch, keep `turnTimeline` empty so the commit
+    // below preserves the full liveBuffer.turnTimeline instead of truncating it.
+    const liveSettlementSource = state.activeSessionId === id ? state : sessionStates[id];
+    turnTimeline = window.PinvouBridgeShared.mergeUnsettledLiveRecoverySettlements(
+      turnTimeline,
+      liveSettlementSource,
+      globalThis.PinvouModelRecovery,
+      { preserveLiveBufferOnEmpty: hydrateLiveSession },
+    );
     raisePinvouSummonHighwater(pinvouReviews); // 验收后才抬底:被拒导航不得抬账目底(JensenChen28 审 P2)
 
     // load_session 与必要的直接会话数据均成功后，才一次性提交 active/context。

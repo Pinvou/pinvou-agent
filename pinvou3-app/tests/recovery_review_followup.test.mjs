@@ -4084,3 +4084,223 @@ test('round-36 P2-2: a live recovery settlement during the load stops the stale 
   assert.equal(visibleWaits(rt2.view().chatItems).length, 0,
     'the hidden settled card is not replaced by the stale persisted reconstruction');
 });
+
+test('round-36 P2-2: web re-open of active running session merges working-state settlement after failed first timeline', async (t) => {
+  // Event-order model (review 6586208839, web active re-open):
+  // 1. Open Web after the original wait broadcast; first get_session_timeline
+  //    fails (web/bridge.js:2296 falls back to []) while the rest loads fine.
+  // 2. Select the same running scheduled session again via openScheduledRunChat
+  //    (web/bridge.js:2609-2612).
+  // 3. This time get_session_timeline returns the saved wait (op X, attempt 1),
+  //    then live recovery for X (attempt 2) arrives while the session chunk is
+  //    pending. Because id === state.activeSessionId, runSyncOnSession runs
+  //    directly on working `state` (web/bridge.js:1421) and assigns a new
+  //    timeline array to `state.turnTimeline` (bridge-shared-helpers.js:6956 /
+  //    6979) without flushing to sessionStates[id]. Reading sessionStates[id]
+  //    before saveWorkingSetTo dropped that settlement, installed the stale
+  //    fetched timeline, and reconstructed the attempt-1 wait with no local
+  //    card to counter it.
+  const t0 = Date.now() - 60_000;
+  const waitReceipt = {
+    state: 'waiting', attempt: 1, max_attempts: 10,
+    operation_id: 'op-r46-web', next_retry_at_ms: Date.now() + 120_000, turn_id: 'T-r46web',
+  };
+  const recoveredAttempt2 = {
+    ...waitReceipt, state: 'recovered', attempt: 2, next_retry_at_ms: null,
+  };
+  const staleTimeline = [
+    { turn_id: 'T-r46web', event: 'user_start', timestamp: t0 },
+    { turn_id: 'T-r46web', event: 'model_recovery', timestamp: t0 + 10, model_recovery: waitReceipt },
+  ];
+  const openAfterFailedTimeline = () => {
+    const instance = bootWebBridge();
+    let timelineCalls = 0;
+    instance.setHandler('get_session_timeline', () => {
+      timelineCalls += 1;
+      if (timelineCalls === 1) return Promise.reject(new Error('timeline fetch failed'));
+      return Promise.resolve(staleTimeline);
+    });
+    instance.setHandler('web_access_load_session_chunk', async () => savedChunk('sched-r46-web', 'rev-r46-1'));
+    return instance;
+  };
+
+  await t.test('control: without a matching settlement, re-open reconstructs the saved attempt-1 wait', async () => {
+    const control = openAfterFailedTimeline();
+    assert.equal(await control.flat.openScheduledRunChat({
+      sessionId: 'sched-r46-web', status: 'running', automationId: 'task', runId: 'run-web-ctrl-1',
+    }, { id: 'task' }), true);
+    assert.equal(control.view().activeSessionId, 'sched-r46-web', 'precondition: session is now active');
+    assert.equal(control.view().busy, true, 'precondition: running scheduled session is busy');
+    assert.equal(control.view().turnTimeline.length, 0, 'precondition: failed first timeline fell back to []');
+    assert.equal(visibleWaits(control.view().chatItems).length, 0, 'precondition: no local recovery card');
+
+    assert.equal(await control.flat.openScheduledRunChat({
+      sessionId: 'sched-r46-web', status: 'running', automationId: 'task', runId: 'run-web-ctrl-2',
+    }, { id: 'task' }), true);
+    assert.equal(control.view().busy, true, 'control: turn keeps running after re-open');
+    const waits = visibleWaits(control.view().chatItems);
+    assert.equal(waits.length, 1, 'control: saved attempt-1 wait is reconstructed when unsettled');
+    assert.equal(waits[0].modelRecovery.operation_id, 'op-r46-web');
+    assert.equal(waits[0].modelRecovery.attempt, 1);
+  });
+
+  await t.test('with matching attempt-2 live recovery on active state (turn-less path), stale attempt-1 wait is not shown', async () => {
+    const rt = openAfterFailedTimeline();
+    assert.equal(await rt.flat.openScheduledRunChat({
+      sessionId: 'sched-r46-web', status: 'running', automationId: 'task', runId: 'run-web-race1-1',
+    }, { id: 'task' }), true);
+    assert.equal(rt.view().activeSessionId, 'sched-r46-web');
+    assert.equal(rt.view().turnTimeline.length, 0, 'precondition: failed first timeline left empty timeline');
+
+    let releaseLoad;
+    rt.setHandler('web_access_load_session_chunk', () => new Promise(resolve => {
+      releaseLoad = () => resolve(savedChunk('sched-r46-web', 'rev-r46-2'));
+    }));
+    const beforeTimelineRef = rt.view().turnTimeline;
+    const reopenPromise = rt.flat.openScheduledRunChat({
+      sessionId: 'sched-r46-web', status: 'running', automationId: 'task', runId: 'run-web-race1-2',
+    }, { id: 'task' });
+    await new Promise(resolve => { setTimeout(resolve, 0); });
+    assert.equal(typeof releaseLoad, 'function', 'precondition: parked inside web_access_load_session_chunk');
+
+    // Active event runs directly at web/bridge.js:1421 and replaces
+    // state.turnTimeline via bridge-shared-helpers.js:6956 (no open local turn).
+    rt.emit('chat:transient_error', {
+      session_id: 'sched-r46-web',
+      error: 'Rate limit exceeded: model recovery state changed',
+      model_recovery: recoveredAttempt2,
+    });
+    assert.notEqual(
+      rt.view().turnTimeline,
+      beforeTimelineRef,
+      'precondition: active recovery assigned a new timeline array on working state',
+    );
+    assert.equal(
+      rt.view().chatItems.filter(item => item?.modelRecovery).length,
+      0,
+      'precondition: no local recovery card exists after recovery with no prior card',
+    );
+
+    releaseLoad();
+    assert.equal(await reopenPromise, true);
+    assert.equal(rt.view().busy, true, 'the turn keeps running (no terminal arrived)');
+    assert.equal(
+      visibleWaits(rt.view().chatItems).length,
+      0,
+      'active-session working-state settlement must stop stale attempt-1 wait reconstruction on web re-open',
+    );
+    assert.equal(
+      rt.view().turnTimeline.some(
+        row => row?.event === 'model_recovery'
+          && row.model_recovery?.operation_id === 'op-r46-web'
+          && row.model_recovery?.attempt === 2
+          && row.model_recovery?.state === 'recovered',
+      ),
+      true,
+      'committed web timeline retains the re-attached attempt-2 settlement from working state',
+    );
+  });
+
+  await t.test('with matching attempt-2 live recovery on active state (open-turn path), stale attempt-1 wait is not shown', async () => {
+    const rtOpen = openAfterFailedTimeline();
+    assert.equal(await rtOpen.flat.openScheduledRunChat({
+      sessionId: 'sched-r46-web', status: 'running', automationId: 'task', runId: 'run-web-race2-1',
+    }, { id: 'task' }), true);
+    // Establish an open local turn on working state while sessionStates[id]
+    // still holds its stale empty timeline.
+    rtOpen.emit('chat:turn_started', { session_id: 'sched-r46-web' });
+    const beforeTimelineRef = rtOpen.view().turnTimeline;
+    assert.equal(beforeTimelineRef.length, 1, 'precondition: open local user_start sits on working state');
+    assert.equal(beforeTimelineRef[0].event, 'user_start');
+
+    let releaseLoad;
+    rtOpen.setHandler('web_access_load_session_chunk', () => new Promise(resolve => {
+      releaseLoad = () => resolve(savedChunk('sched-r46-web', 'rev-r46-3'));
+    }));
+    const reopenPromise = rtOpen.flat.openScheduledRunChat({
+      sessionId: 'sched-r46-web', status: 'running', automationId: 'task', runId: 'run-web-race2-2',
+    }, { id: 'task' });
+    await new Promise(resolve => { setTimeout(resolve, 0); });
+    assert.equal(typeof releaseLoad, 'function', 'precondition: parked inside web_access_load_session_chunk');
+
+    // Active event assigns a new timeline array via bridge-shared-helpers.js:6979.
+    rtOpen.emit('chat:transient_error', {
+      session_id: 'sched-r46-web',
+      model_recovery: recoveredAttempt2,
+    });
+    assert.notEqual(rtOpen.view().turnTimeline, beforeTimelineRef);
+    assert.equal(rtOpen.view().chatItems.filter(item => item?.modelRecovery).length, 0);
+
+    releaseLoad();
+    assert.equal(await reopenPromise, true);
+    assert.equal(rtOpen.view().busy, true);
+    assert.equal(
+      visibleWaits(rtOpen.view().chatItems).length,
+      0,
+      'open-turn active recovery settlement on working state must suppress stale attempt-1 wait',
+    );
+  });
+
+  await t.test('control: active settlement for an unrelated operation keeps the saved wait for X', async () => {
+    const rtOther = openAfterFailedTimeline();
+    assert.equal(await rtOther.flat.openScheduledRunChat({
+      sessionId: 'sched-r46-web', status: 'running', automationId: 'task', runId: 'run-web-other-1',
+    }, { id: 'task' }), true);
+
+    let releaseLoad;
+    rtOther.setHandler('web_access_load_session_chunk', () => new Promise(resolve => {
+      releaseLoad = () => resolve(savedChunk('sched-r46-web', 'rev-r46-4'));
+    }));
+    const reopenPromise = rtOther.flat.openScheduledRunChat({
+      sessionId: 'sched-r46-web', status: 'running', automationId: 'task', runId: 'run-web-other-2',
+    }, { id: 'task' });
+    await new Promise(resolve => { setTimeout(resolve, 0); });
+    rtOther.emit('chat:transient_error', {
+      session_id: 'sched-r46-web',
+      model_recovery: {
+        state: 'recovered', attempt: 2, max_attempts: 10,
+        operation_id: 'op-r46-unrelated', next_retry_at_ms: null, turn_id: 'T-r46web',
+      },
+    });
+    releaseLoad();
+    assert.equal(await reopenPromise, true);
+    const waits = visibleWaits(rtOther.view().chatItems);
+    assert.equal(waits.length, 1, 'unrelated active settlement must not suppress operation X');
+    assert.equal(waits[0].modelRecovery.operation_id, 'op-r46-web');
+    assert.equal(waits[0].modelRecovery.attempt, 1);
+  });
+
+  await t.test('empty/failed timeline fetch on web active re-open preserves the full working timeline', async () => {
+    const rtEmpty = bootWebBridge();
+    rtEmpty.setHandler('get_session_timeline', () => Promise.reject(new Error('timeline unavailable')));
+    rtEmpty.setHandler('web_access_load_session_chunk', async () => savedChunk('sched-r46-web', 'rev-r46-empty'));
+    assert.equal(await rtEmpty.flat.openScheduledRunChat({
+      sessionId: 'sched-r46-web', status: 'running', automationId: 'task', runId: 'run-web-empty-1',
+    }, { id: 'task' }), true);
+    rtEmpty.emit('chat:turn_started', { session_id: 'sched-r46-web' });
+    const opAWait = {
+      state: 'waiting', attempt: 1, max_attempts: 10,
+      operation_id: 'op-r46-web-A', next_retry_at_ms: Date.now() + 120_000, turn_id: 'T-r46webA',
+    };
+    const opARec = { ...opAWait, state: 'recovered', attempt: 2, next_retry_at_ms: null };
+    const opBWait = {
+      state: 'waiting', attempt: 1, max_attempts: 10,
+      operation_id: 'op-r46-web-B', next_retry_at_ms: Date.now() + 120_000, turn_id: 'T-r46webB',
+    };
+    rtEmpty.emit('chat:transient_error', { session_id: 'sched-r46-web', model_recovery: opAWait });
+    rtEmpty.emit('chat:transient_error', { session_id: 'sched-r46-web', model_recovery: opARec });
+    rtEmpty.emit('chat:transient_error', { session_id: 'sched-r46-web', model_recovery: opBWait });
+
+    assert.equal(await rtEmpty.flat.openScheduledRunChat({
+      sessionId: 'sched-r46-web', status: 'running', automationId: 'task', runId: 'run-web-empty-2',
+    }, { id: 'task' }), true);
+    assert.equal(
+      rtEmpty.view().turnTimeline.some(row => row?.event === 'user_start'),
+      true,
+      'failed timeline fetch on web active re-open must keep live user_start row',
+    );
+    const waits = visibleWaits(rtEmpty.view().chatItems);
+    assert.equal(waits.length, 1, 'failed timeline fetch on web active re-open must keep op-B wait');
+    assert.equal(waits[0].modelRecovery.operation_id, 'op-r46-web-B');
+  });
+});

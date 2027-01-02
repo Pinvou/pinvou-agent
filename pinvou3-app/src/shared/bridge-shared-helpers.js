@@ -7142,6 +7142,58 @@
     return combined;
   }
 
+  function isLiveRecoverySettlementRow(row) {
+    return Boolean(
+      row && row.event === "model_recovery" && row.model_recovery
+        && row.model_recovery.state && row.model_recovery.state !== "waiting"
+    );
+  }
+
+  function liveRecoverySettlementRows(liveSource) {
+    const timeline = liveSource && Array.isArray(liveSource.turnTimeline)
+      ? liveSource.turnTimeline
+      : [];
+    return timeline.filter(isLiveRecoverySettlementRow);
+  }
+
+  // Shared by web+tauriSessions: re-attach unsettled live recovery settlement
+  // rows (recovered/interrupted/cancelled/stopped/…) onto a fetched timing log
+  // before committing fetch-wins. The backend emits live recovery receipts
+  // before persisting durable timeline rows (forwarder.rs), and settlements
+  // arrive without chat:done so the session-terminal fence never advances.
+  // Callers pass the current working `state` when reloading the active session
+  // (active events mutate `state.turnTimeline` directly without flushing to
+  // `sessionStates[id]`) and `sessionStates[id]` for a background session.
+  // When `preserveLiveBufferOnEmpty` is true (live hydration whose timeline
+  // fetch returned empty / failed), return the empty fetched list untouched so
+  // the caller's `turnTimeline.length ? turnTimeline : liveBuffer.turnTimeline`
+  // fallback keeps the full live timeline instead of truncating it down to
+  // settlement rows alone.
+  function mergeUnsettledLiveRecoverySettlements(fetchedTimeline, liveSource, helper, options) {
+    const fetched = Array.isArray(fetchedTimeline) ? fetchedTimeline : [];
+    if (options && options.preserveLiveBufferOnEmpty && fetched.length === 0) {
+      return fetched;
+    }
+    const fallbackGlobal = typeof globalThis === "undefined" ? null : globalThis.PinvouModelRecovery;
+    const api = helper || fallbackGlobal;
+    if (!api || typeof api.analyzeRecoveryTimeline !== "function"
+        || typeof api.isRecoveryNoticeClosedInTimeline !== "function") {
+      return fetched;
+    }
+    const liveRows = liveRecoverySettlementRows(liveSource);
+    if (!liveRows.length) return fetched;
+    const fetchedRecoveryAnalysis = api.analyzeRecoveryTimeline(fetched);
+    const unsettledSettlementRows = liveRows.filter(function (row) {
+      const outerTurnId = row.turn_id == null ? null : String(row.turn_id);
+      return !api.isRecoveryNoticeClosedInTimeline(
+        row.model_recovery,
+        fetchedRecoveryAnalysis,
+        outerTurnId,
+      );
+    });
+    return unsettledSettlementRows.length ? [...fetched, ...unsettledSettlementRows] : fetched;
+  }
+
   root.PinvouBridgeShared = Object.freeze({
     create: function (cluster, deps) {
       const factory = CLUSTERS[cluster];
@@ -7166,6 +7218,9 @@
     isRegressiveForegroundWaitingRow,
     // Cold-reopen/cached-restore notice dedupe (web + tauriSessions; pure, no deps).
     dedupeCachedAndPersistedRecoveryNotices,
+    // Re-attach unsettled live recovery settlements onto fetched timing logs
+    // before commit (web + tauriSessions; pure, no deps).
+    mergeUnsettledLiveRecoverySettlements,
   });
 // eslint-disable-next-line unicorn/no-this-outside-of-class -- UMD root reference
 })(typeof window === "undefined" ? this : window);

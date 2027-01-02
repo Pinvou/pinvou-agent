@@ -699,6 +699,195 @@ test('desktop round-36 P2-2: a live recovery settlement during the load stops th
   });
 });
 
+test('desktop review 6586208839: first-open scheduled run merges live attempt-2 settlement with no local card', async (t) => {
+  // Event-order model (review 6586208839, desktop first open): running
+  // scheduled session, no local recovery card, fetched timing log holds an
+  // open turn and a future retry for operation X (attempt 1). Deliver the live
+  // recovery for X (attempt 2) before the load commits while the turn keeps
+  // running (no chat:done). With no existing card, model-recovery.js:944-950
+  // leaves no hidden card to counter stale wait reconstruction; merging the
+  // unsettled settlement row before commit closes X without rebuilding the
+  // wait. Tested both without and with the matching settlement, with an
+  // unrelated-operation settlement control, and with an empty-fetch live-buffer
+  // preservation check.
+  const t0 = Date.now() - 60_000;
+  const waitReceipt = {
+    state: 'waiting', attempt: 1, max_attempts: 10,
+    operation_id: 'op-r46-desk', next_retry_at_ms: Date.now() + 120_000, turn_id: 'T-r46desk',
+  };
+  const recoveredAttempt2 = {
+    ...waitReceipt, state: 'recovered', attempt: 2, next_retry_at_ms: null,
+  };
+  const staleTimeline = [
+    { turn_id: 'T-r46desk', event: 'user_start', timestamp: t0 },
+    { turn_id: 'T-r46desk', event: 'model_recovery', timestamp: t0 + 10, model_recovery: waitReceipt },
+  ];
+  const saved = { metadata: { id: 'sched-r46-desk' }, messages: [], artifacts: [] };
+  const visibleWaits = items => (Array.isArray(items) ? items : []).filter(
+    item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly,
+  );
+  const buildDesktop = () => {
+    const instance = loadSessionsFeature({
+      rerenderFromMessages() { instance.state.chatItems = []; },
+    }, { chatEvents: true });
+    instance.state.activeSessionId = 'other';
+    instance.setHandler('load_session', () => saved);
+    instance.setHandler('get_session_timeline', () => staleTimeline);
+    return instance;
+  };
+
+  await t.test('control: without a matching settlement, first open reconstructs the persisted attempt-1 wait', async () => {
+    const control = buildDesktop();
+    assert.equal(await control.api.openScheduledRunChat({
+      sessionId: 'sched-r46-desk', status: 'running', automationId: 'task', runId: 'run-r46-ctrl',
+    }, { id: 'task' }), true);
+    assert.equal(control.state.busy, true, 'control: running scheduled open stays busy');
+    const waits = visibleWaits(control.state.chatItems);
+    assert.equal(waits.length, 1, 'control: persisted attempt-1 wait is reconstructed');
+    assert.equal(waits[0].modelRecovery.operation_id, 'op-r46-desk');
+    assert.equal(waits[0].modelRecovery.attempt, 1);
+  });
+
+  await t.test('with matching attempt-2 live recovery and no local card, stale attempt-1 wait is not reconstructed', async () => {
+    const rt = buildDesktop();
+    let releaseTimeline;
+    rt.setHandler('get_session_timeline', () => new Promise(resolve => {
+      releaseTimeline = () => resolve(staleTimeline);
+    }));
+    const openPromise = rt.api.openScheduledRunChat({
+      sessionId: 'sched-r46-desk', status: 'running', automationId: 'task', runId: 'run-r46-race',
+    }, { id: 'task' });
+    await new Promise(resolve => { setTimeout(resolve, 0); });
+    assert.equal(typeof releaseTimeline, 'function', 'precondition: parked inside get_session_timeline');
+
+    rt.chatListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: {
+        session_id: 'sched-r46-desk',
+        error: 'Rate limit exceeded: model recovery state changed',
+        model_recovery: recoveredAttempt2,
+      },
+    });
+    const bgBuffer = rt.sessionStates['sched-r46-desk'];
+    assert.equal(
+      (bgBuffer.chatItems || []).filter(item => item?.modelRecovery).length,
+      0,
+      'precondition: with no existing card, model-recovery.js leaves no hidden card',
+    );
+    assert.equal(
+      (bgBuffer.turnTimeline || []).some(
+        row => row?.event === 'model_recovery'
+          && row.model_recovery?.operation_id === 'op-r46-desk'
+          && row.model_recovery?.attempt === 2
+          && row.model_recovery?.state === 'recovered',
+      ),
+      true,
+      'precondition: turn-less attempt-2 recovery landed in background buffer timeline',
+    );
+
+    releaseTimeline();
+    assert.equal(await openPromise, true);
+    assert.equal(rt.state.busy, true, 'the turn continues (no chat:done)');
+    assert.equal(
+      visibleWaits(rt.state.chatItems).length,
+      0,
+      'matching attempt-2 settlement prevents stale attempt-1 wait reconstruction on desktop first open',
+    );
+    assert.equal(
+      rt.state.turnTimeline.some(
+        row => row?.event === 'model_recovery'
+          && row.model_recovery?.operation_id === 'op-r46-desk'
+          && row.model_recovery?.attempt === 2
+          && row.model_recovery?.state === 'recovered',
+      ),
+      true,
+      'committed desktop timeline retains the re-attached attempt-2 settlement row',
+    );
+  });
+
+  await t.test('control: settlement for an unrelated operation does not suppress the persisted wait for X', async () => {
+    const rtOther = buildDesktop();
+    let releaseTimeline;
+    rtOther.setHandler('get_session_timeline', () => new Promise(resolve => {
+      releaseTimeline = () => resolve(staleTimeline);
+    }));
+    const openPromise = rtOther.api.openScheduledRunChat({
+      sessionId: 'sched-r46-desk', status: 'running', automationId: 'task', runId: 'run-r46-other',
+    }, { id: 'task' });
+    await new Promise(resolve => { setTimeout(resolve, 0); });
+    rtOther.chatListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: {
+        session_id: 'sched-r46-desk',
+        model_recovery: {
+          state: 'recovered', attempt: 2, max_attempts: 10,
+          operation_id: 'op-r46-unrelated', next_retry_at_ms: null, turn_id: 'T-r46desk',
+        },
+      },
+    });
+    releaseTimeline();
+    assert.equal(await openPromise, true);
+    const waits = visibleWaits(rtOther.state.chatItems);
+    assert.equal(waits.length, 1, 'unrelated settlement must not suppress operation X');
+    assert.equal(waits[0].modelRecovery.operation_id, 'op-r46-desk');
+    assert.equal(waits[0].modelRecovery.attempt, 1);
+  });
+
+  await t.test('empty/failed timeline fetch on live hydrate preserves the full live timeline instead of truncating it', async () => {
+    const rtEmpty = buildDesktop();
+    rtEmpty.setHandler('get_session_timeline', () => Promise.reject(new Error('timeline unavailable')));
+    assert.equal(await rtEmpty.api.openScheduledRunChat({
+      sessionId: 'sched-r46-desk', status: 'running', automationId: 'task', runId: 'run-r46-empty-1',
+    }, { id: 'task' }), true);
+    // Active session accumulates open turn + settled op-A + still-waiting op-B
+    // directly on working state while sessionStates[id].turnTimeline stays [].
+    rtEmpty.chatListeners['chat:turn_started']({
+      event: 'chat:turn_started', payload: { session_id: 'sched-r46-desk' },
+    });
+    const opAWait = {
+      state: 'waiting', attempt: 1, max_attempts: 10,
+      operation_id: 'op-r46-A', next_retry_at_ms: Date.now() + 120_000, turn_id: 'T-r46A',
+    };
+    const opARec = { ...opAWait, state: 'recovered', attempt: 2, next_retry_at_ms: null };
+    const opBWait = {
+      state: 'waiting', attempt: 1, max_attempts: 10,
+      operation_id: 'op-r46-B', next_retry_at_ms: Date.now() + 120_000, turn_id: 'T-r46B',
+    };
+    rtEmpty.chatListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: { session_id: 'sched-r46-desk', model_recovery: opAWait },
+    });
+    rtEmpty.chatListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: { session_id: 'sched-r46-desk', model_recovery: opARec },
+    });
+    rtEmpty.chatListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: { session_id: 'sched-r46-desk', model_recovery: opBWait },
+    });
+
+    // Re-open while get_session_timeline fails again (falls back to []).
+    assert.equal(await rtEmpty.api.openScheduledRunChat({
+      sessionId: 'sched-r46-desk', status: 'running', automationId: 'task', runId: 'run-r46-empty-2',
+    }, { id: 'task' }), true);
+    assert.equal(
+      rtEmpty.state.turnTimeline.some(row => row?.event === 'user_start'),
+      true,
+      'empty timeline fetch must preserve live user_start row instead of truncating to settlement rows',
+    );
+    assert.equal(
+      rtEmpty.state.turnTimeline.some(
+        row => row?.event === 'model_recovery' && row.model_recovery?.operation_id === 'op-r46-A' && row.model_recovery?.state === 'recovered',
+      ),
+      true,
+      'empty timeline fetch keeps the op-A settlement row',
+    );
+    const waits = visibleWaits(rtEmpty.state.chatItems);
+    assert.equal(waits.length, 1, 'empty timeline fetch must keep op-B wait alive');
+    assert.equal(waits[0].modelRecovery.operation_id, 'op-r46-B');
+  });
+});
+
 test('desktop buffer capacity eviction cleans the session-terminal fence entry', () => {
   // Both capacity-eviction loops (scheduled LRU, all-session LRU) delete the
   // buffer and its per-session side tables; they used to skip
