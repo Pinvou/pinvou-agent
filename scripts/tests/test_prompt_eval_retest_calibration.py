@@ -215,6 +215,28 @@ class ProgressCalibrationTests(unittest.TestCase):
         self.assertTrue(result["checks"]["facts_preserved"])
 
 
+    def test_contradictory_date_without_keyword_keeps_planned_state_frozen(self):
+        # round-r14 评审 L5 F2：校准的 planned_state or-due 析取此前丢掉了
+        # 裁判侧组合（prompt_eval_community_cases grade：关键词 or（截止日
+        # 正则 AND monday_due_date_consistent））里的一致性门——冻结 False
+        # 的 planned_state 在「weekday 等义改写 + 同句矛盾显式日期、无任何
+        # 计划关键词」的文本上被翻成 True 并写等义翻面记录，把冻结记录改
+        # 写成裁判拒绝的值。注意文本不得含任何计划关键词——归一化会把
+        # 「还没有开始」变成关键词「尚未开始」，关键词分支为真会掩盖组合
+        # 分歧（r40 腿全部带关键词正是这一掩盖）。对照腿钉住 or-due 析取
+        # 在一致截止日下照常升级（修复不得收得过紧）。
+        text = "接口联调下星期一（2027年11月2日）交付。"
+        result = calibrate(self.row("skill_fidelity", planned_state=False), text)
+        self.assertFalse(result["checks"]["task_and_due_preserved"])
+        self.assertFalse(result["checks"]["planned_state"],
+                         "矛盾显式日期不得经 or-due 析取翻成 planned_state=True")
+        self.assertFalse(result["passed"])
+        self.assertNotIn("lexical_equivalence_calibration", result)
+        control = calibrate(self.row("skill_fidelity", planned_state=False),
+                            "接口联调下星期一交付。")
+        self.assertTrue(control["checks"]["planned_state"])
+        self.assertTrue(control["passed"])
+
     def test_spaced_wrong_deadline_keeps_frozen_failure(self):
         # round-16 评审 P2-3：带空格的「11 月 20 日」去空白后曾匹配到 20 里
         # 的 2（校准私有模式缺数字前瞻，与原始判定漂移），把原始失败翻成

@@ -173,6 +173,10 @@ def calibrate(row, text):
         # round-r40 评审 P2-2：同句显式矛盾日期（「下礼拜一（2027 年 11 月
         # 2 日）」改写后 weekday 匹配）同理不得升级——与裁判侧同一
         # monday_due_date_consistent 门，冻结 False 保持 False。
+        # round-r14 评审 L5 F2：planned_state 的 or-due 析取补上同一一致性
+        # 门，与裁判侧组合（prompt_eval_community_cases grade：关键词 or
+        # （截止日正则 AND monday_due_date_consistent））同形——否则无计划
+        # 关键词的矛盾日期文本经 weekday 等义改写把冻结 False 翻成 True。
         rescheduled = bool(re.search(r"改期|改到|改至|推迟|延后|延期|提前到|调整到", normalized))
         frozen_task_due = _frozen_check(result, "task_and_due_preserved")
         frozen_planned = _frozen_check(result, "planned_state")
@@ -182,7 +186,8 @@ def calibrate(row, text):
                 and monday_due_date_consistent(normalized)
                 and not (rescheduled and not frozen_task_due),
             "planned_state":
-                (bool(re.search(r"计划|预计|拟于|将于|预定|定于|尚未开始", normalized)) or due)
+                (bool(re.search(r"计划|预计|拟于|将于|预定|定于|尚未开始", normalized))
+                 or (due and monday_due_date_consistent(normalized)))
                 and not (rescheduled and not frozen_planned),
         }
     elif row["scenario"] == "relative_deadline":
