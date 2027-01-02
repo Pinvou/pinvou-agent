@@ -1544,6 +1544,39 @@ class GradeContainedDowngradeAuditTests(unittest.TestCase):
             self.assertFalse(emitted[0]["passed"])
             self.assertTrue(emitted[1]["passed"])
 
+    def test_marker_stripped_contained_row_hits_the_full_scenario_floor(self):
+        # r13 review (round-r40 floor follow-up): deleting the
+        # grade_contained marker from a contained row and flipping completed
+        # to True must not audit through — without the marker the row is no
+        # longer recognizable as producer-generated containment, so the
+        # full per-scenario anti-stripping floor applies and the missing
+        # grader keys are named-rejected. The rejection is the fail-closed
+        # direction: a hand-crafted "pass" built by stripping the marker
+        # cannot enter the emitted stream.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-artifact"
+            trial.mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}))
+            for index in (0, 1):
+                (trial / f"response-{index}.json").write_text(json.dumps(
+                    {"status": "completed", "session_id": "s"}))
+            (trial / "home/sessions").mkdir(parents=True)
+            messages = [{"role": "user", "content": [{"type": "text", "text": "p0"}]},
+                        {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+                        {"role": "user", "content": [{"type": "text", "text": "p1"}]}]
+            (trial / "home/sessions/s.json").write_text(json.dumps({"messages": messages}))
+            laundered = self._downgrade_row(scenario="artifact", turn=1)
+            laundered["checks"] = {"completed": True, "turn_trace_available": False}
+            laundered["passed"] = True
+            self._write_run(root, [laundered])
+            with self.assertRaisesRegex(
+                    ValueError,
+                    r"results\.jsonl:1: receipt row checks missing expected keys "
+                    r"for scenario 'artifact' turn 1: \['file_correct', 'presented'\]"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    audit.audit(root)
+
     def test_completed_true_over_contained_downgrade_is_still_rejected(self):
         # A carried flip of completed to True over the downgrade marker
         # must not survive: the forced False contradicts True exactly like
