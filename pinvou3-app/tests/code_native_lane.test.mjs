@@ -2689,6 +2689,146 @@ try {
     }
   }
 
+  // ── r14 L5 F3: behavioral pin for settleRecoveryEvent (model-recovery.js),
+  // the classic desktop/web bridges' chat:done settlement entry. Drive it with
+  // realistic bridge state/payload shapes across settled outcomes, language
+  // forwarding, child-wait preservation, and non-matching/defensive inputs.
+  {
+    const {
+      recoveryNotice,
+      settleRecoveryEvent,
+    } = await import(
+      `${pathToFileURL(path.join(temp, 'features', 'conversation', 'model-recovery.js')).href}?t=${Date.now()}`
+    );
+    assert.equal(globalThis.PinvouModelRecovery.settleRecoveryEvent, settleRecoveryEvent,
+      'classic bridges global surface must expose settleRecoveryEvent');
+
+    const deadline = Date.now() + 120_000;
+    const baseFgReceipt = {
+      operation_id: 'classic-fg-1', state: 'waiting', attempt: 2, max_attempts: 20, next_retry_at_ms: deadline,
+    };
+    const baseChildReceipt = {
+      agent_id: 'classic-child-1', operation_id: 'classic-child-op', state: 'waiting',
+      attempt: 1, max_attempts: 5, next_retry_at_ms: deadline,
+    };
+    const makeBridgeState = (language = 'en') => ({
+      settings: { language },
+      chatItems: [
+        { type: 'user', text: 'classic prompt' },
+        {
+          type: 'system',
+          turnErrorNotice: true,
+          text: recoveryNotice(baseFgReceipt, language),
+          modelRecovery: { ...baseFgReceipt },
+        },
+        {
+          type: 'system',
+          turnErrorNotice: true,
+          text: recoveryNotice(baseChildReceipt, language),
+          modelRecovery: { ...baseChildReceipt },
+        },
+        {
+          type: 'system',
+          turnErrorNotice: true,
+          legacyConversationOnly: true,
+          text: 'already interrupted notice',
+          modelRecovery: {
+            operation_id: 'classic-already-int', state: 'interrupted',
+            attempt: 4, max_attempts: 20, next_retry_at_ms: null,
+          },
+        },
+      ],
+    });
+
+    // Clean completion: foreground wait settles to recovered + hidden; child wait
+    // and already-settled items stay untouched.
+    const completedState = makeBridgeState('en');
+    settleRecoveryEvent({ session_id: 's-classic', status: 'Completed', error: null }, completedState);
+    assert.equal(completedState.chatItems[1].modelRecovery.state, 'recovered',
+      'Completed without error settles foreground waiting notice to recovered');
+    assert.equal(completedState.chatItems[1].legacyConversationOnly, true,
+      'recovered foreground notice is hidden via legacyConversationOnly');
+    assert.equal(completedState.chatItems[2].modelRecovery.state, 'waiting',
+      'detached child waiting notice outlives foreground Completed');
+    assert.equal(completedState.chatItems[2].legacyConversationOnly, undefined);
+    assert.equal(completedState.chatItems[2].text, recoveryNotice(baseChildReceipt, 'en'));
+    assert.equal(completedState.chatItems[3].modelRecovery.state, 'interrupted',
+      'already non-waiting recovery item stays untouched');
+    assert.equal(completedState.chatItems[3].text, 'already interrupted notice');
+
+    // Cancelled / interrupted outcomes (including case-insensitive Canceled and
+    // omitted error field): foreground settles to cancelled with updated copy.
+    for (const payload of [
+      { session_id: 's-classic', status: 'Interrupted', error: null },
+      { session_id: 's-classic', status: 'Cancelled' },
+      { session_id: 's-classic', status: 'canceled', error: '' },
+    ]) {
+      const cancelState = makeBridgeState('en');
+      settleRecoveryEvent(payload, cancelState);
+      assert.equal(cancelState.chatItems[1].modelRecovery.state, 'cancelled',
+        `${payload.status} without error settles foreground waiting notice to cancelled`);
+      assert.equal(cancelState.chatItems[1].legacyConversationOnly, undefined);
+      assert.equal(cancelState.chatItems[1].text, recoveryNotice(cancelState.chatItems[1].modelRecovery, 'en'));
+      assert.ok(!cancelState.chatItems[1].text.includes('Next attempt'),
+        'cancelled notice copy must not retain Next attempt wording');
+      assert.equal(cancelState.chatItems[2].modelRecovery.state, 'waiting',
+        'detached child waiting notice outlives foreground cancellation');
+    }
+
+    // Failed / error-bearing completion: foreground settles to stopped.
+    for (const payload of [
+      { session_id: 's-classic', status: 'Failed', error: 'HTTP 502 upstream' },
+      { session_id: 's-classic', status: 'Completed', error: 'trailing failure detail' },
+    ]) {
+      const stoppedState = makeBridgeState('en');
+      settleRecoveryEvent(payload, stoppedState);
+      assert.equal(stoppedState.chatItems[1].modelRecovery.state, 'stopped',
+        `${payload.status} with error settles foreground waiting notice to stopped`);
+      assert.equal(stoppedState.chatItems[1].legacyConversationOnly, undefined);
+      assert.equal(stoppedState.chatItems[1].text, recoveryNotice(stoppedState.chatItems[1].modelRecovery, 'en'));
+      assert.equal(stoppedState.chatItems[2].modelRecovery.state, 'waiting',
+        'detached child waiting notice outlives foreground failure');
+    }
+
+    // Language forwarding from state.settings.language (en vs zh produce distinct copy).
+    const zhState = makeBridgeState('zh');
+    settleRecoveryEvent({ session_id: 's-classic', status: 'Interrupted', error: null }, zhState);
+    const enState = makeBridgeState('en');
+    settleRecoveryEvent({ session_id: 's-classic', status: 'Interrupted', error: null }, enState);
+    assert.notEqual(zhState.chatItems[1].text, enState.chatItems[1].text,
+      'settleRecoveryEvent must forward state.settings.language to recoveryNotice');
+    assert.equal(zhState.chatItems[1].text, recoveryNotice(zhState.chatItems[1].modelRecovery, 'zh'));
+
+    // Non-matching status (neither Completed nor Interrupted/Cancelled): settles
+    // foreground conservatively to stopped rather than leaving waiting or recovered.
+    for (const payload of [
+      { session_id: 's-classic', status: '', error: null },
+      { session_id: 's-classic', status: 'Running', error: null },
+      {},
+    ]) {
+      const unknownState = makeBridgeState('en');
+      settleRecoveryEvent(payload, unknownState);
+      assert.equal(unknownState.chatItems[1].modelRecovery.state, 'stopped',
+        `non-matching status (${JSON.stringify(payload.status)}) settles foreground wait to stopped`);
+      assert.equal(unknownState.chatItems[1].legacyConversationOnly, undefined);
+      assert.equal(unknownState.chatItems[2].modelRecovery.state, 'waiting');
+    }
+
+    // Defensive / missing payload & state shapes must not throw or corrupt items.
+    settleRecoveryEvent();
+    settleRecoveryEvent({});
+    settleRecoveryEvent(undefined, { chatItems: [] });
+    settleRecoveryEvent({ status: 'Completed' });
+    settleRecoveryEvent({}, {});
+    settleRecoveryEvent({ session_id: 's-other' }, { settings: {} });
+    settleRecoveryEvent({ status: 'Completed' }, { chatItems: [], settings: {} });
+    settleRecoveryEvent({ status: 'Completed' }, { chatItems: null, settings: null });
+    const sparseState = { chatItems: [null, { type: 'assistant', text: 'plain reply' }] };
+    settleRecoveryEvent({ status: 'Completed' }, sparseState);
+    assert.deepEqual(sparseState.chatItems, [null, { type: 'assistant', text: 'plain reply' }],
+      'null and non-recovery chatItems survive settleRecoveryEvent untouched');
+  }
+
   console.log('code_native_lane.test.mjs: all assertions passed');
 } finally {
   rmSync(temp, { recursive: true, force: true });
