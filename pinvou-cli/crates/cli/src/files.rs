@@ -196,6 +196,56 @@ fn write_file(
         );
     }
     let mut human = summary_lines(result);
+    // The spreadsheet annotation-omission disclosure travels inside the
+    // written markdown (which retains it); without this line the human
+    // receipt would stay silent about the omission, since the `warning`
+    // chip is reserved for value-level incompleteness. The JSON output
+    // already embeds the verbatim markdown (review 2026-12-28: the receipt
+    // must carry the disclosure too). The wording follows the producer's
+    // attested scope (round-6 review): a formula-only workbook has no stored
+    // cell values and no evaluated results, so "cell values are unaffected"
+    // would be misleading there, and the detection comes from the struct
+    // flag rather than string-matching the markdown (P3: any document can
+    // quote the note text).
+    match result.annotation_omission_scope {
+        file_ingest::AnnotationOmissionScope::ValuesWithOmittedAnnotations => {
+            human.push(
+                "Note: some worksheet formula/structure annotations were not extracted \
+                 (cell values are unaffected); the output file discloses this in its \
+                 opening note."
+                    .into(),
+            );
+        }
+        file_ingest::AnnotationOmissionScope::AnnotationsOnly => {
+            human.push(
+                "Note: the output carries only worksheet annotation notes — uncached \
+                 formulas were not evaluated and no stored cell values are included; \
+                 the output file discloses the partial extraction in its opening note."
+                    .into(),
+            );
+        }
+        file_ingest::AnnotationOmissionScope::CompleteWithoutStoredValues => {
+            // Round-16 review P2 route a: the extraction is complete (nothing
+            // was omitted, so there is no disclosure to point at) but the
+            // body still holds no stored cell values — the receipt must not
+            // claim "cell values are unaffected" and must not repeat an
+            // omission disclosure.
+            // Round-39 review P3: the CSV-fallback-failure path retains this
+            // scope alongside the conversion-failure warning; reserving the
+            // "complete" claim for warning-free results keeps the receipt
+            // self-consistent — the Warning line above already tells that
+            // story, and the retained diagnostics lose no values.
+            if result.warning.is_none() {
+                human.push(
+                    "Note: the extraction is complete but carries only worksheet \
+                     annotation notes — uncached formulas were not evaluated and \
+                     no stored cell values are included."
+                        .into(),
+                );
+            }
+        }
+        file_ingest::AnnotationOmissionScope::None => {}
+    }
     // The destination is caller-supplied and may carry control characters;
     // the human line collapses it like the artifacts write lane. JSON keeps
     // the verbatim path (round-39 review).
@@ -515,6 +565,196 @@ fn translate_ingest_warning(warning: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `--output` receipt must repeat the spreadsheet annotation-omission
+    /// disclosure: the written file retains the note, but without this line
+    /// the terminal receipt stays silent about it (the `warning` chip is
+    /// reserved for value-level incompleteness; review 2026-12-28). The
+    /// wording follows the producer-attested scope (round-6 review; round-16
+    /// review P2 adds the complete-but-valueless quadrant): a formula-only
+    /// workbook must not be told "cell values are unaffected", a complete
+    /// formula-only extraction must not repeat an omission that never
+    /// happened, and a markdown body that merely quotes the note text must
+    /// not grow a spreadsheet receipt line at all (P3: detection comes from
+    /// the struct flag, not string matching).
+    #[test]
+    fn write_file_receipt_repeats_the_annotation_omission_disclosure() {
+        let omission_note =
+            "> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\nA | B\n1 | 2\n";
+        let result = IngestResult {
+            kind: "xlsx".into(),
+            basename: "report.xlsx".into(),
+            path: "/tmp/report.xlsx".into(),
+            markdown: Some(omission_note.to_owned()),
+            token_estimate: 12,
+            byte_size: 128,
+            warning: None,
+            annotation_omission_scope:
+                file_ingest::AnnotationOmissionScope::ValuesWithOmittedAnnotations,
+        };
+        let destination = std::env::temp_dir().join(format!(
+            "pinvou-files-receipt-omission-test-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&destination);
+        let outcome = write_file(&result, &destination, OutputMode::Human).unwrap();
+        let written = std::fs::read_to_string(&destination).unwrap();
+        let _ = std::fs::remove_file(&destination);
+        assert!(
+            outcome
+                .stdout
+                .contains("some worksheet formula/structure annotations were not extracted"),
+            "receipt must carry the disclosure: {}",
+            outcome.stdout
+        );
+        assert!(outcome.stdout.contains("Output: "));
+        assert!(
+            written.contains("注：工作表公式或结构注记未全部提取"),
+            "the written file must retain the disclosure itself"
+        );
+
+        // Formula-only workbook (round-6 review P2): the receipt must not
+        // claim the (absent) cell values are unaffected.
+        let formula_only = IngestResult {
+            markdown: Some(omission_note.to_owned()),
+            annotation_omission_scope: file_ingest::AnnotationOmissionScope::AnnotationsOnly,
+            ..result.clone()
+        };
+        let destination = std::env::temp_dir().join(format!(
+            "pinvou-files-receipt-formula-only-test-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&destination);
+        let outcome = write_file(&formula_only, &destination, OutputMode::Human).unwrap();
+        let _ = std::fs::remove_file(&destination);
+        assert!(
+            outcome
+                .stdout
+                .contains("uncached formulas were not evaluated"),
+            "formula-only receipt must state formulas were not evaluated: {}",
+            outcome.stdout
+        );
+        assert!(
+            !outcome.stdout.contains("cell values are unaffected"),
+            "formula-only receipt must not claim cell values are unaffected: {}",
+            outcome.stdout
+        );
+
+        // Round-16 review P2 route a: a COMPLETE extraction whose output is
+        // formula-annotation text only — no stored values, and NO omission
+        // disclosure to repeat. The receipt must state the no-values fact,
+        // must not claim values are unaffected, and must stay silent about an
+        // omission that never happened.
+        let complete_formula_only = IngestResult {
+            markdown: Some("# Sheet\n\n- A1: =SUM(1)\n".into()),
+            annotation_omission_scope:
+                file_ingest::AnnotationOmissionScope::CompleteWithoutStoredValues,
+            ..result.clone()
+        };
+        let destination = std::env::temp_dir().join(format!(
+            "pinvou-files-receipt-complete-formula-only-test-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&destination);
+        let outcome = write_file(&complete_formula_only, &destination, OutputMode::Human).unwrap();
+        let _ = std::fs::remove_file(&destination);
+        assert!(
+            outcome
+                .stdout
+                .contains("extraction is complete but carries only worksheet annotation notes"),
+            "receipt must state the complete-but-valueless scope: {}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains("no stored cell values"),
+            "{}",
+            outcome.stdout
+        );
+        assert!(
+            !outcome.stdout.contains("cell values are unaffected"),
+            "{}",
+            outcome.stdout
+        );
+        assert!(
+            !outcome.stdout.contains("were not extracted"),
+            "no omission disclosure to repeat: {}",
+            outcome.stdout
+        );
+
+        // Round-39 review P3: the CSV-fallback-failure path retains the
+        // CompleteWithoutStoredValues scope ALONGSIDE the conversion-failure
+        // warning. The "extraction is complete" claim is reserved for
+        // warning-free results — juxtaposing it with the Warning line is
+        // contradictory copy (the retained diagnostics lose no stored values,
+        // and the warning already tells the story). The warning itself must
+        // stay visible.
+        let complete_with_warning = IngestResult {
+            markdown: Some("## 工作表：Map\n".into()),
+            warning: Some("表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into()),
+            annotation_omission_scope:
+                file_ingest::AnnotationOmissionScope::CompleteWithoutStoredValues,
+            ..result.clone()
+        };
+        let destination = std::env::temp_dir().join(format!(
+            "pinvou-files-receipt-complete-with-warning-test-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&destination);
+        let outcome = write_file(&complete_with_warning, &destination, OutputMode::Human).unwrap();
+        let _ = std::fs::remove_file(&destination);
+        assert!(
+            !outcome
+                .stdout
+                .contains("extraction is complete but carries only worksheet annotation notes"),
+            "a warned result must not claim the extraction is complete: {}",
+            outcome.stdout
+        );
+        assert!(
+            outcome.stdout.contains("Warning: "),
+            "the conversion-failure warning must stay visible: {}",
+            outcome.stdout
+        );
+
+        // A healthy extraction keeps the receipt free of the note. Same for a
+        // markdown body that merely QUOTES the note text without the
+        // producer's scope flag (P3 detection-scope regression).
+        let healthy = IngestResult {
+            markdown: Some("# Heading\n\nBody\n".into()),
+            annotation_omission_scope: file_ingest::AnnotationOmissionScope::None,
+            ..result.clone()
+        };
+        let destination = std::env::temp_dir().join(format!(
+            "pinvou-files-receipt-healthy-test-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&destination);
+        let outcome = write_file(&healthy, &destination, OutputMode::Human).unwrap();
+        let _ = std::fs::remove_file(&destination);
+        assert!(
+            !outcome.stdout.contains("annotations were not extracted"),
+            "healthy receipt must not grow the disclosure line: {}",
+            outcome.stdout
+        );
+        let quoted_note = IngestResult {
+            kind: "text".into(),
+            basename: "quote.md".into(),
+            markdown: Some(format!("引文如下：\n\n{omission_note}\n正文继续。\n")),
+            annotation_omission_scope: file_ingest::AnnotationOmissionScope::None,
+            ..result.clone()
+        };
+        let destination = std::env::temp_dir().join(format!(
+            "pinvou-files-receipt-quoted-note-test-{}.md",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&destination);
+        let outcome = write_file(&quoted_note, &destination, OutputMode::Human).unwrap();
+        let _ = std::fs::remove_file(&destination);
+        assert!(
+            !outcome.stdout.contains("annotations were not extracted"),
+            "a text document quoting the note must not trigger the spreadsheet receipt: {}",
+            outcome.stdout
+        );
+    }
 
     /// Round-12 复审:后缀变体(`*.env` 家族)的翻译臂——分隔符同样比
     /// 精确组件变体长,必须先于后者尝试,否则 "`suffix .env`" 会被整体

@@ -215,6 +215,8 @@ mod tests {
             token_estimate: tokens,
             byte_size: fs::metadata(path).unwrap().len(),
             warning: None,
+            annotation_omission_scope:
+                crate::features::files::file_ingest::AnnotationOmissionScope::None,
         }
     }
 

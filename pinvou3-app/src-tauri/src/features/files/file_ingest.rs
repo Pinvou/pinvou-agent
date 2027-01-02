@@ -42,6 +42,11 @@ mod text_decode;
 mod visual_preview;
 
 pub use ingest_deps::{DependencyCheckItem, check_dependencies, install_dependencies};
+#[cfg(test)]
+pub(crate) use ingest_office::{
+    uncached_formula_only_workbook_bytes, uncached_formulas_plus_cached_value_workbook_bytes,
+    uncached_formulas_plus_whitespace_value_workbook_bytes,
+};
 pub use visual_preview::{
     MAX_PREVIEW_TOTAL_BYTES, image_file_to_data_uri, libreoffice_to_inline_html, ocr_image_for_kb,
     office_to_png_data_uris, pdf_to_png_data_uris, preview_error_is_too_large,
@@ -154,6 +159,56 @@ impl AttachmentLimitViolation {
     }
 }
 
+/// Scope attestation the spreadsheet extraction producer attaches to its
+/// converted output (round-6 review). Written only by the spreadsheet
+/// extraction producer into [`IngestResult`]; attachment/CLI consumers pick
+/// the wording of their completeness claims from it. It must **not** be
+/// inferred back from the markdown text — the note can be quoted by any
+/// document (P3: full-text string matching would make an ordinary text
+/// document wrongly trigger spreadsheet-specific guidance), and the fact that
+/// the formula annotations carry no stored values is known only to the
+/// producer (P2: formulas are not evaluated, the text is not a value set).
+/// The variants span the omission/values 2x2 (round-16 review P2): whether
+/// the omission disclosure is present, and whether the body actually rendered
+/// stored cell values — evidenced by rendered rows, not by sheets that merely
+/// owned a non-empty value range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationOmissionScope {
+    /// Non-spreadsheet extraction, or a spreadsheet extraction with no
+    /// omission disclosure **and** at least one rendered stored cell value
+    /// (the body is the complete value set).
+    #[default]
+    None,
+    /// The omission disclosure note is present and the extracted output
+    /// **contains** stored cell values (at least one sheet rendered a value
+    /// row). Formula/structure annotations are partially missing; formulas
+    /// without cached results were not evaluated.
+    ValuesWithOmittedAnnotations,
+    /// The omission disclosure note is present and the extracted output
+    /// **contains no** stored cell values at all — only the annotation text
+    /// of uncached formulas. Formulas were not evaluated; the text is not a
+    /// numeric dataset.
+    AnnotationsOnly,
+    /// A spreadsheet extraction with **no omission disclosure** (the formula
+    /// scan fit the per-sheet cap; nothing was skipped) that nonetheless
+    /// rendered **no stored cell values** — a formula-only workbook whose
+    /// complete annotation text is the whole body (round-16 review P2).
+    /// Formulas were not evaluated; the text is not a numeric dataset, and
+    /// there is nothing omitted to re-read.
+    CompleteWithoutStoredValues,
+}
+
+impl AnnotationOmissionScope {
+    /// Whether the attested body actually rendered at least one stored cell
+    /// value. Consumers gate dataset/statistics guidance on this predicate:
+    /// extraction text without stored values is unevaluated formula strings,
+    /// not a numeric dataset (round-16 review P2).
+    pub fn has_stored_values(self) -> bool {
+        matches!(self, Self::None | Self::ValuesWithOmittedAnnotations)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestResult {
     /// 类型分类：text / pdf / docx / xlsx / image / binary
@@ -170,6 +225,12 @@ pub struct IngestResult {
     pub byte_size: u64,
     /// 警告或错误消息：超大、缺工具、不支持视觉等。前端 chip 上 ⚠️ 显示。
     pub warning: Option<String>,
+    /// Scope attestation of the spreadsheet extraction. `serde(default)`:
+    /// older attachment JSON carried by the frontend and non-spreadsheet
+    /// producers omit this field, defaulting to
+    /// [`AnnotationOmissionScope::None`].
+    #[serde(default)]
+    pub annotation_omission_scope: AnnotationOmissionScope,
 }
 
 impl IngestResult {
@@ -193,6 +254,7 @@ impl IngestResult {
             token_estimate: 0,
             byte_size,
             warning: Some(warning.into()),
+            annotation_omission_scope: AnnotationOmissionScope::None,
         }
     }
 
@@ -217,6 +279,7 @@ impl IngestResult {
             token_estimate,
             byte_size,
             warning: None,
+            annotation_omission_scope: AnnotationOmissionScope::None,
         }
     }
 
@@ -231,6 +294,7 @@ impl IngestResult {
             token_estimate: 0,
             byte_size,
             warning: None,
+            annotation_omission_scope: AnnotationOmissionScope::None,
         }
     }
 }
@@ -618,6 +682,7 @@ mod tests {
             token_estimate: 0,
             byte_size: 5,
             warning: Some("缺工具".into()),
+            annotation_omission_scope: AnnotationOmissionScope::None,
         };
         assert_eq!(via_ctor.kind, literal.kind);
         assert_eq!(via_ctor.basename, literal.basename);
@@ -629,6 +694,10 @@ mod tests {
         assert_eq!(via_ctor.token_estimate, literal.token_estimate);
         assert_eq!(via_ctor.byte_size, literal.byte_size);
         assert_eq!(via_ctor.warning, literal.warning);
+        assert_eq!(
+            via_ctor.annotation_omission_scope,
+            literal.annotation_omission_scope
+        );
 
         // with_markdown()：markdown Some、token_estimate=estimate_tokens、warning None。
         let md = "# 标题\n正文内容".to_string();
@@ -641,6 +710,7 @@ mod tests {
             token_estimate: estimate_tokens(&md),
             byte_size: 5,
             warning: None,
+            annotation_omission_scope: AnnotationOmissionScope::None,
         };
         assert_eq!(via_ctor.kind, literal.kind);
         assert_eq!(via_ctor.path, literal.path);
@@ -648,6 +718,10 @@ mod tests {
         assert_eq!(via_ctor.token_estimate, literal.token_estimate);
         assert_eq!(via_ctor.byte_size, literal.byte_size);
         assert_eq!(via_ctor.warning, literal.warning);
+        assert_eq!(
+            via_ctor.annotation_omission_scope,
+            literal.annotation_omission_scope
+        );
 
         // placeholder()：markdown None、token_estimate 0、warning None。
         let via_ctor = IngestResult::placeholder("image", &basename, &tmp, 5);

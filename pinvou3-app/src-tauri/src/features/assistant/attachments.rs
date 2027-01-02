@@ -437,10 +437,60 @@ fn push_large_attachment_section(
             read_path, total_lines
         )
     } else {
-        format!(
-            "完整内容已是纯文本,共 {} 行,路径: `{}`",
-            total_lines, read_path
-        )
+        // The spreadsheet producer attests the content scope on the struct
+        // (round-6 review): wording must come from it, never from string-
+        // matching the markdown — the disclosure note text can be quoted by
+        // any document (P3), and only the producer knows whether stored cell
+        // values exist at all (P2: a formula-only workbook renders uncached
+        // formula strings without any evaluated results; round-16 review P2
+        // extends the attestation to complete extractions that rendered no
+        // stored values, and keeps the omission sentences on the omission
+        // scopes only).
+        match a.annotation_omission_scope {
+            crate::features::files::file_ingest::AnnotationOmissionScope::ValuesWithOmittedAnnotations => {
+                // An unqualified "complete content" claim juxtaposed with the
+                // leading omission note is contradictory copy (review
+                // 2026-12-28); the claim stays scoped to cell values, and the
+                // formula notes are explicitly not evaluated results.
+                format!(
+                    "单元格数值已是纯文本且完整,共 {} 行,路径: `{}`;其中的公式注记仅为\
+                     公式字符串、未经求值;文首注记表示部分公式/结构注记未能提取,如需这些\
+                     注记请用 `read` 或 `file_search` 重新读取原文件",
+                    total_lines, read_path
+                )
+            }
+            crate::features::files::file_ingest::AnnotationOmissionScope::AnnotationsOnly => {
+                // Formula-only workbook: the staged text has no stored cell
+                // values and no calculated results, so it must not carry a
+                // completeness claim or dataset wording at all.
+                format!(
+                    "路径 `{}` 落盘的只是该文件抽取到的公式注记(共 {} 行,公式字符串、\
+                     未经求值):该工作簿没有已存储的单元格数值,不是数值数据集,不得统计\
+                     或聚合;文首注记表示部分公式/结构注记未能提取,如需未提取内容请用 \
+                     `read` 或 `file_search` 重新读取原文件",
+                    read_path, total_lines
+                )
+            }
+            crate::features::files::file_ingest::AnnotationOmissionScope::CompleteWithoutStoredValues => {
+                // Complete extraction whose body is formula-annotation text
+                // only (round-16 review P2): nothing was omitted, so there is
+                // no omission note and no re-read pointer — but there are
+                // also no stored values, so still no completeness claim over
+                // values and no dataset framing.
+                format!(
+                    "路径 `{}` 落盘的是该工作簿完整抽取到的公式注记(共 {} 行,公式字符串、\
+                     未经求值):其中没有任何已存储的单元格数值,不是数值数据集,不得统计\
+                     或聚合",
+                    read_path, total_lines
+                )
+            }
+            crate::features::files::file_ingest::AnnotationOmissionScope::None => {
+                format!(
+                    "完整内容已是纯文本,共 {} 行,路径: `{}`",
+                    total_lines, read_path
+                )
+            }
+        }
     };
     out.push_str(&format!(
         "⚠️ 此文件约 ~{} tokens,过大,完整内容**没有**嵌入本消息。你只看到下面的开头预览,\
@@ -458,6 +508,24 @@ fn push_large_attachment_section(
             out.push_str(
                 "- 如需保存修改版本,用 `write` 以相对路径写到当前工作区(即每轮元信息的 \
                  `Current workspace` 目录);不要把上述落盘诊断当作数据集统计或聚合\n",
+            );
+        }
+    } else if !a.annotation_omission_scope.has_stored_values() {
+        // The persisted output attests no rendered stored values (round-6
+        // review P2 truncated case, round-16 review P2 also the complete
+        // formula-only case), so drop the stats/filter/aggregate guidance —
+        // aggregating unevaluated formula strings has no numbers to compute
+        // over; paging through the annotations themselves remains fine.
+        if read_only_tools {
+            out.push_str(
+                "- 通读/定位:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n\
+                 - 当前会话只有只读工具;不要请求 bash、代码执行、write 或 edit\n",
+            );
+        } else {
+            out.push_str(
+                "- 如需保存修改版本,用 `write` 以相对路径写到当前工作区(即每轮元信息的 \
+                 `Current workspace` 目录);不要把上述落盘公式注记当作数值数据集统计或聚合\n\
+                 - 通读/定位:用 `read(path=..., offset=..., limit=...)` 分页;输出截断时增加 offset 续读\n",
             );
         }
     } else if read_only_tools {
@@ -519,17 +587,50 @@ fn push_text_attachment_section(
                     "**注意:以下代码块不是该文件的完整内容(抽取出现问题),仅供参考;\
                      完整内容请用 `read` 或 `file_search` 重新读取。**\n⚠️ {warning}\n"
                 ));
-            } else if read_only_tools {
-                out.push_str(
-                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\
-                     当前会话只有只读工具;不要请求 write、edit、bash 或代码执行动作。\n",
-                );
             } else {
-                out.push_str(
-                    "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**\
-                     如需保存修改版本,用 `write` 以相对路径写到当前工作区(即每轮元信息的 \
-                     `Current workspace` 目录);单个文件过大时拆分为多个有明确用途的文件。\n",
-                );
+                // The spreadsheet producer attests the content scope on the
+                // struct (round-6 review): an unqualified "complete content"
+                // claim next to the omission note is contradictory copy
+                // (review 2026-12-28), and a formula-only workbook carries no
+                // stored values at all — uncached formulas were never
+                // evaluated, so no scope may promise calculated results. The
+                // omission sentences stay on the omission scopes only
+                // (round-16 review P2): a complete formula-only extraction
+                // has nothing omitted to point at.
+                let completeness_claim =
+                    match a.annotation_omission_scope {
+                        crate::features::files::file_ingest::AnnotationOmissionScope::ValuesWithOmittedAnnotations => {
+                            "**以下代码块中的单元格数值是文件完整内容,不需要为数值再调 `read` 或 \
+                             `file_search` 重新读取;代码块中的公式注记仅为公式字符串、未经求值,\
+                             不含计算结果;文首注记表示部分公式/结构注记未能提取,\
+                             如需这些注记请用 `read` 或 `file_search` 重新读取原文件。**"
+                        }
+                        crate::features::files::file_ingest::AnnotationOmissionScope::AnnotationsOnly => {
+                            "**以下代码块只是该文件抽取到的公式注记(公式字符串、未经求值,不含计算结果):\
+                             该工作簿没有已存储的单元格数值,不能把代码块当作数值数据集使用;\
+                             文首注记表示部分公式/结构注记未能提取,如需未提取内容请用 `read` 或 \
+                             `file_search` 重新读取原文件。**"
+                        }
+                        crate::features::files::file_ingest::AnnotationOmissionScope::CompleteWithoutStoredValues => {
+                            "**以下代码块是该工作簿完整抽取的公式注记(公式字符串、未经求值,不含计算结果):\
+                             其中没有任何已存储的单元格数值,不能把代码块当作数值数据集使用。**"
+                        }
+                        crate::features::files::file_ingest::AnnotationOmissionScope::None => {
+                            "**以下代码块是文件完整内容,可直接使用,不需要再调 `read` 或 `file_search` 重新读取。**"
+                        }
+                    };
+                if read_only_tools {
+                    out.push_str(&format!(
+                        "{completeness_claim}\
+                         当前会话只有只读工具;不要请求 write、edit、bash 或代码执行动作。\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{completeness_claim}\
+                         如需保存修改版本,用 `write` 以相对路径写到当前工作区(即每轮元信息的 \
+                         `Current workspace` 目录);单个文件过大时拆分为多个有明确用途的文件。\n"
+                    ));
+                }
             }
             out.push_str("```\n");
             out.push_str(md);
@@ -785,7 +886,7 @@ pub(crate) fn prepare_native_user_message_in_dir(
 #[cfg(test)]
 mod read_only_prompt_tests {
     use super::{build_message_with_attachments, build_read_only_message_with_attachments};
-    use crate::features::files::file_ingest::IngestResult;
+    use crate::features::files::file_ingest::{AnnotationOmissionScope, IngestResult};
 
     fn attachment(markdown: String, token_estimate: u32) -> IngestResult {
         IngestResult {
@@ -796,7 +897,18 @@ mod read_only_prompt_tests {
             token_estimate,
             byte_size: 128,
             warning: None,
+            annotation_omission_scope: AnnotationOmissionScope::None,
         }
+    }
+
+    fn attachment_with_scope(
+        markdown: String,
+        token_estimate: u32,
+        scope: AnnotationOmissionScope,
+    ) -> IngestResult {
+        let mut a = attachment(markdown, token_estimate);
+        a.annotation_omission_scope = scope;
+        a
     }
 
     #[test]
@@ -870,6 +982,405 @@ mod read_only_prompt_tests {
     }
 
     #[test]
+    fn annotation_omission_note_scopes_the_inline_completeness_claim() {
+        // When the producer attests the values scope, the inline section must
+        // not let the unqualified "the code block below is the file's complete
+        // content" claim stand beside the leading omission note as
+        // contradictory copy: the claim is scoped to cell values, formula
+        // notes are explicitly not evaluated results, and the annotation part
+        // points to re-reading (review 2026-12-28, round-6 review).
+        let workspace = tempfile::tempdir().unwrap();
+        let md =
+            format!("> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\nA | B\n1 | 2");
+        let read_only = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![attachment_with_scope(
+                md.clone(),
+                10,
+                AnnotationOmissionScope::ValuesWithOmittedAnnotations,
+            )],
+            workspace.path(),
+            true,
+        );
+        assert!(
+            !read_only.contains("以下代码块是文件完整内容"),
+            "unqualified complete claim must not coexist with the omission note: {read_only}"
+        );
+        assert!(
+            read_only.contains("单元格数值是文件完整内容"),
+            "the claim must be scoped to cell values: {read_only}"
+        );
+        assert!(
+            read_only.contains("未经求值"),
+            "formula notes must be marked as not evaluated: {read_only}"
+        );
+        assert!(read_only.contains("部分公式/结构注记未能提取"));
+        assert!(read_only.contains("当前会话只有只读工具"));
+
+        let with_tools = build_message_with_attachments(
+            "inspect".into(),
+            vec![attachment_with_scope(
+                md,
+                10,
+                AnnotationOmissionScope::ValuesWithOmittedAnnotations,
+            )],
+            workspace.path(),
+        );
+        assert!(!with_tools.contains("以下代码块是文件完整内容"));
+        assert!(with_tools.contains("单元格数值是文件完整内容"));
+        assert!(with_tools.contains("未经求值"));
+        assert!(with_tools.contains("部分公式/结构注记未能提取"));
+
+        // Healthy attachments are unaffected: the unqualified claim is kept as usual.
+        let healthy = build_message_with_attachments(
+            "inspect".into(),
+            vec![attachment("A | B\n1 | 2".into(), 10)],
+            workspace.path(),
+        );
+        assert!(healthy.contains("以下代码块是文件完整内容"));
+    }
+
+    #[test]
+    fn annotation_omission_note_scopes_the_staged_completeness_claim() {
+        // Same for the staged section: the omission note sits at the top of the
+        // body (visible in the preview), so the staged claim must be scoped to
+        // cell values and must not carry the unqualified "complete content is
+        // plain text" label.
+        let workspace = tempfile::tempdir().unwrap();
+        let md = format!(
+            "> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\n{}",
+            "row\n".repeat(20_000)
+        );
+        let prompt = build_read_only_message_with_attachments(
+            "inspect".into(),
+            vec![attachment_with_scope(
+                md,
+                50_000,
+                AnnotationOmissionScope::ValuesWithOmittedAnnotations,
+            )],
+            workspace.path(),
+            true,
+        );
+        assert!(
+            !prompt.contains("完整内容已是纯文本"),
+            "unqualified staged claim must not coexist with the omission note: {prompt}"
+        );
+        assert!(
+            prompt.contains("单元格数值已是纯文本且完整"),
+            "the staged claim must be scoped to cell values: {prompt}"
+        );
+        assert!(
+            prompt.contains("未经求值"),
+            "formula notes must be marked as not evaluated: {prompt}"
+        );
+        assert!(prompt.contains("部分公式/结构注记未能提取"));
+    }
+
+    #[test]
+    fn formula_only_inline_scope_never_promises_calculated_results() {
+        // Round-6 review P2: a formula-only workbook renders uncached formula
+        // strings with zero stored cell values. The inline claim must not
+        // promise completeness for values or calculated results, and the
+        // generic complete-content copy must stay out.
+        let workspace = tempfile::tempdir().unwrap();
+        let md = "> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\n\
+                 ## 工作表：F\n\n### 工作表公式：F\n- A1: =SUM(1)\n";
+        let prompt = build_message_with_attachments(
+            "inspect".into(),
+            vec![attachment_with_scope(
+                md.to_string(),
+                10,
+                AnnotationOmissionScope::AnnotationsOnly,
+            )],
+            workspace.path(),
+        );
+        assert!(
+            !prompt.contains("文件完整内容"),
+            "no completeness claim may accompany a formula-only body: {prompt}"
+        );
+        assert!(!prompt.contains("单元格数值是文件完整内容"), "{prompt}");
+        assert!(
+            prompt.contains("未经求值"),
+            "must state the formulas were not evaluated: {prompt}"
+        );
+        assert!(
+            prompt.contains("数值数据集"),
+            "must refuse dataset framing: {prompt}"
+        );
+        assert!(prompt.contains("部分公式/结构注记未能提取"));
+    }
+
+    #[test]
+    fn formula_only_staged_fixture_makes_no_completeness_promise() {
+        // Round-6 review P2, end to end: the existing 2,049-uncached-formula
+        // fixture (no cached <v> results, truncated note list) is real
+        // content with zero stored values and no warning. Carried through a
+        // real ingest and attachment construction, the staged section must
+        // not claim complete values, must state the formulas were not
+        // evaluated, and must not recommend aggregating text that holds no
+        // calculated results.
+        let bytes = crate::features::files::file_ingest::uncached_formula_only_workbook_bytes(2049);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("formulas.xlsx");
+        std::fs::write(&path, &bytes).unwrap();
+        let a = crate::features::files::file_ingest::ingest(&path);
+        assert_eq!(
+            a.warning, None,
+            "formula notes count as content, not a value-level failure"
+        );
+        assert_eq!(
+            a.annotation_omission_scope,
+            AnnotationOmissionScope::AnnotationsOnly,
+            "producer must attest the formula-only scope: {:?}",
+            a.annotation_omission_scope
+        );
+        assert!(
+            a.token_estimate > 8_000,
+            "fixture must exceed the inline budget so the staged path renders: {}",
+            a.token_estimate
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let prompt = build_message_with_attachments("inspect".into(), vec![a], workspace.path());
+        assert!(
+            !prompt.contains("完整内容已是纯文本"),
+            "no unqualified staged completeness claim: {prompt}"
+        );
+        assert!(
+            !prompt.contains("单元格数值已是纯文本且完整"),
+            "no values-complete claim for a formula-only workbook: {prompt}"
+        );
+        assert!(
+            !prompt.contains("统计/筛选/聚合"),
+            "no dataset-aggregation guidance over text without calculated results: {prompt}"
+        );
+        assert!(
+            prompt.contains("未经求值"),
+            "must state the formulas were not evaluated: {prompt}"
+        );
+        assert!(
+            prompt.contains("数值数据集"),
+            "must refuse dataset framing: {prompt}"
+        );
+        assert!(
+            prompt.contains("read(path=..., offset=..., limit=...)"),
+            "paged reads of the annotation list stay legitimate: {prompt}"
+        );
+        assert!(
+            prompt.contains("部分公式/结构注记未能提取"),
+            "the leading disclosure stays visible in the preview: {prompt}"
+        );
+    }
+
+    #[test]
+    fn complete_formula_only_scope_gets_no_values_claim_inline() {
+        // Round-16 review P2 route a, inline arm: a COMPLETE extraction whose
+        // body is formula-annotation text only must not claim the block is
+        // the file's content, must not repeat an omission notice (none
+        // exists), and must refuse dataset framing.
+        let workspace = tempfile::tempdir().unwrap();
+        let md = "## 工作表：F\n\n### 工作表公式：F\n- A1: =SUM(1)\n- A2: =SUM(2)\n";
+        let prompt = build_message_with_attachments(
+            "inspect".into(),
+            vec![attachment_with_scope(
+                md.to_string(),
+                10,
+                AnnotationOmissionScope::CompleteWithoutStoredValues,
+            )],
+            workspace.path(),
+        );
+        assert!(
+            !prompt.contains("文件完整内容"),
+            "no completeness claim over a value-less body: {prompt}"
+        );
+        assert!(
+            !prompt.contains("部分公式/结构注记未能提取"),
+            "no omission notice without an omission: {prompt}"
+        );
+        assert!(
+            prompt.contains("未经求值"),
+            "must state the formulas were not evaluated: {prompt}"
+        );
+        assert!(
+            prompt.contains("数值数据集"),
+            "must refuse dataset framing: {prompt}"
+        );
+    }
+
+    #[test]
+    fn under_cap_formula_only_staged_fixture_refuses_dataset_guidance() {
+        // Round-16 review P2 route a, end to end: 1,800 uncached formulas fit
+        // the 2,048 cap, so the producer attests a complete extraction with
+        // NO stored values and no disclosure note. Through a real ingest and
+        // the staged path (>8k tokens), the section must not carry the
+        // "complete plain text" label, must not recommend statistics or
+        // aggregation over text with no calculated results, must not point
+        // at an omission that never happened, and must keep paged reads.
+        let bytes = crate::features::files::file_ingest::uncached_formula_only_workbook_bytes(1800);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("formulas-under-cap.xlsx");
+        std::fs::write(&path, &bytes).unwrap();
+        let a = crate::features::files::file_ingest::ingest(&path);
+        assert_eq!(
+            a.warning, None,
+            "formula notes count as content, not a value-level failure"
+        );
+        assert_eq!(
+            a.annotation_omission_scope,
+            AnnotationOmissionScope::CompleteWithoutStoredValues,
+            "producer must attest the no-values quadrant: {:?}",
+            a.annotation_omission_scope
+        );
+        assert!(
+            a.token_estimate > 8_000,
+            "fixture must exceed the inline budget so the staged path renders: {}",
+            a.token_estimate
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let prompt = build_message_with_attachments("inspect".into(), vec![a], workspace.path());
+        assert!(
+            !prompt.contains("完整内容已是纯文本"),
+            "no complete-values label: {prompt}"
+        );
+        assert!(
+            !prompt.contains("统计/筛选/聚合"),
+            "no dataset guidance over unevaluated formulas: {prompt}"
+        );
+        assert!(
+            !prompt.contains("部分公式/结构注记未能提取"),
+            "no omission notice without an omission: {prompt}"
+        );
+        assert!(
+            prompt.contains("未经求值"),
+            "must state the formulas were not evaluated: {prompt}"
+        );
+        assert!(
+            prompt.contains("数值数据集"),
+            "must refuse dataset framing: {prompt}"
+        );
+        assert!(
+            prompt.contains("read(path=..., offset=..., limit=...)"),
+            "paged reads of the annotation list stay legitimate: {prompt}"
+        );
+    }
+
+    #[test]
+    fn whitespace_value_above_cap_stays_annotations_only_end_to_end() {
+        // Round-16 review P2 route b, end to end: one whitespace-only inline
+        // string in B1 above the cap makes the value range non-empty but
+        // renders nothing, so the values-scoped claim and the dataset
+        // guidance must NOT come back; the real truncation still discloses.
+        let bytes =
+            crate::features::files::file_ingest::uncached_formulas_plus_whitespace_value_workbook_bytes(
+                2049,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("formulas-whitespace.xlsx");
+        std::fs::write(&path, &bytes).unwrap();
+        let a = crate::features::files::file_ingest::ingest(&path);
+        assert_eq!(a.warning, None);
+        assert_eq!(
+            a.annotation_omission_scope,
+            AnnotationOmissionScope::AnnotationsOnly,
+            "a whitespace-only cell must not restore the values attestation: {:?}",
+            a.annotation_omission_scope
+        );
+        assert!(
+            a.token_estimate > 8_000,
+            "fixture must exceed the inline budget so the staged path renders: {}",
+            a.token_estimate
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let prompt = build_message_with_attachments("inspect".into(), vec![a], workspace.path());
+        assert!(
+            !prompt.contains("单元格数值已是纯文本且完整"),
+            "no values claim without a rendered value: {prompt}"
+        );
+        assert!(
+            !prompt.contains("统计/筛选/聚合"),
+            "no dataset guidance over unevaluated formulas: {prompt}"
+        );
+        assert!(
+            prompt.contains("未经求值"),
+            "must state the formulas were not evaluated: {prompt}"
+        );
+        assert!(
+            prompt.contains("数值数据集"),
+            "must refuse dataset framing: {prompt}"
+        );
+        assert!(
+            prompt.contains("部分公式/结构注记未能提取"),
+            "the real truncation still discloses: {prompt}"
+        );
+    }
+
+    #[test]
+    fn real_stored_value_above_cap_keeps_values_scoped_guidance() {
+        // Companion pin for round-16 review P2: with a REAL rendered value in
+        // the body, the values-scoped claim and the dataset guidance stay
+        // legitimate even though the formula list truncated above the cap.
+        let bytes =
+            crate::features::files::file_ingest::uncached_formulas_plus_cached_value_workbook_bytes(
+                2049,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("formulas-plus-value.xlsx");
+        std::fs::write(&path, &bytes).unwrap();
+        let a = crate::features::files::file_ingest::ingest(&path);
+        assert_eq!(a.warning, None);
+        assert_eq!(
+            a.annotation_omission_scope,
+            AnnotationOmissionScope::ValuesWithOmittedAnnotations,
+            "a rendered value keeps the values attestation: {:?}",
+            a.annotation_omission_scope
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let prompt = build_message_with_attachments("inspect".into(), vec![a], workspace.path());
+        assert!(
+            prompt.contains("单元格数值已是纯文本且完整"),
+            "the values claim is supported by the rendered row: {prompt}"
+        );
+        assert!(
+            prompt.contains("统计/筛选/聚合"),
+            "dataset guidance is legitimate over stored values: {prompt}"
+        );
+        assert!(
+            prompt.contains("部分公式/结构注记未能提取"),
+            "the truncation disclosure stays: {prompt}"
+        );
+        assert!(
+            prompt.contains("未经求值"),
+            "formula notes stay marked not evaluated: {prompt}"
+        );
+    }
+
+    #[test]
+    fn quoted_omission_note_without_scope_gets_generic_copy() {
+        // Round-6 review P3: the disclosure note TEXT can appear in any
+        // document. Detection must come from the producer flag only — a body
+        // that merely quotes the note gets the ordinary generic copy, not the
+        // spreadsheet-specific guidance.
+        let workspace = tempfile::tempdir().unwrap();
+        let md = "引文如下：\n\n> 注：工作表公式或结构注记未全部提取（单元格数值不受影响）。\n\n正文继续。";
+        let prompt = build_message_with_attachments(
+            "inspect".into(),
+            vec![attachment(md.to_string(), 10)],
+            workspace.path(),
+        );
+        assert!(
+            prompt.contains("以下代码块是文件完整内容"),
+            "generic complete-content copy for a plain document: {prompt}"
+        );
+        assert!(
+            !prompt.contains("未经求值"),
+            "no spreadsheet-specific formula guidance: {prompt}"
+        );
+        assert!(
+            !prompt.contains("部分公式/结构注记未能提取,如需这些注记"),
+            "no spreadsheet-specific omission guidance: {prompt}"
+        );
+    }
+
+    #[test]
     fn offline_policy_image_discloses_unavailability_instead_of_commanding_image_analyze() {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(workspace.path().join("attachments")).unwrap();
@@ -883,6 +1394,7 @@ mod read_only_prompt_tests {
             token_estimate: 0,
             byte_size: 64,
             warning: None,
+            annotation_omission_scope: AnnotationOmissionScope::None,
         };
         let without_tools = build_read_only_message_with_attachments(
             "inspect".into(),

@@ -639,6 +639,8 @@ mod attachment_record_tests {
             token_estimate: 0,
             byte_size: 1,
             warning: None,
+            annotation_omission_scope:
+                crate::features::files::file_ingest::AnnotationOmissionScope::None,
         }];
         assert_eq!(
             display_chat_message("请分析", &attachments),
