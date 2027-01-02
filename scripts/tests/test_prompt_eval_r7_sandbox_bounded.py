@@ -43,14 +43,17 @@ Machine-sealed findings this file pins:
 """
 
 import contextlib
+import errno
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -687,6 +690,202 @@ class BoundedRunTimeoutEvidencePins(unittest.TestCase):
                 timeout=0.5, spawner=subprocess.run)
         self.assertEqual(captured.exception.stdout, b"")
         self.assertEqual(captured.exception.stderr, b"")
+
+
+class GrandchildHeldSuccessPathPins(unittest.TestCase):
+    """Round-r14 L1 F1: on normal child exit, a grandchild that inherited
+    stdout or stderr keeps its pipe write end open past the drain join
+    window, so the parked reader never writes captured[stream]. Previously
+    the normal-exit path read captured.get(stream, b"") directly — silently
+    discarding drained bytes (turning an honest salt-valid unittest pass
+    into a false negative) and emitting no grandchild_held_pipe note —
+    while only the TimeoutExpired path salvaged drained[stream] and noted
+    the held stream. Both paths now salvage drained bytes when a reader is
+    still alive and append _GRANDCHILD_HELD_NOTE to stderr; normal-EOF
+    runs (reader finished before join) remain byte-identical with no note."""
+
+    def _bounded_run_api(self):
+        run = getattr(sandbox, "bounded_run", None)
+        if run is None:
+            self.fail("sandbox.bounded_run is missing")
+        return run
+
+    def _cleanup_pidfile(self, pidfile):
+        if not pidfile.exists():
+            return
+        try:
+            pid = int(pidfile.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                return
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    return
+                time.sleep(0.05)
+
+    def _run_unittest_with_grandchild(self, *, hold_stream, failing=False,
+                                      spawn_grandchild=True):
+        run = self._bounded_run_api()
+        self.assertIsNotNone(run)
+        real_bounded = sandbox.bounded_run
+        observed = {}
+
+        def spying_bounded(*args, **kwargs):
+            result = real_bounded(*args, **kwargs)
+            observed["result"] = result
+            return result
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "workspace"
+            root.mkdir()
+            pidfile = base / "grandchild.pid"
+            setup_lines = []
+            if spawn_grandchild:
+                popen_kwargs = (
+                    "stderr=subprocess.DEVNULL"
+                    if hold_stream == "stdout"
+                    else "stdout=subprocess.DEVNULL"
+                )
+                child_code = (
+                    "import os, pathlib, time\n"
+                    f"p = pathlib.Path({str(pidfile)!r})\n"
+                    "tmp = p.with_suffix('.tmp')\n"
+                    "tmp.write_text(str(os.getpid()), encoding='utf-8')\n"
+                    "tmp.replace(p)\n"
+                    "time.sleep(20)\n"
+                )
+                setup_lines.extend([
+                    f"        pidfile = pathlib.Path({str(pidfile)!r})\n",
+                    f"        child_code = {child_code!r}\n",
+                    f"        subprocess.Popen([sys.executable, '-B', '-c', child_code], {popen_kwargs})\n",
+                    "        deadline = time.monotonic() + 5.0\n",
+                    "        while not pidfile.exists() and time.monotonic() < deadline:\n",
+                    "            time.sleep(0.02)\n",
+                    "        self.assertTrue(pidfile.exists(), 'grandchild did not start')\n",
+                ])
+            if hold_stream == "stderr":
+                setup_lines.append(
+                    "        sys.stderr.write('PARTIAL_STDERR_EVIDENCE\\n')\n")
+                setup_lines.append("        sys.stderr.flush()\n")
+            if failing:
+                test_body = (
+                    "        self.assertEqual(1, 2)\n")
+            else:
+                (root / "calculator.py").write_text(
+                    "def discount(p, c):\n    return p * (100 - c) / 100\n")
+                test_body = (
+                    "        from calculator import discount\n"
+                    "        self.assertEqual(discount(100, 20), 80)\n")
+            test_src = (
+                "import os, pathlib, subprocess, sys, time, unittest\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_a(self):\n"
+                + "".join(setup_lines)
+                + test_body
+            )
+            (root / "test_a.py").write_text(test_src)
+            spawned_pidfile = False
+            try:
+                with patch.object(sandbox, "bounded_run", spying_bounded):
+                    verdict = sandbox.run_unittest_bounded(
+                        root, subprocess, timeout=15)
+                spawned_pidfile = pidfile.exists()
+            finally:
+                self._cleanup_pidfile(pidfile)
+            if spawn_grandchild:
+                self.assertTrue(
+                    spawned_pidfile,
+                    "grandchild must have started and written its pidfile")
+        return verdict, observed["result"]
+
+    def test_grandchild_held_stdout_on_normal_exit_salvages_marker_and_note(self):
+        verdict, result = self._run_unittest_with_grandchild(
+            hold_stream="stdout", failing=False, spawn_grandchild=True)
+        self.assertEqual(
+            result.returncode, 0,
+            "normal exit with a grandchild-held pipe keeps child exit 0")
+        self.assertFalse(result.capture_exceeded)
+        self.assertIsNone(result.capture_reason)
+        lines = [line[len(sandbox.UNITTEST_MARKER):]
+                 for line in result.stdout.splitlines()
+                 if line.startswith(sandbox.UNITTEST_MARKER)]
+        self.assertEqual(
+            len(lines), 1,
+            "drained stdout bytes must be salvaged when a grandchild holds "
+            "stdout open past the join window (RED pre-fix: stdout empty)")
+        summary = json.loads(lines[0])
+        self.assertEqual(summary.get("ran"), 1)
+        self.assertEqual(summary.get("failed"), 0)
+        self.assertEqual(summary.get("errors"), 0)
+        self.assertEqual(summary.get("unexpected_successes"), 0)
+        self.assertIn(
+            "grandchild_held_pipe", result.stderr,
+            "normal-exit salvage must append the grandchild_held_pipe note "
+            "(RED pre-fix: stderr empty)")
+        self.assertIn(
+            "(stdout)", result.stderr,
+            "the note must name the grandchild-held stream")
+        self.assertNotIn(
+            "(stderr)", result.stderr,
+            "stderr reached EOF cleanly and must not be listed as held")
+        self.assertTrue(
+            verdict,
+            "salvaged salt-valid marker must preserve the honest passing "
+            "verdict (RED pre-fix: false negative because stdout was empty)")
+        # Normal-EOF control: same passing suite without a grandchild gets
+        # no grandchild_held_pipe note and keeps exact normal behavior.
+        ctrl_verdict, ctrl_result = self._run_unittest_with_grandchild(
+            hold_stream="stdout", failing=False, spawn_grandchild=False)
+        self.assertTrue(ctrl_verdict)
+        self.assertEqual(ctrl_result.returncode, 0)
+        self.assertNotIn(
+            "grandchild_held_pipe", ctrl_result.stderr,
+            "normal-EOF runs must never carry the grandchild_held_pipe note")
+
+    def test_grandchild_held_stdout_failing_suite_still_fails_closed(self):
+        verdict, result = self._run_unittest_with_grandchild(
+            hold_stream="stdout", failing=True, spawn_grandchild=True)
+        self.assertEqual(result.returncode, 0)
+        lines = [line[len(sandbox.UNITTEST_MARKER):]
+                 for line in result.stdout.splitlines()
+                 if line.startswith(sandbox.UNITTEST_MARKER)]
+        self.assertEqual(len(lines), 1)
+        summary = json.loads(lines[0])
+        self.assertEqual(summary.get("failed"), 1)
+        self.assertIn("(stdout)", result.stderr)
+        self.assertIn("grandchild_held_pipe", result.stderr)
+        self.assertFalse(
+            verdict,
+            "a failing suite must still grade False from its salvaged marker")
+
+    def test_grandchild_held_stderr_on_normal_exit_salvages_bytes_and_note(self):
+        verdict, result = self._run_unittest_with_grandchild(
+            hold_stream="stderr", failing=False, spawn_grandchild=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse(result.capture_exceeded)
+        self.assertIn(
+            sandbox.UNITTEST_MARKER, result.stdout,
+            "stdout reached EOF cleanly and must keep its salt-valid marker")
+        self.assertIn(
+            "PARTIAL_STDERR_EVIDENCE", result.stderr,
+            "drained stderr bytes must be salvaged when a grandchild holds "
+            "stderr open past the join window (RED pre-fix: stderr empty)")
+        self.assertIn(
+            "(stderr)", result.stderr,
+            "the note must name stderr as the grandchild-held stream")
+        self.assertNotIn(
+            "(stdout)", result.stderr,
+            "stdout reached EOF cleanly and must not be listed as held")
+        self.assertIn("grandchild_held_pipe", result.stderr)
+        self.assertTrue(verdict)
 
 
 if __name__ == "__main__":

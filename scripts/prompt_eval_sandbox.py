@@ -50,9 +50,9 @@ _CHILD_CAPTURE_NOTE = (
     "(child_output_exceeded_capture_cap); the truncated streams are "
     "treated as unverified and every consumer must fail closed")
 _GRANDCHILD_HELD_NOTE = (
-    "[eval-ns] timeout evidence is partial ({streams}): a grandchild of the "
-    "timed-out child still holds the pipe write end(s), the readers never "
-    "saw EOF within the drain join window (grandchild_held_pipe)")
+    "[eval-ns] captured evidence is partial ({streams}): a grandchild "
+    "still holds the pipe write end(s), so the readers never saw EOF "
+    "within the drain join window (grandchild_held_pipe)")
 
 
 def _spawn_plain(argv, **kwargs):
@@ -94,14 +94,16 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
     process), the wall-clock ``timeout`` (subprocess.TimeoutExpired still
     raises, now carrying the bytes drained before the raise as its
     stdout/stderr payload so the drivers' host-timeout logs keep the
-    child's real partial evidence — round-r8 P3. Residual (round-r13 P3):
-    a grandchild of the timed-out child that inherited the pipe write
-    ends keeps them open past the drain join window, so the payload for
+    child's real partial evidence — round-r8 P3), the returncode, and
+    every spawn fault (OSError, RuntimeError, subprocess.SubprocessError)
+    propagates unchanged. Residual (round-r13/r14 P3): a grandchild that
+    inherited the pipe write end(s) keeps them open past the drain join
+    window on either a timeout or a normal child exit, so the output for
     such a stream is only what was drained before that deadline — it may
-    be empty — a grandchild_held_pipe note marks it partial on the stderr
-    payload, and the parked reader's fd and daemon thread stay blocked
-    until the grandchild exits), the returncode, and every spawn fault (OSError, RuntimeError,
-    subprocess.SubprocessError) propagates unchanged. ``input_text`` rides
+    be empty — a grandchild_held_pipe note marks it partial on stderr
+    (the TimeoutExpired stderr payload on timeout, or the returned stderr
+    on normal exit), and the parked reader's fd and daemon thread stay
+    blocked until the grandchild exits. ``input_text`` rides
     the child's stdin FIRST LINE (the salt protocol's only secret
     channel). The drained bytes decode with the same
     preferred-encoding/replace pairing that ``text=True, errors="replace"``
@@ -131,8 +133,9 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
     # The readers accumulate into these shared buffers and snapshot into
     # ``captured`` only on EOF/cap-trip, so a reader parked forever on a
     # grandchild-held write end still exposes its drained-so-far bytes to
-    # the timeout path below.
+    # both the timeout and normal-exit paths below.
     drained = {"stdout": bytearray(), "stderr": bytearray()}
+    drained_lock = threading.Lock()
 
     def _drain(read_fd, stream):
         chunks = drained[stream]
@@ -141,13 +144,14 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
                 chunk = os.read(read_fd, 65536)
                 if not chunk:
                     break
-                if len(chunks) + len(chunk) > capture_cap:
-                    # Fail closed: drop the read end so the flooding child
-                    # dies on its next write instead of streaming unbounded
-                    # bytes, and remember the named reason.
-                    exceeded.set()
-                    break
-                chunks += chunk
+                with drained_lock:
+                    if len(chunks) + len(chunk) > capture_cap:
+                        # Fail closed: drop the read end so the flooding child
+                        # dies on its next write instead of streaming unbounded
+                        # bytes, and remember the named reason.
+                        exceeded.set()
+                        break
+                    chunks += chunk
         finally:
             os.close(read_fd)
         captured[stream] = bytes(chunks)
@@ -199,14 +203,25 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
                 except OSError:
                     pass
         raise
+    # A reader still running after the join window is parked on a write end
+    # a grandchild inherited and never closed: salvage its drained-so-far
+    # snapshot (round-r13 P3 for timeouts, round-r14 L1 F1 for normal exit)
+    # and note the held streams on stderr so consumers see partial evidence.
+    # Streams whose reader already finished keep their exact captured bytes.
+    held = []
+    stream_bytes = {}
+    for stream, thread in threads:
+        if stream in captured:
+            stream_bytes[stream] = captured[stream]
+        elif thread.is_alive():
+            held.append(stream)
+            with drained_lock:
+                stream_bytes[stream] = bytes(drained[stream])
+        else:
+            stream_bytes[stream] = b""
     if timeout_error is not None:
-        # A reader still running after the join window is parked on a write
-        # end a grandchild inherited and never closed: attach its
-        # drained-so-far snapshot (round-r13 P3: base attached b"") and note
-        # the held streams so the host-timeout logs show partial evidence.
-        held = [stream for stream, thread in threads if thread.is_alive()]
-        timeout_error.stdout = captured.get("stdout", bytes(drained["stdout"]))
-        timeout_error.stderr = captured.get("stderr", bytes(drained["stderr"]))
+        timeout_error.stdout = stream_bytes["stdout"]
+        timeout_error.stderr = stream_bytes["stderr"]
         if held:
             note = _GRANDCHILD_HELD_NOTE.format(streams=", ".join(held))
             if timeout_error.stderr and not timeout_error.stderr.endswith(b"\n"):
@@ -214,12 +229,17 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
             timeout_error.stderr += note.encode() + b"\n"
         raise timeout_error
     encoding = locale.getpreferredencoding(False)
-    stdout_text = captured.get("stdout", b"").decode(encoding, "replace")
+    stdout_text = stream_bytes["stdout"].decode(encoding, "replace")
     if getattr(result, "stdout", None) is not None:
         # A fault-injection test double returned its own captured stdout;
         # production leaves it None because the pipes above own the capture.
         stdout_text = result.stdout
-    stderr_text = captured.get("stderr", b"").decode(encoding, "replace")
+    stderr_text = stream_bytes["stderr"].decode(encoding, "replace")
+    if held:
+        note = _GRANDCHILD_HELD_NOTE.format(streams=", ".join(held))
+        if stderr_text and not stderr_text.endswith("\n"):
+            stderr_text += "\n"
+        stderr_text += note + "\n"
     tripped = exceeded.is_set()
     if tripped:
         if stderr_text and not stderr_text.endswith("\n"):
