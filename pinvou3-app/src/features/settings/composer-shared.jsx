@@ -24,6 +24,7 @@ import {
   groupModelsForSelector, selectorMainLabel, selectorSubLabel,
   normalizeStoredReasoningEffort,
 } from './model-catalog.js';
+import { parseSaveRefusal, refusalCopyFor } from './save-refusal-logic.js';
 import { ReasoningTierPicker, useModelReasoningTierState } from './local-server-tiers.jsx';
 import { StatusChip } from './StatusChip.jsx';
 
@@ -75,6 +76,16 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
       const triggerRef = useRef(null);
       const canManageModels = can('modelManagement');
       const canSwitchModels = can('sessionModelSwitch');
+      // Model EDITS (the thinking-depth save below) ride the save_model
+      // command, which the Web policy does not expose: a Web session allows
+      // SWITCHING the session model (set_session_model) but never SAVING one
+      // (platform/web bootstrap.js: sessionModelSwitch true,
+      // modelManagement false). Offering the tier picker there used to end
+      // in the untagged generic fallback ("…please try again") — retry
+      // advice that can never succeed in that session (round-1014 review
+      // P2). Gate the edit on the same capability the settings editor uses;
+      // switching below stays untouched.
+      const canPersistModelEdits = can('modelManagement');
       // 多智能体模式 = 模型列表下方的会话级开关（ADR-0006）。状态权威在
       // 后端 mode_state，这里只读 bs 镜像；翻转后 bridge 回写权威状态。
       // 可用性由调用方以 multiAgentAvailable 显式传入（定时会话在后端被
@@ -137,8 +148,26 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         modelId: current ? current.id : null,
       });
       const [effortSaveError, setEffortSaveError] = useState('');
+      // The effort-save-failure message (effortSaveError) must not track the
+      // selected model: the bridge refreshes the model list BEFORE the
+      // refusal lands (the quarantine refusal's recovery refresh), and if
+      // that refresh drops the session's model the reasoning controls
+      // vanish wholesale, taking the message anchored inside them with
+      // them (review P2). The "are the controls rendered" decision is
+      // pinned here so both render branches below share it: with the
+      // controls present the message keeps its original spot (inside the
+      // controls block); with them gone (selected model dropped / empty
+      // list) it degrades onto a standalone branch in the popover, keeping
+      // the refusal explanation and its recovery guidance always reachable.
+      const reasoningControlsVisible = !!current
+        && (reasoningEffortTiers.length > 0 || isLocalCompatible || currentNoControlThinking);
       function setReasoningEffortForCurrent(tier) {
         if (!current) return;
+        // Behavioral half of the Web gate (the disabled pills are the
+        // visible half): where saving models is unsupported the save must
+        // never be attempted, so no fallback can offer a retry that cannot
+        // work.
+        if (!canPersistModelEdits) return;
         if (tier === reasoningEffortValue) return;
         setEffortSaveError('');
         const next = { ...current, reasoning_effort: tier };
@@ -161,24 +190,44 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
         bridge.models.saveModel(next, { editIntent: true })
           .then(() => { setOpen(false); setEffortSaveError(''); })
           .catch((error) => {
-            // Normalize FIRST, null-safe like the SettingsView siblings
-            // (`String(e && e.message ? e.message : e)`, with the fallback
-            // arm kept floor-true): the Tauri lane rejects with a plain
-            // STRING (the Rust command returns Result<(), String>), so
-            // probing error.message saw undefined and the backend's real
-            // refusal text (e.g. the occupied-identity "already exists"
-            // message the edit-intent lane surfaces) could never render —
-            // only the generic floor did. A non-string `.message` is NOT
-            // stringified — non-string messages and object/absent rejections
-            // without a usable string message floor to the localized generic
-            // copy (stringifying them would render '[object Object]' /
-            // 'undefined' garbage).
-            const message = error && typeof error === 'object' ? error.message : error;
-            const raw = typeof message === 'string' ? message.trim() : '';
-            setEffortSaveError(raw || t.saveModelFailed);
+            // Normalize FIRST, null-safe like the SettingsView siblings:
+            // the shared parseSaveRefusal probes a string `.message` and
+            // degrades everything else to the empty string (never a
+            // '[object Object]'/'undefined' literal, kept floor-true). The
+            // Tauri lane rejects with a plain STRING (the Rust command
+            // returns Result<(), String>), so probing error.message saw
+            // undefined and the backend's real refusal text (e.g. the
+            // occupied-identity "already exists" message the edit-intent
+            // lane surfaces) could never render — only the generic floor
+            // did.
+            // The save_model command then prefixes classified refusals with
+            // a `[refusal:<code>]` token (see save-refusal-logic.js): a
+            // rejection carries at most that token plus English log prose,
+            // and Tauri's invoke rejects PLAIN strings (documented in the
+            // web bridge), so an unclassified failure string like
+            // "save_model: save settings failed: …" would surface the
+            // internal command prefix verbatim in the composer. Only a
+            // classified code (via the localized copy it selects) drives
+            // this path; every unclassified rejection falls back to the
+            // localized generic copy, and the raw detail stays in the log
+            // where it belongs.
+            const { code } = parseSaveRefusal(error);
+            // refusalCopyFor reads `.modelSaveRefusals` off its argument, so
+            // it takes the uiSettingsDetail CONTAINER, not the map itself
+            // (a bare map resolves nothing and silently renders English).
+            const refusalCopy = t.uiSettingsDetail;
+            setEffortSaveError(refusalCopyFor(refusalCopy, code) || t.saveModelFailed);
           });
       }
-      if (!savedModels.length) return null;
+      // An empty list used to return null outright (no model to select, the
+      // selector hidden); but before a save refusal arrives the bridge may
+      // have just refreshed the list to empty (the quarantine refusal's
+      // recovery refresh), and returning null then would wipe the localized
+      // refusal message that was just set — keep rendering so the message
+      // stays visible through the standalone branch below (review P2).
+      // With no error the original behavior holds: the selector stays
+      // hidden as before.
+      if (!savedModels.length && !effortSaveError) return null;
       function pick(id) {
         setOpen(false);
         setEffortSaveError('');
@@ -237,7 +286,7 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
                     </>
                   );
                 })()}
-                {current && (reasoningEffortTiers.length > 0 || isLocalCompatible || currentNoControlThinking) && (
+                {reasoningControlsVisible && (
                   <>
                     <div className="h-px bg-black/5 dark:bg-white/10 my-1.5 mx-2" />
                     <div className="px-3 pt-1 pb-1">
@@ -250,12 +299,21 @@ window.addEventListener('pinvou:chat-round-committed', (event) => {
                         onSelect={setReasoningEffortForCurrent}
                         pending={currentProbePending}
                         noControlThinking={currentNoControlThinking}
+                        disabled={!canPersistModelEdits}
                       />
+                      {!canPersistModelEdits && (
+                        <div className="mt-1.5 text-[11px] leading-4 text-gray-400 dark:text-gray-500" data-testid="composer-effort-desktop-only">{t.thinkingDepthDesktopOnly}</div>
+                      )}
                       {effortSaveError && (
-                        <div className="mt-1.5 text-[11px] leading-4 text-[#FF3B30] dark:text-[#FF6B6B]">{effortSaveError}</div>
+                        <div className="mt-1.5 text-[11px] leading-4 text-[#FF3B30] dark:text-[#FF6B6B]" data-testid="composer-effort-save-error">{effortSaveError}</div>
                       )}
                     </div>
                   </>
+                )}
+                {!reasoningControlsVisible && effortSaveError && (
+                  <div className="px-3 pt-1 pb-1">
+                    <div className="mt-1.5 text-[11px] leading-4 text-[#FF3B30] dark:text-[#FF6B6B]" data-testid="composer-effort-save-error">{effortSaveError}</div>
+                  </div>
                 )}
                 {canMultiAgent && (
                   <>

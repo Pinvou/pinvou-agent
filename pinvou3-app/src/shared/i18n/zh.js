@@ -332,6 +332,7 @@ export const dictZh = {
  modelSwitchBusy: '生成中，无法切换', modelNonePick: '选择模型', 
         modelGroupPreset: '预设', modelGroupCustom: '自定义',
         thinkingDepth: '思考深度', thinkingDepthTiers: { off: '关闭', low: '低', medium: '中', high: '高', max: '最深' },
+        thinkingDepthDesktopOnly: '调整思考深度需要在桌面端应用中进行',
         saveModelFailed: '思考深度保存失败，请重试',
 
 
@@ -1187,6 +1188,27 @@ Object.assign(dictZh.uiSettingsDetail, {
   imageCapabilityTestResponseInterrupted:'测试响应中途中断，请检查网络后重试',
   imageCapabilityTestResponseTooLarge:'测试响应过大，无法完成检测',
   imageCapabilitySaveFailed:error=>`保存失败：${error}`,
+  // 后端拒绝保存时带出的机器可读分类（[refusal:<code>] 令牌）。SettingsRefusal
+  // 与 as_str 的线上拼写见 src-tauri/src/platform/prefs/mod.rs（模型保存命令在
+  // src-tauri/src/app/commands/settings.rs）。键名即契约，改名须同步 Rust 侧
+  // SettingsRefusal::as_str。
+  modelSaveRefusals:{
+    settings_read_degraded:'设置文件无法读取或解析，本次保存已被拒绝，原设置保持不变。请修复或移除 settings.json 后重试。',
+    settings_read_quarantined:'设置文件无法解析，本次保存已被拒绝，保存操作本身没有写入任何内容。原文件内容已作为备份保留在设置文件旁边。请关闭当前编辑器或弹层，查看模型列表中的最新已存模型：已不在列表中的记录无法按原记录继续编辑，但可以用相同信息将其作为新模型重新添加（必要时可参照备份副本中的原值重新填写）。如果仍显示旧记录，或记录已从列表中消失且无法重新添加，请重启应用以重新加载模型列表；加载成功后即可重新添加该模型。',
+    settings_read_source_replaced:'本次保存开始时设置文件无法解析，因此本次保存已被拒绝，保存操作本身没有写入任何内容。这些无法解析的字节已作为备份保留在设置文件旁边。但此后设置文件已被替换为不同的内容（例如被另一个编辑器或同步客户端写入），因此本提示可能已经过时：请先重启应用（或关闭并重新打开设置页），检查当前的 settings.json 与模型列表，再决定是否需要修复。请不要因为本提示而删除或覆盖当前的 settings.json——它可能已经是有效文件，而保留的备份中只有较早的无法解析字节。',
+    settings_read_source_changed:'本次保存开始时设置文件无法解析，因此本次保存已被拒绝，保存操作本身没有写入任何内容。读取期间设置文件在磁盘上发生了变化（例如另一个编辑器或同步客户端完成了有效设置的写入），当前生效的字节保持原样，且没有制作任何备份。因此本提示可能已经过时：当前文件可能已经是有效文件。请先重启应用（或关闭并重新打开设置页），检查当前的 settings.json 与模型列表，再决定是否需要修复。请不要因为本提示而删除或覆盖当前的 settings.json。',
+    duplicate_identity:'已存在模型 ID 和服务地址相同的模型。请编辑那条记录，或改用不同的模型 ID 或服务地址。',
+    credential_read_failed:'无法从凭据存储中读取已存储的凭据，已拒绝保存，已保存的配置保持不变。',
+    keyring_unreachable:'系统钥匙串不可用，无法确认或写入凭据，已拒绝保存，已保存的配置保持不变。',
+    credential_store_unavailable:'凭据存储不可用，无法安全保存凭据，本次保存已被拒绝，原有设置保持不变。请解锁或修复凭据存储（或切换至文件后端）；若已选择文件后端，请检查其存储路径，路径缺失或不可写时请先修复。然后再重试。',
+    credential_write_failed:'凭据写入存储失败（可能是磁盘空间不足、权限不足，或凭据存储损坏、过大，或钥匙串格式/大小错误）。本次保存已被拒绝，已保存的配置保持不变。请检查磁盘空间和凭据存储目录权限后重试。',
+    settings_write_failed:'设置文件写入失败（可能是锁文件无法创建、打开或加锁失败、磁盘空间不足或权限不足）。本次保存已被拒绝，已保存的配置保持不变。请检查磁盘空间以及 settings.json 及其锁文件的权限后重试。',
+    settings_recovery_required:'设置文件无法安全替换：settings.json 本体当前缺失，本次写入未完成提交。写入中断的恢复副本（写入的新内容与/或原内容的备份，文件名形如 .settings.json.tmp-… 和 .settings.json.bak-…）可能仍保留在其旁边，因此不能保证原设置未变——现在重试可能会从默认值重建 settings.json，而原设置只存在于这些副本中。请先不要重试：将最新的 .settings.json.bak-… 副本恢复为 settings.json（或先查看这些副本并保留所需内容），然后再重试。',
+    record_removed_during_edit:'正在编辑的模型已被删除（例如被其他窗口或进程删除）。本次保存已被拒绝，没有写入任何内容。模型列表已尽力刷新：请关闭当前编辑器或弹层并查看列表，在其中编辑需要的记录，或用相同信息将模型作为新模型重新添加。如果仍显示已删除的记录，或列表加载失败导致模型无法重新添加，请重启应用以重新加载模型列表；加载成功后即可重新添加该模型。',
+    converted_stock_identity_occupied:'规范化后，默认模型的身份已被另一个模型占用。请改用不同的服务地址或模型 ID。',
+    destination_identity_occupied:'规范化后的目标身份已被另一个模型占用。请改用不同的服务地址或模型 ID。',
+    credential_recovery_failed:'本次保存已被拒绝，但还原原有凭据也失败了，保存的设置与凭据存储可能不一致。请检查日志并修复或重新录入凭据后再重试。',
+  },
   visionModelProbing:'正在测试图片能力…',
   visionModelProbeError:summary=>`该模型未能通过图片识别探测，无法作为视觉模型，请检查模型配置后重试${summary ? `：${summary}` : ''}`,
 });
@@ -1228,6 +1250,7 @@ Object.assign(dictZh.uiSettingsDetail, {
   addedCount:n=>`已添加 ${n} 个模型`,
   saveModelUnknownError:'保存模型失败，请重试',
   addedCountPartial:(n,error)=>`已添加 ${n} 个模型，部分模型未添加：${error}`,
+  addedCountPartialHeld:(n,held,error)=>`已添加 ${n} 个模型，批次已停止，${held} 行未尝试添加：${error}`,
   addedCountReloadFailed:(n,error)=>`已添加 ${n} 个模型，但保存后的列表刷新失败：${error}。请通过模型列表中的重试重新加载已保存列表。`,
   modelsListRefreshDegraded:'刷新后的列表无法读取，已保存列表暂时不可用（已保存的条目本身仍在）',
   savedListReadFailed:'已保存模型列表无法读取，已保存的条目本身仍在。可重试以重新加载列表。',

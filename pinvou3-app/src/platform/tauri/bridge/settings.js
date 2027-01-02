@@ -112,7 +112,60 @@ function readModelsReadGeneration() { return pinvouSharedtauriSettings().readMod
    // camelCase spelling (the same convention probe_local_server_kind's
    // baseUrl/modelId/noAuth payload uses); a snake_case key decodes as
    // absent and the native guard would never fire.
-   await invoke("save_model", { model, editIntent: !!(options && options.editIntent) });
+   try {
+     await invoke("save_model", { model, editIntent: !!(options && options.editIntent) });
+   } catch (saveError) {
+     // Quarantine recovery (PR #1014 round-2): the localized quarantine copy
+     // tells the user to reopen Settings and re-add from the model list, but
+     // the native writer moved the unparseable settings aside into fresh
+     // defaults while the stale in-memory list still shows the removed
+     // record. Best-effort refresh the model list and settings before
+     // rethrowing so the recovery instructions actually work; a failed
+     // refresh must never mask the original save refusal.
+     // Removed-record recovery (PR #1014 round-6 review): the
+     // record_removed_during_edit refusal has the same stale-list shape —
+     // another writer removed the selected record while this editor was
+     // open, the native writer refused the edit, and the display list
+     // still shows the removed row. Reopening the list would then reuse
+     // the stale row (the same edit refuses again) and the duplicate
+     // check would block re-adding the same identity. Refresh models +
+     // settings on that token too, so the authoritative list (which no
+     // longer contains the removed record) backs the copy's edit/re-add
+     // instructions; duplicate protection itself stays untouched.
+     // Replaced-source recovery (PR #1014 round-7 review): the
+     // settings_read_source_replaced copy sends the user to "reload the app
+     // (or close and reopen Settings) and check the current settings.json
+     // and the model list" — but no read ever failed on this path (the stale
+     // in-memory list was loaded successfully before another writer replaced
+     // the file), so no degraded banner arms and reopening remounts the SAME
+     // cached list. The stale row also keeps the editor's seeds stale: with
+     // the file's record now carrying a different output limit, a name-only
+     // edit would write the cached value back. Refresh models + settings on
+     // that token too, so the authoritative list backs the copy's
+     // instruction. A FAILED refresh read is handled explicitly by the shared
+     // loader: it clears the displayed list and sets the failed marker that
+     // arms the degraded banner + retry button, while the original refusal
+     // still surfaces to the editor.
+     // Source-changed recovery (PR #1014 round-7 review item 2): the
+     // settings_read_source_changed refusal (live bytes diverged before any
+     // backup copy was attempted) carries the same reload-and-check-the-list
+     // guidance with the same stale-list shape, so it rides the same refresh.
+     const saveErrorMessage = String((saveError && saveError.message) || saveError);
+     if (
+       saveErrorMessage.includes("[refusal:settings_read_quarantined]")
+       || saveErrorMessage.includes("[refusal:record_removed_during_edit]")
+       || saveErrorMessage.includes("[refusal:settings_read_source_replaced]")
+       || saveErrorMessage.includes("[refusal:settings_read_source_changed]")
+     ) {
+       try {
+         await loadModels();
+         await loadSettings();
+       } catch (reloadError) {
+         console.warn("[settings] model list refresh after a quarantine, removed-record, replaced-source or source-changed refusal failed", reloadError);
+       }
+     }
+     throw saveError;
+   }
    if (options && options.deferRefresh) return { refresh: 'deferred' };
    // Chain-end verdict (review P2, late compound-save completion): loadModels
    // starts AFTER the upsert resolves, so an ACCEPTED response is a confirmed

@@ -331,6 +331,7 @@ export const dictEn = {
  modelSwitchBusy: 'Busy generating, cannot switch', modelNonePick: 'Select model', 
         modelGroupPreset: 'Presets', modelGroupCustom: 'Custom',
         thinkingDepth: 'Thinking depth', thinkingDepthTiers: { off: 'Off', low: 'Low', medium: 'Medium', high: 'High', max: 'Max' },
+        thinkingDepthDesktopOnly: 'Changing the thinking depth requires the desktop app',
         saveModelFailed: 'Failed to save thinking depth. Please try again',
 
 
@@ -1179,6 +1180,28 @@ Object.assign(dictEn.uiSettingsDetail, {
   imageCapabilityTestResponseInterrupted:'The test response was interrupted. Check the network and try again',
   imageCapabilityTestResponseTooLarge:'The test response was too large to check',
   imageCapabilitySaveFailed:error=>`Save failed: ${error}`,
+  // Machine-readable refusal classes the backend tags onto a refused save
+  // ([refusal:<code>] token). SettingsRefusal and its as_str wire spellings
+  // live in src-tauri/src/platform/prefs/mod.rs (the model save command is
+  // in src-tauri/src/app/commands/settings.rs). The keys are the contract:
+  // renaming one means renaming SettingsRefusal::as_str in the same change.
+  modelSaveRefusals:{
+    settings_read_degraded:'The settings file could not be read or parsed, so this save was refused and your settings are unchanged. Fix or remove settings.json, then retry.',
+    settings_read_quarantined:'The settings file could not be parsed, so this save was refused and wrote nothing. A backup copy of the original file content has been preserved next to the settings file. Close this editor or popover and check the model list for the latest saved models: a record that is no longer in the list cannot be edited in place, but you can add the model again as a new model with the same details (re-entering values from the backup copy if needed). If the old record is still shown, or the record is missing from the list and cannot be re-added, restart the app to reload the model list; after it loads, add the model again.',
+    settings_read_source_replaced:'The settings file could not be parsed when this save started, so the save was refused and wrote nothing. A backup copy of those unparseable bytes has been preserved next to the settings file. However, the settings file has since been replaced with different content (for example by another editor or a sync client), so this refusal may be stale: reload the app (or close and reopen Settings) and check the current settings.json and the model list before deciding on any repair. Do not remove or overwrite the current settings.json on this refusal’s account — it may already be valid, and the preserved backup holds only the older unparseable bytes.',
+    settings_read_source_changed:'The settings file could not be parsed when this save started, so the save was refused and wrote nothing. The file changed on disk while it was being read (for example another editor or a sync client finished writing valid settings), so the live bytes were left untouched and NO backup was taken. This refusal may be stale: the live file may already be valid. Reload the app (or close and reopen Settings) and check the current settings.json and the model list before deciding on any repair. Do not remove or overwrite the current settings.json on this refusal’s account.',
+    duplicate_identity:'A model with the same model ID and service URL already exists. Edit that record, or pick a different model ID or service URL.',
+    credential_read_failed:'The stored credential could not be read from the credential store, so the save was refused and the saved configuration is unchanged.',
+    keyring_unreachable:'The system keychain is unreachable, so the credential could not be verified or written. The save was refused and the saved configuration is unchanged.',
+    credential_store_unavailable:'The credential store is unavailable, so the credential could not be saved safely and the save was refused. Your existing settings are unchanged. Unlock or repair the credential store (or switch to the file backend); with the file backend already selected, check its storage path and repair it if it is missing or not writable. Then retry.',
+    credential_write_failed:'Credential storage write failed (it may be out of disk space, denied by permissions, a corrupt or oversized secret store, or a keyring format/size error). The save was refused and the saved configuration is unchanged. Check disk space and credential store permissions, then retry.',
+    settings_write_failed:'The settings file could not be written (a lock, disk space, or permission problem prevented saving). The save was refused and the saved configuration is unchanged. Check disk space and permissions on settings.json and its lock file, then retry.',
+    settings_recovery_required:'The settings file could not be replaced safely: the live settings.json is missing and this write was not committed. Recovery copies of the interrupted write (the staged new content and/or a backup of the previous content, named like .settings.json.tmp-… and .settings.json.bak-…) may be preserved next to it, so your previous settings are NOT guaranteed unchanged — retrying right now could recreate settings.json from defaults while the previous settings remain only in those copies. Do not retry yet: restore the newest .settings.json.bak-… copy as settings.json (or review the copies and keep what you need), then try again.',
+    record_removed_during_edit:'The model you were editing was removed (for example, by another window or process). This save was refused and wrote nothing. The model list has been refreshed where possible: close this editor or popover and check the list, then edit the record you want there, or add the model again as a new model with the same details. If the removed record is still shown, or the list failed to load and the model cannot be re-added, restart the app to reload the model list; after it loads, add the model again.',
+    converted_stock_identity_occupied:'Another model already occupies the default model’s identity after normalization. Pick a different service URL or model ID.',
+    destination_identity_occupied:'Another model already occupies the target identity after normalization. Pick a different service URL or model ID.',
+    credential_recovery_failed:'The save was refused, but restoring the previously stored credential also failed, so saved settings and the credential store may be out of sync. Check the logs and repair or re-enter the credential before retrying.',
+  },
   visionModelProbing:'Testing image input…',
   visionModelProbeError:summary=>`This model failed the image recognition probe and cannot be used as a vision model. Check its configuration and retry${summary ? `: ${summary}` : ''}`,
 });
@@ -1332,6 +1355,7 @@ Object.assign(dictEn.uiSettingsDetail, {
   addedCount:n=>`Added ${n} model${n === 1 ? '' : 's'}`,
   saveModelUnknownError:'Failed to save the model; please try again',
   addedCountPartial:(n,error)=>`Added ${n} model${n === 1 ? '' : 's'}; some rows were not added: ${error}`,
+  addedCountPartialHeld:(n,held,error)=>`Added ${n} model${n === 1 ? '' : 's'}; the batch stopped before ${held} unattempted row${held === 1 ? '' : 's'}: ${error}`,
   addedCountReloadFailed:(n,error)=>`Added ${n} model${n === 1 ? '' : 's'}; the post-save list refresh failed: ${error}. Retry loading the saved list from the model list.`,
   modelsListRefreshDegraded:'the refreshed list could not be read; the saved list is temporarily unavailable (the saved entries themselves are kept)',
   savedListReadFailed:'The saved model list could not be read; the saved entries are kept. Retry to reload the list.',

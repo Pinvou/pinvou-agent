@@ -119,10 +119,8 @@ import {
   normalizeVoiceMode,
 } from '../voice-composer/voice-ui-policy.mjs';
 import { useComposerVoiceInput } from '../voice-composer/useComposerVoiceInput.js';
-import { visibleUserModels } from '../../shared/model-options.js';
 import { formatCompactCount } from '../../shared/format-number.js';
 import { pathBasename } from '../../shared/path-utils.js';
-import { selectorMainLabel } from '../settings/model-catalog.js';
 import {
   captureConversationScrollPosition,
   isFetchTool,
@@ -1306,8 +1304,6 @@ export function CodexAcpView({
   const nativeAskOnGuardrail = activeId && nativeControlsSessionRef.current === activeId
     ? nativeControls.askOnGuardrail !== false
     : true;
-  const nativeModelChoices = visibleUserModels((bs && bs.savedModels) || [])
-    .map(model => ({ value: model.id, name: selectorMainLabel(model, t) || model.id }));
   const nativeSessionModelId = resolveNativeModelId({
     activeId,
     controlsSessionId: nativeControlsSessionRef.current,
@@ -4691,20 +4687,30 @@ export function CodexAcpView({
                         onToggleAskOnGuardrail={toggleNativeAskOnGuardrail}
                         autoRowDisabled={!!isWeb}
                       />
-                      {nativeModelChoices.length > 0 && (
-                        <ComposerModelSelector
-                          t={t}
-                          bs={bs}
-                          onGotoSettings={onGotoModelSettings}
-                          sessionId={activeId}
-                          sessionModelId={nativeSessionModelId}
-                          busy={busy || working}
-                          onSwitchModel={(sessionId, modelId) => switchNativeModel(sessionId, String(modelId))}
-                          multiAgentEnabled={nativeMultiAgentEnabled}
-                          multiAgentAvailable={nativeMultiAgentAvailable}
-                          onToggleMultiAgent={switchNativeMultiAgent}
-                        />
-                      )}
+                      {/* The selector must stay mounted even when the model
+                        list is empty: a refused effort save runs the
+                        quarantine recovery refresh in the desktop bridge
+                        (bridge settings.js) before the refusal rethrows, and
+                        a degraded/failed refresh publishes an empty display
+                        list. Gating the mount on model choices would
+                        unmount the selector — the effortSaveError state
+                        owner — and drop the localized refusal before it can
+                        render. The selector hides itself through its own
+                        guard when the list is empty and no refusal is
+                        pending, so the visible behavior without an error is
+                        unchanged. */}
+                      <ComposerModelSelector
+                        t={t}
+                        bs={bs}
+                        onGotoSettings={onGotoModelSettings}
+                        sessionId={activeId}
+                        sessionModelId={nativeSessionModelId}
+                        busy={busy || working}
+                        onSwitchModel={(sessionId, modelId) => switchNativeModel(sessionId, String(modelId))}
+                        multiAgentEnabled={nativeMultiAgentEnabled}
+                        multiAgentAvailable={nativeMultiAgentAvailable}
+                        onToggleMultiAgent={switchNativeMultiAgent}
+                      />
                       <ComposerToolMenu
                         t={t}
                         onGotoTools={onGotoTools}
