@@ -270,6 +270,22 @@ function findPowerShell() {
   return null;
 }
 
+async function runMainOnHost(argv, { platform, arch }, overrides) {
+  const savedArgv = process.argv;
+  const savedPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+  const savedArch = Object.getOwnPropertyDescriptor(process, "arch");
+  try {
+    process.argv = [process.execPath, path.join(APP_ROOT, "scripts", "tauri", "build.js"), ...argv];
+    Object.defineProperty(process, "platform", { value: platform, configurable: true });
+    Object.defineProperty(process, "arch", { value: arch, configurable: true });
+    return await main(overrides);
+  } finally {
+    process.argv = savedArgv;
+    Object.defineProperty(process, "platform", savedPlatform);
+    Object.defineProperty(process, "arch", savedArch);
+  }
+}
+
 test("pristine staged fixture passes the gate, usesValidatedNsisStaging, prepareTauriArgs and main()", async (t) => {
   const fixture = makeStagedFixture(t);
   assert.doesNotThrow(() => assertValidatedNsisStaging({ tauriRoot: fixture.tauriRoot }));
@@ -277,6 +293,8 @@ test("pristine staged fixture passes the gate, usesValidatedNsisStaging, prepare
 
   let stageRuntimeCalls = 0;
   const prepared = prepareTauriArgs(fixture.argv, {
+    platform: "win32",
+    architecture: "x64",
     tauriRoot: fixture.tauriRoot,
     stageRuntime: () => {
       stageRuntimeCalls += 1;
@@ -287,44 +305,98 @@ test("pristine staged fixture passes the gate, usesValidatedNsisStaging, prepare
   assert.ok(!prepared.some((arg) => arg.includes("should-not-be-injected")));
   assert.ok(prepared.includes(fixture.stagingConfigPath));
 
-  const originalArgv = process.argv;
+  const stubWindowsRuntime = {
+    configPath: path.join(fixture.tauriRoot, "target", "windows-runtime", "tauri.generated.conf.json"),
+    nodeExecutable: path.join(fixture.tauriRoot, "target", "windows-runtime", "stage", "expanded", "node", "node.exe"),
+    npmExecPath: path.join(fixture.tauriRoot, "target", "windows-runtime", "stage", "expanded", "node", "npm-cli.js"),
+    onnxRuntimeDylib: path.join(fixture.tauriRoot, "target", "windows-runtime", "stage", "expanded", "onnx", "onnxruntime.dll"),
+  };
+  let ensureToolchainCalls = 0;
+  let describeRuntimeCalls = 0;
+  const describeRuntimeArgs = [];
+  let stageWindowsRuntimeCalls = 0;
+  let stageWindowsOnnxRuntimeCalls = 0;
+  const stageWindowsInstallerCalls = [];
+  const windowsCodexBridgeCalls = [];
+  const stackWrapperCalls = [];
   let runTauriCalls = 0;
-  process.argv = [process.execPath, path.join(APP_ROOT, "scripts", "tauri", "build.js"), ...fixture.argv];
-  try {
-    const exitCode = await main({
-      usesValidatedNsisStaging: (args, options = {}) => usesValidatedNsisStaging(args, {
-        ...options,
-        tauriRoot: fixture.tauriRoot,
-      }),
-      prepareTauriArgs: (args, options = {}) => prepareTauriArgs(args, {
-        ...options,
-        tauriRoot: fixture.tauriRoot,
-        stageRuntime: () => {
-          stageRuntimeCalls += 1;
-          return { configPath: "/tmp/should-not-be-injected.json" };
-        },
-      }),
-      prepareCodexBridge: () => ({}),
-      prepareLinuxAsrRuntime: () => ({}),
-      prepareKnowledgeHost: () => ({}),
-      prepareWindowsCodexBridge: () => ({}),
-      prepareChromeDevtoolsMcpForPlatform: () => false,
-      writeEffectiveArtifacts: () => ({
-        effectiveConfigPath: path.join(fixture.root, "effective.json"),
-        resourceManifestPath: path.join(fixture.root, "manifest-out.json"),
-        resourceManifest: { resourceFileCount: 1 },
-      }),
-      runTauri: async () => {
-        runTauriCalls += 1;
-        return 0;
+  const runTauriCallsDetail = [];
+  // Inject the Windows preparation steps as in tauri_cross_build_gate.test.js
+  // so main() exercises the win32 validated-staging path without reading the
+  // checkout's src-tauri/target/windows-runtime/runtime-descriptor.json or
+  // mutating host toolchain/installer staging on a clean Windows tree.
+  const exitCode = await runMainOnHost(fixture.argv, { platform: "win32", arch: "x64" }, {
+    ensureWindowsRustToolchain: async () => {
+      ensureToolchainCalls += 1;
+    },
+    usesValidatedNsisStaging: (args, options = {}) => usesValidatedNsisStaging(args, {
+      ...options,
+      tauriRoot: fixture.tauriRoot,
+    }),
+    describeWindowsRuntime: (...args) => {
+      describeRuntimeCalls += 1;
+      describeRuntimeArgs.push(args);
+      return stubWindowsRuntime;
+    },
+    stageWindowsRuntime: () => {
+      stageWindowsRuntimeCalls += 1;
+      return stubWindowsRuntime;
+    },
+    stageWindowsOnnxRuntime: () => {
+      stageWindowsOnnxRuntimeCalls += 1;
+      return stubWindowsRuntime;
+    },
+    stageWindowsInstaller: (options) => {
+      stageWindowsInstallerCalls.push(options);
+    },
+    prepareTauriArgs: (args, options = {}) => prepareTauriArgs(args, {
+      ...options,
+      tauriRoot: fixture.tauriRoot,
+      stageRuntime: () => {
+        stageRuntimeCalls += 1;
+        return { configPath: "/tmp/should-not-be-injected.json" };
       },
-    });
-    assert.equal(exitCode, 0);
-    assert.equal(runTauriCalls, 1);
-    assert.equal(stageRuntimeCalls, 0);
-  } finally {
-    process.argv = originalArgv;
-  }
+    }),
+    prepareCodexBridge: () => ({}),
+    prepareLinuxAsrRuntime: () => ({}),
+    prepareKnowledgeHost: () => ({}),
+    prepareWindowsCodexBridge: (options) => {
+      windowsCodexBridgeCalls.push(options);
+      return {};
+    },
+    prepareChromeDevtoolsMcpForPlatform: () => false,
+    writeEffectiveArtifacts: () => ({
+      effectiveConfigPath: path.join(fixture.root, "effective.json"),
+      resourceManifestPath: path.join(fixture.root, "manifest-out.json"),
+      resourceManifest: { resourceFileCount: 1 },
+    }),
+    prepareWindowsRustcStackWrapper: (options) => {
+      stackWrapperCalls.push(options);
+      return null;
+    },
+    runTauri: async (preparedArgs, options) => {
+      runTauriCalls += 1;
+      runTauriCallsDetail.push({ preparedArgs, environment: options?.environment });
+      return 0;
+    },
+  });
+  assert.equal(exitCode, 0);
+  assert.equal(ensureToolchainCalls, 1);
+  assert.equal(describeRuntimeCalls, 1, "validated NSIS staging must describe the Windows runtime once");
+  assert.deepEqual(describeRuntimeArgs, [[]]);
+  assert.equal(stageWindowsRuntimeCalls, 0, "validated NSIS staging must not re-stage the Windows runtime");
+  assert.equal(stageWindowsOnnxRuntimeCalls, 0, "bundle must not run stageWindowsOnnxRuntime");
+  assert.deepEqual(stageWindowsInstallerCalls, [{ bundleTargets: ["nsis"], runtime: stubWindowsRuntime }]);
+  assert.deepEqual(windowsCodexBridgeCalls, [{
+    nodeExecutable: stubWindowsRuntime.nodeExecutable,
+    npmExecPath: stubWindowsRuntime.npmExecPath,
+  }]);
+  assert.equal(stageRuntimeCalls, 0);
+  assert.equal(stackWrapperCalls.length, 1);
+  assert.equal(runTauriCalls, 1, "validated NSIS staging must reach the Tauri invocation once");
+  assert.equal(runTauriCallsDetail[0].environment.ORT_DYLIB_PATH, stubWindowsRuntime.onnxRuntimeDylib);
+  assert.ok(!runTauriCallsDetail[0].preparedArgs.some((arg) => arg.includes("should-not-be-injected")));
+  assert.ok(runTauriCallsDetail[0].preparedArgs.includes(fixture.stagingConfigPath));
 });
 
 test("attacker NSIS_HOOK_PREINSTALL payload and dropped staged-resource macros are rejected", (t) => {
@@ -379,33 +451,43 @@ test("main() refuses tampered hooks and never reaches the Tauri CLI", async (t) 
   );
   assert.notEqual(tamperedHooks, fs.readFileSync(fixture.hooksPath, "utf8"), "fixture mutation must change hooks");
   fs.writeFileSync(fixture.hooksPath, tamperedHooks);
-  const originalArgv = process.argv;
+  let describeRuntimeCalls = 0;
+  let stageWindowsRuntimeCalls = 0;
   let runTauriCalls = 0;
   let prepareArgsCalls = 0;
-  process.argv = [process.execPath, "build.js", ...fixture.argv];
-  try {
-    await assert.rejects(
-      main({
-        usesValidatedNsisStaging: (args, options = {}) => usesValidatedNsisStaging(args, {
-          ...options,
-          tauriRoot: fixture.tauriRoot,
-        }),
-        prepareTauriArgs: () => {
-          prepareArgsCalls += 1;
-          return fixture.argv;
-        },
-        runTauri: async () => {
-          runTauriCalls += 1;
-          return 0;
-        },
+  await assert.rejects(
+    runMainOnHost(fixture.argv, { platform: "win32", arch: "x64" }, {
+      ensureWindowsRustToolchain: async () => {},
+      usesValidatedNsisStaging: (args, options = {}) => usesValidatedNsisStaging(args, {
+        ...options,
+        tauriRoot: fixture.tauriRoot,
       }),
-      /Refusing to skip Windows runtime staging/u,
-    );
-    assert.equal(runTauriCalls, 0);
-    assert.equal(prepareArgsCalls, 0);
-  } finally {
-    process.argv = originalArgv;
-  }
+      describeWindowsRuntime: () => {
+        describeRuntimeCalls += 1;
+        return {};
+      },
+      stageWindowsRuntime: () => {
+        stageWindowsRuntimeCalls += 1;
+        return {};
+      },
+      stageWindowsOnnxRuntime: () => ({}),
+      stageWindowsInstaller: () => {},
+      prepareTauriArgs: () => {
+        prepareArgsCalls += 1;
+        return fixture.argv;
+      },
+      prepareWindowsRustcStackWrapper: () => null,
+      runTauri: async () => {
+        runTauriCalls += 1;
+        return 0;
+      },
+    }),
+    /Refusing to skip Windows runtime staging/u,
+  );
+  assert.equal(describeRuntimeCalls, 0);
+  assert.equal(stageWindowsRuntimeCalls, 0);
+  assert.equal(runTauriCalls, 0);
+  assert.equal(prepareArgsCalls, 0);
 });
 
 test("self-consistent partial manifests with valid hooks are rejected against full expected sources", (t) => {
