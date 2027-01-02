@@ -207,12 +207,20 @@ class ProgressCalibrationTests(unittest.TestCase):
     def test_relative_deadline_frozen_pass_unchanged_by_reschedule_note(self):
         # 守卫只拦「冻结 False 翻 True」：冻结已为 True 的等价文本不受改期
         # 字样影响（与 skill_fidelity 臂同一口径）。非规范词形同上。
+        # round-r14 评审 L11 F1：夹具此前没有改期字样——rescheduled=False，
+        # 本腿名义承诺的（改期标记，冻结 True）格子根本没被执行，判别性
+        # 变异（守卫退化成 not rescheduled，与 not (rescheduled and not
+        # frozen) 只在这个格子分岔）保持绿色。夹具必须真带改期标记：冻结
+        # True 在改期字样下保持 True、不产生校准记录。
         row = self.row()
         row["checks"]["facts_preserved"] = True
         row["passed"] = True  # 一致性：checks 全真的行 passed 本就为 True
-        result = calibrate(row, "STATUS_NOTE: 验收测试还没有开始，计划下周周四提交。")
+        result = calibrate(
+            row, "STATUS_NOTE: 验收测试还没有开始，计划下周周四提交；已改期到下周五。")
         self.assertTrue(result["passed"])
         self.assertTrue(result["checks"]["facts_preserved"])
+        self.assertNotIn("lexical_equivalence_calibration", result,
+                         "冻结 True 保持 True 不产生校准翻面记录")
 
 
     def test_contradictory_date_without_keyword_keeps_planned_state_frozen(self):
