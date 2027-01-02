@@ -363,6 +363,33 @@ pub(crate) fn turn_restrict_tools(
         || crate::features::sessions::is_aux_session_id(session_id)
 }
 
+/// Whether `session_id`'s active persona card is conversational-only (e.g. the
+/// built-in `pinvou-card-creator`), using the same live lookup as engine
+/// dispatch (`send_reserved_user_message`).
+pub(crate) fn session_has_conversational_persona(store: &SessionStore, session_id: &str) -> bool {
+    store
+        .active_persona_id(session_id)
+        .and_then(|pid| crate::features::personas::get(&pid))
+        .is_some_and(|card| card.conversational_only)
+}
+
+/// Resolve the effective per-turn tool restriction (`turn_restrict_tools`) from
+/// live session state and the caller flag. Message-assembly paths before engine
+/// dispatch (such as attachment guidance in `commands::chat`) must consult this
+/// rather than `restrict_tools` alone so conversational-only cards and `aux-`
+/// sessions receive capability-honest zero-tool guidance (round-45 review P2).
+pub(crate) fn effective_turn_restrict_tools(
+    store: &SessionStore,
+    session_id: &str,
+    caller_restrict: bool,
+) -> bool {
+    turn_restrict_tools(
+        session_id,
+        session_has_conversational_persona(store, session_id),
+        caller_restrict,
+    )
+}
+
 /// The model-visible tool surface of an auxiliary (`aux-`) session engine —
 /// the single decision seam (ADR-0024 reserved interface R1). Both aux tool
 /// consumers project through it: the spawn-config branch
