@@ -746,24 +746,83 @@ test('Finding 7: old model_recovery_terminal never suppresses a later new child 
   assert.deepEqual(filterUnclosedRecoveryItems([unpersistedItem], diskWithoutNewRow), [unpersistedItem],
     'filter keeps unpersisted op-bearing wait when disk lags behind model_recovery_terminal');
 
-  // Op-less child terminal fallback uses closedAgents when no entry matches:
-  // pins closedAgents.add and its clearing on a subsequent child waiting row.
-  const terminalOnlyDisk = [
+  // Entry-pool fallback coverage: the prior model_recovery row keeps an entry
+  // in entriesByAgent, and the unknown outer filters miss strict matching so
+  // resolveMatch resolves via its cross-turn entry-pool fallback rather than
+  // reaching the closedAgents fallback in isReceiptClosed.
+  const priorWaitThenTerminalDisk = [
     { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 1, model_recovery: { ...oldWait, operation_id: undefined } },
     { turn_id: 'agent:child-1', event: 'model_recovery_terminal', timestamp: 2, agent_id: 'child-1' },
   ];
   const lateOpLessReceipt = { agent_id: 'child-1', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
-  // Outer filter matches no entry so matchEntry returns null and only the
-  // closedAgents fallback can decide (isolates closedAgents.add for mutation).
-  assert.equal(analyzeRecoveryTimeline(terminalOnlyDisk).isReceiptClosed(lateOpLessReceipt, 'agent:other-outer'), true,
-    'closedAgents closes an unmatched op-less child receipt after model_recovery_terminal');
+  // These two assertions isolate resolveMatch's cross-turn entry-pool fallback
+  // (an existing entry for child-1 is present and reopened in place); the
+  // dedicated terminal-only fixture below is what isolates closedAgents.add,
+  // closedAgents.delete, and the closedAgents fallback read in isReceiptClosed.
+  assert.equal(analyzeRecoveryTimeline(priorWaitThenTerminalDisk).isReceiptClosed(lateOpLessReceipt, 'agent:other-outer'), true,
+    'entry-pool fallback reports closed when the agent entry was closed by model_recovery_terminal');
 
   const reopenedDisk = [
-    ...terminalOnlyDisk,
+    ...priorWaitThenTerminalDisk,
     { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 3, model_recovery: { ...lateOpLessReceipt, turn_id: 'origin-after-terminal' } },
   ];
   assert.equal(analyzeRecoveryTimeline(reopenedDisk).isReceiptClosed(lateOpLessReceipt, 'agent:unrelated-group'), false,
-    'later child waiting clears closedAgents so unmatched queries on other groups do not report closed');
+    'entry-pool fallback reports open after a later child waiting row reopens the agent entry');
+
+  // True terminal-only disk (ONLY a model_recovery_terminal row for child-1,
+  // NO prior model_recovery row): entriesByAgent has no entry for child-1, so
+  // resolveMatch returns { entry: null, tiedEntries: [] } and ONLY the
+  // closedAgents fallback in isReceiptClosed can decide. Removing
+  // closedAgents.add or the fallback read turns these asserts RED.
+  const terminalOnlyAgentDisk = [
+    { turn_id: 'agent:child-1', event: 'model_recovery_terminal', timestamp: 1, agent_id: 'child-1' },
+  ];
+  const terminalOnlyAnalysis = analyzeRecoveryTimeline(terminalOnlyAgentDisk);
+  assert.equal(terminalOnlyAnalysis.entries.length, 0,
+    'terminal-only disk creates no prior entry for child-1');
+  assert.equal(terminalOnlyAnalysis.isReceiptClosed(lateOpLessReceipt, 'agent:child-1'), true,
+    'closedAgents fallback closes an op-less child receipt when disk holds only model_recovery_terminal');
+  assert.equal(terminalOnlyAnalysis.isReceiptClosed(lateOpLessReceipt, 'agent:other-outer'), true,
+    'closedAgents fallback closes an unmatched op-less child receipt on a terminal-only disk');
+  assert.equal(isRecoveryNoticeClosedInTimeline(lateOpLessReceipt, terminalOnlyAgentDisk), true,
+    'isRecoveryNoticeClosedInTimeline agrees on the terminal-only closedAgents fallback');
+
+  // Clear-then-unmatched-query leg: registers a known sibling turn id
+  // ('agent:other-outer') so resolveMatch short-circuits before the cross-turn
+  // entry-pool fallback and leaves the query unmatched (reaching closedAgents).
+  // Before any new waiting row for child-1, the unmatched query returns true
+  // via closedAgents; after an accepted child waiting row triggers
+  // closedAgents.delete, the exact same unmatched query returns false (removing
+  // closedAgents.delete turns this leg RED). A sibling agent without a new
+  // waiting row stays closed as a control.
+  const terminalWithKnownOtherTurn = [
+    ...terminalOnlyAgentDisk,
+    { turn_id: 'agent:other-outer', event: 'model_recovery_terminal', timestamp: 2, agent_id: 'child-other' },
+  ];
+  assert.equal(analyzeRecoveryTimeline(terminalWithKnownOtherTurn).isReceiptClosed(lateOpLessReceipt, 'agent:other-outer'), true,
+    'before a new waiting row, unmatched query on a known sibling turn is closed via closedAgents');
+  const clearedAfterAcceptedWait = [
+    ...terminalWithKnownOtherTurn,
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 3, model_recovery: { ...lateOpLessReceipt, turn_id: 'origin-after-terminal' } },
+  ];
+  assert.equal(analyzeRecoveryTimeline(clearedAfterAcceptedWait).isReceiptClosed(lateOpLessReceipt, 'agent:other-outer'), false,
+    'accepted child waiting clears closedAgents so an unmatched query returns false via the fallback');
+  assert.equal(analyzeRecoveryTimeline(clearedAfterAcceptedWait).isReceiptClosed({ ...lateOpLessReceipt, agent_id: 'child-other' }, 'agent:child-1'), true,
+    'sibling child-other with no new waiting row stays closed through the same unmatched fallback');
+
+  // Rejected-wait control: a stale lower-attempt waiting row is rejected by
+  // applyReceiptState (accepted === false), so closedAgents.delete must NOT
+  // run and the unmatched query stays closed.
+  const staleWaitAttempt1 = { agent_id: 'child-1', state: 'waiting', attempt: 1, max_attempts: 5, next_retry_at_ms: deadline };
+  const activeWaitAttempt2 = { ...staleWaitAttempt1, attempt: 2 };
+  const staleAfterTerminalDisk = [
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 1, model_recovery: activeWaitAttempt2 },
+    { turn_id: 'agent:child-1', event: 'model_recovery_terminal', timestamp: 2, agent_id: 'child-1' },
+    { turn_id: 'agent:child-1', event: 'model_recovery', timestamp: 3, model_recovery: staleWaitAttempt1 },
+    { turn_id: 'agent:other-outer', event: 'model_recovery_terminal', timestamp: 4, agent_id: 'child-other' },
+  ];
+  assert.equal(analyzeRecoveryTimeline(staleAfterTerminalDisk).isReceiptClosed(staleWaitAttempt1, 'agent:other-outer'), true,
+    'a rejected lower-attempt waiting row must not clear closedAgents');
 
   const lane = createNativeLane();
   applyNativeChatEvent(lane, 'chat:transient_error', { model_recovery: newWait }, { language: 'en' });
