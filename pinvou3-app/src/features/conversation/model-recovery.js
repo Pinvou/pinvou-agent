@@ -219,7 +219,16 @@ export function analyzeRecoveryTimeline(events = []) {
     terminalTurnIds.add(turnId);
     const bucket = foregroundByTurn.get(turnId);
     if (!bucket) return;
-    for (const entry of [...bucket]) closeEntry(entry, 'turn_closed', true);
+    for (const entry of [...bucket]) {
+      if (entry.closed) {
+        // Preserve the entry's terminal closedState ('recovered'/'interrupted'/
+        // 'cancelled'/'stopped'), while still marking turnClosed so reopenable
+        // terminals cannot reopen on a finished turn via null/local turn ids.
+        entry.turnClosed = true;
+        continue;
+      }
+      closeEntry(entry, 'turn_closed', true);
+    }
   }
 
   function applyRecoveryTerminal(agentId) {

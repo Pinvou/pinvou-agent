@@ -715,3 +715,86 @@ for (const lane of ['web', 'tauriMain']) {
   assert.equal(nativeLaneModule.clearNativeLaneAuthoritativeReload(lane2, rewind1Token), false,
     'a stale token clears nothing after the consume');
 }
+
+// ── r14 L2 F4: applyAssistantDone preserves closedState on already-closed entries ──
+// A subsequent assistant_done on a turn must close open foreground waits without
+// eroding already-closed entries' closedState ('recovered'/'interrupted'/'cancelled').
+// Already-closed entries still record turnClosed=true so reopenable terminal states
+// ('cancelled'/'stopped') never reopen on a finished turn even when queried or
+// replayed without an outer turn_id or under a mismatched local ui_* turn id.
+{
+  const tDone = Date.now() - 60_000;
+  const rec = (op, state, attempt) => ({
+    operation_id: op,
+    state,
+    attempt,
+    max_attempts: 10,
+    next_retry_at_ms: state === 'waiting' ? tDone + 120_000 : null,
+  });
+
+  const mixedDoneTimeline = [
+    { event: 'user_start', turn_id: 'turn-final', timestamp: tDone },
+    { event: 'model_recovery', turn_id: 'turn-final', timestamp: tDone + 1, model_recovery: rec('op-rec', 'waiting', 2) },
+    { event: 'model_recovery', turn_id: 'turn-final', timestamp: tDone + 2, model_recovery: rec('op-rec', 'recovered', 2) },
+    { event: 'model_recovery', turn_id: 'turn-final', timestamp: tDone + 3, model_recovery: rec('op-int', 'waiting', 3) },
+    { event: 'model_recovery', turn_id: 'turn-final', timestamp: tDone + 4, model_recovery: rec('op-int', 'interrupted', 3) },
+    { event: 'model_recovery', turn_id: 'turn-final', timestamp: tDone + 5, model_recovery: rec('op-open', 'waiting', 1) },
+    { event: 'assistant_done', turn_id: 'turn-final', timestamp: tDone + 6, status: 'Completed' },
+  ];
+  const mixedAnalysis = analyzeRecoveryTimeline(mixedDoneTimeline);
+  assert.equal(mixedAnalysis.entries.length, 3);
+  assert.equal(mixedAnalysis.entries[0].closed, true);
+  assert.equal(mixedAnalysis.entries[0].closedState, 'recovered',
+    'assistant_done must preserve recovered closedState');
+  assert.equal(mixedAnalysis.entries[1].closed, true);
+  assert.equal(mixedAnalysis.entries[1].closedState, 'interrupted',
+    'assistant_done must preserve interrupted closedState');
+  assert.equal(mixedAnalysis.entries[2].closed, true);
+  assert.equal(mixedAnalysis.entries[2].closedState, 'turn_closed',
+    'control: an open foreground wait still closes as turn_closed on assistant_done');
+  assert.equal(mixedAnalysis.entries[2].turnClosed, true);
+  assert.deepEqual(mixedAnalysis.waitingForegroundEntries(), []);
+  assert.equal(mixedAnalysis.isReceiptClosed(rec('op-rec', 'waiting', 9), null), true);
+  assert.equal(mixedAnalysis.isReceiptClosed(rec('op-int', 'waiting', 9), null), true);
+
+  // Preserving recovered closedState keeps episode-finality active after assistant_done:
+  // a late equal-attempt stopped row must not overwrite recovered.
+  const postDoneStopped = analyzeRecoveryTimeline([
+    { event: 'user_start', turn_id: 'turn-final-stop', timestamp: tDone },
+    { event: 'model_recovery', turn_id: 'turn-final-stop', timestamp: tDone + 1, model_recovery: rec('op-rec-2', 'waiting', 2) },
+    { event: 'model_recovery', turn_id: 'turn-final-stop', timestamp: tDone + 2, model_recovery: rec('op-rec-2', 'recovered', 2) },
+    { event: 'assistant_done', turn_id: 'turn-final-stop', timestamp: tDone + 3, status: 'Completed' },
+    { event: 'model_recovery', turn_id: 'turn-final-stop', timestamp: tDone + 4, model_recovery: rec('op-rec-2', 'stopped', 2) },
+  ]);
+  assert.equal(postDoneStopped.entries[0].closedState, 'recovered',
+    'equal-attempt stopped after assistant_done must not overwrite recovered finality');
+  assert.equal(postDoneStopped.entries[0].receipt.state, 'recovered');
+
+  // Already-closed reopenable terminal ('cancelled') preserves its closedState AND
+  // records turnClosed=true so null-turn or local-namespace queries/replays stay closed.
+  const cancelledBeforeDone = [
+    { event: 'user_start', turn_id: 'turn-cancel', timestamp: tDone },
+    { event: 'model_recovery', turn_id: 'turn-cancel', timestamp: tDone + 1, model_recovery: rec('op-cancel', 'waiting', 1) },
+    { event: 'model_recovery', turn_id: 'turn-cancel', timestamp: tDone + 2, model_recovery: rec('op-cancel', 'cancelled', 1) },
+    { event: 'assistant_done', turn_id: 'turn-cancel', timestamp: tDone + 3, status: 'Cancelled' },
+  ];
+  const cancelledAnalysis = analyzeRecoveryTimeline(cancelledBeforeDone);
+  assert.equal(cancelledAnalysis.entries[0].closed, true);
+  assert.equal(cancelledAnalysis.entries[0].closedState, 'cancelled',
+    'assistant_done must preserve cancelled closedState');
+  assert.equal(cancelledAnalysis.entries[0].turnClosed, true,
+    'assistant_done must still mark already-closed foreground entries turnClosed');
+  assert.equal(cancelledAnalysis.isReceiptClosed(rec('op-cancel', 'waiting', 2), null), true,
+    'cancelled entry on a finished turn stays closed even when queried with null outerTurnId');
+  assert.equal(cancelledAnalysis.isReceiptClosed(rec('op-cancel', 'waiting', 2), 'ui_local_1'), true,
+    'cancelled entry on a finished turn stays closed under mismatched local ui_* outerTurnId');
+
+  const lateNullTurnReplay = analyzeRecoveryTimeline([
+    ...cancelledBeforeDone,
+    { event: 'model_recovery', turn_id: null, timestamp: tDone + 4, model_recovery: rec('op-cancel', 'waiting', 2) },
+  ]);
+  assert.equal(lateNullTurnReplay.entries.length, 1);
+  assert.equal(lateNullTurnReplay.entries[0].closed, true,
+    'turnClosed blocks late higher-attempt waiting replay with null outer turn_id from reopening');
+  assert.deepEqual(lateNullTurnReplay.waitingForegroundEntries(), []);
+}
