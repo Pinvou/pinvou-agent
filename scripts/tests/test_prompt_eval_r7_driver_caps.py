@@ -321,6 +321,59 @@ class PromptTurnBudgetCapPins(unittest.TestCase):
             self.assertEqual(calls, [],
                              "an over-budget prompt list must be rejected before any model spend")
 
+    def test_suite_allows_prompts_at_exact_budget_cap(self):
+        # L8 F2 honest boundary leg: exactly MAX_PROMPT_COUNT prompts must pass
+        # validation and proceed to spend (kills `>` -> `>=` at
+        # eval-prompt-suite.py:978).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = suite_args(root)
+            self._suite_case_fixture(args.output, ["p1", "p2"])
+            calls = []
+            with patch.object(subprocess, "run",
+                              side_effect=self._stubbed_spawn(calls)), \
+                    patch.object(sandbox_module, "bounded_run",
+                                 side_effect=self._stubbed_spawn(calls), create=True), \
+                    patch.object(suite_driver, "MAX_PROMPT_COUNT", 2, create=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                suite_driver.run(args)
+            self.assertEqual(
+                len(calls), 2,
+                "a prompt list at the exact budget cap (2 == 2) must pass "
+                "validation and proceed to spend")
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual([row["turn"] for row in rows], [0, 1])
+            self.assertTrue(all(row["status"] == "completed" for row in rows))
+
+    def test_community_allows_prompts_at_exact_budget_cap(self):
+        # L8 F2 honest boundary leg: exactly MAX_PROMPT_COUNT prompts must pass
+        # validation and proceed to spend (kills `>` -> `>=` at
+        # eval-prompt-community.py:374).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = community_args(root)
+            self._community_case_fixture(args.output, "baseline", ["p1", "p2"])
+            calls = []
+            with patch.object(subprocess, "run",
+                              side_effect=self._stubbed_spawn(calls)), \
+                    patch.object(sandbox_module, "bounded_run",
+                                 side_effect=self._stubbed_spawn(calls), create=True), \
+                    patch.object(community_driver, "MAX_PROMPT_COUNT", 2, create=True), \
+                    community_runtime(community_driver):
+                community_driver.run(args)
+            self.assertEqual(
+                len(calls), 3,
+                "an at-cap baseline prompt list (2 == 2) must pass validation "
+                "and proceed to spend (2 baseline turns + 1 candidate turn)")
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            baseline_turns = [row["turn"] for row in rows
+                              if row["variant"] == "baseline"]
+            candidate_turns = [row["turn"] for row in rows
+                               if row["variant"] == "candidate"]
+            self.assertEqual(baseline_turns, [0, 1])
+            self.assertEqual(candidate_turns, [0])
+            self.assertTrue(all(row["status"] == "completed" for row in rows))
+
     def test_shipped_turn_budget_constant_matches_the_summarizer_cap(self):
         # The spend-side cap mirrors the summarizer reader's MAX_RECEIPT_TURN
         # (1e6): a receipt row can never reference a turn the plan could not
