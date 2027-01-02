@@ -164,7 +164,10 @@ pub(super) fn ingest_spreadsheet(
     // the returned body after the CSV content: the rebuilt CSV cannot
     // represent those facts, and discarding them with the diagnostic-only
     // body would erase the only substantive content the extraction produced
-    // (round-39 review P2).
+    // (round-39 review P2). A PARTIAL structure pass keeps disclosing: the
+    // structure-completeness flag rides through conversion and the rebuilt
+    // body gains an annotation-specific omission notice in its opening block,
+    // attested by the returned scope (round-40 review P2).
     let (markdown, warning, scope) =
         spreadsheet_ingest_result(spreadsheet_all_sheets_text(path), || {
             libreoffice_convert_text(path, "csv:Text - txt - csv (StarCalc)", "csv")
@@ -183,32 +186,52 @@ pub(super) fn ingest_spreadsheet(
 }
 
 /// Spreadsheet ingest verdict over `(body, has_values, unavailable_sheet_count,
-/// annotation_omission_scope, rendered_structure_notes)`. The scope is the
-/// producer's own attestation (round-6 review): consumers must select their
-/// completeness wording from it instead of string-matching the markdown — the
-/// disclosure note can be quoted by any document, and only the producer knows
-/// whether stored cell values exist at all (formula-only workbooks render no
-/// values). The last element is the structure pass's rendered fill/merge
-/// block, which the body already embeds as its tail; the verdict layer
-/// re-uses it when a diagnostic-only body loses the CSV fallback (round-39
-/// review P2): a successful conversion must not discard the
-/// already-extracted fill/merge facts, so they are appended after the CSV
-/// content.
+/// annotation_omission_scope, rendered_structure_notes,
+/// structure_notes_incomplete)`. The scope is the producer's own attestation
+/// (round-6 review): consumers must select their completeness wording from it
+/// instead of string-matching the markdown — the disclosure note can be
+/// quoted by any document, and only the producer knows whether stored cell
+/// values exist at all (formula-only workbooks render no values). The fifth
+/// element is the structure pass's rendered fill/merge block, which the body
+/// already embeds as its tail; the verdict layer re-uses it when a
+/// diagnostic-only body loses the CSV fallback (round-39 review P2): a
+/// successful conversion must not discard the already-extracted fill/merge
+/// facts, so they are appended after the CSV content. The sixth element
+/// repeats the structure pass's incompleteness flag so the verdict layer can
+/// keep disclosing partial fill/merge annotations in the rebuilt body — the
+/// first-sheet CSV note does not describe omissions INSIDE a sheet (round-40
+/// review P2).
 fn spreadsheet_ingest_result(
-    calamine: Result<(String, bool, usize, AnnotationOmissionScope, Option<String>), String>,
+    calamine: Result<
+        (
+            String,
+            bool,
+            usize,
+            AnnotationOmissionScope,
+            Option<String>,
+            bool,
+        ),
+        String,
+    >,
     csv_fallback: impl FnOnce() -> Result<String, String>,
 ) -> (Option<String>, Option<String>, AnnotationOmissionScope) {
     match calamine {
-        Ok((body, true, 0, scope, _structure)) if !body.trim().is_empty() => {
+        Ok((body, true, 0, scope, _structure, _structure_incomplete))
+            if !body.trim().is_empty() =>
+        {
             (Some(body), None, scope)
         }
-        Ok((body, true, unavailable, scope, _structure)) if !body.trim().is_empty() => (
-            Some(body),
-            Some(format!(
-                "部分工作表的值读取失败，{unavailable} 个工作表仅余注记；正文不是文件完整内容"
-            )),
-            scope,
-        ),
+        Ok((body, true, unavailable, scope, _structure, _structure_incomplete))
+            if !body.trim().is_empty() =>
+        {
+            (
+                Some(body),
+                Some(format!(
+                    "部分工作表的值读取失败，{unavailable} 个工作表仅余注记；正文不是文件完整内容"
+                )),
+                scope,
+            )
+        }
         other => {
             // Clone the original error instead of consuming `other` — the
             // diagnostics arm below still needs the extraction body.
@@ -222,12 +245,44 @@ fn spreadsheet_ingest_result(
             let carried_structure = other
                 .as_ref()
                 .ok()
-                .and_then(|(_, _, _, _, notes)| notes.clone());
+                .and_then(|(_, _, _, _, notes, _)| notes.clone());
+            // And the structure pass's own incompleteness flag (round-40
+            // review P2): the notes alone cannot say whether tail
+            // annotations were omitted past the style/sheet caps.
+            let carried_structure_incomplete = other
+                .as_ref()
+                .ok()
+                .map(|&(_, _, _, _, _, incomplete)| incomplete)
+                .unwrap_or(false);
             match csv_fallback() {
                 Ok(content) => {
-                    let mut body = format!(
-                        "> 注：表格解析回退到 CSV，若原文件含多个工作表，此处仅含首个工作表。\n\n{content}"
+                    // Round-40 review P3: the first-sheet limitation qualifies
+                    // the CSV VALUES; the appended structure notes cover the
+                    // readable sheets — say so instead of one blanket
+                    // "first sheet only" sentence.
+                    let mut body = String::from(
+                        "> 注：表格解析回退到 CSV，正文表格值仅含首个工作表；文末结构注记（若有）覆盖可读取的工作表。\n",
                     );
+                    // Round-40 review P2: a truncated or failed structure pass
+                    // must keep its disclosure through conversion — the CSV
+                    // reader would otherwise see the retained A1 fill with no
+                    // hint that C2's fill was omitted. The notice travels in
+                    // the opening block, and the scope attests it (round-6
+                    // producer contract) alongside the CSV's stored values.
+                    if carried_structure_incomplete {
+                        body.push_str(
+                            if carried_structure
+                                .as_deref()
+                                .is_some_and(|notes| !notes.trim().is_empty())
+                            {
+                                "> 注：工作表结构注记（填充与合并区域）未全部提取，文末列表可能缺少部分单元格的填充信息。\n"
+                            } else {
+                                "> 注：工作表结构注记（填充与合并区域）未能提取。\n"
+                            },
+                        );
+                    }
+                    body.push('\n');
+                    body.push_str(&content);
                     if let Some(notes) = carried_structure.filter(|notes| !notes.trim().is_empty())
                     {
                         body.push_str("\n\n");
@@ -241,14 +296,22 @@ fn spreadsheet_ingest_result(
                         Some(
                             "表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into(),
                         ),
-                        // The fallback body (CSV export plus the carried
-                        // structure block) never carries the omission
-                        // disclosure note, so the scope still resets.
-                        AnnotationOmissionScope::None,
+                        // The scope attests the disclosure note the rebuilt
+                        // body actually carries: an incomplete structure pass
+                        // keeps one, and the CSV export renders stored values,
+                        // so the values-with-omitted-annotations quadrant
+                        // applies; a complete structure pass leaves the body
+                        // disclosure-free and the scope resets (round-39
+                        // behavior preserved).
+                        if carried_structure_incomplete {
+                            AnnotationOmissionScope::ValuesWithOmittedAnnotations
+                        } else {
+                            AnnotationOmissionScope::None
+                        },
                     )
                 }
                 Err(e) => match other {
-                    Ok((diagnostics, _, _, scope, _structure))
+                    Ok((diagnostics, _, _, scope, _structure, _))
                         if !diagnostics.trim().is_empty() =>
                     {
                         (Some(diagnostics), Some(fb_err.unwrap_or(e)), scope)
@@ -270,7 +333,17 @@ fn spreadsheet_ingest_result(
 /// For the returned tuple see [`spreadsheet_text_from_bytes_impl`].
 fn spreadsheet_all_sheets_text(
     path: &Path,
-) -> Result<(String, bool, usize, AnnotationOmissionScope, Option<String>), String> {
+) -> Result<
+    (
+        String,
+        bool,
+        usize,
+        AnnotationOmissionScope,
+        Option<String>,
+        bool,
+    ),
+    String,
+> {
     let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
     spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
 }
@@ -282,7 +355,9 @@ fn spreadsheet_all_sheets_text(
 #[cfg(test)]
 fn spreadsheet_text_from_bytes(bytes: &[u8]) -> Result<(String, bool, usize), String> {
     spreadsheet_text_from_bytes_impl(bytes, &FormulaScanBudget::new()).map(
-        |(body, has_content, unavailable, _scope, _structure)| (body, has_content, unavailable),
+        |(body, has_content, unavailable, _scope, _structure, _structure_incomplete)| {
+            (body, has_content, unavailable)
+        },
     )
 }
 
@@ -294,7 +369,17 @@ fn spreadsheet_text_from_bytes_with_budget(
     bytes: &[u8],
     scan_budget: &FormulaScanBudget,
 ) -> (
-    Result<(String, bool, usize, AnnotationOmissionScope, Option<String>), String>,
+    Result<
+        (
+            String,
+            bool,
+            usize,
+            AnnotationOmissionScope,
+            Option<String>,
+            bool,
+        ),
+        String,
+    >,
     usize,
 ) {
     let result = spreadsheet_text_from_bytes_impl(bytes, scan_budget);
@@ -304,7 +389,7 @@ fn spreadsheet_text_from_bytes_with_budget(
 /// Extraction core (takes bytes so unit tests can feed fixtures). Returns
 /// `(body, whether at least one sheet has content, count of sheets with
 /// unavailable-value annotations, producer scope attestation, rendered
-/// structure notes)`: bool =
+/// structure notes, whether the structure notes are incomplete)`: bool =
 /// fallback eligibility. The evidence is what actually reached the body — a
 /// rendered stored-cell value row or an emitted formula note — never a sheet
 /// merely owning a non-empty value range (round-35 review P2: a preserved
@@ -328,10 +413,24 @@ fn spreadsheet_text_from_bytes_with_budget(
 /// (the body's tail) so the verdict layer can carry it into a successful CSV
 /// fallback body instead of discarding it with the diagnostic-only body
 /// (round-39 review P2); `None` when the structure pass produced no notes.
+/// The final flag repeats the structure pass's `incomplete` attestation so
+/// the verdict layer can re-disclose partial fill/merge annotations in a
+/// rebuilt CSV fallback body, where the original disclosure note no longer
+/// travels (round-40 review P2).
 fn spreadsheet_text_from_bytes_impl(
     bytes: &[u8],
     scan_budget: &FormulaScanBudget,
-) -> Result<(String, bool, usize, AnnotationOmissionScope, Option<String>), String> {
+) -> Result<
+    (
+        String,
+        bool,
+        usize,
+        AnnotationOmissionScope,
+        Option<String>,
+        bool,
+    ),
+    String,
+> {
     // DataType trait provides Data::is_empty() (method on calamine types).
     use calamine::{Data, DataType, Reader, Sheets, open_workbook_auto_from_rs};
 
@@ -518,6 +617,7 @@ fn spreadsheet_text_from_bytes_impl(
         unavailable_sheets,
         scope,
         structure_notes,
+        structure_incomplete,
     ))
 }
 
@@ -1061,6 +1161,7 @@ mod tests {
                 unavailable,
                 AnnotationOmissionScope::None,
                 None,
+                false,
             )),
             || panic!("值路径成功时绝不允许发起 CSV 回退"),
         );
@@ -1073,7 +1174,14 @@ mod tests {
     #[test]
     fn spreadsheet_ingest_result_verdicts() {
         let (markdown, warning, scope) = super::spreadsheet_ingest_result(
-            Ok(("body".into(), true, 0, AnnotationOmissionScope::None, None)),
+            Ok((
+                "body".into(),
+                true,
+                0,
+                AnnotationOmissionScope::None,
+                None,
+                false,
+            )),
             || panic!("完整成功路径不允许触发回退"),
         );
         assert_eq!(markdown.as_deref(), Some("body"));
@@ -1088,6 +1196,7 @@ mod tests {
                 0,
                 AnnotationOmissionScope::AnnotationsOnly,
                 None,
+                false,
             )),
             || panic!("完整成功路径不允许触发回退"),
         );
@@ -1095,13 +1204,22 @@ mod tests {
         assert!(warning.is_none());
         assert_eq!(scope, AnnotationOmissionScope::AnnotationsOnly);
         let (markdown, warning, scope) = super::spreadsheet_ingest_result(
-            Ok((String::new(), false, 2, AnnotationOmissionScope::None, None)),
+            Ok((
+                String::new(),
+                false,
+                2,
+                AnnotationOmissionScope::None,
+                None,
+                false,
+            )),
             || Ok("host,temp\ncpu-a,83.6".into()),
         );
         assert!(markdown.unwrap().contains("> 注：表格解析回退到 CSV"));
         assert!(warning.unwrap().contains("仅含首个工作表"));
-        // The rebuilt CSV fallback body never carries the disclosure note, so
-        // the scope must reset even when the extraction attempt had one.
+        // When the carried structure is complete, the rebuilt CSV fallback
+        // body carries no disclosure note, so the scope resets even when the
+        // extraction attempt had one (an incomplete structure pass instead
+        // attests ValuesWithOmittedAnnotations — round-40 review P2).
         assert_eq!(scope, AnnotationOmissionScope::None);
         let (markdown, warning, scope) = super::spreadsheet_ingest_result(
             Ok((
@@ -1110,6 +1228,7 @@ mod tests {
                 1,
                 AnnotationOmissionScope::AnnotationsOnly,
                 None,
+                false,
             )),
             || Err("soffice 不可用".into()),
         );
@@ -1581,7 +1700,7 @@ mod tests {
                 std::time::Duration::from_secs(MAX_FORMULA_SCAN_WORKBOOK_SECONDS),
             ),
         );
-        let (txt, has_content, _unavailable, scope, _structure) =
+        let (txt, has_content, _unavailable, scope, _structure, _structure_incomplete) =
             result.expect("ingest must not fail");
         assert_eq!(scans, 1, "the scan must start and then breach mid-stream");
         assert_eq!(
@@ -1608,6 +1727,7 @@ mod tests {
                 0,
                 AnnotationOmissionScope::ValuesWithOmittedAnnotations,
                 None,
+                false,
             )),
             || panic!("值路径成功时绝不允许发起 CSV 回退"),
         );
@@ -1665,7 +1785,7 @@ mod tests {
                 std::time::Duration::from_micros(10),
             ),
         );
-        let (txt, _has_content, _unavailable, _scope, _structure) =
+        let (txt, _has_content, _unavailable, _scope, _structure, _structure_incomplete) =
             result.expect("ingest must not fail");
         assert_eq!(
             scans, 1,
@@ -1709,7 +1829,7 @@ mod tests {
                 std::time::Duration::from_secs(MAX_FORMULA_SCAN_WORKBOOK_SECONDS),
             ),
         );
-        let (txt, has_content, _unavailable, _scope, _structure) =
+        let (txt, has_content, _unavailable, _scope, _structure, _structure_incomplete) =
             result.expect("ingest must not fail");
         assert_eq!(scans, 0, "junk-only sheet must not start a scan");
         assert!(!has_content, "junk sheet contributes no content: {txt}");
@@ -1736,7 +1856,7 @@ mod tests {
                 std::time::Duration::from_secs(MAX_FORMULA_SCAN_WORKBOOK_SECONDS),
             ),
         );
-        let (txt, has_content, _unavailable, _scope, _structure) =
+        let (txt, has_content, _unavailable, _scope, _structure, _structure_incomplete) =
             result.expect("ingest must not fail");
         assert_eq!(scans, 1, "only the Data sheet starts a scan");
         assert!(has_content, "{txt}");
@@ -1782,7 +1902,7 @@ mod tests {
         // trips when a 2,049th entry exists) — neither truncates.
         for rows in [1800, 2048] {
             let bytes = uncached_formula_only_workbook_bytes(rows);
-            let (txt, has_content, _unavailable, scope, _structure) =
+            let (txt, has_content, _unavailable, scope, _structure, _structure_incomplete) =
                 spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
                     .expect("ingest must not fail");
             assert!(has_content, "formula notes are real content: {txt}");
@@ -1810,7 +1930,7 @@ mod tests {
         // cell away — above the cap the body stays annotation-only with the
         // disclosure, and the scope must not claim stored values.
         let bytes = uncached_formulas_plus_whitespace_value_workbook_bytes(2049);
-        let (txt, has_content, _unavailable, scope, _structure) =
+        let (txt, has_content, _unavailable, scope, _structure, _structure_incomplete) =
             spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
                 .expect("ingest must not fail");
         assert!(has_content, "{txt}");
@@ -1831,7 +1951,7 @@ mod tests {
         // Under the cap the same shape is a complete extraction without
         // values: no disclosure note, and still no values attestation.
         let bytes = uncached_formulas_plus_whitespace_value_workbook_bytes(3);
-        let (txt, _has_content, _unavailable, scope, _structure) =
+        let (txt, _has_content, _unavailable, scope, _structure, _structure_incomplete) =
             spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
                 .expect("ingest must not fail");
         assert!(
@@ -1866,7 +1986,7 @@ mod tests {
         // and the omission note — and must NOT count as a successful
         // extraction: the CSV fallback has to run.
         let bytes = space_plus_distant_formulas_workbook_bytes("CI");
-        let (txt, has_content, unavailable, scope, structure) =
+        let (txt, has_content, unavailable, scope, structure, _structure_incomplete) =
             spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
                 .expect("ingest must not fail");
         assert_eq!(unavailable, 0);
@@ -1897,7 +2017,7 @@ mod tests {
         // "successful" formula-note block that contains no formulas.
         let fell_back = std::cell::Cell::new(false);
         let (markdown, warning, fallback_scope) = super::spreadsheet_ingest_result(
-            Ok((txt, has_content, unavailable, scope, structure)),
+            Ok((txt, has_content, unavailable, scope, structure, false)),
             || {
                 fell_back.set(true);
                 Ok("host,temp\ncpu-a,83.6".into())
@@ -1915,7 +2035,7 @@ mod tests {
         assert_eq!(
             fallback_scope,
             AnnotationOmissionScope::None,
-            "the rebuilt CSV body resets the scope: {fallback_scope:?}"
+            "a complete structure pass leaves the rebuilt body disclosure-free: {fallback_scope:?}"
         );
     }
 
@@ -1929,7 +2049,7 @@ mod tests {
         // must not discard the already-extracted fill/merge facts together
         // with that body.
         let bytes = super::super::spreadsheet_structure::space_fill_merge_no_formula_fixture();
-        let (txt, has_content, unavailable, scope, structure) =
+        let (txt, has_content, unavailable, scope, structure, _structure_incomplete) =
             spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
                 .expect("ingest must not fail");
         assert_eq!(unavailable, 0);
@@ -1954,7 +2074,14 @@ mod tests {
         );
 
         let (markdown, warning, _scope) = super::spreadsheet_ingest_result(
-            Ok((txt, has_content, unavailable, scope, Some(structure_notes))),
+            Ok((
+                txt,
+                has_content,
+                unavailable,
+                scope,
+                Some(structure_notes),
+                false,
+            )),
             || Ok("host,temp\ncpu-a,83.6".into()),
         );
         let markdown = markdown.expect("the fallback conversion succeeded");
@@ -1970,13 +2097,136 @@ mod tests {
     }
 
     #[test]
+    fn successful_csv_fallback_discloses_incomplete_structure_annotations() {
+        // Round-40 review P2: the truncated-style-table fixture (4097 fills
+        // overflow MAX_STYLE_FILLS) on the space-only worksheet. The carried
+        // structure notes keep A1's fill and the merge, but C2's fill sits
+        // past the retained style table and is omitted. A successful CSV
+        // fallback replaces the disclosed body with the CSV export plus the
+        // partial notes — the rebuilt body must carry an annotation-specific
+        // omission notice, because the first-sheet CSV note does not say that
+        // fill information INSIDE the sheet is missing.
+        let bytes = super::super::spreadsheet_structure::truncated_style_space_fill_merge_fixture();
+        let (txt, has_content, unavailable, scope, structure, structure_incomplete) =
+            spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
+                .expect("ingest must not fail");
+        assert_eq!(unavailable, 0);
+        assert!(
+            structure_incomplete,
+            "the truncated style table must flag the carried notes incomplete"
+        );
+        assert!(
+            !has_content,
+            "space A1 renders no value and C2 carries no formula: {txt}"
+        );
+        assert!(
+            txt.contains("公式或结构注记未全部提取"),
+            "the truncated style table must disclose in the original body: {txt}"
+        );
+        let structure_notes = structure.expect("A1's retained fill renders structure notes");
+        assert!(
+            structure_notes.contains("fill #00FF00: A1")
+                && structure_notes.contains("合并区域: A1:B1"),
+            "the retained annotations must survive: {structure_notes}"
+        );
+        assert!(
+            !structure_notes.contains("C2"),
+            "C2's fill sits past the retained style table and must be omitted: {structure_notes}"
+        );
+
+        let fell_back = std::cell::Cell::new(false);
+        let (markdown, warning, fallback_scope) = super::spreadsheet_ingest_result(
+            Ok((
+                txt,
+                has_content,
+                unavailable,
+                scope,
+                Some(structure_notes),
+                structure_incomplete,
+            )),
+            || {
+                fell_back.set(true);
+                Ok("host,temp\ncpu-a,83.6".into())
+            },
+        );
+        assert!(
+            fell_back.get(),
+            "the diagnostic-only body must run the CSV fallback"
+        );
+        assert_eq!(
+            fallback_scope,
+            AnnotationOmissionScope::ValuesWithOmittedAnnotations,
+            "the rebuilt body carries a disclosure and the CSV renders stored values: {fallback_scope:?}"
+        );
+        let markdown = markdown.expect("the fallback conversion succeeded");
+        assert!(
+            markdown.contains("fill #00FF00: A1") && markdown.contains("合并区域: A1:B1"),
+            "the carried structure facts must survive conversion: {markdown}"
+        );
+        assert!(
+            markdown.contains("工作表结构注记（填充与合并区域）未全部提取"),
+            "the fallback body must disclose the incomplete structure annotations: {markdown}"
+        );
+        // Round-40 review P3: the first-sheet limitation qualifies the CSV
+        // VALUES; the appended structure notes cover the readable sheets.
+        assert!(
+            markdown.contains("正文表格值仅含首个工作表") && markdown.contains("文末结构注记"),
+            "the fallback note must separate first-sheet values from multi-sheet structure notes: {markdown}"
+        );
+        assert!(warning.unwrap().contains("仅含首个工作表"));
+    }
+
+    #[test]
+    fn complete_style_fallback_carries_no_structure_omission_notice() {
+        // The complete-style control (round-40 review P2): the same space-only
+        // scenario with an intact style table must keep the carried structure
+        // facts WITHOUT a spurious annotation-omission notice — the notice is
+        // reserved for a structure pass that actually disclosed incompleteness.
+        let bytes = super::super::spreadsheet_structure::space_fill_merge_no_formula_fixture();
+        let (txt, has_content, unavailable, scope, structure, structure_incomplete) =
+            spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
+                .expect("ingest must not fail");
+        assert!(!has_content, "{txt}");
+        assert!(
+            !structure_incomplete,
+            "the complete style table must not flag the carried notes incomplete"
+        );
+        let structure_notes = structure.expect("the complete fixture renders structure notes");
+        let (markdown, warning, _scope) = super::spreadsheet_ingest_result(
+            Ok((
+                txt,
+                has_content,
+                unavailable,
+                scope,
+                Some(structure_notes),
+                structure_incomplete,
+            )),
+            || Ok("host,temp\ncpu-a,83.6".into()),
+        );
+        let markdown = markdown.expect("the fallback conversion succeeded");
+        assert!(
+            markdown.contains("fill #00FF00: A1, C2") && markdown.contains("合并区域: A1:B1"),
+            "the complete-style fallback keeps every fact: {markdown}"
+        );
+        assert!(
+            !markdown.contains("未全部提取"),
+            "a complete structure table must not raise the omission notice: {markdown}"
+        );
+        assert!(
+            markdown.contains("正文表格值仅含首个工作表"),
+            "the values/structure distinction must hold on the complete path too: {markdown}"
+        );
+        assert!(warning.unwrap().contains("仅含首个工作表"));
+    }
+
+    #[test]
     fn under_cap_distant_formulas_over_whitespace_range_stay_a_success() {
         // The CA50000 control keeps the bounding box at 50,000 × 79 =
         // 3,950,000 cells (under the cap): both formula notes are emitted,
         // and that emission — not the whitespace-only value range — is what
         // keeps the extraction a fallback-free success.
         let bytes = space_plus_distant_formulas_workbook_bytes("CA");
-        let (txt, has_content, _unavailable, scope, _structure) =
+        let (txt, has_content, _unavailable, scope, _structure, _structure_incomplete) =
             spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
                 .expect("ingest must not fail");
         assert!(has_content, "{txt}");
@@ -1991,7 +2241,7 @@ mod tests {
             "{scope:?}"
         );
         let (markdown, warning, _scope) = super::spreadsheet_ingest_result(
-            Ok((txt.clone(), has_content, 0, scope, None)),
+            Ok((txt.clone(), has_content, 0, scope, None, false)),
             || panic!("emitted formula notes must keep the success path fallback-free"),
         );
         assert_eq!(markdown.as_deref(), Some(txt.as_str()));
@@ -2005,7 +2255,7 @@ mod tests {
         // real content — success without a fallback — even though zero stored
         // values rendered (the preserved space at B1 trims away).
         let bytes = uncached_formulas_plus_whitespace_value_workbook_bytes(2049);
-        let (txt, has_content, _unavailable, scope, _structure) =
+        let (txt, has_content, _unavailable, scope, _structure, _structure_incomplete) =
             spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
                 .expect("ingest must not fail");
         assert!(has_content, "{txt}");
@@ -2016,7 +2266,7 @@ mod tests {
         assert!(txt.contains("公式或结构注记未全部提取"), "{txt}");
         assert_eq!(scope, AnnotationOmissionScope::AnnotationsOnly, "{scope:?}");
         let (markdown, warning, _scope) = super::spreadsheet_ingest_result(
-            Ok((txt.clone(), has_content, 0, scope, None)),
+            Ok((txt.clone(), has_content, 0, scope, None, false)),
             || {
                 panic!(
                     "emitted-before-truncation formulas must keep the success path fallback-free"
@@ -2033,7 +2283,7 @@ mod tests {
         // into the body, so the values-scoped attestation must stay available
         // even though the formula note list truncated above the cap.
         let bytes = uncached_formulas_plus_cached_value_workbook_bytes(2049);
-        let (txt, _has_content, _unavailable, scope, _structure) =
+        let (txt, _has_content, _unavailable, scope, _structure, _structure_incomplete) =
             spreadsheet_text_from_bytes_impl(&bytes, &FormulaScanBudget::new())
                 .expect("ingest must not fail");
         assert!(

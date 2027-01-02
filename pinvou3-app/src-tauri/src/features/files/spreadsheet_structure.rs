@@ -874,6 +874,46 @@ pub(super) fn space_fill_merge_no_formula_fixture() -> Vec<u8> {
     )
 }
 
+/// Round-40 review P2 fixture: [`space_fill_merge_no_formula_fixture`]'s
+/// space-only worksheet (preserved space at A1, green fill A1/C2, merge
+/// A1:B1) combined with the style-table truncation case — 4097 fills overflow
+/// [`MAX_STYLE_FILLS`], so C2's `fillId="4096"` points past the retained
+/// table and its fill annotation is omitted while A1's still renders. Zero
+/// rendered values and zero formulas keep the body diagnostic-only (CSV
+/// fallback eligible); the truncated style table must mark the carried
+/// structure disclosure incomplete.
+#[cfg(test)]
+pub(super) fn truncated_style_space_fill_merge_fixture() -> Vec<u8> {
+    let filler = "<fill><patternFill patternType=\"none\"/></fill>";
+    let styles = format!(
+        "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fills><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF00FF00\"/></patternFill></fill>{filler}</fills><cellXfs count=\"2\"><xf fillId=\"0\"/><xf fillId=\"4096\"/></cellXfs></styleSheet>",
+        filler = filler.repeat(MAX_STYLE_FILLS)
+    );
+    xlsx_fixture(&[
+        (
+            "[Content_Types].xml",
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Map" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
+        ),
+        ("xl/styles.xml", styles.as_str()),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:C2"/><sheetData><row r="1"><c r="A1" s="0" t="inlineStr"><is><t> </t></is></c></row><row r="2"><c r="C2" s="1"/></row></sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>"#,
+        ),
+    ])
+}
+
 #[cfg(test)]
 pub(super) fn xlsx_fixture(files: &[(&str, &str)]) -> Vec<u8> {
     use std::io::Write;
