@@ -1186,6 +1186,11 @@ assert.match(
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
+  /const notify = useCallback\(\(message, kind = 'ok', agent = activeAgentRef\.current\) => \{[\s\S]{0,260}if \(!sectionMountedRef\.current\) return;/,
+  'notify must ignore post-unmount completions so late async callbacks never arm uncleaned timers'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
   /const timers = noticeTimers\.current;[\s\S]{0,200}for \(const timer of timers\.values\(\)\) \{\s*\n\s*window\.clearTimeout\(timer\);/,
   'unmount cleanup must clear every agent\'s notice timer'
 );
@@ -1302,13 +1307,13 @@ assert.match(
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /await pending;\s*if \(agent === activeAgentRef\.current\) \{\s*setError\(''\);/,
-  'install success must clear the error only while the initiating tab is still selected'
+  /await pending;\s*if \(agent === activeAgentRef\.current && sectionMountedRef\.current\) \{\s*setError\(''\);/,
+  'install success must clear the error only while the initiating tab is still selected and mounted'
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /catch \(e\) \{[\s\S]{0,400}if \(agent === activeAgentRef\.current\) \{\s*if \(String\(e\)\.includes\('install_cancelled'\)\) \{\s*applyInstallRecord\(agent, current => \(\{ \.\.\.current, phase: 'cancelled' \}\)\);/,
-  'install failure/cancel handling must likewise be scoped to the initiating agent'
+  /catch \(e\) \{[\s\S]{0,400}if \(agent === activeAgentRef\.current && sectionMountedRef\.current\) \{\s*if \(String\(e\)\.includes\('install_cancelled'\)\) \{\s*applyInstallRecord\(agent, current => \(\{ \.\.\.current, phase: 'cancelled' \}\)\);/,
+  'install failure/cancel handling must likewise be scoped to the initiating agent while mounted'
 );
 // Round-44 review item 1 (zhuowp): the install phase, result and log must be
 // stored TOGETHER PER AGENT. The shipped shared {log, phase} pair let a
@@ -1323,6 +1328,11 @@ assert.match(
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
+  /function writeInstallCache\(agent, updater\)/,
+  'off-tab and post-unmount completions must update only the initiating agent\'s cache entry directly (never clearing other agents)'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
   /const currentInstall = installRecords\.get\(activeAgent\) \|\| \{ phase: null, log: null \};/,
   'the visible phase and log must derive from the active agent\'s own record'
 );
@@ -1333,8 +1343,8 @@ assert.match(
 );
 assert.match(
   PROVIDERS_SECTION_CODE,
-  /const record = installRecords\.get\(activeAgent\);\s*\n\s*if \(record && record\.phase && record\.log\) \{\s*\n\s*return;\s*\n\s*\}/,
-  'the restore effect must trust the active agent\'s own observed run (log + phase) instead of re-reading a shared cached phase'
+  /const parkedOutcome = PENDING_INSTALL_OUTCOMES\.get\(activeAgent\);[\s\S]{0,900}const record = installRecords\.get\(activeAgent\);\s*\n\s*if \(record && record\.phase === 'installing' && record\.log\) \{\s*\n\s*return;\s*\n\s*\}/,
+  'the restore effect must consume a parked outcome BEFORE the installing-log short-circuit so post-command off-tab completions are never skipped'
 );
 // Round-32 review P2-2 behavioral model: the queue + mounted-consumer flow
 // isolated from React (mirrors deliverPendingDeleteWarnings and the remove()
@@ -1463,66 +1473,102 @@ assert.match(
     const records = new Map(cache);
     let activeAgent = null;
     let busy = '';
+    let mounted = true;
+    let lastError = null;
     const recordFor = agent => records.get(agent) || { phase: null, log: null };
+    const writeCache = (agent, updater) => {
+      cache.set(agent, updater(cache.get(agent) || { phase: null, log: null }));
+    };
     const setRecord = (agent, record) => {
-      records.set(agent, record);
       cache.set(agent, record);
+      if (mounted) records.set(agent, record);
     };
     const startInstall = agent => {
       busy = 'install:' + agent;
       pending.delete(agent);
       setRecord(agent, { phase: 'checking', log: null }); // reset + checking inside the agent's own record
     };
-    const finishInstall = (agent, outcome, events) => {
-      let record = recordFor(agent);
-      (events || []).forEach(patch => {
-        record = { ...record, log: { ...(record.log || {}), ...patch } };
+    const emitCommand = (agent, command) => {
+      if (agent !== activeAgent || !mounted) return;
+      const record = recordFor(agent);
+      setRecord(agent, {
+        ...record,
+        phase: 'installing',
+        log: { ...record.log, agent, command },
       });
-      setRecord(agent, record);
-      if (outcome === 'done') {
-        if (agent === activeAgent) {
-          setRecord(agent, { ...recordFor(agent), phase: 'done' });
-        } else {
-          pending.set(agent, { phase: 'done', error: null });
-        }
+    };
+    const finishInstall = (agent, outcome, preProgressEvents) => {
+      let record = cache.get(agent) || { phase: null, log: null };
+      (preProgressEvents || []).forEach(patch => {
+        record = { ...record, log: { ...record.log, ...patch } };
+      });
+      cache.set(agent, record);
+      const phase = outcome === 'done' ? 'done' : outcome === 'cancelled' ? 'cancelled' : 'failed';
+      const error = phase === 'failed' ? 'preflight failed' : null;
+      if (agent === activeAgent && mounted) {
+        setRecord(agent, { ...record, phase });
+        if (outcome === 'done') lastError = null;
+        else if (error) lastError = error;
       } else {
-        const phase = outcome === 'cancelled' ? 'cancelled' : 'failed';
-        if (agent === activeAgent) {
-          setRecord(agent, { ...recordFor(agent), phase });
-        } else {
-          pending.set(agent, {
-            phase,
-            error: phase === 'failed' ? 'preflight failed' : null,
-          });
-        }
+        // Off-tab or unmounted: update only this agent's cache entry (keeping
+        // its own log) and park the outcome for consumption on return/remount.
+        writeCache(agent, current => ({ ...current, phase }));
+        pending.set(agent, { phase, error });
       }
       busy = ''; // finally: clearBusy()
     };
-    const visit = agent => {
+    const unmount = () => { mounted = false; };
+    const remount = agent => {
+      mounted = true;
+      records.clear();
+      for (const [k, v] of cache) records.set(k, v);
       activeAgent = agent;
-      // Restore branch 1: this agent's own observed run (log + phase)
-      // restores itself — no cross-agent phase read.
-      const record = recordFor(agent);
-      if (record.phase && record.log) {
-        return;
-      }
+      // Mirror the restore effect: consume parked outcome FIRST, before the
+      // installing-log short-circuit.
       const parked = pending.get(agent);
       if (parked) {
         pending.delete(agent);
         setRecord(agent, { ...recordFor(agent), phase: parked.phase });
+        if (parked.error) lastError = parked.error;
       }
     };
-    // showInstallLog + phaseLabel: the phase card renders only while the log
-    // belongs to the selected tab (or this tab's own install is busy); the
-    // label it shows is that agent's own record phase.
+    const visit = agent => {
+      activeAgent = agent;
+      if (!mounted) return;
+      // Mirror the restore effect: consume parked outcome FIRST, then skip
+      // only while this agent's own record is already installing with its log.
+      const parked = pending.get(agent);
+      if (parked) {
+        pending.delete(agent);
+        setRecord(agent, { ...recordFor(agent), phase: parked.phase });
+        if (parked.error) lastError = parked.error;
+        return;
+      }
+      const record = recordFor(agent);
+      if (record.phase === 'installing' && record.log) {
+        return;
+      }
+    };
+    // showInstallLog + phaseLabel: renders ONLY for the currently selected
+    // tab, using that agent's own record phase and log.
     const renderedPhase = agent => {
+      if (activeAgent !== agent) return null;
       const record = recordFor(agent);
       return Boolean(record.phase) &&
         (record.log ? record.log.agent === agent : busy === 'install:' + agent)
         ? record.phase
         : null;
     };
-    return { cache, pending, startInstall, finishInstall, visit, renderedPhase };
+    const renderedLog = agent => {
+      if (activeAgent !== agent) return null;
+      const record = recordFor(agent);
+      return record.log && record.log.agent === agent ? record.log : null;
+    };
+    return {
+      cache, pending, startInstall, emitCommand, finishInstall,
+      unmount, remount, visit, renderedPhase, renderedLog,
+      getError: () => lastError,
+    };
   };
 
   // Order 1 (review): start installing A, switch to B before the first
@@ -1536,21 +1582,32 @@ assert.match(
     model.visit('claude'); // switch before the first command event
     model.finishInstall('codex', 'failed', []); // A's preflight fails off-tab
     model.startInstall('claude');
+    model.emitCommand('claude', 'npm install -g @anthropic-ai/claude-code');
     model.finishInstall('claude', 'done', [
-      { agent: 'claude', command: 'npm install -g @anthropic-ai/claude-code' },
       { agent: 'claude', line: 'added 1 package in 3s' },
     ]);
     model.visit('codex'); // A consumes its parked failure
+    assert.strictEqual(
+      model.renderedPhase('codex'),
+      null,
+      'order 1 (on A): A has no log of its own (pre-progress failure), so no phase card renders there'
+    );
+    assert.strictEqual(model.getError(), 'preflight failed', 'order 1 (on A): A surfaces its parked failure');
     model.visit('claude'); // return to B
     assert.strictEqual(
       model.renderedPhase('claude'),
       'done',
-      'order 1: B must still render done with its own log — the parked A failure must not write its phase into the shared cache still holding B\'s log'
+      'order 1 (on B): B must still render done with its own log — the parked A failure must not write its phase into B\'s record'
     );
     assert.strictEqual(
-      model.renderedPhase('codex'),
-      null,
-      'order 1: A has no log of its own (pre-progress failure), so no phase card renders there; the red error carries the failure'
+      model.renderedLog('claude').command,
+      'npm install -g @anthropic-ai/claude-code',
+      'order 1 (on B): B keeps its own command log'
+    );
+    assert.strictEqual(
+      model.renderedLog('claude').line,
+      'added 1 package in 3s',
+      'order 1 (on B): B keeps its own output line'
     );
   }
 
@@ -1561,8 +1618,8 @@ assert.match(
     const model = makeInstallModel();
     model.visit('claude');
     model.startInstall('claude');
+    model.emitCommand('claude', 'npm install -g @anthropic-ai/claude-code');
     model.finishInstall('claude', 'done', [
-      { agent: 'claude', command: 'npm install -g @anthropic-ai/claude-code' },
       { agent: 'claude', line: 'added 1 package in 3s' },
     ]);
     model.visit('codex');
@@ -1572,13 +1629,68 @@ assert.match(
     assert.strictEqual(
       model.renderedPhase('claude'),
       'done',
-      'inverse order: B must keep rendering done while A\'s run parks its failure — resetting the shared slot for A must not erase B\'s card'
+      'inverse order (on B): B must keep rendering done while A\'s run parks its failure — resetting A\'s record must not erase B\'s card'
     );
     model.visit('codex'); // A consumes its parked failure
     assert.strictEqual(
       model.renderedPhase('codex'),
       null,
-      'inverse order: A\'s pre-progress failure renders no phase card there'
+      'inverse order (on A): A\'s pre-progress failure renders no phase card there'
+    );
+    assert.strictEqual(model.getError(), 'preflight failed', 'inverse order (on A): A surfaces its failure');
+    model.visit('claude'); // return to B after A consumed its parked failure
+    assert.strictEqual(
+      model.renderedPhase('claude'),
+      'done',
+      'inverse order (back on B): B must still render done with its own log'
+    );
+  }
+
+  // Post-command off-tab completion: A starts, receives its command event
+  // (installing + log), user switches to B, A fails off-tab. Returning to A
+  // must consume the parked outcome FIRST (not short-circuit on the stale
+  // installing log), settling A to failed with its own command log.
+  {
+    const model = makeInstallModel();
+    model.visit('codex');
+    model.startInstall('codex');
+    model.emitCommand('codex', 'npm install -g @openai/codex');
+    model.visit('claude');
+    model.finishInstall('codex', 'failed', []);
+    model.visit('codex');
+    assert.strictEqual(
+      model.renderedPhase('codex'),
+      'failed',
+      'post-command off-tab failure: returning to A must settle installing -> failed using the parked outcome'
+    );
+    assert.strictEqual(
+      model.renderedLog('codex').command,
+      'npm install -g @openai/codex',
+      'post-command off-tab failure: A keeps its own command log'
+    );
+    assert.strictEqual(model.getError(), 'preflight failed');
+  }
+
+  // Post-unmount completion: A starts, receives its command event, Settings
+  // unmounts, A finishes while unmounted. Remounting hydrates A's terminal
+  // phase and log from INSTALL_LOG_CACHE without touching B.
+  {
+    const model = makeInstallModel();
+    model.visit('codex');
+    model.startInstall('codex');
+    model.emitCommand('codex', 'npm install -g @openai/codex');
+    model.unmount();
+    model.finishInstall('codex', 'done', []);
+    model.remount('codex');
+    assert.strictEqual(
+      model.renderedPhase('codex'),
+      'done',
+      'post-unmount completion: remounting must hydrate A\'s done phase from INSTALL_LOG_CACHE'
+    );
+    assert.strictEqual(
+      model.renderedLog('codex').command,
+      'npm install -g @openai/codex',
+      'post-unmount completion: remounting must preserve A\'s own command log'
     );
   }
 }

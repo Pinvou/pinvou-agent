@@ -106,14 +106,18 @@ function TransferModalShell({ onClose, children }) {
 // 随后后台静默刷新。键 = agent id；仅在本次 app 运行期内有效。
 const PROVIDER_SECTION_CACHE = new Map();
 
-// 安装进度缓存（按 agent 记账，round-44 review item 1）：command 事件只在
-// 安装开始时发一次，设置面板/App 关闭重开后组件重新订阅事件流时已收不到
-// command——缓存让重开后面板仍能显示「执行命令」与「最新输出」，后续事件
-// 继续刷新最新行。旧实现是一份共享 {log, phase}：A 的 parked 失败消费进共享
-// phase 时，缓存里还留着 B 的成功日志，B 的卡片会把 B 自己的成功输出渲染成
-// Failed。phase 与 log 必须随同一 agent 的记录一起存取；结束态保留供重开
-// 查看，安装结束不再自动收起。
+// Per-agent install progress cache (round-44 review item 1): the command
+// event fires only once when an install starts, so reopening Settings after
+// unmounting could not recover the command or latest output line without a
+// module-level cache. Keyed per agent so consuming one agent's parked outcome
+// can never write its phase into another agent's completed log. Updated
+// synchronously per agent (never cleared wholesale by an effect) so off-tab
+// or post-unmount completions cannot clobber another agent's record.
 const INSTALL_LOG_CACHE = new Map(); // agent -> { phase, log }
+function writeInstallCache(agent, updater) {
+  const current = INSTALL_LOG_CACHE.get(agent) || { phase: null, log: null };
+  INSTALL_LOG_CACHE.set(agent, updater(current));
+}
 
 // Delete-result parking queue (round-16 review P2-4, extended by round-32
 // review P2-2): the delete command may return only after the user has already
@@ -230,13 +234,6 @@ export function ProvidersSection({ t }) {
   // check, and the next dispatch after the event re-arms it.
   const fetchedStatusRef = useRef(null);
   const installRunSeqRef = useRef(0);
-  // 记录同步进模块缓存（按 agent）：关设置窗口重开后恢复结束态/进行中态展示。
-  useEffect(() => {
-    INSTALL_LOG_CACHE.clear();
-    for (const [recordAgent, record] of installRecords) {
-      INSTALL_LOG_CACHE.set(recordAgent, record);
-    }
-  }, [installRecords]);
   // 安装中状态从 status 派生而非本地 busy：设置页关闭重开后仍能恢复进行中 UI。
   const installing = Boolean(status && status.installing);
 
@@ -322,6 +319,9 @@ export function ProvidersSection({ t }) {
   const activeAgentRef = useRef(activeAgent);
   activeAgentRef.current = activeAgent; // eslint-disable-line react-hooks/refs -- synchronously mirror the latest activeAgent during render so async callbacks can tell "still the current tab"
   const notify = useCallback((message, kind = 'ok', agent = activeAgentRef.current) => {
+    // Guard against late async completions after unmount (e.g. delete
+    // finishing after the user left Settings) so no uncleaned timer is armed.
+    if (!sectionMountedRef.current) return;
     setNotices(prev => {
       const next = new Map(prev);
       next.set(agent, { message, kind });
@@ -484,15 +484,18 @@ export function ProvidersSection({ t }) {
     refresh(false, true);
   }, 2000, installInFlight);
 
-  // 安装记录写入（按 agent，round-44 review item 1）：phase、result、log 一并
-  // 存进该 agent 自己的记录，缓存同步交给 installRecords→INSTALL_LOG_CACHE
-  // 的 effect；设置面板关闭重开后「执行命令」行不丢（command 事件只在安装
-  // 开始时发一次，重挂载后收不到）。稳定回调：事件订阅 effect 依赖它们注册
-  // 一次，身份变化不得重建监听。
+  // Per-agent install record writer (round-44 review item 1): stores phase,
+  // outcome, and log together inside the initiating agent's own entry and
+  // updates INSTALL_LOG_CACHE synchronously for that agent alone (never
+  // clearing or touching unrelated tabs) so reopening Settings preserves the
+  // command/output lines. Stabilized with useCallback so the event
+  // subscription effect registers once without tearing down on re-renders.
   const applyInstallRecord = useCallback((agent, updater) => {
     setInstallRecords(prev => {
+      const nextRecord = updater(prev.get(agent) || { phase: null, log: null });
+      INSTALL_LOG_CACHE.set(agent, nextRecord);
       const next = new Map(prev);
-      next.set(agent, updater(prev.get(agent) || { phase: null, log: null }));
+      next.set(agent, nextRecord);
       return next;
     });
   }, []);
@@ -539,22 +542,18 @@ export function ProvidersSection({ t }) {
     };
   }, [applyInstallLog, applyInstallRecord]);
 
-  // 设置面板/App 关闭重开后恢复安装进度卡（记录按 agent 记账，round-44
-  // review item 1——切标签页不会把一个 agent 的结束阶段写进另一个 agent 的
-  // 记录）：
-  // 1) 该 agent 自己的记录已带观察到的运行（log + phase）→ 已是最新，无需恢复；
-  // 2) 缓存空但有 parked 结束态（其他标签页上收尾的失败）→ 消费进该 agent
-  //    自己的记录；
-  // 3) 记录空但 status 带进度（App 重启且安装仍在进行）→ 恢复 installing，
-  //    command/latest 行取自后端 status（installCommand/installLatestLine）。
+  // Restore the active agent's install card on mount or tab switch (per-agent
+  // records, round-44 review item 1 — switching tabs never writes one agent's
+  // terminal phase into another agent's log):
+  // 1) Consume a parked outcome for the active agent first (round-38 item 3 +
+  //    round-44): handles both pre-progress failures (no log) and post-command
+  //    completions that settled while another tab was selected or unmounted.
+  // 2) If the active agent's own record is already installing with its log,
+  //    keep it until progress events or the cross-mount heal converge it.
+  // 3) Otherwise, if backend status reports an in-progress install with a
+  //    command (e.g. after an app restart) and this agent does not already
+  //    hold a settled terminal phase, restore installing for this agent.
   useEffect(() => {
-    const record = installRecords.get(activeAgent);
-    if (record && record.phase && record.log) {
-      return;
-    }
-    // Consume an outcome parked while another tab was selected (round-38
-    // review item 3): a failed first install without progress has no log and
-    // no installing phase, so neither branch above/below can restore it.
     const parkedOutcome = PENDING_INSTALL_OUTCOMES.get(activeAgent);
     if (parkedOutcome) {
       PENDING_INSTALL_OUTCOMES.delete(activeAgent);
@@ -565,7 +564,16 @@ export function ProvidersSection({ t }) {
       }
       return;
     }
-    if (status && status.installing && status.install_command) {
+    const record = installRecords.get(activeAgent);
+    if (record && record.phase === 'installing' && record.log) {
+      return;
+    }
+    if (
+      status &&
+      status.installing &&
+      status.install_command &&
+      (!record || !record.phase || record.phase === 'checking')
+    ) {
       applyInstallRecord(activeAgent, current => ({
         phase: 'installing',
         log: {
@@ -625,6 +633,7 @@ export function ProvidersSection({ t }) {
   }, [status, installPhase, busy, activeAgent, installLog, applyInstallRecord]);
 
   useEffect(() => {
+    sectionMountedRef.current = true;
     const timers = noticeTimers.current; // stable Map instance for this mount
     return () => {
       sectionMountedRef.current = false;
@@ -765,36 +774,35 @@ export function ProvidersSection({ t }) {
     // A new run for this agent supersedes any outcome a previous one parked
     // (round-38 review item 3).
     PENDING_INSTALL_OUTCOMES.delete(agent);
-    // 自检中：后端开始前跑预检（脚本源可达性/坏残留），通过后第一条
-    // acp:install-progress command 事件切换为「下载安装中」。重置与自检写入
-    // 该 agent 自己的记录（round-44 review item 1）：不触碰其他标签页正在
-    // 展示的日志与结束态。
+    // Checking phase: backend runs preflight (source reachability / stale
+    // residue) before the first acp:install-progress command event switches
+    // this agent to installing. Reset and checking write only this agent's
+    // own record (round-44 review item 1) without touching other tabs.
     applyInstallRecord(agent, () => ({ phase: 'checking', log: null }));
     try {
-      // 安装命令要等装完才返回；先刷新一次让 status.installing 变 true
-      // （取消按钮立即可见、安装中轮询启动），再收口安装结果。
+      // Install command resolves only when finished; refresh once upfront so
+      // status.installing turns true immediately (cancel button + poller).
       const pending = invokeTauri('install_acp_agent', { agent, action: action || null });
       await refresh(true);
       await pending;
-      if (agent === activeAgentRef.current) {
+      if (agent === activeAgentRef.current && sectionMountedRef.current) {
         setError('');
         // Keep the final state on display (no auto-collapse): closing and
         // reopening the settings window still shows the result.
         applyInstallRecord(agent, current => ({ ...current, phase: 'done' }));
       } else {
-        // Round-38 review item 3: the initiating tab is not selected. The
-        // cross-mount heal cannot converge this terminal (it requires the
-        // installing phase plus this run's log — a success before the first
-        // progress event has neither), so park the outcome for the
-        // initiating agent.
+        // Off-tab or unmounted completion (round-38 item 3 + round-44 item 1):
+        // update only this agent's module cache entry (preserving its own log)
+        // and park the terminal outcome so returning to this tab consumes it.
+        writeInstallCache(agent, current => ({ ...current, phase: 'done' }));
         PENDING_INSTALL_OUTCOMES.set(agent, { phase: 'done', error: null });
       }
     } catch (e) {
-      // 后端把取消写成失败退出；这里按结构化标记收口为「已取消」，不重复报
-      // 红错（不依赖中文文案子串，复审低危 5）。Round-38 item 3: on another
-      // tab the outcome parks for the initiating agent — the heal cannot
-      // converge a pre-progress failure (no installing phase, no log).
-      if (agent === activeAgentRef.current) {
+      // Backend reports cancellation as a tagged failure; settle it as
+      // cancelled without repeating a red error. On off-tab or unmounted
+      // completion, update only this agent's cache entry and park the outcome
+      // (the cross-mount heal cannot converge a pre-progress failure).
+      if (agent === activeAgentRef.current && sectionMountedRef.current) {
         if (String(e).includes('install_cancelled')) {
           applyInstallRecord(agent, current => ({ ...current, phase: 'cancelled' }));
         } else {
@@ -802,6 +810,8 @@ export function ProvidersSection({ t }) {
           setError(String(e));
         }
       } else {
+        const terminalPhase = String(e).includes('install_cancelled') ? 'cancelled' : 'failed';
+        writeInstallCache(agent, current => ({ ...current, phase: terminalPhase }));
         PENDING_INSTALL_OUTCOMES.set(agent, {
           phase: String(e).includes('install_cancelled') ? 'cancelled' : 'failed',
           error: String(e).includes('install_cancelled') ? null : String(e),
@@ -1142,9 +1152,10 @@ export function ProvidersSection({ t }) {
                     {isCurrent(provider.id) ? currentBadge : inactiveBadge}
                   </div>
                   <div className="mt-1 font-mono text-[11px] opacity-60 truncate">{provider.baseUrl}</div>
-                  {/* 记录 id 必须可见（round-44 review item 3）：卸载清理失败的
-                      状态告警按 provider id 点名残留记录，用户需要能把 id 对回
-                      列表里的卡片。 */}
+                  {/* Keep the provider id visible on each card (round-44 review
+                      item 3): uninstall cleanup failures name leftover records
+                      by provider id in the status banner, so users need to
+                      match those ids back to cards in this list. */}
                   <div data-testid={`acp-provider-id-${provider.id}`} className="mt-0.5 font-mono text-[10px] opacity-50 truncate">{provider.id}</div>
                   <div className="mt-2 flex items-center gap-2 flex-wrap">
                     {provider.model && (

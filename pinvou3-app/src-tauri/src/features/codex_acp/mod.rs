@@ -1670,9 +1670,25 @@ fn record_or_retire_provider_removal_failures(
     }
     ledger.set(backend, failures.to_vec());
     let clause = provider_removal_failure_warning(failures);
-    let merged_stored = merge_uninstall_warning(runtime_errors.get(backend), &clause);
+    // Strip any prior removal-failure clause before merging the fresh one so a
+    // retry that narrows the failed set (e.g. [pv-a, pv-b] -> [pv-b]) replaces
+    // the stale wider clause instead of appending a second clause beside it,
+    // while preserving unrelated errors untouched.
+    let strip_or_keep = |existing: Option<String>| -> Option<String> {
+        existing.and_then(
+            |stored| match strip_provider_removal_failure_warning(&stored) {
+                Some(remainder) => (!remainder.is_empty()).then_some(remainder),
+                None => Some(stored),
+            },
+        )
+    };
+    let merged_stored =
+        merge_uninstall_warning(strip_or_keep(runtime_errors.get(backend)), &clause);
     runtime_errors.set(backend, merged_stored);
-    *status_error = Some(merge_uninstall_warning(status_error.take(), &clause));
+    *status_error = Some(merge_uninstall_warning(
+        strip_or_keep(status_error.take()),
+        &clause,
+    ));
 }
 
 /// Round-38 review item 5, extended by round-44 review item 3: reconciles the
@@ -2217,6 +2233,46 @@ mod uninstall_cleanup_aggregation_tests {
             errors.get(backend).as_deref(),
             Some(stored.as_str()),
             "a reconcile that resolves nothing must not rewrite the clause"
+        );
+
+        // Retry partial progress: recording a narrower failed set [pv-b] after
+        // [pv-a, pv-b] must REPLACE the stale wider clause (preserving any
+        // unrelated error), never append a second clause beside it.
+        let errors = AgentRuntimeErrors::default();
+        let ledger = ProviderRemovalFailureLedger::default();
+        errors.set(backend, "login failed".to_owned());
+        let mut status_error = Some("login failed".to_owned());
+        record_or_retire_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &failures,
+            &mut status_error,
+        );
+        let only_b = vec![ProviderRemovalFailure {
+            provider_id: "pv-b".to_owned(),
+            reason: "still failing".to_owned(),
+        }];
+        record_or_retire_provider_removal_failures(
+            &errors,
+            &ledger,
+            backend,
+            &only_b,
+            &mut status_error,
+        );
+        let expected_retry = format!(
+            "login failed; {}",
+            provider_removal_failure_warning(&only_b)
+        );
+        assert_eq!(
+            errors.get(backend).as_deref(),
+            Some(expected_retry.as_str()),
+            "retry reducing [pv-a, pv-b] -> [pv-b] must replace the stale clause and keep unrelated errors"
+        );
+        assert_eq!(
+            status_error.as_deref(),
+            Some(expected_retry.as_str()),
+            "status_error must likewise replace the stale clause without duplicating"
         );
     }
 
