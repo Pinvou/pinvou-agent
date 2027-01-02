@@ -2454,20 +2454,22 @@ fn organize_lock() -> Result<fd_lock::RwLock<std::fs::File>, CliError> {
 /// the host-boot window the feature lock does not see.
 fn organize(output: OutputMode) -> Result<CliOutcome, CliError> {
     support::sandbox_home()?;
-    if !feature::memory_enabled() {
-        // The gate is the `memory_enabled` pref (the locale policy only
-        // force-disables it under a non-zh-Hans language, and it defaults
-        // false even under zh-Hans) — attributing the refusal to the
-        // language alone sent a zh-Hans user with the toggle off chasing
-        // the wrong cause (round-41 review). The remedy is the CLI-writable
-        // key: `pinvou settings set memory_enabled true`.
-        return Err(CliError::failed(
-            "memory_organize_disabled: the memory feature is disabled \
-             (memory_enabled = false in settings; it is force-disabled while the app \
-             language is not zh-Hans, and off by default even under zh-Hans) — enable \
-             it with `pinvou settings set memory_enabled true` under a zh-Hans UI language",
-        ));
-    }
+    let gate_prefs = match feature::memory_organize_preflight() {
+        Ok(prefs) => prefs,
+        Err(message) if message.starts_with("settings read degraded:") => {
+            return Err(CliError::failed(message));
+        }
+        Err(_) => {
+            // Genuine loaded/default-off memory toggle: the CLI-writable
+            // `memory_enabled` remedy applies here and nowhere else.
+            return Err(CliError::failed(
+                "memory_organize_disabled: the memory feature is disabled \
+                 (memory_enabled = false in settings; it is force-disabled while the app \
+                 language is not zh-Hans, and off by default even under zh-Hans) — enable \
+                 it with `pinvou settings set memory_enabled true` under a zh-Hans UI language",
+            ));
+        }
+    };
     let mut organize_lock = organize_lock()?;
     let _organize_guard = organize_lock.try_write().map_err(|error| {
         if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -2486,11 +2488,15 @@ fn organize(output: OutputMode) -> Result<CliOutcome, CliError> {
     let host_result =
         pinvou3_lib::headless_bridge::run_windowless_host(|pool, _store| async move {
             // Same shared-bridge fallback as the GUI command and the scheduled
-            // executor; fresh_bridge_for is crate-private to pinvou3_lib, so the
-            // CLI always organizes with the shared bridge plus current global prefs.
-            let mut bridge = pool.bridge.clone();
-            bridge.prefs = pinvou3_lib::platform::prefs::UserPrefs::load();
-            bridge.session_model = None;
+            // executor; the pool's own constructor keeps the snapshot handling
+            // in one place — the validated preflight snapshot stays the run's
+            // prefs (the gate decision), while its model credentials are first
+            // reconciled with the boot load's migrated metadata (round-16
+            // review P2-3: the read-only snapshot cannot carry the
+            // `credential_ref` this boot minted for a legacy plaintext key, and
+            // replacing the prefs wholesale used to discard it, so the first
+            // run resolved the model keyless).
+            let bridge = pool.shared_bridge_with_preflight_prefs(gate_prefs);
             feature::organize_memory_with_llm(&bridge, None).await
             // No runtime prompt refresh here: the previous `store.active_id()`
             // branch was dead (the active session is process-local state a
@@ -2796,6 +2802,29 @@ fn render_never(item: &feature::NeverMemoryItem) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round-16 review P2-3 production-wiring pin: both CLI organize lanes
+    /// (this family and `scheduled run`'s memory-organize arm) must build
+    /// their host bridge through the pool's shared preflight constructor,
+    /// which reconciles the read-only gate snapshot's model credentials with
+    /// the boot load's migrated metadata before it becomes the run's prefs.
+    /// A revert to the hand-rolled `bridge.prefs = snapshot` swap sends the
+    /// first run after a legacy inline key out with an empty bearer; the
+    /// behavioral pin lives in the app crate (and the opt-in `memory_contract`
+    /// end-to-end test), and this pin keeps the CLI wiring from drifting.
+    #[test]
+    fn organize_lanes_use_the_shared_preflight_bridge_constructor() {
+        let memory = include_str!("memory.rs");
+        assert!(
+            memory.contains("pool.shared_bridge_with_preflight_prefs(gate_prefs)"),
+            "`memory organize` must run the gate snapshot through the pool's shared constructor"
+        );
+        let scheduled = include_str!("scheduled.rs");
+        assert!(
+            scheduled.contains("pool.shared_bridge_with_preflight_prefs(prefs)"),
+            "`scheduled run`'s memory-organize arm must run the gate snapshot through the pool's shared constructor"
+        );
+    }
 
     /// The GUI-held `.organize.lock` surfaces as an error chain carrying
     /// `ORGANIZE_LOCK_BUSY`; the mapping to `memory_organize_busy` must key

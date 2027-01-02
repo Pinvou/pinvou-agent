@@ -578,36 +578,37 @@ pub async fn organize_memory(
     pool: State<'_, EnginePool>,
     store: State<'_, SessionStore>,
 ) -> Result<MemoryOrganizeState, String> {
-    if !crate::features::memory::memory_enabled() {
-        return Err("memory disabled".to_string());
-    }
+    let prefs = crate::features::memory::memory_organize_preflight()?;
     // Resolved like chat's image routing: a fresh bridge bound to the session's
     // model (including local vLLM served-name probing and runtime credential
     // preparation). Without an active session yet (e.g. a brand-new draft),
     // degrade to the pool's shared bridge with global prefs loaded directly,
     // the same `get_image_input_capability` fallback.
     let bridge = match resolve_session_id(None, &store) {
-        Some(sid) => pool.fresh_bridge_for(&sid).await.map_err(|e| {
-            // Endpoint/credential probing details + storage root must both be
-            // scrubbed before this web-visible arm returns (Round-15 review
-            // minor: the organize command folds with the same caliber as the other
-            // memory commands).
-            // Round-20 review (S10-1): fold first — the old sanitize→fold order let
-            // redact_secret's whitespace tokens consume the tail of the folded needle
-            // on whitespace-containing homes, leaving drive-letter+username fragments
-            // to egress in cleartext; fold first, then run the uniform secret scan,
-            // and no home fragment leaks in any shape.
-            sanitize_command_error(
-                &format!("organize memory: resolve bridge for {sid}"),
-                crate::platform::paths::redact_storage_prefix(&format!("{e:#}")),
-            )
-        })?,
-        None => {
-            let mut bridge = pool.bridge.clone();
-            bridge.prefs = UserPrefs::load();
-            bridge.session_model = None;
-            bridge
-        }
+        Some(sid) => pool
+            .fresh_bridge_for_with_prefs(&sid, prefs)
+            .await
+            .map_err(|e| {
+                // Endpoint/credential probing details + storage root must both be
+                // scrubbed before this web-visible arm returns (Round-15 review
+                // minor: the organize command folds with the same caliber as the other
+                // memory commands).
+                // Round-20 review (S10-1): fold first — the old sanitize→fold order let
+                // redact_secret's whitespace tokens consume the tail of the folded needle
+                // on whitespace-containing homes, leaving drive-letter+username fragments
+                // to egress in cleartext; fold first, then run the uniform secret scan,
+                // and no home fragment leaks in any shape.
+                sanitize_command_error(
+                    &format!("organize memory: resolve bridge for {sid}"),
+                    crate::platform::paths::redact_storage_prefix(&format!("{e:#}")),
+                )
+            })?,
+        // Same shared constructor the scheduled executor uses: the preflight
+        // snapshot stays the run's prefs while its model credentials are
+        // reconciled with the boot load's migrated metadata (round-16 review
+        // P2-3) — the read-only gate cannot carry the `credential_ref` this
+        // boot minted for a legacy plaintext model key.
+        None => pool.shared_bridge_with_preflight_prefs(prefs),
     };
     // The manual button has no cancellable owner, so pass None for cancel (only
     // the scheduled-task entry point passes a token).

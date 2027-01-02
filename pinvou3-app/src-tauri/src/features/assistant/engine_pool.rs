@@ -2366,9 +2366,58 @@ impl EnginePool {
         #[cfg(not(any(feature = "benchmark-hooks", test)))]
         let eval_model = None;
         let (bridge, prepared, pins_scheduled_model) = self
-            .prepare_runtime_model(session_id, false, eval_model)
+            .prepare_runtime_model(session_id, false, eval_model, None)
             .await?;
         Ok(Self::finalize_runtime_bridge(bridge, &prepared, pins_scheduled_model).await)
+    }
+
+    /// Same as [`Self::fresh_bridge_for`] but runs against a caller-supplied
+    /// prefs snapshot (the scheduled memory-organize lane's read-only gate)
+    /// instead of a second persisting `UserPrefs::load()`.
+    ///
+    /// The snapshot's model credentials are first reconciled with this pool's
+    /// boot-loaded prefs (`adopt_migrated_model_credential_metadata`): the
+    /// gate read is store-free, so a legacy plaintext model key this boot
+    /// migrated into the credential store exists only as a `credential_ref`
+    /// here — passing the snapshot through unchanged would resolve the same
+    /// model keyless on the first run (round-16 review P2-3).
+    pub(crate) async fn fresh_bridge_for_with_prefs(
+        &self,
+        session_id: &str,
+        mut prefs: UserPrefs,
+    ) -> Result<Pinvou3Bridge> {
+        prefs.adopt_migrated_model_credential_metadata(&self.bridge.prefs);
+        #[cfg(any(feature = "benchmark-hooks", test))]
+        let eval_model = self.eval_model_snapshots.for_session(session_id);
+        #[cfg(not(any(feature = "benchmark-hooks", test)))]
+        let eval_model = None;
+        let (bridge, prepared, pins_scheduled_model) = self
+            .prepare_runtime_model(session_id, false, eval_model, Some(prefs))
+            .await?;
+        Ok(Self::finalize_runtime_bridge(bridge, &prepared, pins_scheduled_model).await)
+    }
+
+    /// The shared-bridge fallback every memory-organize lane uses when no
+    /// active session pins a model: the pool's shared bridge with a
+    /// caller-supplied preflight snapshot as its prefs and no session model.
+    ///
+    /// One constructor for all four call sites (the GUI command, the GUI
+    /// scheduled executor, and the two CLI lanes) so the snapshot handling
+    /// cannot drift: the gate snapshot is read-only and store-free, so before
+    /// it replaces the host's preferences its model credentials are
+    /// reconciled with this pool's boot-loaded prefs
+    /// ([`UserPrefs::adopt_migrated_model_credential_metadata`]) — otherwise a
+    /// legacy plaintext model key this boot migrated into the credential
+    /// store would resolve keyless on the first run (round-16 review P2-3).
+    /// The caller keeps the preflight DECISION (healthy snapshot, memory
+    /// toggle) while the executed model resolves against the migrated
+    /// metadata the host's own load produced.
+    pub fn shared_bridge_with_preflight_prefs(&self, mut gate_prefs: UserPrefs) -> Pinvou3Bridge {
+        let mut bridge = self.bridge.clone();
+        gate_prefs.adopt_migrated_model_credential_metadata(&self.bridge.prefs);
+        bridge.prefs = gate_prefs;
+        bridge.session_model = None;
+        bridge
     }
 
     /// Prepare an unsent composer's model (the current default model) without
@@ -2393,6 +2442,7 @@ impl EnginePool {
         session_id: &str,
         scheduled_unattended: bool,
         explicit_model_override: Option<SavedModel>,
+        prefs_override: Option<UserPrefs>,
     ) -> Result<(Pinvou3Bridge, SavedModel, bool)> {
         Self::prepare_runtime_model_with(
             &self.store,
@@ -2400,6 +2450,7 @@ impl EnginePool {
             session_id,
             scheduled_unattended,
             explicit_model_override,
+            prefs_override,
         )
         .await
     }
@@ -2414,9 +2465,32 @@ impl EnginePool {
         session_id: &str,
         scheduled_unattended: bool,
         explicit_model_override: Option<SavedModel>,
+        prefs_override: Option<UserPrefs>,
     ) -> Result<(Pinvou3Bridge, SavedModel, bool)> {
         let mut bridge = base_bridge;
-        bridge.prefs = UserPrefs::load();
+        bridge.prefs = match prefs_override {
+            Some(prefs) => prefs,
+            None if scheduled_unattended => {
+                // Unattended scheduled fires must never quarantine a corrupt
+                // settings.json or run against silently defaulted prefs
+                // (including post-quarantine absence with corrupt evidence).
+                match crate::platform::prefs::scheduled_prefs_gate() {
+                    crate::platform::prefs::ScheduledPrefsGate::Healthy(prefs) => *prefs,
+                    ref gate => {
+                        let message = gate
+                            .refusal_message(
+                                "refusing to prepare the scheduled run runtime",
+                            )
+                            .unwrap_or_else(|| {
+                                "settings read degraded: refusing to prepare the scheduled run runtime"
+                                    .to_string()
+                            });
+                        anyhow::bail!(message);
+                    }
+                }
+            }
+            None => UserPrefs::load(),
+        };
         Self::install_session_affinity_key(&mut bridge, session_id);
         let scheduled_profile = store.scheduled_profile(session_id);
         // Same caliber as the command layer chat.rs's is_scheduled (a
@@ -2758,7 +2832,31 @@ impl EnginePool {
         let eval_model = self.eval_model_snapshots.for_session(session_id);
         #[cfg(not(any(feature = "benchmark-hooks", test)))]
         let eval_model = None;
-        self.get_or_spawn_with_policy(session_id, false, eval_model)
+        self.get_or_spawn_with_policy(session_id, false, eval_model, None)
+            .await
+    }
+
+    /// [`Self::get_or_spawn`] carrying a caller-owned read-only prefs
+    /// snapshot (round-32 982 P2). The scheduled cold-delivery lane already
+    /// gated the settings read-only (`scheduled_prefs_gate`) BEFORE the
+    /// dispatch; without this entry the spawn's preparation fell back to the
+    /// persisting `UserPrefs::load()` AFTER the marketplace/session locks —
+    /// a settings file that degrades during that wait would be quarantined
+    /// (moved aside) by an unattended fire even if the delivery then failed.
+    /// The carried snapshot rides the locks into
+    /// [`Self::prepare_runtime_model`] independently of the
+    /// `scheduled_unattended` execution policy, so preparation stays
+    /// read-only and never re-reads settings.json behind them.
+    pub(crate) async fn get_or_spawn_with_prefs(
+        &self,
+        session_id: &str,
+        prefs: UserPrefs,
+    ) -> Result<AppEngine> {
+        #[cfg(any(feature = "benchmark-hooks", test))]
+        let eval_model = self.eval_model_snapshots.for_session(session_id);
+        #[cfg(not(any(feature = "benchmark-hooks", test)))]
+        let eval_model = None;
+        self.get_or_spawn_with_policy(session_id, false, eval_model, Some(prefs))
             .await
     }
 
@@ -2770,6 +2868,7 @@ impl EnginePool {
         session_id: &str,
         scheduled_unattended: bool,
         explicit_model_override: Option<SavedModel>,
+        prefs_override: Option<UserPrefs>,
     ) -> Result<AppEngine> {
         let acquisition_started = Instant::now();
         // Also exclude UI-only engine bootstraps while an uploaded package moves.
@@ -2780,7 +2879,12 @@ impl EnginePool {
         let runtime_lock_ms = elapsed_ms(runtime_lock_started);
         let prepare_model_started = Instant::now();
         let (bridge, prepared, pins_scheduled_model) = self
-            .prepare_runtime_model(session_id, scheduled_unattended, explicit_model_override)
+            .prepare_runtime_model(
+                session_id,
+                scheduled_unattended,
+                explicit_model_override,
+                prefs_override,
+            )
             .await?;
         let prepare_model_ms = elapsed_ms(prepare_model_started);
         let model_update_revision = self.model_update_revisions.current(&prepared.id);
@@ -4659,6 +4763,25 @@ impl EnginePool {
         content: String,
         unattended_shield: bool,
     ) -> Result<()> {
+        self.deliver_messaging_turn_with_prefs(session_id, content, unattended_shield, None)
+            .await
+    }
+
+    /// [`Self::deliver_messaging_turn`] with a caller-owned read-only prefs
+    /// snapshot (round-32 982 P2): the scheduled cold-delivery executor takes
+    /// the `scheduled_prefs_gate` snapshot at its re-check and carries it
+    /// through the turn reservation and the spawn's marketplace/session
+    /// locks, so the cold preparation can never fall back to the persisting
+    /// `UserPrefs::load()` behind them — a settings file that degrades during
+    /// the wait cannot be quarantined by an unattended fire, and the delivery
+    /// runs against the gated snapshot it was admitted with.
+    pub(crate) async fn deliver_messaging_turn_with_prefs(
+        &self,
+        session_id: &str,
+        content: String,
+        unattended_shield: bool,
+        prefs_override: Option<UserPrefs>,
+    ) -> Result<()> {
         // Round-9 M6 (session-creation): the watcher-delivered opening
         // turn is unattended — shield the engine before the turn op.
         // Interactive senders (the messaging tool, called from an attended
@@ -4692,7 +4815,10 @@ impl EnginePool {
         // reservation is already held, so the only delta vs the old
         // admit-inside-send order is which concurrent turn wins the gate
         // after a cold spawn.
-        let engine = self.get_or_spawn(session_id).await?;
+        let engine = match prefs_override {
+            Some(prefs) => self.get_or_spawn_with_prefs(session_id, prefs).await?,
+            None => self.get_or_spawn(session_id).await?,
+        };
         let mut shield_guard = None;
         if unattended_shield {
             engine.apply_unattended_shield().await?;
@@ -4903,7 +5029,7 @@ impl EnginePool {
             self.evict_locked(session_id).await;
             crate::features::assistant::timing::start_turn(session_id);
             let engine = match self
-                .get_or_spawn_with_policy(session_id, true, None)
+                .get_or_spawn_with_policy(session_id, true, None, None)
                 .await
             {
                 Ok(engine) => engine,
@@ -6685,6 +6811,7 @@ mod scheduled_model_tests {
             "session-affinity-under-test",
             false,
             None,
+            None,
         )
         .await
         .expect("runtime model preparation succeeds");
@@ -6694,6 +6821,147 @@ mod scheduled_model_tests {
             "every spawned bridge must be keyed by its session id for the gateway affinity header"
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Round-32 982 P2 behavioral pin: the cold scheduled delivery's carried
+    /// read-only snapshot must survive a settings degradation that lands
+    /// during the spawn's lock wait. The executor takes the
+    /// `scheduled_prefs_gate` snapshot BEFORE dispatch; the marketplace and
+    /// per-session runtime locks inside `get_or_spawn_with_policy` can wait
+    /// arbitrarily long, and the persisting `UserPrefs::load()` the
+    /// `scheduled_unattended = false` prep used to fall back to would then
+    /// quarantine the degraded file behind an unattended fire even if the
+    /// delivery failed. The carried snapshot rides the locks: preparation
+    /// runs on it verbatim and settings.json is never touched. Drives the
+    /// real preparation body (a real EnginePool needs an AppHandle; the
+    /// executor→delivery wiring is pinned in scheduled/executor.rs's live
+    /// body pin and by `cold_delivery_carries_the_gated_snapshot_through_the_spawn_locks`).
+    #[tokio::test]
+    async fn carried_gate_snapshot_survives_a_settings_change_during_the_lock_wait() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = EnvRestore::capture(&["PINVOU3_HOME"]);
+        let home = std::env::temp_dir().join(format!(
+            "pinvou3-carried-gate-snapshot-{}-{}",
+            std::process::id(),
+            crate::platform::paths::tests::unique_suffix()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        // SAFETY: the caller's test holds platform::paths::tests::ENV_LOCK throughout; env writes are serialized in-process.
+        unsafe { std::env::set_var("PINVOU3_HOME", &home) };
+        let settings = home.join("settings.json");
+        std::fs::write(&settings, b"{}").unwrap();
+
+        let store = SessionStore::boot().expect("session store");
+        // The snapshot the executor takes before the locks: a healthy read.
+        let gated = match crate::platform::prefs::scheduled_prefs_gate() {
+            crate::platform::prefs::ScheduledPrefsGate::Healthy(prefs) => *prefs,
+            other => panic!("the fixture needs a healthy settings read: {other:?}"),
+        };
+        let gated_memory_enabled = gated.memory_enabled;
+        // The change DURING the wait: settings.json degrades after admission.
+        std::fs::write(&settings, b"{ degraded during the lock wait").unwrap();
+
+        let model = SavedModel {
+            auth_mode: None,
+            id: "carried-gate-model".into(),
+            name: "Carried Gate".into(),
+            alias: None,
+            preset: ModelPreset::OpenaiCompatible,
+            context_window_tokens: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            model: "carried-gate-model".into(),
+            base_url: String::new(),
+            provider_kind: Some("custom".into()),
+            vendor: None,
+            endpoint_mode: None,
+            image_capability_override: ImageCapabilityOverride::default(),
+            vision_model_id: None,
+            api_key: String::new(),
+            credential_ref: None,
+            credential_state: CredentialState::Missing,
+            has_secret: false,
+            credential_action: None,
+            first_run_synthesized: false,
+        };
+        let bridge = Pinvou3Bridge::test_fixture(Some(model));
+        let (prepared_bridge, _prepared_model, _pins) =
+            super::EnginePool::prepare_runtime_model_with(
+                &store,
+                bridge,
+                "scheduled-cold-delivery-session",
+                false,
+                None,
+                Some(gated),
+            )
+            .await
+            .expect("the carried snapshot must prepare without a persisting load");
+        assert_eq!(
+            prepared_bridge.prefs.memory_enabled, gated_memory_enabled,
+            "preparation must run on the carried snapshot, not a post-lock re-read"
+        );
+        // settings.json untouched: the degraded bytes stay live and no
+        // quarantine copy appeared behind the unattended fire.
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{ degraded during the lock wait",
+            "the carried preparation must never quarantine or rewrite the degraded file"
+        );
+        let quarantined: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("settings.json.corrupt-"))
+            .collect();
+        assert!(
+            quarantined.is_empty(),
+            "a settings change during the lock wait must not be quarantined by preparation: {quarantined:?}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Round-32 982 P2 wiring pin: the cold scheduled delivery's carried
+    /// read-only snapshot must reach preparation THROUGH the spawn locks.
+    /// The pool cannot be unit-constructed (AppHandle), so pin the production
+    /// bodies: the plain `get_or_spawn` entry keeps the persisting-load
+    /// shape (None), the carried entry threads `Some(prefs)` past the
+    /// marketplace/session locks into `prepare_runtime_model`, and the
+    /// with-prefs delivery routes through the carried entry only.
+    #[test]
+    fn cold_delivery_carries_the_gated_snapshot_through_the_spawn_locks() {
+        let src = include_str!("engine_pool.rs");
+        let src = &src[..src
+            .find("#[allow(clippy::await_holding_lock)]\nmod scheduled_model_tests {")
+            .expect("the test module marker must exist")];
+        let plain = production_body(src, "pub async fn get_or_spawn(");
+        assert!(
+            plain.contains("self.get_or_spawn_with_policy(session_id, false, eval_model, None)"),
+            "the plain spawn entry must keep the persisting-load shape (None override)"
+        );
+        let carried = production_body(src, "pub(crate) async fn get_or_spawn_with_prefs(");
+        assert!(
+            carried.contains(
+                "self.get_or_spawn_with_policy(session_id, false, eval_model, Some(prefs))"
+            ),
+            "the carried spawn entry must thread the gated snapshot past the spawn locks"
+        );
+        let delivery = production_body(
+            src,
+            "pub(crate) async fn deliver_messaging_turn_with_prefs(",
+        );
+        assert!(
+            delivery.contains("Some(prefs) => self.get_or_spawn_with_prefs(session_id, prefs)"),
+            "the with-prefs delivery must route the carried snapshot through the carried spawn entry"
+        );
+        assert!(
+            delivery.contains("None => self.get_or_spawn(session_id)"),
+            "the plain delivery keeps its own spawn entry"
+        );
+        let policy = production_body(src, "async fn get_or_spawn_with_policy(");
+        assert!(
+            policy.contains("prefs_override,"),
+            "the spawn policy must thread the carried snapshot into preparation"
+        );
     }
 
     /// ADR-0006: an engine reclaim must cancel all sub-agents **first** and
@@ -10660,6 +10928,44 @@ mod scheduled_model_tests {
         );
     }
 
+    // Round-16 review P2-3 production-wiring pin: every lane that runs with a
+    // read-only preflight snapshot as its prefs must adopt the boot load's
+    // migrated model credentials first. The pool cannot be unit-constructed
+    // (AppHandle), so pin the production bodies — the snapshot-swap shape
+    // reverted to a hand-rolled `bridge.prefs = gate_prefs` once before this
+    // pin existed and the first organize run after a legacy inline key sent
+    // an empty bearer.
+    #[test]
+    fn preflight_prefs_lanes_adopt_the_migrated_model_credentials() {
+        let src = include_str!("engine_pool.rs");
+        let src = &src[..src
+            .find("#[allow(clippy::await_holding_lock)]\nmod scheduled_model_tests {")
+            .expect("the test module marker must exist")];
+        let adopt_call = "adopt_migrated_model_credential_metadata(&self.bridge.prefs)";
+        let with_prefs = production_body(src, "pub(crate) async fn fresh_bridge_for_with_prefs(");
+        assert!(
+            with_prefs.contains(adopt_call),
+            "the with-prefs bridge lane must reconcile the snapshot with the migrated metadata before model preparation"
+        );
+        let shared = production_body(src, "pub fn shared_bridge_with_preflight_prefs(");
+        assert!(
+            shared.contains(adopt_call) && shared.contains("session_model = None"),
+            "the shared-bridge constructor must adopt the migrated metadata and keep the no-session shape"
+        );
+        // Every no-session organize lane routes through that constructor
+        // instead of a hand-rolled snapshot swap.
+        let executor = include_str!("../scheduled/executor.rs");
+        assert!(
+            executor.contains("self.pool.shared_bridge_with_preflight_prefs(prefs)"),
+            "the scheduled executor's no-session arm must use the shared constructor"
+        );
+        let command = include_str!("../../app/commands/memory.rs");
+        assert!(
+            command.contains("pool.shared_bridge_with_preflight_prefs(prefs)"),
+            "the GUI organize command's no-session arm must use the shared constructor"
+        );
+    }
+
     // Fail-closed pin: a sync_session failure must tear the engine down and
     // fail the spawn for EVERY session kind. sync_session fails only on a
     // closed ops channel — the engine is already dead — and the pre-fix
@@ -10938,8 +11244,10 @@ mod scheduled_model_tests {
         let pool_src = &pool_src[..pool_src
             .find("#[allow(clippy::await_holding_lock)]\nmod scheduled_model_tests {")
             .expect("the test module marker must exist")];
-        let delivery_body =
-            production_body(pool_src, "pub(crate) async fn deliver_messaging_turn(");
+        let delivery_body = production_body(
+            pool_src,
+            "pub(crate) async fn deliver_messaging_turn_with_prefs(",
+        );
         assert!(
             delivery_body.contains("TurnApprovalPosture::from_serialized_mode("),
             "the watcher delivery must derive the posture from the session mode"
@@ -11340,17 +11648,31 @@ mod scheduled_model_tests {",
             !core.contains("get_or_spawn"),
             "the submission core must not re-acquire the engine — a second get_or_spawn after the watcher's shield op re-opens the rebuild race"
         );
-        let delivery = production_body(src, "pub(crate) async fn deliver_messaging_turn(");
+        let delivery = production_body(
+            src,
+            "pub(crate) async fn deliver_messaging_turn_with_prefs(",
+        );
         // Count the acquisitions in the acquisition region only (fn start →
         // the delivery's own admission): production_body's span can swallow
         // the next private fn, whose own acquisitions are not this fn's.
+        // Round-32 982 P2: the acquisition legs split into the two match
+        // arms — one per call path (the carried-snapshot entry and the plain
+        // delegate) — and each path still acquires exactly once, before the
+        // shield op, on the handle the submission core takes.
         let region = &delivery[..delivery
             .find("admit_reserved_turn(")
             .expect("the delivery admits before submission")];
         assert_eq!(
-            region.matches("self.get_or_spawn(").count(),
+            region.matches("self.get_or_spawn(session_id)").count(),
             1,
-            "the delivery must acquire the engine exactly once and shield THAT handle"
+            "the plain delivery arm must acquire the engine exactly once and shield THAT handle"
+        );
+        assert_eq!(
+            region
+                .matches("self.get_or_spawn_with_prefs(session_id, prefs)")
+                .count(),
+            1,
+            "the carried-snapshot delivery arm must acquire the engine exactly once (round-32 982 P2)"
         );
         let shield_at = delivery
             .find("apply_unattended_shield")

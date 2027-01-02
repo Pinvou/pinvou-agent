@@ -39,12 +39,22 @@ vm.runInContext(
   `this.alwaysThinkingSpecForModel = alwaysThinkingSpecForModel;\n` +
   `this.localReasoningTiers = localReasoningTiers;\n` +
   `this.reasoningEffortDisplayForTiers = reasoningEffortDisplayForTiers;\n` +
-  `this.catalogImageCapableForModel = catalogImageCapableForModel;\n`,
+  `this.reasoningProviderForModel = reasoningProviderForModel;\n` +
+  `this.catalogImageCapableForModel = catalogImageCapableForModel;\n` +
+  `this.deepseekOfficialSurface = deepseekOfficialSurface;\n` +
+  `this.isOfficialDeepseekBaseUrl = isOfficialDeepseekBaseUrl;\n` +
+  `this.stripChatCompletionsSuffixOnce = stripChatCompletionsSuffixOnce;\n` +
+  `this.stripChatCompletionsSuffixProbe = stripChatCompletionsSuffixProbe;\n` +
+  `this.normalizeEndpointUrl = normalizeEndpointUrl;\n` +
+  `this.normalizeOpenAiBaseUrl = normalizeOpenAiBaseUrl;\n` +
+  `this.isOfficialKimiRouteBaseUrl = isOfficialKimiRouteBaseUrl;\n` +
+  `this.identifiedCodingPlanRoute = identifiedCodingPlanRoute;\n` +
+  `this.ridesLocalReasoningRoute = ridesLocalReasoningRoute;\n`,
   ctx,
   { filename: srcPath },
 );
 
-const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers } = ctx;
+const { isPresetModel, catalogItemMatchesModel, MODEL_CATALOG, MODEL_PRESET_DEFS, groupModelsForSelector, localUserNamed, selectorMainLabel, selectorSubLabel, providerLabelForModel, findCloudProviderForModel, reasoningEffortTiersForModel, defaultReasoningEffortForModel, reasoningEffortForModelSwitch, normalizeStoredReasoningEffort, baseUrlUsesLoopback, baseUrlUsesLocalOrPrivate, localProbeTiersForKind, alwaysThinkingSpecForModel, localReasoningTiers, catalogImageCapableForModel, reasoningEffortDisplayForTiers, reasoningProviderForModel, ridesLocalReasoningRoute, identifiedCodingPlanRoute } = ctx;
 
 // i18n 测试替身:复刻实际字典里会用到的字段
 const t = {
@@ -431,6 +441,12 @@ test('2026-11-03 catalog refresh lands in their provider groups (preset recognit
   // slip through (the Rust arm is pinned Rust-side; 2026-11-05 review).
   assert.strictEqual(reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: 'https://api.moonshot.cn/v1' }), null, 'cleared vendor on the official moonshot route attaches the no-control contract');
   assert.strictEqual(normalizeStoredReasoningEffort({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/v1' }, 'off'), null, 'cleared vendor on the official Kimi Code route normalizes the stored effort away');
+  assert.strictEqual(normalizeStoredReasoningEffort({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.ai/coding/v1' }, 'off'), null, 'the overseas api.kimi.ai alias is an official Kimi Code route too');
+  assert.strictEqual(reasoningEffortTiersForModel(k31('k3.1-pro', 'https://api.kimi.ai/coding/v1')), null, 'Kimi Code K3.1 overseas alias: no tier control');
+  // Unicode Kelvin homoglyph must not fold onto the K3.1 vendor/model contract
+  // (Rust to_ascii_lowercase keeps it distinct).
+  assert.deepStrictEqual([...reasoningEffortTiersForModel(k31Relay('\u212Aimi'))], ['off', 'high'], 'Kelvin vendor homoglyph stays unrecognized');
+  assert.deepStrictEqual([...reasoningEffortTiersForModel({ preset: 'kimi', vendor: 'kimi', model: '\u212Aimi-k3.1-pro', base_url: 'https://api.moonshot.cn/v1' })], ['off', 'high'], 'Kelvin model homoglyph stays outside the K3.1 contract');
   // The exact-K3 ladder itself is untouched.
   assert.deepStrictEqual([...reasoningEffortTiersForModel(k31('kimi-k3', 'https://api.moonshot.cn/v1'))], ['low', 'high', 'max']);
   // MiniMax: the GA rename carries the retired Preview spelling as a
@@ -903,18 +919,21 @@ test('reasoningEffortTiersForModel 按 provider 暴露有实际区别的档位',
   // 官方 deepseek base_url 推断：openai_compatible 且无 vendor，但 base_url 指向官方端点 → deepseek 档位
   const deepseekByUrl = { preset: 'openai_compatible', model: 'my-deepseek', base_url: 'https://api.deepseek.com/v1' };
   assert.deepStrictEqual(tiers(deepseekByUrl), ['off', 'low', 'high', 'max']);
-  // /beta is still the official endpoint (aligned with Rust
-  // is_official_deepseek_base_url, including the repeated-suffix
-  // stripping semantics: trim_end_matches strips consecutive /beta, /v1);
+  // /beta is its own official surface (round-11 finding 5) but still the
+  // Deepseek Chat provider — the union predicate (is_some over both
+  // surfaces) answers it and the tiers stay. The COMPOSED spellings
+  // (/v1/beta etc.) left the official family with the foundation alignment,
+  // so they no longer count (the former trim_end_matches fixpoint is
+  // rescinded).
+  const deepseekBeta = { preset: 'openai_compatible', model: 'my-deepseek', base_url: 'https://api.deepseek.com/beta' };
+  assert.deepStrictEqual(tiers(deepseekBeta), ['off', 'low', 'high', 'max']);
+  const deepseekComposedSuffix = { preset: 'openai_compatible', model: 'my-deepseek', base_url: 'https://api.deepseek.com/v1/beta/beta' };
+  assert.strictEqual(reasoningEffortTiersForModel(deepseekComposedSuffix), null, 'a /v1/beta composition left the official family with the foundation alignment — no deepseek tiers');
   // api.deepseeki.com
   // is an unofficial domain (never listed in the official documentation; the
   // community reports it does not resolve,
   // awesome-deepseek-agent#311) and is no longer treated as official → no
   // deepseek four tiers.
-  const deepseekBeta = { preset: 'openai_compatible', model: 'my-deepseek', base_url: 'https://api.deepseek.com/beta' };
-  assert.deepStrictEqual(tiers(deepseekBeta), ['off', 'low', 'high', 'max']);
-  const deepseekRepeatedSuffix = { preset: 'openai_compatible', model: 'my-deepseek', base_url: 'https://api.deepseek.com/v1/beta/beta' };
-  assert.deepStrictEqual(tiers(deepseekRepeatedSuffix), ['off', 'low', 'high', 'max'], 'repeated /beta suffixes must count as the official endpoint exactly like Rust trim_end_matches');
   const deepseeki = { preset: 'openai_compatible', model: 'my-deepseek', base_url: 'https://api.deepseeki.com' };
   assert.strictEqual(reasoningEffortTiersForModel(deepseeki), null, 'deepseeki.com is an unofficial domain and must not fall back to the deepseek tiers');
   // volcengine：底座把 low/medium 归一为 high，仅 off/high/max 有区别
@@ -977,10 +996,9 @@ test('OpenAI 档位路由：Responses wire 家族切 openai_responses 表，Chat
 test('reasoningEffortTiersForModel：精确路由语义对齐底座 is_exact_https_route', () => {
   const tiers = model => [...reasoningEffortTiersForModel(model) || []];
   const mkZai = baseUrl => ({ preset: 'glm', vendor: 'glm', model: 'glm-5.2', base_url: baseUrl });
-  // 一个尾斜杠无意义（底座 strip_suffix('/')），仍为精确端点
+  // Trailing slashes are all insignificant (foundation trim_end_matches('/')); still the exact route.
   assert.deepStrictEqual(tiers(mkZai('https://api.z.ai/api/paas/v4/')), ['off', 'high', 'max']);
-  // 两个尾斜杠：底座只删一个，path 变成 api/paas/v4/，与官方 path 不等 → fail-closed
-  assert.strictEqual(reasoningEffortTiersForModel(mkZai('https://api.z.ai/api/paas/v4//')), null);
+  assert.deepStrictEqual(tiers(mkZai('https://api.z.ai/api/paas/v4//')), ['off', 'high', 'max']);
   // path 大小写敏感：API/paas/v4 是相邻路由，不是官方端点
   assert.strictEqual(reasoningEffortTiersForModel(mkZai('https://api.z.ai/API/paas/v4')), null);
   // host/scheme 大小写不敏感
@@ -1763,5 +1781,755 @@ test('OpenAI Responses wire 谓词的前缀集跨语言一致（bridge.rs ↔ mo
   assert.deepStrictEqual(jsPrefixes, rustPrefixes);
 });
 
+// Round-11 finding 5 receipt: isOfficialDeepseekBaseUrl (the twin
+// reasoningProviderForModel consumes) must fold the same spellings the
+// backend predicate folds — the foundation's canonical tables, no :443
+// strip, no /beta+/v1 fixpoint — or the GUI reasoning-tier surface splits
+// from backend dispatch (an openai_compatible record would show deepseek
+// tiers while dispatch falls to the preset arm, or the reverse).
+test('reasoningProviderForModel folds official deepseek spellings like the backend', () => {
+  for (const url of [
+    'https://api.deepseek.com',
+    // /beta is its own official surface but still the Deepseek Chat
+    // provider (bridge provider() pins deepseek on the whole family): the
+    // union predicate answers it. Dropping the beta half from the union
+    // goes red here.
+    'https://api.deepseek.com/beta',
+    'https://api.deepseek.com/beta/',
+    'https://api.deepseek.com/V1',
+    'https://api.deepseek.com/BETA',
+    'https://api.deepseek.com/v1/chat/completions',
+    // Round-10 (982 P2-6): the strip loop must re-trim the whitespace each
+    // strip EXPOSES (the Rust per-iteration trim(), whitespace first then
+    // the slashes) — the interior NEL/space sits between the /v1 base and
+    // the suffix, so only a per-iteration whitespace re-trim folds these
+    // (the entry trim cannot reach it). The loop used to re-trim slashes
+    // only and answered null — the tier surface fell to the preset arm
+    // while dispatch rode the official wire.
+    'https://api.deepseek.com/v1\n/chat/completions',
+    'https://api.deepseek.com/v1 \t/chat/completions',
+  ]) {
+    assert.equal(
+      reasoningProviderForModel({ base_url: url, preset: 'openai_compatible' }),
+      'deepseek',
+      `${url} must expose deepseek reasoning tiers (backend dispatch agrees)`,
+    );
+  }
+  // RESCINDED cells (round-11 finding 5): the former option-B :443 strip
+  // and /beta+/v1 fixpoint folded these spellings while the foundation
+  // never treated them as official — the aligned layers answer false, and
+  // the route falls to the record's preset arm (here: an unstamped
+  // openai_compatible record gets no tiers). Restoring the fixpoint loop
+  // or the :443 strip goes red on this loop.
+  for (const url of [
+    'https://api.deepseek.com:443',
+    'https://api.deepseek.com:443/beta',
+    'https://api.deepseek.com:443/v1/chat/completions',
+    'https://api.deepseek.com/beta/v1',
+    'https://api.deepseek.com/v1/beta',
+    'https://api.deepseek.com:443/beta/v1/chat/completions',
+    'https://api.deepseek.com/v1//beta',
+    'https://api.deepseek.com:443//beta/v1',
+    'https://api.deepseek.com/beta///v1',
+  ]) {
+    assert.equal(
+      reasoningProviderForModel({ base_url: url, preset: 'openai_compatible' }),
+      null,
+      `${url} left the official family with the foundation alignment (route falls to the preset arm)`,
+    );
+  }
+  assert.equal(
+    reasoningProviderForModel({ base_url: 'https://api.deepseek.com:8443', preset: 'openai_compatible' }),
+    null,
+    'a non-default port stays off the official arm in both layers',
+  );
+  // REVIEW round-7: the twin's fold is ASCII-only (Rust to_ascii_lowercase) —
+  // a U+212A KELVIN homoglyph host must not expose deepseek tiers (Unicode
+  // toLowerCase used to fold it onto the official arm while the backend
+  // kept the host distinct).
+  assert.equal(
+    reasoningProviderForModel({ base_url: 'https://api.deepsee\u212A.com/v1', preset: 'openai_compatible' }),
+    null,
+    'a U+212A homoglyph host stays off the official arm — the fold is ASCII-only',
+  );
+  // REVIEW round-8 (review MAJOR follow-up): the VENDOR fold is ASCII-only
+  // too — Unicode toLowerCase folded a `gro<K-212A>` stamp onto the grok
+  // vendor and exposed the xai tier table while the backend kept the vendor
+  // unrecognized and rode the preset fallback. The real vendor answers xai
+  // (positive control), the homoglyph answers nothing.
+  assert.equal(
+    reasoningProviderForModel({ base_url: 'https://api.x.ai/v1', vendor: 'grok', model: 'grok-4.7', preset: 'openai_compatible' }),
+    'xai',
+    'the real grok vendor still exposes the xai tiers (positive control)',
+  );
+  assert.equal(
+    reasoningProviderForModel({ base_url: 'https://api.x.ai/v1', vendor: 'gro\u212A', model: 'grok-4.7', preset: 'openai_compatible' }),
+    null,
+    'a U+212A homoglyph vendor stays unrecognized — the vendor fold is ASCII-only',
+  );
+});
+
+// Round-38 review (finding 6b): the arm order mirrors the ENGINE composite —
+// engine_route_provider = uses_responses_wire() FIRST, provider() second
+// (bridge.rs) — so the openai_responses preset gate and the GPT×Responses
+// remap run BEFORE the vendor fold, and `local_vllm` is a preset arm AFTER
+// the vendor fold (bridge.rs provider() resolves the vendor before ANY
+// preset arm). The former order ran local_vllm first and the Responses
+// gates last.
+test('reasoningProviderForModel mirrors the engine composite arm order (round-38 finding 6b)', () => {
+  // ⑤ local_vllm is a preset arm: a stale vendor stamp routes by VENDOR
+  // first, exactly like bridge.rs provider(). Reverting the reorder (the
+  // early `local_vllm` return) answers 'vllm' here and goes red.
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'local_vllm', vendor: 'kimi', model: 'llama3' }),
+    'moonshot',
+    'a recognized vendor stamp routes before the local_vllm preset arm (provider() order)',
+  );
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'local_vllm', vendor: '', model: 'qwen36_35b_256k' }),
+    'vllm',
+    'positive control: no vendor stamp reaches the local_vllm preset arm',
+  );
+  // ① the openai_responses preset gate precedes the vendor fold (the same
+  // ① savedModelEffectiveRoute books the identity with). Reverting answers
+  // 'anthropic' here and goes red.
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'openai_responses', vendor: 'claude', model: 'my-aggregator-model' }),
+    'openai_responses',
+    'the openai_responses preset gate runs before the vendor fold (uses_responses_wire first)',
+  );
+  // ② the GPT×Responses remap (is_openai_route = the literal openai preset
+  // or openai vendor stamp) also runs before the vendor fold.
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'openai', vendor: 'claude', model: 'gpt-6.1-sol' }),
+    'openai_responses',
+    'the GPT×Responses remap runs before the vendor fold (engine_route_provider order)',
+  );
+  // Vendor before openai_responses is PRESERVED where Rust puts it: an
+  // unrecognized vendor on the Responses preset still rides the preset gate
+  // (the vendor fold falls through), and the deepseek base still suppresses
+  // the Responses remap.
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'openai_responses', vendor: 'mystery-relay', model: 'my-aggregator-model' }),
+    'openai_responses',
+    'an unrecognized vendor falls through to the preset gate (vendor→preset fallback)',
+  );
+  assert.strictEqual(
+    reasoningProviderForModel({ base_url: 'https://api.deepseek.com', preset: 'openai_responses', vendor: 'kimi', model: 'kimi-k3' }),
+    'deepseek',
+    'the official deepseek base pins the provider and suppresses the Responses remap (responses_wire_suppressed)',
+  );
+});
+
+// Round-38 review (finding 6c): the mirror-path identity trims use the exact
+// Rust str::trim set — U+0085 (NEL) strips like Rust, U+FEFF (BOM) does NOT
+// (JS .trim() was the reverse on both cells).
+test('the catalog mirror trims identity strings with the Rust str::trim set (round-38 finding 6c)', () => {
+  // NEL edges: str::trim strips them, so the official deepseek predicate
+  // must answer true — JS .trim() used to keep the NEL and answer null.
+  assert.strictEqual(
+    reasoningProviderForModel({ base_url: '\u0085https://api.deepseek.com\u0085', preset: 'openai_compatible' }),
+    'deepseek',
+    'a NEL-padded official deepseek URL folds like Rust str::trim',
+  );
+  // BOM edges: str::trim does NOT strip U+FEFF, so the URL keeps its BOM and
+  // the predicate answers false in BOTH layers — JS .trim() used to strip
+  // the BOM and over-fold onto the official arm.
+  assert.strictEqual(
+    reasoningProviderForModel({ base_url: '\uFEFFhttps://api.deepseek.com', preset: 'openai_compatible' }),
+    null,
+    'a BOM-prefixed URL stays off the official arm like Rust (str::trim keeps U+FEFF)',
+  );
+});
+
+// Round-11 finding 10 (backend + FE aligned): the K3.1 no-control
+// attachment consumes the APP-side vendor-own gate
+// (prefs/mod.rs is_official_kimi_route_base_url), which since the backend
+// alignment uses the foundation is_exact_https_route comparison exactly —
+// scheme+authority ASCII case-insensitive, PATH case-sensitive, all
+// trailing slashes insignificant — the same semantics as the
+// foundation-family twins. A mixed-case path is the neighboring relay
+// route on BOTH sides, so neither layer attaches the contract there.
+test('the K3.1 attachment arm keeps path case like is_official_kimi_route_base_url except the managed rewrite (round-11 finding 10, corrected round-32)', () => {
+  const tiers = (model) => [...(reasoningEffortTiersForModel(model) || [])];
+  // Round-32 982 P2 correction, verified against the real normalize_record:
+  // the K3.1 drop ALSO attaches through identify_coding_plan_endpoint, which
+  // folds ASCII case over the whole stripped URL and rewrites vendor/base_url
+  // BEFORE the path-sensitive gate runs. The mixed-case MANAGED Kimi Code
+  // spellings therefore land where the backend CLEARS the stored effort —
+  // the FE must attach (null) there or it offers a ladder the save silently
+  // drops (the round-32 draft repro). The moonshot.cn hosts are NOT in the
+  // managed table: their mixed-case path stays the neighboring route on both
+  // sides and keeps the generic ladder.
+  for (const url of ['https://Api.Kimi.AI/CODING/V1/', 'https://api.kimi.com/coding/V1']) {
+    assert.strictEqual(
+      reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
+      null,
+      `the managed Kimi Code spelling ${url} canonicalizes onto the contract on both sides`,
+    );
+  }
+  for (const url of ['https://api.moonshot.cn/V1/']) {
+    assert.deepStrictEqual(
+      tiers({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
+      ['off', 'high'],
+      `the mixed-case path spelling of ${url} is a neighboring route on both sides — no contract attach`,
+    );
+  }
+  // Mixed-case AUTHORITY (or scheme) still folds: the path is exact and
+  // trailing slashes are insignificant, so the backend attaches (drops
+  // the stored effort, omits the wire control) and the FE must expose no
+  // control either (null).
+  for (const url of ['https://API.KIMI.COM/coding/v1/', 'https://api.moonshot.ai/v1/']) {
+    assert.strictEqual(
+      reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
+      null,
+      `the official spelling of ${url} (authority case + trailing slash) attaches the contract on both sides`,
+    );
+  }
+  // A non-canonical path is NOT the official endpoint on either side: the
+  // generic moonshot ladder stays (positive direction control).
+  assert.deepStrictEqual(
+    tiers({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: 'https://Api.Kimi.AI/coding/OTHER' }),
+    ['off', 'high'],
+    'a non-canonical path does not attach the K3.1 contract on either side',
+  );
+  // The per-host/model K3 tiered ladder judges the EFFECTIVE saved route
+  // too (round-32 982 P2): the mixed-case managed URL canonicalizes onto the
+  // exact Kimi Code route before the engine resolves its ladder, so the FE
+  // must ride the tiered ladder there — the generic ladder would let the UI
+  // persist an off the engine's tiered shaper rewrites.
+  assert.deepStrictEqual(
+    tiers({ preset: 'openai_compatible', vendor: 'kimi', model: 'k3', base_url: 'https://api.kimi.com/CODING/v1' }),
+    ['low', 'high', 'max'],
+    'the mixed-case managed URL canonicalizes onto the exact Kimi Code route for the K3 ladder too',
+  );
+  assert.deepStrictEqual(
+    tiers({ preset: 'openai_compatible', vendor: 'kimi', model: 'k3', base_url: 'https://api.kimi.com/coding/v1/' }),
+    ['low', 'high', 'max'],
+    'the K3 tiered ladder still fires on the canonical spelling with trailing slashes',
+  );
+});
+
+// Round-10 (982 P2-5): the bare official moonshot hosts dial the SAME
+// documented endpoint as their `/v1` spelling (the transport appends `/v1`
+// to a version-less base), and the backend gate's bare arms
+// (is_bare_https_authority in is_official_kimi_route_base_url) attach the
+// K3.1 contract there — dropping the stored `off`. The FE tier twins must
+// attach exactly where the backend drops: a bare-host record exposes NO
+// effort control (null), while every fail-closed neighbor (:443, /v2,
+// HTTP) keeps the generic ladder — the FE must never hide a control the
+// engine keeps in passthrough.
+test('the bare moonshot hosts attach the K3.1 contract like the Rust bare arms (round-10 982 P2-5)', () => {
+  const tiers = (model) => [...(reasoningEffortTiersForModel(model) || [])];
+  // Bare hosts (plain, trailing slashes, authority case, whitespace edge)
+  // attach the K3.1 no-control contract on an unstamped record.
+  for (const url of [
+    'https://api.moonshot.ai',
+    'https://api.moonshot.cn/',
+    'https://api.moonshot.ai///',
+    'HTTPS://API.MOONSHOT.CN',
+    '  https://api.moonshot.cn  ',
+  ]) {
+    assert.strictEqual(
+      reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
+      null,
+      `the bare-host spelling ${JSON.stringify(url)} attaches the K3.1 no-control contract on both sides`,
+    );
+  }
+  // Fail-closed controls: the bare comparison has no port strip and no
+  // path — these neighbors keep the generic ladder in BOTH layers.
+  for (const url of ['https://api.moonshot.ai:443', 'https://api.moonshot.ai/v2', 'http://api.moonshot.ai']) {
+    assert.deepStrictEqual(
+      tiers({ preset: 'kimi', vendor: '', model: 'kimi-k3.1-pro', base_url: url }),
+      ['off', 'high'],
+      `the neighbor spelling ${url} stays outside the bare family on both sides`,
+    );
+  }
+  // The per-host/model K3 tiered ladder consumes the same foundation
+  // platform route (is_exact_moonshot_platform_route, bare arms included):
+  // a bare-host kimi-k3 record rides the tiered low/high/max ladder, not
+  // the generic one — exposing generic here would mis-shape the stored
+  // value the engine's tiered shaper expects.
+  assert.deepStrictEqual(
+    tiers({ preset: 'openai_compatible', vendor: 'kimi', model: 'kimi-k3', base_url: 'https://api.moonshot.ai' }),
+    ['low', 'high', 'max'],
+    'a bare-host kimi-k3 record rides the K3 tiered ladder (foundation platform route, bare arms included)',
+  );
+  assert.deepStrictEqual(
+    tiers({ preset: 'openai_compatible', vendor: 'kimi', model: 'kimi-k3', base_url: 'https://api.moonshot.ai:443' }),
+    ['off', 'high'],
+    'the K3 tiered ladder stays fail-closed on the :443 spelling',
+  );
+  // The Kimi Code hosts keep NO bare arm (the foundation grants none
+  // there): the bare Kimi Code host stays generic.
+  assert.deepStrictEqual(
+    tiers({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com' }),
+    ['off', 'high'],
+    'the bare Kimi Code host stays fail-closed (no bare arm in either layer)',
+  );
+});
+
+test('isOfficialKimiRouteBaseUrl matches the 6-arm official gate and fail-closed neighbors (behavioral pin)', () => {
+  // Pure behavioral parity fixture — deliberately NO prefs/mod.rs source-text
+  // scraping, so delegating the Rust predicate to `codewhale_config` (#1031 or
+  // #982/#1031 conflict resolution) cannot break this test.
+  const officialSixArms = [
+    'https://api.moonshot.ai/v1',
+    'https://api.moonshot.cn/v1',
+    'https://api.moonshot.ai',
+    'https://api.moonshot.cn',
+    'https://api.kimi.com/coding/v1',
+    'https://api.kimi.ai/coding/v1',
+  ];
+  assert.strictEqual(new Set(officialSixArms).size, 6);
+  for (const url of officialSixArms) {
+    assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl(url), true, `${url} is an official Kimi/Moonshot route`);
+    assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl(`${url}/`), true, `trailing slash stays insignificant: ${url}/`);
+  }
+  // Scheme+authority ASCII case-insensitive, path case-sensitive.
+  assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl('HTTPS://API.MOONSHOT.AI/V1'), false, 'path V1 stays fail-closed');
+  assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl('HTTPS://API.MOONSHOT.AI/v1'), true, 'host/scheme case folds');
+  assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl('https://api.Kimi.com/coding/v1'), false, 'Kelvin U+212A host homoglyph must not fold onto api.kimi.com');
+  assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl('https://api.kimi.com/coding/v1'), true, 'ASCII api.kimi.com positive control');
+
+  const failClosedNeighbors = [
+    // Explicit :443 ports (authority includes port, bare helper never strips it)
+    'https://api.moonshot.ai:443', 'https://api.moonshot.ai:443/v1',
+    'https://api.moonshot.cn:443', 'https://api.moonshot.cn:443/v1',
+    'https://api.kimi.com:443/coding/v1', 'https://api.kimi.ai:443/coding/v1',
+    // HTTP downgrades
+    'http://api.moonshot.ai/v1', 'http://api.moonshot.ai',
+    'http://api.moonshot.cn/v1', 'http://api.moonshot.cn',
+    'http://api.kimi.com/coding/v1', 'http://api.kimi.ai/coding/v1',
+    // Path case / wrong version paths
+    'https://api.moonshot.ai/V1', 'https://api.moonshot.cn/V1',
+    'https://api.moonshot.ai/v2', 'https://api.moonshot.cn/v2',
+    'https://api.kimi.com/coding/V1', 'https://api.kimi.ai/coding/V1',
+    'https://api.kimi.com/CODING/v1', 'https://api.kimi.ai/CODING/v1',
+    'https://api.kimi.com/v1', 'https://api.kimi.ai/v1',
+    // Bare Kimi Code hosts have NO bare arm in the gate
+    'https://api.kimi.com', 'https://api.kimi.ai',
+    // Lookalike subdomains / suffix hosts / relay paths
+    'https://sub.api.moonshot.ai/v1', 'https://api.moonshot.ai.evil.com/v1',
+    'https://api.moonshot.ai.proxy.example/v1', 'https://sub.api.kimi.ai/coding/v1',
+    'https://api.kimi.ai.evil.com/coding/v1', 'https://evil.com/api.kimi.ai/coding/v1',
+    'https://relay.example/api.kimi.ai/coding/v1',
+    // Query / fragment tails
+    'https://api.moonshot.ai/v1?x=1', 'https://api.moonshot.ai?x=1',
+    'https://api.moonshot.cn/v1#frag', 'https://api.moonshot.ai#frag',
+    'https://api.kimi.com/coding/v1?x=1', 'https://api.kimi.ai/coding/v1#frag',
+  ];
+  for (const url of failClosedNeighbors) {
+    assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl(url), false, `${url} must stay outside the official Kimi gate`);
+  }
+});
+
+test('exposed whitespace before trailing slash folds identically across catalog and picker folds (round-12 finding 9)', () => {
+  // Load the picker logic twin in its own bare vm context (both files keep
+  // their import-free vm contract) to assert catalog + picker agreement on
+  // exact canonical key and draftEffectiveRoute.
+  const pickerPath = path.join(__dirname, '..', 'src', 'features', 'settings', 'endpoint-model-picker-logic.js');
+  const pickerCode = fs.readFileSync(pickerPath, 'utf8')
+    .replace(/\bexport\s+\{[^}]+\};?/g, '').replace(/\bexport\s+/g, '');
+  const pickerCtx = {};
+  vm.createContext(pickerCtx);
+  vm.runInContext(
+    `${pickerCode}\nthis.normalizeBaseUrlKey = normalizeBaseUrlKey; this.draftEffectiveRoute = draftEffectiveRoute; this.isOfficialOpenaiBaseUrl = isOfficialOpenaiBaseUrl;\n`,
+    pickerCtx,
+  );
+
+  const tails = [' /', '\u00A0/', '\u0085/'];
+  for (const tail of tails) {
+    const openaiUrl = `https://api.openai.com${tail}`;
+    assert.strictEqual(pickerCtx.isOfficialOpenaiBaseUrl(openaiUrl), true);
+    assert.strictEqual(pickerCtx.normalizeBaseUrlKey(openaiUrl), 'https://api.openai.com');
+    assert.strictEqual(pickerCtx.draftEffectiveRoute('', 'openai', 'gpt-6.1-sol', openaiUrl, ''), 'openai_responses');
+    assert.strictEqual(ctx.normalizeOpenAiBaseUrl(openaiUrl), 'https://api.openai.com');
+    assert.strictEqual(ctx.normalizeEndpointUrl(openaiUrl), 'https://api.openai.com');
+
+    const dsUrl = `https://api.deepseek.com${tail}`;
+    assert.strictEqual(ctx.deepseekOfficialSurface(dsUrl), 'non-beta');
+    assert.strictEqual(ctx.isOfficialDeepseekBaseUrl(dsUrl), true);
+    assert.strictEqual(pickerCtx.normalizeBaseUrlKey(dsUrl), 'https://api.deepseek.com');
+    assert.strictEqual(pickerCtx.draftEffectiveRoute('', 'deepseek', 'deepseek-flash', dsUrl, ''), '');
+
+    const dsBetaUrl = `https://api.deepseek.com/beta${tail}`;
+    assert.strictEqual(ctx.deepseekOfficialSurface(dsBetaUrl), 'beta');
+    assert.strictEqual(pickerCtx.normalizeBaseUrlKey(dsBetaUrl), 'https://api.deepseek.com/beta');
+    assert.strictEqual(pickerCtx.draftEffectiveRoute('', 'deepseek', 'deepseek-flash', dsBetaUrl, ''), '');
+
+    const customUrl = `https://gateway.example.com/custom${tail}`;
+    assert.strictEqual(ctx.normalizeEndpointUrl(customUrl), 'https://gateway.example.com/custom');
+    assert.strictEqual(ctx.normalizeOpenAiBaseUrl(customUrl), 'https://gateway.example.com/custom');
+    assert.strictEqual(pickerCtx.normalizeBaseUrlKey(customUrl), 'https://gateway.example.com/custom');
+    assert.strictEqual(pickerCtx.draftEffectiveRoute('', 'openai_compatible', 'custom-model', customUrl, ''), '');
+  }
+});
+
+// Round-11 review: MiniMax bare official hosts ride the same first-party M3
+// route as /v1, and the tier UI mirrors the foundation/engine arms; the M3
+// alias set matches canonical_minimax_model_id.
+test('MiniMax bare hosts and M3 aliases expose the M3 tiers (round-11 review)', () => {
+  for (const url of ['https://api.minimax.io', 'https://api.minimaxi.com', 'https://api.minimax.io/v1']) {
+    assert.deepEqual(
+      [...(reasoningEffortTiersForModel({ preset: 'minimax', vendor: 'minimax', model: 'MiniMax-M3', base_url: url }) || [])],
+      ['off', 'high'],
+      `bare/v1 host ${url} exposes the M3 tiers`,
+    );
+    assert.deepEqual(
+      [...(reasoningEffortTiersForModel({ preset: 'minimax', vendor: 'minimax', model: 'minimax-m-3', base_url: url }) || [])],
+      ['off', 'high'],
+      `canonical M3 alias works on ${url}`,
+    );
+  }
+  for (const url of ['https://api.minimax.io:443', 'http://api.minimax.io', 'https://api.minimax.io/v2']) {
+    assert.strictEqual(
+      reasoningEffortTiersForModel({ preset: 'minimax', vendor: 'minimax', model: 'MiniMax-M3', base_url: url }),
+      null,
+      `neighbor ${url} stays fail-closed`,
+    );
+  }
+});
+
+// Round-11 review: explicit endpoint_mode wins before the Responses gates,
+// matching bridge::uses_responses_wire/provider.
+test('explicit endpoint_mode chat suppresses the openai_responses tier table (round-11 review)', () => {
+  const tiers = (model) => reasoningEffortTiersForModel(model);
+  assert.deepEqual(
+    [...(tiers({ preset: 'openai_responses', vendor: 'claude', model: 'claude-sonnet-5', base_url: 'https://relay.example/v1', endpoint_mode: 'chat' }) || [])],
+    [...(tiers({ preset: 'openai', vendor: 'claude', model: 'claude-sonnet-5', base_url: 'https://relay.example/v1' }) || [])],
+    'explicit chat mode must match the vendor Anthropic table, not Responses',
+  );
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'openai_responses', vendor: 'claude', model: 'x', base_url: 'https://relay.example/v1', endpoint_mode: 'chat' }),
+    'anthropic',
+    'explicit chat mode falls through to vendor resolution',
+  );
+  assert.strictEqual(
+    reasoningProviderForModel({ preset: 'openai_responses', vendor: '', model: 'x', base_url: 'https://relay.example/v1' }),
+    'openai_responses',
+    'no explicit mode keeps the Responses group',
+  );
+});
+
+test('suffix strip Once and Probe reach the 1-pass tail fixpoint and are idempotent', () => {
+  const once = ctx.stripChatCompletionsSuffixOnce;
+  const probe = ctx.stripChatCompletionsSuffixProbe;
+  const battery = [
+    'https://api.deepseek.com / /',
+    'https://api.deepseek.com /chat/completions /chat/completions',
+    'https://api.deepseek.com/chat/completions / /chat/completions///',
+    'https://api.deepseek.com/v1\u00A0/\u0085/',
+    'https://relay.example/v1 /',
+    ' /',
+    '',
+    'https://relay.example/v1/chat/completions\u{FEFF}/chat/completions',
+    'https://relay.example/v1/chat/completions\u{85}/chat/completions',
+  ];
+  for (const input of battery) {
+    const out = once(input);
+    assert.strictEqual(once(out), out, `Once idempotent on ${JSON.stringify(input)}`);
+    assert.strictEqual(probe(input), out, `Probe equals Once on ${JSON.stringify(input)}`);
+    assert.strictEqual(probe(out), out, `Probe idempotent on ${JSON.stringify(input)}`);
+  }
+  assert.strictEqual(once('https://api.deepseek.com / /'), 'https://api.deepseek.com');
+  assert.strictEqual(once('https://api.deepseek.com /chat/completions /chat/completions'), 'https://api.deepseek.com');
+  assert.strictEqual(ctx.deepseekOfficialSurface('https://api.deepseek.com / /'), 'non-beta');
+  assert.strictEqual(ctx.deepseekOfficialSurface('https://api.deepseek.com /chat/completions /chat/completions'), 'non-beta');
+  assert.strictEqual(ctx.deepseekOfficialSurface('https://api.deepseek.com/beta / /'), 'beta');
+});
+
+test('K3.1 effort-drop tiers match Rust is_moonshot_k31_route across presets, suffix URLs and fail-closed neighbors', () => {
+  const tiersOf = model => [...(reasoningEffortTiersForModel(model) || [])];
+  const nullCases = [
+    { preset: 'deepseek', vendor: 'deepseek', model: 'kimi-k3.1-pro', base_url: 'https://api.moonshot.ai/v1' },
+    { preset: 'deepseek', vendor: 'deepseek', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/v1' },
+    { preset: 'openai_compatible', vendor: '', model: 'kimi-k3.1-pro-highspeed', base_url: 'https://api.moonshot.cn' },
+    { preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.moonshot.ai/chat/completions' },
+    { preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.ai/coding/v1/chat/completions' },
+    { preset: 'deepseek', vendor: 'moonshot', model: 'k3.1-pro[1m]', base_url: 'https://relay.example/v1' },
+  ];
+  for (const model of nullCases) {
+    assert.strictEqual(reasoningEffortTiersForModel(model), null, `Rust drops stored effort for ${JSON.stringify(model)}: ${model.base_url}`);
+  }
+
+  // Negative controls: ports, HTTP downgrades, path case and wrong paths stay
+  // outside the official gate on the normalized URL and keep the preset ladder.
+  const deepseekGeneric = tiersOf({ preset: 'deepseek', vendor: 'deepseek', model: 'deepseek-flash', base_url: 'https://relay.example/v1' });
+  assert.deepStrictEqual(deepseekGeneric, ['off', 'low', 'high', 'max']);
+  for (const baseUrl of [
+    'https://api.moonshot.ai:443/v1',
+    'https://api.moonshot.ai:443',
+    'http://api.moonshot.ai/v1',
+    'https://api.moonshot.ai/V1',
+    'https://api.moonshot.ai/v1?x=1',
+    'https://api.moonshot.ai:443/chat/completions',
+    'http://api.moonshot.ai/v1/chat/completions',
+    'https://api.moonshot.ai/V1/chat/completions',
+  ]) {
+    assert.deepStrictEqual(
+      tiersOf({ preset: 'deepseek', vendor: 'deepseek', model: 'kimi-k3.1-pro', base_url: baseUrl }),
+      deepseekGeneric,
+      `fail-closed neighbor ${baseUrl} must keep the original deepseek ladder`,
+    );
+  }
+  // Round-32 982 P2: the mixed-case spellings of the MANAGED Kimi Code route
+  // canonicalize onto the contract (identify_coding_plan_endpoint folds case
+  // before the gate) and expose no ladder; the bare host, the port neighbor,
+  // and the http downgrade stay outside the managed table and keep the
+  // generic moonshot ladder.
+  for (const baseUrl of ['https://api.kimi.com/coding/V1', 'https://api.kimi.com/coding/V1/chat/completions']) {
+    assert.strictEqual(
+      reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: baseUrl }),
+      null,
+      `the managed spelling ${baseUrl} canonicalizes onto the K3.1 contract on both sides`,
+    );
+  }
+  for (const baseUrl of [
+    'https://api.kimi.com',
+    'https://api.kimi.com:443/coding/v1',
+    'http://api.moonshot.ai/v1/chat/completions',
+  ]) {
+    assert.deepStrictEqual(
+      tiersOf({ preset: 'kimi', vendor: '', model: 'k3.1-pro', base_url: baseUrl }),
+      ['off', 'high'],
+      `fail-closed neighbor ${baseUrl} must keep the generic moonshot ladder`,
+    );
+  }
+
+  // K3 ladder and K3.1 gates agree on the pre-stripped `/chat/completions` URL.
+  assert.deepStrictEqual(
+    tiersOf({ preset: 'kimi', vendor: 'kimi', model: 'kimi-k3', base_url: 'https://api.moonshot.ai/v1/chat/completions' }),
+    ['low', 'high', 'max'],
+  );
+  // isOfficialKimiRouteBaseUrl itself stays a raw predicate (no hidden suffix strip).
+  assert.strictEqual(ctx.isOfficialKimiRouteBaseUrl('https://api.moonshot.ai/v1/chat/completions'), false);
+});
+
+test('form tier probes on JS-trimmed values match doSave persistence for BOM/FEFF drafts', () => {
+  const tiersOf = model => [...(reasoningEffortTiersForModel(model) || [])];
+  const bomModel = '\uFEFFkimi-k3.1-pro';
+  assert.strictEqual(
+    reasoningEffortTiersForModel({ preset: 'kimi', vendor: '', model: bomModel.trim(), base_url: 'https://api.moonshot.ai/v1' }),
+    null,
+    'model.trim() strips U+FEFF so the saved model lands on the K3.1 no-control contract',
+  );
+  assert.deepStrictEqual(
+    tiersOf({ preset: 'kimi', vendor: '', model: bomModel, base_url: 'https://api.moonshot.ai/v1' }),
+    ['off', 'high'],
+    'untrimmed FEFF model would offer the generic ladder — which is why the form must pass model.trim()',
+  );
+  const bomUrl = '\uFEFFhttps://api.moonshot.ai/v1';
+  assert.deepStrictEqual(
+    tiersOf({ preset: 'kimi', vendor: 'kimi', model: 'kimi-k3', base_url: bomUrl.trim() }),
+    ['low', 'high', 'max'],
+    'baseUrl.trim() strips U+FEFF so K3 attaches the K3 ladder',
+  );
+  assert.deepStrictEqual(
+    tiersOf({ preset: 'kimi', vendor: 'kimi', model: 'kimi-k3', base_url: bomUrl }),
+    ['off', 'high'],
+    'untrimmed FEFF URL misses the K3 route — confirming the form must pass baseUrl.trim()',
+  );
+});
+
+// ── Round-32 982 P2: effort controls must resolve the EFFECTIVE saved route ──
+
+test('local_vllm record stamped vendor kimi rides the moonshot route (picker route gate)', () => {
+  // The repro record: a local vLLM deployment whose vendor stamp says kimi.
+  const vendored = { preset: 'local_vllm', model: 'llama3', vendor: 'kimi', base_url: 'http://127.0.0.1:8000/v1' };
+  assert.strictEqual(ridesLocalReasoningRoute(vendored), false,
+    'a recognized vendor stamp redirects the route away from the local preset (vendor-first dispatch)');
+  assert.deepStrictEqual([...(reasoningEffortTiersForModel(vendored) || [])], ['off', 'high'],
+    'the static resolution rides the moonshot route tiers');
+  assert.strictEqual(normalizeStoredReasoningEffort(vendored, 'low'), 'high',
+    'the stored low is out-of-tier for the moonshot route and reopens normalized to its default');
+  assert.strictEqual(defaultReasoningEffortForModel(vendored), 'high',
+    'the route default is high, not the local low');
+
+  // The vendor-less twin keeps the local route end to end.
+  const plain = { preset: 'local_vllm', model: 'llama3', vendor: '', base_url: 'http://127.0.0.1:8000/v1' };
+  assert.strictEqual(ridesLocalReasoningRoute(plain), true,
+    'an unstamped local_vllm record rides the vllm route');
+  assert.deepStrictEqual([...(reasoningEffortTiersForModel(plain) || [])], ['off', 'low', 'medium', 'high']);
+  assert.strictEqual(normalizeStoredReasoningEffort(plain, 'low'), 'low',
+    'the local route keeps a stored low valid across the round trip');
+  // An unknown vendor stamp falls back to the preset (same dispatch rule).
+  const customVendor = { preset: 'local_vllm', model: 'llama3', vendor: 'my-relay', base_url: 'http://127.0.0.1:8000/v1' };
+  assert.strictEqual(ridesLocalReasoningRoute(customVendor), true,
+    'an unrecognized vendor keeps the preset fallback (Rust provider() vendor->preset)');
+});
+
+test('custom DeepSeek k3.1-pro draft on the managed Kimi Code route offers no effort ladder', () => {
+  // The draft BEFORE any save: preset deepseek, vendor empty, the hand-pasted
+  // managed URL with a capitalized path that misses the path-case-sensitive
+  // exact-route arm. The backend identifies it case-insensitively, stamps
+  // vendor=kimi + the canonical URL, and clears the stored effort — so the
+  // draft must not offer tiers the save would silently drop.
+  const draft = { preset: 'deepseek', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/V1' };
+  const identified = identifiedCodingPlanRoute('https://api.kimi.com/coding/V1');
+  assert.strictEqual(identified && identified.vendor, 'kimi');
+  assert.strictEqual(identified && identified.baseUrl, 'https://api.kimi.com/coding/v1',
+    'the managed-route identification folds case over the whole stripped URL and returns the canonical rewrite');
+  assert.strictEqual(reasoningEffortTiersForModel(draft), null,
+    'the draft must attach the K3.1 no-control contract via the effective saved route');
+  assert.strictEqual(normalizeStoredReasoningEffort(draft, 'low'), null,
+    'no stored tier survives: the field is omitted, matching the backend normalization');
+  assert.strictEqual(defaultReasoningEffortForModel(draft), null,
+    'no machine-written default either');
+  assert.strictEqual(reasoningEffortTiersForModel({ preset: 'deepseek', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/v1/chat/completions' }), null,
+    'the chat-completions-suffixed spelling of the managed route attaches too (same identification)');
+  assert.strictEqual(reasoningEffortTiersForModel({ preset: 'deepseek', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.ai/coding/V1' }), null,
+    'the overseas alias arm identifies the same way');
+
+  // The round trip after the backend normalization: the saved record (vendor
+  // kimi, canonical URL) attaches the contract on both sides.
+  const saved = { preset: 'deepseek', vendor: 'kimi', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/v1' };
+  assert.strictEqual(reasoningEffortTiersForModel(saved), null,
+    'the normalized record keeps the no-control contract across the round trip');
+
+  // No over-attach: a relay that is NOT a managed Kimi Code route keeps the
+  // existing contract (effort offered and kept in passthrough).
+  assert.deepStrictEqual(
+    [...(reasoningEffortTiersForModel({ preset: 'deepseek', vendor: '', model: 'k3.1-pro', base_url: 'https://relay.example.com/v1' }) || [])],
+    ['off', 'low', 'high', 'max'],
+    'an unstamped relay keeps the deepseek ladder (the engine keeps a stored effort in passthrough)',
+  );
+  assert.deepStrictEqual(
+    [...(reasoningEffortTiersForModel({ preset: 'deepseek', vendor: '', model: 'k3.1-pro', base_url: 'https://api.kimi.com/coding/V2' }) || [])],
+    ['off', 'low', 'high', 'max'],
+    'a path neighbor that is not in the identification table is not the managed route');
+});
+
+// ── Round-38 982 P2: the form must not WRITE the route display default on
+// a rename-only save ──
+// The vendored record above DISPLAYS High on purpose (both pickers agree),
+// but its editable state initialized from that display default and doSave
+// wrote High even when the user only renamed the model — while the runtime
+// (assistant/platform/bridge.rs request_reasoning_effort) forwards the
+// stored Low verbatim on this vendor-redirected route, so the rename
+// silently changed real request behavior. The form state must start from
+// the STORED value and keep it until the user changes the effort or the
+// route; the picker highlight already derives separately
+// (reasoningEffortDisplayForTiers via useModelReasoningTierState).
+const settingsViewSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'features', 'settings', 'SettingsView.jsx'), 'utf8');
+
+const VENDORED_RECORD = {
+  __new: false,
+  id: 'm-local',
+  preset: 'local_vllm',
+  model: 'llama3',
+  vendor: 'kimi',
+  base_url: 'http://127.0.0.1:8000/v1',
+  reasoning_effort: 'low',
+};
+
+// Extract the shipped reasoning-effort state initializer and run it against
+// the real model-catalog resolution.
+function runFormEffortInitializer(initial) {
+  const marker = 'const [reasoningEffort, setReasoningEffort] = useState(';
+  const start = settingsViewSource.indexOf(marker);
+  assert.ok(start > 0, 'the form reasoning-effort state initializer must stay extractable');
+  const valueStart = start + marker.length;
+  const valueEnd = settingsViewSource.indexOf(');', valueStart);
+  assert.ok(valueEnd > valueStart, 'the initializer expression must terminate');
+  const initSrc = settingsViewSource.slice(valueStart, valueEnd);
+  const initFn = new Function('normalizeStoredReasoningEffort', 'initial', `return (${initSrc});`);
+  return initFn(normalizeStoredReasoningEffort, initial);
+}
+
+// Extract the shipped doSave payload construction verbatim. `await onSave(`
+// is flattened so the sync harness can run the fragment; the stub onSave
+// captures the payload.
+function runDoSavePayloadFragment(env) {
+  const startMarker = 'const outcome = await onSave({';
+  const endMarker = '}, { editIntent: !initial.__new });';
+  const start = settingsViewSource.indexOf(startMarker);
+  const end = settingsViewSource.indexOf(endMarker, start);
+  assert.ok(start > 0 && end > start, 'the doSave payload fragment must stay extractable');
+  const fragment = settingsViewSource.slice(start, end + endMarker.length).replace('await onSave(', 'onSave(');
+  const noop = () => {};
+  const passThrough = new Set(['Object', 'Array', 'Number', 'String', 'Boolean', 'Symbol', 'Math', 'JSON', 'Promise', 'Set', 'Map', 'undefined', 'NaN', 'Infinity']);
+  const saved = [];
+  const scope = new Proxy({ ...env, onSave: (payload) => { saved.push(payload); return payload; } }, {
+    has: (_target, key) => key !== '__scope' && !passThrough.has(key),
+    get: (target, key) => (key === Symbol.unscopables ? undefined : (key in target ? target[key] : noop)),
+    set: (target, key, value) => { target[key] = value; return true; },
+  });
+  const outcome = new Function('__scope', `with (__scope) {\n${fragment}\nreturn outcome;\n}`)(scope);
+  assert.equal(outcome, saved[0], 'the stub onSave must receive the constructed payload');
+  return saved[0];
+}
+
+function baseSaveScope(formEffort) {
+  return {
+    id: VENDORED_RECORD.id,
+    saveName: 'my llama box',
+    preset: 'local_vllm',
+    alias: null,
+    showAliasField: false,
+    contextTokens: NaN,
+    outputTokens: NaN,
+    reasoningEffortTiers: ['off', 'high'],
+    reasoningEffort: formEffort,
+    model: 'llama3',
+    baseUrl: 'http://127.0.0.1:8000/v1',
+    nextApiKey: '',
+    nextKeyAction: 'keep_existing',
+    providerKind: 'official_api',
+    vendor: 'kimi',
+    endpointMode: '',
+    noAuth: false,
+    isLocalPreset: true,
+    isCodingPlan: false,
+    imageCapability: '',
+    visionModelId: null,
+    initial: VENDORED_RECORD,
+  };
+}
+
+test('rename-only save keeps the stored effort: form state starts raw, the payload carries it (round-38 982 P2)', () => {
+  const formEffort = runFormEffortInitializer(VENDORED_RECORD);
+  assert.strictEqual(formEffort, 'low',
+    'the editable effort state must initialize from the STORED value, not the route display default (the CLI can persist Low here and the runtime forwards it verbatim)');
+  // The picker display stays the round-32 contract: High (both pickers
+  // agree) even while the state preserves the out-of-tier stored Low.
+  assert.strictEqual(reasoningEffortDisplayForTiers(formEffort, ['off', 'high']), 'high',
+    'the display contract is unchanged: the out-of-tier stored value highlights the route default');
+  const payload = runDoSavePayloadFragment(baseSaveScope(formEffort));
+  assert.strictEqual(payload.reasoning_effort, 'low',
+    'a name-only rename must not write the route display default over the stored effort');
+  assert.strictEqual(payload.name, 'my llama box');
+  assert.strictEqual(payload.model, 'llama3');
+});
+
+test('new records keep the route default and explicit picks still reach the payload (controls)', () => {
+  // A NEW record has no stored value: the route default initializes, exactly
+  // like before (the local-form contract prefills the default tier).
+  const freshRecord = { ...VENDORED_RECORD, __new: true, reasoning_effort: undefined };
+  assert.strictEqual(runFormEffortInitializer(freshRecord), 'high',
+    'a new record keeps the route default prefill');
+  const freshPlainLocal = { preset: 'local_vllm', model: 'llama3', vendor: '', base_url: 'http://127.0.0.1:8000/v1', __new: true, reasoning_effort: undefined };
+  assert.strictEqual(runFormEffortInitializer(freshPlainLocal), 'low',
+    'a new un-stamped local record keeps the vllm lowest-thinking default prefill');
+  // An existing record with no stored value initializes unset (null), so a
+  // save does not invent a value the user never chose.
+  assert.strictEqual(runFormEffortInitializer({ ...VENDORED_RECORD, reasoning_effort: undefined }), null,
+    'an existing record without a stored effort stays unset');
+
+  // An explicit tier pick still lands in the payload verbatim.
+  const picked = runDoSavePayloadFragment(baseSaveScope('high'));
+  assert.strictEqual(picked.reasoning_effort, 'high',
+    'an explicit tier pick is written exactly as picked');
+  const pickedOff = runDoSavePayloadFragment(baseSaveScope('off'));
+  assert.strictEqual(pickedOff.reasoning_effort, 'off',
+    'an explicit off pick survives the payload construction');
+  // Models without tiers keep writing null (#209).
+  const noTiers = runDoSavePayloadFragment({ ...baseSaveScope('high'), reasoningEffortTiers: [] });
+  assert.strictEqual(noTiers.reasoning_effort, null,
+    'a tierless model persists null regardless of the state value');
+});
+
+// The summary prints AFTER the last test (review round-5: it used to run
+// before the final pin, undercounting the total).
 console.log(`\nmodel_catalog_grouping: ${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

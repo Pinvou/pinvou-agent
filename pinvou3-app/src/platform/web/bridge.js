@@ -5608,8 +5608,14 @@ function readModelsReadGeneration() { return pinvouSharedweb().readModelsReadGen
 // the web save chain reloads models + effective config, so the batch refresh
 // runs exactly those two loaders once for the whole confirmed add-all batch.
 async function reloadSavedModels() {
-  await loadModels();
+  // The list read's outcome rides back to the caller (review P2): loadModels
+  // resolves — never rejects — a degraded read as { failed: true } after
+  // clearing the displayed list, so a batch save that only watched for
+  // rejections reported ordinary success while the refreshed rows were
+  // missing from view.
+  const listOutcome = await loadModels();
   await loadEffectiveModelConfig();
+  return listOutcome;
 }
 async function revealModelApiKey(id) { return pinvouSharedweb().revealModelApiKey(id); }
  async function deleteModel(id) {
