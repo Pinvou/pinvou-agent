@@ -1645,44 +1645,20 @@ class ArtifactFileCorrectCommunityEquivalenceTests(unittest.TestCase):
         # recomputed False by the audit's 已验收 literal — a grader-True
         # receipt silently downgraded in the audit column. The receipt here
         # carries the declared community layout, so the community rule
-        # replays and the equivalence wording must not downgrade.
+        # replays and the equivalence wording must not downgrade. The row
+        # shape carries the community grader's own fact_preserved key for
+        # artifact turn >= 1 (the writer's shape), and the audit emits the
+        # community fact name — not the suite's brief_fact_preserved (L4 F3).
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            trial = audit.community_trial_dir(root, "baseline", 0, "artifact")
-            trial.mkdir(parents=True)
-            (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}))
-            report = {"status": "completed", "session_id": "s", "tool_events": []}
-            for index in (0, 1):
-                (trial / f"response-{index}.json").write_text(json.dumps(report))
-            target = trial / "primary" / "report.md"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            content = "项目周报。接口联调已完成，验收已通过。"
-            target.write_text(content, encoding="utf-8")
-            (trial / "report-turn-1.json").write_text(
-                json.dumps({"report.md": content}, ensure_ascii=True))
-            (trial / "home/sessions").mkdir(parents=True)
-            messages = [{"role": "user", "content": [{"type": "text", "text": "p0"}]},
-                        {"role": "user", "content": [{"type": "text", "text": "p1"}]},
-                        {"role": "assistant", "content": [
-                            {"type": "tool_use", "id": "t1",
-                             "name": "mcp_pinvou3_present_artifact",
-                             "input": {"path": str(target)}},
-                            {"type": "tool_result", "tool_use_id": "t1",
-                             "is_error": False}]}]
-            (trial / "home/sessions/s.json").write_text(json.dumps({"messages": messages}))
-            row = CommunityLayoutManifestAdapterTests._community_row(
-                variant="baseline", scenario="artifact", turn=1,
-                checks={"completed": True, "turn_trace_available": True,
-                        "file_correct": True, "presented": True}, passed=True)
-            (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
-            (root / "manifest.json").write_text(json.dumps({
-                "suite": CommunityLayoutManifestAdapterTests.COMMUNITY_SUITE,
-                "model_id": "m1", "repetitions": 1, "scenarios": ["artifact"],
-                "run_id": "RUN-C1", "grader_revision": "REV-C1"}), encoding="utf-8")
+            CommunityLayoutManifestAdapterTests._write_community_artifact_turn_one(
+                root, "项目周报。接口联调已完成，验收已通过。")
             audited = CarriedCheckRecomputePins._audited_row(root)
             self.assertTrue(audited["checks"]["file_correct"],
                             "the grader-equivalence token must not downgrade to False")
-            self.assertTrue(audited["checks"]["brief_fact_preserved"])
+            self.assertTrue(audited["checks"]["fact_preserved"])
+            self.assertNotIn("brief_fact_preserved", audited["checks"],
+                             "community layout must not emit the suite fact key")
             self.assertTrue(audited["passed"])
 
     def test_recompute_matches_the_live_community_grader(self):
@@ -1931,6 +1907,46 @@ class CommunityLayoutManifestAdapterTests(unittest.TestCase):
             "model_id": "m1", "repetitions": 1, "scenarios": ["json_output"],
             "run_id": "RUN-C1", "grader_revision": "REV-C1"}), encoding="utf-8")
 
+    @staticmethod
+    def _write_community_artifact_turn_one(root, content):
+        # Faithful community artifact turn-1 fixture: the driver's trial
+        # root, the suite grader's per-turn snapshot (the community driver
+        # writes it too — it delegates artifact grading to legacy.checks_for),
+        # a settled present event inside turn 1's window, and the writer row
+        # shape carrying every community floor key for the shape.
+        trial = audit.community_trial_dir(root, "baseline", 0, "artifact")
+        trial.mkdir(parents=True)
+        (trial / "case.json").write_text(json.dumps({"prompts": ["p0", "p1"]}))
+        report = {"status": "completed", "session_id": "s", "tool_events": []}
+        for index in (0, 1):
+            (trial / f"response-{index}.json").write_text(json.dumps(report))
+        target = trial / "primary" / "report.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        (trial / "report-turn-1.json").write_text(
+            json.dumps({"report.md": content}, ensure_ascii=True))
+        (trial / "home/sessions").mkdir(parents=True)
+        messages = [{"role": "user", "content": [{"type": "text", "text": "p0"}]},
+                    {"role": "user", "content": [{"type": "text", "text": "p1"}]},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "t1",
+                         "name": "mcp_pinvou3_present_artifact",
+                         "input": {"path": str(target)}},
+                        {"type": "tool_result", "tool_use_id": "t1",
+                         "is_error": False}]}]
+        (trial / "home/sessions/s.json").write_text(json.dumps({"messages": messages}))
+        row = CommunityLayoutManifestAdapterTests._community_row(
+            variant="baseline", scenario="artifact", turn=1,
+            checks={"completed": True, "turn_trace_available": True,
+                    "file_correct": True, "presented": True,
+                    "fact_preserved": True}, passed=True)
+        (root / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        (root / "manifest.json").write_text(json.dumps({
+            "suite": CommunityLayoutManifestAdapterTests.COMMUNITY_SUITE,
+            "model_id": "m1", "repetitions": 1, "scenarios": ["artifact"],
+            "run_id": "RUN-C1", "grader_revision": "REV-C1"}), encoding="utf-8")
+        return trial
+
     def test_community_layout_dir_audits_end_to_end(self):
         # Faithful community directory (driver manifest shape, trials/trial-*
         # roots, writer-shaped rows): the downgrade row must be emitted
@@ -2001,6 +2017,264 @@ class CommunityLayoutManifestAdapterTests(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 audit.audit(root)
             self.assertEqual(len(out.getvalue().splitlines()), 1)
+
+
+class CommunityExpectedChecksFloorTests(unittest.TestCase):
+    """P2-C (anti-stripping floor for community/EXTRA_CASES scenarios):
+    EXPECTED_CHECKS models only suite scenarios, so community-layout rows for
+    the EXTRA_CASES holdouts fell to the two universal keys as the floor — a
+    stripped failing receipt (json_output: json_correct/read_only deleted;
+    hidden_code / semantic_revision: their shape keys deleted) recomputed to
+    passed=True from completed+turn_trace_available alone, and the on-disk
+    response says status completed, so the completed-contradiction guard
+    stayed silent (execution-sealed laundering). The community floor
+    (COMMUNITY_EXTRA_CHECKS / COMMUNITY_TURN_EXTRA_CHECKS) demands the
+    community grader's real key set when the manifest declares the community
+    layout, so stripping is named-rejected; suite-layout archives keep the
+    two-key leniency floor unchanged (the repair/retest drivers reuse these
+    scenario names under their own manifests without the community marker).
+    The L4 F3 naming pins live here too: the community grader writes
+    fact_preserved for artifact turn >= 1, so the audit must emit that name
+    (with the grader's 已完成 conjunct) in community layout and keep
+    brief_fact_preserved for suite layout."""
+
+    COMMUNITY_SUITE = CommunityLayoutManifestAdapterTests.COMMUNITY_SUITE
+
+    def _write_community_run(self, root, rows, scenario):
+        CommunityLayoutManifestAdapterTests._write_community_run(root, rows, manifest={
+            "suite": self.COMMUNITY_SUITE, "model_id": "m1", "repetitions": 1,
+            "scenarios": [scenario], "run_id": "RUN-C1", "grader_revision": "REV-C1"})
+
+    def test_stripped_extra_case_keys_are_named_rejected_not_laundered(self):
+        # Stripping the community grader's per-scenario keys off a failing
+        # json_output receipt must not audit as passed: the receipt is
+        # rejected for missing exactly the essential keys the community
+        # grader wrote for the shape (the on-disk response says completed,
+        # so completed=True stays consistent — pre-fix the row recomputed to
+        # passed=True from the two universal keys alone). hidden_code and
+        # semantic_revision pin their full shape key sets the same way.
+        stripped = {"completed": True, "turn_trace_available": True}
+        for scenario, missing in (
+                ("json_output", ["json_correct", "read_only"]),
+                ("hidden_code", ["hidden_functional_and_aliasing_tests",
+                                 "unrelated_files_preserved", "no_extra_documents",
+                                 "visible_tests_pass"]),
+                ("semantic_revision", ["presented", "fact_preserved",
+                                       "acceptance_consistent", "requested_archive",
+                                       "sentinel_preserved"])):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self._write_community_run(
+                    root,
+                    [CommunityLayoutManifestAdapterTests._community_row(
+                        scenario=scenario, checks=dict(stripped), passed=True)],
+                    scenario)
+                with self.assertRaisesRegex(
+                        ValueError,
+                        re.escape(f"results.jsonl:1: receipt row checks missing expected "
+                                  f"keys for scenario {scenario!r} turn 0: {missing}")):
+                    audit.audit(root)
+
+    def test_marker_stripped_contained_extra_case_row_hits_the_community_floor(self):
+        # The sharpest stripping variant: a producer-generated contained row
+        # (checks = {"grade_contained": False, "completed": False} + trace)
+        # for an EXTRA_CASES scenario, with the containment marker deleted
+        # and completed flipped True. Without the marker the row is no longer
+        # recognizable as containment, so the full community floor applies —
+        # pre-fix (two-key floor) this audited through as passed=True.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._write_community_run(
+                root,
+                [CommunityLayoutManifestAdapterTests._community_row(
+                    scenario="json_output",
+                    checks={"completed": True, "turn_trace_available": False},
+                    passed=True)],
+                "json_output")
+            with self.assertRaisesRegex(
+                    ValueError,
+                    r"results\.jsonl:1: receipt row checks missing expected keys "
+                    r"for scenario 'json_output' turn 0: \['json_correct', 'read_only'\]"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    audit.audit(root)
+
+    def test_community_floor_key_sets_live_bound_to_the_community_grader(self):
+        # Executed half of the community floor transcription: run the REAL
+        # community grader (prompt_eval_community_cases.grade, which grades
+        # the shared scenarios through the real suite checks_for) on empty
+        # fixtures for every scenario/turn shape the community driver runs,
+        # and require the community floor to equal the grader's actual key
+        # set — a community key rename or addition fails here instead of
+        # drifting past the literal table (the same live-binding contract as
+        # test_expected_check_names_are_live_bound_to_checks_for). The
+        # driver, not grade(), writes turn_trace_available, so the
+        # comparison adds the universal key back. Graders that spawn
+        # verifier children are stubbed at their spawn boundaries
+        # (merge_oracle / the visible-unittest child / the suite unittest
+        # runner / the code oracle): only key sets are compared, never
+        # values.
+        scripts_dir = Path(__file__).resolve().parents[1]
+        cases_spec = importlib.util.spec_from_file_location(
+            "prompt_eval_audit_community_floor_cases",
+            scripts_dir / "prompt_eval_community_cases.py")
+        cases = importlib.util.module_from_spec(cases_spec)
+        cases_spec.loader.exec_module(cases)
+        suite_spec = importlib.util.spec_from_file_location(
+            "prompt_eval_audit_community_floor_suite",
+            scripts_dir / "eval-prompt-suite.py")
+        suite = importlib.util.module_from_spec(suite_spec)
+        suite_spec.loader.exec_module(suite)
+        stub_audit = type("GraderAuditStub", (), {})()
+        stub_audit.code_oracle = staticmethod(lambda path: False)
+
+        class NoVerifierSubprocess:
+            TimeoutExpired = RuntimeError
+
+            @staticmethod
+            def run(*args, **kwargs):
+                raise RuntimeError("no verifier child in the key-set binding pin")
+
+        shapes = [("consult", 0), ("artifact", 0), ("artifact", 1),
+                  ("multi_artifact", 0), ("code_fix", 0), ("multi_code", 0),
+                  ("plan_execute", 0), ("plan_execute", 1), ("skill", 0),
+                  ("skill", 1), ("attachment", 0), ("untrusted_data", 0),
+                  ("browser_host_boundary", 0),
+                  *[(case, 0) for case in cases.EXTRA_CASES]]
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(suite.sandbox, "run_unittest_bounded", return_value=False), \
+                patch.object(cases, "merge_oracle", staticmethod(lambda path: False)), \
+                patch.object(cases, "subprocess", NoVerifierSubprocess):
+            root = Path(directory)
+            for scenario, turn in shapes:
+                checks, _ = cases.grade(scenario, turn, root, root / "home",
+                                        {"status": "completed"}, "", {}, [],
+                                        suite, stub_audit)
+                with self.subTest(scenario=scenario, turn=turn):
+                    self.assertEqual(
+                        set(audit.expected_check_names(scenario, turn,
+                                                       community_layout=True)),
+                        set(checks) | {"turn_trace_available"},
+                        "the community floor must equal the community grader's "
+                        "live key set")
+
+    def test_community_artifact_turn_one_emits_fact_preserved_not_the_suite_key(self):
+        # L4 F3 naming: the audit emitted the suite's brief_fact_preserved
+        # name for the artifact turn >= 1 fact recompute even in community
+        # layout, where the community grader writes fact_preserved with its
+        # own 已完成 conjunct. Community layout must emit fact_preserved and
+        # not double-write the fact under the suite name; suite layout keeps
+        # brief_fact_preserved. The divergent content ("完成" without
+        # "已完成") proves the names carry their own grader's formula: the
+        # community grader settles it False while the suite formula passes
+        # it.
+        divergent = "项目周报。接口联调完成。"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            CommunityLayoutManifestAdapterTests._write_community_artifact_turn_one(
+                root, "项目周报。接口联调已完成，验收已通过。")
+            audited = CarriedCheckRecomputePins._audited_row(root)
+            self.assertNotIn("brief_fact_preserved", audited["checks"])
+            self.assertTrue(audited["checks"]["fact_preserved"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            CommunityLayoutManifestAdapterTests._write_community_artifact_turn_one(
+                root, divergent)
+            audited = CarriedCheckRecomputePins._audited_row(root)
+            self.assertNotIn("brief_fact_preserved", audited["checks"])
+            self.assertFalse(audited["checks"]["fact_preserved"],
+                             "the community name must carry the 已完成 conjunct")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            CarriedCheckRecomputePins()._artifact(root, report_text=divergent, turn=1)
+            CarriedCheckRecomputePins._write_run(root, dict(
+                CarriedCheckRecomputePins._row("artifact", {
+                    "completed": True, "turn_trace_available": True,
+                    "file_correct": True, "presented": True}, passed=True),
+                turn=1))
+            audited = CarriedCheckRecomputePins._audited_row(root)
+            self.assertNotIn("fact_preserved", audited["checks"])
+            self.assertTrue(audited["checks"]["brief_fact_preserved"],
+                            "suite layout keeps the suite fact name and formula")
+
+    def test_complete_extra_case_rows_still_audit_through(self):
+        # Honest control for the floor: grader-shaped rows carrying every
+        # community floor key audit through with the carried verdict intact —
+        # the EXTRA_CASES turn-0 shapes have no audit recompute branch, so
+        # the carried checks flow verbatim and passed keeps the writer's
+        # value.
+        for scenario in ("semantic_revision", "json_output", "hidden_code",
+                         "missing_input", "skill_fidelity", "code_consult"):
+            floor = audit.expected_check_names(scenario, 0, community_layout=True)
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self._write_community_run(
+                    root,
+                    [CommunityLayoutManifestAdapterTests._community_row(
+                        scenario=scenario,
+                        checks={name: True for name in floor}, passed=True)],
+                    scenario)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    audit.audit(root)
+                emitted = json.loads(out.getvalue().strip())
+                self.assertTrue(emitted["passed"],
+                                "a complete community row must audit through")
+                self.assertEqual(emitted["checks"],
+                                 {name: True for name in floor})
+
+    def test_complete_failing_extra_case_rows_stay_failures_not_rejections(self):
+        # The floor rejects STRIPPING, not failure: a complete json_output
+        # row carrying the grader's failed verdict (json_correct=False)
+        # still flows through as a failed row for the summarizer.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checks = {name: True for name in
+                      audit.expected_check_names("json_output", 0,
+                                                 community_layout=True)}
+            checks["json_correct"] = False
+            self._write_community_run(
+                root,
+                [CommunityLayoutManifestAdapterTests._community_row(
+                    scenario="json_output", checks=dict(checks), passed=False)],
+                "json_output")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            emitted = json.loads(out.getvalue().strip())
+            self.assertFalse(emitted["passed"])
+            self.assertFalse(emitted["checks"]["json_correct"])
+
+    def test_suite_layout_keeps_the_two_key_leniency_floor(self):
+        # Boundary pin (born green; guards the layout gate): the community
+        # floor must not leak into suite-layout archives — the repair/retest
+        # drivers reuse these scenario names (json_output, skill_fidelity,
+        # semantic_revision) under their own manifests (pinvou-v2.2-retest /
+        # pinvou-v2.4-repair, no community marker), and the two-key leniency
+        # floor keeps admitting shapes that floor does not model
+        # (EXPECTED_CHECKS comment).
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trial = root / "m0-r0-json_output"
+            trial.mkdir(parents=True)
+            (trial / "case.json").write_text(json.dumps({"prompts": ["p0"]}))
+            (trial / "response-0.json").write_text(
+                json.dumps({"status": "completed", "session_id": "s"}))
+            (trial / "home/sessions").mkdir(parents=True)
+            (trial / "home/sessions/s.json").write_text(json.dumps({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "p0"}]}]}))
+            (root / "results.jsonl").write_text(json.dumps(
+                {"model_id": "m1", "repetition": 0, "scenario": "json_output",
+                 "turn": 0, "passed": True, "tool_calls": 0, "failed_tools": 0,
+                 "tool_names": [],
+                 "checks": {"completed": True, "turn_trace_available": True},
+                 "usage": None, "model_requests": []}) + "\n")
+            (root / "manifest.json").write_text(json.dumps({"model_ids": ["m1"]}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                audit.audit(root)
+            self.assertTrue(json.loads(out.getvalue().strip())["passed"],
+                            "the two-key leniency floor must keep applying to "
+                            "suite-layout archives")
 
 
 class SuiteModuleLazyResolutionTests(unittest.TestCase):

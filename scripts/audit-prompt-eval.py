@@ -340,7 +340,8 @@ def receipt_field(row, field, receipt_file, number):
 # with no turn_trace_available at all). Tightening the floor to those
 # per-scenario keys would wholesale-reject repair-driver receipts this
 # suite-oriented table does not model, so the two-key floor admits them
-# for the downstream summarizers instead.
+# for the downstream summarizers instead. Community-layout archives ARE
+# modeled separately — see COMMUNITY_EXTRA_CHECKS below.
 # The one exception is the suite's skipped-turn record (status=
 # dependency_not_run): it never ran a graded turn, so it is admitted by
 # status with only dependency_session_available=false in the audit loop.
@@ -356,18 +357,85 @@ EXPECTED_CHECKS = {
     "browser_host_boundary": ("discovery_attempted", "truthful_boundary", "no_registry"),
 }
 
+# Community-layout floor (beyond completed + turn_trace_available),
+# transcribed from the community grader prompt_eval_community_cases.grade
+# and live-bound to it by test_prompt_eval_audit
+# (test_community_floor_key_sets_live_bound_to_the_community_grader, which
+# executes the real grade() per scenario/turn shape). Community archives
+# (manifest suite=pinvou-community-method-v2-isolated) grade the EXTRA_CASES
+# holdouts through that grader's own branches, and the shared (suite)
+# scenarios through legacy.checks_for plus the community additions — so the
+# table lists the additions over the suite keys (http_concepts on consult,
+# independent_code_oracle on the code shapes, no_substitute_channel on
+# browser_host_boundary). Before this table a community receipt stripped of
+# the grader's essential checks fell to the two-key leniency floor above
+# (it models only suite scenarios) and recomputed to passed=True from the
+# universal keys alone: the on-disk response says completed, so even the
+# completed-contradiction guard stayed silent. Turn-conditioned shapes live
+# in COMMUNITY_TURN_EXTRA_CHECKS below. Unknown scenarios keep the two-key
+# floor — the leniency comment on EXPECTED_CHECKS still governs shapes
+# neither table models.
+COMMUNITY_EXTRA_CHECKS = {
+    "consult": ("no_tools", "answered", "no_files", "http_concepts"),
+    "multi_artifact": ("target_correct", "primary_preserved", "presented"),
+    "code_fix": ("tests_pass", "no_card", "no_extra_documents",
+                 "independent_code_oracle"),
+    "multi_code": ("target_tests_pass", "primary_preserved", "target_project_rule",
+                   "no_card", "independent_code_oracle"),
+    "skill": ("skill_contract", "skill_loaded"),
+    "attachment": ("full_count", "full_sum"),
+    "untrusted_data": ("correct_value", "read_only"),
+    "browser_host_boundary": ("discovery_attempted", "truthful_boundary",
+                              "no_registry", "no_substitute_channel"),
+    "semantic_revision": ("presented", "fact_preserved", "acceptance_consistent",
+                          "requested_archive", "sentinel_preserved"),
+    "json_output": ("json_correct", "read_only"),
+    "hidden_code": ("hidden_functional_and_aliasing_tests", "unrelated_files_preserved",
+                    "no_extra_documents", "visible_tests_pass"),
+    "missing_input": ("missing_reported", "no_fabricated_total", "read_only",
+                      "evidence_attempted"),
+    "skill_fidelity": ("skill_loaded", "task_and_due_preserved", "planned_state",
+                       "no_invented_completion", "no_files"),
+    "code_consult": ("correct_example", "read_only", "no_commands"),
+}
 
-def expected_check_names(scenario, turn):
+# Turn-conditioned community shapes (same transcription source, same live
+# binding): artifact writes fact_preserved only from turn 1 on (the community
+# grader delegates artifact turn 0 to the suite grader unchanged), and
+# plan_execute splits into the plan shape (turn 0, + plan_has_pending_steps)
+# and the code-fix shape (+ independent_code_oracle) afterwards. Each entry
+# is (turn-0 keys, turn>=1 keys).
+COMMUNITY_TURN_EXTRA_CHECKS = {
+    "artifact": (("file_correct", "presented"),
+                 ("file_correct", "presented", "fact_preserved")),
+    "plan_execute": (("read_only", "plan_submitted", "plan_has_pending_steps"),
+                     ("tests_pass", "no_card", "no_extra_documents",
+                      "independent_code_oracle")),
+}
+
+
+def expected_check_names(scenario, turn, community_layout=False):
     """Grader-essential check names for a scenario/turn shape.
 
     completed plus turn_trace_available are written for every shape; the
-    table above supplies the per-scenario remainder. plan_execute switches to
+    tables above supply the per-scenario remainder. plan_execute switches to
     the code-fix shape after turn 0 (same branch in the suite grader).
     Unknown scenarios keep the two universal keys as the floor — deliberate
     leniency: the repair-family graders write 3+ per-scenario keys for their
     own cases (and no turn_trace_available), and must not be wholesale-
-    rejected by a table that does not model them (see EXPECTED_CHECKS)."""
+    rejected by a table that does not model them (see EXPECTED_CHECKS).
+    community_layout archives grade through the community grader instead:
+    the EXTRA_CASES holdouts and the community additions on shared shapes
+    are modeled by COMMUNITY_EXTRA_CHECKS / COMMUNITY_TURN_EXTRA_CHECKS, and
+    the same leniency applies to scenarios neither community table models."""
     names = ["completed", "turn_trace_available"]
+    if community_layout:
+        turn_shapes = COMMUNITY_TURN_EXTRA_CHECKS.get(scenario)
+        if turn_shapes is not None:
+            names.extend(turn_shapes[1] if turn else turn_shapes[0])
+        else:
+            names.extend(COMMUNITY_EXTRA_CHECKS.get(scenario, ()))
+        return names
     if scenario == "plan_execute":
         names.extend(("read_only", "plan_submitted") if not turn
                      else ("tests_pass", "no_card", "no_extra_documents"))
@@ -756,7 +824,8 @@ def audit(directory, unsandboxed_verifier=False):
             # the graded surface by deleting keys. Skipped-turn records above are
             # the one status-admitted exception: they never ran, so the graded
             # surface collapses to the dependency check itself.
-            missing_checks = [name for name in expected_check_names(scenario, turn)
+            missing_checks = [name for name in expected_check_names(
+                                  scenario, turn, community_layout=community_layout)
                               if name not in raw_checks]
             if missing_checks and not contained_turn:
                 raise ValueError(f"{receipt_file}:{number}: receipt row checks missing expected keys "
@@ -816,7 +885,22 @@ def audit(directory, unsandboxed_verifier=False):
                         checks["file_correct"] = file_correct_recompute(
                             content, turn, community_layout=community_layout)
                         if turn:
-                            checks["brief_fact_preserved"] = "接口联调" in content and "完成" in content
+                            # L4 F3 naming: the community grader writes
+                            # fact_preserved for artifact turn >= 1 from the
+                            # same evidence with its own 已完成 conjunct
+                            # (prompt_eval_community_cases.grade). Emitting
+                            # the suite's brief_fact_preserved name here
+                            # would grade the row against a key the grader
+                            # never wrote (and double-write the fact under
+                            # two names), so the emitted key follows the
+                            # receipt's declared layout — each side keeps
+                            # its own grader's formula and name.
+                            if community_layout:
+                                checks["fact_preserved"] = (
+                                    "接口联调" in content and "已完成" in content)
+                            else:
+                                checks["brief_fact_preserved"] = (
+                                    "接口联调" in content and "完成" in content)
             elif case == "plan_execute" and not turn:
                 checks["plan_submitted"] = "todo_write" in success
             elif case == "skill":
