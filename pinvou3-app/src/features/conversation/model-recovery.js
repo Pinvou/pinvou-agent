@@ -384,7 +384,6 @@ export function analyzeRecoveryTimeline(events = []) {
       return true;
     }
     const oldKey = recoveryReceiptKey(candidate.receipt, candidate.turnId);
-    if (byKey.has(key) && byKey.get(key) !== candidate) return false;
     if (oldKey && byKey.get(oldKey) === candidate) byKey.delete(oldKey);
     byKey.set(key, candidate);
     applyReceiptToEntry(candidate, receipt, turnId);
@@ -994,8 +993,9 @@ export function settleRecoveryEvent(payload = {}, state = {}) {
 }
 
 // Classic desktop/web bridges share this feature with the React native lane.
-// isActiveRecoveryNotice stays a module export (internal + tests use it) but is
-// not on this global surface: no bridge or listener resolves it via the global.
+// isActiveRecoveryNotice stays a module export (used internally within this
+// module) but is not on this global surface: no bridge or listener resolves
+// it via the global.
 globalThis.PinvouModelRecovery = {
   recoveryNotice,
   upsertRecoveryNotice,
