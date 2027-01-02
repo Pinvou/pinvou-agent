@@ -690,9 +690,7 @@ mod tests {
         // stay visible.
         let complete_with_warning = IngestResult {
             markdown: Some("## 工作表：Map\n".into()),
-            warning: Some(
-                "表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into(),
-            ),
+            warning: Some("表格解析失败，已回退 CSV；导出仅含首个工作表，不是文件完整内容".into()),
             annotation_omission_scope:
                 file_ingest::AnnotationOmissionScope::CompleteWithoutStoredValues,
             ..result.clone()
