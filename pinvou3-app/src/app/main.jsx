@@ -3522,6 +3522,16 @@ const App = () => {
             setSettingsToast(t.uiMainApp.searchSaveFailed);
             return;
           }
+          if (saved && saved.ok === false) {
+            setSettingsToast({
+              text: saved.error
+                ? `${t.uiMainApp.searchSaveFailed}: ${saved.error}`
+                : t.uiMainApp.searchSaveFailed,
+              duration: 8000,
+              multiline: true,
+            });
+            return;
+          }
           // The commit landed: consume exactly the edits this payload
           // carried (round-43 982 P2) and record the credential intents it
           // committed, so a later save never replays them (round-32 982 P2).
@@ -3540,6 +3550,16 @@ const App = () => {
           const saved = await bridge.settings.saveSearchSettings(search);
           if (saved === false) {
             setSettingsToast(t.uiMainApp.searchSaveFailed);
+            return false;
+          }
+          if (saved && saved.ok === false) {
+            setSettingsToast({
+              text: saved.error
+                ? `${t.uiMainApp.searchSaveFailed}: ${saved.error}`
+                : t.uiMainApp.searchSaveFailed,
+              duration: 8000,
+              multiline: true,
+            });
             return false;
           }
           // The commit landed: consume exactly the edits this payload

@@ -78,6 +78,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use wait_timeout::ChildExt;
 
+use crate::models::shared_restore_failure_message;
 use crate::support::{file_is_sha256, render, require_yes, resolve_secret, sandbox_home, success};
 use crate::{CliError, CliOutcome, OutputMode};
 use pinvou3_lib::features::marketplace::bundle::CLI_DISCONNECTED_DEGRADED_REASON;
@@ -99,6 +100,7 @@ use pinvou3_lib::platform::credential_store::{
 use pinvou3_lib::platform::paths::{
     assets_cli_dir, assets_staging_dir, bundles_root, pinvou3_home,
 };
+use pinvou3_lib::platform::prefs::{CredentialRestore, restore_credential_after_failed_commit};
 
 const USAGE: &str =
     "usage: pinvou connectors <status|ensure-cli|enable|disable|logout|apply-skills|connect|ima>";
@@ -4377,15 +4379,31 @@ fn ima_connect(
     let store = SystemCredentialStore::new();
     let client_ref = CredentialReference::for_ima_secret("client_id");
     let api_ref = CredentialReference::for_ima_secret("api_key");
-    let previous_client_id = store.get(&client_ref).map_err(credential_error)?;
-    let previous_api_key = store.get(&api_ref).map_err(credential_error)?;
+    // Round-6 review: the rollback restores what was committed BEFORE this
+    // connect, so both captures read the BACKEND (`get_authoritative`), never
+    // the plain `get` — the process VALUE_CACHE can hold a value a peer has
+    // since replaced, and restoring that stale capture would silently revert
+    // a committed rotation. Mirrors `features/connectors/ima.rs`.
+    let previous_client_id = store
+        .get_authoritative(&client_ref)
+        .map_err(credential_error)?;
+    let previous_api_key = store
+        .get_authoritative(&api_ref)
+        .map_err(credential_error)?;
+    // Whether each of this connect's own writes actually landed: a reference
+    // this call never committed to holds nothing of ours, so the rollback
+    // must leave whatever is there alone.
+    let mut wrote_client_id = false;
+    let mut wrote_api_key = false;
     let result = (|| -> Result<(), CliError> {
         store
             .set(&client_ref, client_id.trim())
             .map_err(|error| credential_error(error.user_message()))?;
+        wrote_client_id = true;
         store
             .set(&api_ref, api_key.trim())
             .map_err(|error| credential_error(error.user_message()))?;
+        wrote_api_key = true;
         SkillMarketplaceManager::new()
             .install(IMA_SKILL_ID)
             .map_err(|error| CliError::failed(format!("ima skill install failed: {error}")))?;
@@ -4411,16 +4429,19 @@ fn ima_connect(
         // reporting connected. Each failure is collected, both are reported,
         // and the primary error still wins.
         let mut rollback_failures: Vec<String> = Vec::new();
-        for (reference, previous) in [
-            (&client_ref, previous_client_id),
-            (&api_ref, previous_api_key),
+        for (reference, previous, wrote, written) in [
+            (
+                &client_ref,
+                previous_client_id,
+                wrote_client_id,
+                client_id.trim(),
+            ),
+            (&api_ref, previous_api_key, wrote_api_key, api_key.trim()),
         ] {
-            let outcome = match previous {
-                Some(value) => store.set(reference, &value).err(),
-                None => store.delete(reference).err(),
-            };
-            if let Some(rollback_error) = outcome {
-                rollback_failures.push(rollback_error.user_message());
+            if let Err(rollback_error) =
+                rollback_ima_secret(&store, reference, previous, wrote, written)
+            {
+                rollback_failures.push(rollback_error);
             }
         }
         if !rollback_failures.is_empty() {
@@ -4433,6 +4454,40 @@ fn ima_connect(
     }
     let value = json!({ "ok": true, "id": "ima", "connected": true });
     Ok(success(render(output, "ima connected".to_owned(), &value)))
+}
+
+/// Mirrors `features/connectors/ima.rs::rollback_secret`: rolls one secret
+/// back to what this connect found before it wrote.
+///
+/// Peer guard: the decision reads the BACKEND (`get_authoritative`), never
+/// the plain `get` — this connect's own `set` populated the process cache,
+/// so a cached read always answers `written`, the guard could never fire,
+/// and the restore would silently clobber a peer process's committed secret.
+/// A read error aborts the restore (returned to the caller). `wrote` is
+/// false when this connect's own `set` never landed — nothing of ours is in
+/// the slot, so a value present now belongs to someone else and is left
+/// alone.
+///
+/// Residuals (shared with the GUI mirror): the snapshot→own-write window is
+/// NOT covered by this guard (a peer connect completing between our
+/// snapshot and our write is overwritten by our write, and a later rollback
+/// restores our older snapshot because the guard sees only our value), and
+/// the guard is value-blind to a peer writing the byte-identical value.
+/// The guard-read→restore-write sub-window is also unclosed on both
+/// surfaces because neither connect holds the settings flock across the
+/// connect.
+fn rollback_ima_secret<S: CredentialStore>(
+    store: &S,
+    reference: &CredentialReference,
+    previous: Option<String>,
+    wrote: bool,
+    written: &str,
+) -> Result<(), String> {
+    if !wrote {
+        return Ok(());
+    }
+    let restore = CredentialRestore::for_write(reference.clone(), previous, written.to_string());
+    restore_credential_after_failed_commit(store, &restore).map_err(shared_restore_failure_message)
 }
 
 /// Mirror of `ima.rs::validate_credentials` + `request_ima`: one POST to the
@@ -4630,6 +4685,287 @@ mod tests {
         // pins the shipped value — the exact desync class this mirror already
         // hit once (1 MiB vs 16 MiB) (r5 review).
         assert_eq!(IMA_MAX_RESPONSE_BYTES, 16 * 1024 * 1024);
+    }
+
+    /// Cache/backend split double for the CLI IMA rollback guard pins: models
+    /// `SystemCredentialStore`'s process-local VALUE_CACHE so a cache-served
+    /// `get` and `get_authoritative` answer differently after a backend-only
+    /// peer commit (mirrors the library RecordingCredentialStore contract,
+    /// which is compiled out of dependency builds).
+    #[derive(Default)]
+    struct CacheSplitStore {
+        backend: std::sync::Mutex<Vec<(String, String)>>,
+        cache: std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+        fail_authoritative: std::sync::Mutex<bool>,
+        fail_set: bool,
+        fail_delete: bool,
+    }
+
+    impl CacheSplitStore {
+        fn label(reference: &CredentialReference) -> String {
+            format!("{}:{}", reference.service, reference.account)
+        }
+        fn backend_get(&self, reference: &CredentialReference) -> Option<String> {
+            let label = Self::label(reference);
+            self.backend
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(entry, _)| *entry == label)
+                .map(|(_, value)| value.clone())
+        }
+        fn backend_set(&self, reference: &CredentialReference, value: &str) {
+            let label = Self::label(reference);
+            let mut backend = self.backend.lock().unwrap();
+            backend.retain(|(entry, _)| *entry != label);
+            backend.push((label, value.to_owned()));
+        }
+        fn backend_delete(&self, reference: &CredentialReference) {
+            let label = Self::label(reference);
+            self.backend
+                .lock()
+                .unwrap()
+                .retain(|(entry, _)| *entry != label);
+        }
+        /// A peer process commits backend-only: this process's cache keeps its
+        /// own value.
+        fn seed_backend_only(&self, reference: &CredentialReference, value: &str) {
+            self.backend_set(reference, value);
+        }
+        fn set_authoritative_failure(&self, fail: bool) {
+            *self.fail_authoritative.lock().unwrap() = fail;
+        }
+    }
+
+    impl CredentialStore for CacheSplitStore {
+        fn get(
+            &self,
+            reference: &CredentialReference,
+        ) -> Result<Option<String>, pinvou3_lib::platform::credential_store::CredentialError>
+        {
+            let label = Self::label(reference);
+            if let Some(cached) = self.cache.lock().unwrap().get(&label).cloned() {
+                return Ok(cached);
+            }
+            let value = self.backend_get(reference);
+            self.cache.lock().unwrap().insert(label, value.clone());
+            Ok(value)
+        }
+        fn get_authoritative(
+            &self,
+            reference: &CredentialReference,
+        ) -> Result<Option<String>, pinvou3_lib::platform::credential_store::CredentialError>
+        {
+            if *self.fail_authoritative.lock().unwrap() {
+                return Err(
+                    pinvou3_lib::platform::credential_store::CredentialError::new(
+                        "backend read failed",
+                    ),
+                );
+            }
+            let value = self.backend_get(reference);
+            self.cache
+                .lock()
+                .unwrap()
+                .insert(Self::label(reference), value.clone());
+            Ok(value)
+        }
+        fn set(
+            &self,
+            reference: &CredentialReference,
+            value: &str,
+        ) -> Result<(), pinvou3_lib::platform::credential_store::CredentialError> {
+            if self.fail_set {
+                return Err(
+                    pinvou3_lib::platform::credential_store::CredentialError::new(
+                        "backend set failed",
+                    ),
+                );
+            }
+            self.backend_set(reference, value);
+            self.cache
+                .lock()
+                .unwrap()
+                .insert(Self::label(reference), Some(value.to_owned()));
+            Ok(())
+        }
+        fn delete(
+            &self,
+            reference: &CredentialReference,
+        ) -> Result<(), pinvou3_lib::platform::credential_store::CredentialError> {
+            if self.fail_delete {
+                return Err(
+                    pinvou3_lib::platform::credential_store::CredentialError::new(
+                        "backend delete failed",
+                    ),
+                );
+            }
+            self.backend_delete(reference);
+            self.cache.lock().unwrap().remove(&Self::label(reference));
+            Ok(())
+        }
+    }
+
+    /// Round-6 review R2: the CLI mirror's rollback guard must read the
+    /// BACKEND (`get_authoritative`), never the plain `get` — this connect's
+    /// own `set` populated the process cache, so a cached read always answers
+    /// `written`, the guard could never fire, and the restore would clobber a
+    /// peer process's committed secret.
+    #[test]
+    fn rollback_ima_secret_skips_a_peer_after_our_write() {
+        let store = CacheSplitStore::default();
+        let reference = CredentialReference::for_ima_secret("client_id");
+        store.set(&reference, "client-v2").unwrap();
+        store.seed_backend_only(&reference, "client-peer");
+        assert_eq!(
+            store.get(&reference).unwrap().as_deref(),
+            Some("client-v2"),
+            "the cache must still answer the stale own value so the pin discriminates a cached read"
+        );
+
+        rollback_ima_secret(
+            &store,
+            &reference,
+            Some("client-v1".into()),
+            true,
+            "client-v2",
+        )
+        .unwrap();
+
+        assert_eq!(
+            store.backend_get(&reference).as_deref(),
+            Some("client-peer"),
+            "a peer's committed secret must survive the rollback"
+        );
+    }
+
+    /// The Absent arm (nothing was stored before this connect) must not
+    /// delete a peer's committed secret either.
+    #[test]
+    fn rollback_ima_secret_absent_arm_skips_a_peer_after_our_write() {
+        let store = CacheSplitStore::default();
+        let reference = CredentialReference::for_ima_secret("api_key");
+        store.set(&reference, "key-v2").unwrap();
+        store.seed_backend_only(&reference, "key-peer");
+
+        rollback_ima_secret(&store, &reference, None, true, "key-v2").unwrap();
+
+        assert_eq!(store.backend_get(&reference).as_deref(), Some("key-peer"));
+    }
+
+    /// Happy path: while the slot still holds what this connect wrote, the
+    /// guard lets the restore (replace) and the delete (absent arm) through.
+    #[test]
+    fn rollback_ima_secret_restores_and_deletes_when_the_slot_is_ours() {
+        let store = CacheSplitStore::default();
+        let reference = CredentialReference::for_ima_secret("client_id");
+        store.set(&reference, "client-v2").unwrap();
+        rollback_ima_secret(
+            &store,
+            &reference,
+            Some("client-v1".into()),
+            true,
+            "client-v2",
+        )
+        .unwrap();
+        assert_eq!(store.backend_get(&reference).as_deref(), Some("client-v1"));
+
+        store.delete(&reference).unwrap();
+        store.set(&reference, "client-v3").unwrap();
+        rollback_ima_secret(&store, &reference, None, true, "client-v3").unwrap();
+        assert_eq!(store.backend_get(&reference), None);
+    }
+
+    /// A write of this connect that never landed leaves nothing of ours in
+    /// the slot, so the rollback must not touch whatever is there now — the
+    /// seed deliberately equals `written` so only the `wrote` flag can block.
+    #[test]
+    fn rollback_ima_secret_skips_a_reference_this_connect_never_wrote() {
+        let store = CacheSplitStore::default();
+        let reference = CredentialReference::for_ima_secret("client_id");
+        store.seed_backend_only(&reference, "client-v2");
+
+        rollback_ima_secret(&store, &reference, None, false, "client-v2").unwrap();
+
+        assert_eq!(store.backend_get(&reference).as_deref(), Some("client-v2"));
+    }
+
+    /// An unverifiable reference is never overwritten: a guard read failure
+    /// aborts the restore instead of falling through to a blind write.
+    #[test]
+    fn rollback_ima_secret_read_failure_never_overwrites() {
+        let store = CacheSplitStore::default();
+        let reference = CredentialReference::for_ima_secret("client_id");
+        store.set(&reference, "client-v2").unwrap();
+        store.set_authoritative_failure(true);
+
+        let error = rollback_ima_secret(
+            &store,
+            &reference,
+            Some("client-v1".into()),
+            true,
+            "client-v2",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("verifying the failed save's credential also failed")
+                && error.contains("the rollback was skipped"),
+            "the peer-check clause must name the skipped verification: {error}"
+        );
+        assert_eq!(store.backend_get(&reference).as_deref(), Some("client-v2"));
+    }
+
+    /// The Previous arm's restore failure and the Absent arm's delete failure
+    /// must each surface their OWN clause (never swap or blur the two) and
+    /// leave the reference un-restored/un-deleted rather than blind-writing.
+    #[test]
+    fn rollback_ima_secret_restore_and_delete_failures_report_distinct_clauses() {
+        let restore_store = CacheSplitStore {
+            fail_set: true,
+            ..CacheSplitStore::default()
+        };
+        let reference = CredentialReference::for_ima_secret("client_id");
+        restore_store.seed_backend_only(&reference, "client-v2");
+
+        let restore_error = rollback_ima_secret(
+            &restore_store,
+            &reference,
+            Some("client-v1".into()),
+            true,
+            "client-v2",
+        )
+        .unwrap_err();
+        assert!(
+            restore_error.contains("restoring the previous credential failed")
+                && restore_error.contains("backend set failed")
+                && !restore_error.contains("removing the failed save's credential failed"),
+            "the Previous arm must report the restore clause: {restore_error}"
+        );
+        assert_eq!(
+            restore_store.backend_get(&reference).as_deref(),
+            Some("client-v2"),
+            "a failed restore must not have replaced the slot with a partial write"
+        );
+
+        let delete_store = CacheSplitStore {
+            fail_delete: true,
+            ..CacheSplitStore::default()
+        };
+        delete_store.set(&reference, "key-v2").unwrap();
+
+        let delete_error =
+            rollback_ima_secret(&delete_store, &reference, None, true, "key-v2").unwrap_err();
+        assert!(
+            delete_error.contains("removing the failed save's credential failed")
+                && delete_error.contains("backend delete failed")
+                && !delete_error.contains("restoring the previous credential failed"),
+            "the Absent arm must report the delete clause: {delete_error}"
+        );
+        assert_eq!(
+            delete_store.backend_get(&reference).as_deref(),
+            Some("key-v2"),
+            "a failed delete must leave the un-restored slot visible rather than silently dropping it"
+        );
     }
 
     /// Unique temp root for this process: `<label>-<pid>-<nanos>` under the

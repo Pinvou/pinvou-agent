@@ -261,6 +261,34 @@ assert.ok(
   '卸载必须带运行中会话拦截与可选清理'
 );
 
+// Round-38 review item 4: the save's under-lock revalidation must run BEFORE
+// any keychain write. A peer's first-ever save for the same record can
+// complete between the pre-lock read and the lock acquisition; the old shape
+// wrote its own value first and only then detected the divergence — and the
+// ownership gate skipped recovery because the surviving record owns the same
+// deterministic reference, leaving the FAILED edit's value effective. The
+// fresh read, the removed-record bail and the pointer divergence bail must
+// all appear before the Replace lane's `self.credentials.set`.
+{
+  const saveStart = PROVIDERS_MOD.indexOf('pub fn save(');
+  assert.ok(saveStart >= 0, 'providers/mod.rs must define save');
+  const writeStart = PROVIDERS_MOD.indexOf('self.credentials.set(&reference, key)?', saveStart);
+  assert.ok(writeStart > 0, 'the Replace lane must write the canonical slot');
+  const saveBeforeWrite = PROVIDERS_MOD.slice(saveStart, writeStart);
+  assert.ok(
+    saveBeforeWrite.includes('self.store.record_fresh_locked(agent, id.as_str())'),
+    'the under-lock fresh re-read must run before the first keychain write'
+  );
+  assert.ok(
+    saveBeforeWrite.includes('被并发修改'),
+    'the pointer divergence bail must run before the first keychain write'
+  );
+  assert.ok(
+    PROVIDERS_MOD.indexOf('self.divergence_gate.wait_while_armed();', saveStart) < writeStart,
+    'the divergence gate seam parks in the pre-lock window the revalidation re-checks'
+  );
+}
+
 // ---------------------------------------------------------------- 6. 前端结构契约（主链回归保护）
 // UI smoke 只在 test:bridge-smoke 链（需 Chromium）；这里在主链静态断言关键
 // 结构，避免 ProvidersSection 被改坏时 npm test 无感知。
@@ -692,7 +720,7 @@ assert.ok(
   // run's outcome and falsely converges while the new run is still going.
   assert.match(
     PROVIDERS_SECTION,
-    /installRunSeqRef\.current \+= 1;\s*\n\s*setInstallPhase\('installing'\)/,
+    /installRunSeqRef\.current \+= 1;\s*\n\s*applyInstallRecord\(payload\.agent, record => \(\{ \.\.\.record, phase: 'installing' \}\)\)/,
     'a new-run command event must bump the run sequence (invalidate pre-event freshness) before switching the card to installing'
   );
   // With a stale status.installing=false in hand, only the installing phase
@@ -1035,6 +1063,833 @@ assert.match(
   PROVIDER_FORM,
   /agent !== 'claude' && \(/,
   '上下文窗口字段必须仅对 codex/kimi 展示（claude 用 [1m] 变体）'
+);
+
+// Keyring-residue warnings must stay in the tri-lingual dictionary and the GUI
+// must render the structured uninstall warning + localized provider toast.
+// Comment-strip (preserving line breaks and string contents) before matching so
+// a commented-out key or field initializer cannot satisfy the pins.
+function stripCodeComments(source, { rust = false } = {}) {
+  let out = '';
+  let i = 0;
+  let quote = null;
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < source.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || (!rust && (ch === "'" || ch === '`'))) {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') {
+        out += ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < source.length) {
+        if (source[i] === '*' && source[i + 1] === '/') {
+          out += '  ';
+          i += 2;
+          break;
+        }
+        out += source[i] === '\n' ? '\n' : ' ';
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+const i18nByLocale = ['zh', 'en', 'ja'].map((l) => {
+  const source = fs.readFileSync(path.join(ROOT, 'src', 'shared', 'i18n', `${l}.js`), 'utf8');
+  const clusterStart = source.search(/const\s+acpProviders\w+\s*=\s*\{/);
+  assert.ok(clusterStart >= 0, `uiAcpProviders cluster must exist in ${l} i18n`);
+  const clusterEnd = source.indexOf('\n};', clusterStart);
+  assert.ok(clusterEnd > clusterStart, `uiAcpProviders cluster must close in ${l} i18n`);
+  return [l, stripCodeComments(source.slice(clusterStart, clusterEnd + 3))];
+});
+for (const key of ['providerKeyringWarning', 'keyringCleanupWarning']) {
+  for (const [locale, section] of i18nByLocale) {
+    assert.match(
+      section,
+      new RegExp(`\\b${key}\\s*:`),
+      `${key} must exist in the uiAcpProviders section of the ${locale} i18n dictionary`
+    );
+  }
+}
+const PROVIDERS_SECTION_CODE = stripCodeComments(PROVIDERS_SECTION);
+assert.ok(
+  PROVIDERS_SECTION_CODE.includes('keyring_cleanup_warning'),
+  'ProvidersSection must consume the structured keyring_cleanup_warning status field'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /if\s*\(\s*result\?\.keyringWarning\s*\)\s*\{[\s\S]{0,700}PENDING_DELETE_WARNING_CONSUMER\(\)/,
+  'provider removal keyringWarning must join the per-agent queue and notify the mounted consumer'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /data-testid="acp-providers-keyring-warning"[\s\S]{0,200}bg-\[#FFFBEB\]/,
+  'the structured cleanup warning must render in its own amber warning banner'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /acp-providers-notice[\s\S]{0,400}currentNotice\.kind === 'warn'|currentNotice\.kind === 'warn'[\s\S]{0,400}acp-providers-notice/,
+  'warning notices must use the warning style branch'
+);
+// Round-38 review item 2: visible deletion feedback must be bound to the
+// initiating agent, not just the parked queue. Round-44 review item 2
+// (zhuowp) extends this: active notices AND their timers are kept PER AGENT —
+// a single slot let a background success replace the active tab's cleanup
+// warning and cancel its timer, leaving no warning anywhere. The notice map
+// keys entries by agent, the render gates on the selected tab's entry, and
+// the delete completion passes the pinned agent.
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const \[notices, setNotices\] = useState\(\(\) => new Map\(\)\);/,
+  'notices must be keyed per agent — a single slot lets a background success erase the active tab\'s warning and cancel its timer'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const currentNotice = notices\.get\(activeAgent\) \|\| null;/,
+  'the rendered notice must be the selected tab\'s own entry'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /notify\(copy\.deleted, 'ok', agent\);/,
+  'the delete success toast must be scoped to the initiating agent pinned before the await'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /\{currentNotice && \(/,
+  'the notice render must show only the selected tab\'s entry'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const notify = useCallback\(\(message, kind = 'ok', agent = activeAgentRef\.current\) => \{[\s\S]{0,260}if \(!sectionMountedRef\.current\) return;/,
+  'notify must ignore post-unmount completions so late async callbacks never arm uncleaned timers'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const timers = noticeTimers\.current;[\s\S]{0,200}for \(const timer of timers\.values\(\)\) \{\s*\n\s*window\.clearTimeout\(timer\);/,
+  'unmount cleanup must clear every agent\'s notice timer'
+);
+// Round-38 review item 3: an install that FAILS before any progress event
+// (no command, no log — the initial availability check) lost its outcome for
+// a user who had switched tabs: the initiating instance's guarded catch
+// skipped the phase/error writes, and the cross-mount heal requires the
+// installing phase plus this run's log, so returning to the initiating tab
+// restored a stuck "checking" card with no error. The terminal outcome must
+// park per initiating agent and be consumed on return.
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const PENDING_INSTALL_OUTCOMES = new Map\(\);/,
+  'terminal install outcomes must park per initiating agent when the initiating tab cannot display them'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /PENDING_INSTALL_OUTCOMES\.set\(agent, \{\s*phase: String\(e\)\.includes\('install_cancelled'\) \? 'cancelled' : 'failed',\s*error: String\(e\)\.includes\('install_cancelled'\) \? null : String\(e\),\s*\}\);/,
+  'the install catch must park the terminal outcome for the initiating agent when another tab is selected'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const parkedOutcome = PENDING_INSTALL_OUTCOMES\.get\(activeAgent\);[\s\S]{0,200}PENDING_INSTALL_OUTCOMES\.delete\(activeAgent\);/,
+  'the restore effect must consume the parked outcome when the initiating tab is selected again'
+);
+assert.ok(
+  PROVIDERS_SECTION_CODE.includes('(displayedError || statusCleanupWarning || currentNotice) &&'),
+  'the sticky notice container must render when only the cleanup warning is present'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /data-testid="acp-providers-keyring-warning"[\s\S]{0,120}role="status"/,
+  'the cleanup warning must expose status semantics'
+);
+// Round-16 review P2-3: an uninstall response belongs to the initiating
+// agent. The response refreshes THAT agent's cache entry, and the visible
+// state (status, error, success toast) is guarded by the CURRENT selection —
+// the same guard loadAgent applies — so a late response after the user
+// switched tabs can no longer overwrite the selected tab's status, clear its
+// error, or toast A's success on B. Failures are guarded the same way.
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const uninstall = async \(\) => \{[\s\S]{0,400}const agent = activeAgent;/,
+  'uninstall must pin the initiating agent before awaiting the command'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /PROVIDER_SECTION_CACHE\.set\(agent, \{ view: cached\.view \|\| null, status: next \}\)/,
+  'the uninstall response must refresh the initiating agent cache entry'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /if \(agent === activeAgentRef\.current\) \{\s*setStatus\(next\);\s*setError\(''\);/,
+  'the uninstall response must guard the visible status with the current selection'
+);
+assert.strictEqual(
+  (PROVIDERS_SECTION_CODE.match(
+    /if \(agent === activeAgentRef\.current\) \{\s*setError\(String\(e\)\);/g
+  ) || []).length,
+  2,
+  'uninstall and remove failures must not write the initiating agent error into another tab'
+);
+// Round-16 review P2-4 + round-32 review P2-2: the deletion keyring warning
+// is a one-time result that used to live only in component state — leaving
+// the section while the delete was pending unmounted its only owner and the
+// result was unrecoverable. It must be stashed in a module-level owner
+// associated with the initiating agent, delivered immediately only while that
+// agent's tab is selected and the section is mounted, and re-delivered on
+// mount/tab switch. Round-32 additionally requires a QUEUE per agent (one
+// pending slot let B's result overwrite A's undelivered one) and a mounted-
+// consumer notification (a remount between initiation and completion left the
+// fresh instance without any notification, since its mount effect had already
+// run and would not re-fire).
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const PENDING_DELETE_WARNINGS = new Map\(\);/,
+  'deletion warnings must queue per initiating agent — a single slot lets a second delete overwrite an undelivered first result'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /let PENDING_DELETE_WARNING_CONSUMER = null;/,
+  'a mounted consumer must be registered so a post-remount result still arrives'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /if \(warning\) \{\s*const queued = PENDING_DELETE_WARNINGS\.get\(agent\) \|\| \[\];\s*queued\.push\(warning\);\s*PENDING_DELETE_WARNINGS\.set\(agent, queued\);\s*if \(PENDING_DELETE_WARNING_CONSUMER\) PENDING_DELETE_WARNING_CONSUMER\(\);/,
+  'the delete result must join its initiating agent queue, then notify the currently mounted consumer'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const deliverPendingDeleteWarnings = useCallback\(\(\) => \{[\s\S]{0,300}sectionMountedRef\.current\) return;[\s\S]{0,300}PENDING_DELETE_WARNINGS\.delete\(agent\);[\s\S]{0,200}notify\(parked\.join\('\\n'\), 'warn', agent\);/,
+  'delivery must require the section still mounted, drain the current agent queue, and render warn-styled feedback scoped to the initiating agent (stabilized callback: the effect deps must be able to name it)'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /PENDING_DELETE_WARNING_CONSUMER = \(\) => deliverPendingDeleteWarnings\(\);/,
+  'the mounted instance must register itself as the queue consumer'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /useEffect\(\(\) => \{\s*deliverPendingDeleteWarnings\(\);\s*\}, \[activeAgent, deliverPendingDeleteWarnings\]\);/,
+  'parked warnings must be re-delivered when the section remounts or the initiating tab is reopened, with the stabilized callback in the effect deps'
+);
+// Round-32 review P2-3: install/update completion is scoped to the initiating
+// agent, the same way uninstall scopes its response. A late success after the
+// user switched tabs must not clear the selected tab's error (an import
+// rejection lives only in component state and no status refresh can rebuild
+// it), and a late failure must not write A's error into B. The initiating
+// tab converges the outcome through the cross-mount heal.
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const installOrUpdate = async action => \{[\s\S]{0,900}const agent = activeAgent;/,
+  'install/update must pin the initiating agent before awaiting the command'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /await pending;\s*if \(agent === activeAgentRef\.current && sectionMountedRef\.current\) \{\s*setError\(''\);/,
+  'install success must clear the error only while the initiating tab is still selected and mounted'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /catch \(e\) \{[\s\S]{0,400}if \(agent === activeAgentRef\.current && sectionMountedRef\.current\) \{\s*if \(String\(e\)\.includes\('install_cancelled'\)\) \{\s*applyInstallRecord\(agent, current => \(\{ \.\.\.current, phase: 'cancelled' \}\)\);/,
+  'install failure/cancel handling must likewise be scoped to the initiating agent while mounted'
+);
+// Round-44 review item 1 (zhuowp): the install phase, result and log must be
+// stored TOGETHER PER AGENT. The shipped shared {log, phase} pair let a
+// parked failure consumed for agent A write its phase into the shared cache
+// still holding agent B's successful log, so B's completed card rendered
+// Failed with B's own command and output — and the status reconciliation
+// only repairs Installing, never Failed.
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const INSTALL_LOG_CACHE = new Map\(\);/,
+  'install progress records must be keyed per agent — a shared log+phase pair writes one agent\'s outcome into another agent\'s card'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /function writeInstallCache\(agent, updater\)/,
+  'off-tab and post-unmount completions must update only the initiating agent\'s cache entry directly (never clearing other agents)'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const currentInstall = installRecords\.get\(activeAgent\) \|\| \{ phase: null, log: null \};/,
+  'the visible phase and log must derive from the active agent\'s own record'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /applyInstallRecord\(agent, \(\) => \(\{ phase: 'checking', log: null \}\)\);/,
+  'starting an install must reset phase and log inside the initiating agent\'s own record, never the shared slot'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /const parkedOutcome = PENDING_INSTALL_OUTCOMES\.get\(activeAgent\);[\s\S]{0,900}const record = installRecords\.get\(activeAgent\);\s*\n\s*if \(record && record\.phase === 'installing' && record\.log\) \{\s*\n\s*return;\s*\n\s*\}/,
+  'the restore effect must consume a parked outcome BEFORE the installing-log short-circuit so post-command off-tab completions are never skipped'
+);
+// Round-32 review P2-2 behavioral model: the queue + mounted-consumer flow
+// isolated from React (mirrors deliverPendingDeleteWarnings and the remove()
+// result path). Covers the reviewer's two report ORDERS and the remount
+// case; reverting the source to a single pending slot breaks the structural
+// assertions above, while breaking the drain/notify wiring breaks these.
+{
+  const makeModel = () => {
+    const queue = new Map(); // agent -> string[] (FIFO)
+    const delivered = [];
+    let consumer = null;
+    const drain = (mounted, currentAgent) => {
+      if (!mounted) return false;
+      const parked = queue.get(currentAgent);
+      if (!parked || parked.length === 0) return false;
+      queue.delete(currentAgent);
+      delivered.push({ agent: currentAgent, message: parked.join('\n') });
+      return true;
+    };
+    const mount = (section) => {
+      section.mounted = true;
+      consumer = () => drain(section.mounted, section.agent);
+      drain(section.mounted, section.agent); // the [activeAgent] mount effect
+    };
+    const unmount = (section) => {
+      section.mounted = false;
+      consumer = null;
+    };
+    const reportResult = (section, agent, warning) => {
+      // remove(): queue by initiating agent, then notify the mounted consumer.
+      const queued = queue.get(agent) || [];
+      queued.push(warning);
+      queue.set(agent, queued);
+      if (consumer) consumer();
+    };
+    return { queue, delivered, mount, unmount, reportResult };
+  };
+
+  // Order 1 (review): delete on A, switch to B before A finishes, then
+  // delete on B. Both report cleanup warnings: B's delivers on B, A's stays
+  // parked (never shown on B) and delivers once back on A.
+  {
+    const model = makeModel();
+    const section = { agent: 'codex', mounted: false };
+    model.mount(section);
+    section.agent = 'claude'; // user switched tabs before A finished
+    model.reportResult(section, 'codex', 'A residue');
+    model.reportResult(section, 'claude', 'B residue');
+    assert.deepStrictEqual(
+      model.delivered,
+      [{ agent: 'claude', message: 'B residue' }],
+      'order 1: B delivers on B; A must stay parked, not overwrite or be overwritten'
+    );
+    section.agent = 'codex'; // user switched back — the catch-up effect runs
+    runCatchUpEffect(section, model);
+    assert.deepStrictEqual(
+      model.delivered[1],
+      { agent: 'codex', message: 'A residue' },
+      'order 1: A residue delivers exactly once, on its own tab'
+    );
+  }
+
+  // Order 2 (review): the section remounts before A's callback returns. The
+  // fresh instance registered as the consumer, so the result notifies it
+  // directly (its mount effect had already run and found an empty queue).
+  {
+    const model = makeModel();
+    const first = { agent: 'codex', mounted: false };
+    model.mount(first);
+    // leave the section while the delete is still pending
+    model.unmount(first);
+    const second = { agent: 'codex', mounted: false };
+    model.mount(second);
+    model.reportResult(second, 'codex', 'A residue'); // the old callback lands
+    assert.deepStrictEqual(
+      model.delivered,
+      [{ agent: 'codex', message: 'A residue' }],
+      'order 2: the remounted instance receives the result through its consumer registration'
+    );
+  }
+
+  // Order 2 variant: the remounted instance is NOT on the initiating tab —
+  // the result parks and delivers when that tab is selected again.
+  {
+    const model = makeModel();
+    const first = { agent: 'codex', mounted: false };
+    model.mount(first);
+    model.unmount(first);
+    const second = { agent: 'claude', mounted: false };
+    model.mount(second);
+    model.reportResult(second, 'codex', 'A residue');
+    assert.deepStrictEqual(model.delivered, [], 'a result must never render on another agent tab');
+    second.agent = 'codex';
+    runCatchUpEffect(second, model);
+    assert.deepStrictEqual(
+      model.delivered,
+      [{ agent: 'codex', message: 'A residue' }],
+      'the parked result delivers when the initiating tab is reopened'
+    );
+  }
+
+  function runCatchUpEffect(section, model) {
+    // The [activeAgent] catch-up effect body (same drain as the consumer).
+    const parked = model.queue.get(section.agent);
+    if (section.mounted && parked && parked.length > 0) {
+      model.queue.delete(section.agent);
+      model.delivered.push({ agent: section.agent, message: parked.join('\n') });
+    }
+  }
+}
+// Round-44 review item 1 (zhuowp) behavioral model: install progress state
+// must be keyed per agent, mirroring installOrUpdate's on/off-tab outcome
+// paths, the PENDING_INSTALL_OUTCOMES parking, and the [status, activeAgent]
+// restore effect — the shipped flow, isolated from React. Covers the
+// reviewer's order AND its inverse, asserting the final rendered phase on
+// BOTH tabs. Born-red proof: against the shared {log, phase} pair, order 1
+// rendered 'failed' on B (expected 'done') and the inverse rendered null on
+// B (B's done card vanished when A's run reset the shared slot).
+{
+  const makeInstallModel = () => {
+    // Fixed shape: per-agent records { phase, log } in a Map, hydrated from
+    // the module cache at mount; phase, result and log live together in the
+    // agent's own record.
+    const cache = new Map();
+    const pending = new Map(); // PENDING_INSTALL_OUTCOMES: agent -> { phase, error }
+    const records = new Map(cache);
+    let activeAgent = null;
+    let busy = '';
+    let mounted = true;
+    let lastError = null;
+    const recordFor = agent => records.get(agent) || { phase: null, log: null };
+    const writeCache = (agent, updater) => {
+      cache.set(agent, updater(cache.get(agent) || { phase: null, log: null }));
+    };
+    const setRecord = (agent, record) => {
+      cache.set(agent, record);
+      if (mounted) records.set(agent, record);
+    };
+    const startInstall = agent => {
+      busy = 'install:' + agent;
+      pending.delete(agent);
+      setRecord(agent, { phase: 'checking', log: null }); // reset + checking inside the agent's own record
+    };
+    const emitCommand = (agent, command) => {
+      if (agent !== activeAgent || !mounted) return;
+      const record = recordFor(agent);
+      setRecord(agent, {
+        ...record,
+        phase: 'installing',
+        log: { ...record.log, agent, command },
+      });
+    };
+    const finishInstall = (agent, outcome, preProgressEvents) => {
+      let record = cache.get(agent) || { phase: null, log: null };
+      (preProgressEvents || []).forEach(patch => {
+        record = { ...record, log: { ...record.log, ...patch } };
+      });
+      cache.set(agent, record);
+      const phase = outcome === 'done' ? 'done' : outcome === 'cancelled' ? 'cancelled' : 'failed';
+      const error = phase === 'failed' ? 'preflight failed' : null;
+      if (agent === activeAgent && mounted) {
+        setRecord(agent, { ...record, phase });
+        if (outcome === 'done') lastError = null;
+        else if (error) lastError = error;
+      } else {
+        // Off-tab or unmounted: update only this agent's cache entry (keeping
+        // its own log) and park the outcome for consumption on return/remount.
+        writeCache(agent, current => ({ ...current, phase }));
+        pending.set(agent, { phase, error });
+      }
+      busy = ''; // finally: clearBusy()
+    };
+    const unmount = () => { mounted = false; };
+    const remount = agent => {
+      mounted = true;
+      records.clear();
+      for (const [k, v] of cache) records.set(k, v);
+      activeAgent = agent;
+      // Mirror the restore effect: consume parked outcome FIRST, before the
+      // installing-log short-circuit.
+      const parked = pending.get(agent);
+      if (parked) {
+        pending.delete(agent);
+        setRecord(agent, { ...recordFor(agent), phase: parked.phase });
+        if (parked.error) lastError = parked.error;
+      }
+    };
+    const visit = agent => {
+      activeAgent = agent;
+      if (!mounted) return;
+      // Mirror the restore effect: consume parked outcome FIRST, then skip
+      // only while this agent's own record is already installing with its log.
+      const parked = pending.get(agent);
+      if (parked) {
+        pending.delete(agent);
+        setRecord(agent, { ...recordFor(agent), phase: parked.phase });
+        if (parked.error) lastError = parked.error;
+        return;
+      }
+      const record = recordFor(agent);
+      if (record.phase === 'installing' && record.log) {
+        return;
+      }
+    };
+    // showInstallLog + phaseLabel: renders ONLY for the currently selected
+    // tab, using that agent's own record phase and log.
+    const renderedPhase = agent => {
+      if (activeAgent !== agent) return null;
+      const record = recordFor(agent);
+      return Boolean(record.phase) &&
+        (record.log ? record.log.agent === agent : busy === 'install:' + agent)
+        ? record.phase
+        : null;
+    };
+    const renderedLog = agent => {
+      if (activeAgent !== agent) return null;
+      const record = recordFor(agent);
+      return record.log && record.log.agent === agent ? record.log : null;
+    };
+    return {
+      cache, pending, startInstall, emitCommand, finishInstall,
+      unmount, remount, visit, renderedPhase, renderedLog,
+      getError: () => lastError,
+    };
+  };
+
+  // Order 1 (review): start installing A, switch to B before the first
+  // command; A's preflight fails; B completes a successful install WITH a
+  // log; visit A (consumes A's parked failure) then return to B. B's card
+  // must still render done with its own successful command/output.
+  {
+    const model = makeInstallModel();
+    model.visit('codex');
+    model.startInstall('codex');
+    model.visit('claude'); // switch before the first command event
+    model.finishInstall('codex', 'failed', []); // A's preflight fails off-tab
+    model.startInstall('claude');
+    model.emitCommand('claude', 'npm install -g @anthropic-ai/claude-code');
+    model.finishInstall('claude', 'done', [
+      { agent: 'claude', line: 'added 1 package in 3s' },
+    ]);
+    model.visit('codex'); // A consumes its parked failure
+    assert.strictEqual(
+      model.renderedPhase('codex'),
+      null,
+      'order 1 (on A): A has no log of its own (pre-progress failure), so no phase card renders there'
+    );
+    assert.strictEqual(model.getError(), 'preflight failed', 'order 1 (on A): A surfaces its parked failure');
+    model.visit('claude'); // return to B
+    assert.strictEqual(
+      model.renderedPhase('claude'),
+      'done',
+      'order 1 (on B): B must still render done with its own log — the parked A failure must not write its phase into B\'s record'
+    );
+    assert.strictEqual(
+      model.renderedLog('claude').command,
+      'npm install -g @anthropic-ai/claude-code',
+      'order 1 (on B): B keeps its own command log'
+    );
+    assert.strictEqual(
+      model.renderedLog('claude').line,
+      'added 1 package in 3s',
+      'order 1 (on B): B keeps its own output line'
+    );
+  }
+
+  // Inverse order: B completes a successful install WITH a log first; then
+  // A starts installing, the user switches back to B before the first
+  // command and A's preflight fails off-tab. B must STILL render done.
+  {
+    const model = makeInstallModel();
+    model.visit('claude');
+    model.startInstall('claude');
+    model.emitCommand('claude', 'npm install -g @anthropic-ai/claude-code');
+    model.finishInstall('claude', 'done', [
+      { agent: 'claude', line: 'added 1 package in 3s' },
+    ]);
+    model.visit('codex');
+    model.startInstall('codex');
+    model.visit('claude'); // switch back to B mid-preflight
+    model.finishInstall('codex', 'failed', []);
+    assert.strictEqual(
+      model.renderedPhase('claude'),
+      'done',
+      'inverse order (on B): B must keep rendering done while A\'s run parks its failure — resetting A\'s record must not erase B\'s card'
+    );
+    model.visit('codex'); // A consumes its parked failure
+    assert.strictEqual(
+      model.renderedPhase('codex'),
+      null,
+      'inverse order (on A): A\'s pre-progress failure renders no phase card there'
+    );
+    assert.strictEqual(model.getError(), 'preflight failed', 'inverse order (on A): A surfaces its failure');
+    model.visit('claude'); // return to B after A consumed its parked failure
+    assert.strictEqual(
+      model.renderedPhase('claude'),
+      'done',
+      'inverse order (back on B): B must still render done with its own log'
+    );
+  }
+
+  // Post-command off-tab completion: A starts, receives its command event
+  // (installing + log), user switches to B, A fails off-tab. Returning to A
+  // must consume the parked outcome FIRST (not short-circuit on the stale
+  // installing log), settling A to failed with its own command log.
+  {
+    const model = makeInstallModel();
+    model.visit('codex');
+    model.startInstall('codex');
+    model.emitCommand('codex', 'npm install -g @openai/codex');
+    model.visit('claude');
+    model.finishInstall('codex', 'failed', []);
+    model.visit('codex');
+    assert.strictEqual(
+      model.renderedPhase('codex'),
+      'failed',
+      'post-command off-tab failure: returning to A must settle installing -> failed using the parked outcome'
+    );
+    assert.strictEqual(
+      model.renderedLog('codex').command,
+      'npm install -g @openai/codex',
+      'post-command off-tab failure: A keeps its own command log'
+    );
+    assert.strictEqual(model.getError(), 'preflight failed');
+  }
+
+  // Post-unmount completion: A starts, receives its command event, Settings
+  // unmounts, A finishes while unmounted. Remounting hydrates A's terminal
+  // phase and log from INSTALL_LOG_CACHE without touching B.
+  {
+    const model = makeInstallModel();
+    model.visit('codex');
+    model.startInstall('codex');
+    model.emitCommand('codex', 'npm install -g @openai/codex');
+    model.unmount();
+    model.finishInstall('codex', 'done', []);
+    model.remount('codex');
+    assert.strictEqual(
+      model.renderedPhase('codex'),
+      'done',
+      'post-unmount completion: remounting must hydrate A\'s done phase from INSTALL_LOG_CACHE'
+    );
+    assert.strictEqual(
+      model.renderedLog('codex').command,
+      'npm install -g @openai/codex',
+      'post-unmount completion: remounting must preserve A\'s own command log'
+    );
+  }
+}
+// Round-44 review item 2 (zhuowp) behavioral model: active notices and
+// their timers must be kept PER AGENT, mirroring the shipped notify pipeline
+// (single slot + single timer under review) and the parked-delete-warning
+// delivery. The reviewer's scenario: delete on A, switch to B; once A's
+// cleanup warning is delivered on A, start a successful deletion on B and
+// return to A before B responds — B's completion replaces the only visible
+// notice, cancels its timer, and hides B's notice on A, leaving no warning.
+{
+  // Mirror of src/features/settings/provider-notice-logic.js (ESM, not
+  // requirable from this CJS file); the exact values are not load-bearing.
+  const providerNoticeDurationMs = kind => (kind === 'warn' ? 15000 : 3200);
+  const makeNoticeModel = () => {
+    // Fixed shape: one notice entry + one timer PER AGENT; notify() replaces
+    // only that agent's entry and re-arms only that agent's timer. Born-red
+    // proof: against the shipped single slot, B's completion erased A's
+    // active warning (rendered 'A residue' became null).
+    const notices = new Map(); // agent -> { message, kind }
+    const expiries = new Map(); // agent -> expiry time
+    let now = 0;
+    const notify = (message, kind, agent) => {
+      notices.set(agent, { message, kind });
+      expiries.set(agent, now + providerNoticeDurationMs(kind));
+    };
+    const advance = ms => {
+      now += ms;
+      for (const [agent, at] of expiries) {
+        if (now >= at) {
+          notices.delete(agent);
+          expiries.delete(agent);
+        }
+      }
+    };
+    const rendered = agent => notices.get(agent) || null;
+    return { notify, advance, rendered };
+  };
+
+  const model = makeNoticeModel();
+  model.notify('deleted', 'ok', 'codex'); // baseline traffic on A
+  model.advance(providerNoticeDurationMs('ok'));
+  assert.strictEqual(model.rendered('codex'), null, 'baseline: A\'s first toast expired');
+
+  // A's delete parks a keyring-residue warning; returning to A delivers it.
+  model.notify('A residue', 'warn', 'codex');
+  assert.strictEqual(
+    model.rendered('codex').kind,
+    'warn',
+    'the delivered cleanup warning renders warn-styled on A'
+  );
+
+  // B's delete completes while the user is back on A: the shipped notify
+  // REPLACES the shared slot (erasing A's warning) and cancels its timer,
+  // and B's notice is hidden on A — no warning remains anywhere.
+  model.notify('deleted', 'ok', 'claude');
+  assert.strictEqual(
+    model.rendered('codex') && model.rendered('codex').message,
+    'A residue',
+    "B's completion must not erase A's active cleanup warning"
+  );
+  assert.strictEqual(
+    model.rendered('claude') && model.rendered('claude').message,
+    'deleted',
+    "B's success toast still belongs to B"
+  );
+  // Each agent's timer runs independently: A's warn toast outlives B's ok
+  // toast and clears only its own entry.
+  model.advance(providerNoticeDurationMs('ok'));
+  assert.strictEqual(
+    model.rendered('codex') && model.rendered('codex').message,
+    'A residue',
+    'expiring the ok toast must not clear the warn toast'
+  );
+  model.advance(providerNoticeDurationMs('warn'));
+  assert.strictEqual(model.rendered('codex'), null, 'the warn toast still expires on its own schedule');
+}
+const codexAcpModSource = fs.readFileSync(
+  path.join(TAU, 'features', 'codex_acp', 'mod.rs'),
+  'utf8'
+);
+const statusForStart = codexAcpModSource.search(/\bfn\s+status_for\s*\(/);
+assert.ok(statusForStart >= 0, 'mod.rs must define status_for');
+const statusForTail = codexAcpModSource.slice(statusForStart + 1);
+const nextMethodAfterStatusFor = statusForTail.match(
+  /\n {4}(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w/,
+);
+const statusForCode = stripCodeComments(
+  statusForTail.slice(0, nextMethodAfterStatusFor ? nextMethodAfterStatusFor.index : undefined),
+  { rust: true }
+);
+const statusLiterals = [];
+{
+  const literalRe = /=\s*CodexAcpStatus\s*\{/g;
+  let match;
+  while ((match = literalRe.exec(statusForCode)) !== null) {
+    const openBrace = match.index + match[0].length - 1;
+    let depth = 0;
+    let end = -1;
+    for (let i = openBrace; i < statusForCode.length; i += 1) {
+      if (statusForCode[i] === '{') depth += 1;
+      else if (statusForCode[i] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    assert.ok(end > openBrace, 'each CodexAcpStatus literal in status_for must close');
+    statusLiterals.push(statusForCode.slice(openBrace, end));
+    literalRe.lastIndex = end;
+  }
+}
+assert.strictEqual(
+  statusLiterals.length,
+  2,
+  `status_for must construct exactly two CodexAcpStatus literals (found ${statusLiterals.length})`
+);
+for (const [index, literal] of statusLiterals.entries()) {
+  assert.match(
+    literal,
+    /keyring_cleanup_warning:\s*self\s*\.keyring_cleanup_warnings\s*\.read\(\)\s*\.get\(&backend\)\s*\.cloned\(\)/,
+    `CodexAcpStatus literal #${index + 1} in status_for must populate keyring_cleanup_warning from the map`
+  );
+  assert.doesNotMatch(
+    literal,
+    /keyring_cleanup_warning:\s*None\b/,
+    `CodexAcpStatus literal #${index + 1} in status_for must not hardcode keyring_cleanup_warning to None`
+  );
+}
+
+// Round-16 review P2-5: the channel-flip uninstall warning ("another copy
+// remains; uninstall again") must retire when the LAST installation is
+// removed — the status readers fold runtime_errors into status.error, so the
+// persistent display would otherwise keep asking for an uninstall that no
+// longer has any target. The uninstall tail must call the retirement helper
+// on the not-installed branch, and the helper must strip warning clauses
+// separately from unrelated errors.
+const uninstallStart = codexAcpModSource.search(/fn\s+uninstall_acp_agent\s*\(/);
+assert.ok(uninstallStart >= 0, 'mod.rs must define uninstall_acp_agent');
+const uninstallTail = codexAcpModSource.slice(uninstallStart);
+const uninstallEnd = uninstallTail.search(/\n {2}(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w/);
+const uninstallCode = stripCodeComments(
+  uninstallTail.slice(0, uninstallEnd > 0 ? uninstallEnd : undefined),
+  { rust: true }
+);
+assert.match(
+  uninstallCode,
+  /if status\.installed \{[\s\S]*?CHANNEL_FLIP_WARNING_MARKER[\s\S]*?\} else \{\s*retire_channel_flip_warning\(&self\.runtime_errors, backend, &mut status\.error\);\s*\}/,
+  'uninstall must record the channel-flip warning only while an install remains and retire it on the final uninstall'
+);
+assert.match(
+  codexAcpModSource,
+  /fn strip_channel_flip_warning\(existing: &str\) -> Option<String>/,
+  'the channel-flip warning retirement must strip clauses without touching unrelated errors'
+);
+
+// Round-44 review item 3 (zhuowp): the removal-failure clause must reconcile
+// its failed IDs against the SURVIVING records — the count-based reconcile
+// kept the original failed IDs until the WHOLE provider list was empty
+// (removing one of two leftovers still named both; an unrelated new provider
+// preserved the clause after all failed IDs were gone). The structured
+// ledger drives the per-ID match; the frontend must show record ids so the
+// named leftovers can be matched to list cards.
+assert.match(
+  codexAcpModSource,
+  /struct ProviderRemovalFailureLedger \{/,
+  'the failed removals need a structured per-backend ledger the status reconcile can match IDs against'
+);
+assert.match(
+  codexAcpModSource,
+  /fn reconcile_provider_removal_failures\(\s*runtime_errors: &AgentRuntimeErrors,\s*ledger: &ProviderRemovalFailureLedger,\s*backend: AgentBackend,\s*surviving_provider_ids: &\[String\],/,
+  'the status reconcile must take the SURVIVING provider ids and reconcile the failed records by ID'
+);
+assert.match(
+  codexAcpModSource,
+  /\.filter\(\|failure\| \{\s*surviving_provider_ids\s*\n\s*\.iter\(\)\s*\n\s*\.any\(\|id\| id == &failure\.provider_id\)\s*\n\s*\}\)/,
+  'the reconcile must drop the ledger entries whose records no longer survive'
+);
+assert.match(
+  codexAcpModSource,
+  /async fn run_pool_keyring_cleanup_pass\([\s\S]*?\) -> Result<Option<Vec<ProviderRemovalFailure>>> \{\s*if !cleanup \{\s*return Ok\(None\);/,
+  'a skipped cleanup pass must return None so it stays distinguishable from a resolved one'
+);
+assert.match(
+  codexAcpModSource,
+  /fn record_uninstall_removal_outcome\([\s\S]*?let Some\(failures\) = pass else \{\s*return;[\s\S]*?record_or_retire_provider_removal_failures\(\s*runtime_errors,\s*ledger,\s*backend,\s*failures,\s*status_error,\s*\);/,
+  'the uninstall tail must retire the clause ONLY for a pass that ran — a skipped cleanup resolves nothing'
+);
+assert.match(
+  codexAcpModSource,
+  /record_uninstall_removal_outcome\(\s*&self\.runtime_errors,\s*&self\.provider_removal_failures,/,
+  'the uninstall flow must route its cleanup-pass outcome through the skipped-vs-resolved helper'
+);
+assert.match(
+  PROVIDERS_SECTION_CODE,
+  /data-testid=\{`acp-provider-id-\$\{provider\.id\}`\}/,
+  'provider cards must render the record id — the removal-failure clause names leftovers by id and users must be able to match them to cards'
 );
 
 console.log('acp_providers_contract: OK (all invariants hold)');
