@@ -96,7 +96,7 @@ function bootTauriChatEventsListener(state) {
   }
   const context = new Proxy(defaults, {
     get(target, prop) {
-      if (typeof prop === 'symbol') return undefined;
+      if (typeof prop === 'symbol') return;
       if (prop in target) return target[prop];
       throw new Error('chat-events parity harness: missing context dep "' + String(prop) + '" — add it to the explicit harness surface');
     },
