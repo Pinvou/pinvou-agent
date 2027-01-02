@@ -733,13 +733,17 @@ test('web foreground wait resolves through a mixed numeric/string turn_id log', 
 
 test('web session-terminal fence keeps comparing early-captured sessions past 512 entries', async () => {
   // Session-terminal fence capacity (round-35 P2-5 follow-up): the fence map
-  // must be unbounded per session exactly like the tauri twin's
-  // state.sessionTerminalFenceSeq. A capacity cap here evicts the oldest
-  // entry (insertion order = the earliest-done session), and the switch
-  // compare then reads the missing entry (0 !== the captured seq) as "a
-  // chat:done arrived during the load" — the stale-log reconstruction of a
-  // session that saw NO terminal is silently suppressed, and scheduled runs
-  // have no later reconciliation to converge the lost wait card.
+  // must stay unbounded per session. The tauri twin cleans
+  // state.sessionTerminalFenceSeq on buffer capacity eviction (5efd5ce99);
+  // this map deliberately does NOT mirror that cleanup: the switch compare
+  // reads a missing entry as "a chat:done arrived during the load" (0 !==
+  // the captured seq), and this flood removes buffers through the real
+  // chat:done -> getBuffer -> touchSessionBuffer path while the target's
+  // switch is parked — so any deletion of the captured session's entry (a
+  // capacity cap here, or an eviction-cleanup mirror of the desktop loops)
+  // silently suppresses the reconstruction of a wait no new terminal
+  // settled, and scheduled runs have no later reconciliation to converge
+  // the lost wait card.
   // Flood technique mirrors the web fence pins (chat:done is the only fence
   // bumper, driven through the real listener like the P2-5 race pin).
   const t0 = Date.now() - 60_000;

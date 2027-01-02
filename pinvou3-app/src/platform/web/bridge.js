@@ -4939,13 +4939,25 @@ function presentArtifactAbsPath(toolResultContent, fallbackPath) { return pinvou
   function bumpWebSessionTerminalFence(sid) {
     if (!sid) return;
     const key = String(sid);
-    // Unbounded per session, matching the tauri twin's
-    // state.sessionTerminalFenceSeq (chat-events.js): one entry per session
-    // ever done, the same bound the desktop lane already accepts. Capacity
-    // eviction here would read as an arrival — the switch compare treats a
-    // missing entry as an advanced fence and suppresses a legitimate wait
-    // reconstruction that scheduled runs have no later reconciliation to
-    // converge.
+    // Unbounded per session — a deliberate asymmetry with the tauri twin,
+    // which cleans state.sessionTerminalFenceSeq when a buffer is
+    // capacity-evicted (5efd5ce99). Mirroring that cleanup here would not be
+    // equivalent hygiene: the switch compare reads a missing entry as 0, and
+    // a switch load already in flight for the evicted session has captured
+    // the non-zero fence, so the eviction would read as a terminal arrival
+    // and suppress a legitimate wait reconstruction that scheduled runs have
+    // no later reconciliation to converge. That window is reachable, not
+    // theoretical: background chat:done events create and touch buffers
+    // (getBuffer -> touchSessionBuffer), driving both capacity LRUs while
+    // another session's switch is parked inside its timing-log fetch —
+    // pinned by "keeps comparing early-captured sessions past 512 entries"
+    // (session_nav_race_web.test.mjs), which a cleanup mirror turns RED.
+    // Out-of-window deletion would be safe (both lanes read a missing entry
+    // as "no fence observed", so the next switch re-arms at 0), but eviction
+    // cannot tell an in-flight switch from a quiescent one; the desktop twin
+    // accepts that narrower residual in exchange for the hygiene. Only real
+    // session deletion cleans this map (applyDeletedSession ->
+    // sweepWebSessionScopedMaps).
     webSessionTerminalFenceSeq.set(key, (webSessionTerminalFenceSeq.get(key) || 0) + 1);
   }
   function webSessionTerminalFence(sid) {
