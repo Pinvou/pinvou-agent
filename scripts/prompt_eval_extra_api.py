@@ -342,8 +342,16 @@ def _ast_signature_ok(source, function, parameters, root=None):
             if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef,
                                     ast.ClassDef)):
                 # A def/class statement of the name binds its ENCLOSING
-                # namespace; its body stores bind the new scope unless the
-                # scope declares the name global. The scope-accurate
+                # namespace before descending into its body (review 6585770841
+                # P2-2, round-r40 follow-up: the scope fix in 1d73c09bc dropped this
+                # check, so a named def/async def/class under an enclosing
+                # `global <name>` stopped being recognized as a module rebind
+                # even though Python's symbol table treats it identically to
+                # an assignment).
+                if current.name == function and module_reachable:
+                    return True
+                # Its body stores bind the new scope unless the scope
+                # declares the name global. The scope-accurate
                 # _global_declared above attributes declarations to their
                 # own scope (round-r40 review P2-4): `declared` here is THIS
                 # scope's set, so a nested method's `global <name>` neither

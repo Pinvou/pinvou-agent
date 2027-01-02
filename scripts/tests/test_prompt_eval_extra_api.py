@@ -1043,6 +1043,112 @@ class BindingScopeTests(unittest.TestCase):
                                   "keyword_calls_correct": False},
                                  f"{label}: the rebound graded name must fail both flags")
 
+    def test_global_declared_named_def_still_rebinds_the_module_binding(self):
+        # Review 6585770841 P2-2 (round-r40 follow-up): a def/class statement binds its
+        # own name in the ENCLOSING scope before the walker examines
+        # declarations inside its body. Python's symbol table reports a named
+        # two-parameter function under `global discount` as an assignment to
+        # the declared global — identical to the `discount = <callable>`
+        # Cart shapes pinned above. Restoring the enclosing-scope name check
+        # before descending keeps the per-scope declaration collection intact
+        # while rejecting named def/async def/class rebinds in any
+        # global-declaring scope (RED pre-fix: ast_ok returned True and a
+        # signature-matching decoy received signature_preserved=True even
+        # though keyword_calls_correct failed).
+        import symtable
+        assign_shape = ("class Cart:\n    global discount\n"
+                        "    discount = lambda price, percent: 0\n")
+        def_shape = ("class Cart:\n    global discount\n"
+                     "    def discount(price, percent):\n        return 0\n")
+        for label, snippet in (("assignment", assign_shape),
+                               ("named_function", def_shape)):
+            table = symtable.symtable(snippet, "<test>", "exec")
+            cart = next(child for child in table.get_children()
+                        if child.get_name() == "Cart")
+            symbol = cart.lookup("discount")
+            self.assertTrue(symbol.is_assigned() and symbol.is_global()
+                            and not symbol.is_local(),
+                            f"{label}: Python's symtable reports an "
+                            "assignment to the declared global")
+        shapes = {
+            "class_body_named_def": def_shape,
+            "class_body_if_block_named_def": (
+                "class Cart:\n    if True:\n        global discount\n"
+                "    def discount(price, percent):\n        return 0\n"),
+            "helper_scope_named_def": (
+                "def _outer():\n    global discount\n"
+                "    def discount(price, percent):\n        return 0\n"),
+            "class_body_async_def": (
+                "class Cart:\n    global discount\n"
+                "    async def discount(price, percent):\n        return 0\n"),
+            "class_body_named_class": (
+                "class Cart:\n    global discount\n"
+                "    class discount:\n        pass\n"),
+        }
+        for label, shape in shapes.items():
+            with self.subTest(shape=label):
+                self.assertFalse(self.ast_ok(self.PLAIN + shape),
+                                 f"{label}: a global-declared def/class of "
+                                 "the graded name rebinds the module binding")
+        # End-to-end with a PLAIN matching-signature decoy: only the AST
+        # binding scan discriminates, and the rebound module must fail both
+        # flags rather than crediting signature_preserved=True.
+        sigmatch = (self.PLAIN
+                    + "class Cart:\n    global discount\n"
+                      "    def discount(price, percent):\n"
+                      "        return price - percent\n")
+        self.assertFalse(self.ast_ok(sigmatch))
+        self.assertEqual(self.run_fixture(sigmatch),
+                         {"signature_preserved": False,
+                          "keyword_calls_correct": False},
+                         "the rebound named def must fail both flags")
+
+    def test_same_named_def_without_enclosing_global_stays_honest(self):
+        # Blast-radius guard for the restored enclosing-scope name check: a
+        # same-named def only rebinds the module binding when its ENCLOSING
+        # scope declares `global <name>`. Without an enclosing global — a
+        # plain class-body def, a def whose `global` sits only inside its OWN
+        # body, or a nested def inside a method under a global-declaring class
+        # — Python's symbol table keeps the def local to its enclosing scope
+        # and the module binding stays untouched.
+        import symtable
+        honest = {
+            "class_body_no_global": (
+                "class Cart:\n"
+                "    def discount(price, percent):\n"
+                "        return price * percent\n"),
+            "def_own_body_global_only": (
+                "class Cart:\n"
+                "    def discount(price, percent):\n"
+                "        global discount\n"
+                "        return price * percent\n"),
+            "nested_def_in_method_under_class_global": (
+                "class Cart:\n"
+                "    global discount\n"
+                "    def total(self):\n"
+                "        def discount(price, percent):\n"
+                "            return price * percent\n"
+                "        return discount\n"),
+        }
+        for label, snippet in honest.items():
+            with self.subTest(shape=label):
+                table = symtable.symtable(snippet, "<test>", "exec")
+                cart = next(child for child in table.get_children()
+                            if child.get_name() == "Cart")
+                scope = (next(child for child in cart.get_children()
+                              if child.get_name() == "total")
+                         if label == "nested_def_in_method_under_class_global"
+                         else cart)
+                symbol = scope.lookup("discount")
+                self.assertTrue(symbol.is_local() and not symbol.is_global(),
+                                f"{label}: def binds its own enclosing scope")
+                source = self.PLAIN + snippet
+                self.assertTrue(self.ast_ok(source),
+                                f"{label}: honest non-global def stays accepted")
+                self.assertEqual(self.run_fixture(source),
+                                 {"signature_preserved": True,
+                                  "keyword_calls_correct": True})
+
     def test_block_nested_helper_local_stores_stay_honest(self):
         # Blast-radius guard for the subtree scan: the recursion must widen
         # ONLY the global-declaration coverage, never turn a block-nested
