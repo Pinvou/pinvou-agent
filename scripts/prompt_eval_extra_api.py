@@ -10,7 +10,8 @@ import secrets
 import subprocess
 import sys
 
-from prompt_eval_sandbox import (MAX_CHILD_CAPTURE_BYTES, VerifierSubprocess,
+from prompt_eval_sandbox import (MAX_CHILD_CAPTURE_BYTES,
+                                 _CHILD_CAPTURE_EXCEEDED, VerifierSubprocess,
                                  bounded_run, safe_exists, safe_is_symlink,
                                  trial_file_bytes, verifier_child_argv)
 
@@ -22,12 +23,11 @@ MARKER = "PINVOU_API_DIAGNOSTIC:"
 # or merely bugged model code could OOM the controller before the timeout
 # kills the child — a crash before a receipt append re-spends real model
 # calls on resume. The capped pipe drain now lives in the shared sandbox
-# runner (bounded_run): MAX_CHILD_CAPTURE_BYTES is re-exported from
-# prompt_eval_sandbox so existing references keep working, _run_bounded
-# passes the cap explicitly so this diagnostic's ceiling stays pinned, and
-# check() fails the diagnostic closed with the named reason below when the
-# shared runner reports the exceed.
-_CHILD_CAPTURE_EXCEEDED = "child_output_exceeded_capture_cap"
+# runner (bounded_run): MAX_CHILD_CAPTURE_BYTES and
+# _CHILD_CAPTURE_EXCEEDED are imported from prompt_eval_sandbox so existing
+# references share the single source of truth, _run_bounded passes the cap
+# explicitly so this diagnostic's ceiling stays pinned, and check() fails
+# the diagnostic closed when the shared runner reports the exceed.
 PROGRAM = r'''
 import sys
 # Shadow-import hygiene (see sandbox.verifier_child_flags): the model-owned

@@ -1311,6 +1311,26 @@ class BoundedCapturePins(unittest.TestCase):
         self.assertTrue(result.capture_exceeded, "the cap must trip")
         self.assertEqual(result.capture_reason, api._CHILD_CAPTURE_EXCEEDED,
                          "the exceed must carry the named fail-closed reason")
+        # Single source of truth (r14 L3 F2): _CHILD_CAPTURE_EXCEEDED must come
+        # from prompt_eval_sandbox instead of a duplicate literal that can drift.
+        import ast
+        import prompt_eval_sandbox as sandbox_module
+        extra_api_tree = ast.parse(
+            (SCRIPTS / "prompt_eval_extra_api.py").read_text(encoding="utf-8"))
+        literal_redeclarations = [
+            node for node in extra_api_tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Constant)
+            and any(isinstance(target, ast.Name)
+                    and target.id == "_CHILD_CAPTURE_EXCEEDED"
+                    for target in node.targets)
+        ]
+        self.assertEqual(
+            literal_redeclarations, [],
+            "_CHILD_CAPTURE_EXCEEDED must be imported from prompt_eval_sandbox, "
+            "not re-declared as a duplicate string literal")
+        self.assertEqual(api._CHILD_CAPTURE_EXCEEDED,
+                         sandbox_module._CHILD_CAPTURE_EXCEEDED)
         self.assertNotEqual(result.returncode, 0,
                             "the flooding child must be dead, not exited clean")
         self.assertLess(elapsed, 12,
