@@ -450,23 +450,66 @@ class ResumeRequestShapePins(unittest.TestCase):
                         suite_driver.run(args)
 
     def test_suite_main_wrap_covers_the_named_request_rejection(self):
-        # The ValueError->SystemExit wrap now also catches TypeError (family
-        # convention): a type-skewed request must exit as one named line,
-        # not a bare traceback.
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            args = suite_args(root)
-            self._suite_case_fixture(args.output, 42)
-            with patch.object(sandbox_module, "isolation_available",
-                              return_value=False):
-                with self.assertRaises(SystemExit) as exited:
-                    suite_driver.main([
-                        "--binary", str(args.binary), "--home-template",
-                        str(args.home_template), "--model-id", "fixture",
-                        "--variant", "candidate", "--output", str(args.output),
-                        "--cases", "consult", "--repetitions", "1",
-                        "--allow-unsandboxed-verifier"])
-            self.assertIn("case.json request", str(exited.exception))
+        # The CLI wrap catches (TypeError, ValueError, KeyError) (family
+        # convention): both a ValueError (non-object case.json request) and a
+        # real TypeError (type-skewed home-template settings.json model id)
+        # must exit as one named "eval-prompt-suite: ..." SystemExit line,
+        # not a bare traceback (L8 F3: kills reverting the wrap to
+        # ValueError-only).
+        original_subprocess = suite_driver.subprocess
+        try:
+            def main_argv(args):
+                return [
+                    "--binary", str(args.binary), "--home-template",
+                    str(args.home_template), "--model-id", "fixture",
+                    "--variant", "candidate", "--output", str(args.output),
+                    "--cases", "consult", "--repetitions", "1",
+                    "--allow-unsandboxed-verifier"]
+
+            spend_guard = AssertionError("model spend before validation")
+            with self.subTest("value_error_request"), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                args = suite_args(root)
+                self._suite_case_fixture(args.output, 42)
+                with patch.object(sandbox_module, "isolation_available",
+                                  return_value=False), \
+                        patch.object(subprocess, "run", side_effect=spend_guard), \
+                        patch.object(sandbox_module, "bounded_run",
+                                     side_effect=spend_guard, create=True), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as exited:
+                        suite_driver.main(main_argv(args))
+                self.assertTrue(
+                    str(exited.exception).startswith("eval-prompt-suite:"))
+                self.assertIn("case.json request", str(exited.exception))
+                self.assertIsInstance(exited.exception.__cause__, ValueError)
+
+            with self.subTest("type_error_settings"), \
+                    tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                args = suite_args(root)
+                # Type-skewed persisted settings.json (unhashable list id)
+                # raises a genuine TypeError inside run() before any spend;
+                # main() must wrap it into the same named SystemExit.
+                (args.home_template / "settings.json").write_text(
+                    json.dumps({"advanced": {"saved_models": [
+                        {"id": ["unhashable"], "model": "no-provider"}]}}),
+                    encoding="utf-8")
+                with patch.object(sandbox_module, "isolation_available",
+                                  return_value=False), \
+                        patch.object(subprocess, "run", side_effect=spend_guard), \
+                        patch.object(sandbox_module, "bounded_run",
+                                     side_effect=spend_guard, create=True), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as exited:
+                        suite_driver.main(main_argv(args))
+                self.assertTrue(
+                    str(exited.exception).startswith("eval-prompt-suite:"))
+                self.assertIn("unhashable", str(exited.exception))
+                self.assertIsInstance(exited.exception.__cause__, TypeError)
+        finally:
+            suite_driver.subprocess = original_subprocess
 
     def test_community_tampered_request_is_a_named_pre_spend_rejection(self):
         for request in (42, {"timeout_secs": "180"}):
