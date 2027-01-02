@@ -1,5 +1,6 @@
 """Regression controls for cross-source skew, numeric boundaries and resume."""
 
+import ast
 import importlib.util
 import contextlib
 import io
@@ -1031,8 +1032,78 @@ class VerifierRunnerDefaultAndProtocolTests(unittest.TestCase):
                     module.subprocess = original
                 source = (SCRIPTS / Path(module.__file__).name).read_text(encoding="utf-8")
                 self.assertIn("if __name__ == \"__main__\":\n    main()", source)
-                self.assertIn("def main(", source)
-                self.assertIn("configure_verifier_subprocess()", source)
+                tree = ast.parse(source)
+                main_defs = [
+                    node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main"
+                ]
+                self.assertEqual(
+                    len(main_defs), 1,
+                    f"{Path(module.__file__).name}: expected one top-level main() definition")
+                main_fn = main_defs[0]
+
+                def _armed_call_name(call):
+                    if (isinstance(call, ast.Expr)
+                            and isinstance(call.value, ast.Call)
+                            and not call.value.args
+                            and not call.value.keywords):
+                        func = call.value.func
+                        if isinstance(func, ast.Name):
+                            return func.id
+                        if (isinstance(func, ast.Attribute)
+                                and isinstance(func.value, ast.Name)
+                                and func.value.id == "sandbox"):
+                            return f"{func.value.id}.{func.attr}"
+                    return None
+
+                self.assertTrue(
+                    any(
+                        isinstance(stmt, ast.If)
+                        and isinstance(stmt.test, ast.Name)
+                        and stmt.test.id == "available"
+                        and [
+                            name for call in stmt.body
+                            if (name := _armed_call_name(call)) is not None
+                        ] == ["sandbox.self_test", "configure_verifier_subprocess"]
+                        for stmt in main_fn.body
+                    ),
+                    f"{Path(module.__file__).name}: main() must call "
+                    "sandbox.self_test() then configure_verifier_subprocess() "
+                    "inside its `if available:` branch")
+
+    def test_audit_armed_cli_entry_binds_verifier_subprocess(self):
+        # P2-D behavioral pin: driving audit.main() on the armed branch
+        # (isolation_available=True past self_test) must rebind
+        # audit.subprocess to sandbox.VerifierSubprocess before audit() runs.
+        audit_spec = importlib.util.spec_from_file_location(
+            "audit_for_armed_cli_binding", SCRIPTS / "audit-prompt-eval.py")
+        audit = importlib.util.module_from_spec(audit_spec)
+        audit_spec.loader.exec_module(audit)
+        original_audit_subprocess = audit.subprocess
+        try:
+            self.assertIs(audit.subprocess, audit._HOST_SUBPROCESS)
+            observed_during_audit = []
+            with tempfile.TemporaryDirectory() as directory:
+                audit_dir = Path(directory) / "audit-fixture"
+                audit_dir.mkdir()
+
+                def record_binding(directory_arg, *, unsandboxed_verifier):
+                    observed_during_audit.append(
+                        (directory_arg, unsandboxed_verifier, audit.subprocess))
+
+                with patch.object(audit.sandbox, "isolation_available", return_value=True), \
+                        patch.object(audit.sandbox, "self_test") as self_test, \
+                        patch.object(audit, "audit", side_effect=record_binding) as audit_call, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    audit.main([str(audit_dir)])
+                self_test.assert_called_once_with()
+                audit_call.assert_called_once_with(
+                    audit_dir.resolve(), unsandboxed_verifier=False)
+                self.assertEqual(len(observed_during_audit), 1)
+                self.assertIs(observed_during_audit[0][2], audit.sandbox.VerifierSubprocess)
+                self.assertIs(audit.subprocess, audit.sandbox.VerifierSubprocess)
+        finally:
+            audit.subprocess = original_audit_subprocess
 
     def test_bwrap_less_cli_entry_refuses_before_run_or_audit(self):
         audit_spec = importlib.util.spec_from_file_location(
