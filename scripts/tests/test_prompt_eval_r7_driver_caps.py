@@ -41,6 +41,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -1050,6 +1051,67 @@ class SuitePostSpendContainedRowPins(unittest.TestCase):
                 self.assertIn("file_correct", row["checks"],
                               "the honest artifact row keeps its scenario "
                               "grader keys")
+
+    def test_post_spend_runtime_error_propagates_without_contained_row(self):
+        # L16 P3 invariant (eval-prompt-suite.py:1091-1092, :1103-1104):
+        # RuntimeError is deliberately excluded from the post-spend
+        # containment catch tuple so environment faults propagate with full
+        # traceback instead of being disguised as contained receipt rows.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = suite_args(root, cases="artifact", repetitions=1)
+            calls = []
+            faulted = []
+
+            def counting_model(argv, **kwargs):
+                calls.append(argv)
+                return SimpleNamespace(stdout=json.dumps(scripted_report()),
+                                       stderr="", returncode=0)
+
+            real_checks_for = suite_driver.checks_for
+
+            def faulting_checks_for(case, turn, *rest, **kwargs):
+                if case == "artifact" and turn == 1:
+                    faulted.append((case, turn))
+                    raise RuntimeError("injected post-spend environment fault")
+                return real_checks_for(case, turn, *rest, **kwargs)
+
+            stderr_sink = io.StringIO()
+            caught = None
+            tb_text = ""
+            with patch.object(sandbox_module, "bounded_run",
+                              side_effect=counting_model, create=True), \
+                    patch.object(suite_driver, "checks_for",
+                                 side_effect=faulting_checks_for), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(stderr_sink):
+                try:
+                    suite_driver.run(args)
+                except RuntimeError as error:
+                    caught = error
+                    tb_text = traceback.format_exc()
+
+            self.assertIsNotNone(
+                caught,
+                "post-spend RuntimeError must propagate out of run(), not be "
+                "contained into a receipt row")
+            self.assertIn("injected post-spend environment fault", str(caught))
+            self.assertIn("_run_locked", tb_text,
+                          "propagated RuntimeError must preserve its traceback")
+            self.assertIn("checks_for", tb_text)
+            self.assertEqual(len(calls), 2,
+                             "both turns must have reached spend before fault")
+            self.assertEqual(faulted, [("artifact", 1)])
+            self.assertTrue(
+                (args.output / self.ARTIFACT_TRIAL / "response-1.json").exists(),
+                "fault must fire inside the post-spend window after response save")
+            self.assertEqual(stderr_sink.getvalue(), "",
+                             "propagated RuntimeError must not emit containment warning")
+            rows = suite_driver.load_receipts(args.output / "results.jsonl")
+            self.assertEqual(
+                [row["turn"] for row in rows], [0],
+                "turn 1 RuntimeError must not be converted into a contained row")
+            self.assertNotIn("grade_contained", rows[0]["checks"])
 
 
 class CommunityPostSpendContainedRowPins(unittest.TestCase):
