@@ -267,6 +267,52 @@ class BoundedCapturePins(unittest.TestCase):
         self.assertIsNone(getattr(result, "capture_reason", None),
                           "capture_reason must be None without a trip")
 
+    def test_over_cap_child_that_traps_epipe_and_exits_zero_is_forced_nonzero(self):
+        # Round-r14 L8 F1: every earlier flood pin let the child die from
+        # untrapped EPIPE (or hit timeout), so deleting the forced-nonzero
+        # clause `if tripped and returncode == 0: returncode = 1` in
+        # bounded_run left the entire suite green. Ignore SIGPIPE and trap
+        # BrokenPipeError so the flooding child genuinely exits 0 after the
+        # cap drops the read end: bounded_run must still force returncode=1
+        # (while keeping a child's own nonzero exit code intact).
+        code_exit_zero = (
+            "import os, signal, sys\n"
+            "if hasattr(signal, 'SIGPIPE'):\n"
+            "    signal.signal(signal.SIGPIPE, signal.SIG_IGN)\n"
+            "chunk = b'F' * (1024 * 1024)\n"
+            "for _ in range(64):\n"
+            "    try:\n"
+            "        os.write(1, chunk)\n"
+            "    except (BrokenPipeError, OSError):\n"
+            "        break\n"
+            "sys.exit(0)\n"
+        )
+        result = sandbox.run_isolated(
+            [sys.executable, "-c", code_exit_zero],
+            capture_output=True, text=True, timeout=30)
+        self.assertTrue(
+            getattr(result, "capture_exceeded", False),
+            "flooding past the cap must mark capture_exceeded=True")
+        self.assertEqual(getattr(result, "capture_reason", None), CAP_REASON)
+        self.assertIn(CAP_REASON, result.stderr)
+        self.assertEqual(
+            result.returncode, 1,
+            "a flooding child that traps BrokenPipeError and exits 0 must "
+            "have its returncode forced to 1 (mutant deleting the "
+            "`if tripped and returncode == 0: returncode = 1` guard RED: "
+            "returns 0)")
+        # Companion contract: a child's own nonzero exit code (e.g. 7) is
+        # preserved rather than overwritten with 1.
+        code_exit_seven = code_exit_zero.replace("sys.exit(0)", "sys.exit(7)")
+        result_seven = sandbox.run_isolated(
+            [sys.executable, "-c", code_exit_seven],
+            capture_output=True, text=True, timeout=30)
+        self.assertTrue(getattr(result_seven, "capture_exceeded", False))
+        self.assertEqual(
+            result_seven.returncode, 7,
+            "a child's own nonzero exit code must be preserved when the cap "
+            "trips")
+
     def test_bounded_run_timeout_raises_timeoutexpired(self):
         # Contract pin: the wall-clock timeout keeps its existing
         # TimeoutExpired semantics through the capped runner (the verdict
