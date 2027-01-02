@@ -1125,6 +1125,34 @@ function interruptedDisplayRange(item) { return pinvouSharedtauriSessionsN47342(
     // skip the ordinary post-done reconciliation — reconstructing a wait from
     // the stale log would publish a settled wait that nothing converges away.
     const terminalArrivedDuringLoad = sessionTerminalFence(id) !== startSessionTerminalFence;
+    // Round-36 P2-2 (tauri twin of web/bridge.js): the backend emits a live
+    // recovery receipt before persisting its durable timeline row
+    // (forwarder.rs), and a settlement arrives without chat:done so the
+    // round-35 P2-5 terminal fence above never advances. Re-attach unsettled
+    // live-window settlement rows (shared closure consult) before committing
+    // fetch-wins so a stale open waiting row is neither reconstructed nor
+    // merged back; plain waiting heartbeats stay fetch-wins, and a cold open
+    // with no matching live settlement keeps rebuilding the persisted wait.
+    const settlementHelper = globalThis.PinvouModelRecovery;
+    const liveSettlementBuffer = state.activeSessionId === id ? state : sessionStates[id];
+    const liveSettlementRows = ((liveSettlementBuffer && Array.isArray(liveSettlementBuffer.turnTimeline))
+      ? liveSettlementBuffer.turnTimeline : []).filter(function (row) {
+        return row && row.event === "model_recovery" && row.model_recovery
+          && row.model_recovery.state !== "waiting";
+      });
+    if (settlementHelper && typeof settlementHelper.analyzeRecoveryTimeline === "function"
+        && typeof settlementHelper.isRecoveryNoticeClosedInTimeline === "function"
+        && liveSettlementRows.length) {
+      const fetchedRecoveryAnalysis = settlementHelper.analyzeRecoveryTimeline(turnTimeline);
+      const unsettledSettlementRows = liveSettlementRows.filter(function (row) {
+        return !settlementHelper.isRecoveryNoticeClosedInTimeline(
+          row.model_recovery,
+          fetchedRecoveryAnalysis,
+          row.turn_id == null ? null : String(row.turn_id),
+        );
+      });
+      if (unsettledSettlementRows.length) turnTimeline = [...turnTimeline, ...unsettledSettlementRows];
+    }
     raisePinvouSummonHighwater(pinvouReviews); // 验收后才抬底:被拒导航不得抬账目底(JensenChen28 审 P2)
 
     // load_session 与必要的直接会话数据均成功后，才一次性提交 active/context。

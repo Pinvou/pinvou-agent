@@ -80,7 +80,36 @@ function loadSessionsFeature(overrides, options) {
     item.id = item.id || ('item-' + (state.chatItems.length + 1));
     state.chatItems.push(item);
   };
-  const api = factory(Object.assign({
+  const useRealRouting = !!(options && options.chatEvents);
+  const streamBoxes = {
+    currentStreamText: { value: '' },
+    currentStreamId: { value: 0 },
+    pendingAssistantText: { value: '' },
+    pendingAssistantBlocks: { value: [] },
+    itemIdSeq: { value: 0 },
+    toolMeta: { value: {} },
+  };
+  let api = null;
+  const runSyncOnSession = useRealRouting
+    ? function routeRunSyncOnSession(sid, fn) {
+      if (!sid || sid === state.activeSessionId) { fn(); return; }
+      const bg = sessionStates[sid];
+      if (!bg) return;
+      api.touchSessionBuffer(sid, bg, String(sid || '').indexOf('sched-') === 0);
+      const realId = state.activeSessionId;
+      const restoreBuffer = realId ? api.getBuffer(realId) : api.freshBuffer();
+      api.saveWorkingSetTo(restoreBuffer);
+      api.loadWorkingSetFrom(bg);
+      state.activeSessionId = sid;
+      try { fn(); }
+      finally {
+        api.saveWorkingSetTo(bg);
+        state.activeSessionId = realId;
+        api.loadWorkingSetFrom(restoreBuffer);
+      }
+    }
+    : function noopRunSyncOnSession(_sid, fn) { fn(); };
+  api = factory(Object.assign({
     state,
     sessionStates,
     notify() { calls.notify = (calls.notify || 0) + 1; },
@@ -90,11 +119,25 @@ function loadSessionsFeature(overrides, options) {
     addChatItem,
     timeStr() { return ''; },
     invoke: invokeDep,
-    runSyncOnSession(sid, fn) { fn(); },
+    runSyncOnSession,
     persistMessagesFor() {},
     resetPendingAssistant() {},
     stopThinking() {},
     rerenderFromMessages() {},
+    restoreSteeredWorkingSet(buf) { state.steeredMessages = buf.steeredMessages || []; },
+    saveSteeredWorkingSet(buf) { buf.steeredMessages = state.steeredMessages; },
+    get currentStreamText() { return streamBoxes.currentStreamText.value; },
+    set currentStreamText(value) { streamBoxes.currentStreamText.value = value; },
+    get currentStreamId() { return streamBoxes.currentStreamId.value; },
+    set currentStreamId(value) { streamBoxes.currentStreamId.value = value; },
+    get pendingAssistantText() { return streamBoxes.pendingAssistantText.value; },
+    set pendingAssistantText(value) { streamBoxes.pendingAssistantText.value = value; },
+    get pendingAssistantBlocks() { return streamBoxes.pendingAssistantBlocks.value; },
+    set pendingAssistantBlocks(value) { streamBoxes.pendingAssistantBlocks.value = value; },
+    get itemIdSeq() { return streamBoxes.itemIdSeq.value; },
+    set itemIdSeq(value) { streamBoxes.itemIdSeq.value = value; },
+    get toolMeta() { return streamBoxes.toolMeta.value; },
+    set toolMeta(value) { streamBoxes.toolMeta.value = value; },
     syncModeState() { return Promise.resolve(); },
     applyAuthoritativeModeState() {},
     currentDraftModeState() { return { mode: 'yolo', multiAgent: false }; },
@@ -125,28 +168,30 @@ function loadSessionsFeature(overrides, options) {
   // bootTauriChatEventsListener); the real listener registry is returned for
   // pins that need to drive events.
   const chatListeners = {};
-  if (options && options.chatEvents) {
+  if (useRealRouting) {
+    const mainShared = root.PinvouBridgeShared.create('tauriMain', {
+      state,
+      sessionStates,
+      getBuffer: (...args) => api.getBuffer(...args),
+      runSyncOnSession,
+      notify() {},
+      startThinking() {},
+      recordAuthoritySyncDiagnostic() {},
+    });
     const chatDefaults = {
       state, sessionStates, invoke: invokeDep,
       listen(event, fn) { chatListeners[event] = fn; },
       notify() {},
-      runSyncOnSession(_sid, fn) { fn(); },
+      runSyncOnSession,
+      onSessionEvent: mainShared.onSessionEvent,
       getBuffer: api.getBuffer,
+      ensureSessionBufferLoaded: api.ensureSessionBufferLoaded,
       bt(key) { return key; },
       addSystemItem,
       addChatItem,
       timeStr() { return ''; },
       isScheduledRunSession(id) { return String(id || '').indexOf('sched-') === 0; },
       turnUsageDirty: {},
-    };
-    // Minimal routing shell of the shared onSessionEvent: listeners such as
-    // chat:transient_error wrap their recording body in it, so the Proxy
-    // no-op fallback would silently swallow the callback. Foreground runs
-    // inline; background routes through the stub runSyncOnSession above.
-    chatDefaults.onSessionEvent = function (e, fn) {
-      const sid = e && e.payload && e.payload.session_id;
-      if (sid && sid !== state.activeSessionId) { chatDefaults.runSyncOnSession(sid, fn); return; }
-      fn();
     };
     const chatContext = new Proxy(chatDefaults, {
       get(target, prop) { if (prop in target) return target[prop]; return function () {}; },
@@ -388,6 +433,270 @@ test('desktop chat:done racing the timeline fetch stops the stale wait from bein
   assert.equal(rt.state.busy, false, 'the racing terminal released the busy face');
   assert.equal(rt.state.chatItems.filter(item => item.modelRecovery?.state === 'waiting').length, 0,
     'the stale wait reconstruction is not published after the newer terminal');
+});
+
+test('desktop round-36 P2-2: a live recovery settlement during the load stops the stale wait from being restored', async (t) => {
+  // Tauri twin of the round-36 P2-2 web pin (recovery_review_followup): the
+  // backend emits a live recovery receipt before persisting its durable
+  // timeline row (forwarder.rs), and a settlement arrives without chat:done so
+  // the round-35 P2-5 terminal fence never advances. Committing the fetched
+  // timeline fetch-wins without re-attaching unsettled live-window settlements
+  // dropped the settlement and reconstructed the stale waiting row — even
+  // replacing a live card the settlement had just hidden in place (equal-
+  // attempt persisted-wins dedupe). The control leg keeps cold reconstruction
+  // without a live settlement, and the already-persisted leg verifies that a
+  // settlement already reflected in the fetched log is not duplicated.
+  const waitReceipt = {
+    state: 'waiting', attempt: 1, max_attempts: 10,
+    operation_id: 'op-r36-tauri', next_retry_at_ms: Date.now() + 120_000, turn_id: 'T-r36tauri',
+  };
+  const recoveredReceipt = { ...waitReceipt, state: 'recovered', next_retry_at_ms: null };
+  const visibleWaits = items => (Array.isArray(items) ? items : []).filter(
+    item => item?.modelRecovery?.state === 'waiting' && !item.legacyConversationOnly,
+  );
+  const buildTauri = () => {
+    const instance = loadSessionsFeature({
+      // Mirror rerenderFromMessagesCore clearing state.chatItems before replaying saved.messages.
+      rerenderFromMessages() { instance.state.chatItems = []; },
+    }, { chatEvents: true });
+    const t0 = Date.now() - 60_000;
+    instance.state.activeSessionId = 'other';
+    instance.setHandler('get_session_timeline', () => [
+      { turn_id: 'T-r36tauri', event: 'user_start', timestamp: t0 },
+      { turn_id: 'T-r36tauri', event: 'model_recovery', timestamp: t0 + 10, model_recovery: waitReceipt },
+    ]);
+    return instance;
+  };
+  const saved = { metadata: { id: 'sched-r36' }, messages: [], artifacts: [] };
+  const staleTimeline = [
+    { turn_id: 'T-r36tauri', event: 'user_start', timestamp: Date.now() - 60_000 },
+    { turn_id: 'T-r36tauri', event: 'model_recovery', timestamp: Date.now() - 59_990, model_recovery: waitReceipt },
+  ];
+
+  await t.test('control: without a racing live settlement, the persisted wait is reconstructed', async () => {
+    const control = buildTauri();
+    control.setHandler('load_session', () => saved);
+    assert.equal(await control.api.openScheduledRunChat({
+      sessionId: 'sched-r36', status: 'running', automationId: 'task', runId: 'run-control',
+    }, { id: 'task' }), true);
+    assert.equal(control.state.busy, true, 'control: the running scheduled open keeps busy');
+    const controlWaits = visibleWaits(control.state.chatItems);
+    assert.equal(controlWaits.length, 1,
+      'control: the persisted wait is reconstructed on a plain running scheduled session open');
+    assert.equal(controlWaits[0].recoveryTurnId, 'T-r36tauri');
+  });
+
+  await t.test('race 1: recovered receipt lands during running scheduled load without chat:done', async () => {
+    const rt = buildTauri();
+    let releaseTimeline;
+    rt.setHandler('load_session', () => saved);
+    rt.setHandler('get_session_timeline', () => new Promise(resolve => {
+      releaseTimeline = () => resolve(staleTimeline);
+    }));
+    const switchPromise = rt.api.openScheduledRunChat({
+      sessionId: 'sched-r36', status: 'running', automationId: 'task', runId: 'run-race-1',
+    }, { id: 'task' });
+    await new Promise(resolve => { setTimeout(resolve, 0); });
+    assert.equal(typeof releaseTimeline, 'function', 'precondition: parked inside get_session_timeline');
+    rt.chatListeners['chat:user_message']({
+      event: 'chat:user_message', payload: { session_id: 'sched-r36', content: 'run turn' },
+    });
+    await Promise.resolve();
+    rt.chatListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: {
+        session_id: 'sched-r36',
+        error: 'Rate limit exceeded: model recovery state changed',
+        model_recovery: recoveredReceipt,
+      },
+    });
+    assert.equal(
+      rt.sessionStates['sched-r36'].turnTimeline.some(
+        row => row && row.event === 'model_recovery' && row.model_recovery?.state === 'recovered',
+      ),
+      true,
+      'precondition: mid-load settlement landed in sessionStates[id].turnTimeline via runSyncOnSession',
+    );
+    releaseTimeline();
+    assert.equal(await switchPromise, true);
+    assert.equal(rt.state.busy, true, 'the turn keeps running (no terminal arrived)');
+    assert.equal(visibleWaits(rt.state.chatItems).length, 0,
+      'the settled wait is not restored from the stale log while the turn keeps running');
+    assert.equal(
+      rt.state.turnTimeline.some(
+        row => row && row.event === 'model_recovery' && row.model_recovery?.state === 'recovered',
+      ),
+      true,
+      'the unsettled live settlement row is re-attached into the committed timeline',
+    );
+  });
+
+  await t.test('race 2: hidden live waiting card is not replaced by stale persisted reconstruction', async () => {
+    const rt2 = buildTauri();
+    let releaseTimeline2;
+    rt2.setHandler('load_session', () => saved);
+    rt2.setHandler('get_session_timeline', () => new Promise(resolve => {
+      releaseTimeline2 = () => resolve(staleTimeline);
+    }));
+    const switchPromise2 = rt2.api.openScheduledRunChat({
+      sessionId: 'sched-r36', status: 'running', automationId: 'task', runId: 'run-race-2',
+    }, { id: 'task' });
+    await new Promise(resolve => { setTimeout(resolve, 0); });
+    rt2.chatListeners['chat:user_message']({
+      event: 'chat:user_message', payload: { session_id: 'sched-r36', content: 'run turn' },
+    });
+    await Promise.resolve();
+    rt2.chatListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: {
+        session_id: 'sched-r36',
+        error: 'Rate limit exceeded: model recovery state changed',
+        model_recovery: waitReceipt,
+      },
+    });
+    rt2.chatListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: {
+        session_id: 'sched-r36',
+        error: 'Rate limit exceeded: model recovery state changed',
+        model_recovery: recoveredReceipt,
+      },
+    });
+    assert.equal(
+      rt2.sessionStates['sched-r36'].chatItems.some(
+        item => item?.modelRecovery?.operation_id === 'op-r36-tauri'
+          && item.modelRecovery?.state === 'recovered'
+          && item.legacyConversationOnly === true,
+      ),
+      true,
+      'precondition: the live waiting card was hidden in place before the switch commits',
+    );
+    releaseTimeline2();
+    assert.equal(await switchPromise2, true);
+    assert.equal(visibleWaits(rt2.state.chatItems).length, 0,
+      'the hidden settled card is not replaced by the stale persisted reconstruction');
+    assert.equal(
+      rt2.state.chatItems.filter(item => item?.modelRecovery?.operation_id === 'op-r36-tauri').length,
+      0,
+      'the settled operation converges cleanly with no stale waiting or leftover recovery card',
+    );
+    assert.equal(
+      rt2.state.turnTimeline.some(
+        row => row && row.event === 'model_recovery' && row.model_recovery?.state === 'recovered',
+      ),
+      true,
+      'committed timeline retains the re-attached settlement row',
+    );
+  });
+
+  await t.test('race 3: turn-less settlement during plain switchToSession re-attaches and drops stale wait', async () => {
+    const rt3 = buildTauri();
+    let releaseLoad3;
+    rt3.setHandler('load_session', () => new Promise(resolve => {
+      releaseLoad3 = () => resolve(saved);
+    }));
+    const switchPromise3 = rt3.api.switchToSession('sched-r36');
+    await new Promise(resolve => { setTimeout(resolve, 0); });
+    rt3.chatListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: {
+        session_id: 'sched-r36',
+        error: 'Rate limit exceeded: model recovery state changed',
+        model_recovery: recoveredReceipt,
+      },
+    });
+    assert.equal(
+      rt3.sessionStates['sched-r36'].turnTimeline.some(
+        row => row && row.event === 'model_recovery' && row.model_recovery?.state === 'recovered',
+      ),
+      true,
+      'precondition: turn-less settlement landed in sessionStates[id].turnTimeline',
+    );
+    releaseLoad3();
+    assert.equal(await switchPromise3, true);
+    assert.equal(visibleWaits(rt3.state.chatItems).length, 0,
+      'plain switchToSession re-attaches turn-less live settlements and drops the stale wait');
+    assert.equal(
+      rt3.state.turnTimeline.some(
+        row => row && row.event === 'model_recovery' && row.model_recovery?.state === 'recovered',
+      ),
+      true,
+      'committed slow-path timeline retains the re-attached turn-less settlement',
+    );
+  });
+
+  await t.test('race 4: settlement landing on already-active forceDurableLoad reload re-attaches from state', async () => {
+    const rtActive = buildTauri();
+    rtActive.state.activeSessionId = 'sched-r36';
+    let releaseActiveLoad;
+    rtActive.setHandler('load_session', () => new Promise(resolve => {
+      releaseActiveLoad = () => resolve(saved);
+    }));
+    const switchPromiseActive = rtActive.api.switchToSessionInternal(
+      'sched-r36', false, 'test', { forceDurableLoad: true },
+    );
+    await new Promise(resolve => { setTimeout(resolve, 0); });
+    rtActive.chatListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: {
+        session_id: 'sched-r36',
+        error: 'Rate limit exceeded: model recovery state changed',
+        model_recovery: recoveredReceipt,
+      },
+    });
+    assert.equal(
+      rtActive.state.turnTimeline.some(
+        row => row && row.event === 'model_recovery' && row.model_recovery?.state === 'recovered',
+      ),
+      true,
+      'precondition: active-session reload receives settlement directly on state.turnTimeline',
+    );
+    releaseActiveLoad();
+    assert.equal(await switchPromiseActive, true);
+    assert.equal(visibleWaits(rtActive.state.chatItems).length, 0,
+      'active-session forceDurableLoad re-attaches live settlements from state.turnTimeline');
+    assert.equal(
+      rtActive.state.turnTimeline.some(
+        row => row && row.event === 'model_recovery' && row.model_recovery?.state === 'recovered',
+      ),
+      true,
+      'committed timeline keeps the re-attached active-session settlement',
+    );
+  });
+
+  await t.test('control: a settlement already reflected in the fetched log is not duplicated', async () => {
+    const rt4 = buildTauri();
+    const t0 = Date.now() - 60_000;
+    rt4.setHandler('get_session_timeline', () => [
+      { turn_id: 'T-r36tauri', event: 'user_start', timestamp: t0 },
+      { turn_id: 'T-r36tauri', event: 'model_recovery', timestamp: t0 + 10, model_recovery: waitReceipt },
+      { turn_id: 'T-r36tauri', event: 'model_recovery', timestamp: t0 + 20, model_recovery: recoveredReceipt },
+    ]);
+    let releaseLoad4;
+    rt4.setHandler('load_session', () => new Promise(resolve => {
+      releaseLoad4 = () => resolve(saved);
+    }));
+    const switchPromise4 = rt4.api.switchToSession('sched-r36');
+    await new Promise(resolve => { setTimeout(resolve, 0); });
+    rt4.chatListeners['chat:transient_error']({
+      event: 'chat:transient_error',
+      payload: {
+        session_id: 'sched-r36',
+        error: 'Rate limit exceeded: model recovery state changed',
+        model_recovery: recoveredReceipt,
+      },
+    });
+    releaseLoad4();
+    assert.equal(await switchPromise4, true);
+    assert.equal(visibleWaits(rt4.state.chatItems).length, 0);
+    assert.equal(
+      rt4.state.turnTimeline.filter(
+        row => row && row.event === 'model_recovery' && row.model_recovery?.state === 'recovered',
+      ).length,
+      1,
+      'a settlement already reflected in the fetched log must not be duplicated on re-attach',
+    );
+  });
 });
 
 test('desktop buffer capacity eviction cleans the session-terminal fence entry', () => {
