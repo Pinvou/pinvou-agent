@@ -157,6 +157,7 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
         captured[stream] = bytes(chunks)
 
     threads = []  # (stream, reader) pairs, start order = argument order
+    pending_reads = [stdout_read, stderr_read]
     writes_open = True
     timeout_error = None
     try:
@@ -166,8 +167,10 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
                                           daemon=True)
                 thread.start()
             except BaseException:
+                pending_reads.remove(read_fd)
                 os.close(read_fd)  # no started reader owns this end
                 raise
+            pending_reads.remove(read_fd)
             threads.append((stream, thread))
         spawn_kwargs = {"cwd": cwd, "input": input_text,
                         "stdout": stdout_write, "stderr": stderr_write,
@@ -196,12 +199,18 @@ def bounded_run(argv, *, cwd=None, env=None, timeout=None, input_text=None,
     except BaseException:
         if writes_open:
             # A reader already started would otherwise wait forever on a
-            # write end this failure path never closed.
-            for write_fd in (stdout_write, stderr_write):
+            # write end this failure path never closed; any read end whose
+            # reader never started (e.g. stderr_read when stdout's
+            # Thread.start() fails) must also be closed here before joining
+            # any already-started reader so all four pipe fds are closed on
+            # return.
+            for fd in (stdout_write, stderr_write, *pending_reads):
                 try:
-                    os.close(write_fd)
+                    os.close(fd)
                 except OSError:
                     pass
+            for _stream, thread in threads:
+                thread.join(timeout=5)
         raise
     # A reader still running after the join window is parked on a write end
     # a grandchild inherited and never closed: salvage its drained-so-far

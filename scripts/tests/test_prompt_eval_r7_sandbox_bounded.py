@@ -336,6 +336,62 @@ class BoundedCapturePins(unittest.TestCase):
                          "a test double's own stdout must be preserved "
                          "(fault-injection wire-pin compatibility)")
 
+    def _assert_all_fds_closed(self, fds, label):
+        leaked = []
+        for fd in fds:
+            try:
+                os.fstat(fd)
+            except OSError as error:
+                self.assertEqual(error.errno, errno.EBADF)
+            else:
+                leaked.append(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.assertEqual(
+            leaked, [],
+            f"{label}: bounded_run leaked pipe fd(s) {leaked}")
+
+    def test_bounded_run_closes_all_pipe_fds_when_first_thread_start_fails(self):
+        # Round-r14 L1 F2: if Thread.start() fails on iteration 1 (stdout),
+        # the inner handler closed only stdout_read and the outer except
+        # closed only the write fds, leaking stderr_read. Every opened pipe
+        # fd (both read ends and both write ends) must be closed on failure.
+        run = self._bounded_run_api()
+        for fail_on in (1, 2):
+            with self.subTest(fail_on=fail_on):
+                opened_fds = []
+                real_pipe = os.pipe
+                real_start = sandbox.threading.Thread.start
+                start_calls = []
+
+                def tracking_pipe():
+                    r_fd, w_fd = real_pipe()
+                    opened_fds.extend((r_fd, w_fd))
+                    return r_fd, w_fd
+
+                def failing_start(thread_obj):
+                    start_calls.append(thread_obj)
+                    if len(start_calls) == fail_on:
+                        raise RuntimeError(
+                            f"injected thread start failure #{fail_on}")
+                    return real_start(thread_obj)
+
+                with patch.object(sandbox.os, "pipe", tracking_pipe), \
+                        patch.object(sandbox.threading.Thread, "start",
+                                     failing_start):
+                    with self.assertRaisesRegex(
+                            RuntimeError,
+                            f"injected thread start failure #{fail_on}"):
+                        run(["/usr/bin/true"], spawner=subprocess.run)
+
+                self.assertEqual(len(start_calls), fail_on)
+                self.assertEqual(len(opened_fds), 4)
+                self._assert_all_fds_closed(
+                    opened_fds,
+                    f"Thread.start failure #{fail_on}")
+
     def test_run_isolated_rejects_kwargs_the_capped_contract_cannot_honor(self):
         # The choke point maps only the kwargs the capped contract can
         # honor (cwd/env/timeout/input + always-on text capture). Anything
