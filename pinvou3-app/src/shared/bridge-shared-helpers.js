@@ -6855,6 +6855,14 @@
   // Shared by web+tauriChatEvents: foreground model_recovery timeline row.
   // Both lanes now call this shared recorder so the turn/ts shape cannot drift
   // (ts is required by parse_timeline_line when reading persisted events back).
+  // The completed-turn map keys and lookups go through String(event.turn_id) —
+  // the same normalization the analyzer applies to event ids
+  // (model-recovery.js applyEvent) and the sibling classifier below applies to
+  // persisted row ids. Plain-property access would coerce numeric keys to the
+  // same string property anyway, so this is behavior-preserving today; stating
+  // the id-identity convention in the source keeps it intact if the map ever
+  // becomes a real Map (whose get() does NOT coerce) and matches the fallback
+  // copy in bridge-messages.js line for line.
   function foregroundRecoveryTurnId(state, openStart) {
     if (!state) return null;
     let start = openStart || null;
@@ -6862,11 +6870,11 @@
       const events = Array.isArray(state.turnTimeline) ? state.turnTimeline : [];
       const completed = Object.create(null);
       events.forEach(function (event) {
-        if (event && event.event === "assistant_done") completed[event.turn_id] = true;
+        if (event && event.event === "assistant_done") completed[String(event.turn_id)] = true;
       });
       for (let index = events.length - 1; index >= 0; index--) {
         const event = events[index];
-        if (event && event.event === "user_start" && !completed[event.turn_id]) {
+        if (event && event.event === "user_start" && !completed[String(event.turn_id)]) {
           start = event;
           break;
         }

@@ -353,17 +353,20 @@
     // turns never own a new wait) with NO turn_id truthiness check, so an
     // id-less latest start selects itself and yields null — it does NOT fall
     // through to an earlier id-carrying start. A set activeTurnTimelineId
-    // still wins over the scan, exactly like the shared tail.
+    // still wins over the scan, exactly like the shared tail. The completed
+    // map keys and lookups go through String(event.turn_id), the same explicit
+    // normalization the shared copy applies (property access would coerce
+    // numeric keys anyway; a future Map-based map would not).
     if (!state) return null;
     const events = Array.isArray(state.turnTimeline) ? state.turnTimeline : [];
     const completedTurns = Object.create(null);
     events.forEach(function (event) {
-      if (event && event.event === "assistant_done") completedTurns[event.turn_id] = true;
+      if (event && event.event === "assistant_done") completedTurns[String(event.turn_id)] = true;
     });
     let start = null;
     for (let index = events.length - 1; index >= 0; index--) {
       const event = events[index];
-      if (event && event.event === "user_start" && !completedTurns[event.turn_id]) {
+      if (event && event.event === "user_start" && !completedTurns[String(event.turn_id)]) {
         start = event;
         break;
       }

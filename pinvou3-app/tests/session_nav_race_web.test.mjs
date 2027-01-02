@@ -664,6 +664,73 @@ test('web cold reopen materializes unclosed persisted foreground waiting row', a
   assert.equal(waits[0].recoveryTurnId, 'turn_web_cold');
 });
 
+test('web foreground wait resolves through a mixed numeric/string turn_id log', async () => {
+  // foregroundRecoveryTurnId (bridge-shared-helpers) and its line-for-line
+  // fallback in bridge-messages key the completed-turn map with
+  // String(event.turn_id) — the same id convention the analyzer applies
+  // (model-recovery.js applyEvent): a writer that emits one turn's user_start
+  // with a string id and its assistant_done with a numeric id (hand-edited
+  // session JSON, backend writer bug) must still read as ONE settled turn, so
+  // the scan owns a new wait on the genuinely open turn only. The plain-object
+  // map already coerces numeric keys to the same string property, so these
+  // legs hold whether the keys are wrapped in String() or not; they discriminate
+  // the regression class the normalization exists to keep impossible — a
+  // type-sensitive map (e.g. a Map() refactor, whose get() does not coerce)
+  // would misread the mixed-type settled turn as open and steal the ownership
+  // (the card would bind to the settled turn, where closure consults later
+  // drop it: the fail-closed silent-wait-drop direction).
+  const t0 = Date.now() - 60_000;
+  const foregroundPayload = (operationId) => ({
+    session_id: 'mixed-turn-ids',
+    error: 'Rate limit exceeded: model recovery state changed',
+    model_recovery: { state: 'waiting', operation_id: operationId, attempt: 1, max_attempts: 5 },
+  });
+  const boot = async (timeline) => {
+    const rt = bootWebBridge();
+    rt.setHandler('web_access_load_session_chunk', ({ id }) => savedWithParentTurn(id));
+    rt.setHandler('get_session_timeline', async () => timeline);
+    assert.equal(await rt.sessions.switchToSession('mixed-turn-ids'), true);
+    return rt;
+  };
+
+  // Leg 1 — open identification: a settled numeric turn must not shadow the
+  // later open turn whose id arrives as a string.
+  const open = await boot([
+    { turn_id: 51, event: 'user_start', timestamp: t0 },
+    { turn_id: 51, event: 'assistant_done', timestamp: t0 + 10, status: 'Completed' },
+    { turn_id: '52', event: 'user_start', timestamp: t0 + 20 },
+  ]);
+  open.emit('chat:transient_error', foregroundPayload('mixed-open'));
+  const openCard = open.view().chatItems.find(item => item.modelRecovery?.operation_id === 'mixed-open');
+  assert.ok(openCard, 'the open wait is not dropped');
+  assert.equal(openCard.modelRecovery.state, 'waiting');
+  assert.equal(openCard.recoveryTurnId, '52',
+    'the wait resolves to the open string id, not the settled numeric turn');
+  const openRows = open.testState.turnTimeline.filter(row => row && row.event === 'model_recovery');
+  assert.equal(openRows.length, 1, 'exactly one timeline row is recorded');
+  assert.equal(openRows[0].turn_id, '52', 'the recorded row carries the open turn id');
+
+  // Leg 2 — mixed-type settlement: one turn whose user_start carries the
+  // string id and whose assistant_done carries the numeric id is ONE settled
+  // turn. The scan must find NO open start (a settled turn never owns a new
+  // wait), so a late foreground waiting receipt is dropped without a timeline
+  // row ("no owning turn, no trace to poison"). A type-sensitive map would
+  // misread the string start as open and record the wait onto the settled
+  // turn — the mis-ownership that reads as open lineage evidence and binds
+  // later reconstruction to a turn whose closure consults drop it.
+  const collision = await boot([
+    { turn_id: '41', event: 'user_start', timestamp: t0 },
+    { turn_id: 41, event: 'assistant_done', timestamp: t0 + 10, status: 'Completed' },
+  ]);
+  collision.emit('chat:transient_error', {
+    session_id: 'mixed-turn-ids',
+    model_recovery: { state: 'waiting', operation_id: 'mixed-collision', attempt: 1, max_attempts: 5 },
+  });
+  const collisionRows = collision.testState.turnTimeline.filter(row => row && row.event === 'model_recovery');
+  assert.equal(collisionRows.length, 0,
+    'a mixed-type settled turn reads as settled: the wait is not recorded onto it');
+});
+
 test('web session-terminal fence keeps comparing early-captured sessions past 512 entries', async () => {
   // Session-terminal fence capacity (round-35 P2-5 follow-up): the fence map
   // must be unbounded per session exactly like the tauri twin's
